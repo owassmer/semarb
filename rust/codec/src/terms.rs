@@ -1660,6 +1660,19 @@ fn parse_feed_manifest(
                     }
                 };
             let dedup_unchanged = ep.get("dedup_unchanged").and_then(Value::as_bool) == Some(true);
+            let states_whole_set = match ep.get("states_whole_set") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(set)) if !set.is_empty() && set.trim() == set.as_str() => {
+                    Some(set.clone())
+                }
+                Some(_) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "states_whole_set must name the set a complete walk states",
+                    ))
+                }
+            };
             let dedicated_quota = match ep.get("dedicated_quota") {
                 None | Some(Value::Null) => None,
                 Some(dq) => {
@@ -1919,6 +1932,7 @@ fn parse_feed_manifest(
                 live_rate_limit_divisor,
                 dedup_unchanged,
                 dedicated_quota,
+                states_whole_set,
             });
         }
     }

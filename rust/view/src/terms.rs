@@ -694,6 +694,11 @@ pub struct RestEndpointSpec {
     /// general read bucket). When `Some`, requests acquire from a dedicated bucket instead of
     /// drawing down the shared origin read quota.
     pub dedicated_quota: Option<RateQuotaSpec>,
+    /// What a complete walk of this endpoint states the venue's whole set of, where its
+    /// publisher says the list is complete (Kalshi's and Polymarket US's lists of open RFQs:
+    /// "open rfq"). The fold closes every member of that set received before a walk began that
+    /// a completed walk omits.
+    pub states_whole_set: Option<String>,
 }
 
 /// Authentication mechanism for a WebSocket stream.

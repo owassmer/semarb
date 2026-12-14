@@ -12,6 +12,7 @@
     "rest/orders": "polymarket-us.orders",
     "rest/order": "polymarket-us.orders",
     "rest/positions": "polymarket-us.positions",
+    "rest/rfqs": "polymarket-us.rfqs",
     "rest/incentives": "polymarket-us.incentives",
     "ws/markets": "polymarket-us.ws_markets",
     "ws/private": "polymarket-us.ws_private"
@@ -494,7 +495,9 @@
           "file": "sources/4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46.md",
           "from": "wss://api.polymarket.us/v1/ws/private",
           "through": "SUBSCRIPTION_TYPE_RFQ"
-        }
+        },
+        {"doc_key": "pmus_rfqs_openapi", "sha256": "1fc9a29648d8b601e2a688381f94a283092112d4aedca457817df2f7d8f98619", "file": "sources/1fc9a29648d8b601e2a688381f94a283092112d4aedca457817df2f7d8f98619.json", "from": "\"operationId\": \"RFQAPI_GetRFQs\",", "through": "\"RFQ_STATUS_OPEN\","},
+        {"doc_key": "pmus_combos_guide", "sha256": "8f76a7ccb13f1545e5119233efccbb3803ac46a4d0cd4cf398a9306cab13ac8b", "file": "sources/8f76a7ccb13f1545e5119233efccbb3803ac46a4d0cd4cf398a9306cab13ac8b.md", "from": "Load open RFQs with `GetRFQs { status: RFQ_STATUS_OPEN }`.", "through": "Load open RFQs with `GetRFQs { status: RFQ_STATUS_OPEN }`."}
       ],
       "why": "Complete declarative Polymarket US REST discovery (open/closed events, incentives, balances, orders, positions, genesis activities), 4-shard diff-chunked /v1/ws/markets (<=100 slugs/sub), and authenticated /v1/ws/private.",
       "scope": {
@@ -589,6 +592,18 @@
             "phase_offset": 1,
             "extract_governing_urls": true,
             "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/rfqs",
+            "path": "/v1/rfqs?status=RFQ_STATUS_OPEN",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "history_backfill",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
+            "every_n_cycles": 60,
+            "phase_offset": 7,
+            "states_whole_set": "open rfq"
           }
         ],
         "ws_streams": [

@@ -44,6 +44,7 @@ pub enum Reader {
     Orders,
     Positions,
     Incentives,
+    Rfqs,
     WsMarkets,
     WsPrivate,
 }
@@ -57,6 +58,7 @@ impl Reader {
             "orders" => Self::Orders,
             "positions" => Self::Positions,
             "incentives" => Self::Incentives,
+            "rfqs" => Self::Rfqs,
             "ws_markets" => Self::WsMarkets,
             "ws_private" => Self::WsPrivate,
             _ => return None,
@@ -71,6 +73,7 @@ impl Reader {
             Self::Orders => "orders",
             Self::Positions => "positions",
             Self::Incentives => "incentives",
+            Self::Rfqs => "rfqs",
             Self::WsMarkets => "ws_markets",
             Self::WsPrivate => "ws_private",
         }
@@ -94,6 +97,7 @@ pub fn read(
         Reader::Orders => decode_orders(channel, account, &val),
         Reader::Positions => decode_positions(channel, account, &val),
         Reader::Incentives => decode_incentives(channel, &val),
+        Reader::Rfqs => decode_rfqs(channel, &val),
         Reader::WsMarkets => decode_ws_markets(channel, stream_id, &val),
         Reader::WsPrivate => decode_ws_private(channel, account, payload, &val),
     }
@@ -2034,124 +2038,7 @@ fn decode_ws_private(
             ("rfqExecuted", RfqAction::QuoteExecuted),
         ] {
             if let Some(obj) = rfq_ev.get(key) {
-                let inner = match obj
-                    .get("rfq")
-                    .or_else(|| obj.get("quote"))
-                    .filter(|v| v.is_object())
-                {
-                    Some(v) => v,
-                    None => obj,
-                };
-                let rfq_id = match inner
-                    .get("rfqId")
-                    .or_else(|| inner.get("id"))
-                    .or_else(|| obj.get("rfqId"))
-                    .and_then(Value::as_str)
-                {
-                    Some(s) => s.to_owned(),
-                    None => String::new(),
-                };
-                let mut slug = "";
-                if let Some(s) = inner
-                    .get("symbol")
-                    .or_else(|| inner.get("marketSlug"))
-                    .and_then(Value::as_str)
-                {
-                    slug = s;
-                }
-                let qty = match inner
-                    .get("qtyDecimal")
-                    .or_else(|| inner.get("quantity"))
-                    .filter(|v| !v.is_null())
-                {
-                    Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.qty", v)?),
-                    None => None,
-                };
-                let price = match inner
-                    .get("price")
-                    .and_then(|p| p.get("value"))
-                    .or_else(|| inner.get("price"))
-                    .filter(|v| !v.is_null())
-                {
-                    Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.price", v)?),
-                    None => None,
-                };
-                let target_cost = match inner
-                    .get("cashOrderQty")
-                    .or_else(|| inner.get("cashOrderQtyDecimal"))
-                    .filter(|v| !v.is_null())
-                {
-                    Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.cashOrderQty", v)?),
-                    None => None,
-                };
-                let mut legs = Vec::new();
-                if let Some(arr) = inner.get("comboLegs").and_then(Value::as_array) {
-                    for leg in arr {
-                        let Some(sym) = leg
-                            .get("symbol")
-                            .or_else(|| leg.get("marketSlug"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        else {
-                            continue;
-                        };
-                        let leg_side = match leg.get("side").and_then(Value::as_str) {
-                            Some("SIDE_BUY" | "ORDER_SIDE_BUY" | "BUY") => Some(Side::Buy),
-                            Some("SIDE_SELL" | "ORDER_SIDE_SELL" | "SELL") => Some(Side::Sell),
-                            None | Some("" | "SIDE_UNSPECIFIED" | "ORDER_SIDE_UNSPECIFIED") => None,
-                            Some(other) => {
-                                return Err(DecodeError::new(
-                                    ORIGIN,
-                                    channel,
-                                    format!("unexpected PMUS comboLeg side {other:?}"),
-                                ))
-                            }
-                        };
-                        legs.push(RfqLegSelection {
-                            event_id: None,
-                            market_id: sym.to_owned(),
-                            listing: Some(listing(sym)),
-                            side: leg_side,
-                            yes_settlement_value: None,
-                        });
-                    }
-                }
-                let native_ts = inner
-                    .get("updatedTime")
-                    .or_else(|| inner.get("createdTime"))
-                    .and_then(Value::as_str)
-                    .and_then(|s| parse_rfc3339(ORIGIN, s));
-                let quote_id = inner
-                    .get("quoteId")
-                    .or_else(|| obj.get("quoteId"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
-                let has_details = quote_id.is_some()
-                    || target_cost.is_some()
-                    || !legs.is_empty()
-                    || native_ts.is_some();
-                let details = if has_details {
-                    Some(Box::new(RfqDetails {
-                        quote_id,
-                        legs,
-                        target_cost,
-                        native_ts,
-                        ..RfqDetails::default()
-                    }))
-                } else {
-                    None
-                };
-                return Ok(vec![Event::RfqSignal {
-                    origin: ORIGIN.to_owned(),
-                    listing: listing(slug),
-                    rfq_id,
-                    action,
-                    side: None,
-                    qty,
-                    price,
-                    details,
-                }]);
+                return Ok(vec![rfq_signal(channel, obj, action)?]);
             }
         }
         return Ok(Vec::new());
@@ -2170,9 +2057,186 @@ fn decode_ws_private(
     ))
 }
 
+/// One RFQ as Polymarket US states it, in an RFQ event (`rfqEvent.<event>.rfq`, or the quote it
+/// carries) or in a page of `GET /v1/rfqs` (`v1RFQ`): its id, instrument, size, cash notional,
+/// combination legs and times, under the action the event or the RFQ's status states.
+fn rfq_signal(channel: &str, obj: &Value, action: RfqAction) -> Result<Event, DecodeError> {
+    let inner = match obj
+        .get("rfq")
+        .or_else(|| obj.get("quote"))
+        .filter(|v| v.is_object())
+    {
+        Some(v) => v,
+        None => obj,
+    };
+    let rfq_id = match inner
+        .get("rfqId")
+        .or_else(|| inner.get("id"))
+        .or_else(|| obj.get("rfqId"))
+        .and_then(Value::as_str)
+    {
+        Some(s) => s.to_owned(),
+        None => String::new(),
+    };
+    let mut slug = "";
+    if let Some(s) = inner
+        .get("symbol")
+        .or_else(|| inner.get("marketSlug"))
+        .and_then(Value::as_str)
+    {
+        slug = s;
+    }
+    let qty = match inner
+        .get("qtyDecimal")
+        .or_else(|| inner.get("quantity"))
+        .filter(|v| !v.is_null())
+    {
+        Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.qty", v)?),
+        None => None,
+    };
+    let price = match inner
+        .get("price")
+        .and_then(|p| p.get("value"))
+        .or_else(|| inner.get("price"))
+        .filter(|v| !v.is_null())
+    {
+        Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.price", v)?),
+        None => None,
+    };
+    let target_cost = match inner
+        .get("cashOrderQty")
+        .or_else(|| inner.get("cashOrderQtyDecimal"))
+        .filter(|v| !v.is_null())
+    {
+        Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.cashOrderQty", v)?),
+        None => None,
+    };
+    let mut legs = Vec::new();
+    if let Some(arr) = inner.get("comboLegs").and_then(Value::as_array) {
+        for leg in arr {
+            let Some(sym) = leg
+                .get("symbol")
+                .or_else(|| leg.get("marketSlug"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let leg_side = match leg.get("side").and_then(Value::as_str) {
+                Some("SIDE_BUY" | "ORDER_SIDE_BUY" | "BUY") => Some(Side::Buy),
+                Some("SIDE_SELL" | "ORDER_SIDE_SELL" | "SELL") => Some(Side::Sell),
+                None | Some("" | "SIDE_UNSPECIFIED" | "ORDER_SIDE_UNSPECIFIED") => None,
+                Some(other) => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        format!("unexpected PMUS comboLeg side {other:?}"),
+                    ))
+                }
+            };
+            legs.push(RfqLegSelection {
+                event_id: None,
+                market_id: sym.to_owned(),
+                listing: Some(listing(sym)),
+                side: leg_side,
+                yes_settlement_value: None,
+            });
+        }
+    }
+    let native_ts = inner
+        .get("updatedTime")
+        .or_else(|| inner.get("createdTime"))
+        .and_then(Value::as_str)
+        .and_then(|s| parse_rfc3339(ORIGIN, s));
+    let quote_id = inner
+        .get("quoteId")
+        .or_else(|| obj.get("quoteId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let has_details = quote_id.is_some()
+        || target_cost.is_some()
+        || !legs.is_empty()
+        || native_ts.is_some();
+    let details = if has_details {
+        Some(Box::new(RfqDetails {
+            quote_id,
+            legs,
+            target_cost,
+            native_ts,
+            ..RfqDetails::default()
+        }))
+    } else {
+        None
+    };
+    Ok(Event::RfqSignal {
+        origin: ORIGIN.to_owned(),
+        listing: listing(slug),
+        rfq_id,
+        action,
+        side: None,
+        qty,
+        price,
+        details,
+    })
+}
+
+/// A page of Polymarket US's list of RFQs (`GET /v1/rfqs`, `v1GetRFQsResponse`): each RFQ under
+/// the action its status states, RFQ_STATUS_OPEN as open and RFQ_STATUS_CLOSED as closed.
+fn decode_rfqs(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let rfqs = val
+        .get("rfqs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing rfqs array"))?;
+    let mut events = Vec::with_capacity(rfqs.len());
+    for rfq in rfqs {
+        let action = match rfq.get("status").and_then(Value::as_str) {
+            Some("RFQ_STATUS_OPEN") => RfqAction::Created,
+            Some("RFQ_STATUS_CLOSED") => RfqAction::Deleted,
+            other => {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    format!("unexpected PMUS RFQ status {other:?}"),
+                ))
+            }
+        };
+        events.push(rfq_signal(channel, rfq, action)?);
+    }
+    Ok(events)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page of GET /v1/rfqs (pmus_rfqs_openapi, v1GetRFQsResponse): each RFQ under the action
+    /// its status states, with its combination's legs.
+    #[test]
+    fn a_page_of_rfqs_states_each_open_rfq_with_its_legs_and_each_closed_one_closed() {
+        let page = br#"{"rfqs":[
+            {"id":"rfq_1","symbol":"caoc-combo-1","qtyDecimal":"10","status":"RFQ_STATUS_OPEN",
+             "createdTime":"2026-12-14T03:00:00Z","restRemainder":false,
+             "comboLegs":[{"symbol":"nfl-a","side":"SIDE_BUY"},{"symbol":"nfl-b","side":"SIDE_SELL"}]},
+            {"id":"rfq_2","symbol":"nfl-c","cashOrderQty":"25","status":"RFQ_STATUS_CLOSED"}
+        ],"cursor":""}"#;
+        let events = read(Reader::Rfqs, "rest/rfqs", "acct", 1, page).expect("page");
+        let [Event::RfqSignal { rfq_id, action, qty, details: Some(details), .. }, Event::RfqSignal { rfq_id: closed, action: closed_action, .. }] =
+            events.as_slice()
+        else {
+            panic!("two RFQ signals");
+        };
+        assert_eq!(rfq_id, "rfq_1");
+        assert!(matches!(action, RfqAction::Created));
+        assert!(qty.as_ref() == Some(&Q::from_u64(10)));
+        assert_eq!(details.legs.len(), 2);
+        assert!(matches!(details.legs[0].side, Some(Side::Buy)) && matches!(details.legs[1].side, Some(Side::Sell)));
+        assert_eq!(closed, "rfq_2");
+        assert!(matches!(closed_action, RfqAction::Deleted));
+        // A status the list does not define is refused, never read as open.
+        let odd = br#"{"rfqs":[{"id":"rfq_3","symbol":"x","status":"RFQ_STATUS_PAUSED"}]}"#;
+        assert!(read(Reader::Rfqs, "rest/rfqs", "acct", 1, odd).is_err());
+    }
     use exact::num::{PosMag, Sign};
 
     /// Read a standalone payload as the checked-in declarations bind its channel.

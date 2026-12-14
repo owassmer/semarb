@@ -929,7 +929,8 @@
           "file": "sources/bc790e3162b8c29ab730aa688764f49991d0e0bdefc707d7adaf42b2e81e4a16.xml",
           "from": "package=\"kalshi.predictions.sbe\"",
           "through": "Predictions WebSocket output for kalshi.predictions.sbe.v1."
-        }
+        },
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "operationId: GetRFQs", "through": "description: 'Filter RFQs by status: open or closed'"}
       ],
       "why": "Complete declarative Kalshi REST pagination (open/closed/settled/multivariate events, series, incentives, RFQs, limits, balances, positions, orders, order groups, subaccounts, historical cutoffs/fills/orders/positions, cash streams) and dual-host diff-chunked WebSocket v2 feeds.",
       "scope": {
@@ -1430,6 +1431,18 @@
             "phase_offset": 2,
             "extract_governing_urls": true,
             "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/rfqs",
+            "path": "/trade-api/v2/communications/rfqs?status=open",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "history_backfill",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_genesis": false },
+            "every_n_cycles": 60,
+            "phase_offset": 3,
+            "states_whole_set": "open rfq"
           }
         ],
         "ws_streams": [

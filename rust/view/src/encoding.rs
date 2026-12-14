@@ -1125,7 +1125,7 @@ choice!(OrderTransport {
     1 => TwsProto,
 });
 record!(OrderEndpointRule { method, path, is_cancel, allowed_query_keys });
-record!(RestEndpointSpec { channel, path, key_query, host_kind, require_auth, auth_only, priority, pagination, every_n_cycles, phase_offset, accept_statuses, extract_governing_urls, extract_symbols, extract_wallet_uuids, live_rate_limit_path, live_rate_limit_divisor, dedup_unchanged, dedicated_quota });
+record!(RestEndpointSpec { channel, path, key_query, host_kind, require_auth, auth_only, priority, pagination, every_n_cycles, phase_offset, accept_statuses, extract_governing_urls, extract_symbols, extract_wallet_uuids, live_rate_limit_path, live_rate_limit_divisor, dedup_unchanged, dedicated_quota, states_whole_set });
 record!(WsStreamSpec { channel, default_hosts, server_override_key, path, subprotocol, auth_mode, shards, chunk_size, max_symbols_per_connection, max_subs_per_connection, grammar, global_channels, authed_channels, uses_discovered_symbols, wait_for_symbols });
 record!(BrokerageSessionSpec { channel, max_depth_subs, max_top_subs, market_data_type, account_summary_tags, execution_lookback_days, refresh_interval_secs, discovery_queries });
 record!(GoverningRootSpec { name, kind, every_n_cycles, min_interval_ms });
