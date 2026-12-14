@@ -994,6 +994,18 @@ impl<'f> Statement<'f> {
         self.params.iter().any(|param| param.quantity == quantity)
     }
 
+    /// Name the record's subject within the record holding it: what the holder names there,
+    /// then the record's own name. A record whose holder names nothing there is refused.
+    pub fn within(&mut self, holder: Option<Value<'_>>) -> Result<(), DecodeError> {
+        let Some(holder) = holder.and_then(stated_text) else {
+            return Err(self.refused("is held by a record that does not name it".into()));
+        };
+        if let Some((_, subject)) = &mut self.subject {
+            *subject = format!("{holder}/{subject}");
+        }
+        Ok(())
+    }
+
     fn push(&mut self, name: &str, value: ParamValue, at: Value<'_>) {
         self.params.push(Param { quantity: term(name), value });
         self.spans.push(vec![at.span()]);

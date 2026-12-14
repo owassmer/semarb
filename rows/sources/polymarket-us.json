@@ -61,6 +61,39 @@
       },
       "fields": []
     },
+    "incentive_market": {
+      "declares": "agreement",
+      "subject": {"at": "$.marketSlug", "registry": "polymarket-us market"},
+      "provenance": [
+        {"doc_key": "pmus_get_incentive_programs", "sha256": "983227ba012d28b86250ec04cbd69b9eda8ae0152f606ba9bcc1c6ed366c17ba", "file": "sources/983227ba012d28b86250ec04cbd69b9eda8ae0152f606ba9bcc1c6ed366c17ba.md", "from": "    v1IncentiveProgram:", "through": "description: IncentiveProgram groups incentive time periods for a single market."}
+      ],
+      "fields": [
+        {"at": "$.instrumentState", "states": "instrument_state", "as": {"quantity": "polymarket-us instrument state"}}
+      ],
+      "withheld": [
+        "$.timePeriods", "$.category", "$.subcategory", "$.eventStartTime", "$.instrumentProduct"
+      ]
+    },
+    "incentive_period": {
+      "declares": "agreement",
+      "subject": {"at": "$.programId", "registry": "polymarket-us incentive period"},
+      "provenance": [
+        {"doc_key": "pmus_get_incentive_programs", "sha256": "983227ba012d28b86250ec04cbd69b9eda8ae0152f606ba9bcc1c6ed366c17ba", "file": "sources/983227ba012d28b86250ec04cbd69b9eda8ae0152f606ba9bcc1c6ed366c17ba.md", "from": "    v1TimePeriod:", "through": "description: TimePeriod describes a specific incentive program within a time window."}
+      ],
+      "fields": [
+        {"at": "$.programType", "states": "program_type", "as": {"quantity": "polymarket-us incentive program type"}},
+        {"at": "$.period", "states": "period", "as": {"quantity": "polymarket-us incentive period type"}},
+        {"at": "$.status", "states": "status", "as": {"quantity": "polymarket-us incentive status"}},
+        {"at": "$.start", "states": "start", "as": "rfc3339"},
+        {"at": "$.end", "states": "end", "as": "rfc3339"},
+        {"at": "$.createdAt", "states": "created", "as": "rfc3339"},
+        {"at": "$.rewardPool", "states": "reward_pool_usd", "as": "decimal"},
+        {"at": "$.discountFactor", "states": "discount_factor", "as": "decimal"},
+        {"at": "$.targetSize", "states": "target_size", "as": "decimal"},
+        {"at": "$.maxSpread", "states": "max_spread", "as": "decimal"},
+        {"at": "$.minTakerNotional", "states": "min_taker_notional", "as": "decimal"}
+      ]
+    },
     "balance_change": {
       "declares": "balance",
       "provenance": [
@@ -79,6 +112,14 @@
     }
   },
   "messages": {
+    "polymarket-us.incentives": {
+      "provenance": [
+        {"doc_key": "pmus_get_incentive_programs", "sha256": "983227ba012d28b86250ec04cbd69b9eda8ae0152f606ba9bcc1c6ed366c17ba", "file": "sources/983227ba012d28b86250ec04cbd69b9eda8ae0152f606ba9bcc1c6ed366c17ba.md", "from": "    v1ListIncentivesResponse:", "through": "description: Pagination token for next page. Empty if no more results"}
+      ],
+      "places": [
+        {"each": "$.programs[*]", "record": "incentive_market", "holds": [{"each": "$.timePeriods[*]", "record": "incentive_period", "within": "$.marketSlug", "inherits": [{"at": "$.marketSlug", "states": "market", "as": {"agreement": "polymarket-us market"}}]}]}
+      ]
+    },
     "polymarket-us.balances": {
       "provenance": [
         {"doc_key": "pmus_portfolio_overview", "sha256": "57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138", "file": "sources/57d60cb36c51139f35f25f49c96719003debfe10998617a3b653452ec002d138.md", "from": "## Account Balances", "through": "            - marginRequirement"},

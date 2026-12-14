@@ -499,6 +499,28 @@
       ],
       "fields": []
     },
+    "incentive_program": {
+      "declares": "agreement",
+      "subject": {"at": "$.id", "registry": "kalshi incentive program"},
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    IncentiveProgram:", "through": "description: Maximum reward per account in centi-cents (optional)"}
+      ],
+      "fields": [
+        {"at": "$.market_ticker", "states": "market", "as": {"agreement": "kalshi market"}},
+        {"at": "$.event_ticker", "states": "event", "as": {"agreement": "kalshi event"}},
+        {"at": "$.series_ticker", "states": "series", "as": {"agreement": "kalshi series"}},
+        {"at": "$.market_id", "states": "market_id", "as": {"quantity": "kalshi market id"}},
+        {"at": "$.incentive_type", "states": "incentive_type", "as": {"quantity": "kalshi incentive_type"}},
+        {"at": "$.incentive_description", "states": "incentive_description", "as": {"quantity": "kalshi incentive_description"}},
+        {"at": "$.start_date", "states": "start", "as": "rfc3339"},
+        {"at": "$.end_date", "states": "end", "as": "rfc3339"},
+        {"at": "$.period_reward", "states": "period_reward_centicents", "as": "decimal"},
+        {"at": "$.max_reward_per_account", "states": "max_reward_per_account_centicents", "as": "decimal"},
+        {"at": "$.paid_out", "states": "paid_out", "as": "flag"},
+        {"at": "$.discount_factor_bps", "states": "discount_factor_bps", "as": "decimal"},
+        {"at": "$.target_size_fp", "states": "target_size", "as": "decimal"}
+      ]
+    },
     "credit": {
       "declares": "cash_transfer",
       "when": [
@@ -619,6 +641,14 @@
       ],
       "places": [
         {"each": "$", "record": "exchange_transfer_reply"}
+      ]
+    },
+    "kalshi.incentives": {
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    GetIncentiveProgramsResponse:", "through": "$ref: '#/components/schemas/IncentiveProgram'"}
+      ],
+      "places": [
+        {"each": "$.incentive_programs[*]", "record": "incentive_program"}
       ]
     },
     "kalshi.credit_history": {

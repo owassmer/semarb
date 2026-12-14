@@ -14,7 +14,7 @@
 //!   domain events.
 
 use exact::name::{Agreement, Party, Quantity, Scoped, Source};
-use exact::num::{PosMag, Sign, Q};
+use exact::num::Q;
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use exact::text::Text;
 use serde_json::Value;
@@ -47,7 +47,6 @@ pub enum Reader {
     /// Current positions: a mark on the live inventory.
     Positions,
     HistoricalCutoff,
-    Incentives,
     IncentiveSchedules,
     DlpPrograms,
     MveCollections,
@@ -79,7 +78,6 @@ impl Reader {
             "orders" => Self::Orders,
             "positions" => Self::Positions,
             "historical_cutoff" => Self::HistoricalCutoff,
-            "incentives" => Self::Incentives,
             "incentive_schedules" => Self::IncentiveSchedules,
             "dlp_programs" => Self::DlpPrograms,
             "mve_collections" => Self::MveCollections,
@@ -109,7 +107,6 @@ impl Reader {
             Self::Orders => "orders",
             Self::Positions => "positions",
             Self::HistoricalCutoff => "historical_cutoff",
-            Self::Incentives => "incentives",
             Self::IncentiveSchedules => "incentive_schedules",
             Self::DlpPrograms => "dlp_programs",
             Self::MveCollections => "mve_collections",
@@ -173,7 +170,6 @@ pub(crate) fn read(
         Reader::Orders => decode_orders(channel, account, &val, payload),
         Reader::Positions => decode_positions(channel, account, &val),
         Reader::HistoricalCutoff => decode_historical_cutoff(channel, &val),
-        Reader::Incentives => decode_incentives(channel, &val),
         Reader::IncentiveSchedules => decode_incentive_schedules(channel, &val),
         Reader::DlpPrograms => decode_dlp_programs(channel, &val),
         Reader::MveCollections => decode_mve_collections(channel, &val),
@@ -1111,73 +1107,6 @@ fn decode_historical_cutoff(channel: &str, val: &Value) -> Result<Vec<Event>, De
         agreement: Agreement::of(Scoped::of(b"kalshi exchange", b"historical_cutoff")),
         params,
     }])
-}
-
-fn decode_incentives(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
-    let Some(progs) = val.get("incentive_programs").and_then(Value::as_array) else {
-        return Err(DecodeError::new(
-            ORIGIN,
-            channel,
-            "missing incentive_programs array",
-        ));
-    };
-    let ten_k = PosMag::from_u64(10_000).expect("10_000 != 0");
-    let mut events = Vec::new();
-    for prog in progs {
-        let Some(ticker) = prog.get("market_ticker").and_then(Value::as_str) else {
-            continue;
-        };
-        let mut params = Vec::new();
-        if let Some(rew_v) = prog.get("period_reward").filter(|v| !v.is_null()) {
-            let raw = parse_q_value(ORIGIN, channel, "period_reward", rew_v)?;
-            let usd = raw.over(Sign::Pos, &exact::num::PosQ::whole(ten_k.clone()));
-            params.push(term_param(
-                b"incentive_period_reward_usd",
-                ParamValue::Scalar { value: usd },
-            ));
-        }
-        if let Some(ts_v) = prog
-            .get("target_size_fp")
-            .or_else(|| prog.get("target_size"))
-            .filter(|v| !v.is_null())
-        {
-            let q = parse_q_value(ORIGIN, channel, "target_size_fp", ts_v)?;
-            params.push(term_param(
-                b"incentive_target_size",
-                ParamValue::Scalar { value: q },
-            ));
-        }
-        if let Some(bps_v) = prog.get("discount_factor_bps").filter(|v| !v.is_null()) {
-            let q = parse_q_value(ORIGIN, channel, "discount_factor_bps", bps_v)?;
-            params.push(term_param(
-                b"incentive_discount_factor_bps",
-                ParamValue::Scalar { value: q },
-            ));
-        }
-        if let Some(s) = prog.get("start_date").and_then(Value::as_str) {
-            if let Some(inst) = parse_rfc3339("kalshi", s) {
-                params.push(term_param(
-                    b"incentive_start",
-                    ParamValue::Instant { value: inst },
-                ));
-            }
-        }
-        if let Some(s) = prog.get("end_date").and_then(Value::as_str) {
-            if let Some(inst) = parse_rfc3339("kalshi", s) {
-                params.push(term_param(
-                    b"incentive_end",
-                    ParamValue::Instant { value: inst },
-                ));
-            }
-        }
-        if !params.is_empty() {
-            events.push(Event::AgreementTerms {
-                agreement: listing(ticker),
-                params,
-            });
-        }
-    }
-    Ok(events)
 }
 
 fn decode_rfqs(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {

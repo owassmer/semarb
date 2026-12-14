@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 404,
-  "total_bytes": 34119606,
+  "document_count": 407,
+  "total_bytes": 34287700,
   "documents": [
     {
       "doc_key": "forecastex_cfbtc",
@@ -7595,6 +7595,42 @@
       "http_or_ftp_status": 200,
       "content_type": "application/json",
       "bytes": 3780755
+    },
+    {
+      "doc_key": "kalshi_liquidity_incentive_program",
+      "sha256": "ff06b1dbe91e1bfb434e81cf60fae757de58ae6c4a91056a354596c33b7306a5",
+      "file": "ff06b1dbe91e1bfb434e81cf60fae757de58ae6c4a91056a354596c33b7306a5.html",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://help.kalshi.com/incentive-programs/liquidity-incentive-program",
+      "fetched_utc": "2026-12-14T16:07:21+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html; charset=utf-8",
+      "bytes": 149231
+    },
+    {
+      "doc_key": "pmus_liquidity_incentive_program",
+      "sha256": "bce4bd22e209e4600df92ecbe46071025b76fa35e6fd2a7cef8ac948122a50ad",
+      "file": "bce4bd22e209e4600df92ecbe46071025b76fa35e6fd2a7cef8ac948122a50ad.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US",
+      "url": "https://docs.polymarket.us/incentives/liquidity.md",
+      "fetched_utc": "2026-12-14T16:07:21+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 9303
+    },
+    {
+      "doc_key": "pmus_get_incentive_programs",
+      "sha256": "983227ba012d28b86250ec04cbd69b9eda8ae0152f606ba9bcc1c6ed366c17ba",
+      "file": "983227ba012d28b86250ec04cbd69b9eda8ae0152f606ba9bcc1c6ed366c17ba.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US",
+      "url": "https://docs.polymarket.us/api-reference/incentives/get-incentive-programs.md",
+      "fetched_utc": "2026-12-14T16:07:21+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 9560
     }
   ]
 }

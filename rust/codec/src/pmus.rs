@@ -43,7 +43,6 @@ pub enum Reader {
     Book,
     Orders,
     Positions,
-    Incentives,
     Rfqs,
     WsMarkets,
     WsPrivate,
@@ -57,7 +56,6 @@ impl Reader {
             "book" => Self::Book,
             "orders" => Self::Orders,
             "positions" => Self::Positions,
-            "incentives" => Self::Incentives,
             "rfqs" => Self::Rfqs,
             "ws_markets" => Self::WsMarkets,
             "ws_private" => Self::WsPrivate,
@@ -72,7 +70,6 @@ impl Reader {
             Self::Book => "book",
             Self::Orders => "orders",
             Self::Positions => "positions",
-            Self::Incentives => "incentives",
             Self::Rfqs => "rfqs",
             Self::WsMarkets => "ws_markets",
             Self::WsPrivate => "ws_private",
@@ -96,7 +93,6 @@ pub fn read(
         Reader::Book => decode_rest_book(channel, stream_id, &val),
         Reader::Orders => decode_orders(channel, account, &val),
         Reader::Positions => decode_positions(channel, account, &val),
-        Reader::Incentives => decode_incentives(channel, &val),
         Reader::Rfqs => decode_rfqs(channel, &val),
         Reader::WsMarkets => decode_ws_markets(channel, stream_id, &val),
         Reader::WsPrivate => decode_ws_private(channel, account, stream_id, payload, &val),
@@ -1639,68 +1635,6 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
         channel,
         "missing positions object or array",
     ))
-}
-
-fn decode_incentives(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
-    let Some(progs) = val.get("programs").and_then(Value::as_array) else {
-        return Err(DecodeError::new(ORIGIN, channel, "missing programs array"));
-    };
-    let mut events = Vec::new();
-    for prog in progs {
-        let Some(slug) = prog.get("marketSlug").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(periods) = prog.get("timePeriods").and_then(Value::as_array) else {
-            continue;
-        };
-        let mut active_pool = Q::zero();
-        let mut target_size: Option<Q> = None;
-        let mut max_spread: Option<Q> = None;
-        let mut any_active = false;
-        for tp in periods {
-            if tp.get("status").and_then(Value::as_str) != Some("active") {
-                continue;
-            }
-            any_active = true;
-            if let Some(rp) = tp.get("rewardPool").filter(|v| !v.is_null()) {
-                let q = parse_q_value(ORIGIN, channel, "rewardPool", rp)?;
-                active_pool = active_pool.add(&q);
-            }
-            if target_size.is_none() {
-                if let Some(ts) = tp.get("targetSize").filter(|v| !v.is_null()) {
-                    target_size = Some(parse_q_value(ORIGIN, channel, "targetSize", ts)?);
-                }
-            }
-            if max_spread.is_none() {
-                if let Some(ms) = tp.get("maxSpread").filter(|v| !v.is_null()) {
-                    max_spread = Some(parse_q_value(ORIGIN, channel, "maxSpread", ms)?);
-                }
-            }
-        }
-        if any_active {
-            let mut params = vec![Param {
-                quantity: Quantity::of(Scoped::of(b"term", b"incentive_reward_pool_usd")),
-                value: ParamValue::Scalar { value: active_pool },
-            }];
-            if let Some(ts) = target_size {
-                params.push(Param {
-                    quantity: Quantity::of(Scoped::of(b"term", b"incentive_target_size")),
-                    value: ParamValue::Scalar { value: ts },
-                });
-            }
-            if let Some(ms) = max_spread {
-                params.push(Param {
-                    quantity: Quantity::of(Scoped::of(b"term", b"incentive_max_spread")),
-                    value: ParamValue::Scalar { value: ms },
-                });
-            }
-            events.push(Event::AgreementTerms {
-                agreement: listing(slug),
-                params,
-            });
-        }
-    }
-    Ok(events)
 }
 
 /// Public-only market socket. Even a marketData envelope can carry a

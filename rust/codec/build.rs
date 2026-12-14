@@ -1352,6 +1352,9 @@ struct Place {
     each: Vec<Step>,
     record: String,
     inherits: Vec<(String, Field)>,
+    /// The member of the holding record that this record's subject is named within, where the
+    /// venue names it only among that holder's records.
+    within: Option<String>,
     holds: Vec<Place>,
     /// The dispatch tokens of the frames this place holds records in, where its message tells
     /// its frames apart; every frame where it does not.
@@ -1361,7 +1364,7 @@ struct Place {
 fn place(stated: &Value, nested: bool) -> Result<Place, String> {
     let map = stated.as_object().ok_or("a place is not an object")?;
     for key in map.keys() {
-        if !matches!(key.as_str(), "each" | "record" | "holds" | "inherits" | "on") {
+        if !matches!(key.as_str(), "each" | "record" | "holds" | "inherits" | "within" | "on") {
             return Err(format!("a place states an unknown member {key:?}"));
         }
     }
@@ -1389,6 +1392,19 @@ fn place(stated: &Value, nested: bool) -> Result<Place, String> {
             inherits.push((member.clone(), field));
         }
     }
+    let within = match map.get("within") {
+        None => None,
+        Some(stated) => {
+            if !nested {
+                return Err("only a record held in another is named within it".into());
+            }
+            let at = path(stated.as_str().ok_or("within is a path")?)?;
+            let [Step::Member(member)] = at.as_slice() else {
+                return Err("within is one named member of the holding record".into());
+            };
+            Some(member.clone())
+        }
+    };
     let mut holds = Vec::new();
     if let Some(stated) = map.get("holds") {
         for stated in stated.as_array().ok_or("holds is not a list")? {
@@ -1404,7 +1420,7 @@ fn place(stated: &Value, nested: bool) -> Result<Place, String> {
             on.push(token.as_str().ok_or("a dispatch token is text")?.to_owned());
         }
     }
-    Ok(Place { each, record, inherits, holds, on })
+    Ok(Place { each, record, inherits, within, holds, on })
 }
 
 /// The walk from `from` to each record of one place, and the read of each.
@@ -1487,8 +1503,14 @@ fn write_place(
         let _ = writeln!(out, "{}found = true;", "    ".repeat(level));
     }
     let pad = "    ".repeat(level);
-    let binding = if stated.inherits.is_empty() { "st" } else { "mut st" };
+    let binding = if stated.inherits.is_empty() && stated.within.is_none() { "st" } else { "mut st" };
     let _ = writeln!(out, "{pad}let {binding} = {}(frame, {var})?;", record.function);
+    if let Some(member) = &stated.within {
+        if record.subject.is_none() {
+            return Err(format!("record {:?} names no subject to be within another", stated.record));
+        }
+        let _ = writeln!(out, "{pad}st.within({from}.member({}))?;", lit(member));
+    }
     for (member, field) in &stated.inherits {
         let states = field.states.as_deref().ok_or("an inherited field states no name")?;
         // What the holding record states holds for each record it holds, where that record
