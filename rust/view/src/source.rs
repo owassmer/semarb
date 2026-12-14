@@ -190,8 +190,25 @@ impl OrderFeeApplication {
 
     /// Numerical comparison under this declaration's explicit scope. Callers must display
     /// `unresolved_scope` with this result; only `check()` can discharge the fee application.
+    /// The declaration states that this order's fills accumulate per price level before
+    /// rounding (an order of the side the declaration names), not the literal per-fill cap.
+    pub fn accumulates_per_price_level(&self) -> bool {
+        self.empirical_buy_per_price_level && self.buy
+    }
+
     pub fn check_amount(&self) -> exact::certificate::Verdict<Q> {
-        exact::conservation::check_cumulative_fee_posting(&self.posting, &self.prefix, &self.term)
+        // The declaration's fold, as it states it: an order whose fills the venue is stated to
+        // accumulate per price level (buys, where the declaration says so) is checked that way,
+        // every other order by the literal per-fill cap.
+        if self.accumulates_per_price_level() {
+            exact::conservation::check_cumulative_fee_posting_per_price(
+                &self.posting,
+                &self.prefix,
+                &self.term,
+            )
+        } else {
+            exact::conservation::check_cumulative_fee_posting(&self.posting, &self.prefix, &self.term)
+        }
     }
 }
 

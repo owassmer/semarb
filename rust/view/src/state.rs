@@ -4984,15 +4984,15 @@ impl View {
                 {
                     application.check()
                 }
-                // An order the desk did not send, whose record leaves a condition of the
-                // published fee terms unstated (PMUS states no entry channel, and its app and API
-                // coefficients differ): no published term can be applied to it, and the venue's
-                // statement of the fee it charged is the posting. Its cash counts as stated; its
-                // term check stays conditional (`unresolved_scope`), never passed. An order the
-                // desk sent is always held to its terms.
-                Ok(_) => Verdict::Established {
-                    checked: amount.clone(),
-                },
+                // An order the desk did not send, whose record leaves a condition of the fee
+                // terms unstated (PMUS states no entry channel): the venue's statement of the fee
+                // it took decides which declared schedule applied. Where the declared schedule
+                // explains it exactly, that schedule applied and the check passes with it as the
+                // witness; where it does not, the charge and the published terms disagree, and
+                // that is refused with the computed fee as the witness. The cash is the stated
+                // fee either way. An order the desk sent is held to its terms with the condition
+                // resolved (`check`).
+                Ok(application) => application.check_amount(),
                 Err(reason) => Verdict::Rejected { reason },
             };
         }

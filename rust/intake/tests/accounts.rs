@@ -254,7 +254,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
             &application.term.rate,
             application.term.rounding,
             &application.term.quantum,
-            false,
+            application.accumulates_per_price_level(),
             &application
                 .prefix
                 .iter()
@@ -301,10 +301,14 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
             }
         }
     }
+    // Under the declaration's own fold (buys accumulate per price level, sells take the literal
+    // per-fill cap) the API schedule explains every one of the 244 charges exactly. Under the
+    // literal cap alone it explained 241, and the three buys E3HJ6Z3G15P9, E3KDFGY015P1 and
+    // E3Q9FS8015P6 differed by exactly one cent each.
     assert_eq!(orders.len(), 203);
-    assert_eq!((matched_fees, refuted_orders.len()), (241, 3));
+    assert_eq!((matched_fees, refuted_orders.len()), (244, 0));
     assert!(actual_fees == q(3_117, 100));
-    assert!(published_fees == q(3_114, 100));
+    assert!(published_fees == q(3_117, 100));
     let control = multi_fill_control.expect("a positive matching native multi-fill order");
     assert_order_fee_binding_controls(fold.view(), &usd, &control);
     // All 244 have identified native causes and complete execution prefixes. The API schedule

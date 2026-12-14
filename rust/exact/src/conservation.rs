@@ -675,6 +675,74 @@ pub fn check_cumulative_fee_posting(
     }
 }
 
+/// The same check where the declaration states the venue's observed accumulation for this order:
+/// fills of the order at one price accumulate their raw fee before rounding, under the same
+/// order-wide cap (PMUS buys, `empirical_buy_per_price_level`). Every other step is the literal
+/// check's.
+pub fn check_cumulative_fee_posting_per_price(
+    posting: &TermPosting,
+    prefix: &[OrderFeeOccurrence],
+    term: &CumulativeFeeTerm,
+) -> Verdict<Q> {
+    if posting.term_id != term.id || prefix.is_empty() {
+        return Verdict::Rejected {
+            reason: RejectReason::PostingTermMissing,
+        };
+    }
+    let last = prefix.len() - 1;
+    if posting.occurrence_id != prefix[last].id || !eq_q(&posting.amount, &prefix[last].amount) {
+        return Verdict::Rejected {
+            reason: RejectReason::AccountConflict,
+        };
+    }
+    let fills = match check_order_fee_prefix(prefix) {
+        Verdict::Established { checked } => checked,
+        Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => {
+            return Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            }
+        }
+    };
+    let fees = match eval_cumulative_cap_order_fees(
+        &term.rate,
+        term.rounding,
+        &term.quantum,
+        true,
+        &fills,
+        &term.full_payout,
+    ) {
+        Opt::Some { value } => value,
+        Opt::None => {
+            return Verdict::Rejected {
+                reason: RejectReason::InvalidFeeSchedule,
+            }
+        }
+    };
+    if fees.len() != prefix.len() {
+        return Verdict::Rejected {
+            reason: RejectReason::DimensionMismatch,
+        };
+    }
+    let evaluated = fees[last].neg();
+    let residual = posting.amount.sub(&evaluated);
+    if residual.is_zero() {
+        Verdict::Established { checked: evaluated }
+    } else {
+        Verdict::Refuted {
+            kind: WitnessKind::PostingTermMismatch,
+            loc: WitnessLoc::Index { index: last },
+            violation: residual.abs(),
+        }
+    }
+}
+
 fn price_independent(expression: &ScalarExpr<usize>, price_input: usize) -> bool {
     match expression {
         ScalarExpr::Const { value: _ } => true,
