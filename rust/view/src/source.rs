@@ -1026,8 +1026,8 @@ impl crate::View {
         (candidates.len() == 1).then(|| candidates[0].1)
     }
 
-    /// Every cited digest and quoted passage must have retained bytes. A source identifier or
-    /// a digest-only observation does not establish what the publisher said.
+    /// Every cited version must have retained bytes. A source identifier or a digest-only
+    /// observation does not establish what the publisher said.
     pub fn retained_governing_source(
         &self,
         declaration: &crate::VenueTermRecord,
@@ -1040,6 +1040,13 @@ impl crate::View {
     /// Retain every source needed by a compound term, including secondary citations. The
     /// single-source accessor remains convenient for scalar laws; fee applications pin all of
     /// their governing documents alongside all of their native execution records.
+    ///
+    /// What the view holds is that the publisher's bytes are retained under each cited version:
+    /// a revision of the cited source whose digest is the cited one, with its body on the tape or
+    /// in the tape's blob store. That holds for any body, a PDF or a workbook as much as text.
+    /// Whether the quoted passage is in that version is not the view's to judge, since it reads no
+    /// document's text layer: reading's control locates every declared citation through
+    /// `SourceText` (reading/tests/citations_locate.rs).
     pub fn retained_governing_sources(
         &self,
         declaration: &crate::VenueTermRecord,
@@ -1053,33 +1060,22 @@ impl crate::View {
             if source.id().registry().is_empty() || source.id().code().is_empty() {
                 return None;
             }
+            // A citation that quotes nothing cites no passage.
+            if citation.from.is_empty() || citation.through.is_empty() {
+                return None;
+            }
             // A historical posting can cite an earlier revision of its named publisher
             // document. Identical bytes under an unrelated source never supply that identity.
             let version = self
                 .source_lineage(source)?
                 .revisions
                 .iter()
-                .find_map(|revision| {
-                    if revision.version != citation.version {
-                        return None;
-                    }
-                    let body = revision.body.as_ref()?;
-                    // Literal citation anchors are byte identities, not semantic phrase rules.
-                    if citation.from.is_empty() || citation.through.is_empty() {
-                        return None;
-                    }
-                    let bytes = body.bytes();
-                    if std::str::from_utf8(bytes).is_err() {
-                        return None;
-                    }
-                    let start = bytes
-                        .windows(citation.from.len())
-                        .position(|w| w == citation.from.as_bytes())?;
-                    bytes[start..]
-                        .windows(citation.through.len())
-                        .position(|w| w == citation.through.as_bytes())?;
-                    Some(revision.version.clone())
-                })?;
+                .find(|revision| {
+                    revision.version == citation.version
+                        && (revision.body.is_some() || revision.body_stored)
+                })?
+                .version
+                .clone();
             if !sources.contains(&version) {
                 sources.push(version);
             }

@@ -179,6 +179,64 @@ fn posting_law_requires_its_named_document_and_can_retain_a_historical_revision(
             .is_some_and(|found| found == version),
         "an explicitly cited historical rule remains available for historical postings"
     );
-    declaration.provenance[0].from = "passage absent from the actual source".to_owned();
+    // The view holds retention by version. Whether a quoted passage is in the version is held by
+    // reading's control over every declared citation, where the text layer exists.
+    declaration.provenance[0].version.digest = exact::schema::Digest::from_bytes(&[7; 32])
+        .expect("a digest no revision has");
     assert!(view.retained_governing_source(&declaration).is_none());
+}
+
+/// A term that cites a PDF is retained once the publisher's PDF is served under the cited source:
+/// the view holds retention by version, for any body. Before, its rule scanned the body for the
+/// quoted anchors as UTF-8 bytes, which no PDF could pass, so IBKR's ForecastEx terms and Kalshi's
+/// fee terms were never retained.
+#[test]
+fn a_term_citing_a_pdf_is_retained_by_its_cited_version() {
+    use view::RetainedSourceDocument;
+
+    let stamp = Stamp {
+        wall_ns: 1,
+        monotonic_ns: 1,
+    };
+    for (rows, id) in [
+        (
+            include_bytes!("../../../rows/sources/ibkr.json").as_slice(),
+            "ibkr.forecastex_price_tick",
+        ),
+        (
+            include_bytes!("../../../rows/sources/kalshi.json").as_slice(),
+            "kalshi.taker_fee_quadratic",
+        ),
+    ] {
+        let declaration = codec::terms::decode_venue_terms(rows)
+            .expect("declarations")
+            .into_iter()
+            .find_map(|event| {
+                if let Event::VenueTermDeclared(term) = event {
+                    if term.id == id {
+                        return Some(term);
+                    }
+                }
+                None
+            })
+            .expect("the declared term");
+        let mut view = View::new();
+        assert!(view.retained_governing_source(&declaration).is_none());
+        let mut cited_a_pdf = false;
+        for (cut, citation) in (1u64..).zip(&declaration.provenance) {
+            cited_a_pdf |= citation.file.rsplit('.').next() == Some("pdf");
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../rows/evidence")
+                .join(&citation.file);
+            let served = RetainedSourceDocument::from_bytes(
+                citation.version.source.clone(),
+                std::fs::read(path).expect("the cited document"),
+            );
+            assert!(served.version() == &citation.version, "{id}: the cited bytes");
+            view.apply(cut, stamp, &served.into_event());
+        }
+        assert!(cited_a_pdf, "{id} cites a PDF");
+        let retained = view.retained_governing_sources(&declaration).expect("retained");
+        assert!(declaration.provenance.iter().all(|c| retained.contains(&c.version)), "{id}");
+    }
 }
