@@ -17,6 +17,7 @@ pub use law::{CashFigure, CashLaw, CheckedPosting};
 pub use position_law::{PositionFigure, PositionLaw};
 pub use pool::{PoolCause, Unexplained};
 mod recovery;
+mod retire;
 mod stored;
 pub use recovery::{held_order_client_key, CapitalRelease, ClaimCash, Resting};
 use recovery::Held;
@@ -1505,6 +1506,8 @@ pub struct View {
     history_revisions: BTreeMap<(String, String, String), BTreeMap<String, Vec<SourceVersion>>>,
     /// The cut at which a record last added to or changed each account ([`Self::account_changed_at`]).
     account_changes: BTreeMap<(String, String), u64>,
+    /// Ended listings leave the state, except those our records name ([`retire`]).
+    retirement: retire::Retirement,
 }
 
 fn upsert_params(target: &mut Vec<Param>, incoming: &[Param]) {
@@ -1614,6 +1617,9 @@ impl View {
         key: ReserveKey,
         reservation: crate::liquidity::RecordedLiquidityReservation,
     ) -> Result<(), crate::liquidity::LiquidityReservationConflict> {
+        for route in &reservation.uses {
+            self.pin(&route.native.listing);
+        }
         if self.liquidity_reservation_conflicts.contains(&key) {
             return Err(crate::liquidity::LiquidityReservationConflict { key });
         }
@@ -1729,12 +1735,18 @@ impl View {
     /// market's ([`crate::Folded::apply_delivery`] sends each to its side).
     pub(crate) fn apply_ledger(&mut self, cut: u64, stamp: Stamp, event: &Event) {
         self.advance_clock(cut, stamp);
-        let held_before = self.records_held(event);
-        let mut reconciled = Vec::new();
-        let rec_mag = Mag::from_u64(cut);
+        self.retire_ended(cut);
+        // Recorded for a retired listing too, so a crawl restating it is told apart from news.
         if let Some((entity, digest)) = event.declares() {
             self.declared.insert(entity, digest);
         }
+        if self.restates_retired(event) {
+            return;
+        }
+        self.note_retirement(cut, event);
+        let held_before = self.records_held(event);
+        let mut reconciled = Vec::new();
+        let rec_mag = Mag::from_u64(cut);
 
         match event {
             Event::ListingDeclared {
@@ -3340,6 +3352,9 @@ impl View {
             ("listings", n(self.listings.len())),
             ("listing_params", n(self.listings.values().map(|l| l.params.len()).sum())),
             ("listing_records", n(self.listings.values().map(|l| l.records.len()).sum())),
+            ("pinned_listings", n(self.retirement.held().0)),
+            ("ended_listings_waiting", n(self.retirement.held().1)),
+            ("retired_listings", n(self.retirement.held().2)),
             ("agreements", n(self.agreements.len())),
             ("agreement_params", n(self.agreements.values().map(|a| a.params.len()).sum())),
             ("agreement_records", n(self.agreements.values().map(|a| a.records.len()).sum())),
@@ -7399,7 +7414,7 @@ mod tests {
             &Event::SettlementFinalized { listing: m.clone() },
         );
         assert!(!view.payout_fix(&m).expect("fix").preliminary);
-        // Late preliminary cannot overwrite final
+        // Late preliminary cannot overwrite final, though the listing has retired by then.
         view.apply(
             9,
             stamp(8),
@@ -7434,11 +7449,15 @@ mod tests {
             &Event::ForecastIssued {
                 cut: 9,
                 model_training_cut: 4,
-                listing: m,
+                listing: m.clone(),
                 probabilities: vec![Q::one()],
             },
         );
         assert!(view.forecasts().is_empty());
+        // The settled listing retired at the first receipt after the one that ended it, and its
+        // determination stayed.
+        assert!(view.is_retired(&m) && view.listing(&m).is_none());
+        assert!(view.payout_fix(&m).is_some_and(|fix| fix.value == Q::one() && !fix.preliminary));
     }
 
     #[test]
@@ -8817,4 +8836,4 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement });

@@ -229,6 +229,108 @@ impl Names {
     }
 }
 
+impl Names {
+    /// How many byte strings the table holds.
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Keep the strings `live` marks, in number order, each numbered by its place among them;
+    /// the rest go. The renumbering comes back, old number to new (`None` for a string that
+    /// went). Numbers keep their order, so whatever is ordered by them stays in order.
+    pub(crate) fn keep(&mut self, live: &[bool]) -> Vec<Option<u32>> {
+        let mut renumbered = Vec::with_capacity(self.bytes.len());
+        let mut kept = Vec::new();
+        for (string, alive) in std::mem::take(&mut self.bytes).into_iter().zip(live) {
+            if *alive {
+                renumbered.push(Some(u32::try_from(kept.len()).expect("a name's number fits u32")));
+                kept.push(string);
+            } else {
+                renumbered.push(None);
+            }
+        }
+        self.numbers = kept
+            .iter()
+            .zip(0u32..)
+            .map(|(string, number)| (Arc::clone(string), number))
+            .collect();
+        self.bytes = kept;
+        renumbered
+    }
+}
+
+impl Name {
+    /// Each number this name holds, to read or change.
+    pub(crate) fn each_number(&mut self, visit: &mut impl FnMut(&mut u32)) {
+        let Name { registry, code } = self;
+        visit(registry);
+        visit(code);
+    }
+}
+
+impl Value {
+    /// Each number this value holds ([`Name::each_number`]).
+    fn each_number(&mut self, visit: &mut impl FnMut(&mut u32)) {
+        match self {
+            Value::Scalar(number) | Value::Instant(number) => visit(number),
+            Value::Asset(name) | Value::Quantity(name) | Value::Agreement(name) | Value::Source(name) => {
+                name.each_number(visit);
+            }
+            Value::Flag(_) => {}
+            Value::Legs(legs) => {
+                for leg in legs.iter_mut() {
+                    leg.each_number(visit);
+                }
+            }
+            Value::Inline { source, text } => {
+                source.each_number(visit);
+                visit(text);
+            }
+        }
+    }
+}
+
+impl StoredLeg {
+    fn each_number(&mut self, visit: &mut impl FnMut(&mut u32)) {
+        let StoredLeg { instrument, sign: _, ratio } = self;
+        instrument.each_number(visit);
+        visit(ratio);
+    }
+}
+
+impl StoredParam {
+    fn each_number(&mut self, visit: &mut impl FnMut(&mut u32)) {
+        let StoredParam { quantity, value } = self;
+        quantity.each_number(visit);
+        value.each_number(visit);
+    }
+}
+
+impl StoredListing {
+    /// Each number this listing holds in the names table ([`Name::each_number`]).
+    pub(crate) fn each_number(&mut self, visit: &mut impl FnMut(&mut u32)) {
+        let StoredListing { agreement, constituting_source, params, legs, records: _ } = self;
+        agreement.each_number(visit);
+        constituting_source.each_number(visit);
+        for param in params {
+            param.each_number(visit);
+        }
+        for leg in legs {
+            leg.each_number(visit);
+        }
+    }
+}
+
+impl StoredAgreement {
+    /// Each number these terms hold in the names table ([`Name::each_number`]).
+    pub(crate) fn each_number(&mut self, visit: &mut impl FnMut(&mut u32)) {
+        let StoredAgreement { params, records: _ } = self;
+        for param in params {
+            param.each_number(visit);
+        }
+    }
+}
+
 /// Each incoming parameter replaces the stored one of its name, or is added.
 pub(crate) fn upsert(target: &mut Vec<StoredParam>, incoming: Vec<StoredParam>) {
     for param in incoming {

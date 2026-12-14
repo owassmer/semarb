@@ -273,6 +273,9 @@ impl View {
                 return;
             }
             Report::Positions(p) => {
+                for listing in p.rows.keys() {
+                    self.pin_key(listing);
+                }
                 self.keeper_reports.positions.insert((origin, account), p);
             }
             Report::Executions(e) => {
@@ -281,6 +284,7 @@ impl View {
                 self.keeper_reports.executions.insert((origin, account), e);
             }
             Report::Preview(p) => {
+                self.pin_key(&p.listing);
                 self.keeper_reports
                     .previews
                     .insert((origin, account, p.listing.clone()), *p);

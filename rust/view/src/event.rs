@@ -757,6 +757,182 @@ pub fn scoped_key(id: &Scoped) -> (Vec<u8>, Vec<u8>) {
 }
 
 impl Event {
+    /// The listings this event names on behalf of one of our accounts or orders: a position, a
+    /// fill, an order, a posting's or a fee's inputs, a held order, a settlement claim. Our custody
+    /// may need any of their terms at a later step (a settlement's posting, a fee's terms), so a
+    /// listing named here never retires from the state ([`crate::View::is_retired`]). Public
+    /// catalog and market data name none. Every variant states its own, so one added later states
+    /// whether it pins.
+    pub fn pins<'a>(&'a self, pin: &mut impl FnMut(&'a Agreement)) {
+        match self {
+            Event::AccountTerms { scope, .. } => pin(scope),
+            Event::AccountLifecycle { target, .. } => pin(target),
+            Event::PositionAttested { listing, .. }
+            | Event::Fill { listing, .. }
+            | Event::OrderState { listing, .. } => pin(listing),
+            Event::OrderSubmitted { listing, .. } => {
+                if let Some(listing) = listing {
+                    pin(listing);
+                }
+            }
+            Event::AccountEvidence { fact, .. } => fact.pins(pin),
+            Event::PositionEvidence { fact, .. } => fact.pins(pin),
+            Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::Determination { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::LifecycleSignal { .. }
+            | Event::ClockReading { .. }
+            | Event::BalanceAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::SourceServed { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::Maintenance { .. }
+            | Event::WordStated { .. }
+            | Event::OrderDispatched { .. }
+            | Event::ForecastIssued { .. } => {}
+        }
+    }
+
+    /// The listing this event ends, where it ends one: a final determination, a settlement's
+    /// finality, or a finalized lifecycle. Nothing is traded on it after.
+    pub fn ends(&self) -> Option<&Agreement> {
+        match self {
+            Event::Determination { listing, preliminary: false, .. } | Event::SettlementFinalized { listing } => {
+                Some(listing)
+            }
+            Event::LifecycleSignal { target, kind: LifecycleKind::Finalized, .. } => Some(target),
+            Event::Determination { preliminary: true, .. }
+            | Event::LifecycleSignal { .. }
+            | Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::ClockReading { .. }
+            | Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. }
+            | Event::Fill { .. }
+            | Event::OrderState { .. }
+            | Event::SourceServed { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::Maintenance { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::ForecastIssued { .. } => None,
+        }
+    }
+
+    /// The listing this event restates, where it restates one: its declaration, a lifecycle
+    /// signal, or a forecast of it. For a retired listing such an event changes nothing
+    /// ([`crate::View::is_retired`]). A determination or a settlement's finality is not one: it
+    /// refines the listing's outcome, which retirement keeps, so a venue's later statement of the
+    /// value it settled on (Kalshi's `expiration_value`, read after its lifecycle stream's settle)
+    /// or a conflicting final still reaches it.
+    pub fn restates_listing(&self) -> Option<&Agreement> {
+        match self {
+            Event::ListingDeclared { listing, .. } | Event::ForecastIssued { listing, .. } => Some(listing),
+            Event::LifecycleSignal { target, .. } => Some(target),
+            Event::Determination { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::AgreementTerms { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::ClockReading { .. }
+            | Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. }
+            | Event::Fill { .. }
+            | Event::OrderState { .. }
+            | Event::SourceServed { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::Maintenance { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. } => None,
+        }
+    }
+}
+
+impl AccountFact {
+    /// The listings this fact names for the account ([`Event::pins`]).
+    pub fn pins<'a>(&'a self, pin: &mut impl FnMut(&'a Agreement)) {
+        match self {
+            AccountFact::WalletLeg { leg, .. } => pin(&leg.listing),
+            AccountFact::PostingInputs { posting } => pin(&posting.listing),
+            AccountFact::OrderFeeInputs(inputs) => pin(&inputs.listing),
+            AccountFact::HeldOrder { listing, .. } => pin(listing),
+            AccountFact::SettlementClaim(claim) => pin(&claim.listing),
+            AccountFact::Recourse { .. }
+            | AccountFact::PhysicalFill { .. }
+            | AccountFact::AttestationSource { .. }
+            | AccountFact::ExecutionPosting { .. }
+            | AccountFact::SeparateCommission { .. }
+            | AccountFact::OrderAddress { .. }
+            | AccountFact::OccurrenceSource { .. }
+            | AccountFact::Occurrence { .. }
+            | AccountFact::PostingTerm { .. }
+            | AccountFact::PostingCause { .. }
+            | AccountFact::OrderCancellation { .. }
+            | AccountFact::OrderPostingClosure { .. } => {}
+        }
+    }
+}
+
+impl PositionFact {
+    /// The listings this fact names for the account ([`Event::pins`]).
+    pub fn pins<'a>(&'a self, pin: &mut impl FnMut(&'a Agreement)) {
+        match self {
+            PositionFact::AbsentFromInventory { listing, .. }
+            | PositionFact::Posting { listing, .. }
+            | PositionFact::Attestation { listing, .. }
+            | PositionFact::PostingCause { listing, .. } => pin(listing),
+            PositionFact::PostingInputs { posting } => pin(&posting.listing),
+            PositionFact::Inventory { attestations } => {
+                for (listing, _) in attestations {
+                    pin(listing);
+                }
+            }
+            PositionFact::WholeInventory { listings } => {
+                for listing in listings {
+                    pin(listing);
+                }
+            }
+            PositionFact::OccurrenceSource { .. } | PositionFact::Occurrence { .. } | PositionFact::PostingTerm { .. } => {}
+        }
+    }
+}
+
+impl Event {
     /// Whether this domain event carries permanent account, custody, provenance, determination,
     /// settlement, lifecycle, clock, or authoritative observation state that MUST never be dropped
     /// by rolling market-data retention.

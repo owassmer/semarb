@@ -425,10 +425,29 @@ pub struct Market {
     rfqs: BTreeMap<(String, String), RfqRecord>,
     ticks: BTreeMap<StreamTickKey, StreamTickState>,
     trade_prints: u64,
+    /// Listings that ended, and those whose cells retired ([`Market::retire_ended`]).
+    ending: Ending,
     /// The market is held elsewhere ([`Market::apart`]): this one takes no op. It is a mode of
     /// the holder, never written and never read back, so a market decoded from bytes is not one.
     apart: bool,
 }
+
+/// What the market keeps of ended listings. A listing has ended when a final determination, a
+/// settlement's finality or a finalized lifecycle says so ([`Event::ends`]): nothing is traded on
+/// it after, whoever holds a position in it, so its book means nothing. At the first receipt
+/// after the one that ended it its cell retires ([`Market::retire_listing`]), and its later book
+/// frames and RFQs change nothing. The market learns this from the events it is given, as every
+/// op's market half, so a lane, an inline fold and a replica retire the same cells at the same
+/// receipt without reading the ledger.
+#[derive(Clone, Default)]
+struct Ending {
+    /// Ended listings whose cells have not yet retired, by the receipt that ended them.
+    ended: BTreeSet<(u64, crate::state::Key)>,
+    /// The receipt the market last retired cells at.
+    swept: u64,
+    retired: BTreeSet<crate::state::Key>,
+}
+crate::encoding::record!(Ending { ended, swept, retired });
 
 impl Market {
     /// The market of a fold whose market a lane holds ([`Lane`]): it takes no op, so the fold
@@ -458,6 +477,15 @@ impl Market {
     ) {
         if self.apart {
             return;
+        }
+        self.retire_ended(cut);
+        if let Some(listing) = event.ends() {
+            self.ending.ended.insert((cut, scoped_key(listing.id())));
+        }
+        if let Event::BookSnapshot { listing, .. } | Event::BookUpdates { listing, .. } | Event::RfqSignal { listing, .. } = event {
+            if self.is_retired(listing) {
+                return;
+            }
         }
         match event {
             Event::BookSnapshot { origin, stream_id, listing, extent, bids, asks, sequence } => self.snapshot(
@@ -551,6 +579,58 @@ impl Market {
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
             | Op::HistoryRevision { .. } => {}
+        }
+    }
+
+    /// Retire the cells of the listings that ended at receipts before `cut`, once per receipt.
+    pub(crate) fn retire_ended(&mut self, cut: u64) {
+        if cut <= self.ending.swept {
+            return;
+        }
+        self.ending.swept = cut;
+        while let Some((at, key)) = self.ending.ended.first().cloned() {
+            if at >= cut {
+                break;
+            }
+            self.ending.ended.remove(&(at, key.clone()));
+            self.retire_listing(&key);
+            self.ending.retired.insert(key);
+        }
+    }
+
+    /// Whether `listing`'s cell retired: its book frames and RFQs change nothing.
+    pub fn is_retired(&self, listing: &Agreement) -> bool {
+        self.ending.retired.contains(&scoped_key(listing.id()))
+    }
+
+    /// Whether this market takes `listing`'s book at `cut`: its cell has not retired, once the
+    /// cells due to retire by then have.
+    pub(crate) fn takes(&mut self, cut: u64, listing: &Agreement) -> bool {
+        self.retire_ended(cut);
+        !self.is_retired(listing)
+    }
+
+    /// The ended listing `key`'s cell, under every origin: it holds no book, alternate or top of
+    /// book, and no socket carries it. The slot stays, as across runs.
+    fn retire_listing(&mut self, key: &crate::state::Key) {
+        let slots: Vec<(String, usize)> = self
+            .slots
+            .iter()
+            .filter_map(|(origin, registries)| registries.get(&key.0)?.get(&key.1).map(|slot| (origin.clone(), *slot)))
+            .collect();
+        for (origin, slot) in slots {
+            let cell = &mut self.cells[slot];
+            let mut streams: Vec<u64> = cell.alternates.drain(..).map(|book| book.stream_id).collect();
+            if let Some(book) = cell.book.take() {
+                streams.push(book.stream_id);
+            }
+            let top = cell.top.take();
+            for stream in streams {
+                self.sockets.remove(&(origin.clone(), stream, slot));
+            }
+            if let Some(top) = top {
+                self.top_sockets.remove(&(origin, top.stream_id, slot));
+            }
         }
     }
 
@@ -1164,7 +1244,7 @@ impl PreparedBooks {
             if let Event::BookSnapshot { origin, stream_id, listing, extent: BookExtent::Full, bids, asks, sequence } = event {
                 let prepared = self.ladders.pop_front().expect("one pair of ladders per full snapshot");
                 folded.view.advance(cut, stamp);
-                if folded.market.is_apart() {
+                if folded.market.is_apart() || !folded.market.takes(cut, listing) {
                     continue;
                 }
                 let at = folded.view.origin_state(origin);
@@ -1606,13 +1686,14 @@ crate::encoding::record!(Folded { view, market });
 /// appended (a cell's slot is its place), so they are rebuilt and never written.
 impl crate::encoding::Encoded for Market {
     fn encode(&self, out: &mut Vec<u8>) {
-        let Market { slots: _, by_origin: _, cells, sockets, top_sockets, rfqs, ticks, trade_prints, apart: _ } = self;
+        let Market { slots: _, by_origin: _, cells, sockets, top_sockets, rfqs, ticks, trade_prints, ending, apart: _ } = self;
         cells.encode(out);
         sockets.encode(out);
         top_sockets.encode(out);
         rfqs.encode(out);
         ticks.encode(out);
         trade_prints.encode(out);
+        ending.encode(out);
     }
     fn decode(input: &mut crate::encoding::Input<'_>) -> Result<Self, crate::encoding::Malformed> {
         let cells: Vec<Cell> = crate::encoding::Encoded::decode(input)?;
@@ -1635,6 +1716,7 @@ impl crate::encoding::Encoded for Market {
             rfqs: crate::encoding::Encoded::decode(input)?,
             ticks: crate::encoding::Encoded::decode(input)?,
             trade_prints: crate::encoding::Encoded::decode(input)?,
+            ending: crate::encoding::Encoded::decode(input)?,
             apart: false,
         })
     }
@@ -1642,7 +1724,7 @@ impl crate::encoding::Encoded for Market {
         use crate::encoding::field;
         // Every field is written or rebuilt: one added stops the build here.
         let _ = |market: Market| {
-            let Market { slots: _, by_origin: _, cells: _, sockets: _, top_sockets: _, rfqs: _, ticks: _, trade_prints: _, apart: _ } = market;
+            let Market { slots: _, by_origin: _, cells: _, sockets: _, top_sockets: _, rfqs: _, ticks: _, trade_prints: _, ending: _, apart: _ } = market;
         };
         form.record(
             std::any::type_name::<Self>(),
@@ -1653,6 +1735,7 @@ impl crate::encoding::Encoded for Market {
                 ("rfqs", field(|m: Market| m.rfqs)),
                 ("ticks", field(|m: Market| m.ticks)),
                 ("trade_prints", field(|m: Market| m.trade_prints)),
+                ("ending", field(|m: Market| m.ending)),
             ],
         );
     }
