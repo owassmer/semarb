@@ -471,8 +471,37 @@ impl crate::View {
                     }
                 }
             }
-            for id in ledger.postings.keys() {
+            for (id, posting) in &ledger.postings {
                 if let Some(inputs) = ledger.order_fee_inputs.get(id) {
+                    // A fee on an order the desk did not send is taken as the venue states it
+                    // (`View::check_recorded_posting`): it needs the fill it is the fee of, and
+                    // nothing of the declared schedule.
+                    if !self.desk_submitted(ledger, &inputs.order_id) {
+                        match ledger.fills.get(&inputs.record_id) {
+                            None => push(
+                                subject.clone(),
+                                Need::RecordedOccurrence {
+                                    posting_id: id.clone(),
+                                },
+                            ),
+                            Some(fill)
+                                if fill.order_id != inputs.order_id
+                                    || fill.fee.neg() != posting.amount =>
+                            {
+                                push(
+                                    subject.clone(),
+                                    Need::ConflictingRecords {
+                                        details: vec![format!(
+                                            "fee {id} disagrees with its fill {}",
+                                            inputs.record_id
+                                        )],
+                                    },
+                                )
+                            }
+                            Some(_) => {}
+                        }
+                        continue;
+                    }
                     if inputs.effective_at.is_none() {
                         push(
                             subject.clone(),

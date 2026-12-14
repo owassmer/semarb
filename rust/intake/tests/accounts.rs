@@ -311,9 +311,11 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
     assert!(published_fees == q(3_117, 100));
     let control = multi_fill_control.expect("a positive matching native multi-fill order");
     assert_order_fee_binding_controls(fold.view(), &usd, &control);
-    // All 244 have identified native causes and complete execution prefixes. The API schedule
-    // comparison remains conditional until original order-entry provenance is retained: the
-    // native automatic/manual flag states how an order was generated, not its entry channel.
+    // All 244 have identified native causes and complete execution prefixes. None of these
+    // orders was sent by the desk, so under Owen's rule (room #2399) each fee is taken as the
+    // venue states it and asks for no applicable term: the native automatic/manual flag states
+    // how an order was generated, not its entry channel, and the channel is not the desk's to
+    // know for an order it did not send.
     let fee_ids: std::collections::BTreeSet<_> = ledger.order_fee_inputs.keys().cloned().collect();
     let obligations = fold
         .view()
@@ -344,7 +346,7 @@ fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
                     if fee_ids.contains(posting_id))
             })
             .count(),
-        244,
+        0,
     );
     assert!(!exact::conservation::conservation_admits(
         &fold

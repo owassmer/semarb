@@ -5012,28 +5012,22 @@ impl View {
     }
 
     fn check_recorded_posting(&self, ledger: &AccountLedger, id: &str, amount: &Q) -> Verdict<Q> {
-        if ledger.order_fee_inputs.contains_key(id) {
+        if let Some(inputs) = ledger.order_fee_inputs.get(id) {
+            // A fee on an order the desk did not send is taken as the venue states it and held to
+            // no schedule (Owen's rule of 14 December 2026, room #2399): such an order is no
+            // condition of any pool, and the entry channel that selects its schedule is not the
+            // desk's to know. What holds is that the venue's two statements of the fee agree
+            // (`stated_order_fee`). An order the desk sent is held to its declared terms.
+            if !self.desk_submitted(ledger, &inputs.order_id) {
+                return stated_order_fee(ledger, inputs, amount);
+            }
             return match self.order_fee_application(
                 &ledger.origin,
                 &ledger.account,
                 &ledger.asset,
                 id,
             ) {
-                Ok(application)
-                    if application.unresolved_scope.is_empty()
-                        || self.desk_submitted(ledger, &application.order_id) =>
-                {
-                    application.check()
-                }
-                // An order the desk did not send, whose record leaves a condition of the fee
-                // terms unstated (PMUS states no entry channel): the venue's statement of the fee
-                // it took decides which declared schedule applied. Where the declared schedule
-                // explains it exactly, that schedule applied and the check passes with it as the
-                // witness; where it does not, the charge and the published terms disagree, and
-                // that is refused with the computed fee as the witness. The cash is the stated
-                // fee either way. An order the desk sent is held to its terms with the condition
-                // resolved (`check`).
-                Ok(application) => application.check_amount(),
+                Ok(application) => application.check(),
                 Err(reason) => Verdict::Rejected { reason },
             };
         }
@@ -6641,6 +6635,25 @@ impl View {
             Some(&e) => e,
             None => 0,
         }
+    }
+}
+
+/// The fee posting of a fill on an order the desk did not send, as the venue states it: the fill
+/// it is the fee of is recorded, under that order, stating the same fee. A fill not yet recorded
+/// leaves it pending; two statements that disagree are a conflict.
+fn stated_order_fee(ledger: &AccountLedger, inputs: &OrderFeeInputs, amount: &Q) -> Verdict<Q> {
+    match ledger.fills.get(&inputs.record_id) {
+        None => Verdict::Rejected {
+            reason: RejectReason::IncompleteHistory,
+        },
+        Some(fill) if fill.order_id != inputs.order_id || fill.fee.neg() != *amount => {
+            Verdict::Rejected {
+                reason: RejectReason::AccountConflict,
+            }
+        }
+        Some(_) => Verdict::Established {
+            checked: amount.clone(),
+        },
     }
 }
 
@@ -8576,6 +8589,150 @@ mod tests {
             view.scheduled_trading_close(&k_mkt)
                 == ScheduledTradingClose::Conflicting(vec![t_close_1, t_close_2])
         );
+    }
+
+    /// Owen's rule (room #2399): a fee on an order the desk did not send stands as the venue
+    /// states it and is held to no schedule. With no fee term declared at all, it is established
+    /// at the stated amount; a fill that states another fee is a conflict; a fee whose fill has
+    /// not arrived is pending. A fee on an order the desk sent is still held to its declared
+    /// terms, so with none declared it is refused.
+    #[test]
+    fn a_fee_on_an_order_the_desk_did_not_send_stands_as_stated_and_the_desks_own_is_held_to_terms(
+    ) {
+        let listing = Agreement::of(Scoped::of(b"kalshi", b"KXTEST-26DEC14-T1"));
+        let mut view = View::new();
+        let mut seq = 0u64;
+        let mut apply = |view: &mut View, event: Event| {
+            seq += 1;
+            view.apply(seq, stamp(seq), &event);
+        };
+        let fill = |account: &str, order: &str, trade: &str, fee: Q| Event::Fill {
+            origin: "kalshi".to_owned(),
+            account: account.to_owned(),
+            asset: usd(),
+            listing: listing.clone(),
+            order_id: order.to_owned(),
+            trade_id: trade.to_owned(),
+            side: Side::Buy,
+            intent: OrderIntent::BuyLong,
+            price: ratio(40, 100),
+            qty: Q::one(),
+            fee,
+        };
+        let posting = |account: &str, trade: &str, amount: Q| Event::CashPosting {
+            origin: "kalshi".to_owned(),
+            account: account.to_owned(),
+            asset: usd(),
+            posting_id: format!("fee:{trade}"),
+            amount,
+            kind: "fill_fee".to_owned(),
+            effective_at: None,
+            order: None,
+        };
+        let inputs = |account: &str, order: &str, trade: &str| Event::AccountEvidence {
+            origin: "kalshi".to_owned(),
+            account: account.to_owned(),
+            asset: usd(),
+            fact: AccountFact::OrderFeeInputs(Box::new(OrderFeeInputs {
+                occurrence_id: 1,
+                record_id: trade.to_owned(),
+                posting_id: format!("fee:{trade}"),
+                order_id: order.to_owned(),
+                listing: listing.clone(),
+                role: crate::TermRole::Taker,
+                context: Vec::new(),
+                quantity: Q::one(),
+                yes_price: ratio(40, 100),
+                cumulative_quantity: Some(Q::one()),
+                cumulative_fee: Some(ratio(5, 100)),
+                effective_at: Some(crate::terms::utc_from_wall_ns(1_797_000_000_000_000_000)),
+            })),
+        };
+        let fee = ratio(5, 100);
+
+        // An order the desk did not send, and no fee schedule declared: stated, so established.
+        apply(&mut view, fill("a", "o1", "t1", fee.clone()));
+        apply(&mut view, posting("a", "t1", fee.neg()));
+        apply(&mut view, inputs("a", "o1", "t1"));
+        assert!(matches!(
+            view.check_cash_posting("kalshi", "a", &usd(), "fee:t1"),
+            Verdict::Established { checked } if checked == fee.neg()
+        ));
+        // The venue's two statements disagree: the fill says 0.05, the posting 0.07.
+        apply(&mut view, fill("a", "o1", "t2", fee.clone()));
+        apply(&mut view, posting("a", "t2", ratio(7, 100).neg()));
+        apply(&mut view, inputs("a", "o1", "t2"));
+        assert!(matches!(
+            view.check_cash_posting("kalshi", "a", &usd(), "fee:t2"),
+            Verdict::Rejected {
+                reason: RejectReason::AccountConflict
+            }
+        ));
+        // The fill it is the fee of has not arrived: pending, not refused.
+        apply(&mut view, posting("a", "t3", fee.neg()));
+        apply(&mut view, inputs("a", "o1", "t3"));
+        assert!(matches!(
+            view.check_cash_posting("kalshi", "a", &usd(), "fee:t3"),
+            Verdict::Rejected {
+                reason: RejectReason::IncompleteHistory
+            }
+        ));
+
+        // The desk's own order: written, sent, acknowledged under its client id, then filled.
+        apply(
+            &mut view,
+            Event::OrderSubmitted {
+                client_order_id: "c9".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "b".to_owned(),
+                asset: usd(),
+                worst_debit: Q::one(),
+                worst_loss: Q::one(),
+                order_intent: Some(OrderIntent::BuyLong),
+                listing: Some(listing.clone()),
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
+            },
+        );
+        apply(
+            &mut view,
+            Event::OrderDispatched {
+                client_order_id: "c9".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "b".to_owned(),
+                outcome: DispatchOutcome::Accepted,
+            },
+        );
+        apply(
+            &mut view,
+            Event::OrderState {
+                origin: "kalshi".to_owned(),
+                account: "b".to_owned(),
+                asset: usd(),
+                listing: listing.clone(),
+                order_id: "o9".to_owned(),
+                client_order_id: "c9".to_owned(),
+                side: Side::Buy,
+                intent: OrderIntent::BuyLong,
+                limit: ratio(40, 100),
+                qty: Q::one(),
+                filled: Some(Q::one()),
+                terminal: true,
+                status: "executed".to_owned(),
+            },
+        );
+        apply(&mut view, fill("b", "o9", "t9", fee.clone()));
+        apply(&mut view, posting("b", "t9", fee.neg()));
+        apply(&mut view, inputs("b", "o9", "t9"));
+        let ledger = view.account("kalshi", "b", &usd()).expect("the desk's account");
+        assert!(view.desk_submitted(ledger, "o9"));
+        assert!(matches!(
+            view.check_cash_posting("kalshi", "b", &usd(), "fee:t9"),
+            Verdict::Rejected {
+                reason: RejectReason::PostingTermMissing
+            }
+        ));
     }
 
     /// A write recorded as refused before sending and then recorded as accepted contradicts

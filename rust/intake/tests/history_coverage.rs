@@ -314,10 +314,29 @@ fn complete_inventory_covers_zero_closed_positions_and_later_ambiguous_law_revok
         .qty
         .is_zero());
     assert_eq!(positions.inventory_cut, Some(5));
-    // A zero charged fee is still a keeper posting, not independent proof of a zero fee law.
-    assert!(fold.view().account_conservation_obligations("polymarket-us", "coverage-control").iter().any(|need|
+    // A zero fee charged on an order the desk did not send stands as the venue states it (Owen's
+    // rule, room #2399): it asks for no applicable fee term, and each such posting is established
+    // at its stated amount.
+    assert!(!fold.view().account_conservation_obligations("polymarket-us", "coverage-control").iter().any(|need|
         matches!(&need.required, view::ConservationRequirement::ApplicablePostingTerm { posting_id, .. }
             if posting_id.split_once(':').is_some_and(|(kind, _)| kind == "trade_f"))));
+    let ledger = fold
+        .view()
+        .account("polymarket-us", "coverage-control", &codec::num::usd_asset())
+        .expect("ledger");
+    let fees: Vec<String> = ledger.order_fee_inputs.keys().cloned().collect();
+    assert!(!fees.is_empty());
+    for id in &fees {
+        assert!(matches!(
+            fold.view().check_cash_posting(
+                "polymarket-us",
+                "coverage-control",
+                &codec::num::usd_asset(),
+                id
+            ),
+            Verdict::Established { .. }
+        ));
+    }
 
     let mut competing = fold
         .view()
