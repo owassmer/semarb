@@ -13,6 +13,7 @@ pub use depth::DepthSide;
 mod recovery;
 mod stored;
 pub use recovery::{CapitalRelease, ClaimCash};
+use recovery::Held;
 
 use exact::certificate::{check_cancel_relief, RejectReason, Verdict};
 use exact::conservation::{
@@ -3713,6 +3714,32 @@ impl View {
         fact: &AccountFact,
         cut: u64,
     ) {
+        if let AccountFact::HeldOrder {
+            client_order_id,
+            order_id,
+            order_intent,
+            listing,
+            qty,
+            limit,
+            worst_debit,
+            worst_loss,
+        } = fact
+        {
+            self.hold_order(
+                (origin.to_owned(), account.to_owned(), client_order_id.clone()),
+                Held {
+                    order_id,
+                    asset,
+                    order_intent: *order_intent,
+                    listing,
+                    qty,
+                    limit,
+                    worst_debit,
+                    worst_loss,
+                },
+                cut,
+            );
+        }
         let key = (
             origin.to_owned(),
             account.to_owned(),
@@ -3723,6 +3750,8 @@ impl View {
         });
         ledger.evidence_cut = cut;
         match fact {
+            // Held above, before the ledger is borrowed: the hold is the view's reserve.
+            AccountFact::HeldOrder { .. } => {}
             AccountFact::Recourse {
                 origin,
                 account,
@@ -5833,7 +5862,7 @@ impl View {
             }
             if let VenueTermRule::OrderEndpoints(cfg) = &rec.rule {
                 for rule in &cfg.endpoints {
-                    if rule.method == method && endpoint_rule_matches(rule, target) {
+                    if rule.method == method && endpoint_rule_matches(rule, target, cfg.transport) {
                         return if rule.is_cancel {
                             EndpointDecision::AllowedCancel
                         } else {

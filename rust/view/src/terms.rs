@@ -1286,9 +1286,13 @@ fn valid_query_value(val: &str) -> bool {
 }
 
 /// Exact segment-by-segment match of a wire `target` path (and optional allowlisted query string)
-/// against a declared [`OrderEndpointRule`]. Rejects any forbidden money-movement segment, path
-/// traversal, control char, or undeclared query parameter.
-pub fn endpoint_rule_matches(rule: &OrderEndpointRule, target: &str) -> bool {
+/// against a declared [`OrderEndpointRule`] of an endpoint reached over `transport`. Rejects any
+/// forbidden money-movement segment, path traversal, control char, or undeclared query parameter.
+pub fn endpoint_rule_matches(
+    rule: &OrderEndpointRule,
+    target: &str,
+    transport: OrderTransport,
+) -> bool {
     if target
         .bytes()
         .any(|b| matches!(b, b'\r' | b'\n' | b'#' | b' ' | b'\t'))
@@ -1299,7 +1303,7 @@ pub fn endpoint_rule_matches(rule: &OrderEndpointRule, target: &str) -> bool {
         Some((p, q)) => (p, Some(q)),
         None => (target, None),
     };
-    if !endpoint_path_matches(&rule.path, path) {
+    if !endpoint_path_matches(&rule.path, path, transport) {
         return false;
     }
     if let Some(qs) = query_opt {
@@ -1318,9 +1322,11 @@ pub fn endpoint_rule_matches(rule: &OrderEndpointRule, target: &str) -> bool {
     true
 }
 
-/// Exact segment-by-segment match of a wire `target` path against a declared `path_template`
-/// (supporting `{id}` parameter segments validated as safe non-empty identifiers).
-pub fn endpoint_path_matches(template: &str, target: &str) -> bool {
+/// Exact segment-by-segment match of a wire `target` path against a declared `path_template`.
+/// An `{id}` segment is what the transport addresses an order by: over HTTP a safe path segment,
+/// over a broker session the broker's own identity (IBKR's `perm:<id>` or `api:<client>:<id>`),
+/// any printable bytes but `/`.
+pub fn endpoint_path_matches(template: &str, target: &str, transport: OrderTransport) -> bool {
     if target_has_forbidden_money_movement_segment(target) {
         return false;
     }
@@ -1334,7 +1340,13 @@ pub fn endpoint_path_matches(template: &str, target: &str) -> bool {
             && ts.as_bytes().last() == Some(&b'}')
             && ts.len() >= 3;
         if is_param {
-            if !valid_id_segment(asg) {
+            let addressable = match transport {
+                OrderTransport::Http1Tls => valid_id_segment(asg),
+                OrderTransport::TwsProto => {
+                    !asg.is_empty() && asg.bytes().all(|b| b.is_ascii_graphic())
+                }
+            };
+            if !addressable {
                 return false;
             }
         } else if ts != asg {
@@ -1567,8 +1579,23 @@ pub fn utc_instant_from_ns_i64(ns: i64) -> UtcInstant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use exact::name::{Agreement, Quantity, Source};
     use exact::schema::{Digest, Param};
+
+    /// A cancel addresses the order by what its transport names it by: a path segment over HTTP,
+    /// the broker's own identity over a broker session, never a second segment.
+    #[test]
+    fn an_order_id_segment_is_what_its_transport_addresses_an_order_by() {
+        let tws = OrderTransport::TwsProto;
+        let http = OrderTransport::Http1Tls;
+        assert!(endpoint_path_matches("CancelOrder/{id}", "CancelOrder/perm:1424935701", tws));
+        assert!(endpoint_path_matches("CancelOrder/{id}", "CancelOrder/api:8720:1", tws));
+        assert!(!endpoint_path_matches("CancelOrder/{id}", "CancelOrder/perm:1424935701", http));
+        assert!(!endpoint_path_matches("CancelOrder/{id}", "CancelOrder/perm:1/2", tws));
+        assert!(!endpoint_path_matches("CancelOrder/{id}", "CancelOrder/", tws));
+        assert!(endpoint_path_matches("orders/{id}", "orders/01a23b8a-ff", http));
+    }
 
     fn key(registry: &str, code: &str) -> crate::Key {
         (registry.as_bytes().to_vec(), code.as_bytes().to_vec())

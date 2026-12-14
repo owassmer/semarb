@@ -11,7 +11,9 @@ use exact::instant::UtcInstant;
 use exact::num::{Int, Mag, Part, PosMag, PosQ, Sign, Q};
 use exact::schema::{ParamValue, Side};
 use serde_json::{json, Value};
-use view::{OrderIntent, View};
+use exact::funding::{binary_order_debit, linear_order_bounds, quote_buy_order_bounds, OrderSpec};
+use exact::opt::Opt;
+use view::{EndpointDecision, OrderIntent, View};
 
 /// Order time-in-force policy for venue-agnostic outbound order intents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1060,6 +1062,199 @@ pub fn decode_order_wire(
             })
         }
         _ => Err("unsupported_order_origin"),
+    }
+}
+
+/// Independently recompute the exact worst-case cash debit and worst-case loss directly from the
+/// exact wire order payload and live `View` (combining payload-declared listing/account terms with
+/// active document-stated venue terms at `at`) via `#![no_std]` `exact::funding`.
+///
+/// 100% venue-agnostic: zero hardcoded venue fee rates, rebates, precisions, payouts, contract
+/// multipliers, or endpoint paths live in the gate. Any missing venue term, missing listing term,
+/// missing account fee tier, expired schedule, or undeclared wire origin fails closed.
+pub fn recompute_wire_order_bounds_at(
+    view: Option<&View>,
+    origin: &str,
+    account: &str,
+    method: &str,
+    target: &str,
+    body: Option<&Value>,
+    at: &UtcInstant,
+) -> Result<(Q, Q), &'static str> {
+    let Some(v) = view else {
+        return Err("missing_view_listing_terms");
+    };
+    match v.check_order_endpoint(origin, method, target, at) {
+        EndpointDecision::AllowedCancel => return Ok((Q::zero(), Q::zero())),
+        EndpointDecision::AllowedSubmit => {}
+        EndpointDecision::Denied => {
+            if v.venue_terms().keys().any(|(o, _)| o == origin) {
+                return Err("endpoint_not_allowlisted");
+            }
+            let Some(raw_body) = body else {
+                return Err("missing_order_body");
+            };
+            let _ = decode_order_wire(origin, raw_body, v)?;
+            return Err("missing_venue_terms");
+        }
+    }
+    let Some(raw_body) = body else {
+        return Err("missing_order_body");
+    };
+    let wire = decode_order_wire(origin, raw_body, v)?;
+    let terms = v.resolve_venue_terms(origin, account, &wire.listing_code, None, &wire.tags, at)?;
+    wire.check_conditions(&terms)?;
+    if !terms.admits_sell && matches!(wire.side, Side::Sell) {
+        return Err("sell_prohibited_by_contract_terms");
+    }
+
+    let schedules = terms.fee_schedules(wire.immediate, wire.post_only)?;
+    match wire.qty {
+        OrderQtyWire::QuoteBuy { quote_size } => {
+            if !matches!(wire.side, Side::Buy) {
+                return Err("invalid_order_body_bounds");
+            }
+            match quote_buy_order_bounds(
+                &quote_size,
+                &terms.balance_grid,
+                &schedules,
+                &terms.balance_grid,
+            ) {
+                Opt::Some { value } => Ok((value.worst_debit, value.worst_loss)),
+                Opt::None => Err("invalid_order_body_bounds"),
+            }
+        }
+        OrderQtyWire::RfqQuote {
+            qty,
+            target_cost,
+            yes_bid,
+            no_bid,
+        } => {
+            if !terms.is_binary {
+                return Err("invalid_order_body_bounds");
+            }
+            let full = terms.binary_unit()?.clone();
+            let mut worst: Option<Q> = None;
+            for bid in [yes_bid, no_bid] {
+                if !bid.is_positive() {
+                    continue;
+                }
+                let taker_px = full.sub(&bid);
+                let Q::Of {
+                    sign: Sign::Pos,
+                    size: taker_pos,
+                } = taker_px
+                else {
+                    return Err("invalid_quote_bid_price");
+                };
+                // Conservative contract quantity on the listing's exact `least_fill` grid:
+                // contract-count RFQ uses `qty`; target-cost RFQ computes `ceil_grid(tc / (F - bid))`
+                // so maker leverage (e.g. `$10` at `$0.90` NO bid => `100` contracts = `$90+` outlay)
+                // and non-integer quotients (e.g. `$10 / $0.45 => 23` contracts on 1-lot grid) are
+                // always strictly upper-bounded and accepted by `#![no_std]` `binary_order_debit`.
+                let contracts = if let Some(ref q) = qty {
+                    q.clone()
+                } else if let Some(ref tc) = target_cost {
+                    let raw = tc.over(Sign::Pos, &taker_pos);
+                    exact::amount::Rounding::Up.apply(&terms.least_fill, &raw)
+                } else {
+                    return Err("unbounded_rfq_exposure");
+                };
+                // A bid lies on the step of the price band it is in; its fills can land on the
+                // finest step of any band, which the worst-case debit rounds over.
+                let on_grid = terms
+                    .tick_at(&bid)
+                    .is_some_and(|tick| exact::amount::Rounding::Up.apply(&tick, &bid) == bid);
+                if !on_grid {
+                    return Err("off_grid_quote_bid");
+                }
+                let spec = OrderSpec {
+                    side: Side::Buy,
+                    quantity: contracts,
+                    limit: bid,
+                    least_fill: terms.least_fill.clone(),
+                    price_tick: terms.finest_tick(),
+                };
+                let Opt::Some { value } =
+                    binary_order_debit(&spec, &full, &schedules, &terms.balance_grid)
+                else {
+                    return Err("invalid_order_body_bounds");
+                };
+                worst = Some(match worst {
+                    None => value,
+                    Some(cur) => cur.max(&value),
+                });
+            }
+            match worst {
+                Some(w) => Ok((w.clone(), w)),
+                None => Err("quote_bids_both_zero"),
+            }
+        }
+        OrderQtyWire::ContractsAtLimit {
+            qty,
+            limit_price,
+            max_fill_price,
+        } => {
+            if terms.cash_claim() {
+                let funding = terms.award_funding()?;
+                // A limit lies on the step of the price band it is in; its fills can land on the
+                // finest step of any band, which the worst-case debit rounds over.
+                let on_grid = terms.tick_at(&limit_price).is_some_and(|tick| {
+                    exact::amount::Rounding::Up.apply(&tick, &limit_price) == limit_price
+                });
+                if !on_grid {
+                    return Err("off_grid_limit");
+                }
+                let price_tick = terms.finest_tick();
+                let spec = OrderSpec {
+                    side: wire.side,
+                    quantity: qty,
+                    limit: limit_price,
+                    least_fill: terms.least_fill,
+                    price_tick,
+                };
+                match funding.debit(&spec, &schedules, &terms.balance_grid) {
+                    Opt::Some { value } => Ok((value.clone(), value)),
+                    Opt::None => Err("invalid_order_body_bounds"),
+                }
+            } else {
+                if terms.short_unbounded && matches!(wire.side, Side::Sell) {
+                    return Err("unbounded_short_derivative");
+                }
+                let cs_pos = match &terms.contract_size {
+                    Q::Of {
+                        sign: Sign::Pos,
+                        size,
+                    } => size,
+                    Q::Zero
+                    | Q::Of {
+                        sign: Sign::Neg, ..
+                    } => {
+                        return Err("invalid_order_body_bounds");
+                    }
+                };
+                let effective_qty = qty.mul(&terms.contract_size);
+                let effective_least_fill = terms.least_fill.times(cs_pos);
+                let max_px = match max_fill_price {
+                    Some(value) => Opt::Some { value },
+                    None => Opt::None,
+                };
+                match linear_order_bounds(
+                    wire.side,
+                    &effective_qty,
+                    &effective_least_fill,
+                    &limit_price,
+                    &max_px,
+                    false,
+                    &Opt::None,
+                    &schedules,
+                    &terms.balance_grid,
+                ) {
+                    Opt::Some { value } => Ok((value.worst_debit, value.worst_loss)),
+                    Opt::None => Err("invalid_order_body_bounds"),
+                }
+            }
+        }
     }
 }
 

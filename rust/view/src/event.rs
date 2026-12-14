@@ -273,6 +273,21 @@ pub enum AccountFact {
         effective_at: UtcInstant,
         source: SourceVersion,
     },
+    /// An order the venue states open in the account, which no submission on the tape names
+    /// (one the desk entered before this tape began, or one entered elsewhere): custody holds it
+    /// as the venue states it (ACCEPTANCE B2). Its bounds are the gate's own for its remaining
+    /// quantity at its limit, so its hold is reserved, it can be cancelled, and it is released by
+    /// the same closure as an order the desk sent. It is not the desk's submission.
+    HeldOrder {
+        client_order_id: String,
+        order_id: String,
+        order_intent: OrderIntent,
+        listing: Agreement,
+        qty: Q,
+        limit: Q,
+        worst_debit: Q,
+        worst_loss: Q,
+    },
     /// A keeper's complete settlement record for an order: all its posting IDs and the remaining
     /// continuation requirement. A terminal order status alone must never emit this event.
     OrderPostingClosure {

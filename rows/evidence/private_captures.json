@@ -1172,6 +1172,10 @@
   "operating-20261213T0105Z-prefix/ledger_00000001.zst": {
    "bytes": 2328285,
    "sha256": "b7a12772a7337612471140898ecef4a85b0e800cf1437dc2312b5bede26cbbeb"
+  },
+  "tape-20261214T0536Z-first-ledger/ledger_00000000.zst": {
+   "bytes": 7147920,
+   "sha256": "650f8328d1ff50671c7cb7b8cf9386c5af5eec20f90a6f520f7e8aba4df0ef1d"
   }
  }
 }

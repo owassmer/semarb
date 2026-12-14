@@ -3,6 +3,18 @@
 use super::*;
 use exact::conservation::{closed_shortfall, remaining_commitment};
 
+/// The venue's statement of one open order that custody holds (`AccountFact::HeldOrder`).
+pub(super) struct Held<'a> {
+    pub order_id: &'a str,
+    pub asset: &'a Asset,
+    pub order_intent: OrderIntent,
+    pub listing: &'a Agreement,
+    pub qty: &'a Q,
+    pub limit: &'a Q,
+    pub worst_debit: &'a Q,
+    pub worst_loss: &'a Q,
+}
+
 /// A partition of recorded cash, independent of funding authority and of
 /// whether the desk sent these orders. No inference from receipt proximity.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -232,6 +244,9 @@ pub(super) struct Recoveries {
     limits: BTreeMap<ReserveKey, (Q, Q)>,
     // Once-only identity and sticky transport evidence survive disposition.
     contradicted: BTreeSet<ReserveKey>,
+    // Orders custody holds as the venue states them, which no submission on the tape names. They
+    // are released by the same closure as a submission, and none is the desk's own.
+    held: BTreeSet<ReserveKey>,
     // Identity of each loss already accrued from a negative fee/carry posting.
 }
 
@@ -321,12 +336,66 @@ impl View {
     /// on this account.
     pub fn desk_submitted(&self, ledger: &AccountLedger, order_id: &str) -> bool {
         ledger.orders.get(order_id).is_some_and(|order| {
-            self.recoveries.submitted.contains_key(&(
+            let key = (
                 ledger.origin.clone(),
                 ledger.account.clone(),
                 order.client_order_id.clone(),
-            ))
+            );
+            self.recoveries.submitted.contains_key(&key) && !self.recoveries.held.contains(&key)
         })
+    }
+
+    /// Hold an order the venue states open which no submission on the tape names: its reserve
+    /// at the gate's bounds, its venue identity, and its stated quantity and limit for the
+    /// closure that releases it. It is recorded as held, never as the desk's own.
+    pub(super) fn hold_order(&mut self, key: ReserveKey, held: Held<'_>, cut: u64) {
+        if key.2.is_empty()
+            || held.worst_debit.is_negative()
+            || held.worst_loss.is_negative()
+            || self.recoveries.submitted.contains_key(&key)
+            || self.open_reserves.contains_key(&key)
+            || self.recoveries.active.contains_key(&key)
+            || self.committed_filled_loss.contains_key(&key)
+            || self.released_zero_fill_reserves.contains_key(&key)
+        {
+            return;
+        }
+        let live = self.accounts.values().any(|ledger| {
+            ledger.origin == key.0
+                && ledger.account == key.1
+                && ledger
+                    .orders
+                    .get(held.order_id)
+                    .is_some_and(|order| !order.terminal && order.client_order_id == key.2)
+        });
+        if !live {
+            return;
+        }
+        let reserve = Reserve {
+            client_order_id: key.2.clone(),
+            origin: key.0.clone(),
+            account: key.1.clone(),
+            asset: held.asset.clone(),
+            worst_debit: held.worst_debit.clone(),
+            original_debit: held.worst_debit.clone(),
+            worst_loss: held.worst_loss.clone(),
+            order_intent: Some(held.order_intent),
+            listing: Some(held.listing.clone()),
+            body_sha256: None,
+            body_bytes: 0,
+            governing_term_sources: Vec::new(),
+            dispatch_status: Some(DispatchOutcome::Accepted),
+            terminal_filled_cut: None,
+        };
+        self.order_id_to_client
+            .entry((key.0.clone(), key.1.clone(), held.order_id.to_owned()))
+            .or_insert(key.2.clone());
+        self.recoveries
+            .limits
+            .insert(key.clone(), (held.qty.clone(), held.limit.clone()));
+        self.recoveries.submitted.insert(key.clone(), (cut, reserve.clone()));
+        self.recoveries.held.insert(key.clone());
+        self.open_reserves.insert(key, reserve);
     }
 
     pub fn check_own_fills(&self) -> Result<(), String> {
@@ -938,4 +1007,4 @@ impl View {
 // stated here stops the build at the statement that lacks it.
 crate::encoding::record!(ClaimCash { orders, trades, without_principal, without_matching_commission, discharges, postings });
 crate::encoding::record!(CapitalRelease { at, inventory, available, clients, cash, retracted_at, pool, listing, reserves });
-crate::encoding::record!(Recoveries { active, last_change, history, submitted, entries, limits, contradicted });
+crate::encoding::record!(Recoveries { active, last_change, history, submitted, entries, limits, contradicted, held });

@@ -576,6 +576,114 @@ fn advance(view: &mut View, ops: &mut Vec<Op>, cut: u64, stamp: Stamp) {
     ops.push(Op::Advance);
 }
 
+/// Each order the venue states open in an account in custody that no submission on the tape
+/// names, priced as the gate prices an order (`codec::order_wire::recompute_wire_order_bounds_at`)
+/// for its remaining quantity at its limit: the `AccountFact::HeldOrder` that makes it custody's
+/// (ACCEPTANCE B2). An open order custody cannot price is refused with the order as its witness:
+/// held unpriced, its hold would be counted as cash.
+fn held_orders(view: &View, decoded: &[Event], stamp: Stamp) -> Result<Vec<Event>, DecodeError> {
+    let mut held = Vec::new();
+    for event in decoded {
+        let Event::OrderState {
+            origin,
+            account,
+            asset,
+            order_id,
+            terminal: false,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if view.custody_start(origin).is_none() {
+            continue;
+        }
+        let Some(order) = view
+            .account(origin, account, asset)
+            .and_then(|ledger| ledger.orders.get(order_id))
+        else {
+            continue;
+        };
+        if order.terminal || order.client_order_id.is_empty() {
+            continue;
+        }
+        let key = (origin.clone(), account.clone(), order.client_order_id.clone());
+        if view.open_reserves().contains_key(&key)
+            || view.submission_cut(&key).is_some()
+            || view.capital_release(&key).is_some()
+        {
+            continue;
+        }
+        let refuse = |reason: &str| {
+            DecodeError::new(
+                origin,
+                "custody/held-order",
+                format!("open order {order_id} in custody cannot be priced: {reason}"),
+            )
+        };
+        let filled = match (&order.filled, &order.stated_filled_lower_bound) {
+            (Some(filled), _) => filled.clone(),
+            (None, Some((lower, _))) => lower.clone(),
+            (None, None) => exact::num::Q::zero(),
+        };
+        let remaining = order.qty.sub(&filled);
+        if !remaining.is_positive() {
+            continue;
+        }
+        let listing_code = std::str::from_utf8(order.listing.id().code())
+            .map_err(|_| refuse("listing code is not UTF-8"))?;
+        let intent = codec::order_wire::OutboundOrderIntent {
+            origin: origin.clone(),
+            account: account.clone(),
+            client_order_id: order.client_order_id.clone(),
+            listing_code: listing_code.to_owned(),
+            intent: order.intent,
+            qty: remaining,
+            limit_price: order.limit.clone(),
+            worst_debit: exact::num::Q::zero(),
+            worst_loss: exact::num::Q::zero(),
+            time_in_force: codec::order_wire::TimeInForce::GoodTillCanceled,
+            post_only: false,
+            deadline_monotonic_ns: 0,
+        };
+        let at = utc_from_wall_ns(stamp.wall_ns);
+        let bytes = codec::order_wire::encode_order_submission(view, &intent, &at)
+            .map_err(|reason| refuse(&reason))?;
+        let wire: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| refuse("its wire is not JSON"))?;
+        let (Some(method), Some(target)) = (wire["method"].as_str(), wire["target"].as_str())
+        else {
+            return Err(refuse("its wire names no method and target"));
+        };
+        let (worst_debit, worst_loss) = codec::order_wire::recompute_wire_order_bounds_at(
+            Some(view),
+            origin,
+            account,
+            method,
+            target,
+            wire.get("body"),
+            &at,
+        )
+        .map_err(refuse)?;
+        held.push(Event::AccountEvidence {
+            origin: origin.clone(),
+            account: account.clone(),
+            asset: asset.clone(),
+            fact: view::AccountFact::HeldOrder {
+                client_order_id: order.client_order_id.clone(),
+                order_id: order_id.clone(),
+                order_intent: order.intent,
+                listing: order.listing.clone(),
+                qty: order.qty.clone(),
+                limit: order.limit.clone(),
+                worst_debit,
+                worst_loss,
+            },
+        });
+    }
+    Ok(held)
+}
+
 fn apply(view: &mut View, ops: &mut Vec<Op>, cut: u64, stamp: Stamp, event: &Event) {
     view.apply(cut, stamp, event);
     ops.push(Op::Apply {
@@ -787,6 +895,45 @@ fn close_absent(
                     details: None,
                 })
                 .collect())
+        }
+        // Every order of the origin's accounts the venue had not stated terminal: one received
+        // before the walk began that no page restated is no longer open at the venue. Its final
+        // fill count comes from the venue's fills or a later order statement, as for any order.
+        "open order" => {
+            let listed: std::collections::BTreeSet<&str> = last_page
+                .iter()
+                .filter_map(|event| {
+                    if let Event::OrderState { origin: from, order_id, .. } = event {
+                        (from == origin).then_some(order_id.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut closed = Vec::new();
+            for ledger in view.accounts().values().filter(|ledger| ledger.origin == origin) {
+                for (order_id, order) in &ledger.orders {
+                    if order.terminal || order.cut >= start || listed.contains(order_id.as_str()) {
+                        continue;
+                    }
+                    closed.push(Event::OrderState {
+                        origin: ledger.origin.clone(),
+                        account: ledger.account.clone(),
+                        asset: ledger.asset.clone(),
+                        listing: order.listing.clone(),
+                        order_id: order_id.clone(),
+                        client_order_id: order.client_order_id.clone(),
+                        side: order.side,
+                        intent: order.intent,
+                        limit: order.limit.clone(),
+                        qty: order.qty.clone(),
+                        filled: None,
+                        terminal: true,
+                        status: "absent from the venue's open orders".to_owned(),
+                    });
+                }
+            }
+            Ok(closed)
         }
         other => Err(DecodeError::new(
             origin,
@@ -1455,6 +1602,23 @@ impl Fold {
                                         }
                                     }
                                     decoded.extend(compiled);
+                                }
+                                // An order the venue states open in an account in custody, which no
+                                // submission on the tape names, is held as the venue states it.
+                                match held_orders(&self.view, &decoded, stamp) {
+                                    Ok(held) => {
+                                        for event in &held {
+                                            if keep(event) {
+                                                apply(&mut self.view, &mut self.ops, cut, stamp, event);
+                                                applied_any = true;
+                                            }
+                                        }
+                                        decoded.extend(held);
+                                    }
+                                    Err(err) => {
+                                        stats.errors += 1;
+                                        decode_error = Some(err);
+                                    }
                                 }
                                     if !applied_any {
                                         advance(&mut self.view, &mut self.ops, cut, stamp);
