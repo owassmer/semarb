@@ -14,7 +14,7 @@ use burn::prelude::*;
 use reading::processor::Processor;
 use reading::safetensors::hex;
 use reading::semantic::model::{BindingTarget, ByteSpan, GraphChoice, SemanticGraph, TypedEdge};
-use reading::semantic::shard::{CausalShard, FamilyPartition, Name};
+use reading::semantic::shard::{CausalShard, FamilyPartition, Name, Window};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -240,16 +240,15 @@ fn build_real_pmus_shard(dir: &Path) -> Result<(String, usize, usize, usize, usi
 }
 
 #[test]
-#[ignore = "requires verified GLiNER2.5 checkpoint at SEMARB_TEST_READER"]
 fn open_vocabulary_semantic_graph_backpropagates_through_backbone_and_all_heads(
 ) -> Result<(), String> {
-    let checkpoint = PathBuf::from(std::env::var_os("SEMARB_TEST_READER").ok_or("reader path")?);
+    let checkpoint = PathBuf::from(std::env::var_os("SEMARB_TEST_READER").ok_or("SEMARB_TEST_READER names the verified GLiNER2.5 checkpoint directory")?);
     let processor = Processor::load(&checkpoint).map_err(|e| e.to_string())?;
     let dir = temp_dir("pmus");
     let (layer, lo_start, lo_end, hi_start, hi_end) = build_real_pmus_shard(&dir)?;
 
     let cut_ns = 1_797_134_400_000_000_020u64;
-    let shard = CausalShard::load(&dir, cut_ns, &FamilyPartition::default(), None)?;
+    let shard = CausalShard::load(&dir, Window::before(cut_ns), &FamilyPartition::default())?;
     assert_eq!(shard.slot_choices.len(), 2);
     assert_eq!(shard.role_contrasts.len(), 2);
 
@@ -323,7 +322,10 @@ fn open_vocabulary_semantic_graph_backpropagates_through_backbone_and_all_heads(
     assert_eq!(step.encoded_layers, 2);
     assert!(step.slot_choice.as_ref().is_some_and(|l| l.observed == 2));
     assert!(step.role_contrast.as_ref().is_some_and(|l| l.observed == 2));
-    assert!(step.graph_choice.as_ref().is_some_and(|l| l.observed == 1));
+    assert!(step
+        .graph_choices
+        .get("compositional_binding")
+        .is_some_and(|l| l.observed == 1));
 
     let total = step.total_loss()?.ok_or("missing total loss")?;
     let total_val = total
@@ -445,7 +447,7 @@ fn open_vocabulary_semantic_graph_backpropagates_through_backbone_and_all_heads(
         registry: "venue".into(),
         code: "polymarket-us".into(),
     });
-    let held = CausalShard::load(&dir, 20, &holdout, None)?;
+    let held = CausalShard::load(&dir, Window::before(20), &holdout)?;
     assert!(held.slot_choices.is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -453,16 +455,15 @@ fn open_vocabulary_semantic_graph_backpropagates_through_backbone_and_all_heads(
 }
 
 #[test]
-#[ignore = "requires verified GLiNER2.5 checkpoint at SEMARB_TEST_READER"]
 fn differential_lr_training_reduces_loss_and_checkpoints_round_trip_with_corruption_refusal(
 ) -> Result<(), String> {
     use reading::semantic::train::SemanticTrainer;
 
-    let checkpoint = PathBuf::from(std::env::var_os("SEMARB_TEST_READER").ok_or("reader path")?);
+    let checkpoint = PathBuf::from(std::env::var_os("SEMARB_TEST_READER").ok_or("SEMARB_TEST_READER names the verified GLiNER2.5 checkpoint directory")?);
     let dir = temp_dir("train-roundtrip");
     let _ = build_real_pmus_shard(&dir)?;
     let cut_ns = 1_797_134_400_000_000_020u64;
-    let shard = CausalShard::load(&dir, cut_ns, &FamilyPartition::default(), None)?;
+    let shard = CausalShard::load(&dir, Window::before(cut_ns), &FamilyPartition::default())?;
     let manifest_sha = SemanticTrainer::manifest_digest(&dir)?;
 
     let mut trainer = SemanticTrainer::new(&checkpoint, Device::flex().autodiff(), 0.01)?;

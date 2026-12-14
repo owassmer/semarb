@@ -36,6 +36,28 @@ pub enum BindingTarget {
     Descriptor(String),
     /// Calibrated abstention: no declared field or span satisfies the relation (`none`).
     Null,
+    /// A composed subgraph: an operator named by `head` over role-labelled parts, each itself
+    /// a target. Parts are unordered; a part's role names its place (the order of an
+    /// operator's operands is carried by the roles, never by position), and nesting is free.
+    Composed {
+        head: String,
+        parts: Vec<(String, BindingTarget)>,
+    },
+}
+
+impl BindingTarget {
+    /// Every `(layer, span)` this target cites, at any depth.
+    pub fn spans<'a>(&'a self, out: &mut Vec<(&'a str, ByteSpan)>) {
+        match self {
+            Self::Span { layer, bytes } => out.push((layer.as_str(), *bytes)),
+            Self::Descriptor(_) | Self::Null => {}
+            Self::Composed { parts, .. } => {
+                for (_, part) in parts {
+                    part.spans(out);
+                }
+            }
+        }
+    }
 }
 
 /// A directed typed semantic edge `(source_span, relation_descriptor, target)`.

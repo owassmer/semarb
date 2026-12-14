@@ -33,9 +33,14 @@ use crate::semantic::shard::{
     BodyRecord, CausalShard, ContextualOccurrence, Name, RoleContrastExample, SlotChoiceExample,
 };
 
-fn f32_from_usize(n: usize) -> Result<f32, String> {
-    let small = u16::try_from(n).map_err(|_| format!("dimension/count {n} exceeds u16"))?;
-    Ok(f32::from(small))
+/// A count as a float, exactly up to 2^53 and with no ceiling: its high and low 32-bit words.
+pub fn count_f64(n: usize) -> Result<f64, String> {
+    let wide = u64::try_from(n).map_err(|_| format!("count {n} exceeds 64 bits"))?;
+    let high = u32::try_from(wide >> 32).map_err(|_| "high word exceeds 32 bits")?;
+    let low = u32::try_from(wide & u64::from(u32::MAX)).map_err(|_| "low word exceeds 32 bits")?;
+    // classified(wire_fact): 2^32, the weight of the high 32-bit word
+    let word = 4_294_967_296.0f64;
+    Ok(f64::from(high) * word + f64::from(low))
 }
 
 fn hidden_sqrt() -> f32 {
@@ -170,7 +175,7 @@ impl SubgraphComposer {
         if edges.is_empty() {
             return Ok(self.norm.forward(head));
         }
-        let inv_count = 1.0f32 / f32_from_usize(edges.len())?;
+        let inv_count = 1.0f64 / count_f64(edges.len())?;
         let mut messages = Vec::with_capacity(edges.len());
         for (rel, child) in edges {
             let modulated = child.clone() + child.clone() * tanh(self.rel_mod.forward(rel.clone()));
@@ -247,8 +252,8 @@ pub struct SlotPrediction {
     pub version: u64,
     pub candidates: Vec<Option<Name>>,
     pub probabilities: Vec<f32>,
-    pub compatible_mass: f32,
-    pub nll: f32,
+    pub compatible_mass: f64,
+    pub nll: f64,
     pub null_probability: Option<f32>,
     pub top_index: usize,
     pub top_is_compatible: bool,
@@ -258,8 +263,8 @@ pub struct SlotPrediction {
 #[derive(Clone, Debug)]
 pub struct ShardEvaluation {
     pub choices: usize,
-    pub mean_nll: f32,
-    pub mean_compatible_mass: f32,
+    pub mean_nll: f64,
+    pub mean_compatible_mass: f64,
     pub top_compatible_hits: usize,
     pub predictions: Vec<SlotPrediction>,
 }
@@ -269,8 +274,8 @@ pub struct ShardEvaluation {
 #[derive(Clone, Debug)]
 pub struct GraphEvaluation {
     pub choices: usize,
-    pub mean_nll: f32,
-    pub mean_compatible_mass: f32,
+    pub mean_nll: f64,
+    pub mean_compatible_mass: f64,
     pub top_compatible_hits: usize,
 }
 
@@ -278,23 +283,26 @@ pub struct GraphEvaluation {
 pub struct SemanticStep {
     pub slot_choice: Option<Loss>,
     pub role_contrast: Option<Loss>,
-    pub graph_choice: Option<Loss>,
+    /// Graph choices by the task each names (amendments, determinations, any task a producer
+    /// states): each task is its own proper score, so no task's count weighs on another's.
+    pub graph_choices: BTreeMap<String, Loss>,
     pub encoded_layers: usize,
     pub encoded_descriptors: usize,
 }
 
 impl SemanticStep {
-    /// Combined differentiable objective summing mean per-task losses over observed tasks.
+    /// The objective: the sum over observed tasks of each task's mean log loss.
     pub fn total_loss(&self) -> Result<Option<Tensor<1>>, String> {
         let mut terms = Vec::new();
-        for loss in [&self.slot_choice, &self.role_contrast, &self.graph_choice]
+        for loss in [&self.slot_choice, &self.role_contrast]
             .into_iter()
             .flatten()
+            .chain(self.graph_choices.values())
         {
             if loss.observed == 0 {
                 return Err("zero observed count on active loss".into());
             }
-            let denom = f32_from_usize(loss.observed)?;
+            let denom = count_f64(loss.observed)?;
             terms.push(loss.sum.clone().div_scalar(denom));
         }
         let mut iter = terms.into_iter();
@@ -446,7 +454,7 @@ impl SemanticGraph {
             return Err("slot choice requires at least one occurrence and candidate".into());
         }
         let rel_vec = self.cached_descriptor(descriptors, processor, relation_text)?;
-        let inv_obs = 1.0f32 / f32_from_usize(span_vecs.len())?;
+        let inv_obs = 1.0f64 / count_f64(span_vecs.len())?;
         let mut cand_logits = Vec::with_capacity(candidates.len());
         for cand in candidates {
             let target = match cand {
@@ -478,6 +486,41 @@ impl SemanticGraph {
         let encoded = self.encode_descriptor(processor, text)?;
         cache.insert(text.to_owned(), encoded.clone());
         Ok(encoded)
+    }
+
+    /// The vector a binding target is: a span read in its context, an open-vocabulary
+    /// descriptor, the abstention anchor, or a composed subgraph, which the composer reads from
+    /// its operator and its role-labelled parts at any depth. Composed vectors are kept by their
+    /// target, so a subtree shared by many alternatives is composed once.
+    fn target_vector(
+        &self,
+        target: &BindingTarget,
+        span: &mut dyn FnMut(&str, ByteSpan) -> Result<Tensor<2>, String>,
+        descriptors: &mut BTreeMap<String, Tensor<2>>,
+        composed: &mut BTreeMap<BindingTarget, Tensor<2>>,
+        processor: &Processor,
+    ) -> Result<Tensor<2>, String> {
+        match target {
+            BindingTarget::Span { layer, bytes } => span(layer, *bytes),
+            BindingTarget::Descriptor(text) => self.cached_descriptor(descriptors, processor, text),
+            BindingTarget::Null => Ok(self.heads.null_anchor.val()),
+            BindingTarget::Composed { head, parts } => {
+                if let Some(existing) = composed.get(target) {
+                    return Ok(existing.clone());
+                }
+                let head_vec = self.cached_descriptor(descriptors, processor, head)?;
+                let mut edges = Vec::with_capacity(parts.len());
+                for (role, part) in parts {
+                    let role_vec = self.cached_descriptor(descriptors, processor, role)?;
+                    let part_vec =
+                        self.target_vector(part, span, descriptors, composed, processor)?;
+                    edges.push((role_vec, part_vec));
+                }
+                let vector = self.heads.composer.compose(head_vec, &edges)?;
+                composed.insert(target.clone(), vector.clone());
+                Ok(vector)
+            }
+        }
     }
 
     /// Run one differentiable forward pass over an entire `CausalShard` and optional
@@ -530,8 +573,10 @@ impl SemanticGraph {
             for alt in &gc.alternatives {
                 for edge in alt {
                     needed_layers.push(edge.source_layer.clone());
-                    if let BindingTarget::Span { layer, .. } = &edge.target {
-                        needed_layers.push(layer.clone());
+                    let mut spans = Vec::new();
+                    edge.target.spans(&mut spans);
+                    for (layer, _) in spans {
+                        needed_layers.push(layer.to_owned());
                     }
                 }
             }
@@ -615,8 +660,10 @@ impl SemanticGraph {
             }
         }
 
-        // 3. General compositional graph choices (execution-guided / multi-edge partitions).
-        let mut graph_loss: Option<Loss> = None;
+        // 3. General compositional graph choices (execution-guided / multi-edge partitions),
+        //    each task its own score.
+        let mut graph_losses = BTreeMap::<String, Loss>::new();
+        let mut composed = BTreeMap::<BindingTarget, Tensor<2>>::new();
         for gc in extra_choices {
             if gc.alternatives.len() != gc.compatible.len() || gc.alternatives.is_empty() {
                 return Err(format!("invalid graph choice `{}`", gc.id));
@@ -640,38 +687,42 @@ impl SemanticGraph {
                         .encode(src_states, src_tok.token_range(&edge.source_bytes.range())?)?;
                     let rel_vec =
                         self.cached_descriptor(&mut descriptors, processor, &edge.relation)?;
-                    let tgt_vec = match &edge.target {
-                        BindingTarget::Span { layer, bytes } => {
-                            let t_tok = tokenized
-                                .get(layer)
-                                .ok_or("missing tokenized body for graph target")?;
-                            let t_states = page_states
-                                .get(layer)
-                                .ok_or("missing states for graph target")?;
-                            self.heads
-                                .span
-                                .encode(t_states, t_tok.token_range(&bytes.range())?)?
-                        }
-                        BindingTarget::Descriptor(text) => {
-                            self.cached_descriptor(&mut descriptors, processor, text)?
-                        }
-                        BindingTarget::Null => self.heads.null_anchor.val(),
+                    let mut span_of = |layer: &str, bytes: ByteSpan| -> Result<Tensor<2>, String> {
+                        let t_tok = tokenized
+                            .get(layer)
+                            .ok_or("missing tokenized body for graph target")?;
+                        let t_states = page_states
+                            .get(layer)
+                            .ok_or("missing states for graph target")?;
+                        self.heads
+                            .span
+                            .encode(t_states, t_tok.token_range(&bytes.range())?)
                     };
+                    let tgt_vec = self.target_vector(
+                        &edge.target,
+                        &mut span_of,
+                        &mut descriptors,
+                        &mut composed,
+                        processor,
+                    )?;
                     edge_scores.push(self.heads.relation.score(src_vec, rel_vec, tgt_vec));
                 }
                 alt_scores.push(Tensor::cat(edge_scores, 0).sum());
             }
             if let Some(item_loss) = event_loss(Tensor::cat(alt_scores, 0), &gc.compatible)? {
-                match &mut graph_loss {
+                match graph_losses.get_mut(&gc.task) {
                     Some(acc) => {
                         acc.sum = acc.sum.clone() + item_loss;
                         acc.observed += 1;
                     }
                     None => {
-                        graph_loss = Some(Loss {
-                            sum: item_loss,
-                            observed: 1,
-                        });
+                        graph_losses.insert(
+                            gc.task.clone(),
+                            Loss {
+                                sum: item_loss,
+                                observed: 1,
+                            },
+                        );
                     }
                 }
             }
@@ -680,7 +731,7 @@ impl SemanticGraph {
         Ok(SemanticStep {
             slot_choice: slot_loss,
             role_contrast: contrast_loss,
-            graph_choice: graph_loss,
+            graph_choices: graph_losses,
             encoded_layers: page_states.len(),
             encoded_descriptors: descriptors.len(),
         })
@@ -726,8 +777,8 @@ impl SemanticGraph {
 
         let mut descriptors = BTreeMap::<String, Tensor<2>>::new();
         let mut predictions = Vec::with_capacity(shard.slot_choices.len());
-        let mut nll_sum: f32 = 0.0;
-        let mut mass_sum: f32 = 0.0;
+        let mut nll_sum: f64 = 0.0;
+        let mut mass_sum: f64 = 0.0;
         let mut top_compatible_hits: usize = 0;
 
         for ch in &shard.slot_choices {
@@ -762,13 +813,13 @@ impl SemanticGraph {
             {
                 return Err("non-finite evaluation probabilities".into());
             }
-            let mut compatible_mass: f32 = 0.0;
+            let mut compatible_mass: f64 = 0.0;
             let mut null_probability: Option<f32> = None;
             let mut top_index: usize = 0;
             let mut top_prob: f32 = f32::NEG_INFINITY;
             for (idx, (&prob, cand)) in probabilities.iter().zip(&ch.candidates).enumerate() {
                 if ch.compatible[idx] {
-                    compatible_mass += prob;
+                    compatible_mass += f64::from(prob);
                 }
                 if cand.is_none() {
                     null_probability = Some(prob);
@@ -782,7 +833,7 @@ impl SemanticGraph {
             if top_is_compatible {
                 top_compatible_hits += 1;
             }
-            nll_sum += nll;
+            nll_sum += f64::from(nll);
             mass_sum += compatible_mass;
             predictions.push(SlotPrediction {
                 choice_id: ch.choice_id.clone(),
@@ -790,7 +841,7 @@ impl SemanticGraph {
                 candidates: ch.candidates.clone(),
                 probabilities,
                 compatible_mass,
-                nll,
+                nll: f64::from(nll),
                 null_probability,
                 top_index,
                 top_is_compatible,
@@ -801,7 +852,7 @@ impl SemanticGraph {
         let (mean_nll, mean_compatible_mass) = if choices == 0 {
             (0.0, 0.0)
         } else {
-            let denom = f32_from_usize(choices)?;
+            let denom = count_f64(choices)?;
             (nll_sum / denom, mass_sum / denom)
         };
 
@@ -883,9 +934,11 @@ impl SemanticGraph {
                         .entry(edge.source_layer.as_str())
                         .or_default()
                         .insert((edge.source_bytes.start, edge.source_bytes.end));
-                    if let BindingTarget::Span { layer, bytes } = &edge.target {
+                    let mut spans = Vec::new();
+                    edge.target.spans(&mut spans);
+                    for (layer, bytes) in spans {
                         spans_by_layer
-                            .entry(layer.as_str())
+                            .entry(layer)
                             .or_default()
                             .insert((bytes.start, bytes.end));
                     }
@@ -910,9 +963,10 @@ impl SemanticGraph {
         }
 
         let mut descriptors = BTreeMap::<String, Tensor<2>>::new();
+        let mut composed = BTreeMap::<BindingTarget, Tensor<2>>::new();
         let mut evaluated = 0usize;
-        let mut nll_sum = 0.0f32;
-        let mut mass_sum = 0.0f32;
+        let mut nll_sum = 0.0f64;
+        let mut mass_sum = 0.0f64;
         let mut top_compatible_hits = 0usize;
 
         for gc in choices {
@@ -936,16 +990,19 @@ impl SemanticGraph {
                         .clone();
                     let rel_vec =
                         eval_model.cached_descriptor(&mut descriptors, processor, &edge.relation)?;
-                    let tgt_vec = match &edge.target {
-                        BindingTarget::Span { layer, bytes } => span_cache
-                            .get(&(layer.clone(), bytes.start, bytes.end))
+                    let mut span_of = |layer: &str, bytes: ByteSpan| -> Result<Tensor<2>, String> {
+                        Ok(span_cache
+                            .get(&(layer.to_owned(), bytes.start, bytes.end))
                             .ok_or("missing cached target span for graph choice")?
-                            .clone(),
-                        BindingTarget::Descriptor(text) => {
-                            eval_model.cached_descriptor(&mut descriptors, processor, text)?
-                        }
-                        BindingTarget::Null => eval_model.heads.null_anchor.val(),
+                            .clone())
                     };
+                    let tgt_vec = eval_model.target_vector(
+                        &edge.target,
+                        &mut span_of,
+                        &mut descriptors,
+                        &mut composed,
+                        processor,
+                    )?;
                     edge_scores.push(eval_model.heads.relation.score(src_vec, rel_vec, tgt_vec));
                 }
                 alt_scores.push(Tensor::cat(edge_scores, 0).sum());
@@ -967,12 +1024,12 @@ impl SemanticGraph {
             {
                 return Err("non-finite graph choice evaluation".into());
             }
-            let mut comp_mass = 0.0f32;
+            let mut comp_mass = 0.0f64;
             let mut top_idx = 0usize;
             let mut top_p = f32::NEG_INFINITY;
             for (idx, &p) in probs.iter().enumerate() {
                 if gc.compatible[idx] {
-                    comp_mass += p;
+                    comp_mass += f64::from(p);
                 }
                 if p > top_p {
                     top_p = p;
@@ -983,14 +1040,14 @@ impl SemanticGraph {
                 top_compatible_hits += 1;
             }
             evaluated += 1;
-            nll_sum += nll;
+            nll_sum += f64::from(nll);
             mass_sum += comp_mass;
         }
 
         let (mean_nll, mean_compatible_mass) = if evaluated == 0 {
             (0.0, 0.0)
         } else {
-            let denom = f32_from_usize(evaluated)?;
+            let denom = count_f64(evaluated)?;
             (nll_sum / denom, mass_sum / denom)
         };
         Ok(GraphEvaluation {

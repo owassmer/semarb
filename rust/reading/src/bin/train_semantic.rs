@@ -1,18 +1,30 @@
 //! System One open-vocabulary compositional trainer & prospective evaluator.
 //!
 //! Runs identically on Flex CPU (`--device flex`) and CUDA GPU (`--features cuda --device cuda:0`).
-//! Evaluates step-0 zero-shot baseline BEFORE any optimizer update, trains strictly on
-//! `usable_from.seq < train_cut` over non-heldout source/construction families, evaluates
-//! prospectively on held-out issuer families and held-out constructions at `eval_cut`,
-//! and commits weights + optimizer state + provenance to a self-checking SHA-256 checkpoint.
+//!
+//! It trains on every supervision target a shard holds before `--train-cut-ns`: the slot
+//! bindings and role contrasts the venues' own fields establish, the amendments, and the lessons
+//! every public determination teaches about its construction's payout program. It evaluates
+//! three ways, each before any update (step 0) and after every epoch:
+//! - prospectively: the training families' targets that became usable in
+//!   `[train-cut, eval-cut)`, read against everything known before `eval-cut`;
+//! - on held-out issuer families (`--holdout-bps` of every constituting source, chosen by
+//!   `--seed` before any label is read), never trained on;
+//! - on held-out constructions of seen sources, likewise.
+//!
+//! With `--holdout-bps 0` nothing is held out: every family trains, and the prospective window
+//! is the only evaluation. After every epoch the weights, both optimizers and their provenance
+//! are committed to one self-checking SHA-256 checkpoint, so a run stopped at any epoch resumes
+//! from its last.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use reading::semantic::model::{GraphEvaluation, ShardEvaluation};
-use reading::semantic::shard::{CausalShard, VerifiedManifest};
+use reading::semantic::determination::DeterminationCensus;
+use reading::semantic::model::{count_f64, GraphEvaluation, ShardEvaluation};
+use reading::semantic::shard::{CausalShard, FamilyPartition, VerifiedManifest, Window};
 use reading::semantic::train::{device, prospective_family_split, SemanticTrainer};
 use serde_json::{json, Value};
 
@@ -32,6 +44,65 @@ fn graph_eval_json(ev: &GraphEvaluation) -> Value {
         "mean_compatible_mass": ev.mean_compatible_mass,
         "top_compatible_hits": ev.top_compatible_hits,
     })
+}
+
+fn census_json(c: &DeterminationCensus) -> Value {
+    json!({
+        "cases": c.cases,
+        "without_stated_value": c.without_stated_value,
+        "without_asset_unit": c.without_asset_unit,
+        "without_text": c.without_text,
+        "unreadable_payout": c.unreadable_payout,
+        "constructions": c.constructions,
+        "explained_constructions": c.explained_constructions,
+        "unexplained_constructions": c.unexplained_constructions,
+        "reproduced_cases": c.reproduced_cases,
+        "seeded": c.seeded,
+        "confirmed": c.confirmed,
+        "narrowed": c.narrowed,
+        "revised": c.revised,
+        "after_unexplained": c.after_unexplained,
+        "choices": c.choices,
+        "outside_window": c.outside_window,
+        "indistinct": c.indistinct,
+        "open_questions": c.open_questions,
+    })
+}
+
+fn shard_json(shard: &CausalShard) -> Value {
+    json!({
+        "targets_from_ns": shard.window.targets_from_ns,
+        "cut_ns": shard.window.cut_ns,
+        "slot_choices": shard.slot_choices.len(),
+        "role_contrasts": shard.role_contrasts.len(),
+        "amendment_choices": shard.amendment_choices.len(),
+        "determination_choices": shard.determination_choices.len(),
+        "cases": shard.cases.len(),
+        "revisions": shard.revisions.len(),
+        "bodies": shard.bodies.len(),
+        "determinations": census_json(&shard.determination_census),
+    })
+}
+
+/// One evaluation view and what the reader scores on it.
+struct View {
+    name: &'static str,
+    shard: CausalShard,
+}
+
+fn evaluate(trainer: &SemanticTrainer, views: &[View]) -> Result<Value, String> {
+    let mut out = serde_json::Map::new();
+    for v in views {
+        out.insert(
+            v.name.to_owned(),
+            json!({
+                "slot_choices": eval_json(&trainer.evaluate(&v.shard)?),
+                "amendments": graph_eval_json(&trainer.evaluate_amendments(&v.shard)?),
+                "determinations": graph_eval_json(&trainer.evaluate_determinations(&v.shard)?),
+            }),
+        );
+    }
+    Ok(Value::Object(out))
 }
 
 fn parse_args() -> Result<(String, BTreeMap<String, String>), String> {
@@ -62,6 +133,15 @@ fn take_req(flags: &mut BTreeMap<String, String>, key: &str) -> Result<String, S
         .ok_or_else(|| format!("missing required flag `{key}`"))
 }
 
+fn write_report(path: Option<&PathBuf>, out: &Value) -> Result<(), String> {
+    let pretty = serde_json::to_string_pretty(out).map_err(|e| e.to_string())?;
+    if let Some(p) = path {
+        fs::write(p, format!("{pretty}\n")).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    println!("{pretty}");
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let (cmd, mut flags) = parse_args()?;
     let shard_dir = PathBuf::from(take_req(&mut flags, "--shard")?);
@@ -79,7 +159,7 @@ fn run() -> Result<(), String> {
 
     let manifest = VerifiedManifest::open_and_verify(&shard_dir)?;
     let manifest_sha = SemanticTrainer::manifest_digest(&shard_dir)?;
-    let default_cut_ns = manifest.full_exclusive_cut()?;
+    let full_cut_ns = manifest.full_exclusive_cut()?;
     let tape_names: Vec<String> = manifest.tapes.keys().cloned().collect();
     let dev = device(&dev_name)?;
 
@@ -88,72 +168,94 @@ fn run() -> Result<(), String> {
         None => SemanticTrainer::new(&reader_dir, dev, weight_decay)?,
     };
 
-    if cmd == "eval" {
-        let cut_ns: u64 = match flags.remove("--cut-ns") {
-            Some(s) => s.parse().map_err(|_| "invalid --cut-ns")?,
-            None => default_cut_ns,
+    let parse_cut = |flags: &mut BTreeMap<String, String>, key: &str| -> Result<u64, String> {
+        match flags.remove(key) {
+            Some(s) => s.parse().map_err(|_| format!("invalid {key}")),
+            None => Ok(full_cut_ns),
+        }
+    };
+    let (train_cut_ns, eval_cut_ns) = if cmd == "eval" {
+        let cut = parse_cut(&mut flags, "--cut-ns")?;
+        let from = match flags.remove("--targets-from-ns") {
+            Some(s) => s.parse().map_err(|_| "invalid --targets-from-ns")?,
+            None => 0,
         };
+        (from, cut)
+    } else {
+        (
+            parse_cut(&mut flags, "--train-cut-ns")?,
+            parse_cut(&mut flags, "--eval-cut-ns")?,
+        )
+    };
+    if eval_cut_ns < train_cut_ns {
+        return Err("the evaluation cut precedes the training cut".into());
+    }
+    let split = prospective_family_split(&shard_dir, &manifest, eval_cut_ns, holdout_bps, &seed)?;
+
+    // The evaluation views: the training families' later targets, and each held-out set whole.
+    let mut views = Vec::new();
+    if eval_cut_ns > train_cut_ns {
+        views.push(View {
+            name: "prospective",
+            shard: CausalShard::load_with_manifest(
+                &shard_dir,
+                manifest.clone(),
+                Window::between(train_cut_ns, eval_cut_ns)?,
+                &split.train,
+            )?,
+        });
+    }
+    let held: [(&'static str, &Option<FamilyPartition>); 2] = [
+        ("unseen_sources", &split.unseen_sources),
+        ("unseen_constructions", &split.unseen_constructions),
+    ];
+    for (name, partition) in held {
+        if let Some(partition) = partition {
+            views.push(View {
+                name,
+                shard: CausalShard::load_with_manifest(
+                    &shard_dir,
+                    manifest.clone(),
+                    Window::before(eval_cut_ns),
+                    partition,
+                )?,
+            });
+        }
+    }
+    let views_json: serde_json::Map<String, Value> = views
+        .iter()
+        .map(|v| (v.name.to_owned(), shard_json(&v.shard)))
+        .collect();
+    let split_json = json!({
+        "total_sources": split.total_sources,
+        "heldout_sources": split.heldout_sources,
+        "total_constructions": split.total_constructions,
+        "heldout_constructions": split.heldout_constructions,
+    });
+
+    if cmd == "eval" {
         if !flags.is_empty() {
             return Err(format!(
                 "unexpected flags: {:?}",
                 flags.keys().collect::<Vec<_>>()
             ));
         }
-        let split = prospective_family_split(&shard_dir, &manifest, cut_ns, holdout_bps, &seed)?;
-        let unseen_src = CausalShard::load_with_manifest(
-            &shard_dir,
-            manifest.clone(),
-            cut_ns,
-            &split.unseen_sources,
-            None,
-        )?;
-        let unseen_con = CausalShard::load_with_manifest(
-            &shard_dir,
-            manifest,
-            cut_ns,
-            &split.unseen_constructions,
-            None,
-        )?;
-        let ev_src = trainer.evaluate(&unseen_src)?;
-        let ev_con = trainer.evaluate(&unseen_con)?;
-        let ev_src_amend = trainer.evaluate_amendments(&unseen_src)?;
         let out = json!({
             "command": "eval",
             "device": dev_name,
             "tapes": tape_names,
-            "cut_ns": cut_ns,
+            "targets_from_ns": train_cut_ns,
+            "cut_ns": eval_cut_ns,
             "steps": trainer.lineage().steps,
             "shard_manifest_sha256": SemanticTrainer::hex_digest(&manifest_sha),
             "holdout_digest": SemanticTrainer::hex_digest(&split.holdout_digest),
-            "split": {
-                "total_sources": split.total_sources,
-                "heldout_sources": split.heldout_sources,
-                "total_constructions": split.total_constructions,
-                "heldout_constructions": split.heldout_constructions,
-            },
-            "unseen_sources": eval_json(&ev_src),
-            "unseen_source_amendments": graph_eval_json(&ev_src_amend),
-            "unseen_constructions": eval_json(&ev_con),
+            "split": split_json,
+            "views": views_json,
+            "scores": evaluate(&trainer, &views)?,
         });
-        let pretty = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
-        if let Some(p) = report_path {
-            fs::write(&p, format!("{pretty}\n")).map_err(|e| format!("{}: {e}", p.display()))?;
-        }
-        println!("{pretty}");
-        return Ok(());
+        return write_report(report_path.as_ref(), &out);
     }
 
-    let train_cut_ns: u64 = match flags.remove("--train-cut-ns") {
-        Some(s) => s.parse().map_err(|_| "invalid --train-cut-ns")?,
-        None => default_cut_ns,
-    };
-    let eval_cut_ns: u64 = match flags.remove("--eval-cut-ns") {
-        Some(s) => s.parse().map_err(|_| "invalid --eval-cut-ns")?,
-        None => default_cut_ns,
-    };
-    if eval_cut_ns < train_cut_ns {
-        return Err("--eval-cut-ns must be >= --train-cut-ns".into());
-    }
     let epochs: usize = take_req(&mut flags, "--epochs")?
         .parse()
         .map_err(|_| "invalid --epochs")?;
@@ -178,35 +280,18 @@ fn run() -> Result<(), String> {
         ));
     }
 
-    let split = prospective_family_split(&shard_dir, &manifest, eval_cut_ns, holdout_bps, &seed)?;
     let train_shard = CausalShard::load_with_manifest(
         &shard_dir,
         manifest.clone(),
-        train_cut_ns,
+        Window::before(train_cut_ns),
         &split.train,
-        None,
-    )?;
-    let unseen_src = CausalShard::load_with_manifest(
-        &shard_dir,
-        manifest.clone(),
-        eval_cut_ns,
-        &split.unseen_sources,
-        None,
-    )?;
-    let unseen_con = CausalShard::load_with_manifest(
-        &shard_dir,
-        manifest,
-        eval_cut_ns,
-        &split.unseen_constructions,
-        None,
     )?;
 
     // Measure step-0 baseline BEFORE any gradient step.
-    let before_src = trainer.evaluate(&unseen_src)?;
-    let before_src_amend = trainer.evaluate_amendments(&unseen_src)?;
-    let before_con = trainer.evaluate(&unseen_con)?;
+    let baseline = evaluate(&trainer, &views)?;
 
     let mut epoch_logs = Vec::with_capacity(epochs);
+    let mut checkpoint = None;
     for epoch in 0..epochs {
         let steps = trainer.train_epoch(
             &train_shard,
@@ -217,34 +302,39 @@ fn run() -> Result<(), String> {
             head_lr,
         )?;
         let mean_loss = if steps.is_empty() {
-            0.0f32
+            0.0f64
         } else {
-            let sum: f32 = steps.iter().map(|s| s.loss).sum();
-            let denom = u16::try_from(steps.len()).map_err(|_| "epoch step count overflow")?;
-            sum / f32::from(denom)
+            let sum: f64 = steps.iter().map(|s| f64::from(s.loss)).sum();
+            sum / count_f64(steps.len())?
         };
-        let ev_src = trainer.evaluate(&unseen_src)?;
-        let ev_src_amend = trainer.evaluate_amendments(&unseen_src)?;
-        let ev_con = trainer.evaluate(&unseen_con)?;
+        let mut tasks = BTreeMap::<String, usize>::new();
+        for st in &steps {
+            *tasks.entry("slot_choice".into()).or_default() += st.slot_choices;
+            *tasks.entry("role_contrast".into()).or_default() += st.role_contrasts;
+            for (task, n) in &st.graph_choices {
+                *tasks.entry(task.clone()).or_default() += n;
+            }
+        }
+        let sha = trainer.save(
+            &checkpoint_path,
+            train_cut_ns,
+            manifest_sha,
+            split.holdout_digest,
+        )?;
+        checkpoint = Some(sha);
         let row = json!({
             "epoch": epoch + 1,
             "steps": trainer.lineage().steps,
             "minibatches": steps.len(),
             "train_mean_loss": mean_loss,
-            "unseen_sources": eval_json(&ev_src),
-            "unseen_source_amendments": graph_eval_json(&ev_src_amend),
-            "unseen_constructions": eval_json(&ev_con),
+            "targets_by_task": tasks,
+            "checkpoint_sha256": SemanticTrainer::hex_digest(&sha),
+            "scores": evaluate(&trainer, &views)?,
         });
         eprintln!("{row}");
         epoch_logs.push(row);
     }
 
-    let ckpt_sha = trainer.save(
-        &checkpoint_path,
-        train_cut_ns,
-        manifest_sha,
-        split.holdout_digest,
-    )?;
     let out = json!({
         "command": "train",
         "device": dev_name,
@@ -258,33 +348,14 @@ fn run() -> Result<(), String> {
         "obs_stride": obs_stride,
         "shard_manifest_sha256": SemanticTrainer::hex_digest(&manifest_sha),
         "holdout_digest": SemanticTrainer::hex_digest(&split.holdout_digest),
-        "checkpoint_sha256": SemanticTrainer::hex_digest(&ckpt_sha),
-        "split": {
-            "total_sources": split.total_sources,
-            "heldout_sources": split.heldout_sources,
-            "total_constructions": split.total_constructions,
-            "heldout_constructions": split.heldout_constructions,
-            "train_choices": train_shard.slot_choices.len(),
-            "train_role_contrasts": train_shard.role_contrasts.len(),
-            "train_amendment_choices": train_shard.amendment_choices.len(),
-            "train_cases": train_shard.cases.len(),
-            "train_revisions": train_shard.revisions.len(),
-            "unseen_source_choices": unseen_src.slot_choices.len(),
-            "unseen_construction_choices": unseen_con.slot_choices.len(),
-        },
-        "baseline": {
-            "unseen_sources": eval_json(&before_src),
-            "unseen_source_amendments": graph_eval_json(&before_src_amend),
-            "unseen_constructions": eval_json(&before_con),
-        },
+        "checkpoint_sha256": checkpoint.as_ref().map(SemanticTrainer::hex_digest),
+        "split": split_json,
+        "train": shard_json(&train_shard),
+        "views": views_json,
+        "baseline": baseline,
         "epochs": epoch_logs,
     });
-    let pretty = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
-    if let Some(p) = report_path {
-        fs::write(&p, format!("{pretty}\n")).map_err(|e| format!("{}: {e}", p.display()))?;
-    }
-    println!("{pretty}");
-    Ok(())
+    write_report(report_path.as_ref(), &out)
 }
 
 fn main() -> ExitCode {

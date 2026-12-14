@@ -1,0 +1,452 @@
+//! Determinations as lessons, on real settled Kalshi markets.
+//!
+//! The fixture is every settled market of one Kalshi series (KXHIGHNY, the high temperature in
+//! New York City) the venue served on 14 December 2026: each market's rules text, the value the
+//! exchange states it settled on (`expiration_value`), and what one Yes contract paid
+//! (`settlement_value_dollars`). Sibling markets of one day differ only in their strikes, so the
+//! determinations of each construction (greater than, less than, between) are trials of one
+//! payout program, and the synthesis must find a program that reproduces every one of them from
+//! the strikes the text writes and the stated value, boundaries included.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use reading::formula::Bindings;
+use reading::semantic::determination::{lessons, number_text, READING_TASK, TASK};
+use reading::semantic::graph::BindingTarget;
+use reading::semantic::shard::{
+    BodyRecord, CaseRecord, Families, Name, Receipt, SlotSite, StatedBy, TextPageRecord,
+    TextRecord, Window,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+const FIXTURE: &str = include_str!("fixtures/kalshi_kxhighny_settled.json");
+
+fn hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn name(registry: &str, code: &str) -> Name {
+    Name {
+        registry: registry.into(),
+        code: code.into(),
+    }
+}
+
+/// The spans of a rules text a template fills: each month-name date whole (a date is one
+/// value), and each other run of digits.
+fn values(text: &str) -> Vec<Range<usize>> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let month = MONTHS
+            .iter()
+            .find(|m| text.get(i..i + m.len()) == Some(**m) && bytes.get(i + m.len()) == Some(&b' '));
+        if let Some(m) = month {
+            // `Mon D, YYYY`
+            let mut j = i + m.len() + 1;
+            while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+            }
+            if text.get(j..j + 2) == Some(", ") {
+                let mut k = j + 2;
+                while bytes.get(k).is_some_and(u8::is_ascii_digit) {
+                    k += 1;
+                }
+                out.push(i..k);
+                i = k;
+                continue;
+            }
+        }
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while bytes.get(i).is_some_and(|b| b.is_ascii_digit() || *b == b'.') {
+                i += 1;
+            }
+            out.push(start..i);
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+struct Market {
+    ticker: String,
+    rules: String,
+    stated: String,
+    paid: String,
+    settled_ns: u64,
+}
+
+fn markets() -> Vec<Market> {
+    let fixture: Value = serde_json::from_str(FIXTURE).expect("fixture");
+    let mut out = Vec::new();
+    for m in fixture["markets"].as_array().expect("markets") {
+        let ts = m["settlement_ts"].as_str().expect("settlement_ts");
+        // `2026-12-13T13:08:10.389377Z` read as nanoseconds of its order, not of the calendar:
+        // the digits in sequence order the settlements exactly.
+        let digits: String = ts.chars().filter(char::is_ascii_digit).collect();
+        let settled_ns: u64 = digits[..17].parse().expect("timestamp digits");
+        out.push(Market {
+            ticker: m["ticker"].as_str().expect("ticker").into(),
+            rules: m["rules_primary"].as_str().expect("rules").into(),
+            stated: m["expiration_value"].as_str().expect("stated").into(),
+            paid: m["settlement_value_dollars"].as_str().expect("paid").into(),
+            settled_ns,
+        });
+    }
+    out.sort_by_key(|m| m.settled_ns);
+    out
+}
+
+struct View {
+    cases: Vec<CaseRecord>,
+    texts: BTreeMap<String, TextRecord>,
+    bodies: BTreeMap<String, BodyRecord>,
+    sites: BTreeMap<String, Vec<SlotSite>>,
+    cut: u64,
+}
+
+/// The corpus a shard would hold for these markets: one text per rules page, the slots each
+/// template fills (a value that differs across the siblings sharing a skeleton), and one case
+/// per determination.
+fn view(markets: &[Market]) -> View {
+    let mut bodies = BTreeMap::new();
+    let mut texts = BTreeMap::new();
+    let mut cases = Vec::new();
+    // Template: the rules text with every value written as `{}`; its members are each
+    // market's layer, value spans and text.
+    type Members = Vec<(String, Vec<Range<usize>>, String)>;
+    let mut by_skeleton: BTreeMap<String, Members> = BTreeMap::new();
+    for (i, m) in markets.iter().enumerate() {
+        let layer = hex(m.rules.as_bytes());
+        bodies.insert(
+            layer.clone(),
+            BodyRecord {
+                sha256: layer.clone(),
+                bytes: u64::try_from(m.rules.len()).expect("len"),
+                text: m.rules.clone(),
+            },
+        );
+        let spans = values(&m.rules);
+        let mut skeleton = String::new();
+        let mut at = 0;
+        for s in &spans {
+            skeleton.push_str(&m.rules[at..s.start]);
+            skeleton.push_str("{}");
+            at = s.end;
+        }
+        skeleton.push_str(&m.rules[at..]);
+        by_skeleton
+            .entry(skeleton)
+            .or_default()
+            .push((layer.clone(), spans, m.rules.clone()));
+        let receipt = Receipt {
+            tape: "kalshi-settled".into(),
+            seq: u64::try_from(i).expect("seq"),
+            wall_ns: m.settled_ns,
+            cut_ns: m.settled_ns,
+        };
+        let stated_by = StatedBy {
+            origin: "kalshi".into(),
+            grammar: "rest/markets".into(),
+        };
+        let text_id = format!("text:{}", m.ticker);
+        texts.insert(
+            text_id.clone(),
+            TextRecord {
+                id: text_id.clone(),
+                subject_agreement: name("kalshi market", &m.ticker),
+                subject_parameter: name("term", "rules_primary"),
+                stated_by: stated_by.clone(),
+                extraction: "inline-utf8".into(),
+                pages: vec![TextPageRecord {
+                    number: 1,
+                    layer,
+                    bytes: u64::try_from(m.rules.len()).expect("len"),
+                    cell: None,
+                }],
+                usable_from: receipt.clone(),
+            },
+        );
+        cases.push(CaseRecord {
+            id: format!("case:{}", m.ticker),
+            determination: format!("determination:{}", m.ticker),
+            listing: name("kalshi market", &m.ticker),
+            stated_by,
+            declared: receipt.clone(),
+            texts: vec![text_id],
+            declared_fields: vec![],
+            label: String::new(),
+            payout: m.paid.clone(),
+            unit_asset: Some(name("currency", "USD")),
+            unit_scale: "1".into(),
+            basis: None,
+            preliminary: false,
+            stated_underlying_text: Some(m.stated.clone()),
+            stated_underlying_exact: Some(m.stated.clone()),
+            supersedes: None,
+            usable_from: receipt,
+            families: Families {
+                sources: vec![name("kalshi series", "KXHIGHNY")],
+                parents: vec![],
+                construction: None,
+            },
+        });
+    }
+    let mut sites: BTreeMap<String, Vec<SlotSite>> = BTreeMap::new();
+    for (skeleton, members) in &by_skeleton {
+        let template = hex(skeleton.as_bytes());
+        let slots = members[0].1.len();
+        for k in 0..slots {
+            let varies = members
+                .iter()
+                .any(|(_, spans, text)| text[spans[k].clone()] != members[0].2[members[0].1[k].clone()]);
+            if !varies {
+                continue;
+            }
+            for (layer, spans, text) in members {
+                sites.entry(layer.clone()).or_default().push(SlotSite {
+                    template: template.clone(),
+                    slot: u32::try_from(k).expect("slot"),
+                    layer: layer.clone(),
+                    bytes: spans[k].clone(),
+                    quote: text[spans[k].clone()].to_owned(),
+                    usable_cut_ns: 0,
+                });
+            }
+        }
+    }
+    let cut = markets.iter().map(|m| m.settled_ns).max().expect("markets") + 1;
+    View {
+        cases,
+        texts,
+        bodies,
+        sites,
+        cut,
+    }
+}
+
+#[test]
+fn every_settled_kxhighny_market_is_reproduced_by_its_construction_and_teaches_its_boundaries() {
+    let markets = markets();
+    assert_eq!(markets.len(), 408);
+    let v = view(&markets);
+    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, Window::before(v.cut))
+        .expect("lessons");
+    let c = &taught.census;
+    assert_eq!(c.cases, 408);
+    assert_eq!(
+        (c.without_stated_value, c.without_asset_unit, c.without_text, c.unreadable_payout),
+        (0, 0, 0, 0)
+    );
+    // Greater than, less than, between: three constructions, each explained by programs that
+    // pay what every one of its determinations paid.
+    assert_eq!(c.constructions, 3, "{:?}", taught.constructions);
+    assert_eq!(c.explained_constructions, 3, "{:?}", c.unexplained_constructions);
+    assert_eq!(c.reproduced_cases, 408);
+    // Some determinations narrowed what the texts could mean within their construction, and
+    // every determination was read against its issuer's programs as they then stood.
+    eprintln!("census {c:?}");
+    assert!(c.choices > 0);
+    assert_eq!(c.readings + c.readings_without_contrast, 408);
+    assert!(c.readings > 0);
+    assert_eq!(c.choices + c.readings, taught.choices.len());
+    for choice in &taught.choices {
+        assert!(choice.task == TASK || choice.task == READING_TASK);
+        assert!(choice.compatible.iter().any(|&b| b) && choice.compatible.iter().any(|&b| !b));
+        // Every alternative is a whole composed program read from the listing's own text.
+        for alt in &choice.alternatives {
+            for edge in alt {
+                assert!(matches!(edge.target, BindingTarget::Composed { .. }));
+                assert!(v.bodies.contains_key(&edge.source_layer));
+            }
+        }
+    }
+
+    // The between construction pays at both of its strikes: a market at its lower strike and
+    // one at its upper strike each settled Yes, and every program left says so.
+    let between = taught
+        .constructions
+        .iter()
+        .find(|k| k.cases == 272)
+        .expect("the between construction");
+    assert!(!between.programs.is_empty());
+    for (lower_day, x, lower, upper) in [("26DEC12", "48", "48", "49"), ("26DEC11", "50", "49", "50")] {
+        let m = markets
+            .iter()
+            .find(|m| {
+                m.ticker.split('-').nth(1) == Some(lower_day)
+                    && m.stated == format!("{x}.00")
+                    && m.paid == "1.0000"
+            })
+            .expect("a boundary market");
+        let case = v
+            .cases
+            .iter()
+            .find(|c| c.listing.code == m.ticker)
+            .expect("its case");
+        let sites = &v.sites[&v.texts[&case.texts[0]].pages[0].layer];
+        let strikes: Vec<&str> = sites.iter().map(|s| s.quote.as_str()).collect();
+        assert!(strikes.contains(&lower) && strikes.contains(&upper), "{strikes:?}");
+        let mut history = Bindings::new();
+        let stated = reading::quantity::quantity(&m.stated).expect("stated");
+        history.insert("underlying".into(), stated.clone());
+        for (k, s) in sites.iter().enumerate() {
+            match reading::quantity::quantity(&s.quote) {
+                Some(value) => {
+                    history.insert(format!("underlying-slot{k}"), stated.sub(&value));
+                    history.insert(format!("slot{k}"), value);
+                }
+                None => {
+                    history.insert(format!("underlying=slot{k}"), exact::num::Q::zero());
+                }
+            }
+        }
+        for program in &between.programs {
+            let paid = program.evaluate(&history).expect("evaluates");
+            assert_eq!(
+                paid.values().map(number_text).collect::<Vec<_>>(),
+                vec!["1".to_owned()],
+                "{} at {x}",
+                m.ticker
+            );
+        }
+    }
+}
+
+#[test]
+fn a_determination_that_contradicts_its_siblings_leaves_its_construction_unexplained() {
+    let mut markets = markets();
+    // Adversarial: one market settled at its lower strike now says it paid nothing, while every
+    // other market of its construction at a lower strike paid one.
+    let m = markets
+        .iter_mut()
+        .find(|m| m.ticker == "KXHIGHNY-26DEC12-B48.5")
+        .expect("the boundary market");
+    assert_eq!((m.stated.as_str(), m.paid.as_str()), ("48.00", "1.0000"));
+    m.paid = "0.0000".into();
+    let v = view(&markets);
+    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, Window::before(v.cut))
+        .expect("lessons");
+    let c = &taught.census;
+    assert_eq!(c.constructions, 3);
+    assert_eq!(c.explained_constructions, 2, "{:?}", taught.constructions);
+    assert_eq!(c.reproduced_cases, 408 - 272);
+    let between = taught
+        .constructions
+        .iter()
+        .find(|k| k.cases == 272)
+        .expect("the between construction");
+    assert!(between.programs.is_empty() && between.unexplained.is_some());
+
+    // And a determination with no stated value teaches nothing and is counted, not dropped.
+    let mut v = view(&markets);
+    v.cases[0].stated_underlying_text = None;
+    v.cases[0].stated_underlying_exact = None;
+    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, Window::before(v.cut))
+        .expect("lessons");
+    assert_eq!(taught.census.without_stated_value, 1);
+    assert_eq!(taught.census.cases, 408);
+}
+
+#[test]
+fn a_window_admits_only_the_lessons_that_became_known_inside_it() {
+    let markets = markets();
+    let v = view(&markets);
+    let all = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, Window::before(v.cut))
+        .expect("lessons");
+    // The lessons come where the version spaces narrowed: cut the window at the middle one.
+    let mut taught_at: Vec<u64> = all
+        .choices
+        .iter()
+        .map(|c| {
+            let ticker = c.id.rsplit(':').next().expect("case id");
+            markets
+                .iter()
+                .find(|m| m.ticker == ticker)
+                .expect("a lesson's market")
+                .settled_ns
+        })
+        .collect();
+    taught_at.sort_unstable();
+    eprintln!("lessons at {taught_at:?}, census {:?}", all.census);
+    let mid = taught_at[taught_at.len() / 2];
+    let later = lessons(
+        &v.cases,
+        &v.texts,
+        &v.bodies,
+        &v.sites,
+        Window::between(mid, v.cut).expect("window"),
+    )
+    .expect("lessons");
+    // The same version spaces narrowed the same way; only which lessons are targets differs.
+    assert_eq!(all.census.narrowed, later.census.narrowed);
+    assert_eq!(all.census.revised, later.census.revised);
+    assert!(later.census.outside_window > 0);
+    let ids: std::collections::BTreeSet<&str> = all.choices.iter().map(|c| c.id.as_str()).collect();
+    assert!(later.choices.iter().all(|c| ids.contains(c.id.as_str())));
+    assert!(!later.choices.is_empty() && later.choices.len() < all.choices.len());
+}
+
+/// The reader learns from a determination through the composed program: one lesson within a
+/// construction and one reading, on the real markets, put through the verified GLiNER2.5
+/// checkpoint in one differentiable pass. Both are scored as their own tasks, the loss is
+/// finite, and the gradient reaches the composer, the relation head and the backbone.
+#[cfg(feature = "encoder")]
+#[test]
+fn determination_lessons_train_the_reader_through_their_composed_programs() -> Result<(), String> {
+    use burn::optim::GradientsParams;
+    use burn::prelude::*;
+    use reading::processor::Processor;
+    use reading::semantic::graph::GraphChoice;
+    use reading::semantic::model::SemanticGraph;
+
+    let checkpoint = std::path::PathBuf::from(
+        std::env::var_os("SEMARB_TEST_READER")
+            .ok_or("SEMARB_TEST_READER names the verified GLiNER2.5 checkpoint directory")?,
+    );
+    let markets = markets();
+    let v = view(&markets);
+    let taught = lessons(&v.cases, &v.texts, &v.bodies, &v.sites, Window::before(v.cut))?;
+    let mut batch: Vec<GraphChoice> = Vec::new();
+    for task in [TASK, READING_TASK] {
+        batch.push(
+            taught
+                .choices
+                .iter()
+                .find(|c| c.task == task)
+                .cloned()
+                .ok_or("a lesson of each task")?,
+        );
+    }
+    let processor = Processor::load(&checkpoint).map_err(|e| e.to_string())?;
+    let model = SemanticGraph::load(&checkpoint, Device::flex().autodiff())?.train();
+    let step = model.forward_slice(&processor, &v.bodies, &[], &[], &batch)?;
+    for task in [TASK, READING_TASK] {
+        assert!(
+            step.graph_choices.get(task).is_some_and(|l| l.observed == 1),
+            "{task} scored once"
+        );
+    }
+    let total = step.total_loss()?.ok_or("a loss")?;
+    let value = total
+        .clone()
+        .try_into_vec_as::<f32>()
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(value.first().is_some_and(|x| x.is_finite() && *x > 0.0), "{value:?}");
+    let mut grads = total.backward();
+    assert!(!GradientsParams::from_module(&mut grads, &model.heads.composer).is_empty());
+    assert!(!GradientsParams::from_module(&mut grads, &model.heads.relation).is_empty());
+    assert!(!GradientsParams::from_module(&mut grads, &model.reader).is_empty());
+    Ok(())
+}

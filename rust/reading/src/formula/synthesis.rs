@@ -53,6 +53,15 @@ pub struct Source {
 }
 impl Source {
     pub fn read(layers: &[&SourceText<'_>]) -> Result<Self, String> {
+        Self::read_outside(layers, &[])
+    }
+    /// Read the literals of these layers except those written inside `varying`: passages
+    /// whose values differ from one agreement of a construction to the next. Such a value is
+    /// a coordinate of the history each trial supplies, never a literal of the program.
+    pub fn read_outside(
+        layers: &[&SourceText<'_>],
+        varying: &[PassageText],
+    ) -> Result<Self, String> {
         let mut fields = BTreeMap::new();
         let mut evidence = vec![];
         let mut identities = BTreeSet::new();
@@ -92,16 +101,18 @@ impl Source {
                         } else {
                             ""
                         };
+                        let site = source
+                            .cite(page, offset + range.start..offset + range.end)
+                            .map_err(|e| e.to_string())?;
+                        if varying.iter().any(|v| overlaps(v, &site)) {
+                            continue;
+                        }
                         let f = fields.entry((unit, Num(value.clone()))).or_insert(Field {
                             value,
                             unit,
                             sites: vec![],
                         });
-                        f.sites.push(
-                            source
-                                .cite(page, offset + range.start..offset + range.end)
-                                .map_err(|e| e.to_string())?,
-                        );
+                        f.sites.push(site);
                     }
                     offset += line.len();
                 }
@@ -121,6 +132,51 @@ impl Source {
     }
     pub fn field_count(&self) -> usize {
         self.fields.len()
+    }
+}
+
+/// Two passages of one layer of one version that share a byte.
+fn overlaps(a: &PassageText, b: &PassageText) -> bool {
+    let meet = |x: &std::ops::Range<usize>, y: &std::ops::Range<usize>| {
+        x.start < y.end && y.start < x.end
+    };
+    match (a, b) {
+        (PassageText::Verbatim(x), PassageText::Verbatim(y)) => {
+            x.version == y.version
+                && x.span.start().compare(y.span.stop()) == Cmp::Less
+                && y.span.start().compare(x.span.stop()) == Cmp::Less
+        }
+        (
+            PassageText::Pdf {
+                original: x,
+                page: p,
+                bytes: r,
+                ..
+            },
+            PassageText::Pdf {
+                original: y,
+                page: q,
+                bytes: s,
+                ..
+            },
+        )
+        | (
+            PassageText::Cell {
+                original: x,
+                page: p,
+                bytes: r,
+                ..
+            },
+            PassageText::Cell {
+                original: y,
+                page: q,
+                bytes: s,
+                ..
+            },
+        ) => x.version == y.version && p == q && meet(r, s),
+        (PassageText::Verbatim(_), PassageText::Pdf { .. } | PassageText::Cell { .. })
+        | (PassageText::Pdf { .. }, PassageText::Verbatim(_) | PassageText::Cell { .. })
+        | (PassageText::Cell { .. }, PassageText::Verbatim(_) | PassageText::Pdf { .. }) => false,
     }
 }
 
@@ -325,6 +381,179 @@ impl Solutions {
         utility: impl Fn(&Awards, &Awards) -> Q,
     ) -> Result<Option<Challenge>, String> {
         challenge(&self.graphs, support, fixed, utility)
+    }
+}
+
+/// What one trial did to a version space.
+pub enum Narrowing {
+    /// The first trial: the space it alone admits.
+    Seeded,
+    /// Every program of the space pays what this trial paid.
+    Confirmed,
+    /// Some programs of the space pay otherwise and leave it. `before` is the space this trial
+    /// met, and `admitted` says which of its programs pay what the trial paid; the survivors are
+    /// exactly the minimum-cost space over every trial so far.
+    Narrowed {
+        before: Vec<Graph>,
+        admitted: Vec<bool>,
+    },
+    /// No program of the space pays what this trial paid. `before` is the space it met; the
+    /// space now is synthesised again from the trials that refuted earlier spaces, and every
+    /// program in it pays what every trial so far paid.
+    Revised { before: Vec<Graph> },
+    /// No program of the search language pays what every trial so far paid: why. The space
+    /// takes no further trial.
+    Unexplained(String),
+}
+
+/// Counterexample-guided synthesis over a stream of trials (CEGIS): after each trial, the
+/// minimum-cost version space over every trial seen so far.
+///
+/// A trial is first checked against the programs of the current space. The survivors of a
+/// trial that refutes some of them are the minimum-cost space over all trials seen (they had the
+/// least cost over the earlier trials, so nothing cheaper explains the larger set, and every
+/// least-cost program that pays what the new trial paid was already in the space). Only a trial
+/// that refutes every program sends the search back to work, and then only over the working set
+/// of trials that refuted a space; a program it returns that another seen trial refutes adds that
+/// trial to the working set, until every program returned pays what every seen trial paid.
+pub struct VersionSpace {
+    source: Source,
+    keys: Vec<FlowKey>,
+    working: Vec<Trial>,
+    seen: Vec<Trial>,
+    graphs: Vec<Graph>,
+    unexplained: Option<String>,
+}
+
+impl VersionSpace {
+    pub fn new(source: Source, keys: Vec<FlowKey>) -> Result<Self, String> {
+        if keys.is_empty() {
+            return Err("a version space needs at least one output port".into());
+        }
+        Ok(Self {
+            source,
+            keys,
+            working: vec![],
+            seen: vec![],
+            graphs: vec![],
+            unexplained: None,
+        })
+    }
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+    pub fn graphs(&self) -> &[Graph] {
+        &self.graphs
+    }
+    pub fn trials(&self) -> usize {
+        self.seen.len()
+    }
+    pub fn working(&self) -> usize {
+        self.working.len()
+    }
+    pub fn unexplained(&self) -> Option<&str> {
+        self.unexplained.as_deref()
+    }
+    fn admits(&self, g: &Graph, t: &Trial) -> Result<bool, String> {
+        Ok(g.evaluate(&t.history)? == t.awards)
+    }
+    /// The minimum-cost space over every seen trial, synthesised from the working set.
+    fn resynthesize(&mut self) -> Result<Result<Vec<Graph>, String>, String> {
+        loop {
+            let found = match Solutions::synthesize(&self.source, &self.keys, &self.working) {
+                Ok(s) => s.graphs,
+                Err(why) => return Ok(Err(why)),
+            };
+            let mut consistent = Vec::with_capacity(found.len());
+            let mut refuting: Option<Trial> = None;
+            for g in found {
+                let mut holds = true;
+                for t in &self.seen {
+                    if !self.admits(&g, t)? {
+                        holds = false;
+                        if refuting.is_none() && !self.working.contains(t) {
+                            refuting = Some(t.clone());
+                        }
+                        break;
+                    }
+                }
+                if holds {
+                    consistent.push(g);
+                }
+            }
+            if !consistent.is_empty() {
+                return Ok(Ok(consistent));
+            }
+            match refuting {
+                Some(t) => self.working.push(t),
+                None => {
+                    return Ok(Err(
+                        "the working set's programs are refuted by trials already in it".into(),
+                    ))
+                }
+            }
+        }
+    }
+    pub fn observe(&mut self, trial: Trial) -> Result<Narrowing, String> {
+        if let Some(why) = &self.unexplained {
+            return Ok(Narrowing::Unexplained(why.clone()));
+        }
+        if trial.awards.keys().any(|k| !self.keys.contains(k)) {
+            return Err("foreign execution label".into());
+        }
+        if self
+            .seen
+            .iter()
+            .any(|t| t.history == trial.history && t.awards != trial.awards)
+        {
+            let why = "two trials with one history paid differently".to_owned();
+            self.unexplained = Some(why.clone());
+            return Ok(Narrowing::Unexplained(why));
+        }
+        if self.seen.is_empty() {
+            self.working.push(trial.clone());
+            self.seen.push(trial);
+            return Ok(match self.resynthesize()? {
+                Ok(graphs) => {
+                    self.graphs = graphs;
+                    Narrowing::Seeded
+                }
+                Err(why) => {
+                    self.unexplained = Some(why.clone());
+                    Narrowing::Unexplained(why)
+                }
+            });
+        }
+        let mut admitted = Vec::with_capacity(self.graphs.len());
+        for g in &self.graphs {
+            admitted.push(self.admits(g, &trial)?);
+        }
+        self.seen.push(trial.clone());
+        if admitted.iter().all(|&a| a) {
+            return Ok(Narrowing::Confirmed);
+        }
+        let before = self.graphs.clone();
+        if admitted.iter().any(|&a| a) {
+            self.graphs = before
+                .iter()
+                .zip(&admitted)
+                .filter(|(_, &a)| a)
+                .map(|(g, _)| g.clone())
+                .collect();
+            return Ok(Narrowing::Narrowed { before, admitted });
+        }
+        self.working.push(trial);
+        Ok(match self.resynthesize()? {
+            Ok(graphs) => {
+                self.graphs = graphs;
+                Narrowing::Revised { before }
+            }
+            Err(why) => {
+                self.graphs.clear();
+                self.unexplained = Some(why.clone());
+                Narrowing::Unexplained(why)
+            }
+        })
     }
 }
 

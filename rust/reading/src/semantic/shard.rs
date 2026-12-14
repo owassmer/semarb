@@ -28,6 +28,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::safetensors::hex;
+use crate::semantic::determination::{lessons, ConstructionPrograms, DeterminationCensus};
 use crate::semantic::graph::GraphChoice;
 use crate::semantic::intervention::{extract_amendment_choice, AmendmentEvidence};
 
@@ -328,10 +329,17 @@ pub struct CaseRecord {
     pub determination: String,
     pub listing: Name,
     pub stated_by: StatedBy,
+    /// The receipt of the declaration version in force at the determination.
+    pub declared: Receipt,
     pub texts: Vec<String>,
     pub declared_fields: Vec<Name>,
     pub label: String,
+    /// The payout per contract, exact, in `unit_asset` units of `unit_scale`.
     pub payout: String,
+    /// The asset the payout is stated in, where the unit's numerator is an asset.
+    pub unit_asset: Option<Name>,
+    /// A wire payout `v` is the quantity `v · unit_scale`.
+    pub unit_scale: String,
     pub basis: Option<String>,
     pub preliminary: bool,
     pub stated_underlying_text: Option<String>,
@@ -363,13 +371,65 @@ pub struct RevisionRecord {
     pub families: Families,
 }
 
+/// The usable time a view holds. Every record usable before `cut_ns` is context; a supervision
+/// target (a slot choice, a role contrast, an amendment, a determination's lesson) enters only
+/// when it became usable at or after `targets_from_ns`. A prospective evaluation reads the
+/// world through its cut and is scored only on what became known after training's cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub targets_from_ns: u64,
+    pub cut_ns: u64,
+}
+
+impl Window {
+    /// Every target usable before `cut_ns`.
+    pub fn before(cut_ns: u64) -> Self {
+        Self {
+            targets_from_ns: 0,
+            cut_ns,
+        }
+    }
+
+    /// The targets usable in `[targets_from_ns, cut_ns)`, read against everything before `cut_ns`.
+    pub fn between(targets_from_ns: u64, cut_ns: u64) -> Result<Self, String> {
+        if targets_from_ns > cut_ns {
+            return Err(format!(
+                "target window starts ({targets_from_ns}) after its cut ({cut_ns})"
+            ));
+        }
+        Ok(Self {
+            targets_from_ns,
+            cut_ns,
+        })
+    }
+
+    pub fn holds_target(&self, usable_cut_ns: u64) -> bool {
+        usable_cut_ns >= self.targets_from_ns && usable_cut_ns < self.cut_ns
+    }
+}
+
+/// One occurrence that fills a slot of a template: where it is (its layer and bytes), what it
+/// writes, and when the observation that placed it became usable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotSite {
+    pub template: String,
+    pub slot: u32,
+    pub layer: String,
+    pub bytes: Range<usize>,
+    pub quote: String,
+    pub usable_cut_ns: u64,
+}
+
 /// Causal, verified, family-filtered view of a multi-tape Schema-4 shard at exclusive `cut_ns`.
 #[derive(Clone, Debug)]
 pub struct CausalShard {
     pub manifest: VerifiedManifest,
     pub cut_ns: u64,
+    pub window: Window,
     pub bodies: BTreeMap<String, BodyRecord>,
     pub texts: BTreeMap<String, TextRecord>,
+    /// Every template slot filled in each layer, by layer.
+    pub slot_sites: BTreeMap<String, Vec<SlotSite>>,
     pub slot_choices: Vec<SlotChoiceExample>,
     pub role_contrasts: Vec<RoleContrastExample>,
     /// Latest non-superseded public determination cases usable before `cut_ns`.
@@ -378,6 +438,12 @@ pub struct CausalShard {
     pub revisions: Vec<RevisionRecord>,
     /// Non-vacuous causal amendment `GraphChoice`s derived from `revisions` + `texts`.
     pub amendment_choices: Vec<GraphChoice>,
+    /// Determinations as lessons: what each determination did to the version space of the
+    /// payout programs its construction's texts admit (`semantic::determination`).
+    pub determination_choices: Vec<GraphChoice>,
+    pub determination_census: DeterminationCensus,
+    /// Every construction's payout programs: what its determinations compile its texts to.
+    pub determination_programs: Vec<ConstructionPrograms>,
     pub total_choices_seen: usize,
     pub deduplicated_choices: usize,
     pub filtered_out_by_family: usize,
@@ -721,24 +787,19 @@ impl VerifiedManifest {
 impl CausalShard {
     /// Verify the shard on disk and load a strictly causal (`usable_from.cut_ns < cut_ns`),
     /// family-filtered, observation-deduplicated training/evaluation view.
-    pub fn load(
-        dir: &Path,
-        cut_ns: u64,
-        filter: &FamilyPartition,
-        max_observations_per_choice: Option<usize>,
-    ) -> Result<Self, String> {
+    pub fn load(dir: &Path, window: Window, filter: &FamilyPartition) -> Result<Self, String> {
         let manifest = VerifiedManifest::open_and_verify(dir)?;
-        Self::load_with_manifest(dir, manifest, cut_ns, filter, max_observations_per_choice)
+        Self::load_with_manifest(dir, manifest, window, filter)
     }
 
     /// Load using a pre-verified manifest (for loading multiple cuts/splits from one verified shard).
     pub fn load_with_manifest(
         dir: &Path,
         manifest: VerifiedManifest,
-        cut_ns: u64,
+        window: Window,
         filter: &FamilyPartition,
-        max_observations_per_choice: Option<usize>,
     ) -> Result<Self, String> {
+        let cut_ns = window.cut_ns;
         if cut_ns == 0 {
             return Err("exclusive cut_ns must be strictly positive".into());
         }
@@ -1015,6 +1076,7 @@ impl CausalShard {
         //    declared field inventory usable before `cut_ns`.
         type SlotObsMap = BTreeMap<(String, u32), BTreeMap<String, ContextualOccurrence>>;
         let mut slot_obs: SlotObsMap = BTreeMap::new();
+        let mut slot_sites = BTreeMap::<String, Vec<SlotSite>>::new();
         let mut template_families: BTreeMap<String, Families> = BTreeMap::new();
         let mut declared_fields: BTreeMap<(Name, StatedBy), BTreeMap<Name, u64>> = BTreeMap::new();
         let record_declared_field =
@@ -1093,6 +1155,19 @@ impl CausalShard {
                         occ.usable_from.cut_ns
                     ));
                 }
+                // Where a slot is filled is a fact about the layer, whatever family the
+                // observation that placed it belongs to: a case of an admitted family reads it.
+                slot_sites
+                    .entry(occ.layer.clone())
+                    .or_default()
+                    .push(SlotSite {
+                        template: template.clone(),
+                        slot,
+                        layer: occ.layer.clone(),
+                        bytes: occ.start..occ.end,
+                        quote: occ.quote.clone(),
+                        usable_cut_ns: usable_from.cut_ns,
+                    });
                 if !filter.admits(&families) {
                     return Ok(());
                 }
@@ -1128,6 +1203,9 @@ impl CausalShard {
         let mut choices_without_occurrences: usize = 0;
 
         for (_, choice) in latest_choices {
+            if !window.holds_target(choice.usable_from.cut_ns) {
+                continue;
+            }
             if !filter.admits(&choice.families) {
                 filtered_out_by_family = filtered_out_by_family
                     .checked_add(1)
@@ -1145,9 +1223,6 @@ impl CausalShard {
                     .then_with(|| a.usable_seq.cmp(&b.usable_seq))
                     .then_with(|| a.observation.cmp(&b.observation))
             });
-            if let Some(cap) = max_observations_per_choice {
-                occs.truncate(cap);
-            }
             if occs.is_empty() {
                 choices_without_occurrences = choices_without_occurrences
                     .checked_add(1)
@@ -1224,6 +1299,15 @@ impl CausalShard {
                 if different_roles.is_empty() {
                     continue;
                 }
+                let usable = different_roles
+                    .iter()
+                    .chain([&anchor, &same_role])
+                    .map(|o| o.usable_cut_ns)
+                    .max()
+                    .ok_or("a role contrast without occurrences")?;
+                if !window.holds_target(usable) {
+                    continue;
+                }
                 used_layers.insert(anchor.layer.clone());
                 used_layers.insert(same_role.layer.clone());
                 for d in &different_roles {
@@ -1291,6 +1375,14 @@ impl CausalShard {
             let outcome = req(v, "outcome")?;
             let label = req_str(outcome, "label")?.to_owned();
             let payout = req_str(outcome, "payout")?.to_owned();
+            let unit = req(outcome, "unit")?;
+            let numerator = req(unit, "numerator")?;
+            let unit_asset = match req_str(numerator, "dimension")? {
+                "asset" => Some(parse_name(req(numerator, "asset")?)?),
+                "nanoseconds" | "ratio" | "probability" | "count" => None,
+                other => return Err(format!("unknown unit dimension `{other}`")),
+            };
+            let unit_scale = req_str(unit, "scale")?.to_owned();
             let basis = match req(outcome, "basis")? {
                 Value::Null => None,
                 Value::String(s) => Some(s.clone()),
@@ -1337,10 +1429,13 @@ impl CausalShard {
                 determination,
                 listing,
                 stated_by,
+                declared: declared_receipt,
                 texts: case_texts,
                 declared_fields: case_fields,
                 label,
                 payout,
+                unit_asset,
+                unit_scale,
                 basis,
                 preliminary,
                 stated_underlying_text,
@@ -1458,6 +1553,9 @@ impl CausalShard {
         //     enter the candidate partition (zero intra-shard future-field leakage).
         let mut amendment_choices = Vec::new();
         for rev in &revisions {
+            if !window.holds_target(rev.usable_from.cut_ns) {
+                continue;
+            }
             let subject_fields: Vec<Name> = match declared_fields
                 .get(&(rev.subject.clone(), rev.stated_by.clone()))
             {
@@ -1518,6 +1616,30 @@ impl CausalShard {
             }
         }
 
+        for sites in slot_sites.values_mut() {
+            sites.sort_by(|a, b| {
+                (a.bytes.start, a.bytes.end, &a.template, a.slot, a.usable_cut_ns).cmp(&(
+                    b.bytes.start,
+                    b.bytes.end,
+                    &b.template,
+                    b.slot,
+                    b.usable_cut_ns,
+                ))
+            });
+            // One site per place: the earliest observation that placed it.
+            sites.dedup_by(|later, earlier| {
+                later.bytes == earlier.bytes
+                    && later.template == earlier.template
+                    && later.slot == earlier.slot
+            });
+        }
+
+        // 11. Determinations as lessons over the version spaces of each construction.
+        let taught = lessons(&cases, &texts, &all_bodies, &slot_sites, window)?;
+        for layer in &taught.layers {
+            used_layers.insert(layer.clone());
+        }
+
         let bodies = all_bodies
             .into_iter()
             .filter(|(k, _)| used_layers.contains(k))
@@ -1526,13 +1648,18 @@ impl CausalShard {
         Ok(Self {
             manifest,
             cut_ns,
+            window,
             bodies,
             texts,
+            slot_sites,
             slot_choices,
             role_contrasts,
             cases,
             revisions,
             amendment_choices,
+            determination_choices: taught.choices,
+            determination_census: taught.census,
+            determination_programs: taught.constructions,
             total_choices_seen,
             deduplicated_choices,
             filtered_out_by_family,
@@ -1882,7 +2009,7 @@ mod tests {
 
         // At cut_ns 3000: tape-1 whole + tape-2 seq 5 (preliminary case) visible;
         // v2 (cut_ns=4000) and final case (cut_ns=4500) are strictly excluded.
-        let shard3000 = CausalShard::load(&dir, 3000, &FamilyPartition::default(), None).unwrap();
+        let shard3000 = CausalShard::load(&dir, Window::before(3000), &FamilyPartition::default()).unwrap();
         assert!(shard3000.manifest.covers_cut(1500));
         assert!(!shard3000.manifest.covers_cut(2200)); // gap between tapes is NOT covered
         assert_eq!(shard3000.slot_choices.len(), 1);
@@ -1902,7 +2029,7 @@ mod tests {
         let full_cut = shard3000.manifest.full_exclusive_cut().unwrap();
         assert_eq!(full_cut, 5001);
         let shard_full =
-            CausalShard::load(&dir, full_cut, &FamilyPartition::default(), None).unwrap();
+            CausalShard::load(&dir, Window::before(full_cut), &FamilyPartition::default()).unwrap();
         assert_eq!(shard_full.slot_choices[0].version, 2);
         assert_eq!(shard_full.slot_choices[0].compatible, vec![true, false, false]);
         assert_eq!(shard_full.cases.len(), 1);
@@ -1915,7 +2042,7 @@ mod tests {
             registry: "issuer".into(),
             code: "rulebook-a".into(),
         });
-        let held = CausalShard::load(&dir, full_cut, &holdout, None).unwrap();
+        let held = CausalShard::load(&dir, Window::before(full_cut), &holdout).unwrap();
         assert!(held.slot_choices.is_empty());
         assert!(held.role_contrasts.is_empty());
         assert!(held.amendment_choices.is_empty());
@@ -1948,7 +2075,7 @@ mod tests {
         let mut tampered = std::fs::read(dir.join("bodies.jsonl")).unwrap();
         tampered[0] ^= 0x01;
         std::fs::write(dir.join("bodies.jsonl"), tampered).unwrap();
-        assert!(CausalShard::load(&dir, full_cut, &FamilyPartition::default(), None).is_err());
+        assert!(CausalShard::load(&dir, Window::before(full_cut), &FamilyPartition::default()).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

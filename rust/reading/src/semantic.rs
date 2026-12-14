@@ -17,6 +17,7 @@
 //!   architecturally permutation-invariant subgraph composition, and established-pair
 //!   semantic equivalence / intervention contrast.
 
+pub mod determination;
 pub mod egraph;
 pub mod execution;
 pub mod graph;

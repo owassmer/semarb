@@ -91,7 +91,8 @@ pub struct StepStats {
     pub loss: f32,
     pub slot_choices: usize,
     pub role_contrasts: usize,
-    pub graph_choices: usize,
+    /// Graph choices by task.
+    pub graph_choices: BTreeMap<String, usize>,
     pub encoded_layers: usize,
     pub encoded_descriptors: usize,
     pub backbone_tensors_updated: usize,
@@ -103,8 +104,10 @@ pub struct StepStats {
 #[derive(Clone, Debug)]
 pub struct ProspectiveSplit {
     pub train: FamilyPartition,
-    pub unseen_sources: FamilyPartition,
-    pub unseen_constructions: FamilyPartition,
+    /// The held-out issuer families, where any is held out.
+    pub unseen_sources: Option<FamilyPartition>,
+    /// The held-out constructions on seen sources, where any is held out.
+    pub unseen_constructions: Option<FamilyPartition>,
     pub total_sources: usize,
     pub heldout_sources: usize,
     pub total_constructions: usize,
@@ -151,7 +154,7 @@ pub fn prospective_family_split(
     let mut all_sources = BTreeSet::<Name>::new();
     let mut all_constructions = BTreeSet::<String>::new();
 
-    for channel in ["choices", "revisions"] {
+    for channel in ["choices", "revisions", "cases"] {
         let path = shard_dir.join(&manifest.files[channel].path);
         let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         for (idx, line) in BufReader::new(file).lines().enumerate() {
@@ -223,18 +226,20 @@ pub fn prospective_family_split(
         include_constructions: BTreeSet::new(),
         exclude_constructions: heldout_constructions.clone(),
     };
-    let unseen_sources = FamilyPartition {
+    // A partition that includes nothing admits everything, so an empty held-out set is no
+    // evaluation partition at all.
+    let unseen_sources = (!heldout_sources.is_empty()).then(|| FamilyPartition {
         include_sources: heldout_sources.clone(),
         exclude_sources: BTreeSet::new(),
         include_constructions: BTreeSet::new(),
         exclude_constructions: BTreeSet::new(),
-    };
-    let unseen_constructions = FamilyPartition {
+    });
+    let unseen_constructions = (!heldout_constructions.is_empty()).then(|| FamilyPartition {
         include_sources: BTreeSet::new(),
         exclude_sources: heldout_sources.clone(),
         include_constructions: heldout_constructions.clone(),
         exclude_constructions: BTreeSet::new(),
-    };
+    });
 
     Ok(ProspectiveSplit {
         train,
@@ -400,7 +405,11 @@ impl SemanticTrainer {
             loss,
             slot_choices: count_of(&step_out.slot_choice),
             role_contrasts: count_of(&step_out.role_contrast),
-            graph_choices: count_of(&step_out.graph_choice),
+            graph_choices: step_out
+                .graph_choices
+                .iter()
+                .map(|(task, l)| (task.clone(), l.observed))
+                .collect(),
             encoded_layers: step_out.encoded_layers,
             encoded_descriptors: step_out.encoded_descriptors,
             backbone_tensors_updated,
@@ -408,7 +417,10 @@ impl SemanticTrainer {
         })
     }
 
-    /// Run one full training epoch over `shard` with minibatch size `batch_choices` choices.
+    /// Run one full training epoch over every supervision target of `shard`: slot choices with
+    /// their templates' role contrasts, amendment choices and determination lessons. Step `i`
+    /// takes the `i`-th minibatch of each task, so every step mixes every task that still has
+    /// targets and no target is repeated or left out within an epoch.
     ///
     /// When `obs_stride` is `Some(k)`, rotates across ALL observations of every choice using
     /// `(epoch * k) % total_obs` so every observation trains across epochs without ever
@@ -431,10 +443,12 @@ impl SemanticTrainer {
                 return Err("obs_stride must be positive when set".into());
             }
         }
-        if shard.slot_choices.is_empty() && shard.amendment_choices.is_empty() {
-            return Err("training shard has zero slot choices and zero amendment choices".into());
+        if shard.slot_choices.is_empty()
+            && shard.amendment_choices.is_empty()
+            && shard.determination_choices.is_empty()
+        {
+            return Err("training shard holds no supervision target".into());
         }
-        let mut results = Vec::new();
         let contrasts_by_template: BTreeMap<&str, Vec<&RoleContrastExample>> = {
             let mut map = BTreeMap::<&str, Vec<&RoleContrastExample>>::new();
             for rc in &shard.role_contrasts {
@@ -442,49 +456,57 @@ impl SemanticTrainer {
             }
             map
         };
-
-        for chunk in shard.slot_choices.chunks(batch_choices) {
-            let mut rotated_choices = Vec::with_capacity(chunk.len());
+        let slot_chunks: Vec<&[SlotChoiceExample]> =
+            shard.slot_choices.chunks(batch_choices).collect();
+        let amendment_chunks: Vec<&[GraphChoice]> =
+            shard.amendment_choices.chunks(batch_choices).collect();
+        let determination_chunks: Vec<&[GraphChoice]> =
+            shard.determination_choices.chunks(batch_choices).collect();
+        let steps = slot_chunks
+            .len()
+            .max(amendment_chunks.len())
+            .max(determination_chunks.len());
+        let mut results = Vec::with_capacity(steps);
+        for i in 0..steps {
+            let mut rotated_choices = Vec::new();
             let mut batch_contrasts = Vec::new();
-            let mut seen_templates = BTreeSet::new();
-            for ch in chunk {
-                let mut entry = ch.clone();
-                if let Some(k) = obs_stride {
-                    if entry.occurrences.len() > k {
-                        let total = entry.occurrences.len();
-                        let offset = epoch.checked_mul(k).ok_or("epoch stride overflow")? % total;
-                        let mut window = Vec::with_capacity(k);
-                        for i in 0..k {
-                            window.push(entry.occurrences[(offset + i) % total].clone());
-                        }
-                        entry.occurrences = window;
-                    }
-                }
-                if seen_templates.insert(entry.template.clone()) {
-                    if let Some(rcs) = contrasts_by_template.get(entry.template.as_str()) {
-                        for rc in rcs {
-                            batch_contrasts.push((*rc).clone());
+            if let Some(chunk) = slot_chunks.get(i) {
+                let mut seen_templates = BTreeSet::new();
+                for ch in *chunk {
+                    let mut entry = ch.clone();
+                    if let Some(k) = obs_stride {
+                        if entry.occurrences.len() > k {
+                            let total = entry.occurrences.len();
+                            let offset =
+                                epoch.checked_mul(k).ok_or("epoch stride overflow")? % total;
+                            let mut window = Vec::with_capacity(k);
+                            for j in 0..k {
+                                window.push(entry.occurrences[(offset + j) % total].clone());
+                            }
+                            entry.occurrences = window;
                         }
                     }
+                    if seen_templates.insert(entry.template.clone()) {
+                        if let Some(rcs) = contrasts_by_template.get(entry.template.as_str()) {
+                            for rc in rcs {
+                                batch_contrasts.push((*rc).clone());
+                            }
+                        }
+                    }
+                    rotated_choices.push(entry);
                 }
-                rotated_choices.push(entry);
+            }
+            let mut graphs: Vec<GraphChoice> = Vec::new();
+            for chunks in [&amendment_chunks, &determination_chunks] {
+                if let Some(chunk) = chunks.get(i) {
+                    graphs.extend(chunk.iter().cloned());
+                }
             }
             let stats = self.step_minibatch(
                 &shard.bodies,
                 &rotated_choices,
                 &batch_contrasts,
-                &[],
-                backbone_lr,
-                head_lr,
-            )?;
-            results.push(stats);
-        }
-        for amend_chunk in shard.amendment_choices.chunks(batch_choices) {
-            let stats = self.step_minibatch(
-                &shard.bodies,
-                &[],
-                &[],
-                amend_chunk,
+                &graphs,
                 backbone_lr,
                 head_lr,
             )?;
@@ -502,6 +524,17 @@ impl SemanticTrainer {
     pub fn evaluate_amendments(&self, shard: &CausalShard) -> Result<GraphEvaluation, String> {
         self.model
             .evaluate_graph_choices(&self.processor, &shard.bodies, &shard.amendment_choices)
+    }
+
+    /// Evaluate prospectively on `shard.determination_choices`: how much probability the
+    /// reader puts, from a listing's texts alone, on the payout programs its issuer's
+    /// determination admits.
+    pub fn evaluate_determinations(&self, shard: &CausalShard) -> Result<GraphEvaluation, String> {
+        self.model.evaluate_graph_choices(
+            &self.processor,
+            &shard.bodies,
+            &shard.determination_choices,
+        )
     }
 
     /// Atomically persist model weights, both optimizers, and exact provenance committed
@@ -740,11 +773,16 @@ mod tests {
         assert_eq!(split_a.total_sources, 13);
         assert_eq!(split_a.total_constructions, 12);
         // Train partition MUST exclude every held-out source and every held-out construction.
-        for s in &split_a.unseen_sources.include_sources {
+        let unseen_sources = split_a.unseen_sources.as_ref().expect("held-out sources");
+        let unseen_constructions = split_a
+            .unseen_constructions
+            .as_ref()
+            .expect("held-out constructions");
+        for s in &unseen_sources.include_sources {
             assert!(split_a.train.exclude_sources.contains(s));
-            assert!(split_a.unseen_constructions.exclude_sources.contains(s));
+            assert!(unseen_constructions.exclude_sources.contains(s));
         }
-        for c in &split_a.unseen_constructions.include_constructions {
+        for c in &unseen_constructions.include_constructions {
             assert!(split_a.train.exclude_constructions.contains(c));
         }
         // Earlier cut excludes the revision-only source at cut_ns=2000.
