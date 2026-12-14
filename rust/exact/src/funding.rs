@@ -1158,6 +1158,31 @@ pub fn established_or_lower(established: &Opt<Q>, latest: &Opt<Q>) -> Opt<Q> {
     }
 }
 
+/// The sum of the debits (the negative amounts) among signed postings.
+fn sum_debits(postings: &[Q]) -> Q {
+    let mut debits = Q::zero();
+    let mut i = 0;
+    while i < postings.len() {
+        if postings[i].is_negative() {
+            debits = debits.add(&postings[i]);
+        }
+        i += 1;
+    }
+    debits
+}
+
+/// A balance less every debit among postings it may not yet reflect: the most it can still be
+/// after them. A credit is not counted until a balance states it; a debit the balance already
+/// reflects is counted twice, which can only lower the figure.
+pub fn less_debits(balance: &Opt<Q>, postings: &[Q]) -> Opt<Q> {
+    match balance {
+        Opt::None => Opt::None,
+        Opt::Some { value } => Opt::Some {
+            value: value.add(&sum_debits(postings)),
+        },
+    }
+}
+
 /// The funding law: the keeper's attested balance, every non-negative active reserve, and the
 /// act's non-negative debit — returning a positive MECE `Funded` verdict (zero `Unshown` states).
 pub fn funded(attested: &Opt<Q>, reserves: &[Opt<Q>], debit: &Opt<Q>) -> Funded {
@@ -1728,7 +1753,7 @@ mod tests {
 
 #[cfg(test)]
 mod established_tests {
-    use super::{established_or_lower, funded, Funded, FundingInvalid};
+    use super::{established_or_lower, funded, less_debits, Funded, FundingInvalid};
     use crate::num::{PosMag, Sign, Q};
     use crate::opt::Opt;
 
@@ -1767,5 +1792,16 @@ mod established_tests {
                 reason: FundingInvalid::BalanceMissing
             }
         ));
+    }
+
+    /// A fill's debit received after the established balance lowers what it funds; a credit
+    /// received after it does not raise it.
+    #[test]
+    fn debits_since_the_established_balance_lower_it_and_credits_do_not_raise_it() {
+        let fill = Q::from_u64_ratio(Sign::Neg, 37, PosMag::from_u64(100).expect("not zero"));
+        let credit = Q::from_u64_ratio(Sign::Pos, 500, PosMag::from_u64(100).expect("not zero"));
+        assert!(less_debits(&cents(2500), &[fill.clone(), credit]) == cents(2463));
+        assert!(less_debits(&cents(2500), &[]) == cents(2500));
+        assert!(less_debits(&Opt::None, &[fill]) == Opt::None);
     }
 }

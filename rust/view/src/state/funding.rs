@@ -75,7 +75,7 @@ impl View {
                 && coverage.total.is_some()
                 && coverage.available.is_some()
                 && coverage.inventory.is_some()
-                && coverage.hold == ledger.hold_cut
+                && ledger.holds_covered(&coverage)
                 && ledger
                     .attested_total_cash
                     .as_ref()

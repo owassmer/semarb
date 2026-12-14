@@ -3136,7 +3136,9 @@ fn session_environment_stream_book_retirement_and_flex_cash_report_controls() {
         if seq == 18 {
             assert_eq!(receipt["observed"]["total"], 18);
             assert!(receipt["covered"]["total"].is_null());
-            assert_eq!(receipt["conserved"], false);
+            // The later callback states the same total with no posting since: it neither renews
+            // the bound statement nor voids it, so the account's history still conserves.
+            assert_eq!(receipt["conserved"], true);
             assert_eq!(receipt["required_for_funding"][0], "cash postings and revisions through newer total cash");
         }
     }

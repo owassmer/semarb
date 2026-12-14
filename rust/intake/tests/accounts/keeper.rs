@@ -94,6 +94,15 @@ fn receipt(f: &Fold) -> Value {
         .unwrap();
     intake::admission::keeper_receipt(v, l)
 }
+
+/// A later total no history binds is never the one covered: what is covered, if anything, is
+/// the total of the bound statement, and an account whose current figures are not all bound
+/// stays unfunded.
+fn bound_only(proof: &serde_json::Value) -> bool {
+    (proof["covered"]["total"].is_null()
+        || proof["covered"]["total"] == proof["history"]["bound_total"])
+        && proof["funding_check"]["Err"].is_string()
+}
 #[test]
 fn requested_coordinates_are_complete_or_separate() {
     let raw = run(&original());
@@ -385,7 +394,13 @@ fn retained_statement_and_current_reports_confirm_the_same_account_state() {
             "case {case}"
         );
         let unchanged = matches!(case, 0 | 5 | 6);
-        assert_eq!(proof["conserved"], unchanged, "case {case} {proof}");
+        // Case 4 lacks the managed-account roster: that identifies the account for production
+        // and funding, and is no part of its cash history, which still conserves.
+        assert_eq!(
+            proof["conserved"],
+            unchanged || case == 4,
+            "case {case} {proof}"
+        );
         assert_eq!(
             proof["funding_check"]["Ok"].is_u64(),
             case == 0,
@@ -400,7 +415,10 @@ fn retained_statement_and_current_reports_confirm_the_same_account_state() {
             assert!(proof["covered"]["hold"].is_null());
             assert!(proof["required_for_funding"].as_array().unwrap().is_empty());
         } else {
-            assert!(proof["covered"]["available"].is_null() && proof["covered"]["total"].is_null());
+            assert!(
+                proof["covered"]["available"].is_null() && bound_only(&proof),
+                "case {case} {proof}"
+            );
         }
         records.push(Record::Stopped {
             reason: "closed".into(),
@@ -508,7 +526,7 @@ fn updates_cannot_hide_changed_cash_or_borrow_incomplete_reports() {
     };
     *last_n_days = Some(1);
     *payload = req.to_v228_payload().unwrap();
-    assert!(receipt(&run(&recent))["covered"]["total"].is_null());
+    assert!(bound_only(&receipt(&run(&recent))));
 
     let mut changed = base.clone();
     change_amount(&mut changed, b"TotalCashValue", b"58.99");
@@ -561,9 +579,9 @@ fn maintained_connection_reuses_only_the_roster_and_reacquires_every_report() {
     reset[code + 1] = 0xcd;
     data_lost.push(incoming(reset));
     data_lost.extend_from_slice(&fresh);
-    assert!(receipt(&run(&data_lost))["covered"]["total"].is_null());
+    assert!(bound_only(&receipt(&run(&data_lost))));
     rows.push(incoming(maintained));
-    assert!(receipt(&run(&rows))["covered"]["total"].is_null());
+    assert!(bound_only(&receipt(&run(&rows))));
     rows.extend_from_slice(&fresh);
     let restored = receipt(&run(&rows));
     assert_eq!(restored["funding_check"]["Ok"], 1);

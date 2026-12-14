@@ -103,6 +103,14 @@ fn fold_with_sources() -> Fold {
     fold
 }
 
+/// The balance the active completion binds, by the cut of its receipt.
+fn anchor(fold: &Fold) -> Option<u64> {
+    fold.view()
+        .account("polymarket-us", "coverage-control", &codec::num::usd_asset())
+        .expect("ledger")
+        .cash_anchor(None)
+}
+
 fn established(fold: &Fold) -> bool {
     matches!(
         fold.view().check_inception_cash(
@@ -242,8 +250,11 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
         .keeper_coverage(&ledger.origin, &ledger.account, &asset)
         .total
         .is_none());
+    // A later balance equal to the bound one with no posting since leaves the bound one in
+    // force: the pool still funds, and the history still binds the first balance, not this one.
     assert!(fold.take(&balance(10)).decode_error.is_none());
-    assert!(intake::admission::funding_basis(fold.view(), &asset).is_err());
+    assert!(intake::admission::funding_basis(fold.view(), &asset).is_ok());
+    assert_eq!(anchor(&fold), Some(1));
 }
 
 #[test]
@@ -384,9 +395,10 @@ fn source_scope_and_unbroken_request_cursor_chain_establish_cash_coverage() {
     ));
     assert!(fold.take(&balance(6)).decode_error.is_none());
     assert!(
-        !established(&fold),
-        "same numeric balance at a new cut needs renewed coverage"
+        established(&fold),
+        "the same balance at a new cut, with no posting since, leaves the bound one established"
     );
+    assert_eq!(anchor(&fold), Some(1), "and it is still the first balance that is bound");
     for record in [
         request(7, 1, None),
         page(8, "next", false),
@@ -395,9 +407,10 @@ fn source_scope_and_unbroken_request_cursor_chain_establish_cash_coverage() {
     ] {
         fold.take(&record);
     }
-    assert!(
-        !established(&fold),
-        "replaying the same acquisition identity cannot refresh its attestation binding"
+    assert_eq!(
+        anchor(&fold),
+        Some(1),
+        "replaying the same acquisition identity cannot move its attestation binding"
     );
 }
 

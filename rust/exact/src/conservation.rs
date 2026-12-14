@@ -464,6 +464,19 @@ pub fn check_conservation(
     }
 }
 
+/// A later statement of a coordinate is explained by an established one when the established
+/// figure plus every posting received since equals it. Unexplained, the later statement says
+/// something moved that no received posting states: the established figure no longer describes
+/// the account until history explains the difference.
+pub fn check_explained(
+    coordinate: Coordinate,
+    established: &Q,
+    since: &[Q],
+    stated: &Q,
+) -> Verdict<Q> {
+    compare_amounts(coordinate, &established.add(&sum_postings(since)), stated)
+}
+
 fn inputs_covered(expression: &ScalarExpr<usize>, count: usize) -> bool {
     match expression {
         ScalarExpr::Const { value: _ } => true,

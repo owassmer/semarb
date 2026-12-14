@@ -682,7 +682,7 @@ impl View {
         let coverage = self.keeper_coverage(origin, account, &ledger.asset);
         let available = coverage.available?;
         let total = coverage.total?;
-        if coverage.hold != ledger.hold_cut
+        if !ledger.holds_covered(&coverage)
             || available > cut
             || total > cut
             || !ledger.attestation_sources.contains_key(&available)

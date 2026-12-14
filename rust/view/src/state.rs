@@ -16,14 +16,16 @@ pub use recovery::{CapitalRelease, ClaimCash};
 
 use exact::certificate::{check_cancel_relief, RejectReason, Verdict};
 use exact::conservation::{
-    check_attestation_binding, check_conservation, check_inception_coverage, check_posting_term,
+    check_attestation_binding, check_conservation, check_explained, check_inception_coverage,
+    check_posting_term,
     check_posting_uniqueness, conservation_admits, releasable_after_reconciliation, sum_postings,
     Coordinate, CoverageRequirement, HistoryCoverage, Occurrence, PostingKey, PostingTerm,
     TermPosting,
 };
 use exact::cumulative::{cumulative, Cumulative};
 use exact::fees::{reconcile_cash, CashCheck};
-use exact::funding::{funded, Funded, FundingInvalid};
+use exact::conservation::attested::{check_attested_cash, BookedPosting, CashAttestation, StreamOrder};
+use exact::funding::{established_or_lower, funded, less_debits, Funded, FundingInvalid};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Party, Quantity, Scoped, Source};
 use exact::num::{Cmp, Int, Mag, PosQ, Sign, Q};
@@ -439,6 +441,20 @@ pub struct PostingRecord {
     pub kind: String,
     pub effective_at: Option<UtcInstant>,
     pub cut: u64,
+    /// The posting's place in its stream's order, where the keeper states one.
+    pub order: Option<crate::event::PostingOrder>,
+}
+
+/// One statement of an account's total cash, as the keeper gave it in one reply, with the other
+/// figures of that reply and how the keeper places it: by the instant it is stated at, or by
+/// the last posting it includes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CashAttested {
+    pub total_cash: Q,
+    pub available: Option<Q>,
+    pub hold: Option<Q>,
+    pub as_of: Option<UtcInstant>,
+    pub includes: Option<String>,
 }
 
 /// One deduplicated confirmed execution fill.
@@ -624,6 +640,9 @@ pub struct AccountLedger {
     pub net_liquidation_cut: Option<u64>,
     pub net_liquidation_stamp: Option<Stamp>,
     pub attestation_sources: BTreeMap<u64, SourceVersion>,
+    /// Every statement of total cash, by the cut of its receipt. The conservation law checks the
+    /// one a completion is anchored at, which need not be the latest.
+    pub cash_attestations: BTreeMap<u64, CashAttested>,
     pub conflicts: Vec<String>,
     pub inception_completions: BTreeMap<u64, InceptionCompletion>,
     /// Most recently received distinct completion. Replaying any retained identity leaves this
@@ -673,6 +692,7 @@ impl AccountLedger {
             net_liquidation_cut: None,
             net_liquidation_stamp: None,
             attestation_sources: BTreeMap::new(),
+            cash_attestations: BTreeMap::new(),
             conflicts: Vec::new(),
             inception_completions: BTreeMap::new(),
             active_inception_completion: None,
@@ -748,6 +768,7 @@ impl AccountLedger {
                                 kind: "position_resolution".to_owned(),
                                 effective_at: claim.effective_at.clone(),
                                 cut: claim.received_cut,
+                                order: None,
                             },
                         );
                         claim.applied_cash = Some(explicit.clone());
@@ -777,6 +798,7 @@ impl AccountLedger {
                         kind: "position_resolution".to_owned(),
                         effective_at: claim.effective_at.clone(),
                         cut: posting_cut,
+                        order: None,
                     },
                 );
                 let next_inputs = crate::source::PostingInputs {
@@ -892,6 +914,101 @@ impl AccountLedger {
         Some(cumulative(&stated_filled, order.terminal, &fill_qtys))
     }
 
+    /// The available figure stated at a covered cut: in the reply that also stated the covered
+    /// total, or the latest one where a report covers it.
+    pub fn available_at(&self, cut: u64) -> Option<&Q> {
+        match self.cash_attestations.get(&cut).and_then(|reply| reply.available.as_ref()) {
+            Some(figure) => Some(figure),
+            None => (Some(cut) == self.available_cut)
+                .then_some(self.attested_available.as_ref())
+                .flatten(),
+        }
+    }
+
+    /// Every hold the keeper states is covered: either it states none, or the covered reply
+    /// states one.
+    pub fn holds_covered(&self, coverage: &KeeperCoverage) -> bool {
+        self.hold_cut.is_none() || coverage.hold.is_some()
+    }
+
+    /// The total-cash attestation the conservation law checks: a statement confirmation's, or
+    /// the active inception completion's anchor. It need not be the latest; a later statement
+    /// neither establishes nor voids it, and funding is bounded by both.
+    pub fn cash_anchor(&self, confirmation: Option<u64>) -> Option<u64> {
+        match confirmation {
+            Some(cut) => Some(cut),
+            None => self
+                .active_inception_completion
+                .and_then(|id| self.inception_completions.get(&id))
+                .map(|completion| completion.attestation_cut),
+        }
+    }
+
+    /// The postings as the keeper books them, in posting-id order, for the conservation law:
+    /// amount, booking instant and place in a numbered stream (streams numbered by first
+    /// appearance in that order). A chained place states its neighbours, not a number, and
+    /// places nothing here.
+    fn booked_postings(&self) -> Vec<BookedPosting> {
+        let mut streams: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut next: u64 = 0;
+        self.postings
+            .values()
+            .map(|posting| {
+                let order = match &posting.order {
+                    Some(crate::event::PostingOrder::Numbered { stream, number }) => {
+                        let stream = match streams.get(stream.as_str()) {
+                            Some(named) => *named,
+                            None => {
+                                streams.insert(stream.as_str(), next);
+                                next += 1;
+                                next - 1
+                            }
+                        };
+                        Opt::Some {
+                            value: StreamOrder {
+                                stream,
+                                sequence: number.clone(),
+                            },
+                        }
+                    }
+                    Some(crate::event::PostingOrder::Chained { .. }) | None => Opt::None,
+                };
+                BookedPosting {
+                    amount: posting.amount.clone(),
+                    booked: match &posting.effective_at {
+                        Some(at) => Opt::Some { value: at.clone() },
+                        None => Opt::None,
+                    },
+                    order,
+                }
+            })
+            .collect()
+    }
+
+    /// The signed amounts of the postings received after the history that bound the anchor:
+    /// what the anchored balance may not yet reflect. Receipt order is used, which can only
+    /// count a posting twice (once in the balance, once here), never miss one.
+    pub fn received_after_anchor(&self, confirmation: Option<u64>) -> Vec<Q> {
+        let Some(anchor) = self.cash_anchor(confirmation) else {
+            return Vec::new();
+        };
+        let bound = match confirmation {
+            Some(cut) => cut,
+            None => match self
+                .active_inception_completion
+                .and_then(|id| self.inception_completions.get(&id))
+            {
+                Some(completion) => completion.first_received_cut,
+                None => anchor,
+            },
+        };
+        self.postings
+            .values()
+            .filter(|posting| posting.cut > bound)
+            .map(|posting| posting.amount.clone())
+            .collect()
+    }
+
     fn check_cash_binding(&self, confirmation: Option<u64>) -> Verdict<Q> {
         if !self.conflicts.is_empty() {
             return Verdict::Rejected {
@@ -906,39 +1023,60 @@ impl AccountLedger {
                 reason: RejectReason::IncompleteHistory,
             };
         };
-        let covered_cut = Opt::Some {
-            value: match confirmation {
-                Some(current) => current,
-                None => completion.attestation_cut,
-            },
-        };
         if completion.sources.is_empty() {
             return Verdict::Rejected {
                 reason: RejectReason::IncompleteHistory,
             };
         }
-        let attested_cut = match self.attested_cut {
-            Some(value) => Opt::Some { value },
-            None => Opt::None,
+        let anchor = match confirmation {
+            Some(confirmed) => confirmed,
+            None => completion.attestation_cut,
         };
-        match check_attestation_binding(&covered_cut, &attested_cut) {
-            Verdict::Established { .. } => {}
-            Verdict::Rejected { reason } => return Verdict::Rejected { reason },
-            Verdict::Refuted {
-                kind,
-                loc,
-                violation,
-            } => {
-                return Verdict::Refuted {
-                    kind,
-                    loc,
-                    violation,
-                }
-            }
+        let Some(attested) = self.cash_attestations.get(&anchor) else {
+            return Verdict::Rejected {
+                reason: RejectReason::AttestationMissing,
+            };
+        };
+        let placed = attested.as_of.is_some() || attested.includes.is_some();
+        if placed {
+            // The keeper places this balance: which postings it includes is its own statement,
+            // and every posting, whenever received, is checked against it on its clock.
+            let postings = self.booked_postings();
+            let last_included = match &attested.includes {
+                None => Opt::None,
+                Some(id) => match self.postings.keys().position(|key| key == id) {
+                    Some(index) => Opt::Some { value: index },
+                    // The balance names a posting this ledger has not received: the history it
+                    // stands on is not all here yet.
+                    None => {
+                        return Verdict::Rejected {
+                            reason: RejectReason::IncompleteHistory,
+                        }
+                    }
+                },
+            };
+            let attestation = CashAttestation {
+                amount: attested.total_cash.clone(),
+                as_of: match &attested.as_of {
+                    Some(at) => Opt::Some { value: at.clone() },
+                    None => Opt::None,
+                },
+                last_included,
+            };
+            let held = check_attested_cash(
+                &completion.required,
+                &completion.observed,
+                &postings,
+                &attestation,
+                false,
+            );
+            return self.still_explained(anchor, attested, completion, held);
         }
-        // Historical backfill may arrive after the keeper balance. It must arrive before this
-        // coverage assertion completes; an offsetting pair after completion is still new history.
-        // PostingRecord.cut is the first receipt, so identical re-delivery remains idempotent.
+        // A balance the keeper places at no instant and by no posting includes the history the
+        // completion's walks found, which began after it was read. A posting received after the
+        // completion may belong before it (history delivered late) or after it (new activity),
+        // and nothing says which, so the balance is pending until a completion that follows it.
+        // A later balance alone is no reason to void it: see `still_explained`.
         if self
             .postings
             .values()
@@ -949,20 +1087,57 @@ impl AccountLedger {
             };
         }
         let amounts: Vec<Q> = self.postings.values().map(|p| p.amount.clone()).collect();
-        let attested = match &self.attested_total_cash {
-            Some(value) => Opt::Some {
-                value: value.clone(),
-            },
-            None => Opt::None,
-        };
-        check_conservation(
+        let held = check_conservation(
             Coordinate::Cash,
             &completion.required,
             &completion.observed,
             &amounts,
-            &attested,
-            !self.conflicts.is_empty(),
-        )
+            &Opt::Some {
+                value: attested.total_cash.clone(),
+            },
+            false,
+        );
+        self.still_explained(anchor, attested, completion, held)
+    }
+
+    /// An established anchor describes the account now only while the latest total is the
+    /// anchored one plus every posting received between the completion and it. A later total no
+    /// posting explains leaves it pending (the history that explains it has not arrived, or the
+    /// account moved without a posting), never refuted, since the interval is not covered.
+    fn still_explained(
+        &self,
+        anchor: u64,
+        attested: &CashAttested,
+        completion: &InceptionCompletion,
+        held: Verdict<Q>,
+    ) -> Verdict<Q> {
+        if !conservation_admits(&held) {
+            return held;
+        }
+        let (Some(latest_cut), Some(latest)) = (self.attested_cut, self.attested_total_cash.as_ref())
+        else {
+            return held;
+        };
+        if latest_cut == anchor {
+            return held;
+        }
+        // The postings received after the completion and before the latest total: those it can
+        // reflect. One received after it is not yet in it, and funding counts it as a debit.
+        let since: Vec<Q> = self
+            .postings
+            .values()
+            .filter(|posting| {
+                posting.cut > completion.first_received_cut && posting.cut < latest_cut
+            })
+            .map(|posting| posting.amount.clone())
+            .collect();
+        if conservation_admits(&check_explained(Coordinate::Cash, &attested.total_cash, &since, latest)) {
+            held
+        } else {
+            Verdict::Rejected {
+                reason: RejectReason::IncompleteHistory,
+            }
+        }
     }
 }
 
@@ -2235,6 +2410,8 @@ impl View {
                 available,
                 hold,
                 net_liquidation,
+                as_of,
+                includes,
                 ..
             } => {
                 let asset_key = scoped_key(asset.id());
@@ -2242,6 +2419,18 @@ impl View {
                 let ledger = self.accounts.entry(key).or_insert_with(|| {
                     AccountLedger::new(origin.clone(), account.clone(), asset.clone())
                 });
+                if let Some(v) = total_cash {
+                    ledger.cash_attestations.insert(
+                        cut,
+                        CashAttested {
+                            total_cash: v.clone(),
+                            available: available.clone(),
+                            hold: hold.clone(),
+                            as_of: as_of.clone(),
+                            includes: includes.clone(),
+                        },
+                    );
+                }
                 if let Some(v) = total_cash {
                     if ledger.attested_total_cash.as_ref() != Some(v) {
                         ledger.last_total_change = cut;
@@ -2303,7 +2492,7 @@ impl View {
                 amount,
                 kind,
                 effective_at,
-                ..
+                order,
             } => {
                 let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
                 let ledger = self.accounts.entry(key).or_insert_with(|| {
@@ -2326,6 +2515,7 @@ impl View {
                                 kind: kind.clone(),
                                 effective_at: effective_at.clone(),
                                 cut,
+                                order: order.clone(),
                             },
                         );
                     }
@@ -4582,8 +4772,11 @@ impl View {
                     && conservation_admits(&self.check_account_positions(origin, account))
         });
         let confirmed = self.statement_confirmation(ledger);
-        let total = ledger.attested_cut.filter(|cut| {
+        // The total covered is the one the conservation law establishes: the anchor of the
+        // active completion (or a statement's confirmation), whichever later totals arrived.
+        let total = ledger.cash_anchor(confirmed.map(|s| s.total.seq)).filter(|cut| {
             *cut >= self.session_start
+                && !self.is_in_maintenance(origin)
                 && *cut < self.cut_u64()
                 && conservation_admits(&ledger.check_cash_binding(confirmed.map(|s| s.total.seq)))
                 && ledger.active_inception_completion
@@ -4608,10 +4801,20 @@ impl View {
                     && (confirmed.is_some() || (history.first_received_cut >= batch.window.end.seq
                         && history.sources.contains(source))))
         });
+        // A figure stated in the same reply as the covered total is covered with it; one stated
+        // apart from it is covered only by a report, as before.
+        let anchored = total.and_then(|cut| ledger.cash_attestations.get(&cut).map(|reply| (cut, reply)));
+        let beside = |stated: bool, latest: Option<u64>| match anchored {
+            Some((cut, _)) if stated => Some(cut),
+            Some(_) | None => latest,
+        };
         KeeperCoverage {
             total,
-            available: covered(ledger.available_cut, report.map(|s|&s.available)),
-            hold: covered(ledger.hold_cut,None),
+            available: covered(
+                beside(anchored.is_some_and(|(_, r)| r.available.is_some()), ledger.available_cut),
+                report.map(|s| &s.available),
+            ),
+            hold: covered(beside(anchored.is_some_and(|(_, r)| r.hold.is_some()), ledger.hold_cut), None),
             net_liquidation: covered(ledger.net_liquidation_cut, report.and_then(|s|s.net_liquidation.as_ref())),
             inventory,
         }
@@ -5133,10 +5336,23 @@ impl View {
             };
         }
         let coverage=self.keeper_coverage(origin,account,asset);
+        // The balance an order is funded from: the available figure of the established
+        // attestation less every debit received since the history that bound it, or the
+        // keeper's latest available figure, whichever is lower.
         let attested = match self.account(origin,account,asset) {
-            Some(ledger) if coverage.hold==ledger.hold_cut && coverage.available.is_some() => match &ledger.attested_available {
-                Some(avail)=>Opt::Some{value:avail.clone()},
-                None=>Opt::None,
+            Some(ledger) if ledger.holds_covered(&coverage) => match coverage.available.and_then(|cut| ledger.available_at(cut)) {
+                Some(held) => {
+                    let confirmation = self.statement_confirmation(ledger).map(|s| s.total.seq);
+                    let latest = match &ledger.attested_available {
+                        Some(avail) => Opt::Some { value: avail.clone() },
+                        None => Opt::None,
+                    };
+                    established_or_lower(
+                        &less_debits(&Opt::Some { value: held.clone() }, &ledger.received_after_anchor(confirmation)),
+                        &latest,
+                    )
+                }
+                None => Opt::None,
             },
             Some(_) | None=>Opt::None,
         };

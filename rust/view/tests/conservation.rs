@@ -283,11 +283,18 @@ fn split_funds_require_history_covering_each_reported_coordinate() {
     let completion=|completion_id,sources|AccountFact::InceptionCoverage{sources,completion_id,attestation_cut:4,required:vec![CoverageRequirement{stream:1,through:4}],observed:vec![HistoryCoverage{stream:1,from_inception:true,through:4}]};
     fact_at(&mut view,7,completion(2,vec![total.clone()]));
     assert!(matches!(view.check_account_conservation("control","account"),Verdict::Established{..}));
-    assert!(matches!(view.check_funded("control","account",&usd(),&Q::one()),Funded::Invalid{..}));
+    // The available stated with the bound total (10, at 4) is covered with it; the keeper's
+    // later available (7, at 5) is no history's, but it is the keeper's own statement and the
+    // lower, so it bounds what funds: 7 less a debit of 1 leaves 6.
+    assert!(matches!(view.check_funded("control","account",&usd(),&Q::one()),Funded::Admits{left} if left==q("6")));
     fact_at(&mut view,8,completion(3,vec![total,version]));
     assert!(matches!(view.check_funded("control","account",&usd(),&Q::one()),Funded::Admits{left} if left==q("6")));
     view.apply(9,stamp(),&available);
-    assert!(matches!(view.check_funded("control","account",&usd(),&Q::one()),Funded::Invalid{..}));
+    assert!(matches!(view.check_funded("control","account",&usd(),&Q::one()),Funded::Admits{left} if left==q("6")));
+    // A later available above the bound one does not raise what funds.
+    let higher=Event::BalanceAttested{origin:"control".into(),account:"account".into(),asset:usd(),total_cash:None,available:Some(q("12")),hold:None,net_liquidation:None,as_of:None,includes:None,params:Vec::new()};
+    view.apply(10,stamp(),&higher);
+    assert!(matches!(view.check_funded("control","account",&usd(),&Q::one()),Funded::Admits{left} if left==q("9")));
 }
 
 #[test]
@@ -330,11 +337,17 @@ fn source_bytes_and_the_same_attestation_cut_are_required_without_erasing_old_ve
     assert!(
         matches!(
             view.check_account_conservation("control", "account"),
-            Verdict::Rejected {
-                reason: RejectReason::IncompleteHistory
-            }
+            Verdict::Established { .. }
         ),
-        "an unchanged numeric balance is not renewed source coverage"
+        "an unchanged later balance neither renews the coverage nor voids it: the anchored \
+         balance stands, and the later one is explained by the postings since (none)"
+    );
+    assert_eq!(
+        view.account("control", "account", &usd())
+            .expect("cash account")
+            .cash_anchor(None),
+        Some(1),
+        "the later balance is not the one the history binds"
     );
     fact_at(
         &mut view,

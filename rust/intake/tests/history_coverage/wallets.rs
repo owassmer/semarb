@@ -200,11 +200,14 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
             .check_account_conservation("coinbase", "coverage-control"),
         Verdict::Established { .. }
     ));
+    // A later accounts page stating the same balances, with no posting since, leaves the bound
+    // snapshot established, and the history still binds that snapshot, not the later page.
     send(&mut f, body(11, "rest/accounts", accounts));
-    assert!(!matches!(
+    assert!(matches!(
         f.view().check_inception_cash(ledger(&f)),
         Verdict::Established { .. }
     ));
+    assert_eq!(ledger(&f).cash_anchor(None), Some(2));
 }
 #[test]
 fn no_partial_foreign_or_repeated_wallet_closes_the_roster() {
