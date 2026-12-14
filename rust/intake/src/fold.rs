@@ -321,11 +321,204 @@ fn decode_capture_session_environment(
     }])
 }
 
+/// What the session decoder made of one receipt: every value [`Fold`]'s transition takes from
+/// [`SessionDecoder`], made by the calls it makes, in the order it makes them. Making it reads
+/// nothing of [`View`], so it can be made on a thread of its own, ahead of the fold, which then
+/// applies it ([`Fold::take_sessioned`]). A fold that makes it itself makes the same calls.
+pub struct Sessioned {
+    seq: u64,
+    own: Option<CaptureRecord>,
+    began: Option<DecodeError>,
+    outbound: Vec<(Agreement, exact::schema::BookExtent)>,
+    read: Option<SessionRead>,
+    keeper: (
+        Option<(&'static str, u64)>,
+        Vec<view::state::keeper::Delivery>,
+    ),
+}
+
+/// An inbound frame as its reader read it in the session: its events with their delivery and
+/// print, or the reader's refusal, and what the session took from the reading.
+struct SessionRead {
+    decoded: Result<
+        (
+            Vec<Event>,
+            codec::delivery::Delivery,
+            Option<crate::TradeDelivery>,
+        ),
+        DecodeError,
+    >,
+    reportable: Option<crate::ReportablePrint>,
+    retired: Option<(Agreement, exact::schema::BookExtent)>,
+}
+
+/// The session decoder with what it needs to decode each receipt in sequence and nothing of the
+/// world state: the run in force, the streams capture has closed, and the bindings every run
+/// starts from.
+#[derive(Default)]
+pub struct Session {
+    decoder: SessionDecoder,
+    run: Option<(u64, u64)>,
+    closed_streams: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>>,
+    standing: Option<std::sync::Arc<Codecs>>,
+}
+
+impl Session {
+    fn fresh(&self) -> SessionDecoder {
+        match &self.standing {
+            Some(codecs) => SessionDecoder::with_codecs(codecs.clone()),
+            None => SessionDecoder::new(),
+        }
+    }
+
+    /// The reader bindings in force for the receipt this session decodes next.
+    pub fn codecs(&self) -> &std::sync::Arc<Codecs> {
+        self.decoder.codecs()
+    }
+
+    /// Decode one receipt in sequence. `prepared` says a book lane decoded the frame already;
+    /// `predecoded` is the decode a pool made of a frame that reads alone.
+    pub fn take(
+        &mut self,
+        env: &Envelope,
+        prepared: bool,
+        predecoded: Option<codec::Predecoded>,
+    ) -> Sessioned {
+        let cut = env.seq.0;
+        let stamp = Stamp {
+            wall_ns: env.stamp.wall_ns,
+            monotonic_ns: env.stamp.monotonic_ns,
+        };
+        self.decoder.receipt_context(self.run, cut, stamp);
+        let own = match &env.record {
+            Record::Frame { origin, channel, .. } => {
+                self.decoder.codecs().capture_record(origin, channel)
+            }
+            Record::Began { .. }
+            | Record::OrderIntent { .. }
+            | Record::OrderOutcome { .. }
+            | Record::Forecast { .. }
+            | Record::EconomicDecision { .. }
+            | Record::Word { .. }
+            | Record::Stopped { .. } => None,
+        };
+        let mut made = Sessioned {
+            seq: cut,
+            own,
+            began: None,
+            outbound: Vec::new(),
+            read: None,
+            keeper: (None, Vec::new()),
+        };
+        match &env.record {
+            Record::Began {
+                run_id,
+                binary_sha256,
+                ..
+            } => {
+                self.run = Some((cut, *run_id));
+                self.closed_streams.clear();
+                self.decoder = self.fresh();
+                if let Err(error) = self.decoder.began(binary_sha256) {
+                    made.began = Some(error);
+                }
+            }
+            Record::Stopped { .. } => {
+                self.run = None;
+                self.decoder = self.fresh();
+            }
+            Record::Frame {
+                stream_id,
+                origin,
+                channel,
+                account,
+                direction,
+                payload,
+                ..
+            } => {
+                let closed = self
+                    .closed_streams
+                    .get(origin)
+                    .is_some_and(|ids| ids.contains(stream_id));
+                let unread = matches!(
+                    own,
+                    Some(
+                        CaptureRecord::OrderTransport
+                            | CaptureRecord::OrderVerifier
+                            | CaptureRecord::OrderEntryReceipt
+                            | CaptureRecord::RuntimeLatency
+                            | CaptureRecord::KeeperDesignation
+                            | CaptureRecord::SessionEnvironment
+                    )
+                );
+                if closed
+                    || (*direction == Direction::Out
+                        && matches!(
+                            own,
+                            Some(CaptureRecord::OrderTransport | CaptureRecord::OrderVerifier)
+                        ))
+                {
+                    // The fold refuses a receipt after its stream's closure, and reads an order
+                    // transport or verifier record itself; no reader is asked.
+                } else if *direction == Direction::Out {
+                    made.outbound =
+                        self.decoder
+                            .observe_outbound(origin, channel, *stream_id, payload);
+                } else if own == Some(CaptureRecord::StreamClosed) {
+                    if let Ok((native_origin, closed_sid)) = decode_capture_stream_closed(payload)
+                    {
+                        self.decoder.close_stream(closed_sid);
+                        self.closed_streams
+                            .entry(native_origin)
+                            .or_default()
+                            .insert(closed_sid);
+                    }
+                } else if unread || prepared {
+                    // Capture's own records are read by the fold, and a book lane read this one.
+                } else {
+                    let decoded = self
+                        .decoder
+                        .decode_receipt_with(origin, channel, account, *stream_id, payload, predecoded)
+                        .and_then(|(decoded, print)| {
+                            self.decoder
+                                .delivery(origin, channel, *stream_id, payload, &decoded)
+                                .map(|delivery| (decoded, delivery, print))
+                        });
+                    made.read = Some(match decoded {
+                        Ok((mut events, delivery, print)) => {
+                            self.decoder.retain_subscribed(*stream_id, &mut events);
+                            SessionRead {
+                                decoded: Ok((events, delivery, print)),
+                                reportable: self.decoder.take_reportable(),
+                                retired: self.decoder.take_retired_subscription(),
+                            }
+                        }
+                        Err(error) => SessionRead {
+                            decoded: Err(error),
+                            reportable: None,
+                            retired: None,
+                        },
+                    });
+                }
+            }
+            Record::OrderIntent { .. }
+            | Record::OrderOutcome { .. }
+            | Record::Forecast { .. }
+            | Record::EconomicDecision { .. }
+            | Record::Word { .. } => {}
+        }
+        made.keeper = self.decoder.keeper_deliveries();
+        made
+    }
+}
+
 /// The single venue-agnostic fold composing `tape` → `codec::SessionDecoder` → `view::View` + `Count`.
 pub struct Fold {
     view: View,
     count: Count,
-    decoder: SessionDecoder,
+    // Decodes each receipt in sequence when this fold makes its own readings; a fold whose
+    // readings come from a session stage ahead of it holds none ([`Fold::take_session`]).
+    session: Session,
     // A delivery gap can be repaired on its socket. A disconnected socket
     // cannot publish again, even if a prepared snapshot arrives late.
     closed_streams: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>>,
@@ -337,10 +530,6 @@ pub struct Fold {
     publications:bool,
     // The calls made into `view` while taking the current receipt.
     ops: Vec<Op>,
-    // Reader bindings stated for frames that carry no recorded declaration of their own
-    // (standalone fixtures); every run starts from them. `None` for a fold of a tape, whose
-    // runs bind their readers from their own declarations.
-    standing: Option<std::sync::Arc<Codecs>>,
 }
 
 impl Default for Fold {
@@ -535,14 +724,13 @@ impl Fold {
         Self {
             view: View::new(),
             count: Count::default(),
-            decoder: SessionDecoder::new(),
+            session: Session::default(),
             closed_streams: Default::default(),
             run:None,
             history: crate::history::HistoryCompiler::default(),
             blob_store: None,
             publications:false,
             ops: Vec::new(),
-            standing: None,
         }
     }
 
@@ -554,23 +742,25 @@ impl Fold {
 
     /// Read every run under these bindings, plus what each run declares.
     pub fn with_codecs(mut self, codecs: std::sync::Arc<Codecs>) -> Self {
-        self.decoder = SessionDecoder::with_codecs(codecs.clone());
-        self.standing = Some(codecs);
+        // Reader bindings stated for frames that carry no recorded declaration of their own
+        // (standalone fixtures); every run starts from them.
+        self.session.decoder = SessionDecoder::with_codecs(codecs.clone());
+        self.session.standing = Some(codecs);
         self
     }
 
-    fn session_decoder(&self) -> SessionDecoder {
-        match &self.standing {
-            Some(codecs) => SessionDecoder::with_codecs(codecs.clone()),
-            None => SessionDecoder::new(),
-        }
+    /// Hand this fold's session to a stage that decodes ahead of it: the fold then takes each
+    /// receipt with the stage's reading ([`Self::take_sessioned`]). The session is the one this
+    /// fold has decoded every receipt so far with, so the stage carries on from the next one.
+    pub fn take_session(&mut self) -> Session {
+        std::mem::take(&mut self.session)
     }
 
     /// The reader bindings in force for the run being folded: those the fold started with and
     /// every declaration the run has recorded since. A reader of a tape asks
     /// `Codecs::broadcast` through them, so a frame is judged by its own run's declarations.
     pub fn codecs(&self) -> &std::sync::Arc<Codecs> {
-        self.decoder.codecs()
+        self.session.codecs()
     }
 
     /// Only an independent reader that starts at the original prefix may
@@ -632,13 +822,13 @@ impl Fold {
     }
 
     fn bind_standing(&mut self, stated: &Codecs) {
-        let mut standing = match &self.standing {
+        let mut standing = match &self.session.standing {
             Some(codecs) => Codecs::clone(codecs),
             None => Codecs::default(),
         };
         standing.extend(stated);
-        self.decoder.extend_codecs(stated);
-        self.standing = Some(std::sync::Arc::new(standing));
+        self.session.decoder.extend_codecs(stated);
+        self.session.standing = Some(std::sync::Arc::new(standing));
     }
 
     /// Load every `*.json` venue term file in `dir` directly into `self.view`, binding the
@@ -682,7 +872,18 @@ impl Fold {
     where
         F: FnMut(&Event) -> bool,
     {
-        self.transition(env, keep, None, None)
+        let sessioned = self.session.take(env, false, None);
+        self.transition(env, keep, None, sessioned)
+    }
+
+    /// [`Self::take`], with the session's reading of the receipt made ahead of this fold by the
+    /// session this fold handed over ([`Self::take_session`]). The transition is the one
+    /// [`Self::take`] makes: the reading is what this fold's own session would have made.
+    pub fn take_sessioned(&mut self, env: &Envelope, sessioned: Sessioned) -> Result<FoldOutcome, String> {
+        if sessioned.seq != env.seq.0 {
+            return Err(format!("session read receipt {}, fold is at {}", sessioned.seq, env.seq.0));
+        }
+        Ok(self.transition(env, |_| true, None, sessioned))
     }
 
     /// [`Self::take`], with the frame's decode already made off this thread
@@ -693,7 +894,8 @@ impl Fold {
         env: &Envelope,
         predecoded: Option<codec::Predecoded>,
     ) -> FoldOutcome {
-        self.transition(env, |_| true, None, predecoded)
+        let sessioned = self.session.take(env, false, predecoded);
+        self.transition(env, |_| true, None, sessioned)
     }
 
     /// Consume the worker's immutable receipt, never an independently supplied
@@ -703,7 +905,8 @@ impl Fold {
         if env.seq.0 != self.view.cut_u64() {
             return Err(format!("prepared cut {}, expected {}", env.seq.0, self.view.cut_u64()));
         }
-        Ok(self.transition(&env, |_| true, decoded, None))
+        let sessioned = self.session.take(&env, decoded.is_some(), None);
+        Ok(self.transition(&env, |_| true, decoded, sessioned))
     }
 
     fn transition<F>(
@@ -711,7 +914,7 @@ impl Fold {
         env: &Envelope,
         mut keep: F,
         prepared: Option<Result<view::PreparedBooks, DecodeError>>,
-        mut predecoded: Option<codec::Predecoded>,
+        mut session: Sessioned,
     ) -> FoldOutcome
     where
         F: FnMut(&Event) -> bool,
@@ -730,22 +933,10 @@ impl Fold {
             monotonic_ns: env.stamp.monotonic_ns,
         };
         self.count.records += 1;
-        self.decoder.receipt_context(self.run,cut,stamp);
         let mut events = Vec::new();
         let mut decode_error = None;
         // Which of the recorder's own records this is, as the run's declarations bind it.
-        let own = match &env.record {
-            Record::Frame { origin, channel, .. } => {
-                self.decoder.codecs().capture_record(origin, channel)
-            }
-            Record::Began { .. }
-            | Record::OrderIntent { .. }
-            | Record::OrderOutcome { .. }
-            | Record::Forecast { .. }
-            | Record::EconomicDecision { .. }
-            | Record::Word { .. }
-            | Record::Stopped { .. } => None,
-        };
+        let own = session.own;
         match self.history.request(env, own, &self.view) {
             Ok(recorded) => {
                 for event in recorded {
@@ -759,7 +950,7 @@ impl Fold {
         }
 
         match &env.record {
-            Record::Began { run_id, binary_sha256, .. } => {
+            Record::Began { run_id, .. } => {
                 self.run=Some((cut,*run_id));
                 self.count.began += 1;
                 self.closed_streams.clear();
@@ -768,9 +959,9 @@ impl Fold {
                     let _ = self.view.retire_all_session_books();
                 self.ops.push(Op::RetireSessionBooks);
                 }
-                // Each run reads its frames by its own recorder's bindings.
-                self.decoder = self.session_decoder();
-                if let Err(error) = self.decoder.began(binary_sha256) {
+                // Each run reads its frames by its own recorder's bindings, which the session
+                // took up at this record.
+                if let Some(error) = session.began.take() {
                     decode_error = Some(error);
                 }
                 advance(&mut self.view, &mut self.ops, cut, stamp);
@@ -781,7 +972,6 @@ impl Fold {
                 self.history.end_session();
                 let _ = self.view.retire_all_session_books();
                 self.ops.push(Op::RetireSessionBooks);
-                self.decoder = self.session_decoder();
                 advance(&mut self.view, &mut self.ops, cut, stamp);
             }
             Record::Frame {
@@ -851,10 +1041,7 @@ impl Fold {
                     }
                     Direction::Out => {
                         stats.frames_out += 1;
-                        for (listing, extent) in self
-                            .decoder
-                            .observe_outbound(origin, channel, *stream_id, payload)
-                        {
+                        for (listing, extent) in std::mem::take(&mut session.outbound) {
                             retire_subscription(&mut self.view, &mut self.ops, origin, *stream_id, &listing, extent);
                         }
                         advance(&mut self.view, &mut self.ops, cut, stamp);
@@ -881,7 +1068,6 @@ impl Fold {
                         } else if own == Some(CaptureRecord::StreamClosed) {
                             match decode_capture_stream_closed(payload) {
                                 Ok((native_origin, closed_sid)) => {
-                                    self.decoder.close_stream(closed_sid);
                                     retire_stream_books(&mut self.view, &mut self.ops, &native_origin, closed_sid);
                                     self.closed_streams
                                         .entry(native_origin)
@@ -964,15 +1150,23 @@ impl Fold {
                                 }
                             }
                         } else {
-                            let delivery = self.decoder.decode_receipt_with(origin, channel, account, *stream_id, payload, predecoded.take())
-                                .and_then(|(decoded,print)| self.decoder.delivery(origin, channel, *stream_id, payload, &decoded)
-                                    .map(|state| (decoded, state, print)));
-                            match delivery {
+                            let read = match session.read.take() {
+                                Some(read) => read,
+                                None => SessionRead {
+                                    decoded: Err(DecodeError::new(
+                                        origin,
+                                        channel,
+                                        "the session made no reading of this frame",
+                                    )),
+                                    reportable: None,
+                                    retired: None,
+                                },
+                            };
+                            match read.decoded {
                                 Ok((mut decoded, delivery, print)) => {
-                                    self.decoder.retain_subscribed(*stream_id, &mut decoded);
                                     trade = print;
-                                    reportable = self.decoder.take_reportable();
-                                    if let Some((listing, extent)) = self.decoder.take_retired_subscription() {
+                                    reportable = read.reportable;
+                                    if let Some((listing, extent)) = read.retired {
                                         retire_subscription(&mut self.view, &mut self.ops, origin, *stream_id, &listing, extent);
                                     }
                                     if delivery.retire {
@@ -1394,7 +1588,7 @@ impl Fold {
             }
         }
 
-        let (retired,reports)=self.decoder.keeper_deliveries();
+        let (retired,reports)=std::mem::take(&mut session.keeper);
         if let Some((origin,stream))=retired {
             self.view.retire_keeper_stream(origin,stream);
             self.ops.push(Op::RetireKeeperStream{origin:origin.to_owned(),stream});

@@ -579,6 +579,27 @@ impl Publisher {
         self.publish(receipt, outcome)
     }
 
+    /// Fold one receipt the session stage has already read, and publish its step: the step
+    /// [`Self::take`] would publish ([`Fold::take_sessioned`]).
+    pub fn take_sessioned(
+        &mut self,
+        env: &Envelope,
+        sessioned: crate::Sessioned,
+    ) -> io::Result<Arc<Published>> {
+        let receipt = Receipt::of(&env.record);
+        let outcome = self
+            .fold
+            .take_sessioned(env, sessioned)
+            .map_err(io::Error::other)?;
+        self.publish(receipt, outcome)
+    }
+
+    /// Hand the fold's session to a stage that reads each receipt ahead of the fold
+    /// ([`Fold::take_session`]).
+    pub fn take_session(&mut self) -> crate::Session {
+        self.fold.take_session()
+    }
+
     /// The reader bindings the fold is reading the current run with: what a frame handed out
     /// now would be decoded through.
     pub fn codecs(&self) -> &Arc<codec::Codecs> {

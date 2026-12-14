@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 
 use intake::bus::Publisher;
 use intake::predecode::{Pending, Pool};
-use intake::Fold;
+use intake::{Fold, Session, Sessioned};
 use tape::clock;
 use tape::live::{Nudge, Taken, Tap};
 use tape::record::{Envelope, Record, Seq};
@@ -269,10 +269,27 @@ fn answer(waiting: &mut Vec<Read>, publisher: &Publisher) {
     }
 }
 
+/// What the session stage hands the fold, in the sequencer's order.
+enum Staged {
+    /// A receipt, with the session's reading of it; `live` when the sequencer published it in
+    /// this run rather than the tape holding it from before.
+    Receipt {
+        env: Arc<Envelope>,
+        sessioned: Sessioned,
+        live: bool,
+    },
+    /// A read was asked: the fold collects it.
+    Nudged,
+    /// The sequencer ended the tap: the tape is closed.
+    Ended,
+    /// The stage could not go on.
+    Failed(String),
+}
+
 fn follow(
     publisher: &mut Publisher,
     writer: &TapeWriter,
-    mut tap: Tap,
+    tap: Tap,
     asked: &mpsc::Receiver<Read>,
     mut lag: Lag,
     undecoded: &Mutex<Undecoded>,
@@ -284,13 +301,76 @@ fn follow(
             noted.note(env, refused);
         }
     };
-    // Frames are decoded ahead of the fold, as many at once as the machine runs; the fold
-    // applies them in sequence (`intake::predecode`).
+    // Three stages, each in the sequencer's order where order matters: a pool decodes the
+    // frames that read alone, as many at once as the machine runs (`intake::predecode`); one
+    // thread reads every receipt through the session decoder in sequence (`intake::Session`);
+    // and this thread applies each reading to the one state and publishes its step. Readings
+    // of the state run here, between two receipts, as they did when this thread decoded too.
+    let session = publisher.take_session();
     let pool = Pool::new().map_err(|err| format!("start the decoders: {err}"))?;
-    let mut window: VecDeque<(Arc<Envelope>, Pending)> = VecDeque::new();
+    let (staged, readings) = mpsc::sync_channel::<Staged>(pool.width());
+    let dir = writer.dir();
+    thread::scope(|scope| {
+        let stage = thread::Builder::new()
+            .name("session".to_owned())
+            .spawn_scoped(scope, move || {
+                if let Err(reason) = read_ahead(session, &pool, &dir, tap, &staged) {
+                    // The fold is told why; if it is gone there is no one to tell.
+                    let _ = staged.send(Staged::Failed(reason));
+                }
+            })
+            .map_err(|err| format!("start the session stage: {err}"))?;
+        let mut waiting = Vec::new();
+        let ended = loop {
+            match readings.recv() {
+                Ok(Staged::Receipt {
+                    env,
+                    sessioned,
+                    live,
+                }) => {
+                    let step = match publisher.take_sessioned(&env, sessioned) {
+                        Ok(step) => step,
+                        Err(err) => break Err(format!("publish {:?}: {err}", env.seq)),
+                    };
+                    if live {
+                        lag.record(&env);
+                    }
+                    note(&env, &step.step);
+                    // Every read whose cut the fold has reached is answered before anything
+                    // waits: a read collected earlier may need no receipt not yet folded.
+                    answer(&mut waiting, publisher);
+                }
+                Ok(Staged::Nudged) => {
+                    waiting.extend(asked.try_iter());
+                    answer(&mut waiting, publisher);
+                }
+                Ok(Staged::Ended) => break Ok(()),
+                Ok(Staged::Failed(reason)) => break Err(reason),
+                Err(mpsc::RecvError) => break Err("the session stage ended unannounced".to_owned()),
+            }
+        };
+        // The stage ends once it has nothing to hand on or no one to hand it to.
+        drop(readings);
+        match stage.join() {
+            Ok(()) => ended,
+            Err(_) => Err("the session stage panicked".to_owned()),
+        }
+    })
+}
+
+/// The session stage: read the tape this run found, then the sequencer's receipts, each in
+/// order through `session`, with the pool decoding ahead the frames that read alone.
+fn read_ahead(
+    mut session: Session,
+    pool: &Pool,
+    dir: &std::path::Path,
+    mut tap: Tap,
+    staged: &mpsc::SyncSender<Staged>,
+) -> Result<(), String> {
+    let mut window: VecDeque<(Arc<Envelope>, Pending, bool)> = VecDeque::new();
     let first = tap.first();
-    let mut reader =
-        TapeReader::open(&writer.dir()).map_err(|err| format!("open the tape: {err}"))?;
+    let mut reader = TapeReader::open(dir).map_err(|err| format!("open the tape: {err}"))?;
+    // What was on the tape when this run began, read once, before the first live receipt.
     loop {
         while window.len() < pool.width() && reader.next_seq() < first {
             let Some(env) = reader
@@ -303,56 +383,59 @@ fn follow(
                 ));
             };
             let env = Arc::new(env);
-            let pending = pool.submit(Arc::clone(&env), publisher.codecs());
-            window.push_back((env, pending));
+            let pending = pool.submit(Arc::clone(&env), session.codecs());
+            window.push_back((env, pending, false));
         }
-        let Some((env, pending)) = window.pop_front() else {
+        let Some((env, pending, live)) = window.pop_front() else {
             break;
         };
-        let step = publisher
-            .take_predecoded(&env, pending.wait())
-            .map_err(|err| format!("fold {:?}: {err}", env.seq))?;
-        note(&env, &step.step);
+        let sessioned = session.take(&env, false, pending.wait());
+        if staged.send(Staged::Receipt { env, sessioned, live }).is_err() {
+            return Ok(());
+        }
     }
     drop(reader);
-    let mut waiting = Vec::new();
     let mut ended = false;
     loop {
         // Hand out what the sequencer has already published, without waiting for more.
         while window.len() < pool.width() && !ended {
             match tap.try_take() {
                 Some(Taken::Receipt(env)) => {
-                    let pending = pool.submit(Arc::clone(&env), publisher.codecs());
-                    window.push_back((env, pending));
+                    let pending = pool.submit(Arc::clone(&env), session.codecs());
+                    window.push_back((env, pending, true));
                 }
-                Some(Taken::Nudged) => waiting.extend(asked.try_iter()),
+                Some(Taken::Nudged) => {
+                    if staged.send(Staged::Nudged).is_err() {
+                        return Ok(());
+                    }
+                }
                 Some(Taken::Ended) => ended = true,
                 None => break,
             }
         }
-        // Every read whose cut the fold has reached is answered before anything waits: a read
-        // collected above may need no receipt that has not been folded yet.
-        answer(&mut waiting, publisher);
-        if let Some((env, pending)) = window.pop_front() {
-            let step = publisher
-                .take_predecoded(&env, pending.wait())
-                .map_err(|err| format!("publish {:?}: {err}", env.seq))?;
-            lag.record(&env);
-            note(&env, &step.step);
+        if let Some((env, pending, live)) = window.pop_front() {
+            let sessioned = session.take(&env, false, pending.wait());
+            if staged.send(Staged::Receipt { env, sessioned, live }).is_err() {
+                return Ok(());
+            }
         } else if ended {
             // The sequencer ends the tap when the tape closes.
+            let _ = staged.send(Staged::Ended);
             return Ok(());
         } else {
             match tap.take() {
                 Taken::Receipt(env) => {
-                    let pending = pool.submit(Arc::clone(&env), publisher.codecs());
-                    window.push_back((env, pending));
+                    let pending = pool.submit(Arc::clone(&env), session.codecs());
+                    window.push_back((env, pending, true));
                 }
-                Taken::Nudged => waiting.extend(asked.try_iter()),
+                Taken::Nudged => {
+                    if staged.send(Staged::Nudged).is_err() {
+                        return Ok(());
+                    }
+                }
                 Taken::Ended => ended = true,
             }
         }
-        answer(&mut waiting, publisher);
     }
 }
 

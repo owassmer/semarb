@@ -1170,7 +1170,8 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         }
     }
     // Decoding ahead of the fold changes nothing it publishes: the same tape through a fold that
-    // decodes every frame itself and through one that takes the decoders' work publishes the
+    // decodes every frame itself, through one that takes the decoders' work, and through one
+    // that takes every reading from the session it handed to a stage ahead of it, publishes the
     // same transition and the same chain at every step.
     {
         let declared = || {
@@ -1180,10 +1181,13 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         };
         let mut plain = intake::bus::Publisher::new(declared());
         let mut ahead = intake::bus::Publisher::new(declared());
+        let mut staged = intake::bus::Publisher::new(declared());
+        let mut session = staged.take_session();
         let pool = intake::predecode::Pool::new().expect("decoders");
         let mut reader = TapeReader::open(&dir).expect("open reader");
         let mut window = std::collections::VecDeque::new();
         let mut decoded_ahead = 0usize;
+        let mut sessioned = 0usize;
         loop {
             while window.len() < pool.width() {
                 let Some(env) = reader.read_next().expect("read_next") else {
@@ -1191,24 +1195,36 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
                 };
                 let env = std::sync::Arc::new(env);
                 let pending = pool.submit(std::sync::Arc::clone(&env), ahead.codecs());
-                window.push_back((env, pending));
+                let for_session = pool.submit(std::sync::Arc::clone(&env), session.codecs());
+                window.push_back((env, pending, for_session));
             }
-            let Some((env, pending)) = window.pop_front() else {
+            let Some((env, pending, for_session)) = window.pop_front() else {
                 break;
             };
             let made = pending.wait();
             decoded_ahead += usize::from(made.is_some());
             let taken_ahead = ahead.take_predecoded(&env, made).expect("publish ahead");
+            let read = session.take(&env, false, for_session.wait());
+            let taken_staged = staged.take_sessioned(&env, read).expect("publish staged");
+            sessioned += 1;
             let taken_plain = plain.take(&env).expect("publish plain");
             assert!(
                 taken_ahead.step.transition == taken_plain.step.transition,
                 "the transition at seq {} differs when its frame was decoded ahead",
                 env.seq.0
             );
+            assert!(
+                taken_staged.step.transition == taken_plain.step.transition,
+                "the transition at seq {} differs when the session read it ahead of the fold",
+                env.seq.0
+            );
             assert_eq!(taken_ahead.chain, taken_plain.chain);
+            assert_eq!(taken_staged.chain, taken_plain.chain);
         }
         assert!(decoded_ahead > 0, "no frame was decoded ahead of the fold");
+        assert!(sessioned > 0, "no receipt was read by a handed-over session");
         assert_eq!(ahead.chain(), plain.chain());
+        assert_eq!(staged.chain(), plain.chain());
     }
     let _ = fs::remove_dir_all(&dir);
     assert!(saw_stopped, "tape must seal with Record::Stopped");
