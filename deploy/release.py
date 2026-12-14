@@ -211,7 +211,7 @@ if (config / 'capture.env').exists():
     for line in (config / 'capture.env').read_text().splitlines():
         key, _, value = line.partition('=')
         former_env[key] = value
-former = Path(former_env['SEMARB_TAPE']) if former_env.get('SEMARB_TAPE') else None
+former_tape = Path(former_env['SEMARB_TAPE']) if former_env.get('SEMARB_TAPE') else None
 tape.mkdir()
 ring = f"/dev/shm/semarb-{tape.name}.ring"
 bus = f"{ring}={host['bus']['bytes']}"
@@ -341,12 +341,12 @@ for unit in (release / 'systemd').glob('*@.service'):
 sh('systemctl', 'enable', 'semarb-capture', *followers)
 sh('systemctl', 'restart', *followers)
 former_store = None
-if first is not None and former is not None and former != tape and (former / 'ops').is_dir():
-    former_store = str(former / 'ops')
-    shutil.rmtree(former / 'ops')
+if first is not None and former_tape is not None and former_tape != tape and (former_tape / 'ops').is_dir():
+    former_store = str(former_tape / 'ops')
+    shutil.rmtree(former_tape / 'ops')
 # The former tape's ring and book cells live in shared memory, which a closed tape only holds.
 former_shm = []
-if first is not None and former is not None and former != tape and former_env.get('SEMARB_RING'):
+if first is not None and former_tape is not None and former_tape != tape and former_env.get('SEMARB_RING'):
     for kept in (Path(former_env['SEMARB_RING']), Path(former_env['SEMARB_RING']).with_suffix('.cells'), Path(former_env['SEMARB_RING']).with_suffix('.series')):
         if kept.exists() and kept not in (Path(ring), Path(ring).with_suffix('.cells'), Path(ring).with_suffix('.series')):
             kept.unlink()

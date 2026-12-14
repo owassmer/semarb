@@ -167,11 +167,13 @@ def test_a_new_tape_removes_the_former_tapes_ops_store_once_its_capture_is_up():
     """A closed tape never restarts and is archived whole, so its ops store is a cache: the start
     reads the former tape from capture's environment before rewriting it, and removes that tape's
     store once the new tape's capture has stated its first envelope, never the new tape's own."""
-    assert "former = Path(former_env['SEMARB_TAPE'])" in release.START
+    assert "former_tape = Path(former_env['SEMARB_TAPE'])" in release.START
+    # The tape has a name no other step of the start reuses (a unit loop once rebound `former`).
+    assert release.START.count("former_tape = ") == 1
     assert "former_env = {}" in release.START.split("tape.mkdir()")[0]
     removal = release.START.split("former_store = None")[1]
-    assert "first is not None and former is not None and former != tape" in removal
-    assert "shutil.rmtree(former / 'ops')" in removal
+    assert "first is not None and former_tape is not None and former_tape != tape" in removal
+    assert "shutil.rmtree(former_tape / 'ops')" in removal
     assert "Path(former_env['SEMARB_RING']).with_suffix('.cells')" in removal
     assert "with_suffix('.series')" in removal and "kept not in (Path(ring)" in removal
 
