@@ -701,3 +701,155 @@ def test_unlimited_slots_span_follows_metadata_and_full_releases() -> None:
         {"i": 2, "start": 40.0, "duration": 3.0, "unblocked_units": [], "unblocked_rmeta_units": []},
     ]
     assert runner.unlimited_slots_span(units) == 13.0
+
+
+def _land_world(tmp_path: Path, monkeypatch) -> dict:
+    """A bare mirror whose integration has moved on from a branch's base, and the runner pointed at it.
+
+    integration: base -> other (o.txt) -> picked (liesma's copy of the branch's first change)
+    work/x:      base -> first (b.txt) -> second (c.txt)
+    """
+    runner = _load("ci_runner")
+    src = tmp_path / "src"
+    src.mkdir()
+    _git(src, "init", "-q", "-b", "integration/one-state")
+    (src / "a.txt").write_text("line one\nline two\n", encoding="utf-8")
+    _git(src, "add", "-A")
+    _git(src, "commit", "-q", "-m", "base")
+    base = _git(src, "rev-parse", "HEAD")
+    _git(src, "switch", "-q", "-c", "work/x", base)
+    (src / "b.txt").write_text("first\n", encoding="utf-8")
+    _git(src, "add", "-A")
+    _git(src, "commit", "-q", "-m", "first change")
+    first = _git(src, "rev-parse", "HEAD")
+    (src / "c.txt").write_text("second\n", encoding="utf-8")
+    _git(src, "add", "-A")
+    _git(src, "commit", "-q", "-m", "second change")
+    second = _git(src, "rev-parse", "HEAD")
+    _git(src, "switch", "-q", "integration/one-state")
+    (src / "o.txt").write_text("someone else\n", encoding="utf-8")
+    _git(src, "add", "-A")
+    _git(src, "commit", "-q", "-m", "other")
+    _git(src, "cherry-pick", first)
+    tip = _git(src, "rev-parse", "HEAD")
+    mirror = tmp_path / "repo.git"
+    _git(tmp_path, "clone", "-q", "--bare", str(src), str(mirror))
+    _git(mirror, "update-ref", "refs/ci/commit-x", second)
+    for name, path in (
+        ("REPO_BARE", mirror),
+        ("LAND_WT", tmp_path / "land-wt"),
+        ("HOLDS_DIR", tmp_path / "holds"),
+        ("QUEUE_DIR", tmp_path / "queue"),
+        ("VERDICTS_DIR", tmp_path / "verdicts"),
+        ("DROPPED_DIR", tmp_path / "dropped"),
+        ("INTEGRATION_LOG", tmp_path / "integration.jsonl"),
+    ):
+        monkeypatch.setattr(runner, name, path)
+    (tmp_path / "queue").mkdir()
+    return {"runner": runner, "src": src, "mirror": mirror, "base": base, "first": first, "second": second, "tip": tip}
+
+
+def test_replay_onto_tip_drops_what_integration_has_and_keeps_authorship(tmp_path: Path, monkeypatch) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner, mirror = w["runner"], w["mirror"]
+    r = runner.replay_onto_tip(w["second"], w["tip"])
+    assert r["ok"] and not r["empty"] and r["replayed"] == 1
+    cand = r["candidate"]
+    assert _git(mirror, "rev-parse", f"{cand}^") == w["tip"]
+    assert sorted(_git(mirror, "ls-tree", "--name-only", cand).split()) == ["a.txt", "b.txt", "c.txt", "o.txt"]
+    assert _git(mirror, "log", "-1", "--format=%s|%an|%cn", cand) == "second change|ci|SemArb merge queue"
+    assert _git(mirror, "rev-parse", f"refs/ci/land/{cand}") == cand
+    # A change integration already holds in full adds nothing.
+    assert runner.replay_onto_tip(w["first"], w["tip"]) == {"ok": True, "empty": True, "candidate": w["tip"], "replayed": 0}
+
+
+def test_replay_onto_tip_names_the_commit_and_files_that_conflict(tmp_path: Path, monkeypatch) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner, src, mirror = w["runner"], w["src"], w["mirror"]
+    _git(src, "switch", "-q", "-c", "work/y", w["base"])
+    (src / "a.txt").write_text("line one\nmy edit\n", encoding="utf-8")
+    _git(src, "commit", "-q", "-am", "edit line two one way")
+    mine = _git(src, "rev-parse", "HEAD")
+    _git(src, "switch", "-q", "integration/one-state")
+    (src / "a.txt").write_text("line one\ntheir edit\n", encoding="utf-8")
+    _git(src, "commit", "-q", "-am", "edit line two another way")
+    tip = _git(src, "rev-parse", "HEAD")
+    _git(src, "push", "-q", str(mirror), "integration/one-state", f"{mine}:refs/ci/commit-y")
+    r = runner.replay_onto_tip(mine, tip)
+    assert r["ok"] is False and r["conflict"] == ["a.txt"]
+    assert r["at"] == mine and r["at_subject"] == "edit line two one way"
+    # The queue's worktree is left with no rebase in progress, so the next replay starts clean.
+    assert runner.replay_onto_tip(w["second"], tip)["ok"] is True
+
+
+def test_land_job_moves_integration_only_on_a_green_gate_and_retries_when_the_tip_moves(
+    tmp_path: Path, monkeypatch
+) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner, src, mirror = w["runner"], w["src"], w["mirror"]
+    gates: list[str] = []
+
+    def gate(status: str, move_tip_first: bool = False):
+        def fake_run_ci_job(job):
+            assert job["mode"] == "release-gate" and job["merge"] is True
+            gates.append(job["sha"])
+            if move_tip_first:
+                # Someone pushes to integration during the gate.
+                (src / "p.txt").write_text("pushed by hand\n", encoding="utf-8")
+                _git(src, "add", "-A")
+                _git(src, "commit", "-q", "-m", "pushed by hand")
+                _git(src, "push", "-q", "-f", str(mirror), "integration/one-state")
+            verdict = {"sha": job["sha"], "mode": "release-gate", "status": status, "exit_code": 0 if status == "PASS" else 1}
+            if status == "PASS":
+                verdict["integration"] = runner.advance_integration(job["sha"])
+            return verdict
+        return fake_run_ci_job
+
+    job = {"sha": w["second"], "mode": "land", "priority": 0, "submitted_by": "work/x@wt", "submitted_utc": "2026-12-14T05:00:00Z"}
+
+    monkeypatch.setattr(runner, "run_ci_job", gate("FAIL"))
+    red = runner.run_land_job(job)
+    assert red["status"] == "FAIL" and runner.integration_tip() == w["tip"]
+    assert "integration" not in red or not red["integration"].get("advanced")
+
+    monkeypatch.setattr(runner, "run_ci_job", gate("PASS", move_tip_first=True))
+    assert runner.run_land_job(job) is None
+    requeued = [json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "queue").glob("*.json")]
+    assert len(requeued) == 1 and requeued[0]["attempt"] == 2 and requeued[0]["submitted_utc"] == job["submitted_utc"]
+
+    moved_tip = runner.integration_tip()
+    monkeypatch.setattr(runner, "run_ci_job", gate("PASS"))
+    green = runner.run_land_job(requeued[0])
+    cand = green["candidate"]
+    assert green["status"] == "PASS" and green["integration"]["advanced"] is True
+    assert green["base_tip"] == moved_tip and runner.integration_tip() == cand
+    assert _git(mirror, "rev-parse", f"{cand}^") == moved_tip
+    saved = json.loads((tmp_path / "verdicts" / "land" / f"{w['second']}.json").read_text(encoding="utf-8"))
+    assert saved["candidate"] == cand and saved["attempt"] == 2
+    # Landed again, it adds nothing and moves nothing.
+    again = runner.run_land_job(job)
+    assert again["integration"] == {"advanced": False, "reason": "every change is already in integration", "tip": cand}
+
+
+def test_a_hold_stops_land_jobs_at_the_queue_and_a_branchs_newer_land_job_replaces_its_older(
+    tmp_path: Path, monkeypatch
+) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner = w["runner"]
+    qdir = tmp_path / "queue"
+    for name, job in (
+        ("0-1-x", {"sha": "a" * 40, "mode": "land", "priority": 0, "submitted_by": "work/x@wt", "submitted_utc": "2026-12-14T05:00:00Z"}),
+        ("0-2-y", {"sha": "b" * 40, "mode": "land", "priority": 0, "submitted_by": "work/y@wt", "submitted_utc": "2026-12-14T05:00:01Z"}),
+        ("2-3-z", {"sha": "c" * 40, "mode": "release", "priority": 2, "submitted_by": "work/z@wt", "submitted_utc": "2026-12-14T05:00:02Z"}),
+    ):
+        runner.atomic_write_json(qdir / f"{name}.json", job)
+    runner.set_hold("work/x", "liesma", "waits for avior's law")
+    assert runner.pick_next_job()[1]["sha"] == "b" * 40
+    runner.set_hold("bbbbbbb", "liesma", "")
+    assert runner.pick_next_job()[1]["sha"] == "c" * 40  # holds stop land jobs only
+    assert runner.clear_hold("work/x") is True and runner.clear_hold("work/x") is False
+    assert runner.pick_next_job()[1]["sha"] == "a" * 40
+
+    res = runner.enqueue_job({"sha": "d" * 40, "mode": "land", "priority": 0, "submitted_by": "work/x@wt2"})
+    assert res["state"] == "queued" and res["superseded"] == 1
+    assert sorted(json.loads(p.read_text(encoding="utf-8"))["sha"][0] for p in qdir.glob("*.json")) == ["b", "c", "d"]

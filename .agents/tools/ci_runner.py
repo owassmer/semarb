@@ -38,6 +38,15 @@ VERDICTS_DIR = CI_ROOT / "verdicts"
 DROPPED_DIR = CI_ROOT / "dropped"
 BINS_DIR = CI_ROOT / "bins"
 INTEGRATION_REF = "refs/heads/integration/one-state"
+# The merge queue: a change submitted to land is replayed onto the integration tip in this worktree
+# of the mirror, and the result is what the release gate runs and what integration moves to.
+LAND_MODE = "land"
+LAND_WT = CI_ROOT / "land-wt"
+HOLDS_DIR = CI_ROOT / "holds"
+# A land job whose green candidate could not move integration because the tip moved during its
+# gate (a push by hand) is replayed again on the new tip, this many times at most.
+LAND_ATTEMPTS = 3
+QUEUE_COMMITTER = {"GIT_COMMITTER_NAME": "SemArb merge queue", "GIT_COMMITTER_EMAIL": "merge-queue@semarb.invalid"}
 # Per-commit verdict modes. A branch job in one of these modes whose content is already in
 # integration is dropped; release-gate and build-bin jobs name an exact commit's artifacts and stay.
 PER_COMMIT_MODES = ("fast", "release")
@@ -1236,6 +1245,180 @@ def merge_onto_cached_verdict(verdict_path: Path, sha: str) -> dict[str, Any]:
     return verdict
 
 
+def _land_git(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(LAND_WT), "-c", "core.hooksPath=/dev/null", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, **QUEUE_COMMITTER},
+    )
+
+
+def _land_worktree(tip: str) -> str:
+    """The queue's own worktree of the mirror, clean and detached at `tip`; \"\" or why not."""
+    if not (LAND_WT / ".git").exists():
+        if LAND_WT.exists():
+            shutil.rmtree(LAND_WT)
+        _git_bare("worktree", "prune")
+        added = _git_bare("worktree", "add", "--detach", "--force", str(LAND_WT), tip)
+        if added.returncode != 0:
+            return f"git worktree add failed: {added.stderr.strip()}"
+    _land_git("rebase", "--abort")
+    for args in (("reset", "--hard", "-q"), ("clean", "-fdxq"), ("checkout", "-q", "--detach", "--force", tip)):
+        res = _land_git(*args)
+        if res.returncode != 0:
+            return f"git {' '.join(args)} failed: {res.stderr.strip()}"
+    return ""
+
+
+def replay_onto_tip(sha: str, tip: str) -> dict[str, Any]:
+    """The change `sha` makes, replayed onto `tip`: what landing it would make integration.
+
+    The commits `sha` has and the tip lacks are replayed in order onto the tip (`git rebase
+    --onto`), each keeping its author and message, with the merge queue as committer. A commit
+    whose patch the tip already has is dropped, as are merges, which the history does not keep.
+    The result is one of: a candidate commit whose parent chain is the tip; nothing left to add
+    (`empty`); or a conflict, naming the commit that did not apply and its conflicting files.
+    """
+    if adds_nothing_to(tip, sha) or sha == tip:
+        return {"ok": True, "empty": True, "candidate": tip, "replayed": 0}
+    why = _land_worktree(tip)
+    if why:
+        return {"ok": False, "error": why}
+    base = _git_bare("merge-base", tip, sha).stdout.strip()
+    if not base:
+        return {"ok": False, "error": f"{sha[:12]} shares no history with integration"}
+    rebased = _land_git("rebase", "--onto", tip, base, sha)
+    if rebased.returncode != 0:
+        conflicted = [f for f in _land_git("diff", "--name-only", "--diff-filter=U").stdout.splitlines() if f]
+        stopped_at = _land_git("rev-parse", "--verify", "-q", "REBASE_HEAD").stdout.strip()
+        subject = _land_git("log", "-1", "--format=%s", stopped_at).stdout.strip() if stopped_at else ""
+        _land_git("rebase", "--abort")
+        return {
+            "ok": False,
+            "conflict": conflicted,
+            "at": stopped_at,
+            "at_subject": subject,
+            "error": rebased.stderr.strip()[-2000:] if not conflicted else "",
+        }
+    candidate = _land_git("rev-parse", "HEAD").stdout.strip()
+    if candidate == tip:
+        return {"ok": True, "empty": True, "candidate": tip, "replayed": 0}
+    count = _land_git("rev-list", "--count", f"{tip}..{candidate}").stdout.strip()
+    # A ref keeps the candidate alive and lets the CI checkout fetch it (refs/ci/*).
+    _git_bare("update-ref", f"refs/ci/land/{candidate}", candidate)
+    return {"ok": True, "empty": False, "candidate": candidate, "replayed": int(count or 0)}
+
+
+def _hold_path(key: str) -> Path:
+    return HOLDS_DIR / f"{key.replace('/', '%2F')}.json"
+
+
+def holds() -> list[dict[str, Any]]:
+    out = []
+    for path in sorted(HOLDS_DIR.glob("*.json")) if HOLDS_DIR.is_dir() else []:
+        try:
+            out.append(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            continue
+    return out
+
+
+def held_by(job: dict[str, Any]) -> dict[str, Any] | None:
+    """The hold that stops this land job, if any: one on a prefix (7+ hex) of its commit, or on
+    its branch."""
+    if verdict_mode_key(job) != LAND_MODE:
+        return None
+    sha = str(job.get("sha", ""))
+    branch = branch_of(job)
+    for hold in holds():
+        key = str(hold.get("key", ""))
+        if (len(key) >= 7 and sha.startswith(key)) or (branch and key == branch):
+            return hold
+    return None
+
+
+def set_hold(key: str, by: str, reason: str) -> dict[str, Any]:
+    record = {"key": key, "by": by, "reason": reason, "at_utc": utc_now()}
+    atomic_write_json(_hold_path(key), record)
+    return record
+
+
+def clear_hold(key: str) -> bool:
+    path = _hold_path(key)
+    existed = path.is_file()
+    path.unlink(missing_ok=True)
+    return existed
+
+
+def run_land_job(job: dict[str, Any]) -> dict[str, Any] | None:
+    """Land one submitted change: replay it onto the tip, run the release gate on the result, and
+    on green move integration to it. Returns the land verdict, or None when the job was queued
+    again because the tip moved during its gate."""
+    sha = str(job["sha"])
+    started_utc = utc_now()
+    t0 = monotonic_ms()
+    verdict_path = VERDICTS_DIR / LAND_MODE / f"{sha}.json"
+    base = {
+        "sha": sha,
+        "mode": LAND_MODE,
+        "branch": branch_of(job),
+        "submitted_by": job.get("submitted_by", ""),
+        "submitted_utc": job.get("submitted_utc", ""),
+        "started_utc": started_utc,
+        "attempt": int(job.get("attempt", 1)),
+    }
+    tip = integration_tip()
+    if not tip:
+        verdict = {**base, "status": "FAIL", "exit_code": 2, "reason": f"the mirror has no {INTEGRATION_REF}"}
+    else:
+        replay = replay_onto_tip(sha, tip)
+        base["base_tip"] = tip
+        if not replay.get("ok"):
+            reason = (
+                f"conflicts with integration {tip[:12]} at {replay.get('at', '')[:12]} "
+                f"({replay.get('at_subject', '')}): {', '.join(replay['conflict'])}"
+                if replay.get("conflict")
+                else str(replay.get("error", "replay failed"))
+            )
+            verdict = {**base, "status": "FAIL", "exit_code": 1, "reason": reason, "replay": replay}
+        elif replay.get("empty"):
+            verdict = {
+                **base,
+                "status": "PASS",
+                "exit_code": 0,
+                "candidate": tip,
+                "replayed": 0,
+                "integration": {"advanced": False, "reason": "every change is already in integration", "tip": tip},
+            }
+        else:
+            candidate = str(replay["candidate"])
+            gate = run_ci_job(
+                {"sha": candidate, "mode": "release-gate", "merge": True, "all_lanes": bool(job.get("all_lanes"))}
+            )
+            integ = gate.get("integration") or {}
+            if gate.get("exit_code") == 0 and not integ.get("advanced") and integration_tip() != tip:
+                attempt = int(job.get("attempt", 1))
+                if attempt < LAND_ATTEMPTS:
+                    again = {**job, "attempt": attempt + 1}
+                    job_id = f"0-{int(time.time() * 1000)}-{sha[:12]}-{LAND_MODE}"
+                    again["job_id"] = job_id
+                    atomic_write_json(QUEUE_DIR / f"{job_id}.json", again)
+                    return None
+            verdict = {
+                **base,
+                **{k: v for k, v in gate.items() if k not in ("sha", "mode", "started_utc")},
+                "candidate": candidate,
+                "replayed": replay.get("replayed", 0),
+                "gate_verdict": str(VERDICTS_DIR / "release-gate" / f"{candidate}.json"),
+            }
+    verdict["finished_utc"] = utc_now()
+    verdict["land_wall_ms"] = monotonic_ms() - t0
+    atomic_write_json(verdict_path, verdict)
+    return verdict
+
+
 def branch_of(job: dict[str, Any]) -> str:
     """The branch a job was submitted from (`submitted_by` is `<branch>@<worktree>`)."""
     by = str(job.get("submitted_by", "")).strip()
@@ -1307,16 +1490,21 @@ def _read_queue() -> list[tuple[Path, dict[str, Any]]]:
     return entries
 
 
+def _supersedes_by_branch(job: dict[str, Any]) -> bool:
+    """Below integration priority, and every land job: a branch's newer job replaces its older."""
+    return int(job.get("priority", 1)) >= 1 or verdict_mode_key(job) == LAND_MODE
+
+
 def supersede_queued_jobs(job: dict[str, Any]) -> int:
     """Below integration (`priority >= 1`), a newer job from a branch replaces every queued job of
     the same branch and mode: the branch has moved on and only its newest commit can be merged."""
     branch = branch_of(job)
     mode_key = verdict_mode_key(job)
-    if int(job.get("priority", 1)) < 1 or not branch or not QUEUE_DIR.is_dir():
+    if not _supersedes_by_branch(job) or not branch or not QUEUE_DIR.is_dir():
         return 0
     removed = 0
     for path, data in _read_queue():
-        if int(data.get("priority", 1)) >= 1 and branch_of(data) == branch and verdict_mode_key(data) == mode_key:
+        if _supersedes_by_branch(data) and branch_of(data) == branch and verdict_mode_key(data) == mode_key:
             if str(data.get("sha", "")) == str(job.get("sha", "")):
                 path.unlink(missing_ok=True)
             else:
@@ -1338,7 +1526,7 @@ def prune_queue() -> list[dict[str, Any]]:
     newest: dict[tuple[str, str], tuple[Path, dict[str, Any]]] = {}
     for path, data in sorted(entries, key=lambda e: (str(e[1].get("submitted_utc", "")), e[0].name)):
         branch = branch_of(data)
-        if int(data.get("priority", 1)) < 1 or not branch:
+        if not _supersedes_by_branch(data) or not branch:
             continue
         key = (branch, verdict_mode_key(data))
         prior = newest.get(key)
@@ -1364,7 +1552,11 @@ def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
     priority = int(job_payload.get("priority", 2))
     mode_key = verdict_mode_key(job_payload)
     verdict_path = VERDICTS_DIR / mode_key / f"{sha}.json"
-    if verdict_path.is_file() and not force:
+    if mode_key == LAND_MODE:
+        # What landing a change does depends on the tip it meets, so a land job always runs, and
+        # the verdict of an earlier submission of the same commit no longer answers for it.
+        verdict_path.unlink(missing_ok=True)
+    elif verdict_path.is_file() and not force:
         verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
         # A verdict that stopped lanes early does not answer a request for every lane.
         if not (job_payload.get("all_lanes") and verdict.get("stopped_lanes")):
@@ -1402,6 +1594,8 @@ def pick_next_job() -> tuple[Path, dict[str, Any]] | None:
             print(json.dumps({"dropped": record}, sort_keys=True), flush=True)
     candidates: list[tuple[int, int, str, Path, dict[str, Any]]] = []
     for path, data in _read_queue():
+        if held_by(data) is not None:
+            continue
         prio = int(data.get("priority", 1))
         mode_rank = 0 if data.get("mode") == "build-bin" else 1
         submitted = str(data.get("submitted_utc", ""))
@@ -1513,7 +1707,7 @@ def daemon_loop(idle_exit_s: int) -> int:
                         job["merge"] = True
                     dup_paths.append(other)
 
-            if verdict_path.is_file() and not force:
+            if mode_key != LAND_MODE and verdict_path.is_file() and not force:
                 if job.get("merge") and mode_key == "release-gate":
                     merge_onto_cached_verdict(verdict_path, sha)
                 for p in dup_paths:
@@ -1530,7 +1724,10 @@ def daemon_loop(idle_exit_s: int) -> int:
                 ACTIVE_JOB,
                 {"sha": sha, "mode": mode_key, "started_utc": utc_now(), "pid": os.getpid()},
             )
-            run_ci_job(job)
+            if mode_key == LAND_MODE:
+                run_land_job(job)
+            else:
+                run_ci_job(job)
             in_prog_path.unlink(missing_ok=True)
             ACTIVE_JOB.unlink(missing_ok=True)
     finally:
@@ -1548,7 +1745,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_enqueue = sub.add_parser("enqueue", help="Enqueue a commit SHA and print status JSON")
     p_enqueue.add_argument("sha")
-    p_enqueue.add_argument("--mode", choices=("fast", "release", "release-gate", "build-bin"), default="fast")
+    p_enqueue.add_argument("--mode", choices=("fast", "release", "release-gate", "build-bin", LAND_MODE), default="fast")
     p_enqueue.add_argument("--bin-name", default="")
     p_enqueue.add_argument("--bin-kind", choices=("bin", "example"), default="bin")
     p_enqueue.add_argument("--package", default="")
@@ -1571,6 +1768,14 @@ def main(argv: list[str] | None = None) -> int:
     p_status = sub.add_parser("status", help="Inspect verdict/queue state for a SHA")
     p_status.add_argument("sha")
     p_status.add_argument("--mode", default="fast")
+
+    p_hold = sub.add_parser("hold", help="Stop the land jobs of a commit (7+ hex) or a branch")
+    p_hold.add_argument("key")
+    p_hold.add_argument("--by", default="")
+    p_hold.add_argument("--reason", default="")
+    p_unhold = sub.add_parser("unhold", help="Release a hold")
+    p_unhold.add_argument("key")
+    sub.add_parser("queue", help="The queue in the order the runner takes it, with holds")
 
     p_run = sub.add_parser("run-now", help="Run one SHA directly under the runner lock")
     p_run.add_argument("sha")
@@ -1605,6 +1810,31 @@ def main(argv: list[str] | None = None) -> int:
             "submitted_utc": utc_now(),
         }
         print(json.dumps(enqueue_job(job_payload)))
+        return 0
+
+    if args.cmd == "hold":
+        print(json.dumps({"held": set_hold(args.key, args.by, args.reason)}))
+        return 0
+    if args.cmd == "unhold":
+        print(json.dumps({"released": clear_hold(args.key), "key": args.key}))
+        return 0
+    if args.cmd == "queue":
+        rows = []
+        for path, data in _read_queue():
+            hold = held_by(data)
+            rows.append(
+                {
+                    "order": (int(data.get("priority", 1)), 0 if data.get("mode") == "build-bin" else 1, str(data.get("submitted_utc", "")), path.name),
+                    "sha": str(data.get("sha", "")),
+                    "mode": verdict_mode_key(data),
+                    "branch": branch_of(data),
+                    "submitted_utc": data.get("submitted_utc", ""),
+                    "held": hold,
+                }
+            )
+        rows.sort(key=lambda r: r["order"])
+        active = json.loads(ACTIVE_JOB.read_text(encoding="utf-8")) if ACTIVE_JOB.is_file() else None
+        print(json.dumps({"active": active, "queue": [{k: v for k, v in r.items() if k != "order"} for r in rows], "holds": holds()}))
         return 0
 
     if args.cmd == "status":

@@ -8,8 +8,13 @@ Replaces tar+scp+rm-rf syncs and 8 private full builds with one git-backed seria
   python3 .agents/tools/ci.py --release-gate           # full xtask gate (Charon/Aeneas/Lean/bins/controls)
   python3 .agents/tools/ci.py --detach                 # push + enqueue and return immediately
   python3 .agents/tools/ci.py --all-lanes              # run every lane to its end (default: a red lane stops the others)
+  python3 .agents/tools/ci.py --land                   # land HEAD: replay it onto integration/one-state, run the
+                                                       # release gate on the result, and move integration to it on green
+  python3 .agents/tools/ci.py queue                    # the queue in the order the runner takes it, with holds
+  python3 .agents/tools/ci.py hold <commit|branch> --reason ...   # stop its land jobs at the queue (integrator)
+  python3 .agents/tools/ci.py unhold <commit|branch>
   python3 .agents/tools/ci.py <candidate> --release-gate --merge
-                                                       # merge queue: on PASS, gate-1 fast-forwards integration/one-state
+                                                       # a candidate that already contains the tip: on PASS, fast-forward
   python3 .agents/tools/ci.py --status [ref]           # read cached verdict or queue status
   python3 .agents/tools/ci.py build <name> [--example] [-p pkg] [ref]
                                                        # build a cached release binary into gate-1:/work/ci/bins/<sha>/<name>
@@ -280,8 +285,18 @@ def print_verdict(verdict: dict[str, Any], *, cached: bool = False) -> None:
     status = verdict.get("status", "UNKNOWN")
     wall_s = float(verdict.get("wall_ms", 0)) / 1000.0
     tag = " (CACHED)" if cached else ""
+    if mode == "land":
+        wall_s = float(verdict.get("land_wall_ms", verdict.get("wall_ms", 0))) / 1000.0
     print(f"CI {status}{tag}  sha={sha}  mode={mode}  wall={wall_s:.2f}s  linker={verdict.get('linker', '?')}")
-    print(f"  logs: gate-1:{verdict.get('log_dir', '')}")
+    if mode == "land":
+        base = str(verdict.get("base_tip", ""))[:12]
+        candidate = str(verdict.get("candidate", ""))[:12]
+        if verdict.get("reason"):
+            print(f"  not landed: {verdict['reason']}")
+        elif candidate:
+            print(f"  replayed {verdict.get('replayed', 0)} commit(s) onto integration {base} as {candidate}; the gate ran on {candidate}")
+    if verdict.get("log_dir"):
+        print(f"  logs: gate-1:{verdict.get('log_dir', '')}")
     if "load_start" in verdict:
         print(f"  load: start={verdict.get('load_start', '')}  end={verdict.get('load_end', '')}")
     artifact = verdict.get("artifact")
@@ -430,6 +445,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--features", default="", help="With 'build': comma-separated Cargo features (e.g. cuda)")
     parser.add_argument("--force", action="store_true", help="Ignore cached verdict and re-run")
     parser.add_argument(
+        "--land",
+        action="store_true",
+        help="Land this commit: replay it onto integration/one-state, run the release gate, move integration on green",
+    )
+    parser.add_argument("--reason", default="", help="With 'hold': why")
+    parser.add_argument(
         "--merge",
         action="store_true",
         help="With --release-gate: on PASS, fast-forward integration/one-state to this commit (the merge queue)",
@@ -451,12 +472,39 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     repo = Path(git_out(["rev-parse", "--show-toplevel"], Path.cwd()))
+    if args.land and (args.wip or args.release or args.release_gate or args.merge):
+        print("--land takes a commit as it is: no --wip, --release, --release-gate or --merge", file=sys.stderr)
+        return 2
     if args.merge and not args.release_gate:
         print("--merge goes with --release-gate: the merge queue takes a candidate on its release gate", file=sys.stderr)
         return 2
     synced = sync_integration(repo)
     if synced:
         print(synced, file=sys.stderr)
+    if args.target in ("hold", "unhold"):
+        if not args.sync_name:
+            print(f"usage: ci.py {args.target} <commit (7+ hex) or branch> [--reason ...]", file=sys.stderr)
+            return 2
+        extra = f" --by {shlex.quote(detect_submitter(repo))} --reason {shlex.quote(args.reason)}" if args.target == "hold" else ""
+        res = remote_run(f"python3 {GATE_RUNNER} {args.target} {shlex.quote(args.sync_name)}{extra}")
+        print(res.stdout.strip() or res.stderr.strip())
+        return res.returncode
+    if args.target == "queue":
+        res = remote_run(f"python3 {GATE_RUNNER} queue")
+        if res.returncode != 0:
+            print(res.stderr.strip(), file=sys.stderr)
+            return res.returncode
+        data = json.loads(res.stdout)
+        active = data.get("active")
+        if active:
+            print(f"running: {str(active.get('sha', ''))[:12]} {active.get('mode', '')} since {active.get('started_utc', '')}")
+        for i, row in enumerate(data.get("queue", []), 1):
+            held = row.get("held")
+            note = f"  HELD by {held.get('by', '')}: {held.get('reason', '')}" if held else ""
+            print(f"{i:3d}. {row['sha'][:12]} {row['mode']:14s} {row.get('branch', ''):40s} {row.get('submitted_utc', '')}{note}")
+        for hold in data.get("holds", []):
+            print(f"hold: {hold.get('key')} by {hold.get('by', '')} at {hold.get('at_utc', '')}: {hold.get('reason', '')}")
+        return 0
     if args.target == "sync":
         if not args.sync_name:
             print("usage: ci.py sync <name> [--wip]", file=sys.stderr)
@@ -477,7 +525,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         bin_name = ""
         bin_kind = "bin"
-        mode = "release-gate" if args.release_gate else ("release" if args.release else "fast")
+        mode = (
+            "land"
+            if args.land
+            else "release-gate" if args.release_gate else ("release" if args.release else "fast")
+        )
         status_mode = mode
         ref_arg = args.target
 
@@ -505,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
 
     prio = args.priority
     if prio is None:
-        if remote_ref == "refs/heads/integration/one-state" or args.merge:
+        if remote_ref == "refs/heads/integration/one-state" or args.merge or args.land:
             prio = 0
         elif is_build:
             prio = 1
