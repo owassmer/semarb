@@ -4499,6 +4499,11 @@
       "binary_sha256": "0e0e9ec9d63fb4c7d06b0af176b6b72901d99bcc5ba3683d4ca9a746151ee763",
       "declarations_before": "ws-subscribe-declared",
       "witness": "capture built at 23b3c437 (gate-1 CI bins hash to this digest): the recorder of tape-20261214T1557Z, whose run began at seq 0. Its rows/sources state each socket's subscription as an envelope grammar and its channels (codec/tests/fixtures/declarations/23b3c437), so its declarations are written after b569f5ff and before the declared subscribe messages."
+    },
+    {
+      "binary_sha256": "b57f9a1549c5c3f0dbd05ac9dda9a9050cbfdb148354fb05aced4e771e04bfcd",
+      "declarations_before": "ws-subscribe-declared",
+      "witness": "capture built at 9a0a3dcb (gate-1 CI bins hash to this digest, and so does the capture of release 9a0a3dcb staged on probe-2 on 2026-12-14): the recorder of the tapes that release records. 9a0a3dcb is the parent of 752ed8df and f0d07c0e, so its rows/sources state each socket's subscription as an envelope grammar and its channels, as 23b3c437's do: its declarations are written after b569f5ff and before the declared subscribe messages."
     }
   ],
   "schema_version": 1

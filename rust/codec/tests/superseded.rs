@@ -117,6 +117,12 @@ fn the_recorders_rows_name_the_grammar_each_binary_wrote_its_declarations_in() {
         Codecs::declarations_as_of(&before_declared_subscriptions).expect("the rows parse"),
         change("ws-subscribe-declared")
     );
+    // Release 9a0a3dcb's recorder, the last capture built before the declared subscribe messages.
+    let last_before_declared_subscriptions = digest("b57f9a1549c5c3f0dbd05ac9dda9a9050cbfdb148354fb05aced4e771e04bfcd");
+    assert_eq!(
+        Codecs::declarations_as_of(&last_before_declared_subscriptions).expect("the rows parse"),
+        change("ws-subscribe-declared")
+    );
     assert_eq!(
         Codecs::declarations_as_of(&[7u8; 32]).expect("the rows parse"),
         None
