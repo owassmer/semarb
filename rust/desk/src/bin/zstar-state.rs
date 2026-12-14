@@ -237,22 +237,58 @@ fn execute() -> Result<(), String> {
 /// `set <dir>`: read a set of examples whole, every segment held to its seal and to what its
 /// writer stated, and print what it holds: its extent, the weights its observations were recalled
 /// and coded by, and its rows by kind, named as a run's report names its targets and lessons.
+///
+/// For each kind it also states what the labels are, as the venue made them: of a read of a
+/// quoted price, how many came to exactly the price quoted when the read was made (a price is a
+/// whole number of the venue's ticks, so no change is a value a label takes exactly); of a fill,
+/// how many filled none of the order, part, and all of it.
 fn census(dir: &std::path::Path) -> Result<(), String> {
     use latent::world::{dataset, Target};
+    use std::cmp::Ordering;
+    #[derive(Default, serde::Serialize)]
+    struct Kind {
+        rows: u64,
+        with_table: u64,
+        /// Reads of a quoted price whose read stated a quote: rows, and those whose label is it.
+        quoted: u64,
+        at_quote: u64,
+        /// Fills: none, part, all of the order.
+        filled: [u64; 3],
+    }
     let set = dataset::Reader::open(dir)?;
-    let mut kinds = BTreeMap::<String, u64>::new();
-    let mut with_table = 0u64;
+    let mut kinds = BTreeMap::<String, Kind>::new();
     let mut rows = 0u64;
     for segment in 0..set.extent().segments {
         for row in set.segment(segment)? {
-            let kind = match &row.example.target {
+            let name = match &row.example.target {
                 Target::Scalar { query, .. } | Target::Fill { query, .. } => score::label(query),
                 Target::Reading(lesson) => format!("lesson {}", lesson.choice.task),
                 Target::Native { .. } => "native".into(),
                 Target::Decision(_) => "decision".into(),
             };
-            *kinds.entry(kind).or_default() += 1;
-            with_table += u64::from(row.table.is_some());
+            let kind = kinds.entry(name).or_default();
+            kind.rows += 1;
+            kind.with_table += u64::from(row.table.is_some());
+            match &row.example.target {
+                Target::Scalar { query, value } => {
+                    if let [Some(quote), None] = query.anchors() {
+                        kind.quoted += 1;
+                        kind.at_quote += u64::from(value.total_cmp(&quote) == Ordering::Equal);
+                    }
+                }
+                Target::Fill { query, filled } => {
+                    let order = &query.action.as_ref().ok_or("a fill without its order")?.quantity;
+                    let class = if filled.is_zero() {
+                        0
+                    } else if filled == order {
+                        2
+                    } else {
+                        1
+                    };
+                    kind.filled[class] += 1;
+                }
+                Target::Reading(_) | Target::Native { .. } | Target::Decision(_) => {}
+            }
             rows += 1;
         }
     }
@@ -269,7 +305,7 @@ fn census(dir: &std::path::Path) -> Result<(), String> {
             "weights_checkpoint": origin.checkpoint,
             "weights_steps": origin.steps,
             "weights_trained_through": origin.through,
-            "rows_with_table": with_table,
+            "rows_with_table": kinds.values().map(|k| k.with_table).sum::<u64>(),
             "kinds": kinds,
         })
     );

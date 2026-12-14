@@ -119,6 +119,9 @@ pub struct History {
     /// of two, and how many observations there have been.
     audit: bool,
     observations: u64,
+    /// Subjects coded since the history began, and the time coding them took.
+    coded: u64,
+    coding_ns: u128,
     /// Every citation the tape makes that locates no passage in the document it cites, by the key
     /// its passage would have: what is read of that document is its whole text.
     unlocated: BTreeSet<[u8; 32]>,
@@ -290,6 +293,8 @@ impl History {
             memory,
             audit: self.audit,
             observations: self.observations,
+            coded: self.coded,
+            coding_ns: self.coding_ns,
             unlocated: std::mem::take(&mut self.unlocated),
             coder,
             ..Self::default()
@@ -309,6 +314,8 @@ impl History {
     pub fn recall_census(&self) -> super::memory::RecallCensus {
         let mut census = self.memory.census();
         census.unlocated_citations = self.unlocated.len();
+        census.coded = self.coded;
+        census.coding_ns = self.coding_ns;
         census
     }
     /// Code every subject first tracked since the last coding, from its own statements, before any
@@ -326,6 +333,7 @@ impl History {
         if uncoded.is_empty() {
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let coder = Arc::clone(self.coder.as_ref().ok_or("subjects to code, and no coder")?);
         let mut stated: Vec<(usize, Vec<Text>)> = Vec::new();
         for (subject, row) in &uncoded {
@@ -341,6 +349,8 @@ impl History {
                 self.memory.set_code(*row, code, &self.tracks[*row].latest)?;
             }
         }
+        self.coded += u64::try_from(stated.len()).map_err(|_| "a count of subjects")?;
+        self.coding_ns += started.elapsed().as_nanos();
         Ok(())
     }
     /// What the tape states about `subject` in text: the inline passages of an agreement's resolved

@@ -579,6 +579,7 @@ impl Run {
             }
             return Ok(o.clone());
         }
+        let started = std::time::Instant::now();
         let mut o = self
             .history
             .observe(folded, &self.processor, t.stamp, origin, a, seq)?;
@@ -600,6 +601,7 @@ impl Run {
                 }
             }
         }
+        self.report.observation_ns += started.elapsed().as_nanos();
         self.report.observations += 1;
         self.report.incomplete_sources += u64::from(o.missing_sources > 0);
         let o = Arc::new(o);
@@ -999,6 +1001,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         if desk.view().cut_u64().is_power_of_two() {
             if let Some(rows) = &run.rows {
                 run.report.rows = Some((rows.segments()?, rows.rows()));
+                run.report.rows_ns = rows.spent_ns();
             }
             run.report.recall = recall_census(&run.history)?;
             eprintln!(
@@ -1046,8 +1049,11 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         writer.flush().map_err(|e| e.to_string())?;
     }
     if let Some(rows) = run.rows {
+        let started = std::time::Instant::now();
+        let spent = rows.spent_ns();
         let extent = rows.finish(run.options.end, prefix.clone().finalize().into())?;
         run.report.rows = Some((extent.segments, extent.rows));
+        run.report.rows_ns = spent + started.elapsed().as_nanos();
     }
     let file = create(&run.options.report)?;
     serde_json::to_writer_pretty(file, &run.report).map_err(|e| e.to_string())?;
@@ -1081,5 +1087,7 @@ fn recall_census(history: &History) -> Result<serde_json::Value, String> {
         "audited": c.audited,
         "found": c.found,
         "unlocated_citations": c.unlocated_citations,
+        "coded": c.coded,
+        "coding_ns": ns(c.coding_ns)?,
     }))
 }

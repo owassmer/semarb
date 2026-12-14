@@ -71,6 +71,11 @@ pub struct Report {
     /// Time folding System One, its readings and its lessons.
     pub system_one_ns: u128,
     pub panel_ns: u128,
+    /// Time building observations: the history's read of the state at the cut, coding the
+    /// subjects it first meets included, and compiling the listing's settlement.
+    pub observation_ns: u128,
+    /// `examples`: time writing rows and sealing segments.
+    pub rows_ns: u128,
     pub backward_and_forward_ns: u128,
     pub gpu_wait_ns: u128,
     pub first_seq: Option<u64>,

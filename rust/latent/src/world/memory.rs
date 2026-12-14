@@ -252,6 +252,10 @@ pub struct RecallCensus {
     /// Citations the tape makes that locate no passage in the document they cite (counted by the
     /// history, which reads such a document whole).
     pub unlocated_citations: usize,
+    /// Subjects coded from their statements by the reader, and the time that took, reading their
+    /// texts included (counted by the history, which codes them).
+    pub coded: u64,
+    pub coding_ns: u128,
 }
 
 /// Every tracked subject, one row each, in the order subjects were first tracked.

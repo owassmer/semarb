@@ -958,6 +958,8 @@ pub struct Writer {
     open: Open,
     sealed: Vec<Stated>,
     rows: u64,
+    /// Time spent writing rows and sealing segments.
+    spent_ns: u128,
 }
 impl Writer {
     /// A set in `dir`, which must not exist: a set is written once, by one writer.
@@ -973,7 +975,12 @@ impl Writer {
             rows_per_segment,
             sealed: Vec::new(),
             rows: 0,
+            spent_ns: 0,
         })
+    }
+    /// Time spent writing rows and sealing segments so far.
+    pub fn spent_ns(&self) -> u128 {
+        self.spent_ns
     }
     pub fn rows(&self) -> u64 {
         self.rows
@@ -983,8 +990,10 @@ impl Writer {
         len(self.sealed.len())
     }
     pub fn write(&mut self, example: &Example, table: Option<f32>) -> Result<(), String> {
+        let started = std::time::Instant::now();
         self.open.row(example, table)?;
         self.rows += 1;
+        self.spent_ns += started.elapsed().as_nanos();
         Ok(())
     }
     /// The writer has read the recording through `through` and written every label usable by
@@ -992,10 +1001,12 @@ impl Writer {
     /// recording through that cut, and is asked only when a segment is sealed.
     pub fn cut(&mut self, through: u64, prefix: impl FnOnce() -> [u8; 32]) -> Result<(), String> {
         if self.open.rows >= self.rows_per_segment {
+            let started = std::time::Instant::now();
             self.seal(Boundary {
                 through,
                 prefix: prefix(),
             })?;
+            self.spent_ns += started.elapsed().as_nanos();
         }
         Ok(())
     }

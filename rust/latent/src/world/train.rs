@@ -150,9 +150,11 @@ impl Trainer {
     pub fn history(&self) -> Result<History, String> {
         History::with_learned(self.learned()?)
     }
+    /// A read at `cut` is prospective for weights trained on evidence strictly before it, and for
+    /// weights trained on nothing, which have seen no evidence at all.
     fn validate_cut(&self, cut: u64) -> Result<(), String> {
-        if self.lineage.through.is_none_or(|trained| trained >= cut) {
-            return Err("read requires trained weights from strictly earlier evidence".into());
+        if self.lineage.through.is_some_and(|trained| trained >= cut) {
+            return Err("read requires weights trained on strictly earlier evidence, or on none".into());
         }
         Ok(())
     }
