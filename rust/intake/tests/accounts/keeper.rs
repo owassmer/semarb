@@ -394,11 +394,12 @@ fn retained_statement_and_current_reports_confirm_the_same_account_state() {
             "case {case}"
         );
         let unchanged = matches!(case, 0 | 5 | 6);
-        // Case 4 lacks the managed-account roster: that identifies the account for production
-        // and funding, and is no part of its cash history, which still conserves.
+        // Case 1's statement is outside the declared clearing domain and case 4 lacks the
+        // managed-account roster: each refuses the account for production and funding, and
+        // neither is any part of its cash or position history, which still conserves.
         assert_eq!(
             proof["conserved"],
-            unchanged || case == 4,
+            unchanged || case == 1 || case == 4,
             "case {case} {proof}"
         );
         assert_eq!(

@@ -435,7 +435,7 @@ impl View {
     pub(crate) fn covered_inventory_receipt(&self, origin: &str, account: &str) -> Option<u64> {
         let positions = self.account_positions(origin, account)?;
         let cut = positions.inventory_cut?;
-        if positions.covered_inventory_cut == Some(cut) {
+        if positions.covered_inventory_cut == Some(cut) || positions.unchanged_since_covered() {
             return Some(cut);
         }
         self.accounts

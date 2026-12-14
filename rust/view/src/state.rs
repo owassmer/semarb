@@ -545,6 +545,11 @@ pub struct AccountPositions {
     pub inventory: Option<BTreeMap<Key, u64>>,
     pub inventory_cut: Option<u64>,
     pub covered_inventory_cut: Option<u64>,
+    /// The quantities of the inventory the history bound, by listing, and the cut at which that
+    /// binding was received: a later inventory with the same quantities and no position posting
+    /// received since is explained by it.
+    pub covered_inventory: Option<BTreeMap<Key, Q>>,
+    pub covered_at: Option<u64>,
     pub latest_posting_cut: Option<u64>,
     last_quantity_change: u64,
     execution_span: Option<keeper::ExecutionSpan>,
@@ -561,6 +566,42 @@ pub struct AccountPositions {
 }
 
 impl AccountPositions {
+    /// The quantity of every listing of the inventory received at `cut`, from the attestations it
+    /// pins; none unless that is the current inventory and every pinned attestation is held.
+    fn inventory_quantities(&self, cut: u64) -> Option<BTreeMap<Key, Q>> {
+        if self.inventory_cut != Some(cut) {
+            return None;
+        }
+        let inventory = self.inventory.as_ref()?;
+        let mut quantities = BTreeMap::new();
+        for (key, pinned) in inventory {
+            let record = self.positions.get(key)?.attestation.as_ref()?;
+            if record.cut != *pinned {
+                return None;
+            }
+            quantities.insert(key.clone(), record.qty.clone());
+        }
+        Some(quantities)
+    }
+
+    /// The current inventory states, listing for listing, the quantities of the inventory the
+    /// history bound, and no position posting has been received since that binding: nothing
+    /// moved, so the bound inventory still describes the account.
+    pub fn unchanged_since_covered(&self) -> bool {
+        let (Some(covered), Some(at), Some(cut)) =
+            (self.covered_inventory.as_ref(), self.covered_at, self.inventory_cut)
+        else {
+            return false;
+        };
+        if self.latest_posting_cut.is_some_and(|posted| posted > at) {
+            return false;
+        }
+        match self.inventory_quantities(cut) {
+            Some(current) => current == *covered,
+            None => false,
+        }
+    }
+
     fn attest(&mut self, record: PositionRecord) {
         let position = self
             .positions
@@ -1100,10 +1141,11 @@ impl AccountLedger {
         self.still_explained(anchor, attested, completion, held)
     }
 
-    /// An established anchor describes the account now only while the latest total is the
-    /// anchored one plus every posting received between the completion and it. A later total no
-    /// posting explains leaves it pending (the history that explains it has not arrived, or the
-    /// account moved without a posting), never refuted, since the interval is not covered.
+    /// An established anchor describes the account now only while every total stated since it
+    /// is the anchored one plus the postings received between the completion and that total. A
+    /// later total no posting explains, even one that a still later total undoes, leaves the
+    /// anchor pending (the history that explains it has not arrived, or the account moved
+    /// without a posting), never refuted, since the interval is not covered.
     fn still_explained(
         &self,
         anchor: u64,
@@ -1114,30 +1156,27 @@ impl AccountLedger {
         if !conservation_admits(&held) {
             return held;
         }
-        let (Some(latest_cut), Some(latest)) = (self.attested_cut, self.attested_total_cash.as_ref())
-        else {
-            return held;
-        };
-        if latest_cut == anchor {
-            return held;
-        }
-        // The postings received after the completion and before the latest total: those it can
-        // reflect. One received after it is not yet in it, and funding counts it as a debit.
-        let since: Vec<Q> = self
-            .postings
-            .values()
-            .filter(|posting| {
-                posting.cut > completion.first_received_cut && posting.cut < latest_cut
-            })
-            .map(|posting| posting.amount.clone())
-            .collect();
-        if conservation_admits(&check_explained(Coordinate::Cash, &attested.total_cash, &since, latest)) {
-            held
-        } else {
-            Verdict::Rejected {
-                reason: RejectReason::IncompleteHistory,
+        for (cut, later) in self.cash_attestations.range(anchor + 1..) {
+            // The postings received after the completion and before this total: those it can
+            // reflect. One received after it is not yet in it, and funding counts it as a debit.
+            let since: Vec<Q> = self
+                .postings
+                .values()
+                .filter(|posting| posting.cut > completion.first_received_cut && posting.cut < *cut)
+                .map(|posting| posting.amount.clone())
+                .collect();
+            if !conservation_admits(&check_explained(
+                Coordinate::Cash,
+                &attested.total_cash,
+                &since,
+                &later.total_cash,
+            )) {
+                return Verdict::Rejected {
+                    reason: RejectReason::IncompleteHistory,
+                };
             }
         }
+        held
     }
 }
 
@@ -4428,6 +4467,8 @@ impl View {
                 ledger.coverage = observed.clone();
                 ledger.covered_inventory_cut = Some(*inventory_cut);
                 ledger.coverage_sources = sources.clone();
+                ledger.covered_at = Some(cut);
+                ledger.covered_inventory = ledger.inventory_quantities(*inventory_cut);
             }
             PositionFact::Occurrence { occurrence } => {
                 match ledger.occurrences.get(&occurrence.id) {
@@ -5686,6 +5727,7 @@ impl View {
         if let Some(p) = self.account_positions.get_mut(&(origin.to_owned(),account.to_owned())) {
             if p.coverage_sources.contains(source) {
                 p.covered_inventory_cut=None;
+                p.covered_inventory=None;
                 p.evidence_cut=cut;
             }
         }
