@@ -10,6 +10,9 @@
 //! - [`shard`] verifies and loads causal, family-partitioned Schema-2 corpus shards
 //!   (exact SHA-256 verification, strict `usable_from.seq < cut`, shared-choice
 //!   version deduplication, and observation-level deduplication).
+//! - [`family`] aligns the texts of one family of siblings, as a function of its members alone:
+//!   the slots where they differ, each member's fill of each slot, and which declared field each
+//!   slot writes, narrowed by co-variation.
 //! - [`model`] (under the `encoder` feature) defines the trainable open-vocabulary
 //!   compositional graph model over the shared `Reader` backbone: boundary-aware
 //!   contextual span encoding, open-vocabulary descriptor encoding, a calibrated
@@ -20,6 +23,7 @@
 pub mod determination;
 pub mod egraph;
 pub mod execution;
+pub mod family;
 pub mod graph;
 pub mod index;
 pub mod intervention;
