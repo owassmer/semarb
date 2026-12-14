@@ -195,6 +195,32 @@ def test_a_decide_only_release_moves_decide_alone_and_switches_back_on_a_refused
     assert "point(before)" in release.DESK.split("if refused is not None:")[1]
 
 
+def test_captures_threads_are_placed_by_role_on_captures_own_cores():
+    """The host file states capture's thread roles; every role's CPUs are capture's own, the start
+    and the upgrade state them in capture's environment, the unit and the launcher hand them to
+    capture as --thread-cpus, and the placement refuses a role outside capture's plane."""
+    import json
+
+    repo = Path(__file__).resolve().parent.parent
+    cores = json.loads((repo / "deploy/hosts/ashburn.json").read_text())["cores"]
+
+    def cpulist(text):
+        cpus = set()
+        for part in text.split(","):
+            first, _, last = part.partition("-")
+            cpus.update(range(int(first), int(last or first) + 1))
+        return frozenset(cpus)
+
+    capture = next(cpulist(p["cpus"]) for p in cores["planes"] if "semarb-capture.service" in p["units"])
+    roles = cores["threads"]["roles"]
+    assert roles and all(cpulist(cpus) <= capture for cpus in roles.values())
+    assert {"applier", "custody", "order-boundary", "*"} <= set(roles)
+    unit = (repo / "deploy/systemd/semarb-capture.service").read_text()
+    assert "--thread-cpus ${SEMARB_THREAD_CPUS}" in unit
+    assert "'SEMARB_THREAD_CPUS': " in release.START and "env['SEMARB_THREAD_CPUS'] = " in release.UPGRADE
+    assert "outside capture's plane" in release.PLACE
+
+
 def test_the_desk_waits_for_the_ring_instead_of_failing_on_it():
     """decide follows a ring capture makes only once its fold holds the tape; its unit waits for
     the ring's path to exist, with no start timeout, before decide runs."""

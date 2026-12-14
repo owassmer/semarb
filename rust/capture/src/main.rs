@@ -28,6 +28,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use capture::pinning::Plan;
 use capture::{run, CaptureConfig, StopSignal, TwsConfig};
 use intake::ops::Keep;
 use wire::credentials::Credentials;
@@ -43,12 +44,12 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]... \
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
                      [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] \
-                     [--floor BYTES] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES] [--ops-carry RECEIPTS]\n\
+                     [--floor BYTES] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES] [--ops-carry RECEIPTS] [--thread-cpus ROLE=CPUS;...]\n\
                      capture checkpoint TAPE_DIR --ops RECEIPTS [--keep newest|every] [--blob-dir PATH]";
 
 const DEFAULT_FLOOR: u64 = 1_000_000_000;
 
-fn parse_args() -> Result<CaptureConfig, String> {
+fn parse_args() -> Result<(CaptureConfig, Plan), String> {
     let mut args = env::args().skip(1);
     let directory = PathBuf::from(args.next().ok_or_else(|| USAGE.to_owned())?);
 
@@ -66,6 +67,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
     let mut word_path = None;
     let mut bus = None;
     let mut carry_every = None;
+    let mut thread_cpus = Plan::default();
 
     while let Some(flag) = args.next() {
         let val = args
@@ -144,6 +146,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
             "--blob-dir" => blob_dir = Some(PathBuf::from(val)),
             "--word" => word_path = Some(PathBuf::from(val)),
             "--ops-carry" => carry_every = Some(receipts("--ops-carry", &val)?),
+            "--thread-cpus" => thread_cpus = Plan::parse(&val).map_err(|why| format!("--thread-cpus: {why}"))?,
             "--bus" => {
                 let Some((ring, bytes)) = val.rsplit_once('=') else {
                     return Err(format!("--bus {val} is not RING_PATH=BYTES"));
@@ -186,7 +189,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
         (None, None) => None,
     };
 
-    Ok(CaptureConfig {
+    let config = CaptureConfig {
         directory,
         public_origins,
         credentials: Arc::new(credentials),
@@ -202,7 +205,8 @@ fn parse_args() -> Result<CaptureConfig, String> {
         ops: carry_every,
         trust: Arc::new(TrustStore::webpki_mozilla()),
         enable_feeds: true,
-    })
+    };
+    Ok((config, thread_cpus))
 }
 
 /// A count of receipts, one or more, given to `flag`.
@@ -262,14 +266,19 @@ fn main() -> ExitCode {
             }
         };
     }
-    let config = match parse_args() {
-        Ok(c) => c,
+    let (config, thread_cpus) = match parse_args() {
+        Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("capture: {err}");
             return ExitCode::FAILURE;
         }
     };
     let stop = StopSignal::new();
+    // Each thread on the CPUs its role is given, placed as it appears (capture::pinning).
+    if let Err(err) = capture::pinning::supervise(thread_cpus, stop.clone()) {
+        eprintln!("capture: start the thread placement: {err}");
+        return ExitCode::FAILURE;
+    }
     match run(config, stop) {
         Ok(reason) => {
             eprintln!("capture: closed cleanly ({reason})");

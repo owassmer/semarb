@@ -73,6 +73,17 @@
   },
   "cores": {
     "states": "probe-2 (n2-highmem-16) has 8 physical cores of two hyperthreads each; CPU k and k+8 are one core's (lscpu -e and each CPU's thread_siblings_list, read 2026-12-14T21:56Z). Each plane holds whole cores, so no two planes share a core's execution units: capture's fold, feeds and order boundary get 5, decide 1, the IB gateway 1, and the batch plane (checkpoints, audit, recorders, archive) 1, at the lowest CPU and I/O priority. Owen's plan, 2026-12-14.",
+    "threads": {
+      "states": "capture's own threads by role, within capture's cores 0-4: the fold's applier alone on core 0; the market lane and the publication on core 1; the order boundary and the custody fold, the gate's path, on core 2; every other thread (the session stage and its decoders, the feeds' sockets, the ops store, the archive and the compactor) on cores 3-4. A role is the start of a thread's name as the kernel keeps it; '*' is the rest.",
+      "roles": {
+        "applier": "0,8",
+        "market-lane": "1,9",
+        "publish": "1,9",
+        "order-boundary": "2,10",
+        "custody": "2,10",
+        "*": "3-4,11-12"
+      }
+    },
     "siblings": [
       "0,8",
       "1,9",

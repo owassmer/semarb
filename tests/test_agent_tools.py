@@ -116,12 +116,13 @@ def test_capture_is_started_with_the_selected_feeds_and_the_machines_own_setting
     with tempfile.TemporaryDirectory(dir='/tmp') as temp:
         root = Path(temp).resolve()
         cmd = release(root)
-        p = launch(root, cmd + ['--bus', '/dev/shm/ring=1048576', '--ops-carry', '100000'])
+        p = launch(root, cmd + ['--bus', '/dev/shm/ring=1048576', '--ops-carry', '100000', '--thread-cpus', 'applier=0,8;*=1-3'])
         assert p.returncode == 0, p.stderr
         seen = started(root)
         assert seen['args'][0] == str(root / 'tape')
-        assert seen['args'][-8:] == ['--stop-file', str(root / 'stop'), '--floor', '4096',
-                                     '--bus', '/dev/shm/ring=1048576', '--ops-carry', '100000']
+        assert seen['args'][-10:] == ['--stop-file', str(root / 'stop'), '--floor', '4096',
+                                      '--bus', '/dev/shm/ring=1048576', '--ops-carry', '100000',
+                                      '--thread-cpus', 'applier=0,8;*=1-3']
         assert '--word' not in seen['args'] and seen['word'] is None
         assert seen['args'][seen['args'].index('--public') + 1] == 'future-feed'
         assert seen['args'][seen['args'].index('--server') + 1] == 'ibkr/tws-api=127.0.0.1:4001'
