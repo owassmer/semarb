@@ -2510,6 +2510,7 @@ dependencies = [
  "exact",
  "intake",
  "latent",
+ "libm",
  "proposer",
  "reading",
  "serde",

@@ -13,6 +13,7 @@
 pub mod credal;
 pub mod joint;
 pub mod menu;
+pub mod observation;
 pub mod world;
 
 use crate::markout::cash::Venue;

@@ -13,6 +13,7 @@ cuda = ["latent/cuda"]
 
 [dependencies]
 sha2 = "0.10"
+libm = "0.2.16"
 exact = { path = "../exact" }
 intake = { path = "../intake" }
 latent = { path = "../latent" }
