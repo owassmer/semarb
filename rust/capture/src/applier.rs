@@ -269,6 +269,15 @@ impl Ledger {
         self.ask(through, read)?.wait()
     }
 
+    /// The state the fold holds when the read reaches it, without waiting for anything still to
+    /// be folded: for a read no later receipt can make unsafe, such as a cancel's.
+    pub fn as_folded<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&view::Folded) -> R + Send + 'static,
+    ) -> Result<R, Ended> {
+        self.at(Seq(0), read)
+    }
+
     /// [`Ledger::at`] everything sequenced before this call.
     pub fn now<R: Send + 'static>(
         &self,

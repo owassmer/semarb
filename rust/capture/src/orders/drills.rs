@@ -772,13 +772,21 @@ fn loopback_order_boundary_fault_injection_drill() {
                 }
                 Err(err) => panic!("loopback accept failed: {err}"),
             };
+            // Each connection is served on its own thread, as a venue serves them: the custodian
+            // keeps a second connection ready for a cancel, and it must not wait behind the first.
+            let (server_cfg, req_counter, received_tx) = (
+                Arc::clone(&server_cfg),
+                Arc::clone(&req_counter),
+                received_tx.clone(),
+            );
+            thread::spawn(move || {
             stream.set_nonblocking(false).expect("blocking stream");
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             thread::sleep(Duration::from_millis(250));
             let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("server conn");
             let mut tls = StreamOwned::new(conn, stream);
             let Some((method, target, body)) = read_request(&mut tls) else {
-                continue;
+                return;
             };
             req_counter.fetch_add(1, Ordering::SeqCst);
             received_tx
@@ -818,6 +826,7 @@ fn loopback_order_boundary_fault_injection_drill() {
                 let _ = tls.write_all(payload);
                 let _ = tls.flush();
             }
+            });
         }
     });
 
@@ -1659,25 +1668,33 @@ fn leased_drill(dir: &std::path::Path, mode: &'static str) {
     let (on_wire, arrived) = mpsc::channel();
     let (release, wait) = mpsc::channel();
     let server = thread::spawn(move || {
-        let accept = || {
-            let (stream, _) = listener.accept().expect("accept");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .expect("timeout");
-            let mut peer = StreamOwned::new(
-                ServerConnection::new(Arc::clone(&tls)).expect("TLS"),
-                stream,
-            );
-            let (_, _, body) = read_request(&mut peer).expect("request");
-            let request: serde_json::Value = serde_json::from_slice(&body).expect("body");
-            (
-                request["client_order_id"]
-                    .as_str()
-                    .expect("client")
-                    .to_owned(),
-                peer,
-            )
-        };
+        // Every connection is read on its own thread, and the requests are taken in the order
+        // they arrive: the custodian also keeps a connection ready that carries none.
+        let (asked, requests) = mpsc::channel();
+        thread::spawn(move || {
+            listener.set_nonblocking(false).expect("blocking listener");
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let (tls, asked) = (Arc::clone(&tls), asked.clone());
+                thread::spawn(move || {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(20)))
+                        .expect("timeout");
+                    let mut peer =
+                        StreamOwned::new(ServerConnection::new(tls).expect("TLS"), stream);
+                    let Some((_, _, body)) = read_request(&mut peer) else {
+                        return;
+                    };
+                    let request: serde_json::Value = serde_json::from_slice(&body).expect("body");
+                    let id = request["client_order_id"].as_str().expect("client").to_owned();
+                    let _ = asked.send((id, peer));
+                });
+            }
+        });
+        // The server waits out the custodian's start, however long the machine takes over it:
+        // what the drill times is the test's own wait, from the submission, below.
+        let patience = Duration::from_secs(60);
+        let accept = || requests.recv_timeout(patience).expect("request");
         let (id, mut held) = accept();
         assert_eq!(id, "held");
         let answer = |peer: &mut StreamOwned<ServerConnection, std::net::TcpStream>| {
@@ -1697,7 +1714,7 @@ fn leased_drill(dir: &std::path::Path, mode: &'static str) {
             assert_eq!(id, "early");
             answer(&mut early);
         }
-        wait.recv_timeout(Duration::from_secs(8)).expect("test end");
+        wait.recv_timeout(patience).expect("test end");
         if mode == "reverse" {
             answer(&mut held);
         }
@@ -1802,6 +1819,9 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
     let requests = Arc::new(AtomicUsize::new(0));
     let accepts_srv = Arc::clone(&accepts);
     let requests_srv = Arc::clone(&requests);
+    // The connection, in the order accepted, that served each request.
+    let served = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+    let served_srv = Arc::clone(&served);
     let server_stop = Arc::new(AtomicBool::new(false));
     let server_stop_srv = Arc::clone(&server_stop);
 
@@ -1822,6 +1842,9 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
                 Err(_) => break,
             };
             let conn_num = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let (server_cfg, requests_srv) = (Arc::clone(&server_cfg), Arc::clone(&requests_srv));
+            let served_srv = Arc::clone(&served_srv);
+            thread::spawn(move || {
             stream.set_nonblocking(false).expect("blocking");
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("srv conn");
@@ -1832,6 +1855,7 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
                     break;
                 };
                 let req_idx = requests_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                served_srv.lock().expect("served").push(conn_num);
                 let cid = serde_json::from_slice::<serde_json::Value>(&body).expect("json body")
                     ["client_order_id"]
                     .as_str()
@@ -1850,6 +1874,7 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
             // Send clean TLS close_notify + TCP FIN while idle after serving `max_reqs`.
             tls.conn.send_close_notify();
             let _ = tls.flush();
+            });
         }
     });
 
@@ -1860,12 +1885,20 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
     let submitter = Submitter::new(&dir);
     let send_order = |cid: &str| submitter.send(&command(cid, "3.00", 5_000_000_000));
 
-    // Orders 1 & 2 MUST share ONE pre-warmed persistent TLS socket (`accepts == 1`, `requests == 2`).
+    // The custodian keeps two connections ready: one for orders, and one held for a cancel.
+    let both_ready = Instant::now() + Duration::from_secs(10);
+    while accepts.load(Ordering::SeqCst) < 2 && Instant::now() < both_ready {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(accepts.load(Ordering::SeqCst), 2, "a connection ready for each purpose");
+    // Orders 1 & 2 MUST share ONE persistent TLS socket, the first: the one held for a cancel
+    // carries neither (it would end after one request), and neither does the connection the
+    // custodian opens to stay ready while the first is in use.
     assert_eq!(send_order("ka-1").expect("ka-1"), "http 201");
     assert_eq!(send_order("ka-2").expect("ka-2"), "http 201");
     assert_eq!(
-        accepts.load(Ordering::SeqCst),
-        1,
+        *served.lock().expect("served"),
+        vec![1, 1],
         "orders 1 and 2 must reuse one persistent pre-warmed TLS connection"
     );
     assert_eq!(requests.load(Ordering::SeqCst), 2);
@@ -1874,10 +1907,22 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
     // order #3: `check_idle_alive()` MUST replace the socket pre-write so order #3 succeeds cleanly!
     thread::sleep(Duration::from_millis(100));
     assert_eq!(send_order("ka-3").expect("ka-3"), "http 201");
-    assert_eq!(
-        accepts.load(Ordering::SeqCst),
-        2,
+    // The order's socket is replaced by one that was ready, and a connection that has carried
+    // no order is still held for a cancel: the custodian opened more than the orders used.
+    let served = served.lock().expect("served").clone();
+    assert_eq!(served.len(), 3);
+    assert!(
+        served[2] != 1,
         "stale idle socket must be replaced cleanly pre-write on order 3"
+    );
+    let carried: std::collections::BTreeSet<usize> = served.iter().copied().collect();
+    let spare_by = Instant::now() + Duration::from_secs(10);
+    while accepts.load(Ordering::SeqCst) <= carried.len() && Instant::now() < spare_by {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        accepts.load(Ordering::SeqCst) > carried.len(),
+        "a connection no order has used stays ready for a cancel"
     );
     assert_eq!(requests.load(Ordering::SeqCst), 3);
 
@@ -1912,6 +1957,8 @@ fn a_reply_the_decoder_refuses_closes_its_origin_to_new_orders_for_the_run() {
                 }
                 Err(_) => break,
             };
+            let server_cfg = Arc::clone(&server_cfg);
+            thread::spawn(move || {
             stream.set_nonblocking(false).expect("blocking");
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("srv conn");
@@ -1936,6 +1983,7 @@ fn a_reply_the_decoder_refuses_closes_its_origin_to_new_orders_for_the_run() {
                 let _ = tls.write_all(resp.as_bytes());
                 let _ = tls.flush();
             }
+            });
         }
     });
 
@@ -2035,6 +2083,8 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
                 }
                 Err(_) => break,
             };
+            let (server_cfg, received) = (Arc::clone(&server_cfg), received.clone());
+            thread::spawn(move || {
             stream.set_nonblocking(false).expect("blocking");
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("srv conn");
@@ -2059,6 +2109,7 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
                 let _ = tls.write_all(resp.as_bytes());
                 let _ = tls.flush();
             }
+            });
         }
     });
 

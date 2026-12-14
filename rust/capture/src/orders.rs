@@ -57,7 +57,7 @@ use crate::governor::{Priority, RateGovernor};
 use crate::{HandleGuard, StopSignal, TwsConfig};
 
 mod connections;
-use connections::Pool as OrderHttpPool;
+use connections::{Pool as OrderHttpPool, Purpose};
 
 /// Parsed operator authorization word (`--word PATH`).
 #[derive(Clone)]
@@ -500,7 +500,7 @@ struct OrderInbox {
     complete: VecDeque<PendingSubmission>,
     deferred: Vec<(Instant, Priority, PendingSubmission)>,
     limit: usize,
-    connecting: Vec<(Instant, String, PendingSubmission)>,
+    connecting: Vec<(Instant, String, Purpose, PendingSubmission)>,
 }
 
 /// One incremental listener implementation for both independent lanes.
@@ -532,7 +532,7 @@ impl OrderInbox {
         self.complete
             .iter()
             .chain(self.deferred.iter().map(|v| &v.2))
-            .chain(self.connecting.iter().map(|v| &v.2))
+            .chain(self.connecting.iter().map(|v| &v.3))
             .chain(self.broker.waiting.iter().map(|v| &v.2))
             .map(|p| p.payload.len())
             .sum::<usize>()
@@ -771,14 +771,21 @@ pub fn serve_order_boundary(
             break;
         }
         http_pool.collect();
-        for (end, origin, req) in std::mem::take(&mut inbox.connecting) {
-            if http_pool.waiting(&origin) && Instant::now() < end {
-                inbox.connecting.push((end, origin, req));
+        for (end, origin, purpose, req) in std::mem::take(&mut inbox.connecting) {
+            if http_pool.waiting(&origin, purpose) && Instant::now() < end {
+                inbox.connecting.push((end, origin, purpose, req));
+            } else if purpose == Purpose::Cancel {
+                inbox.complete.push_front(req);
             } else {
                 inbox.complete.push_back(req);
             }
         }
-        let Some(pending) = inbox.complete.pop_front() else {
+        // A cancel is taken before any order waiting with it: it only reduces what is held.
+        let next = match inbox.complete.iter().position(cancels) {
+            Some(at) => inbox.complete.remove(at),
+            None => inbox.complete.pop_front(),
+        };
+        let Some(pending) = next else {
             if let Err(err) = inbox.wait(&submissions, &poll) {
                 eprintln!("capture: order-boundary poll: {err}");
                 stop.trigger("order_boundary_poll_failed");
@@ -1139,6 +1146,14 @@ enum Asked {
     Request(Box<OrderRequest>),
     #[cfg(test)]
     Wire(Value),
+}
+
+/// Whether a submission asks to cancel an order.
+fn cancels(pending: &PendingSubmission) -> bool {
+    matches!(
+        Asked::read(&pending.payload),
+        Ok((Asked::Request(request), _, _)) if matches!(request.act, Act::Cancel { .. })
+    )
 }
 
 impl Asked {
@@ -1511,9 +1526,14 @@ fn handle_order(
             .map(|(host, sess)| (host.clone(), (sess.account.clone(), sess.client_id)))
             .collect(),
     };
+    // A cancel reads only the order it names and where to send it, and it only reduces what is
+    // held, so it is admitted on the state the fold holds when the read reaches it, never
+    // waiting for receipts still to be folded. An order not yet folded there has no venue
+    // identity yet, and the cancel is refused for that.
+    let cancel = matches!(&asked, Asked::Request(request) if matches!(request.act, Act::Cancel { .. }));
     let admission = {
         let local = local.clone();
-        ledger.now(move |folded| {
+        let read = move |folded: &view::Folded| {
             let wire = match asked {
                 Asked::Request(request) => wire_request(folded, &request, &local)?,
                 #[cfg(test)]
@@ -1521,7 +1541,12 @@ fn handle_order(
             };
             let admitted = admit(folded, &wire, &local)?;
             Ok((wire, admitted))
-        })
+        };
+        if cancel {
+            ledger.as_folded(read)
+        } else {
+            ledger.now(read)
+        }
     };
     let (request, admitted) = match admission {
         Ok(Ok(admitted)) => admitted,
@@ -1635,12 +1660,17 @@ fn handle_order(
             let _ = pending.reply(false, "http_capacity_exhausted");
             return;
         }
-        match http_pool.take(origin, host, port) {
+        let purpose = if is_cancel {
+            Purpose::Cancel
+        } else {
+            Purpose::Order
+        };
+        match http_pool.take(origin, host, port, purpose) {
             Ok(Some(conn)) => Some(conn),
             Ok(None) => {
                 inbox
                     .connecting
-                    .push((deadline_instant, origin.into(), pending));
+                    .push((deadline_instant, origin.into(), purpose, pending));
                 return;
             }
             Err(e) => {
