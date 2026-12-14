@@ -776,3 +776,63 @@ fn kalshi_cash_transfers_are_stated_by_their_declarations() {
     // A page that holds no list of the declared records is refused, never read as empty.
     assert!(codec::declared_frame("kalshi", "rest/deposits", "kalshi-member", 1, br#"{"items":[]}"#).is_err());
 }
+
+/// A settlement is stated by its declaration (kalshi.json, record settlement, cited to Kalshi's
+/// Settlement schema), as the recorded page states it: the revenue and the redemption of each YES
+/// and NO pair as postings with their terms' inputs, the position it closes, and the
+/// determination at the YES side's payout; a payout stated only in cents is read in cents.
+#[test]
+fn a_kalshi_settlement_is_stated_by_its_declaration() {
+    let q = |text: &str| exact::decimal::read(text.as_bytes(), exact::decimal::Exponents::None).expect("decimal");
+    let recorded: Value = serde_json::from_slice(
+        &std::fs::read(fixtures().join("kalshi/account/rest_portfolio_settlements.json")).expect("fixture"),
+    )
+    .expect("json");
+    let page = &recorded["payload"];
+    let events = codec::declared_frame("kalshi", "rest/settlements", "kalshi-member", 1, &serde_json::to_vec(page).expect("page"))
+        .expect("settlements");
+    let ticker = "KXETH15M-26DEC031515-15";
+    let posting = |id: &str| {
+        events.iter().find_map(|event| {
+            let Event::CashPosting { posting_id, amount, kind, .. } = event else {
+                return None;
+            };
+            (posting_id == id).then(|| (amount.clone(), kind.clone()))
+        })
+    };
+    assert!(posting(&format!("settle:{ticker}")) == Some((q("0"), "settlement_revenue".to_owned())));
+    assert!(posting(&format!("pair:{ticker}")) == Some((q("10.37"), "pair_redemption".to_owned())));
+    let revenue_inputs = events.iter().find_map(|event| {
+        let Event::AccountEvidence { fact: view::AccountFact::PostingInputs { posting }, .. } = event else {
+            return None;
+        };
+        (posting.posting_id == format!("settle:{ticker}")).then(|| posting.inputs.clone())
+    });
+    assert!(
+        revenue_inputs ==
+        Some(vec![
+            ("yes_count".to_owned(), q("10.37")),
+            ("yes_payout".to_owned(), q("1")),
+            ("no_count".to_owned(), q("11.00")),
+            ("no_payout".to_owned(), q("0")),
+        ])
+    );
+    assert!(events.iter().any(|event| matches!(event,
+        Event::PositionEvidence { fact: view::PositionFact::Posting { posting_id, quantity, .. }, .. }
+            if *posting_id == format!("resolution:{ticker}") && *quantity == q("0.63"))));
+    assert!(events.iter().any(|event| matches!(event,
+        Event::Determination { value, label, preliminary: false, .. } if *value == q("1.0000") && label == "yes")));
+    // The fee and the cost bases the venue states are the settlement's terms.
+    assert!(events.iter().any(|event| matches!(event,
+        Event::AccountTerms { params, .. } if params.iter().any(|p| p.quantity.id().code() == b"fee cost"))));
+
+    // A scalar payout written only in cents is read in cents.
+    let cents_only = br#"{"settlements":[{"ticker":"KXT-1","market_result":"scalar","yes_count_fp":"4.00","no_count_fp":"0.00","revenue":148,"value":37,"settled_time":"2026-12-03T20:15:04Z"}]}"#;
+    let events = codec::declared_frame("kalshi", "rest/settlements", "kalshi-member", 1, cents_only).expect("cents");
+    assert!(events.iter().any(|event| matches!(event, Event::Determination { value, .. } if *value == q("0.37"))));
+    assert!(events.iter().any(|event| matches!(event,
+        Event::CashPosting { posting_id, amount, .. } if posting_id == "settle:KXT-1" && *amount == q("1.48"))));
+    // A result the schema does not name is refused.
+    let odd = br#"{"settlements":[{"ticker":"KXT-2","market_result":"void","yes_count_fp":"1.00","no_count_fp":"0.00","revenue_dollars":"0","settled_time":"2026-12-03T20:15:04Z"}]}"#;
+    assert!(codec::declared_frame("kalshi", "rest/settlements", "kalshi-member", 1, odd).is_err());
+}

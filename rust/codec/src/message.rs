@@ -98,6 +98,7 @@ enum SlotValue {
     Instant(UtcInstant),
     Asset(Asset),
     Name(String),
+    Agreement(Agreement),
 }
 
 /// What one payload states: its events, and beside each where it was read.
@@ -741,6 +742,24 @@ impl<'f> Statement<'f> {
         self.fill(slot, 0, SlotValue::Name(name.to_owned()), None);
     }
 
+    /// A slot's token, read as the name of an agreement in `registry`.
+    pub fn slot_agreement(
+        &mut self,
+        slot: &'static str,
+        registry: &str,
+        rank: usize,
+        value: Value<'_>,
+    ) -> Result<(), DecodeError> {
+        if value.is_null() {
+            return Ok(());
+        }
+        let code = stated_text(value)
+            .ok_or_else(|| self.refused(format!("states {slot} as {}", value.written())))?;
+        let agreement = Agreement::of(Scoped::of(registry.as_bytes(), code.as_bytes()));
+        self.fill(slot, rank, SlotValue::Agreement(agreement), Some(value.span()));
+        Ok(())
+    }
+
     /// The conditions under which the record states anything, as its declaration lists them:
     /// for each, whether its token must be one of the declared values (true) or none (false).
     pub fn conditions(&mut self, kinds: &[bool]) {
@@ -832,7 +851,7 @@ impl<'f> Statement<'f> {
         match self.take(slot) {
             None => Ok(None),
             Some(SlotValue::Decimal(q)) => Ok(Some(q)),
-            Some(SlotValue::Instant(_) | SlotValue::Asset(_) | SlotValue::Name(_)) => {
+            Some(SlotValue::Instant(_) | SlotValue::Asset(_) | SlotValue::Name(_) | SlotValue::Agreement(_)) => {
                 Err(self.refused(format!("fills {slot} with another kind of value")))
             }
         }
@@ -1077,6 +1096,180 @@ impl<'f> Statement<'f> {
         Ok(())
     }
 
+    /// End the statement as the settlement of a position in a binary market: the revenue the
+    /// venue paid and the redemption of each YES and NO pair (the smaller count, one unit
+    /// each) as cash postings, with the inputs of their declared terms (the counts, and the
+    /// payouts the result implies); the position the settlement closes (NO less YES); and the
+    /// determination, where the venue states the YES side's payout. A result its schema does
+    /// not name is refused. Members the declaration neither types nor withholds are kept as the
+    /// settlement's terms.
+    pub fn settlement(mut self, out: &mut Stated) -> Result<(), DecodeError> {
+        self.reduce()?;
+        let cited = self.cited();
+        let listing = match self.take("listing") {
+            Some(SlotValue::Agreement(listing)) => listing,
+            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Asset(_) | SlotValue::Name(_))
+            | None => return Err(self.refused("names no market".into())),
+        };
+        let result = match self.take("result") {
+            Some(SlotValue::Name(result)) => result,
+            None => String::new(),
+            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Asset(_) | SlotValue::Agreement(_)) => {
+                return Err(self.refused("fills result with another kind of value".into()))
+            }
+        };
+        let yes = self
+            .take_decimal("yes_count")?
+            .ok_or_else(|| self.refused("states no YES count".into()))?;
+        let no = self
+            .take_decimal("no_count")?
+            .ok_or_else(|| self.refused("states no NO count".into()))?;
+        let revenue = self
+            .take_decimal("revenue")?
+            .ok_or_else(|| self.refused("states no revenue".into()))?;
+        let value = self.take_decimal("value")?;
+        let asset = match self.take("asset") {
+            Some(SlotValue::Asset(asset)) => asset,
+            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Name(_) | SlotValue::Agreement(_))
+            | None => return Err(self.refused("names no asset".into())),
+        };
+        let at = match self.take("at") {
+            None => None,
+            Some(SlotValue::Instant(instant)) => Some(instant),
+            Some(SlotValue::Decimal(_) | SlotValue::Asset(_) | SlotValue::Name(_) | SlotValue::Agreement(_)) => {
+                return Err(self.refused("fills at with another kind of value".into()))
+            }
+        };
+        let payouts = match result.as_str() {
+            "yes" => Some((Q::one(), Q::zero())),
+            "no" => Some((Q::zero(), Q::one())),
+            "scalar" => value.clone().map(|paid| {
+                let rest = Q::one().sub(&paid);
+                (paid, rest)
+            }),
+            "" => None,
+            other => return Err(self.refused(format!("states a result {other:?} its schema does not name"))),
+        };
+        let venue = self.venue;
+        let account = self.frame.account;
+        let code = String::from_utf8_lossy(listing.id().code()).into_owned();
+        let identity = |kind: &str| crate::accounting::identity(&[venue, account, kind, code.as_str()]);
+        let inputs = |posting_id: String, kind: &str, occurrence: &str, inputs: Vec<(String, Q)>| {
+            view::PostingInputs {
+                occurrence_id: identity(occurrence),
+                record_id: code.clone(),
+                posting_id,
+                kind: kind.to_owned(),
+                listing: listing.clone(),
+                inputs,
+                effective_at: at.clone(),
+                order_id: None,
+            }
+        };
+        let settle = format!("settle:{code}");
+        let pair = format!("pair:{code}");
+        let resolution = format!("resolution:{code}");
+        let push = |out: &mut Stated, event: Event| {
+            out.cited.push(cited.clone());
+            out.events.push(event);
+        };
+        push(out, Event::CashPosting {
+            origin: venue.to_owned(),
+            account: account.to_owned(),
+            asset: asset.clone(),
+            posting_id: settle.clone(),
+            amount: revenue,
+            kind: "settlement_revenue".to_owned(),
+            effective_at: at.clone(),
+            order: None,
+        });
+        push(out, Event::CashPosting {
+            origin: venue.to_owned(),
+            account: account.to_owned(),
+            asset: asset.clone(),
+            posting_id: pair.clone(),
+            amount: yes.min(&no),
+            kind: "pair_redemption".to_owned(),
+            effective_at: at.clone(),
+            order: None,
+        });
+        push(out, Event::AccountEvidence {
+            origin: venue.to_owned(),
+            account: account.to_owned(),
+            asset: asset.clone(),
+            fact: view::AccountFact::PostingInputs {
+                posting: inputs(
+                    pair,
+                    "pair_redemption",
+                    "settlement-pair",
+                    vec![("yes_count".to_owned(), yes.clone()), ("no_count".to_owned(), no.clone())],
+                ),
+            },
+        });
+        if let Some((yes_payout, no_payout)) = payouts {
+            push(out, Event::AccountEvidence {
+                origin: venue.to_owned(),
+                account: account.to_owned(),
+                asset,
+                fact: view::AccountFact::PostingInputs {
+                    posting: inputs(
+                        settle,
+                        "settlement_revenue",
+                        "settlement-revenue",
+                        vec![
+                            ("yes_count".to_owned(), yes.clone()),
+                            ("yes_payout".to_owned(), yes_payout),
+                            ("no_count".to_owned(), no.clone()),
+                            ("no_payout".to_owned(), no_payout),
+                        ],
+                    ),
+                },
+            });
+        }
+        push(out, Event::PositionEvidence {
+            origin: venue.to_owned(),
+            account: account.to_owned(),
+            fact: view::PositionFact::Posting {
+                listing: listing.clone(),
+                posting_id: resolution.clone(),
+                quantity: no.sub(&yes),
+            },
+        });
+        push(out, Event::PositionEvidence {
+            origin: venue.to_owned(),
+            account: account.to_owned(),
+            fact: view::PositionFact::PostingInputs {
+                posting: inputs(
+                    resolution,
+                    "settlement_position",
+                    "settlement-position",
+                    vec![("yes_count".to_owned(), yes), ("no_count".to_owned(), no)],
+                ),
+            },
+        });
+        if let Some(value) = value {
+            push(out, Event::Determination {
+                listing: listing.clone(),
+                value,
+                unit: num::usd_per_contract(),
+                basis: None,
+                label: result,
+                preliminary: false,
+                stated_underlying: None,
+            });
+        }
+        if !self.params.is_empty() {
+            push(out, Event::AccountTerms {
+                replace_scope: false,
+                origin: venue.to_owned(),
+                account: account.to_owned(),
+                scope: Agreement::of(Scoped::of(format!("{venue} settlement").as_bytes(), code.as_bytes())),
+                params: std::mem::take(&mut self.params),
+            });
+        }
+        Ok(())
+    }
+
     /// End the statement as cash moved into or out of the frame's account by a transfer the
     /// venue records: the cash posting, signed by its direction, and the inputs the declared
     /// cash_transfer posting term reads (the instructed amount and the direction), both under the
@@ -1087,7 +1280,7 @@ impl<'f> Statement<'f> {
         let cited = self.cited();
         let name = |this: &mut Self, slot: &str| match this.take(slot) {
             Some(SlotValue::Name(name)) => Ok(name),
-            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Asset(_)) | None => {
+            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Asset(_) | SlotValue::Agreement(_)) | None => {
                 Err(this.refused(format!("states no {slot}")))
             }
         };
@@ -1104,14 +1297,14 @@ impl<'f> Statement<'f> {
             .ok_or_else(|| self.refused("states no amount".into()))?;
         let asset = match self.take("asset") {
             Some(SlotValue::Asset(asset)) => asset,
-            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Name(_)) | None => {
+            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Name(_) | SlotValue::Agreement(_)) | None => {
                 return Err(self.refused("names no asset".into()))
             }
         };
         let at = match self.take("at") {
             None => None,
             Some(SlotValue::Instant(instant)) => Some(instant),
-            Some(SlotValue::Decimal(_) | SlotValue::Asset(_) | SlotValue::Name(_)) => {
+            Some(SlotValue::Decimal(_) | SlotValue::Asset(_) | SlotValue::Name(_) | SlotValue::Agreement(_)) => {
                 return Err(self.refused("fills at with another kind of value".into()))
             }
         };
@@ -1181,7 +1374,7 @@ impl<'f> Statement<'f> {
         let cited = self.cited();
         let asset = match self.take("asset") {
             Some(SlotValue::Asset(asset)) => asset,
-            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Name(_)) | None => {
+            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Name(_) | SlotValue::Agreement(_)) | None => {
                 return Err(self.refused("names no asset".into()))
             }
         };
@@ -1192,14 +1385,14 @@ impl<'f> Statement<'f> {
         let as_of = match self.take("as_of") {
             None => None,
             Some(SlotValue::Instant(instant)) => Some(instant),
-            Some(SlotValue::Decimal(_) | SlotValue::Asset(_) | SlotValue::Name(_)) => {
+            Some(SlotValue::Decimal(_) | SlotValue::Asset(_) | SlotValue::Name(_) | SlotValue::Agreement(_)) => {
                 return Err(self.refused("fills as_of with another kind of value".into()))
             }
         };
         let includes = match self.take("includes") {
             None => None,
             Some(SlotValue::Name(name)) => Some(name),
-            Some(SlotValue::Decimal(_) | SlotValue::Asset(_) | SlotValue::Instant(_)) => {
+            Some(SlotValue::Decimal(_) | SlotValue::Asset(_) | SlotValue::Instant(_) | SlotValue::Agreement(_)) => {
                 return Err(self.refused("fills includes with another kind of value".into()))
             }
         };

@@ -43,7 +43,6 @@ pub enum Reader {
     Ws,
     Balance,
     Fills,
-    Settlements,
     Orders,
     /// Current positions: a mark on the live inventory.
     Positions,
@@ -77,7 +76,6 @@ impl Reader {
             "ws" => Self::Ws,
             "balance" => Self::Balance,
             "fills" => Self::Fills,
-            "settlements" => Self::Settlements,
             "orders" => Self::Orders,
             "positions" => Self::Positions,
             "historical_cutoff" => Self::HistoricalCutoff,
@@ -108,7 +106,6 @@ impl Reader {
             Self::Ws => "ws",
             Self::Balance => "balance",
             Self::Fills => "fills",
-            Self::Settlements => "settlements",
             Self::Orders => "orders",
             Self::Positions => "positions",
             Self::HistoricalCutoff => "historical_cutoff",
@@ -173,7 +170,6 @@ pub(crate) fn read(
         Reader::Ws => decode_ws(channel, account, stream_id, payload, &val, use_yes_price, trade),
         Reader::Balance => decode_balance(channel, account, &val),
         Reader::Fills => decode_fills(channel, account, &val),
-        Reader::Settlements => decode_settlements(channel, account, &val),
         Reader::Orders => decode_orders(channel, account, &val, payload),
         Reader::Positions => decode_positions(channel, account, &val),
         Reader::HistoricalCutoff => decode_historical_cutoff(channel, &val),
@@ -647,202 +643,6 @@ fn fee_inputs(
             effective_at: effective_at.clone(),
         })),
     }))
-}
-
-fn decode_settlements(
-    channel: &str,
-    account: &str,
-    val: &Value,
-) -> Result<Vec<Event>, DecodeError> {
-    let mut events = Vec::new();
-    let Some(settlements) = val.get("settlements").and_then(Value::as_array) else {
-        return Err(DecodeError::new(
-            ORIGIN,
-            channel,
-            "missing settlements array",
-        ));
-    };
-    for s in settlements {
-        let ticker = s
-            .get("ticker")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "settlement missing ticker"))?;
-        let revenue = match s.get("revenue_dollars") {
-            Some(v) if !v.is_null() => parse_q_value(ORIGIN, channel, "revenue_dollars", v)?,
-            _ => match s.get("revenue").and_then(Value::as_i64) {
-                Some(c) => cents_to_q(c),
-                None => {
-                    return Err(DecodeError::new(
-                        ORIGIN,
-                        channel,
-                        "settlement missing revenue",
-                    ))
-                }
-            },
-        };
-        let yes_cnt = match s.get("yes_count_fp").or_else(|| s.get("yes_count")) {
-            Some(v) if !v.is_null() => parse_q_value(ORIGIN, channel, "yes_count", v)?,
-            _ => {
-                return Err(DecodeError::new(
-                    ORIGIN,
-                    channel,
-                    "settlement missing yes_count_fp/yes_count",
-                ))
-            }
-        };
-        let no_cnt = match s.get("no_count_fp").or_else(|| s.get("no_count")) {
-            Some(v) if !v.is_null() => parse_q_value(ORIGIN, channel, "no_count", v)?,
-            _ => {
-                return Err(DecodeError::new(
-                    ORIGIN,
-                    channel,
-                    "settlement missing no_count_fp/no_count",
-                ))
-            }
-        };
-        let effective_at = s
-            .get("settled_time")
-            .and_then(Value::as_str)
-            .and_then(|t| parse_rfc3339("kalshi", t));
-
-        let settle_posting_id = format!("settle:{ticker}");
-        let pair_posting_id = format!("pair:{ticker}");
-        let res_pos_id = format!("resolution:{ticker}");
-        let settle_rev_occ_id =
-            crate::accounting::identity(&[ORIGIN, account, "settlement-revenue", ticker]);
-        let settle_pair_occ_id =
-            crate::accounting::identity(&[ORIGIN, account, "settlement-pair", ticker]);
-        let settle_pos_occ_id =
-            crate::accounting::identity(&[ORIGIN, account, "settlement-position", ticker]);
-        events.push(Event::CashPosting {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            asset: usd_asset(),
-            posting_id: settle_posting_id.clone(),
-            amount: revenue,
-            kind: "settlement_revenue".to_owned(),
-            effective_at: effective_at.clone(),
-            order: None,
-        });
-        events.push(Event::CashPosting {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            asset: usd_asset(),
-            posting_id: pair_posting_id.clone(),
-            amount: yes_cnt.min(&no_cnt),
-            kind: "pair_redemption".to_owned(),
-            effective_at: effective_at.clone(),
-            order: None,
-        });
-        events.push(Event::AccountEvidence {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            asset: usd_asset(),
-            fact: view::AccountFact::PostingInputs {
-                posting: view::PostingInputs {
-                    occurrence_id: settle_pair_occ_id,
-                    record_id: ticker.to_owned(),
-                    posting_id: pair_posting_id,
-                    kind: "pair_redemption".to_owned(),
-                    listing: listing(ticker),
-                    inputs: vec![
-                        ("yes_count".to_owned(), yes_cnt.clone()),
-                        ("no_count".to_owned(), no_cnt.clone()),
-                    ],
-                    effective_at: effective_at.clone(),
-                    order_id: None,
-                },
-            },
-        });
-        let payouts: Option<(Q, Q)> = match s.get("market_result").and_then(Value::as_str) {
-            Some("yes") => Some((Q::one(), Q::zero())),
-            Some("no") => Some((Q::zero(), Q::one())),
-            Some("scalar") => {
-                if let Some(vd) = s.get("value_dollars").filter(|v| !v.is_null()) {
-                    let yp = parse_q_value(ORIGIN, channel, "value_dollars", vd)?;
-                    Some((yp.clone(), Q::one().sub(&yp)))
-                } else if let Some(vc) = s.get("value").and_then(Value::as_i64) {
-                    let yp = cents_to_q(vc);
-                    Some((yp.clone(), Q::one().sub(&yp)))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some((yp, np)) = payouts {
-            events.push(Event::AccountEvidence {
-                origin: ORIGIN.to_owned(),
-                account: account.to_owned(),
-                asset: usd_asset(),
-                fact: view::AccountFact::PostingInputs {
-                    posting: view::PostingInputs {
-                        occurrence_id: settle_rev_occ_id,
-                        record_id: ticker.to_owned(),
-                        posting_id: settle_posting_id,
-                        kind: "settlement_revenue".to_owned(),
-                        listing: listing(ticker),
-                        inputs: vec![
-                            ("yes_count".to_owned(), yes_cnt.clone()),
-                            ("yes_payout".to_owned(), yp),
-                            ("no_count".to_owned(), no_cnt.clone()),
-                            ("no_payout".to_owned(), np),
-                        ],
-                        effective_at: effective_at.clone(),
-                        order_id: None,
-                    },
-                },
-            });
-        }
-        events.push(Event::PositionEvidence {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            fact: view::PositionFact::Posting {
-                listing: listing(ticker),
-                posting_id: res_pos_id.clone(),
-                quantity: no_cnt.sub(&yes_cnt),
-            },
-        });
-        events.push(Event::PositionEvidence {
-            origin: ORIGIN.to_owned(),
-            account: account.to_owned(),
-            fact: view::PositionFact::PostingInputs {
-                posting: view::PostingInputs {
-                    occurrence_id: settle_pos_occ_id,
-                    record_id: ticker.to_owned(),
-                    posting_id: res_pos_id,
-                    kind: "settlement_position".to_owned(),
-                    listing: listing(ticker),
-                    inputs: vec![
-                        ("yes_count".to_owned(), yes_cnt),
-                        ("no_count".to_owned(), no_cnt),
-                    ],
-                    effective_at,
-                    order_id: None,
-                },
-            },
-        });
-
-        if let Some(val_dollars) = s.get("value_dollars").or_else(|| s.get("value")) {
-            if !val_dollars.is_null() {
-                let payout = parse_q_value(ORIGIN, channel, "value_dollars", val_dollars)?;
-                let label = match s.get("market_result").and_then(Value::as_str) {
-                    Some(r) => r.to_owned(),
-                    None => String::new(),
-                };
-                events.push(Event::Determination {
-                    listing: listing(ticker),
-                    value: payout,
-                    unit: usd_per_contract(),
-                    basis: None,
-                    label,
-                    preliminary: false,
-                    stated_underlying: None,
-                });
-            }
-        }
-    }
-    Ok(events)
 }
 
 fn decode_orders(

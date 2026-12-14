@@ -398,6 +398,29 @@
       "fields": [
         {"at": "$.type", "states": "credit type", "as": {"quantity": "kalshi credit type"}}
       ]
+    },
+    "settlement": {
+      "declares": "settlement",
+      "slots": {
+        "listing": {"at": "$.ticker", "as": {"agreement": "kalshi market"}},
+        "result": {"at": "$.market_result", "as": "name"},
+        "yes_count": {"first_of": ["$.yes_count_fp", "$.yes_count"], "as": "decimal"},
+        "no_count": {"first_of": ["$.no_count_fp", "$.no_count"], "as": "decimal"},
+        "revenue": {"first_of": ["$.revenue_dollars", {"at": "$.revenue", "as": "cents"}], "as": "decimal"},
+        "value": {"first_of": ["$.value_dollars", {"at": "$.value", "as": "cents"}], "as": "decimal"},
+        "asset": {"value": "USD", "as": "asset"},
+        "at": {"at": "$.settled_time", "as": "rfc3339"}
+      },
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    Settlement:", "through": "which `value` drops."}
+      ],
+      "fields": [
+        {"at": "$.event_ticker", "states": "event", "as": {"agreement": "kalshi event"}},
+        {"at": "$.exchange_index", "states": "exchange_index", "as": "decimal"},
+        {"at": "$.yes_total_cost_dollars", "states": "yes total cost", "as": "decimal"},
+        {"at": "$.no_total_cost_dollars", "states": "no total cost", "as": "decimal"},
+        {"at": "$.fee_cost", "states": "fee cost", "as": "decimal"}
+      ]
     }
   },
   "messages": {
@@ -465,6 +488,14 @@
       ],
       "places": [
         {"each": "$.credits[*]", "record": "credit"}
+      ]
+    },
+    "kalshi.settlements": {
+      "provenance": [
+        {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    GetSettlementsResponse:", "through": "$ref: '#/components/schemas/Settlement'"}
+      ],
+      "places": [
+        {"each": "$.settlements[*]", "record": "settlement"}
       ]
     }
   },

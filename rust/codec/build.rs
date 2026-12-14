@@ -254,6 +254,8 @@ enum SlotType {
     Instant,
     Asset,
     Name,
+    /// An agreement, by its name in the registry its encoding gives.
+    Agreement,
 }
 
 impl SlotType {
@@ -262,9 +264,14 @@ impl SlotType {
             (SlotType::Decimal, Encoding::Decimal | Encoding::Cents)
             | (SlotType::Instant, Encoding::Rfc3339 | Encoding::UnixSeconds | Encoding::UnixMillis)
             | (SlotType::Asset, Encoding::Asset)
-            | (SlotType::Name, Encoding::Name) => true,
+            | (SlotType::Name, Encoding::Name)
+            | (SlotType::Agreement, Encoding::Agreement(_)) => true,
             (
-                SlotType::Decimal | SlotType::Instant | SlotType::Asset | SlotType::Name,
+                SlotType::Decimal
+                | SlotType::Instant
+                | SlotType::Asset
+                | SlotType::Name
+                | SlotType::Agreement,
                 Encoding::Decimal
                 | Encoding::Cents
                 | Encoding::Flag
@@ -311,6 +318,23 @@ const EVENTS: &[(&str, &[(&str, SlotType)])] = &[
             ("direction", SlotType::Name),
             ("kind", SlotType::Name),
             ("posting", SlotType::Name),
+            ("asset", SlotType::Asset),
+            ("at", SlotType::Instant),
+        ],
+    ),
+    // The settlement of a position in a binary market (a YES and a NO side, paying their
+    // determined payouts per contract): the market, its result ("yes", "no", "scalar", or ""
+    // where it has none), the YES and NO contracts held, the revenue the venue paid, the YES
+    // side's payout where the venue states one, the asset, and when it settled.
+    (
+        "settlement",
+        &[
+            ("listing", SlotType::Agreement),
+            ("result", SlotType::Name),
+            ("yes_count", SlotType::Decimal),
+            ("no_count", SlotType::Decimal),
+            ("revenue", SlotType::Decimal),
+            ("value", SlotType::Decimal),
             ("asset", SlotType::Asset),
             ("at", SlotType::Instant),
         ],
@@ -560,12 +584,34 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                                 return Err(within("first_of is a list of paths alone"));
                             }
                             for (rank, place) in places.iter().enumerate() {
-                                let at = path(place.as_str().ok_or(within("a path is text"))?)?;
+                                // A place is a path, read as the slot's encoding, or a path with
+                                // the encoding that place is written in.
+                                let (at, written) = match place {
+                                    Value::String(at) => (at.as_str(), encoding.clone()),
+                                    Value::Object(place) => {
+                                        let at = place
+                                            .get("at")
+                                            .and_then(Value::as_str)
+                                            .ok_or(within("a first_of place states its path"))?;
+                                        let written = crate::encoding(
+                                            place.get("as").ok_or(within("a first_of place states its encoding"))?,
+                                        )
+                                        .map_err(|why| within(&why))?;
+                                        if !slot_type.reads(&written) {
+                                            return Err(within("a place's encoding does not give the slot's kind of value"));
+                                        }
+                                        (at, written)
+                                    }
+                                    Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {
+                                        return Err(within("a first_of place is a path or a path with its encoding"));
+                                    }
+                                };
+                                let at = path(at)?;
                                 let node = shape.at(&at);
                                 if node.slot.is_some() {
                                     return Err(within("its place fills another slot too"));
                                 }
-                                node.slot = Some(((*slot).to_owned(), encoding.clone(), rank));
+                                node.slot = Some(((*slot).to_owned(), written, rank));
                             }
                             continue;
                         }
@@ -923,6 +969,15 @@ fn read_shape(
         }
         return;
     }
+    if let Some((slot, Encoding::Agreement(registry), rank)) = &shape.slot {
+        let _ = writeln!(
+            out,
+            "{pad}st.slot_agreement({}, {}, {rank}, {var})?;",
+            lit(slot),
+            lit(registry)
+        );
+        return;
+    }
     if let Some((slot, encoding, rank)) = &shape.slot {
         let read = match encoding {
             Encoding::Decimal => "slot_decimal",
@@ -1057,7 +1112,9 @@ fn write_record(out: &mut String, record: &Record) {
             let constant = match slot_type {
                 SlotType::Name => "slot_name_code",
                 // record() admits a constant only for an asset or a name slot.
-                SlotType::Asset | SlotType::Decimal | SlotType::Instant => "slot_asset_code",
+                SlotType::Asset | SlotType::Decimal | SlotType::Instant | SlotType::Agreement => {
+                    "slot_asset_code"
+                }
             };
             let _ = writeln!(out, "    st.{constant}({}, {});", lit(slot), lit(code));
         }
