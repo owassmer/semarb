@@ -31,7 +31,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]... \
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
                      [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] \
-                     [--floor BYTES] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES] [--ops RECEIPTS]";
+                     [--floor BYTES] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES] [--ops RECEIPTS [--ops-carry RECEIPTS]]";
 
 const DEFAULT_FLOOR: u64 = 1_000_000_000;
 
@@ -53,6 +53,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
     let mut word_path = None;
     let mut bus = None;
     let mut checkpoint_every = None;
+    let mut carry_every = None;
 
     while let Some(flag) = args.next() {
         let val = args
@@ -139,6 +140,15 @@ fn parse_args() -> Result<CaptureConfig, String> {
                         .ok_or_else(|| "--ops takes a checkpoint every one or more receipts".to_owned())?,
                 );
             }
+            "--ops-carry" => {
+                let every: u64 = val
+                    .parse()
+                    .map_err(|_| format!("--ops-carry {val} is not a count of receipts"))?;
+                carry_every = Some(
+                    std::num::NonZeroU64::new(every)
+                        .ok_or_else(|| "--ops-carry takes a carried checkpoint every one or more receipts".to_owned())?,
+                );
+            }
             "--bus" => {
                 let Some((ring, bytes)) = val.rsplit_once('=') else {
                     return Err(format!("--bus {val} is not RING_PATH=BYTES"));
@@ -181,6 +191,16 @@ fn parse_args() -> Result<CaptureConfig, String> {
         (None, None) => None,
     };
 
+    let ops = match (checkpoint_every, carry_every) {
+        (Some(checkpoint_every), carry_every) => Some(capture::applier::Spacing {
+            checkpoint_every,
+            carry_every,
+        }),
+        (None, None) => None,
+        (None, Some(_)) => {
+            return Err("--ops-carry needs --ops: a carried checkpoint is taken between full ones".to_owned())
+        }
+    };
     Ok(CaptureConfig {
         directory,
         public_origins,
@@ -194,7 +214,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
         sources_dir: None,
         word_path,
         bus,
-        checkpoint_every,
+        ops,
         trust: Arc::new(TrustStore::webpki_mozilla()),
         enable_feeds: true,
     })

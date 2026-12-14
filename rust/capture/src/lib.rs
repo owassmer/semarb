@@ -234,10 +234,10 @@ pub struct CaptureConfig {
     /// Where this run's one fold publishes its steps for other processes. The fold runs with
     /// or without it.
     pub bus: Option<applier::Bus>,
-    /// Keep the ops store beside the tape ([`intake::ops`]): the fold starts from its newest
-    /// checkpoint and takes one every this many receipts and at the run's end. `None` keeps no
-    /// store, and every start folds the tape from its first record.
-    pub checkpoint_every: Option<std::num::NonZeroU64>,
+    /// Keep the ops store beside the tape ([`intake::ops`]), its checkpoints spaced as this
+    /// states: the fold starts from the newest. `None` keeps no store, and every start folds the
+    /// tape from its first record.
+    pub ops: Option<applier::Spacing>,
     pub trust: Arc<TrustStore>,
     /// Whether to launch background venue/NTP network workers (`true` in production; `false` in
     /// isolated loopback order-boundary drills so unit tests never dial the public internet).
@@ -449,10 +449,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
 
     let run_id = clock::now().wall_ns;
     let build = current_exe_sha256();
-    let ops = config.checkpoint_every.map(|checkpoint_every| applier::Ops {
-        build,
-        checkpoint_every,
-    });
+    let ops = config.ops.map(|spacing| applier::Ops { build, spacing });
     // The one fold of this tape starts before the run's first record, so it folds that record
     // and everything after it from the sequencer, and everything before it from the tape.
     let latency_registry = Arc::new(latency::LatencyRegistry::new());

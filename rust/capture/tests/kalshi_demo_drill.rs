@@ -1546,7 +1546,7 @@ fn live_kalshi_demo_order_drill() {
         word_path: Some(word_file),
         trust: Arc::clone(&trust),
         bus: None,
-        checkpoint_every: None,
+        ops: None,
         enable_feeds: false,
     };
     let runner = thread::spawn(move || run(cfg, StopSignal::new()));

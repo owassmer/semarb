@@ -116,7 +116,7 @@ fn a_word_given_for_another_tape_opens_no_submission_socket() {
         word_path: Some(dir.join("word.json")),
         trust: Arc::new(TrustStore::webpki_mozilla()),
         bus: None,
-        checkpoint_every: None,
+        ops: None,
         enable_feeds: false,
     };
     let err = run(cfg(), StopSignal::new()).expect_err("this tape's first envelope has another digest");

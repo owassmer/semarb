@@ -11,7 +11,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use capture::applier::{self, Ops, Restart, Stored};
+use capture::applier::{self, Ops, Restart, Spacing, Stored};
 use capture::latency::LatencyRegistry;
 use capture::StopSignal;
 use intake::bus::Publisher;
@@ -76,7 +76,10 @@ fn seeded(dir: &Path) {
 fn ops() -> Ops {
     Ops {
         build: BUILD,
-        checkpoint_every: NonZeroU64::new(500).expect("nonzero"),
+        spacing: Spacing {
+            checkpoint_every: NonZeroU64::new(500).expect("nonzero"),
+            carry_every: Some(NonZeroU64::new(100).expect("nonzero")),
+        },
     }
 }
 
@@ -249,7 +252,7 @@ fn captures_fold_restarts_from_its_ops_store_after_a_stop_and_after_a_crash() {
     let second = run(&tape, 2, |_| {});
     assert_eq!(
         second,
-        Some(Restart { checkpoint: stopped_at, applied: 0, next: stopped_at + 1 }),
+        Some(Restart { checkpoint: stopped_at, applied: 0, next: stopped_at + 1, carried: None }),
         "the run after a stop"
     );
     cold.catch_up(&tape, None);
@@ -258,6 +261,13 @@ fn captures_fold_restarts_from_its_ops_store_after_a_stop_and_after_a_crash() {
     // After the crash, the next run starts at the checkpoint the crash left, inside the run, and
     // reads the tape from after it: the store past it went aside.
     let crash_checkpoint = *checkpoints(&crashed).last().expect("the crash left a checkpoint");
+    // The applier wrote carried checkpoints between the full ones, the newest kept.
+    let carried: Vec<String> = fs::read_dir(store_dir(&crashed, &BUILD))
+        .expect("the crashed store")
+        .map(|entry| entry.expect("entry").file_name().into_string().expect("a name"))
+        .filter(|name| name.split_once('_').is_some_and(|(kind, _)| kind == "carried"))
+        .collect();
+    assert_eq!(carried.len(), 1, "the crash left {carried:?} carried checkpoints, not the newest alone");
     let third = run(&crashed, 3, |_| {});
     let restart = third.expect("the run after a crash restarts from the store");
     assert_eq!(restart.checkpoint, crash_checkpoint, "the run after a crash");

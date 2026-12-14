@@ -1155,6 +1155,33 @@ impl Fold {
         })
     }
 
+    /// Take the carried state [`Self::carried`] wrote into this fold: everything but the ledger
+    /// view and market, which must already stand at the receipt the carried state was written
+    /// at. A restart from a carried checkpoint does this once the stored records through that
+    /// receipt are applied ([`crate::ops::restore`]). The fold then holds its own session, as a
+    /// resumed fold does. Bytes that are not the carried state's whole form are refused, and the
+    /// fold is left as it was.
+    pub(crate) fn resume_carried(&mut self, bytes: &[u8]) -> Result<(), Malformed> {
+        let mut input = Input::new(bytes);
+        let count = Encoded::decode(&mut input)?;
+        let session = Encoded::decode(&mut input)?;
+        let closed_streams = Encoded::decode(&mut input)?;
+        let run = Encoded::decode(&mut input)?;
+        let history = Encoded::decode(&mut input)?;
+        let publications = Encoded::decode(&mut input)?;
+        if !input.is_empty() {
+            return view::encoding::malformed("bytes after the carried state");
+        }
+        self.count = count;
+        self.session = session;
+        self.closed_streams = closed_streams;
+        self.run = run;
+        self.history = history;
+        self.publications = publications;
+        self.session_elsewhere = false;
+        Ok(())
+    }
+
     pub fn folded_mut(&mut self) -> &mut Folded {
         &mut self.folded
     }

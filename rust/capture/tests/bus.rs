@@ -45,7 +45,7 @@ fn run_once(dir: &Path, ring: &Path, stop_file: &Path) -> String {
             ring: ring.to_owned(),
             bytes: 256 << 20,
         }),
-        checkpoint_every: None,
+        ops: None,
         trust: Arc::new(TrustStore::webpki_mozilla()),
         enable_feeds: false,
     };

@@ -14,10 +14,12 @@
 //! instead, and reads the tape only from where the store leaves off. Every step the fold
 //! publishes is handed, with the fold's count after it, to the store's thread, which stores it
 //! and passes it to the checkpoints' thread, which keeps a replica of the state. Every
-//! [`Ops::checkpoint_every`] receipts, and at the run's end, the session stage hands over its
+//! [`Spacing::checkpoint_every`] receipts, and at the run's end, the session stage hands over its
 //! session with a receipt; the store's thread seals a checkpoint there, and the checkpoints'
 //! thread encodes it from its replica. The fold's thread encodes only the fold's carried state,
-//! about a megabyte, and the store's thread never waits while the view is encoded.
+//! about a megabyte, and the store's thread never waits while the view is encoded. Every
+//! [`Spacing::carry_every`] receipts between them the store's thread writes that carried state
+//! alone, a carried checkpoint, so a restart after a crash decodes only the tape after it.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
@@ -94,17 +96,29 @@ pub struct Bus {
     pub bytes: u64,
 }
 
-/// The ops store this capture keeps beside its tape ([`intake::ops`]). Whoever deploys capture
-/// states how often a checkpoint is taken: the receipts a restart after a crash decodes again
-/// are those since the last one, and each one encodes the whole state off the fold's thread.
+/// The ops store this capture keeps beside its tape ([`intake::ops`]).
 #[derive(Clone, Debug)]
 pub struct Ops {
     /// The build whose store it is: the SHA-256 of capture's binary, as its `Began` records it.
     /// A store's bytes are one build's form, and a restart folds as the build that stored it.
     pub build: [u8; 32],
-    /// A checkpoint is taken at the first receipt after this many since the last one was
+    pub spacing: Spacing,
+}
+
+/// How often the ops store takes its checkpoints, as whoever deploys capture states it. A full
+/// checkpoint encodes the whole state off the fold's thread; a carried one is the fold's carried
+/// state alone, about a megabyte ([`intake::ops::Store::carry`]). A restart after a crash applies
+/// the records stored after the newest full checkpoint through the newest carried one, and
+/// decodes the tape again only after that.
+#[derive(Clone, Copy, Debug)]
+pub struct Spacing {
+    /// A full checkpoint is taken at the first receipt after this many since the last one was
     /// written, and at the run's `Stopped`.
     pub checkpoint_every: NonZeroU64,
+    /// A carried checkpoint is taken at the first receipt after this many since the last
+    /// checkpoint of either kind. Where none is stated, a restart decodes again everything a run
+    /// recorded after its newest full checkpoint.
+    pub carry_every: Option<NonZeroU64>,
 }
 
 /// What the fold's thread hands the store's thread, in the fold's order.
@@ -114,6 +128,8 @@ enum ToStore {
     /// A checkpoint at the receipt of the step handed over last, with the fold's carried state
     /// there.
     Checkpoint { cut: u64, carried: Vec<u8> },
+    /// A carried checkpoint at the receipt of the step handed over last.
+    Carried { cut: u64, carried: Vec<u8> },
 }
 
 /// What the store's thread hands the checkpoints' thread, in the fold's order.
@@ -141,6 +157,9 @@ pub struct Restart {
     pub applied: u64,
     /// The first receipt it folded from the tape.
     pub next: u64,
+    /// The carried checkpoint it took the fold's carried state from, if it did: the last
+    /// stored receipt it applied.
+    pub carried: Option<u64>,
 }
 
 /// How far the ops store has got behind the fold.
@@ -353,8 +372,12 @@ fn restored(
     });
     let (publisher, restart) = match restarted {
         Ok(Some(restored)) => {
+            let carried = match restored.carried {
+                Some(cut) => format!(" through its carried checkpoint at {cut}"),
+                None => String::new(),
+            };
             println!(
-                "capture: the fold restarts from the ops store's checkpoint at {} with {} stored receipts after it in {} ms, and folds the tape from {}",
+                "capture: the fold restarts from the ops store's checkpoint at {} with {} stored receipts after it{carried} in {} ms, and folds the tape from {}",
                 restored.checkpoint,
                 restored.applied,
                 started.elapsed().as_millis(),
@@ -364,6 +387,7 @@ fn restored(
                 checkpoint: restored.checkpoint,
                 applied: restored.applied,
                 next: restored.next,
+                carried: restored.carried,
             };
             (restored.publisher, Some(restart))
         }
@@ -424,6 +448,13 @@ fn keep(
                     Err(err) => Err(format!("seal a checkpoint at {cut}: {err}")),
                 },
                 None => Err(format!("a checkpoint asked at {cut} before any step was stored")),
+            },
+            ToStore::Carried { cut, carried } => match chain {
+                Some(chain) if store.next() == cut + 1 => store
+                    .carry(&chain, &carried)
+                    .map_err(|err| format!("write a carried checkpoint at {cut}: {err}")),
+                Some(_) => Err(format!("a carried checkpoint asked at {cut} with the store at {}", store.next())),
+                None => Err(format!("a carried checkpoint asked at {cut} before any step was stored")),
             },
         };
         if let Err(why) = kept {
@@ -501,8 +532,10 @@ pub fn spawn(
                 .spawn(move || checkpoint(checkpointer, checkpoint_steps, flag))
                 .map_err(|err| format!("spawn the ops store's checkpoints: {err}"))?;
             let marks = Marks {
-                every: ops.checkpoint_every.get(),
+                every: ops.spacing.checkpoint_every.get(),
+                carry: ops.spacing.carry_every.map(NonZeroU64::get),
                 since: 0,
+                since_any: 0,
                 writing: Arc::clone(&progress.checkpointing),
             };
             (publisher, Some((steps, marks, [keeping, checkpointing])), restart, Some(progress))
@@ -566,31 +599,48 @@ fn answer(waiting: &mut Vec<Read>, publisher: &Publisher) {
     }
 }
 
-/// When the session stage hands over its session for a checkpoint: at the first receipt after
-/// `every` since the last was asked for, once the store has written that one, and at every
-/// `Stopped`. One is asked for at a time, so a store slower than the receipts writes fewer
-/// checkpoints and never queues them.
+/// When the session stage hands over its session for a checkpoint: a full one at the first
+/// receipt after `every` since the last was asked for, once the store has written that one, and
+/// at every `Stopped`; a carried one at the first receipt after `carry` since the last of either
+/// kind. One full checkpoint is asked for at a time, so a store slower than the receipts writes
+/// fewer of them and never queues them; a carried one is written by the store's thread in order
+/// and is small.
 struct Marks {
     every: u64,
+    carry: Option<u64>,
     since: u64,
+    since_any: u64,
     /// The store is writing the checkpoint asked for last.
     writing: Arc<AtomicBool>,
 }
 
+/// What a session handed over at a receipt is for.
+enum Handed {
+    Checkpoint,
+    Carried,
+}
+
 impl Marks {
-    /// The session encoded after it read `env`, when a checkpoint is to be taken there.
-    fn at(&mut self, env: &Envelope, session: &Session) -> Option<Vec<u8>> {
+    /// The session encoded after it read `env`, when a checkpoint is to be taken there, and of
+    /// which kind.
+    fn at(&mut self, env: &Envelope, session: &Session) -> Option<(Vec<u8>, Handed)> {
         self.since += 1;
+        self.since_any += 1;
         let stopped = matches!(env.record, Record::Stopped { .. });
         let due = self.since >= self.every && !self.writing.load(Ordering::Acquire);
-        if !(stopped || due) {
+        let handed = if stopped || due {
+            self.since = 0;
+            self.writing.store(true, Ordering::Release);
+            Handed::Checkpoint
+        } else if self.carry.is_some_and(|carry| self.since_any >= carry) {
+            Handed::Carried
+        } else {
             return None;
-        }
-        self.since = 0;
-        self.writing.store(true, Ordering::Release);
+        };
+        self.since_any = 0;
         let mut bytes = Vec::new();
         session.encode(&mut bytes);
-        Some(bytes)
+        Some((bytes, handed))
     }
 }
 
@@ -598,12 +648,12 @@ impl Marks {
 enum Staged {
     /// A receipt, with the session's reading of it; `live` when the sequencer published it in
     /// this run rather than the tape holding it from before. `session` is the session after it
-    /// read the receipt, where a checkpoint is to be taken there.
+    /// read the receipt, where a checkpoint is to be taken there, and of which kind.
     Receipt {
         env: Arc<Envelope>,
         sessioned: Box<Sessioned>,
         live: bool,
-        session: Option<Vec<u8>>,
+        session: Option<(Vec<u8>, Handed)>,
     },
     /// A read was asked: the fold collects it.
     Nudged,
@@ -670,13 +720,14 @@ fn follow(
                     if let Some(store) = &store {
                         let count = Counted::of(publisher.fold().count(), &step.step.receipt);
                         let _ = store.send(ToStore::Step(Arc::clone(&step), count));
-                        if let Some(session) = session {
+                        if let Some((session, handed)) = session {
                             let mut carried = Vec::new();
                             match publisher.fold().carried_with(&session, &mut carried) {
                                 Ok(()) => {
-                                    let _ = store.send(ToStore::Checkpoint {
-                                        cut: step.step.cut(),
-                                        carried,
+                                    let cut = step.step.cut();
+                                    let _ = store.send(match handed {
+                                        Handed::Checkpoint => ToStore::Checkpoint { cut, carried },
+                                        Handed::Carried => ToStore::Carried { cut, carried },
                                     });
                                 }
                                 Err(elsewhere) => eprintln!(
