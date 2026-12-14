@@ -100,8 +100,9 @@ impl Names {
 
     /// How many distinct byte strings are held, and their bytes in all.
     pub(crate) fn held(&self) -> (u64, u64) {
-        let bytes = self.bytes.iter().map(|b| b.len() as u64).sum();
-        (self.bytes.len() as u64, bytes)
+        let count = |len: usize| u64::try_from(len).expect("a count fits u64");
+        let bytes = self.bytes.iter().map(|b| count(b.len())).sum();
+        (count(self.bytes.len()), bytes)
     }
 
     /// The number these bytes have, if any stored name or passage has them.

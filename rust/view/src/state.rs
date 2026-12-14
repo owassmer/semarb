@@ -3753,7 +3753,7 @@ impl View {
     /// grow with every update, what they hold in all. For finding what grows the state.
     pub fn census(&self) -> Vec<(&'static str, u64)> {
         fn n(len: usize) -> u64 {
-            u64::try_from(len).unwrap_or(u64::MAX)
+            u64::try_from(len).expect("a count fits u64")
         }
         let (names, name_bytes) = self.names.held();
         fn book_levels<K>(books: &BTreeMap<K, Book>) -> u64 {
