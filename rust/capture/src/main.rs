@@ -5,19 +5,30 @@
 //!         [--host ORIGIN=HOST]... [--server CHANNEL=HOST]...
 //!         [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH]
 //!         [--stop-file PATH] [--floor BYTES] [--blob-dir PATH] [--word PATH]
-//!         [--bus RING_PATH=BYTES] [--ops RECEIPTS]
+//!         [--bus RING_PATH=BYTES] [--ops-carry RECEIPTS]
+//! capture checkpoint TAPE_DIR --ops RECEIPTS [--keep newest|every] [--blob-dir PATH]
 //! ```
 //!
-//! `--ops RECEIPTS` keeps the ops store beside the tape ([`intake::ops`]): the fold restarts from
-//! its newest checkpoint and takes one every RECEIPTS receipts and at the run's end.
+//! `--ops-carry RECEIPTS` keeps the ops store beside the tape ([`intake::ops`]): the fold restarts
+//! from the store's newest full checkpoint, and a carried checkpoint is taken every RECEIPTS
+//! receipts and at the run's end.
+//!
+//! `capture checkpoint` builds the store's next full checkpoint from the store alone, in a process
+//! of its own, and exits ([`intake::ops::advance`]): at the newest carried checkpoint once it is
+//! RECEIPTS past the newest full one, or with `--keep every` at each carried checkpoint RECEIPTS
+//! past the one before, keeping them all. It is the same binary as the capture whose store it
+//! reads, since a store is that build's. Run on a timer beside capture, it is the one process
+//! that holds a second copy of the state, and only while it builds.
 
 use std::collections::BTreeMap;
 use std::env;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use capture::{run, CaptureConfig, StopSignal, TwsConfig};
+use intake::ops::Keep;
 use wire::credentials::Credentials;
 use wire::tls::TrustStore;
 
@@ -31,7 +42,8 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]... \
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
                      [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] \
-                     [--floor BYTES] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES] [--ops RECEIPTS [--ops-carry RECEIPTS]]";
+                     [--floor BYTES] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES] [--ops-carry RECEIPTS]\n\
+                     capture checkpoint TAPE_DIR --ops RECEIPTS [--keep newest|every] [--blob-dir PATH]";
 
 const DEFAULT_FLOOR: u64 = 1_000_000_000;
 
@@ -52,7 +64,6 @@ fn parse_args() -> Result<CaptureConfig, String> {
     let mut blob_dir = None;
     let mut word_path = None;
     let mut bus = None;
-    let mut checkpoint_every = None;
     let mut carry_every = None;
 
     while let Some(flag) = args.next() {
@@ -131,24 +142,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
             }
             "--blob-dir" => blob_dir = Some(PathBuf::from(val)),
             "--word" => word_path = Some(PathBuf::from(val)),
-            "--ops" => {
-                let every: u64 = val
-                    .parse()
-                    .map_err(|_| format!("--ops {val} is not a count of receipts"))?;
-                checkpoint_every = Some(
-                    std::num::NonZeroU64::new(every)
-                        .ok_or_else(|| "--ops takes a checkpoint every one or more receipts".to_owned())?,
-                );
-            }
-            "--ops-carry" => {
-                let every: u64 = val
-                    .parse()
-                    .map_err(|_| format!("--ops-carry {val} is not a count of receipts"))?;
-                carry_every = Some(
-                    std::num::NonZeroU64::new(every)
-                        .ok_or_else(|| "--ops-carry takes a carried checkpoint every one or more receipts".to_owned())?,
-                );
-            }
+            "--ops-carry" => carry_every = Some(receipts("--ops-carry", &val)?),
             "--bus" => {
                 let Some((ring, bytes)) = val.rsplit_once('=') else {
                     return Err(format!("--bus {val} is not RING_PATH=BYTES"));
@@ -191,16 +185,6 @@ fn parse_args() -> Result<CaptureConfig, String> {
         (None, None) => None,
     };
 
-    let ops = match (checkpoint_every, carry_every) {
-        (Some(checkpoint_every), carry_every) => Some(capture::applier::Spacing {
-            checkpoint_every,
-            carry_every,
-        }),
-        (None, None) => None,
-        (None, Some(_)) => {
-            return Err("--ops-carry needs --ops: a carried checkpoint is taken between full ones".to_owned())
-        }
-    };
     Ok(CaptureConfig {
         directory,
         public_origins,
@@ -214,13 +198,70 @@ fn parse_args() -> Result<CaptureConfig, String> {
         sources_dir: None,
         word_path,
         bus,
-        ops,
+        ops: carry_every,
         trust: Arc::new(TrustStore::webpki_mozilla()),
         enable_feeds: true,
     })
 }
 
+/// A count of receipts, one or more, given to `flag`.
+fn receipts(flag: &str, val: &str) -> Result<NonZeroU64, String> {
+    let count: u64 = val
+        .parse()
+        .map_err(|_| format!("{flag} {val} is not a count of receipts"))?;
+    NonZeroU64::new(count).ok_or_else(|| format!("{flag} takes one or more receipts"))
+}
+
+/// `capture checkpoint TAPE_DIR --ops RECEIPTS [--keep newest|every] [--blob-dir PATH]`.
+fn checkpoint(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let tape = PathBuf::from(args.next().ok_or_else(|| USAGE.to_owned())?);
+    let mut every = None;
+    let mut keep = Keep::Newest;
+    let mut blob_dir = None;
+    while let Some(flag) = args.next() {
+        let val = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--ops" => every = Some(receipts("--ops", &val)?),
+            "--keep" => {
+                keep = match val.as_str() {
+                    "newest" => Keep::Newest,
+                    "every" => Keep::Every,
+                    other => return Err(format!("--keep {other:?} is neither newest nor every")),
+                }
+            }
+            "--blob-dir" => blob_dir = Some(PathBuf::from(val)),
+            other => return Err(format!("unknown flag {other:?}; {USAGE}")),
+        }
+    }
+    let every = every.ok_or_else(|| format!("capture checkpoint needs --ops RECEIPTS; {USAGE}"))?;
+    let started = std::time::Instant::now();
+    let written = capture::checkpoint(&tape, blob_dir, every, keep)?;
+    if written.is_empty() {
+        println!("capture: no checkpoint is due in {} ({} ms)", tape.display(), started.elapsed().as_millis());
+    }
+    for advanced in written {
+        println!(
+            "capture: checkpoint at {} written from {} stored receipts ({} ms since the start)",
+            advanced.cut,
+            advanced.applied,
+            started.elapsed().as_millis()
+        );
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
+    let mut args = env::args().skip(1).peekable();
+    if args.peek().is_some_and(|first| first == "checkpoint") {
+        args.next();
+        return match checkpoint(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("capture checkpoint: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let config = match parse_args() {
         Ok(c) => c,
         Err(err) => {

@@ -234,10 +234,11 @@ pub struct CaptureConfig {
     /// Where this run's one fold publishes its steps for other processes. The fold runs with
     /// or without it.
     pub bus: Option<applier::Bus>,
-    /// Keep the ops store beside the tape ([`intake::ops`]), its checkpoints spaced as this
-    /// states: the fold starts from the newest. `None` keeps no store, and every start folds the
-    /// tape from its first record.
-    pub ops: Option<applier::Spacing>,
+    /// Keep the ops store beside the tape ([`intake::ops`]), a carried checkpoint taken every
+    /// this many receipts and at the run's end: the fold starts from the newest full checkpoint
+    /// a checkpointer built from the store (`capture checkpoint`). `None` keeps no store, and
+    /// every start folds the tape from its first record.
+    pub ops: Option<std::num::NonZeroU64>,
     pub trust: Arc<TrustStore>,
     /// Whether to launch background venue/NTP network workers (`true` in production; `false` in
     /// isolated loopback order-boundary drills so unit tests never dial the public internet).
@@ -252,6 +253,24 @@ pub fn available_bytes(dir: &Path) -> Result<u64, String> {
     frsize
         .checked_mul(avail)
         .ok_or_else(|| "statvfs free-byte multiplication overflow".to_owned())
+}
+
+/// Build the next full checkpoints of the ops store this build keeps beside the tape `tape`, from
+/// the store alone ([`intake::ops::advance`]), reading governing bodies from `blob_dir` or the
+/// tape's own blob store as capture does. The store is this binary's, since a store is the build
+/// that wrote it.
+pub fn checkpoint(
+    tape: &Path,
+    blob_dir: Option<PathBuf>,
+    every: std::num::NonZeroU64,
+    keep: intake::ops::Keep,
+) -> Result<Vec<intake::ops::Advanced>, String> {
+    let dir = intake::ops::store_dir(tape, &current_exe_sha256());
+    let blobs = match blob_dir {
+        Some(dir) => tape::blob::BlobStore::new(dir),
+        None => tape::blob::BlobStore::for_tape_dir(tape),
+    };
+    intake::ops::advance(&dir, Some(blobs), every, keep).map_err(|err| format!("{}: {err}", dir.display()))
 }
 
 fn current_exe_sha256() -> [u8; 32] {
@@ -449,7 +468,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
 
     let run_id = clock::now().wall_ns;
     let build = current_exe_sha256();
-    let ops = config.ops.map(|spacing| applier::Ops { build, spacing });
+    let ops = config.ops.map(|carry_every| applier::Ops { build, carry_every });
     // The one fold of this tape starts before the run's first record, so it folds that record
     // and everything after it from the sequencer, and everything before it from the tape.
     let latency_registry = Arc::new(latency::LatencyRegistry::new());

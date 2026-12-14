@@ -23,6 +23,11 @@
 //!
 //! In every mode the report counts the sequence numbers the read passed over.
 //!
+//! `--checkpoint-every N` after the mode writes a full checkpoint every N receipts and keeps every
+//! one (`intake::ops::Keep::Every`): the fold here holds the state itself, so each is its own
+//! snapshot. A reader of the archive's history in shards starts each shard at the checkpoint at
+//! or before its start (`intake::ops::resume_at`) and reads the steps on from there.
+//!
 //! It prints what it stored: the build, the mode, the receipts, how many of them are public, the
 //! sequence numbers passed over, the publisher's chain through the last, and every origin with
 //! receipts the fold could not read, with how many and the first reason.
@@ -45,9 +50,15 @@ fn hex(bytes: &[u8]) -> String {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "usage: ops_archive TAPE_DIR BLOB_DIR whole|retained|ledger";
-    let [tape, blobs, mode] = args.as_slice() else {
-        return Err(usage.into());
+    let usage = "usage: ops_archive TAPE_DIR BLOB_DIR whole|retained|ledger [--checkpoint-every N]";
+    let (tape, blobs, mode, every) = match args.as_slice() {
+        [tape, blobs, mode] => (tape, blobs, mode, None),
+        [tape, blobs, mode, flag, n] if flag == "--checkpoint-every" => {
+            let n: u64 = n.parse().map_err(|_| format!("--checkpoint-every {n} is not a count of receipts"))?;
+            let n = std::num::NonZeroU64::new(n).ok_or("--checkpoint-every takes one or more receipts")?;
+            (tape, blobs, mode, Some(n))
+        }
+        _ => return Err(usage.into()),
     };
     let tape = Path::new(tape);
     let (build, _) = tape::sha256::hash_file(&std::env::current_exe()?)?;
@@ -60,6 +71,9 @@ fn main() -> Result<()> {
     let mut reader = reader.with_blob_dir(PathBuf::from(blobs));
     let mut publisher = Publisher::new(Fold::with_blob_store(reader.blob_store()));
     let mut store = Store::open(tape, &build, true)?;
+    if every.is_some() {
+        store.keep(intake::ops::Keep::Every);
+    }
     if store.next() != 0 {
         return Err(format!(
             "{} already stores the receipts before {}",
@@ -71,7 +85,7 @@ fn main() -> Result<()> {
     let pool = Pool::new()?;
     let mut window: VecDeque<(Arc<Envelope>, Pending)> = VecDeque::new();
     let mut unread: BTreeMap<String, (u64, String)> = BTreeMap::new();
-    let (mut receipts, mut public, mut passed) = (0u64, 0u64, 0u64);
+    let (mut receipts, mut public, mut passed, mut checkpoints) = (0u64, 0u64, 0u64, 0u64);
     let mut chain = None;
     let mut next: Option<u64> = None;
     let mut ended = false;
@@ -96,6 +110,11 @@ fn main() -> Result<()> {
         let published = publisher.take_predecoded(&env, pending.wait())?;
         store.append(&published, intake::ops::Counted::of(publisher.fold().count(), &published.step.receipt))?;
         receipts += 1;
+        if every.is_some_and(|every| receipts % every == 0) {
+            let snapshot = publisher.snapshot().map_err(|elsewhere| format!("{elsewhere}"))?;
+            store.checkpoint(&published.chain, &snapshot)?;
+            checkpoints += 1;
+        }
         if published.step.public {
             public += 1;
         }
@@ -112,6 +131,7 @@ fn main() -> Result<()> {
     println!("build\t{}", hex(&build));
     println!("mode\t{mode}");
     println!("receipts\t{receipts}\tpublic\t{public}\tpassed_over\t{passed}");
+    println!("checkpoints\t{checkpoints}");
     match chain {
         Some(chain) => println!("chain\t{}", hex(&chain)),
         None => println!("chain\t-"),
