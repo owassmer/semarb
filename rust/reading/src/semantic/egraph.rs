@@ -33,7 +33,8 @@ use exact::amount::{Rounding, ScalarExpr as E};
 use exact::num::{Cmp, Mag, PosMag, Q, Sign};
 use sha2::{Digest, Sha256};
 
-use crate::formula::{Bindings, Difference, Graph, ValueExpr};
+use crate::formula::{cells, Bindings, Difference, Graph, Statement, ValueExpr};
+use crate::semantic::determination::{port_name, ports, Port};
 use crate::semantic::graph::ByteSpan;
 use crate::source_text::address;
 
@@ -91,20 +92,48 @@ impl Stratum {
     }
 }
 
-/// Strict boundary between venue-enforced hard admissibility (`Γ`) and calibrated inferred
-/// semantic walls (`K`). An inferred wall NEVER silently enters `Γ`.
+/// One claim: a listing as its venue identifies it, by the registry and code of its agreement.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClaimKey {
+    pub registry: String,
+    pub code: String,
+}
+
+/// What establishes a wall or a unification, and so whether it is certified (`Γ`) or credal (`K`).
+/// A structure compiled from the declarations and the governing corpus is certified at any arity
+/// (`ACCEPTANCE.md` D4); only a reader's inference that no declaration or passage states is
+/// credal, and it never silently enters `Γ`.
 #[derive(Clone, PartialEq, Eq)]
 pub enum WallAuthority {
-    /// Enforced directly by the venue/clearinghouse declaration or protocol.
+    /// Enforced directly by the venue's or clearinghouse's declaration or protocol.
     VenueEnforced { source: String },
-    /// Inferred by a versioned reader; enters `K` priced explicitly with measured failure mass.
+    /// Compiled from the declarations and the governing corpus: the compiler that compiled it, and
+    /// the digests of the declarations and passages it compiled from, so a recorded settlement
+    /// that contradicts it names the version to blame.
+    Compiled {
+        compiler: String,
+        evidence: Vec<String>,
+    },
+    /// Inferred by a versioned reader: its kind, and on how many settled pairs of that kind it
+    /// was checked and how many disagreed. `K` states its bound from these counts. A kind with no
+    /// settled pair has no measure and is no wall.
     Inferred {
         reader_version: String,
-        empirical_failure_rate: Q,
+        kind: String,
+        pairs: u64,
+        disagreements: u64,
     },
 }
 
 impl WallAuthority {
+    /// Whether the authority certifies (`Γ`) rather than weighs (`K`).
+    pub fn certified(&self) -> bool {
+        match self {
+            Self::VenueEnforced { .. } | Self::Compiled { .. } => true,
+            Self::Inferred { .. } => false,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Self::VenueEnforced { source } => {
@@ -113,17 +142,29 @@ impl WallAuthority {
                 }
                 Ok(())
             }
+            Self::Compiled { compiler, evidence } => {
+                if compiler.is_empty() {
+                    return Err("a compiled structure names no compiler".into());
+                }
+                if evidence.is_empty() || evidence.iter().any(String::is_empty) {
+                    return Err("a compiled structure cites no declaration or passage".into());
+                }
+                Ok(())
+            }
             Self::Inferred {
                 reader_version,
-                empirical_failure_rate,
+                kind,
+                pairs,
+                disagreements,
             } => {
-                if reader_version.is_empty() {
-                    return Err("empty reader version on inferred wall".into());
+                if reader_version.is_empty() || kind.is_empty() {
+                    return Err("an inferred wall names no reader version or kind".into());
                 }
-                if empirical_failure_rate.is_negative()
-                    || empirical_failure_rate.compare(&Q::one()) == Cmp::Greater
-                {
-                    return Err("empirical wall failure rate must lie in [0, 1]".into());
+                if *pairs == 0 {
+                    return Err("an inferred wall kind with no settled pair has no measure".into());
+                }
+                if disagreements > pairs {
+                    return Err("more disagreements than settled pairs".into());
                 }
                 Ok(())
             }
@@ -239,6 +280,17 @@ impl OpenWorldAggregate {
     }
 }
 
+/// The joint resolutions a set of claims admits, stated over the claims' own resolutions.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Allowed {
+    /// Every admissible row: one completion per claim, in the claims' order.
+    Rows(Vec<Vec<NormativeOutcome>>),
+    /// The last claim's payout as a program of the others' (a combination over its legs): the
+    /// program reads `leg{i}`, the payout of the claim at position `i`. A functional relation
+    /// stays a program, so a scope's worst world is found in time linear in its legs.
+    Function { program: Graph },
+}
+
 /// One typed hyperedge payload asserted by a clause inside the Credal E-Graph.
 #[derive(Clone, PartialEq, Eq)]
 pub enum HyperEdgeKind {
@@ -266,12 +318,29 @@ pub enum HyperEdgeKind {
         overrides: Vec<ClauseId>,
         program: Graph,
     },
-    /// A reading of one listing: the programs its texts can mean, each with the reader's exact
+    /// A reading of one claim: the programs its texts can mean, each with the reader's exact
     /// weight, kept whole (never convexified into one program) until every admissible world
-    /// shows them equal.
+    /// shows them equal. `coords[0]` is the observation the claim pays on (the program's
+    /// `underlying`) and `coords[1 + k]` the span its texts write slot `k` in. A claim of a
+    /// `construction` whose determinations compiled its programs reads that construction's
+    /// version space, and every claim of one construction pays by the same one of them.
     NormativeReading {
+        claim: ClaimKey,
+        construction: Option<String>,
+        /// What establishes its programs: compiled from the declarations and the governing corpus
+        /// (certified), or induced from its construction's settled determinations (credal, with
+        /// how many they reproduce). A reading with no basis (a tick-zero reading between other
+        /// constructions' programs) enters no factor.
+        basis: Option<WallAuthority>,
         coords: Vec<CoordSpan>,
         alternatives: Vec<CredalAlternative>,
+    },
+    /// A wall over claims' own resolutions (an event's exclusivity, a combination over its legs),
+    /// as a declaration or a compiled structure states it.
+    ResolutionFactor {
+        claims: Vec<ClaimKey>,
+        allowed: Allowed,
+        authority: WallAuthority,
     },
 }
 
@@ -314,9 +383,51 @@ impl HyperEdge {
                     return Err("normative branch requires stratum >= NormativeConsequence".into());
                 }
             }
-            HyperEdgeKind::NormativeReading { alternatives, .. } => {
+            HyperEdgeKind::ResolutionFactor {
+                claims,
+                allowed,
+                authority,
+            } => {
+                authority.validate()?;
+                let distinct: BTreeSet<&ClaimKey> = claims.iter().collect();
+                if claims.is_empty() || distinct.len() != claims.len() {
+                    return Err("a resolution factor over no claim or a repeated claim".into());
+                }
+                match allowed {
+                    Allowed::Rows(rows) => {
+                        if rows.is_empty() || rows.iter().any(|r| r.len() != claims.len()) {
+                            return Err("a resolution factor's rows must each resolve every claim".into());
+                        }
+                    }
+                    Allowed::Function { .. } => {
+                        // classified(wire_fact): a function relates a claim to one leg at least
+                        if claims.len() < 2 {
+                            return Err("a functional factor needs a claim and its legs".into());
+                        }
+                    }
+                }
+            }
+            HyperEdgeKind::NormativeReading {
+                claim,
+                construction,
+                basis,
+                coords,
+                alternatives,
+            } => {
+                if construction.as_ref().is_some_and(String::is_empty) {
+                    return Err("a reading of an unnamed construction".into());
+                }
+                if let Some(b) = basis {
+                    b.validate()?;
+                }
                 if self.stratum < Stratum::NormativeConsequence {
                     return Err("normative reading requires stratum >= NormativeConsequence".into());
+                }
+                if claim.registry.is_empty() || claim.code.is_empty() {
+                    return Err("a reading of no claim".into());
+                }
+                if coords.is_empty() {
+                    return Err("a reading with no observation coordinate".into());
                 }
                 if alternatives.is_empty() {
                     return Err("a reading with no alternative program".into());
@@ -343,14 +454,18 @@ impl HyperEdge {
             HyperEdgeKind::SemanticWall { coords, .. }
             | HyperEdgeKind::NormativeBranch { coords, .. }
             | HyperEdgeKind::NormativeReading { coords, .. } => coords.iter().collect(),
+            HyperEdgeKind::ResolutionFactor { .. } => Vec::new(),
         }
     }
 
     /// Whether the edge reads its coordinates' classes (so depends on how they were formed).
-    /// A factual observation is about its own span and reads no class.
+    /// A factual observation is about its own span and reads no class, and a resolution factor
+    /// is about claims, not coordinates.
     fn reads_classes(&self) -> bool {
         match &self.kind {
-            HyperEdgeKind::FactualObservation { .. } => false,
+            HyperEdgeKind::FactualObservation { .. } | HyperEdgeKind::ResolutionFactor { .. } => {
+                false
+            }
             HyperEdgeKind::CoordinateUnify { .. }
             | HyperEdgeKind::SemanticWall { .. }
             | HyperEdgeKind::NormativeBranch { .. }
@@ -535,42 +650,287 @@ impl CoordClasses {
     }
 }
 
-/// Calibrated inferred wall carried strictly in `K` (never promoted into venue-enforced `Γ`).
+/// A wall stated as a predicate over coordinates, lowered: the certified class of each coordinate
+/// it reads (its inputs are `x{i}`, the class at position `i`), and what establishes it.
 #[derive(Clone, PartialEq, Eq)]
-pub struct CredalWall {
-    pub edge_id: String,
-    pub reader_version: String,
-    pub empirical_failure_rate: Q,
+pub struct LoweredWall {
+    pub clause: ClauseId,
+    pub edge: String,
+    pub coords: Vec<CoordSpan>,
     pub predicate: ValueExpr,
+    pub authority: WallAuthority,
 }
 
-/// One listing's reading as lowered: collapsed to one program where every admissible world shows
+/// One claim's reading as lowered: collapsed to one program where every admissible world shows
 /// its alternatives equal, or kept whole with the world that separates two of them.
 pub enum LoweredReading {
     Collapsed {
-        clause: ClauseId,
-        edge: String,
         program: Graph,
     },
     Competing {
-        clause: ClauseId,
-        edge: String,
         alternatives: Vec<CredalAlternative>,
         witness: Box<Difference>,
     },
 }
 
-/// Lowered exact-core seam separating hard venue-enforced `Γ` from calibrated credal `K`.
+/// One claim as the desk reads it: its reading, the certified class of the observation it pays
+/// on (its programs' `underlying`), and what its own texts write in each slot (`slot{k}`).
+pub struct LoweredClaim {
+    pub claim: ClaimKey,
+    pub clause: ClauseId,
+    pub edge: String,
+    /// The construction whose version space it reads, shared with every claim of it.
+    pub construction: Option<String>,
+    /// What establishes its programs.
+    pub basis: Option<WallAuthority>,
+    pub observation: CoordSpan,
+    pub fixed: Bindings,
+    /// How many slots its texts fill.
+    pub slots: usize,
+    /// Every program it can be read as.
+    pub programs: Vec<Graph>,
+    pub reading: LoweredReading,
+}
+
+/// The joint resolutions a set of claims admits, and what establishes it. Certified authorities
+/// put it in `Γ`; a factor resting on an inferred unification or wall is in `K`, with the counts
+/// its bound is stated from.
+#[derive(Clone)]
+pub struct JointFactor {
+    pub claims: Vec<ClaimKey>,
+    /// The certified class the claims' programs read, where the factor rests on one observation.
+    pub observation: Option<CoordSpan>,
+    pub allowed: Allowed,
+    pub authorities: Vec<WallAuthority>,
+}
+
+/// Why claims on one observation yield no factor of rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unlowered {
+    /// A program reads a word the issuer states (which value it names), not a number.
+    WordObservation,
+    /// A program reads a coordinate other than the observation and its own slots.
+    ForeignInput(String),
+    /// A slot a program reads has no value its texts write.
+    UnwrittenSlot(String),
+    /// The programs are not piecewise affine in the observation, or pay in more than one asset.
+    NotPiecewise(String),
+    /// A program of its construction reads no observation: every determination it was induced
+    /// from paid alike, so nothing shows what it pays where the observation differs.
+    OneOutcome,
+}
+
+/// The exact-core seam: the certified coordinate classes, every claim's reading, the joint
+/// factors over claims in `Γ` and in `K`, and the walls stated over coordinates.
 pub struct LoweredJointRelation {
+    /// Coordinate classes the venue's declarations and the compiled corpus establish.
     pub coordinate_classes: BTreeMap<CoordSpan, BTreeSet<CoordSpan>>,
-    /// Venue-enforced hard constraints entering `Γ`.
-    pub gamma_constraints: Vec<ValueExpr>,
-    /// Inferred semantic walls entering `K` with explicit empirical failure mass.
-    pub credal_walls: Vec<CredalWall>,
+    pub claims: Vec<LoweredClaim>,
+    /// `Γ`: the joint resolutions declarations and compiled programs over one observation allow.
+    pub factors: Vec<JointFactor>,
+    /// `K`: joint resolutions that rest on an inferred unification or an inferred wall.
+    pub credal_factors: Vec<JointFactor>,
+    /// Certified walls stated over coordinates.
+    pub walls: Vec<LoweredWall>,
+    /// Inferred walls stated over coordinates, with their counts.
+    pub credal_walls: Vec<LoweredWall>,
     /// Intact non-convexified normative payoff branches.
     pub normative_programs: Vec<(ClauseId, String, Graph)>,
-    /// Every listing's reading, collapsed or competing.
-    pub readings: Vec<LoweredReading>,
+    /// Observations whose claims yield no factor, by why: none is dropped silently.
+    pub unlowered: Vec<(CoordSpan, Unlowered)>,
+}
+
+/// What one claim's programs read: the slot values its texts write, by slot.
+fn written_slots(fixed: &Bindings, slots: usize) -> Vec<Option<Q>> {
+    (0..slots)
+        .map(|k| fixed.get(&port_name(Port::Slot(k))).cloned())
+        .collect()
+}
+
+/// A program's expression over the observation alone: each slot it reads replaced by what its
+/// texts write there, and each difference from a slot by the observation less that value.
+fn over_observation(
+    e: &ValueExpr,
+    table: &BTreeMap<String, Port>,
+    written: &[Option<Q>],
+) -> Result<ValueExpr, Unlowered> {
+    let t = |x: &ValueExpr| over_observation(x, table, written).map(Box::new);
+    let slot = |k: usize| {
+        written
+            .get(k)
+            .cloned()
+            .flatten()
+            .ok_or_else(|| Unlowered::UnwrittenSlot(port_name(Port::Slot(k))))
+    };
+    Ok(match e {
+        E::Const { value } => E::Const {
+            value: value.clone(),
+        },
+        E::Input { name } => match table.get(name) {
+            Some(Port::Stated) => E::Input { name: name.clone() },
+            Some(Port::Slot(k)) => E::Const { value: slot(*k)? },
+            Some(Port::LessSlot(k)) => E::Add {
+                a: Box::new(E::Input {
+                    name: port_name(Port::Stated),
+                }),
+                b: Box::new(E::Const {
+                    value: slot(*k)?.neg(),
+                }),
+            },
+            Some(Port::IsSlot(_)) => return Err(Unlowered::WordObservation),
+            None => return Err(Unlowered::ForeignInput(name.clone())),
+        },
+        E::Add { a, b } => E::Add { a: t(a)?, b: t(b)? },
+        E::Mul { a, b } => E::Mul { a: t(a)?, b: t(b)? },
+        E::Neg { a } => E::Neg { a: t(a)? },
+        E::DivOr { a, b, otherwise } => E::DivOr {
+            a: t(a)?,
+            b: t(b)?,
+            otherwise: t(otherwise)?,
+        },
+        E::Least { a, b } => E::Least { a: t(a)?, b: t(b)? },
+        E::Greatest { a, b } => E::Greatest { a: t(a)?, b: t(b)? },
+        E::IfLe {
+            a,
+            b,
+            when_le,
+            otherwise,
+        } => E::IfLe {
+            a: t(a)?,
+            b: t(b)?,
+            when_le: t(when_le)?,
+            otherwise: t(otherwise)?,
+        },
+        E::Round { mode, quantum, a } => E::Round {
+            mode: *mode,
+            quantum: quantum.clone(),
+            a: t(a)?,
+        },
+    })
+}
+
+/// One claim on an observation: the slot values its texts write, and how many slots they fill.
+pub struct Member<'a> {
+    pub fixed: &'a Bindings,
+    pub slots: usize,
+}
+
+/// Claims that pay by one program together: a construction's claims and the programs its
+/// determinations left, or one settled claim and its one program.
+pub struct Group<'a> {
+    pub programs: Vec<&'a Graph>,
+    pub members: Vec<Member<'a>>,
+}
+
+/// What a member's program pays one contract at the observation `x`.
+fn pay(program: &Graph, member: &Member<'_>, x: &Q) -> Result<Result<NormativeOutcome, Unlowered>, String> {
+    let table = ports(member.slots);
+    let written = written_slots(member.fixed, member.slots);
+    let mut facts = Bindings::new();
+    for name in program.ports() {
+        let value = match table.get(name) {
+            Some(Port::Stated) => x.clone(),
+            Some(Port::Slot(k)) => match written.get(*k).cloned().flatten() {
+                Some(v) => v,
+                None => return Ok(Err(Unlowered::UnwrittenSlot(port_name(Port::Slot(*k))))),
+            },
+            Some(Port::LessSlot(k)) => match written.get(*k).cloned().flatten() {
+                Some(v) => x.sub(&v),
+                None => return Ok(Err(Unlowered::UnwrittenSlot(port_name(Port::Slot(*k))))),
+            },
+            Some(Port::IsSlot(_)) => return Ok(Err(Unlowered::WordObservation)),
+            None => return Ok(Err(Unlowered::ForeignInput(name.to_owned()))),
+        };
+        facts.insert(name.to_owned(), value);
+    }
+    let paid = program.evaluate(&facts)?;
+    let mut amounts = paid.values();
+    Ok(match (amounts.next(), amounts.next()) {
+        (None, None) => Ok(NormativeOutcome::Cash(Q::zero())),
+        (Some(a), None) => Ok(NormativeOutcome::Cash(a.clone())),
+        (Some(_) | None, Some(_)) => Err(Unlowered::NotPiecewise(
+            "a program that pays in more than one asset".into(),
+        )),
+    })
+}
+
+/// A row of a factor before it is put in its claims' order: for each group, its members' payouts.
+pub type GroupRow = Vec<Vec<NormativeOutcome>>;
+
+/// Every joint resolution claims on one observation admit. Every world that distinguishes any
+/// program of any group is visited (each knot, and two points inside every interval between knots
+/// and in each tail); at each, a group's members pay by whichever one of its programs holds, the
+/// same one for all of them, and groups choose independently. No strike grid and no finite tail is
+/// assumed, so the rows are exactly those some value of the observation and some choice of
+/// programs realize.
+pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowered>, String> {
+    let stated = port_name(Port::Stated);
+    let mut statements = Vec::new();
+    for g in groups {
+        for m in &g.members {
+            let table = ports(m.slots);
+            let written = written_slots(m.fixed, m.slots);
+            for p in &g.programs {
+                for f in &p.flows {
+                    let when = match over_observation(&f.when, &table, &written) {
+                        Ok(e) => e,
+                        Err(why) => return Ok(Err(why)),
+                    };
+                    let amount = match over_observation(&f.amount, &table, &written) {
+                        Ok(e) => e,
+                        Err(why) => return Ok(Err(why)),
+                    };
+                    statements.push(Statement::Award { when, amount });
+                }
+                for r in &p.requirements {
+                    if let Err(why) = over_observation(&r.when, &table, &written) {
+                        return Ok(Err(why));
+                    }
+                }
+            }
+        }
+    }
+    if statements.is_empty() {
+        return Ok(Err(Unlowered::NotPiecewise("no award".into())));
+    }
+    let worlds = match cells::distinguish(&statements, &stated, &Bindings::new()) {
+        Ok(w) => w,
+        Err(why) => return Ok(Err(Unlowered::NotPiecewise(why))),
+    };
+    let mut rows: Vec<GroupRow> = Vec::new();
+    for world in worlds {
+        let mut partial: Vec<GroupRow> = vec![Vec::new()];
+        for g in groups {
+            let mut options: Vec<Vec<NormativeOutcome>> = Vec::new();
+            for p in &g.programs {
+                let mut paid = Vec::with_capacity(g.members.len());
+                for m in &g.members {
+                    match pay(p, m, &world.input)? {
+                        Ok(o) => paid.push(o),
+                        Err(why) => return Ok(Err(why)),
+                    }
+                }
+                if !options.contains(&paid) {
+                    options.push(paid);
+                }
+            }
+            let mut next = Vec::with_capacity(partial.len() * options.len());
+            for prefix in &partial {
+                for o in &options {
+                    let mut row = prefix.clone();
+                    row.push(o.clone());
+                    next.push(row);
+                }
+            }
+            partial = next;
+        }
+        for row in partial {
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+    }
+    Ok(Ok(rows))
 }
 
 /// Where an edge lives: its clause and its id.
@@ -717,14 +1077,43 @@ fn hash_authority(h: &mut Sha256, a: &WallAuthority) {
             h.update(b"V");
             hash_str(h, source);
         }
+        WallAuthority::Compiled { compiler, evidence } => {
+            h.update(b"C");
+            hash_str(h, compiler);
+            h.update(u64::try_from(evidence.len()).expect("a count").to_le_bytes());
+            for e in evidence {
+                hash_str(h, e);
+            }
+        }
         WallAuthority::Inferred {
             reader_version,
-            empirical_failure_rate,
+            kind,
+            pairs,
+            disagreements,
         } => {
             h.update(b"I");
             hash_str(h, reader_version);
-            hash_q(h, empirical_failure_rate);
+            hash_str(h, kind);
+            h.update(pairs.to_le_bytes());
+            h.update(disagreements.to_le_bytes());
         }
+    }
+}
+
+fn hash_claim(h: &mut Sha256, c: &ClaimKey) {
+    hash_str(h, &c.registry);
+    hash_str(h, &c.code);
+}
+
+fn hash_outcome(h: &mut Sha256, o: &NormativeOutcome) {
+    match o {
+        NormativeOutcome::Cash(q) => {
+            h.update(b"$");
+            hash_q(h, q);
+        }
+        NormativeOutcome::Void => h.update(b"v"),
+        NormativeOutcome::Review => h.update(b"r"),
+        NormativeOutcome::Undefined => h.update(b"u"),
     }
 }
 
@@ -778,10 +1167,28 @@ fn hash_edge(h: &mut Sha256, edge: &HyperEdge) -> Result<(), String> {
             hash_graph(h, program)?;
         }
         HyperEdgeKind::NormativeReading {
+            claim,
+            construction,
+            basis,
             coords,
             alternatives,
         } => {
             h.update(b"r");
+            hash_claim(h, claim);
+            match construction {
+                Some(c) => {
+                    h.update(b"c");
+                    hash_str(h, c);
+                }
+                None => h.update(b"-"),
+            }
+            match basis {
+                Some(b) => {
+                    h.update(b"b");
+                    hash_authority(h, b);
+                }
+                None => h.update(b"-"),
+            }
             for c in coords {
                 update_span_hash(h, c);
             }
@@ -790,6 +1197,33 @@ fn hash_edge(h: &mut Sha256, edge: &HyperEdge) -> Result<(), String> {
                 hash_q(h, &alt.weight);
                 hash_graph(h, &alt.program)?;
             }
+        }
+        HyperEdgeKind::ResolutionFactor {
+            claims,
+            allowed,
+            authority,
+        } => {
+            h.update(b"f");
+            h.update(u64::try_from(claims.len()).expect("a count").to_le_bytes());
+            for c in claims {
+                hash_claim(h, c);
+            }
+            match allowed {
+                Allowed::Rows(rows) => {
+                    h.update(b"R");
+                    h.update(u64::try_from(rows.len()).expect("a count").to_le_bytes());
+                    for row in rows {
+                        for o in row {
+                            hash_outcome(h, o);
+                        }
+                    }
+                }
+                Allowed::Function { program } => {
+                    h.update(b"P");
+                    hash_graph(h, program)?;
+                }
+            }
+            hash_authority(h, authority);
         }
     }
     Ok(())
@@ -813,6 +1247,16 @@ impl CredalEGraph {
     /// The spans connected to `seeds` through unifications of any authority, and the
     /// unification edges that connect them.
     fn component(&self, seeds: &BTreeSet<CoordSpan>) -> (BTreeSet<CoordSpan>, BTreeSet<EdgeKey>) {
+        self.component_through(seeds, false)
+    }
+
+    /// The spans connected to `seeds` through unifications, only certified ones where
+    /// `certified`, and the unification edges that connect them.
+    fn component_through(
+        &self,
+        seeds: &BTreeSet<CoordSpan>,
+        certified: bool,
+    ) -> (BTreeSet<CoordSpan>, BTreeSet<EdgeKey>) {
         let mut spans = BTreeSet::new();
         let mut unifications = BTreeSet::new();
         let mut frontier: Vec<CoordSpan> = seeds.iter().cloned().collect();
@@ -827,7 +1271,15 @@ impl CredalEGraph {
                 let Some(edge) = self.edge(key) else {
                     continue;
                 };
-                if let HyperEdgeKind::CoordinateUnify { left, right, .. } = &edge.kind {
+                if let HyperEdgeKind::CoordinateUnify {
+                    left,
+                    right,
+                    authority,
+                } = &edge.kind
+                {
+                    if certified && !authority.certified() {
+                        continue;
+                    }
                     unifications.insert(key.clone());
                     for next in [left, right] {
                         if !spans.contains(next) {
@@ -841,13 +1293,23 @@ impl CredalEGraph {
     }
 
     /// Every stratum an edge depends on: the strata of the unifications that formed the
-    /// classes of the coordinates it reads. A factual observation reads no class.
+    /// classes of the coordinates it reads. A factual observation reads no class. A certified
+    /// unification or wall reads the certified classes, which only certified unifications form,
+    /// so an inferred unification in its component is none of its dependencies.
     pub fn dependencies(&self, edge: &HyperEdge) -> BTreeSet<Stratum> {
         if !edge.reads_classes() {
             return BTreeSet::new();
         }
+        let certified = match &edge.kind {
+            HyperEdgeKind::CoordinateUnify { authority, .. }
+            | HyperEdgeKind::SemanticWall { authority, .. } => authority.certified(),
+            HyperEdgeKind::FactualObservation { .. }
+            | HyperEdgeKind::NormativeBranch { .. }
+            | HyperEdgeKind::NormativeReading { .. }
+            | HyperEdgeKind::ResolutionFactor { .. } => false,
+        };
         let seeds: BTreeSet<CoordSpan> = edge.touched_coords().into_iter().cloned().collect();
-        let (_, unifications) = self.component(&seeds);
+        let (_, unifications) = self.component_through(&seeds, certified);
         unifications
             .iter()
             .filter(|key| !(key.1 == edge.id && self.edge(key).is_some_and(|e| e == edge)))
@@ -897,13 +1359,13 @@ impl CredalEGraph {
                 HyperEdgeKind::CoordinateUnify {
                     left,
                     right,
-                    authority: WallAuthority::VenueEnforced { .. },
-                } => Some((left.clone(), right.clone())),
-                HyperEdgeKind::CoordinateUnify { .. }
-                | HyperEdgeKind::FactualObservation { .. }
+                    authority,
+                } => authority.certified().then(|| (left.clone(), right.clone())),
+                HyperEdgeKind::FactualObservation { .. }
                 | HyperEdgeKind::SemanticWall { .. }
                 | HyperEdgeKind::NormativeBranch { .. }
-                | HyperEdgeKind::NormativeReading { .. } => None,
+                | HyperEdgeKind::NormativeReading { .. }
+                | HyperEdgeKind::ResolutionFactor { .. } => None,
             })
             .collect();
         for (left, right) in venue_pairs {
@@ -1011,9 +1473,10 @@ impl CredalEGraph {
         Ok(forked)
     }
 
-    /// The venue-enforced coordinate classes, as maintained. Inferred unifications never merge
-    /// them, so `Γ` is never shrunk by a reading.
-    pub fn venue_coordinate_classes(&self) -> &CoordClasses {
+    /// The certified coordinate classes, as maintained: unified by the venue's declarations and by
+    /// the compiled corpus. Inferred unifications never merge them, so `Γ` is never shrunk by a
+    /// reading.
+    pub fn certified_coordinate_classes(&self) -> &CoordClasses {
         &self.venue
     }
 
@@ -1065,83 +1528,316 @@ impl CredalEGraph {
         Ok(h.finalize().into())
     }
 
-    /// Lower the active Credal E-Graph into the exact-core seam: hard `VenueEnforced` `Γ`
-    /// constraints, calibrated `Inferred` `K` walls, intact normative payoff graphs, and every
-    /// listing's reading collapsed where its alternatives agree on every admissible world of
-    /// `domain` (given `fixed`) and kept whole with a separating world where they do not.
+    /// Lower the active Credal E-Graph into the exact-core seam. Every claim's reading is
+    /// collapsed where its alternatives agree on every admissible world of `domain` (given `fixed`
+    /// and the slot values its texts write) and kept whole with a separating world where they do
+    /// not. The collapsed claims on one certified observation yield the joint resolutions their
+    /// programs allow, in `Γ`; observations an inferred unification joins yield theirs in `K`,
+    /// with the unification's counts. Declared factors over claims and walls over coordinates go
+    /// to `Γ` or `K` by their authority.
     pub fn lower_joint_relation(
         &self,
         domain: &[ValueExpr],
         fixed: &Bindings,
     ) -> Result<LoweredJointRelation, String> {
-        let mut gamma_constraints = Vec::new();
-        let mut credal_walls = Vec::new();
-        let mut normative_programs = Vec::new();
-        let mut readings = Vec::new();
-
+        let classes = &self.venue;
+        // What the factual record says each span writes, and how each class was formed.
+        let mut written: BTreeMap<&CoordSpan, &Q> = BTreeMap::new();
+        let mut formed: BTreeMap<CoordSpan, Vec<WallAuthority>> = BTreeMap::new();
+        let mut inferred: Vec<(CoordSpan, CoordSpan, WallAuthority)> = Vec::new();
+        for edges in self.clauses.values() {
+            for edge in edges {
+                match &edge.kind {
+                    HyperEdgeKind::FactualObservation { coord, value } => {
+                        if edge.stratum != Stratum::FactualRecord {
+                            continue;
+                        }
+                        if written.insert(coord, value).is_some_and(|prev| prev != value) {
+                            return Err(format!(
+                                "the record states two values for one span of `{}`",
+                                coord.layer
+                            ));
+                        }
+                    }
+                    HyperEdgeKind::CoordinateUnify {
+                        left,
+                        right,
+                        authority,
+                    } => {
+                        if authority.certified() {
+                            let list = formed.entry(classes.find(left)).or_default();
+                            if !list.contains(authority) {
+                                list.push(authority.clone());
+                            }
+                        } else {
+                            inferred.push((classes.find(left), classes.find(right), authority.clone()));
+                        }
+                    }
+                    HyperEdgeKind::SemanticWall { .. }
+                    | HyperEdgeKind::NormativeBranch { .. }
+                    | HyperEdgeKind::NormativeReading { .. }
+                    | HyperEdgeKind::ResolutionFactor { .. } => {}
+                }
+            }
+        }
+        let mut out = LoweredJointRelation {
+            coordinate_classes: classes.classes(),
+            claims: Vec::new(),
+            factors: Vec::new(),
+            credal_factors: Vec::new(),
+            walls: Vec::new(),
+            credal_walls: Vec::new(),
+            normative_programs: Vec::new(),
+            unlowered: Vec::new(),
+        };
         for (clause, edges) in &self.clauses {
             for edge in edges {
                 match &edge.kind {
                     HyperEdgeKind::SemanticWall {
+                        coords,
                         predicate,
-                        authority: WallAuthority::VenueEnforced { .. },
-                        ..
+                        authority,
                     } => {
-                        gamma_constraints.push(predicate.clone());
-                    }
-                    HyperEdgeKind::SemanticWall {
-                        predicate,
-                        authority:
-                            WallAuthority::Inferred {
-                                reader_version,
-                                empirical_failure_rate,
-                            },
-                        ..
-                    } => {
-                        credal_walls.push(CredalWall {
-                            edge_id: edge.id.clone(),
-                            reader_version: reader_version.clone(),
-                            empirical_failure_rate: empirical_failure_rate.clone(),
+                        let wall = LoweredWall {
+                            clause: clause.clone(),
+                            edge: edge.id.clone(),
+                            coords: coords.iter().map(|c| classes.find(c)).collect(),
                             predicate: predicate.clone(),
-                        });
+                            authority: authority.clone(),
+                        };
+                        if authority.certified() {
+                            out.walls.push(wall);
+                        } else {
+                            out.credal_walls.push(wall);
+                        }
                     }
                     HyperEdgeKind::NormativeBranch { program, .. } => {
-                        normative_programs.push((clause.clone(), edge.id.clone(), program.clone()));
+                        out.normative_programs
+                            .push((clause.clone(), edge.id.clone(), program.clone()));
                     }
-                    HyperEdgeKind::NormativeReading { alternatives, .. } => {
-                        readings.push(match collapse_if_lossless(alternatives, domain, fixed)? {
+                    HyperEdgeKind::NormativeReading {
+                        claim,
+                        construction,
+                        basis,
+                        coords,
+                        alternatives,
+                    } => {
+                        let mut own = fixed.clone();
+                        for (k, span) in coords.iter().skip(1).enumerate() {
+                            if let Some(v) = written.get(span) {
+                                own.insert(port_name(Port::Slot(k)), (*v).clone());
+                            }
+                        }
+                        let reading = match collapse_if_lossless(alternatives, domain, &own)? {
                             CollapseVerdict::LosslessCollapsed { consensus } => {
-                                LoweredReading::Collapsed {
-                                    clause: clause.clone(),
-                                    edge: edge.id.clone(),
-                                    program: consensus,
-                                }
+                                LoweredReading::Collapsed { program: consensus }
                             }
                             CollapseVerdict::RetainedCompeting {
                                 alternatives,
                                 witness,
                             } => LoweredReading::Competing {
-                                clause: clause.clone(),
-                                edge: edge.id.clone(),
                                 alternatives,
                                 witness,
                             },
+                        };
+                        let observation = coords.first().ok_or("a reading with no observation")?;
+                        out.claims.push(LoweredClaim {
+                            claim: claim.clone(),
+                            clause: clause.clone(),
+                            edge: edge.id.clone(),
+                            construction: construction.clone(),
+                            basis: basis.clone(),
+                            observation: classes.find(observation),
+                            fixed: own,
+                            slots: coords.len() - 1,
+                            programs: alternatives.iter().map(|a| a.program.clone()).collect(),
+                            reading,
                         });
                     }
-                    HyperEdgeKind::CoordinateUnify { .. }
-                    | HyperEdgeKind::FactualObservation { .. } => {}
+                    HyperEdgeKind::ResolutionFactor {
+                        claims,
+                        allowed,
+                        authority,
+                    } => {
+                        let factor = JointFactor {
+                            claims: claims.clone(),
+                            observation: None,
+                            allowed: allowed.clone(),
+                            authorities: vec![authority.clone()],
+                        };
+                        if authority.certified() {
+                            out.factors.push(factor);
+                        } else {
+                            out.credal_factors.push(factor);
+                        }
+                    }
+                    HyperEdgeKind::CoordinateUnify { .. } | HyperEdgeKind::FactualObservation { .. } => {}
                 }
             }
         }
-
-        Ok(LoweredJointRelation {
-            coordinate_classes: self.venue.classes(),
-            gamma_constraints,
-            credal_walls,
-            normative_programs,
-            readings,
-        })
+        // `Γ`: the claims on each certified observation whose programs are settled: collapsed, or
+        // read as their construction's version space, every claim of which pays by one program.
+        // A tick-zero reading between programs of other constructions stays out.
+        let stated = port_name(Port::Stated);
+        let mut on: BTreeMap<CoordSpan, Vec<usize>> = BTreeMap::new();
+        for (i, c) in out.claims.iter().enumerate() {
+            let settled = match c.reading {
+                LoweredReading::Collapsed { .. } => true,
+                LoweredReading::Competing { .. } => c.construction.is_some(),
+            };
+            if !settled || c.basis.is_none() {
+                continue;
+            }
+            let table = ports(c.slots);
+            let reads_observation = |g: &Graph| {
+                g.ports().into_iter().any(|name| {
+                    name == stated
+                        || matches!(table.get(name), Some(Port::LessSlot(_) | Port::IsSlot(_)))
+                })
+            };
+            if !c.programs.iter().all(reads_observation) {
+                out.unlowered.push((c.observation.clone(), Unlowered::OneOutcome));
+                continue;
+            }
+            on.entry(c.observation.clone()).or_default().push(i);
+        }
+        // What establishes each factor: how its observation's class was formed, and the basis of
+        // every claim's programs. Certified only where every one of them is.
+        let bases = |members: &[usize], mut authorities: Vec<WallAuthority>| {
+            for &i in members {
+                if let Some(b) = &out.claims[i].basis {
+                    if !authorities.contains(b) {
+                        authorities.push(b.clone());
+                    }
+                }
+            }
+            authorities
+        };
+        let mut certified_factors = Vec::new();
+        let mut credal_factors = Vec::new();
+        for (root, members) in &on {
+            // classified(wire_fact): a joint factor couples two claims at least
+            if members.len() < 2 {
+                continue;
+            }
+            let formed_by = match formed.get(root) {
+                Some(a) => a.clone(),
+                // Claims whose texts are one verbatim span read one observation by that text.
+                None => vec![WallAuthority::Compiled {
+                    compiler: VERBATIM.into(),
+                    evidence: vec![root.layer.clone()],
+                }],
+            };
+            let authorities = bases(members, formed_by);
+            match factor_over(&out.claims, members)? {
+                Ok(allowed) => {
+                    let factor = JointFactor {
+                        claims: members.iter().map(|&i| out.claims[i].claim.clone()).collect(),
+                        observation: Some(root.clone()),
+                        allowed,
+                        authorities,
+                    };
+                    if factor.authorities.iter().all(WallAuthority::certified) {
+                        certified_factors.push(factor);
+                    } else {
+                        credal_factors.push(factor);
+                    }
+                }
+                Err(why) => out.unlowered.push((root.clone(), why)),
+            }
+        }
+        out.factors.extend(certified_factors);
+        out.credal_factors.extend(credal_factors);
+        // `K`: certified observations an inferred unification joins, read as one.
+        let mut joined = CoordClasses::default();
+        for (a, b, _) in &inferred {
+            joined.unify(a, b);
+        }
+        for (root, members) in joined.classes() {
+            let idx: Vec<usize> = members
+                .iter()
+                .flat_map(|m| on.get(m).into_iter().flatten().copied())
+                .collect();
+            // classified(wire_fact): a joint factor couples two claims at least
+            if members.len() < 2 || idx.len() < 2 {
+                continue;
+            }
+            let mut joined_by: Vec<WallAuthority> = Vec::new();
+            for (a, _, authority) in &inferred {
+                if joined.find(a) == root && !joined_by.contains(authority) {
+                    joined_by.push(authority.clone());
+                }
+            }
+            let authorities = bases(&idx, joined_by);
+            match factor_over(&out.claims, &idx)? {
+                Ok(allowed) => out.credal_factors.push(JointFactor {
+                    claims: idx.iter().map(|&i| out.claims[i].claim.clone()).collect(),
+                    observation: None,
+                    allowed,
+                    authorities,
+                }),
+                Err(why) => out.unlowered.push((root, why)),
+            }
+        }
+        Ok(out)
     }
+}
+
+/// The compiler of a class no unification formed: claims whose texts are one verbatim span.
+const VERBATIM: &str = "one verbatim text";
+
+/// The rows the claims at `members` admit, or why they admit none as rows: a collapsed claim
+/// pays by its one program, and the claims of one construction by whichever one of its programs
+/// they all pay by.
+fn factor_over(
+    claims: &[LoweredClaim],
+    members: &[usize],
+) -> Result<Result<Allowed, Unlowered>, String> {
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    let mut by_construction: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut positions: Vec<(usize, usize)> = Vec::with_capacity(members.len());
+    for &i in members {
+        let c = claims.get(i).ok_or("a claim index past the claims")?;
+        let member = Member {
+            fixed: &c.fixed,
+            slots: c.slots,
+        };
+        match (&c.reading, &c.construction) {
+            (LoweredReading::Collapsed { program }, None) => {
+                positions.push((groups.len(), 0));
+                groups.push(Group {
+                    programs: vec![program],
+                    members: vec![member],
+                });
+            }
+            (LoweredReading::Collapsed { .. } | LoweredReading::Competing { .. }, Some(k)) => {
+                match by_construction.get(k.as_str()) {
+                    Some(&g) => {
+                        positions.push((g, groups[g].members.len()));
+                        groups[g].members.push(member);
+                    }
+                    None => {
+                        by_construction.insert(k.as_str(), groups.len());
+                        positions.push((groups.len(), 0));
+                        groups.push(Group {
+                            programs: c.programs.iter().collect(),
+                            members: vec![member],
+                        });
+                    }
+                }
+            }
+            (LoweredReading::Competing { .. }, None) => {
+                return Err("an unsettled reading in a factor".into())
+            }
+        }
+    }
+    Ok(joint_rows(&groups)?.map(|rows| {
+        Allowed::Rows(
+            rows.into_iter()
+                .map(|r| positions.iter().map(|&(g, m)| r[g][m].clone()).collect())
+                .collect(),
+        )
+    }))
 }
 
 #[cfg(test)]
@@ -1320,7 +2016,7 @@ mod tests {
             )
             .is_err());
         assert_eq!(walled.canonical_digest().unwrap(), walled_digest);
-        assert_eq!(walled.venue_coordinate_classes().find(&s_fex), s_fex);
+        assert_eq!(walled.certified_coordinate_classes().find(&s_fex), s_fex);
 
         // The digest says everything an edge says: two observations of one span with
         // different values differ.
@@ -1420,7 +2116,8 @@ mod tests {
             }
         }
 
-        // Strict Γ vs K lowering: venue-enforced -> gamma_constraints; inferred -> credal_walls ONLY.
+        // Strict Γ vs K lowering: a venue-enforced wall is certified; an inferred one is credal
+        // and carries the counts its bound is stated from.
         let s = span("sha-doc", 0, 10);
         let mut eg = CredalEGraph::default();
         eg.apply_clause_delta(
@@ -1445,7 +2142,9 @@ mod tests {
                         predicate: E::Const { value: Q::one() },
                         authority: WallAuthority::Inferred {
                             reader_version: "system-one-v1".into(),
-                            empirical_failure_rate: q("1/100"),
+                            kind: "equivalence".into(),
+                            pairs: 100,
+                            disagreements: 1,
                         },
                     },
                 },
@@ -1453,17 +2152,35 @@ mod tests {
         )
         .unwrap();
         let lowered = eg.lower_joint_relation(&[], &Bindings::new()).unwrap();
-        assert_eq!(lowered.gamma_constraints.len(), 1);
+        assert_eq!(lowered.walls.len(), 1);
         assert_eq!(lowered.credal_walls.len(), 1);
-        assert!(lowered.credal_walls[0].empirical_failure_rate == q("1/100"));
+        assert!(matches!(
+            lowered.credal_walls[0].authority,
+            WallAuthority::Inferred { pairs: 100, disagreements: 1, .. }
+        ));
 
-        // Adversarial control: invalid empirical failure rate > 1 or weights not summing to 1 fail closed.
-        assert!(WallAuthority::Inferred {
-            reader_version: "v1".into(),
-            empirical_failure_rate: q("2"),
+        // Adversarial controls: a kind never checked on a settled pair has no measure, more
+        // disagreements than pairs is no count, and a compiled structure must cite its sources.
+        for bad in [
+            WallAuthority::Inferred {
+                reader_version: "v1".into(),
+                kind: "equivalence".into(),
+                pairs: 0,
+                disagreements: 0,
+            },
+            WallAuthority::Inferred {
+                reader_version: "v1".into(),
+                kind: "equivalence".into(),
+                pairs: 2,
+                disagreements: 3,
+            },
+            WallAuthority::Compiled {
+                compiler: "v1".into(),
+                evidence: vec![],
+            },
+        ] {
+            assert!(bad.validate().is_err());
         }
-        .validate()
-        .is_err());
         let bad_weights = vec![CredalAlternative {
             label: "unnormalized".into(),
             weight: q("1/2"),
@@ -1481,5 +2198,217 @@ mod tests {
         assert!(exact_credal_weights(&[]).is_err());
         assert!(exact_credal_weights(&[-0.1, 1.1]).is_err());
         assert!(exact_credal_weights(&[0.0, 0.0]).is_err());
+    }
+
+    /// A program that pays 1 when the observation exceeds the strike its text writes in slot 0,
+    /// and 0 otherwise.
+    fn above_strike() -> Graph {
+        let doc = Document::field(b"layer", b"terms", Arc::from(b"payoff".as_slice())).unwrap();
+        let ev = vec![doc.passage(0..6).unwrap().into()];
+        let key = FlowKey {
+            obligation: "settlement".into(),
+            asset: (b"currency".to_vec(), b"USD".to_vec()),
+            observation: Clock::Event("determination".into()),
+            due: Clock::Event("payment".into()),
+        };
+        let above = |yes: bool| E::IfLe {
+            a: Box::new(E::Input {
+                name: "underlying".into(),
+            }),
+            b: Box::new(E::Input {
+                name: "slot0".into(),
+            }),
+            when_le: Box::new(E::Const {
+                value: if yes { Q::zero() } else { Q::one() },
+            }),
+            otherwise: Box::new(E::Const {
+                value: if yes { Q::one() } else { Q::zero() },
+            }),
+        };
+        Graph {
+            requirements: vec![Requirement {
+                obligation: "settlement".into(),
+                when: E::Const { value: Q::one() },
+                evidence: ev.clone(),
+            }],
+            flows: vec![
+                Flow {
+                    key: key.clone(),
+                    when: above(true),
+                    amount: E::Const { value: Q::one() },
+                    evidence: ev.clone(),
+                },
+                Flow {
+                    key,
+                    when: above(false),
+                    amount: E::Const { value: Q::zero() },
+                    evidence: ev,
+                },
+            ],
+        }
+    }
+
+    fn reading(code: &str, observation: &CoordSpan, slot: &CoordSpan) -> HyperEdge {
+        HyperEdge {
+            id: format!("reading {code}"),
+            stratum: Stratum::NormativeConsequence,
+            kind: HyperEdgeKind::NormativeReading {
+                claim: ClaimKey {
+                    registry: "kalshi market".into(),
+                    code: code.into(),
+                },
+                construction: None,
+                basis: Some(WallAuthority::Compiled {
+                    compiler: "test".into(),
+                    evidence: vec!["payoff".into()],
+                }),
+                coords: vec![observation.clone(), slot.clone()],
+                alternatives: vec![CredalAlternative {
+                    label: "only".into(),
+                    weight: Q::one(),
+                    program: above_strike(),
+                }],
+            },
+        }
+    }
+
+    fn writes(id: &str, slot: &CoordSpan, value: &str) -> HyperEdge {
+        HyperEdge {
+            id: id.into(),
+            stratum: Stratum::FactualRecord,
+            kind: HyperEdgeKind::FactualObservation {
+                coord: slot.clone(),
+                value: q(value),
+            },
+        }
+    }
+
+    fn rows_of(allowed: &Allowed) -> &[Vec<NormativeOutcome>] {
+        match allowed {
+            Allowed::Rows(rows) => rows,
+            Allowed::Function { .. } => panic!("rows"),
+        }
+    }
+
+    fn cash(rows: &[[&str; 2]]) -> Vec<Vec<NormativeOutcome>> {
+        rows.iter()
+            .map(|r| r.iter().map(|v| NormativeOutcome::Cash(q(v))).collect())
+            .collect()
+    }
+
+    /// Two strikes on one observation admit exactly the rows of an implication: the higher
+    /// strike pays only where the lower one does. The same two claims on observations only an
+    /// inferred unification joins put that factor in `K`, with the unification's counts; on
+    /// observations nothing joins, there is no factor at all.
+    #[test]
+    fn claims_on_one_observation_admit_exactly_the_rows_their_programs_realize() {
+        let shared = span("sha-rules", 0, 40);
+        let (s53, s52) = (span("sha-a", 10, 12), span("sha-b", 10, 12));
+        let mut eg = CredalEGraph::default();
+        eg.apply_clause_delta(clause("sha-a", 0, 60), vec![reading("T53", &shared, &s53), writes("w53", &s53, "53")])
+            .unwrap();
+        eg.apply_clause_delta(clause("sha-b", 0, 60), vec![reading("T52", &shared, &s52), writes("w52", &s52, "52")])
+            .unwrap();
+        let lowered = eg.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert_eq!(lowered.claims.len(), 2);
+        assert!(lowered.unlowered.is_empty());
+        assert_eq!(lowered.factors.len(), 1);
+        let f = &lowered.factors[0];
+        let order: Vec<&str> = f.claims.iter().map(|c| c.code.as_str()).collect();
+        let Allowed::Rows(rows) = &f.allowed else {
+            panic!("rows")
+        };
+        let expected = match order.as_slice() {
+            ["T53", "T52"] => cash(&[["0", "0"], ["0", "1"], ["1", "1"]]),
+            ["T52", "T53"] => cash(&[["0", "0"], ["1", "0"], ["1", "1"]]),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(rows.len(), expected.len());
+        assert!(expected.iter().all(|r| rows.contains(r)));
+        assert!(f.authorities.iter().all(WallAuthority::certified));
+
+        // The same two claims with programs induced from settlements rather than compiled: the
+        // factor stands, but in `K`, with the count its programs reproduce.
+        let induced = |code: &str, slot: &CoordSpan| {
+            let mut r = reading(code, &shared, slot);
+            if let HyperEdgeKind::NormativeReading { basis, .. } = &mut r.kind {
+                *basis = Some(WallAuthority::Inferred {
+                    reader_version: "v1".into(),
+                    kind: "programs induced from settlements".into(),
+                    pairs: 68,
+                    disagreements: 0,
+                });
+            }
+            r
+        };
+        let mut learned = CredalEGraph::default();
+        learned
+            .apply_clause_delta(clause("sha-a", 0, 60), vec![induced("T53", &s53), writes("w53", &s53, "53")])
+            .unwrap();
+        learned
+            .apply_clause_delta(clause("sha-b", 0, 60), vec![induced("T52", &s52), writes("w52", &s52, "52")])
+            .unwrap();
+        let lowered = learned.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert!(lowered.factors.is_empty());
+        assert_eq!(lowered.credal_factors.len(), 1);
+        assert_eq!(rows_of(&lowered.credal_factors[0].allowed).len(), 3);
+
+        // The same claims on two observations, joined only by an inferred unification.
+        let (o1, o2) = (span("sha-a", 0, 9), span("sha-b", 0, 9));
+        let mut split = CredalEGraph::default();
+        split
+            .apply_clause_delta(clause("sha-a", 0, 60), vec![reading("T53", &o1, &s53), writes("w53", &s53, "53")])
+            .unwrap();
+        split
+            .apply_clause_delta(clause("sha-b", 0, 60), vec![reading("T52", &o2, &s52), writes("w52", &s52, "52")])
+            .unwrap();
+        let apart = split.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert!(apart.factors.is_empty() && apart.credal_factors.is_empty());
+        split
+            .apply_clause_delta(
+                clause("sha-event", 0, 9),
+                vec![HyperEdge {
+                    id: "one event, one value".into(),
+                    stratum: Stratum::NormativeConsequence,
+                    kind: HyperEdgeKind::CoordinateUnify {
+                        left: o1,
+                        right: o2,
+                        authority: WallAuthority::Inferred {
+                            reader_version: "v1".into(),
+                            kind: "event observation".into(),
+                            pairs: 1020,
+                            disagreements: 0,
+                        },
+                    },
+                }],
+            )
+            .unwrap();
+        let joined = split.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert!(joined.factors.is_empty());
+        assert_eq!(joined.credal_factors.len(), 1);
+        let authorities = &joined.credal_factors[0].authorities;
+        assert!(authorities
+            .iter()
+            .any(|a| matches!(a, WallAuthority::Inferred { pairs: 1020, .. })));
+        assert!(!authorities.iter().all(WallAuthority::certified));
+        let Allowed::Rows(rows) = &joined.credal_factors[0].allowed else {
+            panic!("rows")
+        };
+        assert_eq!(rows.len(), 3);
+
+        // Adversarial: a slot the record never writes leaves the claims unlowered, by name.
+        let mut unwritten = CredalEGraph::default();
+        unwritten
+            .apply_clause_delta(clause("sha-a", 0, 60), vec![reading("T53", &shared, &s53)])
+            .unwrap();
+        unwritten
+            .apply_clause_delta(clause("sha-b", 0, 60), vec![reading("T52", &shared, &s52), writes("w52", &s52, "52")])
+            .unwrap();
+        let lowered = unwritten.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert!(lowered.factors.is_empty());
+        assert!(matches!(
+            lowered.unlowered.as_slice(),
+            [(_, Unlowered::UnwrittenSlot(_))]
+        ));
     }
 }

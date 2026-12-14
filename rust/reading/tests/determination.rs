@@ -14,8 +14,8 @@ use std::ops::Range;
 use reading::formula::Bindings;
 use reading::semantic::determination::{lessons, number_text, Governing, READING_TASK, TASK};
 use reading::semantic::index::{HierarchicalIndex, RouteQuery};
-use reading::semantic::egraph::LoweredReading;
-use reading::semantic::relation::{candidates, relation};
+use reading::semantic::egraph::{Allowed, ClaimKey, LoweredReading, NormativeOutcome, WallAuthority};
+use reading::semantic::relation::{candidates, check_factors, observation_counts, relation};
 use reading::semantic::graph::BindingTarget;
 use reading::semantic::shard::{
     BodyRecord, CaseRecord, DocumentRecord, Families, Name, Receipt, SlotSite, StatedBy,
@@ -472,10 +472,48 @@ fn determination_lessons_train_the_reader_through_their_composed_programs() -> R
     Ok(())
 }
 
-/// Every listing is read against its issuer's programs, determined or not, and the credal
-/// hypergraph of those readings puts the six markets of each day on one coordinate.
+/// What one contract of each market paid.
+fn paid(markets: &[Market]) -> BTreeMap<ClaimKey, exact::num::Q> {
+    markets
+        .iter()
+        .map(|m| {
+            (
+                ClaimKey {
+                    registry: "kalshi market".into(),
+                    code: m.ticker.clone(),
+                },
+                reading::quantity::quantity(&m.paid).expect("paid"),
+            )
+        })
+        .collect()
+}
+
+/// Whether every row of a factor pays one contract at most once across its claims, and one row
+/// pays none.
+fn at_most_one_pays(allowed: &Allowed) -> (usize, bool, bool) {
+    let Allowed::Rows(rows) = allowed else {
+        panic!("a factor of rows")
+    };
+    let one = NormativeOutcome::Cash(exact::num::Q::one());
+    let zero = NormativeOutcome::Cash(exact::num::Q::zero());
+    let at_most_one = rows
+        .iter()
+        .all(|r| r.iter().filter(|o| **o == one).count() <= 1 && r.iter().all(|o| *o == one || *o == zero));
+    let none = rows.iter().any(|r| r.iter().all(|o| *o == zero));
+    (rows.len(), at_most_one, none)
+}
+
+/// Every listing is read against its construction's programs, determined or not. A day's four
+/// between-markets read one observation by their texts alone (the same words, the same day, only
+/// the strikes differ), so they share a certified coordinate. The rows their programs allow are
+/// the buckets: one pays or none does. Those programs are induced from the settlements, not
+/// compiled from the text, so the factor stands in `K` with its count. The day's two tails are
+/// worded differently, so only the issuer's settled history joins them to the buckets: in all 68
+/// settled days every pair of a day's markets stated one value, 1,020 pairs, so that unification
+/// is credal too and carries those counts. Every factor admits the row the day's determinations
+/// realized. A series is a parent too, and its days stated different values, so it joins nothing.
 #[test]
-fn every_listing_is_read_against_its_issuers_programs_and_an_events_listings_share_a_coordinate(
+fn every_listing_is_read_and_one_observation_is_shared_only_where_text_or_history_establishes_it(
 ) -> Result<(), String> {
     let markets = markets();
     let v = view(&markets);
@@ -485,23 +523,25 @@ fn every_listing_is_read_against_its_issuers_programs_and_an_events_listings_sha
     assert_eq!((census.without_source, census.without_candidates), (0, 0));
     assert_eq!(census.single + census.competing, 408);
     assert!(listings.iter().all(|l| !l.programs.is_empty() && l.programs.len() == l.alternatives.len()));
+    let counts = observation_counts(&v.cases, &v.texts)?;
+    let event = counts
+        .get(&("kalshi series KXHIGHNY".to_owned(), "kalshi event".to_owned()))
+        .ok_or("the events' counts")?;
+    assert_eq!((event.pairs, event.disagreements), (1020, 0));
     // The reader's weights come from the model; here every candidate weighs alike.
     let weights: Vec<Vec<f32>> = listings.iter().map(|l| vec![1.0; l.programs.len()]).collect();
-    let graph = relation(&listings, &weights, "uniform")?;
+    let graph = relation(&listings, &weights, "uniform", &counts)?;
     let lowered = graph.lower_joint_relation(&[], &Bindings::new())?;
-    assert_eq!(lowered.readings.len(), 408);
-    let (mut collapsed, mut competing) = (0, 0);
-    for r in &lowered.readings {
-        match r {
-            LoweredReading::Collapsed { .. } => collapsed += 1,
-            LoweredReading::Competing { witness, .. } => {
-                assert!(witness.left != witness.right);
-                competing += 1;
-            }
+    assert_eq!(lowered.claims.len(), 408);
+    let mut competing = 0;
+    for c in &lowered.claims {
+        if let LoweredReading::Competing { witness, .. } = &c.reading {
+            assert!(witness.left != witness.right);
+            competing += 1;
         }
     }
-    assert_eq!(collapsed + competing, 408);
-    // 68 days, six markets each: 68 shared coordinates of six listings.
+    eprintln!("competing readings: {competing}; unlowered {:?}", lowered.unlowered);
+    // 68 days, four buckets each, on one certified coordinate by their texts.
     let mut sizes: Vec<usize> = lowered
         .coordinate_classes
         .values()
@@ -510,18 +550,92 @@ fn every_listing_is_read_against_its_issuers_programs_and_an_events_listings_sha
         .collect();
     sizes.sort_unstable();
     assert_eq!(sizes.len(), 68, "{sizes:?}");
-    assert!(sizes.iter().all(|&n| n == 6), "{sizes:?}");
+    assert!(sizes.iter().all(|&n| n == 4), "{sizes:?}");
+    // Their programs are induced from the days' settlements, not compiled from the text, so every
+    // factor over them stands in `K`, never in `Γ`, with how many settlements its programs reproduce.
+    assert!(lowered.factors.is_empty());
+    let (buckets, events): (Vec<_>, Vec<_>) = lowered
+        .credal_factors
+        .iter()
+        .partition(|f| f.observation.is_some());
+    assert_eq!(buckets.len(), 68);
+    for f in &buckets {
+        assert_eq!(f.claims.len(), 4);
+        assert!(f.authorities.iter().any(|a| matches!(a, WallAuthority::Compiled { .. })));
+        assert!(f.authorities.iter().any(|a| matches!(a, WallAuthority::Inferred { .. })));
+        // Four buckets and the gaps between them: each bucket alone, or none.
+        assert_eq!(at_most_one_pays(&f.allowed), (5, true, true));
+    }
+    // The tails join the buckets only through the settled history: 1,020 settled pairs, none
+    // apart. A tail that never paid in any settled day has a program that reads no observation,
+    // so it is left out by name rather than stated as never paying.
+    assert_eq!(events.len(), 68);
+    for f in &events {
+        assert!(f
+            .authorities
+            .iter()
+            .any(|a| matches!(a, WallAuthority::Inferred { pairs: 1020, disagreements: 0, .. })));
+        assert!(f.claims.len() == 5 || f.claims.len() == 6, "{}", f.claims.len());
+        let (_, at_most_one, none) = at_most_one_pays(&f.allowed);
+        assert!(at_most_one && none);
+    }
+    if let Some(f) = events.first() {
+        let Allowed::Rows(rows) = &f.allowed else { panic!("rows") };
+        let names: Vec<&str> = f.claims.iter().map(|c| c.code.as_str()).collect();
+        eprintln!("credal factor over {names:?}: {} rows", rows.len());
+    }
+    assert!(lowered
+        .unlowered
+        .iter()
+        .all(|(_, why)| *why == reading::semantic::egraph::Unlowered::OneOutcome));
+    // Every factor admits what its claims' determinations realized (D4).
+    let realized = paid(&markets);
+    let held = check_factors(&lowered.credal_factors, &realized);
+    assert_eq!((held.checked, held.violations.len()), (136, 0));
     // The same readings presented in another order are the same hypergraph.
     let reversed: Vec<_> = listings.iter().rev().cloned().collect();
     let reversed_weights: Vec<_> = weights.iter().rev().cloned().collect();
     assert_eq!(
-        relation(&reversed, &reversed_weights, "uniform")?.canonical_digest()?,
+        relation(&reversed, &reversed_weights, "uniform", &counts)?.canonical_digest()?,
         graph.canonical_digest()?
     );
     // Adversarial: a weight vector of the wrong length is refused.
     let mut short = weights.clone();
     short[0].push(1.0);
-    assert!(relation(&listings, &short, "uniform").is_err());
+    assert!(relation(&listings, &short, "uniform", &counts).is_err());
+
+    // Adversarial: a day whose bucket paid where another of its buckets did is a row no factor
+    // admits.
+    let mut wrong = realized.clone();
+    let bucket = &buckets[0].claims;
+    for c in bucket.iter().take(2) {
+        wrong.insert(c.clone(), exact::num::Q::one());
+    }
+    let bucket_factor: Vec<_> = lowered.credal_factors.iter().filter(|f| f.claims == *bucket).cloned().collect();
+    assert_eq!(check_factors(&bucket_factor, &wrong).violations.len(), 1);
+
+    // Adversarial: every market also declared under its series. The series' days stated
+    // different values, so the series joins nothing, and every class and factor stands as it was.
+    let mut series = v;
+    for t in series.texts.values_mut() {
+        t.parents.push(name("kalshi series", "KXHIGHNY"));
+    }
+    let counts = observation_counts(&series.cases, &series.texts)?;
+    let kind = counts
+        .get(&("kalshi series KXHIGHNY".to_owned(), "kalshi series".to_owned()))
+        .ok_or("the series' counts")?;
+    assert!(kind.disagreements > 0);
+    let (listings, _) = candidates(
+        &series.texts,
+        &series.bodies,
+        &series.sites,
+        &series.governing(),
+        &taught.constructions,
+    )?;
+    let lowered = relation(&listings, &weights, "uniform", &counts)?.lower_joint_relation(&[], &Bindings::new())?;
+    assert_eq!(lowered.credal_factors.len(), 136);
+    assert!(lowered.credal_factors.iter().all(|f| f.claims.len() <= 6));
+    assert!(lowered.coordinate_classes.values().all(|m| m.len() <= 4));
     Ok(())
 }
 
@@ -554,8 +668,8 @@ fn the_reader_weighs_a_listings_candidate_programs() -> Result<(), String> {
     let total: f32 = probs.iter().sum();
     assert!((total - 1.0).abs() < 1e-4, "{probs:?}");
     // And they enter the hypergraph exactly.
-    let graph = relation(std::slice::from_ref(l), &[probs], "checkpoint")?;
-    assert_eq!(graph.lower_joint_relation(&[], &Bindings::new())?.readings.len(), 1);
+    let graph = relation(std::slice::from_ref(l), &[probs], "checkpoint", &BTreeMap::new())?;
+    assert_eq!(graph.lower_joint_relation(&[], &Bindings::new())?.claims.len(), 1);
     Ok(())
 }
 

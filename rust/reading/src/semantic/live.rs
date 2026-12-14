@@ -1,0 +1,1178 @@
+//! System One on the tape: the fold the decider calls once per receipt (`ACCEPTANCE.md` D2–D4).
+//! It reads every listing from what its venue declares and the governing texts its declaration
+//! carries, compiles each construction's payout program from the determinations the tape
+//! records, and states all of it in the [`CredalEGraph`] as clause deltas. The graph at a cut is
+//! a function of the tape up to that cut, so replay rebuilds it exactly.
+//!
+//! - A listing's **family** is its issuer (the source constituting it) and the categorical terms
+//!   it declares (each parameter whose value is a named quantity or a flag, by name and value).
+//!   A declared number is a **coordinate** of the family once two of its listings declare it
+//!   differently: a strike is, a notional value every listing shares is not, and a number the
+//!   text happens to write that equals a constant (a "1" in "Dec 1") is no coordinate. A
+//!   listing's **construction** is its family and which of the family's coordinates its governing
+//!   text writes as a numeral. Its listings differ in those numbers and in nothing their
+//!   declarations tell apart.
+//! - A construction's **programs** are the version space its determinations leave
+//!   ([`VersionSpace`]). Each determination is a trial: its history is the value the venue states
+//!   the determination rests on, each declared number the construction's texts write, and their
+//!   differences; its award is what one contract paid. A construction no determination has
+//!   reached has no program, and a listing of it is counted as such, never read as another's.
+//!   Every listing of one construction pays by the same one of its programs.
+//! - A listing's **governing text** is its declared texts in parameter order, as one layer named
+//!   by its digest; its **observation** is that layer. Listings of one construction, declared
+//!   under the same agreements, whose texts are the same bytes outside the numbers every program
+//!   of their construction reads, read one observation by their texts: certified. Listings under
+//!   one agreement of a kind under which, for their issuer, every pair both determined stated one
+//!   value, read one observation by that history: credal, with its counts. One pair stating two
+//!   values refutes the kind, and its unifications are withdrawn.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::sync::Arc;
+
+use exact::num::{Cmp, Mag, PosMag, Q, Sign};
+use exact::schema::ParamValue;
+use exact::unit::{Denominator, Dimension};
+use sha2::{Digest, Sha256};
+use view::{Event, Listing, PayoutFix, View};
+
+use crate::align::tokens;
+use crate::corpus::Document;
+use crate::formula::synthesis::{Narrowing, Source, Trial, VersionSpace};
+use crate::formula::{Awards, Bindings, Clock, FlowKey, Graph};
+use crate::quantity::quantity;
+use crate::safetensors::hex;
+use crate::semantic::determination::{number_text, port_name, ports, Port};
+use crate::semantic::egraph::{
+    ClaimKey, ClauseId, CoordSpan, CredalAlternative, CredalEGraph, HyperEdge, HyperEdgeKind,
+    LoweredJointRelation, Stratum, WallAuthority,
+};
+use crate::semantic::graph::ByteSpan;
+use crate::source_text::{PassageText, SourceText};
+
+/// An agreement a listing is declared under, by registry and code.
+type Parent = (String, String);
+
+/// What a listing's declaration says that the fold reads.
+#[derive(Clone, PartialEq, Eq)]
+struct Read {
+    claim: ClaimKey,
+    pool: String,
+    /// The categorical terms it declares: (parameter, value), sorted.
+    terms: Vec<(String, String)>,
+    /// The agreements it is declared under, sorted.
+    parents: Vec<Parent>,
+    /// Its governing text: its declared texts in parameter order, as one layer.
+    text: String,
+    /// Every number it declares, by parameter.
+    scalars: Vec<(String, Q)>,
+    /// Every numeral its governing text writes, and where.
+    numerals: Vec<(Q, Range<usize>)>,
+}
+
+/// A declared number the governing text writes: the parameter, its value, and the first span
+/// that writes it.
+type Written = (String, Q, Range<usize>);
+
+impl Read {
+    fn layer(&self) -> String {
+        digest(self.text.as_bytes())
+    }
+
+    fn family(&self) -> (String, Vec<(String, String)>) {
+        (self.pool.clone(), self.terms.clone())
+    }
+
+    /// The family's coordinates this listing's governing text writes, in parameter order.
+    fn written(&self, coordinates: &BTreeSet<String>) -> Vec<Written> {
+        let mut out: Vec<Written> = Vec::new();
+        for (name, value) in &self.scalars {
+            if !coordinates.contains(name) || out.iter().any(|(n, _, _)| n == name) {
+                continue;
+            }
+            if let Some((_, span)) = self.numerals.iter().find(|(q, _)| q == value) {
+                out.push((name.clone(), value.clone(), span.clone()));
+            }
+        }
+        out
+    }
+
+    fn construction(&self, written: &[Written]) -> String {
+        let terms: Vec<String> = self.terms.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let names: Vec<&str> = written.iter().map(|(k, _, _)| k.as_str()).collect();
+        format!(
+            "{} | {} | writes {}",
+            self.pool,
+            terms.join(", "),
+            names.join(", ")
+        )
+    }
+
+    /// The listing's coordinates: its observation, and the span writing each number.
+    fn coords(&self, written: &[Written]) -> Result<Vec<CoordSpan>, String> {
+        let layer = self.layer();
+        let mut out = vec![CoordSpan::new(
+            layer.clone(),
+            ByteSpan::new(0, self.text.len())?,
+        )?];
+        for (_, _, span) in written {
+            out.push(CoordSpan::new(
+                layer.clone(),
+                ByteSpan::new(span.start, span.end)?,
+            )?);
+        }
+        Ok(out)
+    }
+
+    fn clause(&self) -> Result<ClauseId, String> {
+        ClauseId::new(self.layer(), ByteSpan::new(0, self.text.len())?)
+    }
+}
+
+/// A listing's construction, its agreements and its governing text with every numeral taken out.
+fn skeleton_of(construction: &str, read: &Read) -> String {
+    let mut text = String::new();
+    let mut at = 0;
+    for (_, span) in &read.numerals {
+        if span.start < at {
+            continue;
+        }
+        text.push_str(&read.text[at..span.start]);
+        text.push('\u{0}');
+        at = span.end;
+    }
+    text.push_str(&read.text[at..]);
+    let parents: Vec<String> = read.parents.iter().map(|(r, c)| format!("{r} {c}")).collect();
+    digest(format!("{construction}\u{0}{}\u{0}{text}", parents.join("\u{1}")).as_bytes())
+}
+
+/// Why a listing is not read.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Unread {
+    /// A name or a text that is not UTF-8.
+    NotUtf8,
+    /// The declaration carries no governing text.
+    NoText,
+}
+
+/// Why a determination is not a trial.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Untried {
+    Disputed,
+    /// The payout is not stated in an asset per contract.
+    Unit,
+    /// The venue states no value the determination rests on.
+    Unstated,
+    /// The value it states is a word, not a number.
+    Word,
+}
+
+fn utf8(bytes: &[u8]) -> Result<String, Unread> {
+    match String::from_utf8(bytes.to_vec()) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(Unread::NotUtf8),
+    }
+}
+
+fn scoped(id: &exact::name::Scoped) -> Result<(String, String), Unread> {
+    Ok((utf8(id.registry())?, utf8(id.code())?))
+}
+
+/// Read a listing's declaration.
+fn read(listing: &Listing) -> Result<Read, Unread> {
+    let (registry, code) = scoped(listing.agreement.id())?;
+    let (source_registry, source_code) = scoped(listing.constituting_source.id())?;
+    let mut terms = Vec::new();
+    let mut parents = Vec::new();
+    let mut texts = Vec::new();
+    let mut scalars = Vec::new();
+    for p in &listing.params {
+        let name = utf8(p.quantity.id().code())?;
+        match &p.value {
+            ParamValue::Quantity { quantity } => {
+                let (r, c) = scoped(quantity.id())?;
+                terms.push((name, format!("{r} {c}")));
+            }
+            ParamValue::Flag { value } => terms.push((name, value.to_string())),
+            ParamValue::Agreement { agreement } => parents.push(scoped(agreement.id())?),
+            ParamValue::Inline { text, .. } => texts.push((name, utf8(text.bytes())?)),
+            ParamValue::Scalar { value } => scalars.push((name, value.clone())),
+            ParamValue::Instant { .. }
+            | ParamValue::Asset { .. }
+            | ParamValue::Legs { .. }
+            | ParamValue::Source { .. } => {}
+        }
+    }
+    terms.sort();
+    terms.dedup();
+    parents.sort();
+    parents.dedup();
+    texts.sort();
+    texts.dedup();
+    scalars.sort_by(|a, b| a.0.cmp(&b.0));
+    if texts.is_empty() {
+        return Err(Unread::NoText);
+    }
+    // One layer: each text under its parameter's name, in parameter order.
+    let mut text = String::new();
+    for (name, body) in &texts {
+        text.push_str(name);
+        text.push('\n');
+        text.push_str(body);
+        text.push('\n');
+    }
+    // The numerals the layer writes, in order.
+    let mut numerals: Vec<(Q, Range<usize>)> = Vec::new();
+    for t in tokens(&text) {
+        if !t.numeric {
+            continue;
+        }
+        if let Some(q) = text.get(t.span.clone()).and_then(quantity) {
+            numerals.push((q, t.span));
+        }
+    }
+    Ok(Read {
+        claim: ClaimKey { registry, code },
+        pool: format!("{source_registry} {source_code}"),
+        terms,
+        parents,
+        text,
+        scalars,
+        numerals,
+    })
+}
+
+/// The output port a determination's payout fills: one contract's settlement, in its asset.
+fn payout_key(asset: &exact::name::Asset) -> Result<FlowKey, Unread> {
+    let (r, c) = scoped(asset.id())?;
+    Ok(FlowKey {
+        obligation: "settlement".into(),
+        asset: (r.into_bytes(), c.into_bytes()),
+        observation: Clock::Event("determination".into()),
+        due: Clock::Event("payment".into()),
+    })
+}
+
+/// A determination as a trial of its listing's construction, with the value it rests on.
+fn trial(written: &[Written], fix: &PayoutFix) -> Result<Result<(Trial, String), Untried>, String> {
+    if fix.disputed {
+        return Ok(Err(Untried::Disputed));
+    }
+    let asset = match (fix.unit.numerator(), fix.unit.denominator()) {
+        (
+            Dimension::Asset { asset },
+            Denominator::Of {
+                dimension: Dimension::Count,
+            },
+        ) => asset,
+        (
+            Dimension::Asset { .. }
+            | Dimension::Nanoseconds
+            | Dimension::Ratio
+            | Dimension::Probability
+            | Dimension::Count,
+            Denominator::One | Denominator::Of { .. },
+        ) => return Ok(Err(Untried::Unit)),
+    };
+    let Some(stated) = &fix.stated_underlying else {
+        return Ok(Err(Untried::Unstated));
+    };
+    let Some(value) = &stated.value else {
+        return Ok(Err(Untried::Word));
+    };
+    let mut history = Bindings::new();
+    history.insert(port_name(Port::Stated), value.clone());
+    for (k, (_, number, _)) in written.iter().enumerate() {
+        history.insert(port_name(Port::Slot(k)), number.clone());
+        history.insert(port_name(Port::LessSlot(k)), value.sub(number));
+    }
+    let key = match payout_key(asset) {
+        Ok(k) => k,
+        Err(_) => return Ok(Err(Untried::Unit)),
+    };
+    let awards: Awards = BTreeMap::from([(key, fix.unit.quantity(&fix.value))]);
+    Ok(Ok((Trial { history, awards }, stated.text.clone())))
+}
+
+/// The literals a construction's programs may use: its first determined listing's governing text,
+/// every declared number it writes taken out (those are coordinates of each trial), and every
+/// numeral some other listing of the construction does not also write.
+fn source_of(
+    read: &Read,
+    written: &[Written],
+    literals: Option<&BTreeSet<String>>,
+) -> Result<Source, String> {
+    let document = Document::field(
+        b"listing governing text",
+        read.layer().as_bytes(),
+        Arc::from(read.text.as_bytes()),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let text = SourceText::read(&document).map_err(|e| format!("{e:?}"))?;
+    let mut varying: Vec<PassageText> = Vec::new();
+    for (_, _, span) in written {
+        varying.push(text.cite(1, span.clone()).map_err(|e| format!("{e:?}"))?);
+    }
+    for (q, span) in &read.numerals {
+        if literals.is_some_and(|shared| !shared.contains(&number_text(q))) {
+            varying.push(text.cite(1, span.clone()).map_err(|e| format!("{e:?}"))?);
+        }
+    }
+    Source::read_outside(&[&text], &varying)
+}
+
+/// One construction as its determinations met it.
+struct Construction {
+    space: Option<VersionSpace>,
+    unexplained: Option<String>,
+    members: BTreeSet<ClaimKey>,
+    /// The numerals every listing of it writes: the only literals its programs may use. A
+    /// number that differs from one listing to the next (a date, a strike) is never a literal.
+    literals: Option<BTreeSet<String>>,
+    /// Its determinations, by record, for a rebuild when one is revised.
+    trials: BTreeMap<(Record, ClaimKey), Trial>,
+}
+
+impl Construction {
+    fn programs(&self) -> &[Graph] {
+        match (&self.space, &self.unexplained) {
+            (Some(space), None) => space.graphs(),
+            (Some(_) | None, Some(_)) | (None, None) => &[],
+        }
+    }
+}
+
+/// One listing as the fold holds it.
+struct Listed {
+    read: Read,
+    /// The family's coordinates its text writes.
+    written: Vec<Written>,
+    construction: String,
+    /// Its construction, its agreements and its governing text with every numeral taken out: the
+    /// listings sharing it are the same words, numeral for numeral in the same places.
+    skeleton: String,
+    /// Its determination: the record it came in, its trial, and the stated value's text.
+    determined: Option<(Mag, Trial, String)>,
+}
+
+/// What the fold has read, by why: nothing is dropped silently.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveCensus {
+    pub listings: usize,
+    pub unread: BTreeMap<String, usize>,
+    pub determinations: usize,
+    pub trials: usize,
+    pub untried: BTreeMap<String, usize>,
+    pub revised_determinations: usize,
+    pub constructions: usize,
+    pub explained_constructions: usize,
+    pub unexplained_constructions: BTreeMap<String, usize>,
+    /// Listings read as their construction's programs.
+    pub readings: usize,
+    /// Listings whose construction no determination has reached yet.
+    pub without_program: usize,
+    /// Listings whose construction's determinations no program of the search language explains.
+    pub unexplained: usize,
+    /// Kinds of agreement (per issuer) refuted by a settled pair stating two values.
+    pub refuted_kinds: usize,
+}
+
+/// System One's fold: the hypergraph of every listing's reading, kept current per receipt.
+pub struct SystemOne {
+    version: String,
+    graph: CredalEGraph,
+    listings: BTreeMap<ClaimKey, Listed>,
+    unread: BTreeMap<ClaimKey, Unread>,
+    constructions: BTreeMap<String, Construction>,
+    /// The listings whose governing text is each clause.
+    by_clause: BTreeMap<ClauseId, BTreeSet<ClaimKey>>,
+    /// The listings of each skeleton.
+    skeletons: BTreeMap<String, BTreeSet<ClaimKey>>,
+    /// The listings under each agreement.
+    under: BTreeMap<Parent, BTreeSet<ClaimKey>>,
+    /// The first listing read of each verbatim observation and under each (issuer, agreement).
+    verbatim: BTreeMap<String, ClaimKey>,
+    anchors: BTreeMap<(String, Parent), ClaimKey>,
+    /// For each issuer and kind of agreement: settled pairs under one agreement, and how many
+    /// stated two values.
+    counts: BTreeMap<(String, String), (u64, u64)>,
+    /// The listings of each issuer and kind of agreement, so a kind refuted or newly supported
+    /// restates its unifications.
+    kinds: BTreeMap<(String, String), BTreeSet<ClaimKey>>,
+    untried: BTreeMap<ClaimKey, Untried>,
+    /// Each family: the first value each declared number took, and the numbers its listings
+    /// declare differently, which are its coordinates.
+    families: BTreeMap<(String, Vec<(String, String)>), Family>,
+}
+
+/// What a family's listings declare: each number's first value, and which numbers differ.
+#[derive(Default)]
+struct Family {
+    first: BTreeMap<String, Q>,
+    coordinates: BTreeSet<String>,
+    members: BTreeSet<ClaimKey>,
+}
+
+impl SystemOne {
+    /// A fold whose statements name `version`: the compiler and reader that state them.
+    pub fn new(version: &str) -> Result<Self, String> {
+        if version.is_empty() {
+            return Err("System One stated by no version".into());
+        }
+        Ok(Self {
+            version: version.to_owned(),
+            graph: CredalEGraph::default(),
+            listings: BTreeMap::new(),
+            unread: BTreeMap::new(),
+            constructions: BTreeMap::new(),
+            by_clause: BTreeMap::new(),
+            skeletons: BTreeMap::new(),
+            under: BTreeMap::new(),
+            verbatim: BTreeMap::new(),
+            anchors: BTreeMap::new(),
+            counts: BTreeMap::new(),
+            kinds: BTreeMap::new(),
+            untried: BTreeMap::new(),
+            families: BTreeMap::new(),
+        })
+    }
+
+    pub fn graph(&self) -> &CredalEGraph {
+        &self.graph
+    }
+
+    /// The hypergraph lowered into the exact-core seam.
+    pub fn lowered(&self) -> Result<LoweredJointRelation, String> {
+        self.graph.lower_joint_relation(&[], &Bindings::new())
+    }
+
+    /// Fold one receipt's event, already applied to `view`.
+    pub fn apply(&mut self, view: &View, event: &Event) -> Result<(), String> {
+        if let Event::ListingDeclared { listing, .. } = event {
+            return self.declared(view, listing);
+        }
+        if let Event::AgreementTerms { agreement, .. } = event {
+            let parent = match scoped(agreement.id()) {
+                Ok(p) => p,
+                Err(_) => return Ok(()),
+            };
+            let under: Vec<ClaimKey> = self
+                .under
+                .get(&parent)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            for claim in under {
+                if let Some(agreement) = self.agreement_of(view, &claim) {
+                    self.declared(view, &agreement)?;
+                }
+            }
+            return Ok(());
+        }
+        if let Event::Determination { listing, .. } | Event::SettlementFinalized { listing } = event {
+            return self.determined(view, listing);
+        }
+        Ok(())
+    }
+
+    /// Fold a whole view: every listing and every determination in the order of the records that
+    /// established them, through the same steps a receipt takes.
+    pub fn read_view(&mut self, view: &View) -> Result<(), String> {
+        let mut order: Vec<(Mag, u8, exact::name::Agreement)> = Vec::new();
+        for l in view.resolved_listings() {
+            let Some(first) = l.records.iter().min_by(|a, b| by_mag(a, b)).cloned() else {
+                return Err("a listing the view holds by no record".into());
+            };
+            order.push((first, 0, l.agreement));
+        }
+        for fix in view.payout_fixes().values() {
+            order.push((fix.record.clone(), 1, fix.listing.clone()));
+        }
+        order.sort_by(|a, b| {
+            by_mag(&a.0, &b.0)
+                .then(a.1.cmp(&b.1))
+                .then_with(|| a.2.id().registry().cmp(b.2.id().registry()))
+                .then_with(|| a.2.id().code().cmp(b.2.id().code()))
+        });
+        for (_, kind, agreement) in order {
+            if kind == 0 {
+                self.declared(view, &agreement)?;
+            } else {
+                self.determined(view, &agreement)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn agreement_of(&self, view: &View, claim: &ClaimKey) -> Option<exact::name::Agreement> {
+        let agreement = exact::name::Agreement::of(exact::name::Scoped::of(
+            claim.registry.as_bytes(),
+            claim.code.as_bytes(),
+        ));
+        view.listing(&agreement).map(|l| l.agreement)
+    }
+
+    /// A listing declared, amended or withdrawn: read it again and restate what changed. A number
+    /// its family's listings now declare differently becomes a coordinate of the family, and every
+    /// listing of it is read again under its new construction.
+    fn declared(&mut self, view: &View, agreement: &exact::name::Agreement) -> Result<(), String> {
+        let claim = match scoped(agreement.id()) {
+            Ok((registry, code)) => ClaimKey { registry, code },
+            Err(why) => {
+                return Err(format!("a listing whose name is not UTF-8: {why:?}"));
+            }
+        };
+        let fresh = match view.listing(agreement) {
+            Some(listing) => match read(&listing) {
+                Ok(r) => Some(r),
+                Err(why) => {
+                    self.unread.insert(claim.clone(), why);
+                    None
+                }
+            },
+            None => None,
+        };
+        // The family learns what this listing declares.
+        let mut newly: Vec<ClaimKey> = Vec::new();
+        if let Some(read) = &fresh {
+            let family = self.families.entry(read.family()).or_default();
+            family.members.insert(claim.clone());
+            let mut grew = false;
+            for (name, value) in &read.scalars {
+                match family.first.get(name) {
+                    None => {
+                        family.first.insert(name.clone(), value.clone());
+                    }
+                    Some(first) => {
+                        if first != value && family.coordinates.insert(name.clone()) {
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if grew {
+                newly = family.members.iter().filter(|m| **m != claim).cloned().collect();
+            }
+        }
+        let fresh = match fresh {
+            Some(read) => {
+                let coordinates = match self.families.get(&read.family()) {
+                    Some(f) => f.coordinates.clone(),
+                    None => BTreeSet::new(),
+                };
+                let written = read.written(&coordinates);
+                Some((read, written))
+            }
+            None => None,
+        };
+        let old = self
+            .listings
+            .get(&claim)
+            .map(|l| (l.read.clone(), l.written.clone()));
+        if old != fresh {
+            self.restate_listing(view, agreement, &claim, fresh)?;
+        }
+        // Every other listing of a family that gained a coordinate, read again.
+        for member in newly {
+            let Some(agreement) = self.agreement_of(view, &member) else {
+                continue;
+            };
+            self.declared(view, &agreement)?;
+        }
+        Ok(())
+    }
+
+    /// Replace what the fold holds of one listing with `fresh` (or withdraw it), and restate it.
+    fn restate_listing(
+        &mut self,
+        view: &View,
+        agreement: &exact::name::Agreement,
+        claim: &ClaimKey,
+        fresh: Option<(Read, Vec<Written>)>,
+    ) -> Result<(), String> {
+        let mut touched: BTreeSet<ClauseId> = BTreeSet::new();
+        let mut rebuild: BTreeSet<String> = BTreeSet::new();
+        if let Some(previous) = self.listings.remove(claim) {
+            let clause = previous.read.clause()?;
+            if let Some(set) = self.by_clause.get_mut(&clause) {
+                set.remove(claim);
+            }
+            touched.insert(clause);
+            if let Some(set) = self.skeletons.get_mut(&previous.skeleton) {
+                set.remove(claim);
+                for m in set.iter() {
+                    if let Some(l) = self.listings.get(m) {
+                        touched.insert(l.read.clause()?);
+                    }
+                }
+            }
+            for p in &previous.read.parents {
+                if let Some(set) = self.under.get_mut(p) {
+                    set.remove(claim);
+                }
+                if let Some(set) = self.kinds.get_mut(&(previous.read.pool.clone(), p.0.clone())) {
+                    set.remove(claim);
+                }
+            }
+            if let Some(c) = self.constructions.get_mut(&previous.construction) {
+                c.members.remove(claim);
+                let before = c.trials.len();
+                c.trials.retain(|(_, k), _| k != claim);
+                if c.members.is_empty() {
+                    self.constructions.remove(&previous.construction);
+                } else if c.trials.len() != before {
+                    rebuild.insert(previous.construction.clone());
+                }
+            }
+        }
+        if let Some((read, written)) = fresh {
+            self.unread.remove(claim);
+            let construction = read.construction(&written);
+            let clause = read.clause()?;
+            self.by_clause.entry(clause.clone()).or_default().insert(claim.clone());
+            touched.insert(clause);
+            for p in &read.parents {
+                self.under.entry(p.clone()).or_default().insert(claim.clone());
+                self.kinds
+                    .entry((read.pool.clone(), p.0.clone()))
+                    .or_default()
+                    .insert(claim.clone());
+                self.anchors
+                    .entry((read.pool.clone(), p.clone()))
+                    .or_insert_with(|| claim.clone());
+            }
+            self.constructions
+                .entry(construction.clone())
+                .or_insert_with(|| Construction {
+                    space: None,
+                    unexplained: None,
+                    members: BTreeSet::new(),
+                    literals: None,
+                    trials: BTreeMap::new(),
+                });
+            let numerals: BTreeSet<String> =
+                read.numerals.iter().map(|(q, _)| number_text(q)).collect();
+            let c = self
+                .constructions
+                .get_mut(&construction)
+                .ok_or("a construction just made")?;
+            c.members.insert(claim.clone());
+            let shared = match &c.literals {
+                Some(prev) => prev.intersection(&numerals).cloned().collect(),
+                None => numerals,
+            };
+            if c.literals.as_ref() != Some(&shared) {
+                if c.space.is_some() {
+                    rebuild.insert(construction.clone());
+                }
+                c.literals = Some(shared);
+            }
+            let skeleton = skeleton_of(&construction, &read);
+            let group = self.skeletons.entry(skeleton.clone()).or_default();
+            group.insert(claim.clone());
+            let group: Vec<ClaimKey> = group.iter().cloned().collect();
+            for m in &group {
+                if let Some(l) = self.listings.get(m) {
+                    touched.insert(l.read.clause()?);
+                }
+            }
+            self.listings.insert(
+                claim.clone(),
+                Listed {
+                    read,
+                    written,
+                    construction,
+                    skeleton,
+                    determined: None,
+                },
+            );
+            // A determination already folded for it is tried again under what it now declares.
+            if view.payout_fix(agreement).is_some() {
+                self.untried.remove(claim);
+                return self.determined_then(view, agreement, touched, rebuild);
+            }
+        }
+        for c in rebuild {
+            touched.extend(self.rebuild(&c)?);
+        }
+        self.restate(&touched)
+    }
+
+    fn determined(&mut self, view: &View, agreement: &exact::name::Agreement) -> Result<(), String> {
+        let claim = match scoped(agreement.id()) {
+            Ok((registry, code)) => ClaimKey { registry, code },
+            Err(why) => return Err(format!("a listing whose name is not UTF-8: {why:?}")),
+        };
+        if !self.listings.contains_key(&claim) {
+            // Declared before this fold began, or never: read what the view holds now.
+            if view.listing(agreement).is_some() && !self.unread.contains_key(&claim) {
+                return self.declared(view, agreement);
+            }
+            return Ok(());
+        }
+        self.determined_then(view, agreement, BTreeSet::new(), BTreeSet::new())
+    }
+
+    /// Fold a listing's determination into its construction and its agreements' counts, then
+    /// restate every clause that changed.
+    fn determined_then(
+        &mut self,
+        view: &View,
+        agreement: &exact::name::Agreement,
+        mut touched: BTreeSet<ClauseId>,
+        mut rebuild: BTreeSet<String>,
+    ) -> Result<(), String> {
+        let claim = match scoped(agreement.id()) {
+            Ok((registry, code)) => ClaimKey { registry, code },
+            Err(why) => return Err(format!("a listing whose name is not UTF-8: {why:?}")),
+        };
+        let Some(fix) = view.payout_fix(agreement) else {
+            for c in rebuild {
+                touched.extend(self.rebuild(&c)?);
+            }
+            return self.restate(&touched);
+        };
+        let listed = self.listings.get(&claim).ok_or("a determined listing not read")?;
+        let made = trial(&listed.written, fix)?;
+        let construction = listed.construction.clone();
+        let read = listed.read.clone();
+        let written = listed.written.clone();
+        let previous = listed.determined.clone();
+        let (new_trial, stated) = match made {
+            Ok(t) => t,
+            Err(why) => {
+                self.untried.insert(claim.clone(), why);
+                if previous.is_some() {
+                    if let Some(l) = self.listings.get_mut(&claim) {
+                        l.determined = None;
+                    }
+                    if let Some(c) = self.constructions.get_mut(&construction) {
+                        c.trials.retain(|(_, k), _| *k != claim);
+                    }
+                    rebuild.insert(construction);
+                }
+                for c in rebuild {
+                    touched.extend(self.rebuild(&c)?);
+                }
+                return self.restate(&touched);
+            }
+        };
+        self.untried.remove(&claim);
+        if let Some((_, old, old_stated)) = &previous {
+            if *old == new_trial && *old_stated == stated {
+                for c in rebuild {
+                    touched.extend(self.rebuild(&c)?);
+                }
+                return self.restate(&touched);
+            }
+        }
+        if let Some(l) = self.listings.get_mut(&claim) {
+            l.determined = Some((fix.record.clone(), new_trial.clone(), stated.clone()));
+        }
+        let c = self
+            .constructions
+            .get_mut(&construction)
+            .ok_or("a listing's construction not held")?;
+        c.trials.retain(|(_, k), _| *k != claim);
+        c.trials
+            .insert((Record(fix.record.clone()), claim.clone()), new_trial.clone());
+        if previous.is_some() || rebuild.contains(&construction) {
+            rebuild.insert(construction.clone());
+        } else {
+            let before: Vec<Graph> = c.programs().to_vec();
+            match &mut c.space {
+                Some(space) => {
+                    if c.unexplained.is_none() {
+                        if let Narrowing::Unexplained(why) = space.observe(new_trial)? {
+                            c.unexplained = Some(why);
+                        }
+                    }
+                }
+                None => {
+                    let keys: Vec<FlowKey> = new_trial.awards.keys().cloned().collect();
+                    match source_of(&read, &written, c.literals.as_ref()) {
+                        Ok(source) => {
+                            let mut space = VersionSpace::new(source, keys)?;
+                            if let Narrowing::Unexplained(why) = space.observe(new_trial)? {
+                                c.unexplained = Some(why);
+                            }
+                            c.space = Some(space);
+                        }
+                        Err(why) => c.unexplained = Some(format!("source: {why}")),
+                    }
+                }
+            }
+            if c.programs() != before.as_slice() {
+                for member in c.members.clone() {
+                    if let Some(l) = self.listings.get(&member) {
+                        touched.insert(l.read.clause()?);
+                    }
+                }
+            }
+        }
+        for c in rebuild {
+            touched.extend(self.rebuild(&c)?);
+        }
+        // Every agreement it is under: its stated value against each sibling's already settled.
+        for p in &read.parents {
+            let kind = (read.pool.clone(), p.0.clone());
+            let siblings: Vec<String> = self
+                .under
+                .get(p)
+                .into_iter()
+                .flatten()
+                .filter(|s| **s != claim)
+                .filter_map(|s| self.listings.get(s))
+                .filter(|l| l.read.pool == read.pool)
+                .filter_map(|l| l.determined.as_ref().map(|(_, _, text)| text.clone()))
+                .collect();
+            if siblings.is_empty() || previous.is_some() {
+                continue;
+            }
+            let entry = self.counts.entry(kind.clone()).or_insert((0, 0));
+            let was = *entry;
+            for s in &siblings {
+                entry.0 += 1;
+                if *s != stated {
+                    entry.1 += 1;
+                }
+            }
+            let now = *entry;
+            let supported = |c: (u64, u64)| c.0 > 0 && c.1 == 0;
+            if supported(was) != supported(now) {
+                // The kind is newly supported or newly refuted: restate every listing of it.
+                for member in self.kinds.get(&kind).cloned().into_iter().flatten() {
+                    if let Some(l) = self.listings.get(&member) {
+                        touched.insert(l.read.clause()?);
+                    }
+                }
+            }
+        }
+        if let Some(l) = self.listings.get(&claim) {
+            touched.insert(l.read.clause()?);
+        }
+        self.restate(&touched)
+    }
+
+    /// Search a construction's programs again from all its determinations, in record order, after
+    /// one was revised or withdrawn; the clauses of its listings to restate.
+    fn rebuild(&mut self, construction: &str) -> Result<BTreeSet<ClauseId>, String> {
+        let mut touched = BTreeSet::new();
+        let Some(c) = self.constructions.get_mut(construction) else {
+            return Ok(touched);
+        };
+        c.space = None;
+        c.unexplained = None;
+        let mut first = true;
+        for ((_, claim), t) in &c.trials {
+            if first {
+                let listed = self
+                    .listings
+                    .get(claim)
+                    .ok_or("a trial of a listing not read")?;
+                let keys: Vec<FlowKey> = t.awards.keys().cloned().collect();
+                match source_of(&listed.read, &listed.written, c.literals.as_ref()) {
+                    Ok(source) => c.space = Some(VersionSpace::new(source, keys)?),
+                    Err(why) => {
+                        c.unexplained = Some(format!("source: {why}"));
+                        break;
+                    }
+                }
+                first = false;
+            }
+            if let Some(space) = &mut c.space {
+                if let Narrowing::Unexplained(why) = space.observe(t.clone())? {
+                    c.unexplained = Some(why);
+                    break;
+                }
+            }
+        }
+        for member in &c.members {
+            if let Some(l) = self.listings.get(member) {
+                touched.insert(l.read.clause()?);
+            }
+        }
+        Ok(touched)
+    }
+
+    /// The numbers any program of a construction reads: its strikes, the payout's parameters.
+    /// Its determinations can leave programs that read different ones (a bucket whose cap is
+    /// always one above its floor is paid by a program of either), so each counts.
+    fn strikes(&self, construction: &str, slots: usize) -> BTreeSet<usize> {
+        let table = ports(slots);
+        let programs = match self.constructions.get(construction) {
+            Some(c) => c.programs(),
+            None => &[],
+        };
+        let mut strikes = BTreeSet::new();
+        for g in programs {
+            for name in g.ports() {
+                match table.get(name) {
+                    Some(Port::Slot(k) | Port::LessSlot(k) | Port::IsSlot(k)) => {
+                        strikes.insert(*k);
+                    }
+                    Some(Port::Stated) | None => {}
+                }
+            }
+        }
+        strikes
+    }
+
+    /// What identifies a listing's observation from its texts alone. Listings of one skeleton are
+    /// the same words with numerals in the same places. A place where every one of them writes
+    /// the same numeral says nothing apart, and neither does a place where each writes one of its
+    /// own strikes. A place whose numeral differs between them otherwise names what is observed
+    /// (a date, a time, a place), and listings writing it differently read different things.
+    fn verbatim_key(&self, listed: &Listed) -> String {
+        let members: Vec<&Listed> = self
+            .skeletons
+            .get(&listed.skeleton)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| self.listings.get(c))
+            .collect();
+        let strike_values = |l: &Listed| -> Vec<Q> {
+            let strikes = self.strikes(&l.construction, l.written.len());
+            l.written
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| strikes.contains(k))
+                .map(|(_, (_, v, _))| v.clone())
+                .collect()
+        };
+        let strikes: Vec<(&Listed, Vec<Q>)> = members.iter().map(|m| (*m, strike_values(m))).collect();
+        let mut observed: Vec<String> = Vec::new();
+        for (i, (mine, _)) in listed.read.numerals.iter().enumerate() {
+            let varies = members
+                .iter()
+                .any(|m| m.read.numerals.get(i).map(|(q, _)| q) != Some(mine));
+            if !varies {
+                continue;
+            }
+            let every_strike = strikes.iter().all(|(m, values)| {
+                m.read
+                    .numerals
+                    .get(i)
+                    .is_some_and(|(q, _)| values.contains(q))
+            });
+            if every_strike {
+                continue;
+            }
+            observed.push(format!("{i}={}", number_text(mine)));
+        }
+        digest(format!("{}\u{0}{}", listed.skeleton, observed.join(" ")).as_bytes())
+    }
+
+    /// State again every listing of each clause: its reading, the numbers its text writes, and
+    /// its unifications.
+    fn restate(&mut self, clauses: &BTreeSet<ClauseId>) -> Result<(), String> {
+        for clause in clauses {
+            let members: Vec<ClaimKey> = self
+                .by_clause
+                .get(clause)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            let mut edges: Vec<HyperEdge> = Vec::new();
+            for claim in members {
+                self.edges_of(&claim, &mut edges)?;
+            }
+            self.graph.apply_clause_delta(clause.clone(), edges)?;
+        }
+        Ok(())
+    }
+
+    fn edges_of(&mut self, claim: &ClaimKey, edges: &mut Vec<HyperEdge>) -> Result<(), String> {
+        let Some(listed) = self.listings.get(claim) else {
+            return Ok(());
+        };
+        let (programs, trials): (Vec<Graph>, u64) = match self.constructions.get(&listed.construction) {
+            Some(c) => (
+                c.programs().to_vec(),
+                u64::try_from(c.trials.len()).map_err(|_| "a trial count")?,
+            ),
+            None => (Vec::new(), 0),
+        };
+        if programs.is_empty() {
+            return Ok(());
+        }
+        let coords = listed.read.coords(&listed.written)?;
+        let n = u64::try_from(programs.len()).map_err(|_| "a program count")?;
+        let weight = Q::from_u64_ratio(
+            Sign::Pos,
+            1,
+            PosMag::from_u64(n).ok_or("a construction with no program")?,
+        );
+        let id = |what: &str| format!("{what} {} {}", claim.registry, claim.code);
+        edges.push(HyperEdge {
+            id: id("reading"),
+            stratum: Stratum::NormativeConsequence,
+            kind: HyperEdgeKind::NormativeReading {
+                claim: claim.clone(),
+                construction: Some(listed.construction.clone()),
+                basis: Some(WallAuthority::Inferred {
+                    reader_version: self.version.clone(),
+                    kind: format!(
+                        "programs induced from the settled determinations of {}",
+                        listed.construction
+                    ),
+                    pairs: trials,
+                    disagreements: 0,
+                }),
+                coords: coords.clone(),
+                alternatives: programs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, program)| CredalAlternative {
+                        label: format!("{} program {i}", self.version),
+                        weight: weight.clone(),
+                        program,
+                    })
+                    .collect(),
+            },
+        });
+        for (k, (_, value, _)) in listed.written.iter().enumerate() {
+            let span = coords.get(k + 1).ok_or("a written number with no span")?;
+            let edge_id = format!("writes {} {} {}", span.layer, span.bytes.start, span.bytes.end);
+            if edges.iter().any(|e| e.id == edge_id) {
+                continue;
+            }
+            edges.push(HyperEdge {
+                id: edge_id,
+                stratum: Stratum::FactualRecord,
+                kind: HyperEdgeKind::FactualObservation {
+                    coord: span.clone(),
+                    value: value.clone(),
+                },
+            });
+        }
+        let observation = coords.first().ok_or("a listing with no observation")?.clone();
+        // By its texts: the first listing read with the same verbatim observation.
+        let key = self.verbatim_key(listed);
+        let anchor = self.verbatim.entry(key).or_insert_with(|| claim.clone()).clone();
+        if anchor != *claim {
+            if let Some(a) = self.listings.get(&anchor) {
+                let left = a.read.coords(&a.written)?.first().ok_or("an anchor with no observation")?.clone();
+                if left != observation {
+                    edges.push(HyperEdge {
+                        id: id("verbatim observation"),
+                        stratum: Stratum::DefinitionalEquality,
+                        kind: HyperEdgeKind::CoordinateUnify {
+                            left,
+                            right: observation.clone(),
+                            authority: WallAuthority::Compiled {
+                                compiler: self.version.clone(),
+                                evidence: vec![a.read.layer(), listed.read.layer()],
+                            },
+                        },
+                    });
+                }
+            }
+        }
+        // By its issuer's settled history: the first listing read under each agreement of a kind
+        // no settled pair has refuted.
+        let listed = self.listings.get(claim).ok_or("a listing just read")?;
+        for p in &listed.read.parents {
+            let Some(&(pairs, disagreements)) = self.counts.get(&(listed.read.pool.clone(), p.0.clone())) else {
+                continue;
+            };
+            if pairs == 0 || disagreements > 0 {
+                continue;
+            }
+            let Some(anchor) = self.anchors.get(&(listed.read.pool.clone(), p.clone())) else {
+                continue;
+            };
+            if anchor == claim {
+                continue;
+            }
+            let Some(a) = self.listings.get(anchor) else {
+                continue;
+            };
+            let left = a.read.coords(&a.written)?.first().ok_or("an anchor with no observation")?.clone();
+            if left == observation {
+                continue;
+            }
+            edges.push(HyperEdge {
+                id: format!("observation under {} {} of {} {}", p.0, p.1, claim.registry, claim.code),
+                stratum: Stratum::NormativeConsequence,
+                kind: HyperEdgeKind::CoordinateUnify {
+                    left,
+                    right: observation.clone(),
+                    authority: WallAuthority::Inferred {
+                        reader_version: self.version.clone(),
+                        kind: format!("listings of {} under one {} read one observation", listed.read.pool, p.0),
+                        pairs,
+                        disagreements,
+                    },
+                },
+            });
+        }
+        Ok(())
+    }
+
+    /// What the fold has read, by why.
+    pub fn census(&self) -> LiveCensus {
+        let mut c = LiveCensus {
+            listings: self.listings.len(),
+            ..LiveCensus::default()
+        };
+        for why in self.unread.values() {
+            *c.unread.entry(format!("{why:?}")).or_default() += 1;
+        }
+        for why in self.untried.values() {
+            *c.untried.entry(format!("{why:?}")).or_default() += 1;
+        }
+        c.determinations = self.untried.len();
+        for k in self.constructions.values() {
+            c.constructions += 1;
+            c.trials += k.trials.len();
+            c.determinations += k.trials.len();
+            match (&k.space, &k.unexplained) {
+                (Some(_), None) => {
+                    c.explained_constructions += 1;
+                    c.readings += k.members.len();
+                }
+                (Some(_) | None, Some(why)) => {
+                    *c.unexplained_constructions.entry(why.clone()).or_default() += 1;
+                    c.unexplained += k.members.len();
+                }
+                (None, None) => c.without_program += k.members.len(),
+            }
+        }
+        c.refuted_kinds = self.counts.values().filter(|(_, d)| *d > 0).count();
+        c
+    }
+}
+
+/// The SHA-256 of these bytes, as lowercase hex.
+fn digest(bytes: &[u8]) -> String {
+    let d: [u8; 32] = Sha256::digest(bytes).into();
+    hex(&d)
+}
+
+/// A record's place on the tape, ordered as the tape orders it.
+#[derive(Clone, PartialEq, Eq)]
+struct Record(Mag);
+
+impl Ord for Record {
+    fn cmp(&self, other: &Self) -> Ordering {
+        by_mag(&self.0, &other.0)
+    }
+}
+
+impl PartialOrd for Record {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn by_mag(a: &Mag, b: &Mag) -> Ordering {
+    match a.compare(b) {
+        Cmp::Less => Ordering::Less,
+        Cmp::Equal => Ordering::Equal,
+        Cmp::Greater => Ordering::Greater,
+    }
+}

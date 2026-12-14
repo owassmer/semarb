@@ -24,24 +24,25 @@ tables (`authority.jsonl`, `formula.jsonl`, `indicators.jsonl`, `combination-*.j
 `comparables.json`, `contingencies.jsonl`, `extent.jsonl`, `observations.jsonl`,
 `revisions.jsonl`) have been permanently retired and deleted.
 
-## Training & Prospective Evaluation
+## Reading, census and evaluation
 
-`reading::semantic::{shard, graph, execution, intervention, model, train}` and `train_semantic`
-run natively on CPU (`--device flex`) or CUDA GPU (`--features cuda --device cuda:0`):
+The reader trains in the one step that trains everything (`ACCEPTANCE.md` E1): Z*'s joint step
+takes System One's supervision beside its own. No trainer here updates weights.
+
+System One's fold, `reading::semantic::live::SystemOne`, reads every listing from its declaration
+and governing text as the tape delivers it, compiles each construction's programs from the
+determinations the tape records, and states the relation in the credal hypergraph once per
+receipt. `desk/examples/system_one_census` folds a whole recorded tape through it and holds every
+joint factor to the tape's own determinations:
 
 ```bash
-cargo run --release --features cuda -p reading --bin train_semantic -- \
-  train \
-  --shard /data/corpus/operating_20261213T0105Z \
-  --reader /data/checkpoint \
-  --epochs 3 \
-  --batch-choices 4 \
-  --backbone-lr 0.00002 \
-  --head-lr 0.0002 \
-  --weight-decay 0.01 \
-  --holdout-bps 2000 \
-  --seed split-v1 \
-  --device cuda:0 \
-  --checkpoint /data/system-one/run1.pack \
-  --report /data/system-one/run1.json
+cargo run --release -p desk --example system_one_census -- /data/tapes/ashburn_20261211T203628Z
+```
+
+`system_one` reads a corpus shard: `census` (every construction's programs, every listing read,
+every factor held to its claims' determinations; no model), `read` (the same with the reader's
+weights), and `eval` (the reader's scores on the prospective window and held-out families):
+
+```bash
+cargo run --release -p reading --bin system_one -- census --shard /data/corpus/operating_20261213T0105Z
 ```

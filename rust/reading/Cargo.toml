@@ -42,7 +42,7 @@ name = "encoder_check"
 required-features = ["encoder"]
 
 [[bin]]
-name = "train_semantic"
+name = "system_one"
 required-features = ["encoder"]
 
 [[example]]

@@ -56,6 +56,39 @@ pub const RELATION: &str = "what one contract of this listing pays at its determ
 /// The value the issuer states a determination rests on, named for the reader.
 const STATED: &str = "the value the issuer states the determination rests on";
 
+/// What one coordinate of a listing's history is: the value the issuer states its determination
+/// rests on, what slot `k` writes, the stated value less what slot `k` writes, or whether the
+/// stated value is the word slot `k` writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Port {
+    Stated,
+    Slot(usize),
+    LessSlot(usize),
+    IsSlot(usize),
+}
+
+/// The name a program reads a coordinate of a listing's history by.
+pub fn port_name(port: Port) -> String {
+    match port {
+        Port::Stated => "underlying".to_owned(),
+        Port::Slot(k) => format!("slot{k}"),
+        Port::LessSlot(k) => format!("underlying-slot{k}"),
+        Port::IsSlot(k) => format!("underlying=slot{k}"),
+    }
+}
+
+/// Every coordinate of the history of a listing whose texts fill `slots` slots, by its name.
+pub fn ports(slots: usize) -> BTreeMap<String, Port> {
+    let mut out = BTreeMap::new();
+    out.insert(port_name(Port::Stated), Port::Stated);
+    for k in 0..slots {
+        for port in [Port::Slot(k), Port::LessSlot(k), Port::IsSlot(k)] {
+            out.insert(port_name(port), port);
+        }
+    }
+    out
+}
+
 /// What the determinations of a view taught, and every case that could not teach, by why.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeterminationCensus {
@@ -104,6 +137,9 @@ pub struct DeterminationCensus {
 #[derive(Clone)]
 pub struct ConstructionPrograms {
     pub construction: String,
+    /// The shape its listings' texts share: their parameters, each page's templates and slot
+    /// kinds. A listing of this shape is read as this construction's programs.
+    pub shape: String,
     /// The issuer sources whose constructions read each other's listings ([`pool_of_sources`]).
     pub pool: String,
     pub cases: usize,
@@ -211,6 +247,7 @@ impl Layout<'_> {
 struct Prepared<'a> {
     case: &'a CaseRecord,
     construction: String,
+    shape: String,
     layout: Layout<'a>,
     trial: Trial,
     /// When everything the case's lesson reads had become usable.
@@ -390,22 +427,22 @@ fn program_target(
 fn leaves_of(layout: &Layout<'_>) -> Result<BTreeMap<String, BindingTarget>, String> {
     let mut leaves = BTreeMap::new();
     let stated = BindingTarget::Descriptor(STATED.into());
-    leaves.insert("underlying".to_owned(), stated.clone());
+    leaves.insert(port_name(Port::Stated), stated.clone());
     for (k, placed) in layout.sites.iter().enumerate() {
         let span = BindingTarget::Span {
             layer: placed.site.layer.clone(),
             bytes: ByteSpan::new(placed.site.bytes.start, placed.site.bytes.end)?,
         };
-        leaves.insert(format!("slot{k}"), span.clone());
+        leaves.insert(port_name(Port::Slot(k)), span.clone());
         leaves.insert(
-            format!("underlying-slot{k}"),
+            port_name(Port::LessSlot(k)),
             composed(
                 "difference",
                 vec![("minuend", stated.clone()), ("subtrahend", span.clone())],
             ),
         );
         leaves.insert(
-            format!("underlying=slot{k}"),
+            port_name(Port::IsSlot(k)),
             composed("equals", vec![("left", stated.clone()), ("right", span)]),
         );
     }
@@ -597,16 +634,16 @@ fn prepare<'a>(
     let sites = &layout.sites;
     let mut history = Bindings::new();
     if let Some(u) = &stated_number {
-        history.insert("underlying".into(), u.clone());
+        history.insert(port_name(Port::Stated), u.clone());
     }
     for (k, placed) in sites.iter().enumerate() {
         match (&placed.numeric, &stated_number) {
             (Some(v), Some(u)) => {
-                history.insert(format!("slot{k}"), v.clone());
-                history.insert(format!("underlying-slot{k}"), u.sub(v));
+                history.insert(port_name(Port::Slot(k)), v.clone());
+                history.insert(port_name(Port::LessSlot(k)), u.sub(v));
             }
             (Some(v), None) => {
-                history.insert(format!("slot{k}"), v.clone());
+                history.insert(port_name(Port::Slot(k)), v.clone());
             }
             (None, Some(_) | None) => {
                 let same = if *stated_text == placed.site.quote {
@@ -614,7 +651,7 @@ fn prepare<'a>(
                 } else {
                     Q::zero()
                 };
-                history.insert(format!("underlying=slot{k}"), same);
+                history.insert(port_name(Port::IsSlot(k)), same);
             }
         }
     }
@@ -629,6 +666,7 @@ fn prepare<'a>(
     Ok(Prepared {
         case,
         construction,
+        shape: shape.join("|"),
         layout,
         trial: Trial { history, awards },
         usable_cut_ns,
@@ -663,6 +701,7 @@ struct Construction {
     space: Option<VersionSpace>,
     source_error: Option<String>,
     pool: String,
+    shape: String,
     cases: usize,
 }
 
@@ -785,12 +824,14 @@ pub fn lessons(
                     )?),
                     source_error: None,
                     pool: pool.clone(),
+                    shape: member.shape.clone(),
                     cases: 0,
                 },
                 Err(why) => Construction {
                     space: None,
                     source_error: Some(format!("source: {why}")),
                     pool: pool.clone(),
+                    shape: member.shape.clone(),
                     cases: 0,
                 },
             };
@@ -866,6 +907,7 @@ pub fn lessons(
                     }),
                 }
             }
+            // classified(wire_fact): a choice is between two alternatives at least
             if candidates.len() < 2 {
                 census.indistinct += 1;
             } else {
@@ -906,6 +948,7 @@ pub fn lessons(
                 .flat_map(|s| s.graphs().iter())
                 .collect();
             let (candidates, admitted) = candidates_for(&pooled, member, bodies, &mut census)?;
+            // classified(wire_fact): a choice is between two alternatives at least
             if candidates.len() >= 2
                 && admitted.iter().any(|&a| a)
                 && admitted.iter().any(|&a| !a)
@@ -957,6 +1000,7 @@ pub fn lessons(
         }
         compiled.push(ConstructionPrograms {
             construction,
+            shape: c.shape,
             pool: c.pool,
             cases: c.cases,
             programs,
