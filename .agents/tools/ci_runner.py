@@ -51,6 +51,9 @@ VENV_BIN = CI_ROOT / "venv" / "bin"
 RUNNER_LOCK = CI_ROOT / "runner.lock"
 RUNNER_PID = CI_ROOT / "runner.pid"
 ACTIVE_JOB = CI_ROOT / "active.json"
+# The runner's own sccache server, apart from the default port (4226) that builds run by hand on
+# gate-1 share: stopping it never interrupts someone else's compile, and theirs never serves CI.
+CI_SCCACHE_PORT = "4227"
 
 
 def utc_now() -> str:
@@ -122,6 +125,7 @@ def base_env(
     env["TMPDIR"] = str(tmp_dir)
     env["SEMARB_PRIVATE_EVIDENCE"] = str(Path.home() / "private-evidence")
     env["SEMARB_LEAN_THREADS"] = str(lean_threads if lean_threads is not None else min(cpus, 16))
+    env["SCCACHE_SERVER_PORT"] = CI_SCCACHE_PORT
     if FAST_ROOT.is_dir():
         receipt_dir = FAST_ROOT / "ci-receipts"
         receipt_dir.mkdir(parents=True, exist_ok=True)
@@ -329,6 +333,26 @@ def parse_nextest_log(log_path: Path) -> dict[str, Any]:
         "slowest": slowest,
         "summary": summary_line,
     }
+
+
+def stop_sccache_server(path_env: str) -> None:
+    """Stop the sccache server, so that a job's server never outlives the job.
+
+    xtask's non-incremental builds compile through sccache, whose server is a daemon started by
+    the first compile and kept alive by later ones. It keeps the TMPDIR of the job that started it,
+    which the runner deletes when that job ends, and from then on every compile it serves fails
+    with "Failed to create temp dir" (1587a27d's gate at 00:11Z, on the server 384d7823's gate
+    started). Stopped before a job and after it, each job's compiles get a server in its own tmp.
+    """
+    sccache_bin = shutil.which("sccache", path=path_env)
+    if sccache_bin:
+        subprocess.run(
+            [sccache_bin, "--stop-server"],
+            env={**os.environ, "PATH": path_env, "SCCACHE_SERVER_PORT": CI_SCCACHE_PORT},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
 
 
 TIMING_REPORT_MARKER = "const UNIT_DATA = "
@@ -594,6 +618,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
     path_env = build_tool_path()
     linker_name, rustflags = base_rustflags(WORK_DIR, path_env)
     tmp_dir = SHM_ROOT / f"{sha[:12]}-{os.getpid()}"
+    stop_sccache_server(path_env)
     tmp_dir.mkdir(parents=True, exist_ok=True)
     rust_dir = WORK_DIR / "rust"
     load_start = Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else ""
@@ -946,6 +971,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
         atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
         return verdict
     finally:
+        stop_sccache_server(path_env)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
