@@ -1036,14 +1036,14 @@ structure fees.PriceLevelAccum where
   prev_rounded : num.Q
 
 /-- [exact::conservation::QuotedOccurrence]
-    Source: 'exact/src/conservation.rs', lines 747:0-751:1 -/
+    Source: 'exact/src/conservation.rs', lines 815:0-819:1 -/
 structure conservation.QuotedOccurrence where
   occurrence : conservation.Occurrence
   price_input : Std.Usize
   price : num.Q
 
 /-- [exact::conservation::LiabilityEdge]
-    Source: 'exact/src/conservation.rs', lines 937:0-940:1
+    Source: 'exact/src/conservation.rs', lines 1005:0-1008:1
     Visibility: public -/
 structure conservation.LiabilityEdge where
   pool : Std.Usize
