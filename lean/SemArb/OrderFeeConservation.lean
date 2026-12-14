@@ -170,7 +170,7 @@ def ComputedFeePrefix (term : conservation.CumulativeFeeTerm)
 actual postings appear in native cumulative sums, not as already proven fees. -/
 structure AcceptedPosting (posting : conservation.TermPosting)
     (entries : Slice conservation.OrderFeeOccurrence) (term : conservation.CumulativeFeeTerm)
-    (hquantum : PosQWF term.quantum) (checked : num.Q) : Prop where
+    (hquantum : PosQWF term.quantum) (perPrice : Bool) (checked : num.Q) : Prop where
   nonempty : 0 < entries.val.length
   term_identity : posting.term_id = term.id
   occurrence_identity : posting.occurrence_id = (occurrenceAt entries.val (entries.val.length - 1)).id
@@ -181,7 +181,7 @@ structure AcceptedPosting (posting : conservation.TermPosting)
   checked_value : absQ checked = absQ posting.amount
   evaluated : ∃ (fills : alloc.vec.Vec fees.FillTerm) (out : alloc.vec.Vec num.Q),
     fills.val = entries.val.map conservation.OrderFeeOccurrence.fill ∧
-    fees.eval_cumulative_cap_order_fees term.rate term.rounding term.quantum false
+    fees.eval_cumulative_cap_order_fees term.rate term.rounding term.quantum perPrice
       (alloc.vec.Vec.deref fills) term.full_payout = ok (.Some out) ∧
     ComputedFeePrefix term hquantum fills.val out ∧
     absQ checked = -absQ (out.val.getD (entries.val.length - 1) .Zero)
@@ -190,8 +190,8 @@ structure AcceptedPosting (posting : conservation.TermPosting)
 an account credit by reversing its sign. -/
 theorem accepted_posting_nonpositive (posting : conservation.TermPosting)
     (entries : Slice conservation.OrderFeeOccurrence) (term : conservation.CumulativeFeeTerm)
-    (hquantum : PosQWF term.quantum) (checked : num.Q)
-    (h : AcceptedPosting posting entries term hquantum checked) :
+    (hquantum : PosQWF term.quantum) (perPrice : Bool) (checked : num.Q)
+    (h : AcceptedPosting posting entries term hquantum perPrice checked) :
     absQ posting.amount ≤ 0 := by
   obtain ⟨fills, out, hfills, _, hfees, hchecked⟩ := h.evaluated
   have hlen : out.val.length = entries.val.length := by
@@ -210,8 +210,8 @@ theorem accepted_posting_nonpositive (posting : conservation.TermPosting)
 /-- The amount reaching cash uses the declared fee quantum, including its debit sign. -/
 theorem accepted_posting_quantized (posting : conservation.TermPosting)
     (entries : Slice conservation.OrderFeeOccurrence) (term : conservation.CumulativeFeeTerm)
-    (hquantum : PosQWF term.quantum) (checked : num.Q)
-    (h : AcceptedPosting posting entries term hquantum checked) :
+    (hquantum : PosQWF term.quantum) (perPrice : Bool) (checked : num.Q)
+    (h : AcceptedPosting posting entries term hquantum perPrice checked) :
     ∃ k : ℤ, absQ posting.amount = (k : ℚ) * absPosQ term.quantum := by
   obtain ⟨fills, out, hfills, _, hfees, hchecked⟩ := h.evaluated
   have hlen : out.val.length = entries.val.length := by
@@ -231,8 +231,8 @@ theorem accepted_posting_quantized (posting : conservation.TermPosting)
 
 def PostingSpec (posting : conservation.TermPosting)
     (entries : Slice conservation.OrderFeeOccurrence) (term : conservation.CumulativeFeeTerm)
-    (hquantum : PosQWF term.quantum) : certificate.Verdict num.Q → Prop
-  | .Established checked => AcceptedPosting posting entries term hquantum checked
+    (hquantum : PosQWF term.quantum) (perPrice : Bool) : certificate.Verdict num.Q → Prop
+  | .Established checked => AcceptedPosting posting entries term hquantum perPrice checked
   | .Rejected _ | .Refuted _ _ _ => True
 
 /-- Capacity assumptions concern finite machine representations only. No identity,
@@ -444,7 +444,7 @@ theorem check_cumulative_fee_posting_spec (posting : conservation.TermPosting)
     (hrate : QWF term.rate) (hquantum : PosQWF term.quantum)
     (hfull : QWF term.full_payout) (hresources : Resources posting entries term B) :
     conservation.check_cumulative_fee_posting posting entries term
-      ⦃ result => PostingSpec posting entries term hquantum result ⦄ := by
+      ⦃ result => PostingSpec posting entries term hquantum false result ⦄ := by
   obtain ⟨hlen, hposted_limbs, hrate_limbs, hquantum_limbs, hfull_limbs,
     hprefix_limbs, hcap⟩ := hresources
   obtain ⟨hbasecap, _, hfeecap⟩ := native_arithmetic_capacity
@@ -569,6 +569,143 @@ theorem check_cumulative_fee_posting_spec (posting : conservation.TermPosting)
       · simp [hpid, PostingSpec]
   · simp [htid, PostingSpec]
 
+/-- The same refinement of the checker for a declaration that states the venue's per-price
+accumulation (`check_cumulative_fee_posting_per_price`): every step is the literal check's, with
+the evaluator run in its per-price mode. All financial and identity
+facts in `AcceptedPosting` are conclusions of the actual checks. Its premises are
+canonical rational representations and input-only machine capacity bounds. -/
+theorem check_cumulative_fee_posting_per_price_spec (posting : conservation.TermPosting)
+    (entries : Slice conservation.OrderFeeOccurrence) (term : conservation.CumulativeFeeTerm)
+    (B : Nat) (hposted : QWF posting.amount)
+    (hprefix_wf : ∀ entry ∈ entries.val, OccurrenceWF entry)
+    (hrate : QWF term.rate) (hquantum : PosQWF term.quantum)
+    (hfull : QWF term.full_payout) (hresources : Resources posting entries term B) :
+    conservation.check_cumulative_fee_posting_per_price posting entries term
+      ⦃ result => PostingSpec posting entries term hquantum true result ⦄ := by
+  obtain ⟨hlen, hposted_limbs, hrate_limbs, hquantum_limbs, hfull_limbs,
+    hprefix_limbs, hcap⟩ := hresources
+  obtain ⟨hbasecap, _, hfeecap⟩ := native_arithmetic_capacity
+    entries.val.length B 0 (by omega) hcap
+  unfold conservation.check_cumulative_fee_posting_per_price
+  by_cases htid : posting.term_id = term.id
+  · simp only [htid, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+    by_cases hempty : entries.length = 0
+    · simp [core.slice.Slice.is_empty, hempty, PostingSpec]
+    · simp only [core.slice.Slice.is_empty, hempty, decide_false, ok_bind,
+        Bool.false_eq_true, ↓reduceIte]
+      have hnonempty : 0 < entries.val.length := Nat.pos_of_ne_zero hempty
+      apply WP.spec_bind (Usize.sub_spec (x := Slice.len entries) (y := 1#usize) (by
+        simp [Slice.len]
+        omega))
+      intro last hlast
+      have hlastv : last.val = entries.val.length - 1 := by simpa [Slice.len] using hlast.1
+      have hlastp : last.val < entries.val.length := by omega
+      rw [eq_ok_of_spec_eq
+        (Slice.index_usize_spec entries last (by simpa [Slice.length] using hlastp))]
+      simp only [ok_bind]
+      have hentry := occurrenceAt_eq_getElem entries.val last.val hlastp
+      rw [← hentry]
+      have hlastmem : occurrenceAt entries.val last.val ∈ entries.val := by
+        rw [hentry]
+        exact List.getElem_mem hlastp
+      have hlastwf := hprefix_wf _ hlastmem
+      have hlastlimbs := hprefix_limbs _ hlastmem
+      by_cases hpid : posting.occurrence_id = (occurrenceAt entries.val last.val).id
+      · simp only [hpid, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+        apply WP.spec_bind (eq_q_spec posting.amount (occurrenceAt entries.val last.val).amount
+          hposted hlastwf.2.2.2 (by
+            obtain ⟨_, _, _, _, ha⟩ := hlastlimbs
+            omega))
+        intro equal hequal
+        by_cases hequalt : equal = true
+        · rw [ite_eq_left hequalt]
+          apply WP.spec_bind (check_order_fee_prefix_spec entries B hprefix_wf hlen hprefix_limbs hcap)
+          intro native hnative
+          cases native with
+          | Rejected _ => rw [spec_ok]; trivial
+          | Refuted _ _ _ => rw [spec_ok]; trivial
+          | Established fills =>
+            dsimp only
+            obtain ⟨hfills, hnative_prefix⟩ := hnative
+            have hfilllen : (alloc.vec.Vec.deref fills).val.length = entries.val.length := by
+              simp [alloc.vec.Vec.deref, hfills]
+            have hfill_wf : ∀ fill ∈ (alloc.vec.Vec.deref fills).val, FillTermWF fill := by
+              intro fill hfill
+              have hm : fill ∈ entries.val.map conservation.OrderFeeOccurrence.fill := by
+                simpa [alloc.vec.Vec.deref, hfills] using hfill
+              obtain ⟨entry, hentrymem, rfl⟩ := List.mem_map.mp hm
+              exact (hprefix_wf entry hentrymem).1
+            have hfill_limbs : ∀ fill ∈ (alloc.vec.Vec.deref fills).val,
+                qLimbs fill.qty ≤ B ∧ qLimbs fill.yes_price ≤ B := by
+              intro fill hfill
+              have hm : fill ∈ entries.val.map conservation.OrderFeeOccurrence.fill := by
+                simpa [alloc.vec.Vec.deref, hfills] using hfill
+              obtain ⟨entry, hentrymem, rfl⟩ := List.mem_map.mp hm
+              exact ⟨(hprefix_limbs entry hentrymem).1, (hprefix_limbs entry hentrymem).2.1⟩
+            obtain ⟨evaluated_fees, hevaluation, hfees⟩ := exists_ok_of_spec
+              (eval_cumulative_cap_order_fees_bounded term.rate term.rounding term.quantum true
+                (alloc.vec.Vec.deref fills) term.full_payout B hrate hquantum hfull hfill_wf
+                (by omega) hrate_limbs hquantum_limbs hfull_limbs hfill_limbs
+                (by simpa [hfilllen] using hcap))
+            rw [hevaluation, ok_bind]
+            cases evaluated_fees with
+            | None => rw [spec_ok]; trivial
+            | Some out =>
+              dsimp only
+              obtain ⟨_, houtlen, houtfees, houtprefix⟩ := hfees
+              have hlen_eq : alloc.vec.Vec.len out = Slice.len entries := by
+                apply UScalar.eq_of_val_eq
+                simpa [alloc.vec.Vec.len, Slice.len] using houtlen.trans hfilllen
+              simp only [hlen_eq, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+              have hlastout : last.val < out.val.length := by omega
+              rw [alloc.vec.Vec.index_slice_index,
+                eq_ok_of_spec_eq (alloc.vec.Vec.index_usize_spec out last (by
+                  simpa [alloc.vec.Vec.length] using hlastout))]
+              simp only [ok_bind]
+              have hfee := houtfees _ (List.getElem_mem hlastout)
+              have hfeelimbs : qLimbs (out.val[last.val]'hlastout) ≤
+                  (entries.val.length + 1) * (6 * B + 2) + 3 * B + 2 := by
+                simpa [hfilllen] using hfee.2.2.2
+              apply WP.spec_bind (q_neg_spec (out.val[last.val]'hlastout) hfee.1)
+              intro evaluated ⟨hevaluated, hevaluated_wf, hevaluated_limbs⟩
+              apply WP.spec_bind (q_sub_spec posting.amount evaluated hposted hevaluated_wf (by omega))
+              intro residual ⟨hresidual, hresidual_wf, _⟩
+              apply WP.spec_bind (q_is_zero_spec residual hresidual_wf)
+              intro zero hzero
+              by_cases hzerot : zero = true
+              · rw [ite_eq_left hzerot, spec_ok]
+                refine {
+                  nonempty := hnonempty
+                  term_identity := htid
+                  occurrence_identity := by simpa [hlastv] using hpid
+                  posting_identity := by simpa [hlastv] using hequal.mp hequalt
+                  native_prefix := hnative_prefix
+                  checked_wf := hevaluated_wf
+                  checked_value := (sub_eq_zero.mp (hresidual.symm.trans (hzero.mp hzerot))).symm
+                  evaluated := ?_
+                }
+                refine ⟨fills, out, hfills, hevaluation, ?_, ?_⟩
+                · refine ⟨by simpa [alloc.vec.Vec.deref] using houtlen, ?_, ?_⟩
+                  · intro fee hmem
+                    exact ⟨(houtfees fee hmem).1, (houtfees fee hmem).2.1,
+                      (houtfees fee hmem).2.2.1⟩
+                  · simpa [alloc.vec.Vec.deref] using houtprefix
+                · have hget : out.val.getD (entries.val.length - 1) .Zero =
+                      out.val[last.val]'hlastout := by
+                    rw [← hlastv]
+                    exact List.getD_eq_getElem _ _ hlastout
+                  rw [hget]
+                  exact hevaluated
+              · rw [ite_eq_right hzerot]
+                apply WP.spec_bind (q_abs_spec residual hresidual_wf)
+                intro _ _
+                rw [spec_ok]
+                trivial
+        · rw [ite_eq_right hequalt, spec_ok]
+          trivial
+      · simp [hpid, PostingSpec]
+  · simp [htid, PostingSpec]
+
 /-- An actual `Established` result entails the ordered native prefix and exact
 published last-fee application; no acceptance or correct-fee premise is hidden
 inside the numeric representation and capacity assumptions. -/
@@ -581,8 +718,26 @@ theorem check_cumulative_fee_posting_established (posting : conservation.TermPos
     (checked : num.Q)
     (hchecked : conservation.check_cumulative_fee_posting posting entries term =
       ok (.Established checked)) :
-    AcceptedPosting posting entries term hquantum checked := by
+    AcceptedPosting posting entries term hquantum false checked := by
   have hspec := check_cumulative_fee_posting_spec posting entries term B hposted hprefix_wf
+    hrate hquantum hfull hresources
+  rw [hchecked, spec_ok] at hspec
+  exact hspec
+
+/-- An actual `Established` result entails the ordered native prefix and exact
+published last-fee application; no acceptance or correct-fee premise is hidden
+inside the numeric representation and capacity assumptions. -/
+theorem check_cumulative_fee_posting_per_price_established (posting : conservation.TermPosting)
+    (entries : Slice conservation.OrderFeeOccurrence) (term : conservation.CumulativeFeeTerm)
+    (B : Nat) (hposted : QWF posting.amount)
+    (hprefix_wf : ∀ entry ∈ entries.val, OccurrenceWF entry)
+    (hrate : QWF term.rate) (hquantum : PosQWF term.quantum)
+    (hfull : QWF term.full_payout) (hresources : Resources posting entries term B)
+    (checked : num.Q)
+    (hchecked : conservation.check_cumulative_fee_posting_per_price posting entries term =
+      ok (.Established checked)) :
+    AcceptedPosting posting entries term hquantum true checked := by
+  have hspec := check_cumulative_fee_posting_per_price_spec posting entries term B hposted hprefix_wf
     hrate hquantum hfull hresources
   rw [hchecked, spec_ok] at hspec
   exact hspec
