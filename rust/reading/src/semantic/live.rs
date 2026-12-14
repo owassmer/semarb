@@ -761,7 +761,7 @@ impl Construction {
 /// One listing as the fold holds it.
 struct Listed {
     read: Read,
-    /// The family's coordinates its text writes.
+    /// The coordinates of its family's constructions ([`Family::layout`]) its text writes.
     written: Vec<Written>,
     construction: String,
     /// The digest of its form, its construction and the agreements it is declared under: each of
@@ -1521,7 +1521,8 @@ impl SystemOne {
     /// A listing declared, amended or withdrawn: read it again and restate what changed. A number
     /// its family's listings now declare differently becomes a coordinate of the family; where
     /// that, or what the family's listings write, changes which coordinates its constructions
-    /// name, every listing of it is read again under its new construction.
+    /// name, every other listing of it takes the written numbers of its new construction
+    /// ([`Self::rewritten`]).
     fn declared(&mut self, view: &View, agreement: &exact::name::Agreement) -> Result<(), String> {
         let claim = match scoped(agreement.id()) {
             Ok((registry, code)) => ClaimKey { registry, code },
@@ -1611,15 +1612,35 @@ impl SystemOne {
         if old != fresh {
             self.restate_listing(view, agreement, &claim, fresh, held)?;
         }
-        // Every other listing of a family whose constructions name other coordinates now, read
-        // again.
+        // Every other listing of a family whose constructions name other coordinates now: its
+        // written numbers again, from what it was read with. Nothing it declares is counted
+        // again, so no layout moves and nothing recurses; a listing the view states otherwise
+        // now is read again by its own declaration.
         for member in newly {
-            let Some(agreement) = self.agreement_of(view, &member) else {
-                continue;
-            };
-            self.declared(view, &agreement)?;
+            self.rewritten(view, &member)?;
         }
         Ok(())
+    }
+
+    /// A listing whose family's constructions name other coordinates now: its written numbers
+    /// under the layout as it stands, restated where they changed.
+    fn rewritten(&mut self, view: &View, claim: &ClaimKey) -> Result<(), String> {
+        let Some(listed) = self.listings.get(claim) else {
+            return Ok(());
+        };
+        let layout = match self.families.get(&listed.read.family()) {
+            Some(f) => f.layout(),
+            None => BTreeSet::new(),
+        };
+        let written = listed.read.written(&layout);
+        if written == listed.written {
+            return Ok(());
+        }
+        let read = listed.read.clone();
+        let Some(agreement) = self.agreement_of(view, claim) else {
+            return Ok(());
+        };
+        self.restate_listing(view, &agreement, claim, Some((read, written)), None)
     }
 
     /// Replace what the fold holds of one listing with `fresh` (or withdraw it), and restate it.
