@@ -25,7 +25,7 @@ use view::{
 
 use crate::num::{
     cents_to_q, parse_q_str, parse_q_value, parse_rfc3339, pure_unit, unix_micros_instant,
-    unix_millis_instant, unix_secs_instant, usd_asset, usd_per_contract, usd_unit,
+    unix_millis_instant, unix_secs_instant, usd_asset, usd_per_contract,
 };
 use crate::DecodeError;
 
@@ -2027,14 +2027,36 @@ fn decode_ws(
                         .and_then(Value::as_i64)
                         .map(|s| unix_secs_instant("cfbenchmarks", s))
                 });
-            Ok(vec![Event::StreamTick {
-                party: Party::of(Scoped::of(b"party", b"cfbenchmarks")),
-                quantity: Quantity::of(Scoped::of(b"cfbenchmarks", index.as_bytes())),
-                stream_label: index.to_owned(),
-                value,
-                unit: usd_unit(),
-                valid_at,
-            }])
+            let mut events = vec![crate::relay::spot(msg_type, index, value, valid_at)];
+            // Kalshi's averages of the ticks it received: over [T - 60 s, T) on every tick (none
+            // where no tick preceded it), and over the minute before a quarter-hour close.
+            for (field, statistic) in [
+                ("avg_60s_data", crate::relay::TRAILING_60_CLOSED_OPEN),
+                ("last_60s_windowed_average_15min", crate::relay::QUARTER_HOUR_60_OPEN_CLOSED),
+            ] {
+                let Some(window) = parse_embedded_obj(field)? else {
+                    continue;
+                };
+                if window.get("window_size").and_then(Value::as_u64) == Some(0) {
+                    continue;
+                }
+                let average = window
+                    .get("value")
+                    .ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("cfb {field} states no value")))?;
+                let end = window
+                    .get("window_end_ts_exclusive")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("cfb {field} states no window end")))?;
+                events.push(crate::relay::average(
+                    ORIGIN,
+                    msg_type,
+                    index,
+                    statistic,
+                    parse_q_value(ORIGIN, channel, field, average)?,
+                    Some(unix_millis_instant("cfbenchmarks", end)),
+                ));
+            }
+            Ok(events)
         }
         "pyth_value" => {
             let m = msg.ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing msg"))?;
@@ -2053,14 +2075,7 @@ fn decode_ws(
                 .get("source_ts_ms")
                 .and_then(Value::as_i64)
                 .map(|ms| unix_millis_instant("pyth", ms));
-            Ok(vec![Event::StreamTick {
-                party: Party::of(Scoped::of(b"party", b"pyth")),
-                quantity: Quantity::of(Scoped::of(b"pyth", sym.as_bytes())),
-                stream_label: sym.to_owned(),
-                value,
-                unit: usd_unit(),
-                valid_at,
-            }])
+            Ok(vec![crate::relay::spot("pyth_value", sym, value, valid_at)])
         }
         "ebattle_scores" => {
             let m = msg.ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing msg"))?;

@@ -459,7 +459,10 @@ fn every_declared_record_and_message_cites_a_passage_of_an_archived_document() {
             continue;
         }
         let doc: Value = serde_json::from_slice(&std::fs::read(path).expect("read")).expect("json");
-        let stated = ["records", "messages"]
+        // A relay cites the passage that says which publisher its channel carries, as a record
+        // and a message cite theirs. The bindings a tape records ahead of its frames restate
+        // the publisher alone, so the citation is held here, on the declarations as written.
+        let stated = ["records", "messages", "relays"]
             .iter()
             .filter_map(|key| doc.get(*key).and_then(Value::as_object))
             .flat_map(|map| map.iter());

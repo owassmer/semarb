@@ -20,6 +20,7 @@ pub mod num;
 pub mod order_wire;
 pub mod pmus;
 pub mod provenance;
+pub mod relay;
 pub mod release;
 pub mod sources;
 pub mod superseded;
@@ -346,7 +347,8 @@ impl SessionDecoder {
                 &mut trade,
             )?;
             return Ok((
-                with_account_sources(origin, channel, account, payload, events),
+                self.codecs
+                    .relayed(origin, with_account_sources(origin, channel, account, payload, events)),
                 trade,
             ));
         }

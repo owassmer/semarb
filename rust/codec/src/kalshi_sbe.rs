@@ -9,14 +9,14 @@
 //! schema/version headers, or unrecognized template IDs.
 
 use exact::instant::UtcInstant;
-use exact::name::{Agreement, Party, Quantity, Scoped};
+use exact::name::{Agreement, Scoped};
 use exact::num::{PosMag, Sign, Q};
 use exact::schema::{BookExtent, BookLevel, Side};
 use view::{
     Event, LevelOp, LevelUpdate, LifecycleKind, OrderIntent, RfqAction, RfqDetails, RfqLegSelection,
 };
 
-use crate::num::{unix_millis_instant, usd_asset, usd_unit};
+use crate::num::{unix_millis_instant, usd_asset};
 use crate::DecodeError;
 
 const ORIGIN: &str = "kalshi";
@@ -46,6 +46,11 @@ const T_BATCH_QUOTE_ACCEPTED: u16 = 25;
 const T_RFQ_BATCH_EXECUTED: u16 = 26;
 const T_BATCH_QUOTE_EXECUTED: u16 = 27;
 const T_CFBENCHMARKS_VALUE: u16 = 32;
+/// The channels Kalshi relays a publisher's series on, by Kalshi's own names for them; which
+/// publisher each carries is kalshi.json's `relays`.
+const CFB_VALUE: &str = "cfbenchmarks_value";
+const CFB_VALUE_5HZ: &str = "cfbenchmarks_value_5hz";
+const PYTH_VALUE: &str = "pyth_value";
 const T_CFBENCHMARKS_VALUE_5HZ: u16 = 33;
 const T_PYTH_VALUE: u16 = 34;
 
@@ -1597,18 +1602,27 @@ pub(crate) fn decode_delivery(
             let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
             let received_at_ms = cur.i64()?;
             let value = cur.index_number8()?;
-            let _avg_val = cur.index_number8()?;
-            let _avg_win_size = cur.u32()?;
+            let avg_val = cur.index_number8()?;
+            let avg_win_size = cur.u32()?;
             let _avg_win_start = cur.i64()?;
             let avg_win_end = cur.i64()?;
             advance_block_tail(&mut cur, block_start, block_len, 78)?;
+            // The quarter-hour final-minute average, present only in the minute before a
+            // quarter-hour close: (close - 60 s, close].
             let (g_bl, g_n) = cur.group_header()?;
+            let mut quarter = Vec::new();
             for _ in 0..g_n {
                 let gstart = cur.pos;
-                advance_block_tail(&mut cur, gstart, g_bl, 0)?;
+                let average = cur.index_number8()?;
+                let _size = cur.u32()?;
+                let _start = cur.i64()?;
+                let end = cur.i64()?;
+                advance_block_tail(&mut cur, gstart, g_bl, 29)?;
+                quarter.push((average, end));
             }
             let index = cur.utf8_data()?;
             let _raw_data = cur.utf8_data()?;
+            // The value's own instant is the end of its trailing window (the schema's valueUsd).
             let valid_at = if avg_win_end > 0 {
                 Some(unix_millis_instant("cfbenchmarks", avg_win_end))
             } else if received_at_ms > 0 {
@@ -1616,14 +1630,30 @@ pub(crate) fn decode_delivery(
             } else {
                 None
             };
-            Ok(vec![Event::StreamTick {
-                party: Party::of(Scoped::of(b"party", b"cfbenchmarks")),
-                quantity: Quantity::of(Scoped::of(b"cfbenchmarks", index.as_bytes())),
-                stream_label: index.to_owned(),
-                value,
-                unit: usd_unit(),
-                valid_at,
-            }])
+            let mut events = vec![crate::relay::spot(CFB_VALUE, index, value, valid_at.clone())];
+            // Kalshi's trailing average of the ticks it received in [T - 60 s, T); with none, it
+            // falls back to the tick itself, which is no average, so none is stated.
+            if avg_win_size > 0 && avg_win_end > 0 {
+                events.push(crate::relay::average(
+                    ORIGIN,
+                    CFB_VALUE,
+                    index,
+                    crate::relay::TRAILING_60_CLOSED_OPEN,
+                    avg_val,
+                    valid_at,
+                ));
+            }
+            for (average, end) in quarter {
+                events.push(crate::relay::average(
+                    ORIGIN,
+                    CFB_VALUE,
+                    index,
+                    crate::relay::QUARTER_HOUR_60_OPEN_CLOSED,
+                    average,
+                    Some(unix_millis_instant("cfbenchmarks", end)),
+                ));
+            }
+            Ok(events)
         }
         T_CFBENCHMARKS_VALUE_5HZ => {
             let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
@@ -1640,14 +1670,7 @@ pub(crate) fn decode_delivery(
             } else {
                 None
             };
-            Ok(vec![Event::StreamTick {
-                party: Party::of(Scoped::of(b"party", b"cfbenchmarks")),
-                quantity: Quantity::of(Scoped::of(b"cfbenchmarks", index.as_bytes())),
-                stream_label: index.to_owned(),
-                value,
-                unit: usd_unit(),
-                valid_at,
-            }])
+            Ok(vec![crate::relay::spot(CFB_VALUE_5HZ, index, value, valid_at)])
         }
         T_PYTH_VALUE => {
             let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
@@ -1663,14 +1686,7 @@ pub(crate) fn decode_delivery(
             } else {
                 None
             };
-            Ok(vec![Event::StreamTick {
-                party: Party::of(Scoped::of(b"party", b"pyth")),
-                quantity: Quantity::of(Scoped::of(b"pyth", underlying.as_bytes())),
-                stream_label: underlying.to_owned(),
-                value,
-                unit: usd_unit(),
-                valid_at,
-            }])
+            Ok(vec![crate::relay::spot(PYTH_VALUE, underlying, value, valid_at)])
         }
         other => {
             return Err(DecodeError::new(

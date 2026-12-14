@@ -452,6 +452,9 @@ struct Readers {
     /// What the declaration states public. `None` where the bindings come from a record that
     /// states nothing of it: a recorder row, or a declaration with no `public`.
     public: Option<Public>,
+    /// The publisher each channel the origin relays a publisher's series on carries, by the
+    /// origin's own name for the channel ([`crate::relay`]).
+    relays: BTreeMap<Vec<u8>, String>,
 }
 
 impl Readers {
@@ -624,6 +627,7 @@ impl Codecs {
                 let mut readers = parse_readers(map).map_err(|why| err(origin, why))?;
                 readers.public =
                     parse_public(doc.get("public"), &readers).map_err(|why| err(origin, why))?;
+                readers.relays = parse_relays(doc.get("relays")).map_err(|why| err(origin, why))?;
                 self.origins.insert(origin.to_owned(), readers);
             }
             Some(other) => return Err(err(origin, format!("readers is not a map: {other}"))),
@@ -649,6 +653,16 @@ impl Codecs {
             .collect();
         let mut doc =
             serde_json::json!({"schema_version": 1, "origin": origin, "readers": stated, "terms": []});
+        if let (false, Some(map)) = (readers.relays.is_empty(), doc.as_object_mut()) {
+            let relays: BTreeMap<String, Value> = readers
+                .relays
+                .iter()
+                .map(|(channel, publisher)| {
+                    (String::from_utf8_lossy(channel).into_owned(), serde_json::json!({"publisher": publisher}))
+                })
+                .collect();
+            map.insert("relays".to_owned(), serde_json::json!(relays));
+        }
         if let (Some(public), Some(map)) = (&readers.public, doc.as_object_mut()) {
             let Ok(stated) = serde_json::to_value(public) else {
                 return None;
@@ -771,10 +785,61 @@ impl Codecs {
                 message::read(m, frame, payload).map(|stated| stated.events)
             }
         }?;
-        Ok(crate::with_account_sources(
-            origin, channel, account, payload, events,
+        Ok(self.relayed(
+            origin,
+            crate::with_account_sources(origin, channel, account, payload, events),
         ))
     }
+
+    /// State each value `origin` relays from a publisher as that publisher's, by its declared
+    /// `relays`: the relaying party becomes the publisher's (`("publisher", <publisher>)`) and the
+    /// series is named in the publisher's registry, the keys a term's observation names its
+    /// published series by. A statistic the origin computes over the series stays the origin's,
+    /// on the publisher's series. A channel the origin declares no publisher for stays relayed.
+    pub fn relayed(&self, origin: &str, mut events: Vec<Event>) -> Vec<Event> {
+        let Some(relays) = self.origins.get(origin).map(|readers| &readers.relays) else {
+            return events;
+        };
+        if relays.is_empty() {
+            return events;
+        }
+        for event in &mut events {
+            let Event::StreamTick { party, quantity, .. } = event else {
+                continue;
+            };
+            let channel = quantity.id().registry();
+            let Some(publisher) = relays.get(channel) else {
+                continue;
+            };
+            if party.id().registry() == crate::relay::RELAY && party.id().code() == channel {
+                *party = exact::name::Party::of(exact::name::Scoped::of(b"publisher", publisher.as_bytes()));
+            }
+            *quantity = exact::name::Quantity::of(exact::name::Scoped::of(
+                publisher.as_bytes(),
+                quantity.id().code(),
+            ));
+        }
+        events
+    }
+}
+
+/// A declaration's `relays`: for each channel the origin relays a publisher's series on, by the
+/// origin's name for it, the publisher, with the passages that say so.
+fn parse_relays(stated: Option<&Value>) -> Result<BTreeMap<Vec<u8>, String>, String> {
+    let mut relays = BTreeMap::new();
+    let Some(stated) = stated else {
+        return Ok(relays);
+    };
+    let map = stated.as_object().ok_or("relays is not a map")?;
+    for (channel, statement) in map {
+        let publisher = statement
+            .get("publisher")
+            .and_then(Value::as_str)
+            .filter(|publisher| !publisher.is_empty())
+            .ok_or_else(|| format!("relay {channel:?} names no publisher"))?;
+        relays.insert(channel.as_bytes().to_vec(), publisher.to_owned());
+    }
+    Ok(relays)
 }
 
 fn parse_readers(map: &serde_json::Map<String, Value>) -> Result<Readers, String> {
@@ -1211,7 +1276,7 @@ view::encoded_record!(Public { frames, envelopes, bundle });
 view::encoded_record!(Envelope { json, sbe });
 view::encoded_record!(SbeEnvelope { schema, version, templates });
 view::encoded_record!(JsonEnvelope { tag, values, bodies, metadata, empty });
-view::encoded_record!(Readers { literal, grammars, public });
+view::encoded_record!(Readers { literal, grammars, public, relays });
 view::encoded_record!(Codecs { origins });
 
 /// A reader's byte form is its name ([`Reader::name`], read back by [`Reader::named`]), so the form
