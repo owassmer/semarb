@@ -15,10 +15,13 @@
 //! the cut (100,000 unless stated; the last record, if nearer) its whole state must encode to the
 //! bytes the first pass's did there. Bytes are compared by SHA-256, so no snapshot is held twice.
 //!
-//! `forget_decoder=CUT` (or `=first`, the earliest cut) adds an adversary: the snapshot at CUT with the codec's session state
-//! replaced by a new decoder (what a snapshot of the world state alone would give). It is
-//! expected to diverge, and the step where it does is printed; if it never does, that is printed
-//! too, because then this tape does not exercise that state after CUT.
+//! `forget_decoder=CUT` (or `=first`, the earliest cut inside a run) adds an adversary: the
+//! snapshot at CUT with the codec's session state replaced by a new decoder (what a snapshot of
+//! the world state alone would give). It must diverge, and the step where it does is printed. If it
+//! never does, the control fails: this tape does not exercise that state after CUT, so the
+//! resumed passes could not have failed on it. A CUT whose next record begins a run is refused
+//! before anything is folded, since a run's start resets the decoder and the adversary could not
+//! fail there; so is the tape's last record, and a CUT that is no record's.
 //!
 //! Without `cuts=`, the cuts are chosen from the tape: the 30,000th record after the first run
 //! began (inside its catalog burst), the millionth after it, the record before the second run
@@ -182,22 +185,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             chosen
         }
     };
+    let position_of: std::collections::HashMap<u64, usize> = seqs.iter().enumerate().map(|(i, &seq)| (seq, i)).collect();
+    // The adversary is placed where forgetting the decoder can change what is published: a record
+    // whose next one is in the same run. A run's start makes every decoder new.
+    let inside_a_run = |cut: u64| -> Result<(), String> {
+        let Some(&position) = position_of.get(&cut) else {
+            return Err(format!("{cut} is no record's sequence number on this tape"));
+        };
+        if position + 1 >= records {
+            return Err(format!("{cut} is the tape's last record read, so nothing follows it"));
+        }
+        if began.contains(&(position + 1)) {
+            return Err(format!("the record after {cut} begins a run, which resets the decoder"));
+        }
+        Ok(())
+    };
+    for &cut in &cuts {
+        if !position_of.contains_key(&cut) {
+            return Err(format!("cut {cut} is no record's sequence number on this tape").into());
+        }
+    }
     let adversary: Option<u64> = match adversary {
-        Some(Some(cut)) => Some(cut),
-        Some(None) => cuts.first().copied(),
+        Some(Some(cut)) => {
+            inside_a_run(cut).map_err(|why| format!("forget_decoder={cut} is refused: {why}"))?;
+            Some(cut)
+        }
+        Some(None) => Some(
+            cuts.iter()
+                .copied()
+                .find(|&cut| inside_a_run(cut).is_ok())
+                .ok_or("forget_decoder=first: no cut is followed by a record of the same run")?,
+        ),
         None => None,
     };
     if let Some(cut) = adversary {
         cuts.insert(cut);
     }
     let began_seqs: Vec<u64> = began.iter().map(|&position| seqs[position]).collect();
+    let cut_list: Vec<u64> = cuts.iter().copied().collect();
     line(format!(
-        "{{\"tape\":{:?},\"records\":{records},\"first_seq\":{},\"last_seq\":{},\"runs_began_at\":{began_seqs:?},\"cuts\":{cuts:?}}}",
+        "{{\"tape\":{:?},\"records\":{records},\"first_seq\":{},\"last_seq\":{},\"runs_began_at\":{began_seqs:?},\"cuts\":{cut_list:?},\"adversary\":{}}}",
         dir.display().to_string(),
         seqs[0],
         seqs[records - 1],
+        match adversary {
+            Some(cut) => cut.to_string(),
+            None => "null".to_owned(),
+        },
     ));
-    let position_of: std::collections::HashMap<u64, usize> = seqs.iter().enumerate().map(|(i, &seq)| (seq, i)).collect();
     drop(seqs);
 
     // The positions where each resumed publisher's whole state is compared.
@@ -300,6 +335,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !forgetting && !held {
             failures += 1;
         }
+        // An adversary that publishes the straight chain to the end shows the control could not
+        // fail on this tape after its cut.
+        if forgetting && first_divergence.is_none() {
+            failures += 1;
+        }
         line(format!(
             "{{\"pass\":\"{}\",\"cut\":{cut},\"decode_ms\":{decode_ms},\"reencoding_identical\":{identical},\"steps_compared\":{steps},\"first_divergence\":{},\"state_equal_at\":{},\"state_equal\":{},\"ms\":{}}}",
             if forgetting { "adversary_forget_decoder" } else { "resumed" },
@@ -320,7 +360,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = fs::remove_file(work.join(format!("snapshot_{cut}.bin")));
     }
     if failures > 0 {
-        return Err(format!("{failures} resumed pass(es) did not publish the straight pass's chain").into());
+        return Err(format!(
+            "{failures} pass(es) failed: a resumed pass that did not publish the straight pass's chain, or an adversary that did"
+        )
+        .into());
     }
     Ok(())
 }
