@@ -1215,6 +1215,8 @@ pub struct Steps {
     ledger_chain: [u8; 32],
     /// The market stream's chain through its last record merged into a step read.
     market_chain: [u8; 32],
+    /// The fold's count after the last step read, as the store holds it.
+    count: Option<Counted>,
     bytes: Vec<u8>,
     ended: Option<String>,
 }
@@ -1232,6 +1234,7 @@ impl Steps {
             chain: [0; 32],
             ledger_chain: [0; 32],
             market_chain: [0; 32],
+            count: None,
             bytes: Vec::new(),
             ended: None,
         })
@@ -1290,6 +1293,7 @@ impl Steps {
             chain: mark.chain,
             ledger_chain: mark.ledger,
             market_chain,
+            count: None,
             bytes: Vec::new(),
             ended: None,
         })
@@ -1341,6 +1345,11 @@ impl Steps {
         self.ended.as_deref()
     }
 
+    /// The fold's count after the last step read, as the store holds it.
+    pub fn count(&self) -> Option<&Counted> {
+        self.count.as_ref()
+    }
+
     fn stop(&mut self, why: String) -> io::Result<Option<Published>> {
         self.ended = Some(why);
         Ok(None)
@@ -1388,7 +1397,7 @@ impl Steps {
             }
             None => None,
         };
-        let Entry { mut step, places, chain, count: _ } = entry;
+        let Entry { mut step, places, chain, count } = entry;
         step.transition.ops = match merge(&places, std::mem::take(&mut step.transition.ops), market) {
             Ok(ops) => ops,
             Err(why) => return self.stop(format!("the record at {cut}: {why}")),
@@ -1408,6 +1417,7 @@ impl Steps {
         self.chain = chain;
         self.ledger_chain = ledger_chain;
         self.market_chain = market_chain;
+        self.count = Some(count);
         Ok(Some(Published { step, chain }))
     }
 
@@ -1549,6 +1559,59 @@ impl From<Malformed> for RestoreError {
     }
 }
 
+/// What a store's ledger stream holds after a checkpoint, read without decoding its steps.
+struct Scanned {
+    /// The last receipt stored after the checkpoint.
+    last: Option<u64>,
+    /// The last run start (`Began`) stored after the checkpoint.
+    last_began: Option<u64>,
+    /// Whether the receipt asked for is stored after the checkpoint.
+    holds: bool,
+}
+
+/// Read the ledger stream of the store `dir` after `checkpoint` by each record's receipt and cut
+/// alone: the record at the checkpoint must be the one it names, and each record after it says
+/// only what it is a receipt of. `holds` asks whether a record of receipt `asked` is among them.
+fn scan_after(dir: &Path, checkpoint: &Checkpoint, asked: Option<u64>) -> Result<Scanned, RestoreError> {
+    let from = checkpoint.mark.cut;
+    let mut records = Records::open_from(dir, "ledger", from)?;
+    let mut reached = false;
+    let mut scanned = Scanned { last: None, last_began: None, holds: false };
+    while let Some((bytes, chain)) = records.next_record()? {
+        let mut input = Input::new(&bytes);
+        let receipt = Receipt::decode(&mut input)?;
+        let cut = u64::decode(&mut input)?;
+        if cut < from {
+            continue;
+        }
+        if cut == from {
+            let entry: Entry = decode_all(&bytes)?;
+            if chain != checkpoint.mark.ledger || entry.chain != checkpoint.mark.chain {
+                return Err(RestoreError::Diverged(format!(
+                    "the ledger stream's record {cut} is not the one {} names",
+                    checkpoint.path.display()
+                )));
+            }
+            reached = true;
+            continue;
+        }
+        if !reached {
+            return Err(RestoreError::Diverged(format!("the ledger stream has no record {from}")));
+        }
+        scanned.last = Some(cut);
+        if matches!(receipt, Receipt::Began { .. }) {
+            scanned.last_began = Some(cut);
+        }
+        if asked == Some(cut) {
+            scanned.holds = true;
+        }
+    }
+    if !reached {
+        return Err(RestoreError::Diverged(format!("the ledger stream ends before its checkpoint {from}")));
+    }
+    Ok(scanned)
+}
+
 /// Restart a publisher from the store of `tape_dir` for `build`, its fold reading governing
 /// bodies from `blobs`. `tape_next` is one past the tape's last record; `begins_run(cut)` says
 /// whether the tape's first record at or after `cut` is a run's start (`Began`), and is asked
@@ -1557,7 +1620,11 @@ impl From<Malformed> for RestoreError {
 ///
 /// The stores' records are read from the segment holding the checkpoint, not from the start: the
 /// checkpoint names each stream's chain through its receipt, which is where the links read from
-/// there are anchored.
+/// there are anchored. They are read twice: once by receipt and cut alone, to say how far they
+/// are applied, then as steps, streamed into the state as they are read, so a restart holds the
+/// state and not the records (a checkpointer builds full checkpoints millions of receipts apart,
+/// [`advance`]). The steps' ledger halves are applied on this thread and their market halves on
+/// a lane of their own, as the publisher's state is split.
 ///
 /// The newest carried checkpoint among the records stored after the full one, past where they
 /// would be applied anyway, extends them: the records through it are applied and the fold's
@@ -1574,54 +1641,24 @@ pub fn restore(
     restorable(&dir)?;
     let (checkpoint, file, snapshot_at) = read_checkpoint(&newest)?;
     let from = checkpoint.mark.cut;
-
-    // The stored records after the checkpoint, each stream's chain continuing the checkpoint's.
-    let mut ledger = LedgerReader::open_from(&dir, from)?;
-    let mut after = Vec::new();
-    let mut reached = false;
-    while let Some((entry, chain)) = ledger.next_entry()? {
-        let cut = entry.step.transition.cut;
-        if cut < from {
-            continue;
-        }
-        if cut == from {
-            if chain != checkpoint.mark.ledger || entry.chain != checkpoint.mark.chain {
-                return Err(RestoreError::Diverged(format!(
-                    "the ledger stream's record {cut} is not the one {} names",
-                    checkpoint.path.display()
-                )));
-            }
-            reached = true;
-            continue;
-        }
-        if !reached {
-            return Err(RestoreError::Diverged(format!("the ledger stream has no record {from}")));
-        }
-        after.push((entry, chain));
-    }
-    if !reached {
-        return Err(RestoreError::Diverged(format!("the ledger stream ends before its checkpoint {from}")));
-    }
-    let stored_next = match after.last() {
-        Some((entry, _)) => entry.step.transition.cut + 1,
+    let carried_file = carried_checkpoints(&dir)?.pop();
+    let scanned = scan_after(&dir, &checkpoint, carried_file.as_ref().map(|(cut, _)| *cut))?;
+    let stored_next = match scanned.last {
+        Some(last) => last + 1,
         None => from + 1,
     };
 
-    // How far to apply: to the store's end when the tape ends there or goes on with a new run;
-    // otherwise the tape goes on inside the store's last run, which is decoded from that run's
-    // start, or from the checkpoint if it is in that run.
+    // How far to apply, the last receipt applied (`from` for none): to the store's end when the
+    // tape ends there or goes on with a new run; otherwise the tape goes on inside the store's
+    // last run, which is decoded from that run's start, or from the checkpoint if it is in that
+    // run.
     let mut through = if stored_next >= tape_next || begins_run(stored_next)? {
-        after.len()
+        stored_next - 1
     } else {
-        // Up to the last run start among the records (exclusive); none if the run began at or
-        // before the checkpoint, which is then where decoding starts.
-        let mut through = 0;
-        for (index, (entry, _)) in after.iter().enumerate() {
-            if matches!(entry.step.receipt, Receipt::Began { .. }) {
-                through = index;
-            }
+        match scanned.last_began {
+            Some(began) => began - 1,
+            None => from,
         }
-        through
     };
 
     // A carried checkpoint among the records past that point restarts the fold where it was
@@ -1630,88 +1667,55 @@ pub fn restore(
     // records it was written after) is not among them; one whose record is stored must name
     // that record's chains.
     let mut carried = None;
-    if let Some((cut, path)) = carried_checkpoints(&dir)?.pop() {
-        if let Some(index) = after.iter().position(|(entry, _)| entry.step.transition.cut == cut) {
-            if index >= through {
-                let (light, bytes, at) = read_checkpoint(&path)?;
-                let (entry, ledger_chain) = &after[index];
-                if light.mark.cut != cut || entry.chain != light.mark.chain || *ledger_chain != light.mark.ledger {
-                    return Err(RestoreError::Diverged(format!(
-                        "the ledger stream's record {cut} is not the one {} names",
-                        light.path.display()
-                    )));
-                }
-                through = index + 1;
-                carried = Some((light, bytes, at));
-            }
-        }
-    }
-    after.truncate(through);
-
-    // The market stream's records for the receipts applied, where it is written. Its chain at
-    // the checkpoint is through its last record at or before it.
-    let mut market: std::collections::BTreeMap<u64, Vec<(u32, Op)>> = std::collections::BTreeMap::new();
-    if let Some(expected) = checkpoint.mark.market {
-        let mut reader = MarketReader::open_from(&dir, from)?;
-        let mut chain = None;
-        let last = after.last().map(|(entry, _)| entry.step.transition.cut);
-        // The stream's chain through its last record applied: the checkpoint's where none is.
-        let mut through_last = expected;
-        while let Some((entry, at)) = reader.next_entry()? {
-            if entry.cut > from {
-                if last.is_none_or(|last| entry.cut > last) {
-                    break;
-                }
-                market.insert(entry.cut, entry.ops);
-                through_last = at;
-            } else {
-                chain = Some(at);
-            }
-        }
-        // With no market record at or before the checkpoint, the stream's chain there is its start.
-        let holds = match chain {
-            Some(chain) => chain == expected,
-            None => expected == [0; 32],
-        };
-        if !holds {
-            return Err(RestoreError::Diverged(format!(
-                "the market stream's chain at {from} is not the one {} names",
-                checkpoint.path.display()
-            )));
-        }
-        if let Some((light, _, _)) = &carried {
-            if light.mark.market != Some(through_last) {
-                return Err(RestoreError::Diverged(format!(
-                    "the market stream's chain at {} is not the one {} names",
-                    light.mark.cut,
-                    light.path.display()
-                )));
-            }
+    if let Some((cut, path)) = carried_file {
+        if scanned.holds && cut > through {
+            through = cut;
+            carried = Some(read_checkpoint(&path)?);
         }
     }
 
     let mut publisher = Publisher::resume(&file[snapshot_at..], blobs.clone())?;
     drop(file);
-    let applied = u64::try_from(after.len()).map_err(|_| RestoreError::Diverged("too many records".into()))?;
-    if let Some((last, _)) = after.last() {
-        let mut replica = Replica::of(std::mem::take(publisher.fold_mut().folded_mut()), blobs, from + 1);
-        for (entry, _) in &after {
-            let cut = entry.step.transition.cut;
-            let mut step = entry.step.clone();
-            // A receipt with no market ops has no market record.
-            step.transition.ops = merge(&entry.places, std::mem::take(&mut step.transition.ops), market.remove(&cut))
-                .map_err(|why| RestoreError::Diverged(format!("record {cut}: {why}")))?;
-            replica
-                .apply(&step)
-                .map_err(|diverged| RestoreError::Diverged(format!("record {cut}: {diverged:?}")))?;
-            let fold = publisher.fold_mut();
-            entry.count.restore(fold.count_mut());
-            if matches!(entry.step.receipt, Receipt::Began { .. } | Receipt::Stopped { .. }) {
-                fold.end_history_session();
+    let mut applied = 0u64;
+    if through > from {
+        let folded = std::mem::take(publisher.fold_mut().folded_mut());
+        let mut replica = Replica::of(folded, blobs, from + 1);
+        let mut steps = Steps::after(&dir, Some(&checkpoint.mark))?;
+        let lane = Arc::new(MarketLane::new(replica.take_market(), replica.view(), replica.next()));
+        let (to_lane, taken) = mpsc::sync_channel::<Arc<Step>>(LANE_QUEUE);
+        let applying = Arc::clone(&lane);
+        let thread = thread::Builder::new().name("ops-restore-market".to_owned()).spawn(move || {
+            for step in taken {
+                applying.apply(&step.transition);
+            }
+            applying.end();
+        })?;
+        let walked = restore_through(&mut publisher, &mut replica, &mut steps, &to_lane, through);
+        drop(to_lane);
+        let joined = thread.join();
+        let (last, chain, count) = walked?;
+        if joined.is_err() {
+            return Err(RestoreError::Diverged("the restart's market lane panicked".to_owned()));
+        }
+        applied = count;
+        if let Some((light, _, _)) = &carried {
+            let stands = Mark {
+                cut: last,
+                chain: steps.chain,
+                ledger: steps.ledger_chain,
+                market: light.mark.market.map(|_| steps.market_chain),
+            };
+            if stands != light.mark {
+                return Err(RestoreError::Diverged(format!(
+                    "the store's records through {last} are not the ones {} names",
+                    light.path.display()
+                )));
             }
         }
-        *publisher.fold_mut().folded_mut() = replica.into_folded();
-        publisher.restore_position(last.step.transition.cut + 1, last.chain);
+        let mut folded = replica.into_folded();
+        folded.market = lane.take_market();
+        *publisher.fold_mut().folded_mut() = folded;
+        publisher.restore_position(last + 1, chain);
     }
     // The fold's carried state is the carried checkpoint's, which was written at the receipt the
     // view and market now stand at: its count is the one the stored record states.
@@ -1737,6 +1741,55 @@ pub fn restore(
         applied,
         carried,
     }))
+}
+
+/// [`restore`]'s walk: apply the stored steps after the checkpoint through receipt `through`, the
+/// ledger halves to `replica` and the market halves on the lane `to_lane` feeds, the fold's count
+/// from each record, its history session ended at each run's start and stop. The last receipt
+/// applied, the publisher's chain through it and how many were applied come back. The walk stops
+/// at `through`, so the stream's chains are at the last receipt applied.
+fn restore_through(
+    publisher: &mut Publisher,
+    replica: &mut Replica,
+    steps: &mut Steps,
+    to_lane: &mpsc::SyncSender<Arc<Step>>,
+    through: u64,
+) -> Result<(u64, [u8; 32], u64), RestoreError> {
+    let mut last = None;
+    let mut applied = 0u64;
+    while replica.next() <= through {
+        let Some(published) = steps.next_step()? else {
+            let why = match steps.ended() {
+                Some(why) => why.to_owned(),
+                None => "its end".to_owned(),
+            };
+            return Err(RestoreError::Diverged(format!("the store stops before {through}, which it holds: {why}")));
+        };
+        let cut = published.step.transition.cut;
+        if cut > through {
+            break;
+        }
+        let step = Arc::new(published.step);
+        replica
+            .advance(&step)
+            .map_err(|diverged| RestoreError::Diverged(format!("record {cut}: {diverged:?}")))?;
+        to_lane
+            .send(Arc::clone(&step))
+            .map_err(|_| RestoreError::Diverged(format!("the restart's market lane stopped before {cut}")))?;
+        let fold = publisher.fold_mut();
+        if let Some(count) = steps.count() {
+            count.restore(fold.count_mut());
+        }
+        if matches!(step.receipt, Receipt::Began { .. } | Receipt::Stopped { .. }) {
+            fold.end_history_session();
+        }
+        last = Some((cut, published.chain));
+        applied += 1;
+    }
+    match last {
+        Some((cut, chain)) => Ok((cut, chain, applied)),
+        None => Err(RestoreError::Diverged(format!("no stored record to apply through {through}"))),
+    }
 }
 
 /// A receipt's ops in their places: the ledger ops at `places`, the market ops at theirs.
