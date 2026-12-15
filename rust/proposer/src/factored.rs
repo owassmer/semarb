@@ -27,9 +27,44 @@ use exact::num::{PosMag, PosQ, Q};
 use exact::opt::Opt;
 use exact::sparse::{SparseGrowthProblem, SparseMatrix};
 
+use std::cell::Cell;
+use std::time::Instant;
+
 use crate::qmath::{q_floor_on_grid, q_lt, verdict_to_result, ProposerError};
 use crate::simplex::{solve_standard_form, verify_lp_solution, LpSolution, StandardFormLp};
 use crate::sparse_portfolio::{propose_joint_portfolio, JointPortfolioProposal};
+
+thread_local! {
+    static SEARCH_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+struct DeadlineGuard {
+    previous: Option<Instant>,
+}
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        SEARCH_DEADLINE.with(|slot| slot.set(self.previous));
+    }
+}
+
+/// Run `f` under an optional hard wall-clock search deadline checked across simplex pivots,
+/// cutting-plane iterations, and factored world-generation loops. Returns `ProposerError::BudgetExceeded`
+/// as soon as `Instant::now() >= deadline`, leaving all solver semantics untouched when `None` or
+/// before the deadline expires.
+pub fn with_deadline<T>(deadline: Option<Instant>, f: impl FnOnce() -> T) -> T {
+    let previous = SEARCH_DEADLINE.with(|slot| slot.replace(deadline));
+    let _guard = DeadlineGuard { previous };
+    f()
+}
+
+/// Check the current thread's active wall-clock search deadline (zero cost when unset).
+pub(crate) fn check_deadline() -> Result<(), ProposerError> {
+    if SEARCH_DEADLINE.with(|slot| slot.get().is_some_and(|d| Instant::now() >= d)) {
+        return Err(ProposerError::BudgetExceeded);
+    }
+    Ok(())
+}
 
 fn invalid(message: &str) -> ProposerError {
     ProposerError::InvalidInput(message.to_owned())
@@ -258,6 +293,7 @@ fn make_feasible(
         }
     }
     loop {
+        check_deadline()?;
         let rows = support
             .iter()
             .map(|p| evaluate(domain, candidate, p).map(|(_, _, rows)| rows))
@@ -316,6 +352,7 @@ pub fn worst_case(
     }
     make_feasible(domain, candidate, &mut support)?;
     loop {
+        check_deadline()?;
         let mut rows = Vec::with_capacity(support.len());
         let mut values = Vec::with_capacity(support.len());
         for p in &support {
@@ -512,6 +549,7 @@ pub fn solve(
     let mut initial = hold.clone();
     let mut rounds = 0usize;
     loop {
+        check_deadline()?;
         rounds = rounds
             .checked_add(1)
             .ok_or_else(|| invalid("search round overflow"))?;

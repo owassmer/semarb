@@ -36,7 +36,7 @@ use desk::markout::{latency::Routes, Fold as Markout};
 use desk::outcome::{
     credal::{source_risk, CredalSet},
     fills::Fills,
-    joint::{decide_priced, orders, Decision, Joint, Priced, Source, Tier},
+    joint::{decide_priced_bounded, orders, Decision, Joint, Priced, Source, Tier},
     menu::Scoped,
     observation::Head as ObservationHead,
     reward::Rewards,
@@ -526,6 +526,8 @@ fn decide_at(
     chain: [u8; 32],
     ledger: &Ledger,
     deadline_monotonic_ns: u64,
+    search_budget: Option<Duration>,
+    force_budget_hit: bool,
 ) -> Result<Option<Made>, String> {
     let cut = view.cut_u64();
     if evidence.cut > cut {
@@ -587,7 +589,14 @@ fn decide_at(
         decision,
         rates: priced,
         searches,
-    } = decide_priced(&scoped, &bankroll, &credal, &rates)?;
+    } = decide_priced_bounded(
+        &scoped,
+        &bankroll,
+        &credal,
+        &rates,
+        search_budget,
+        force_budget_hit,
+    )?;
     let t2 = Instant::now();
     let t3 = t2;
     let timing = json!({
@@ -613,7 +622,7 @@ fn decide_at(
     )?;
     let mut record = record(&joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests);
     record["system_one"] = lowered_summary(&evidence.census, lowered, &credal);
-    record["evidence"] = json!({
+    let mut ev_obj = json!({
         "cut": evidence.cut,
         "gaps": evidence.gaps,
         "counts": hex(&evidence.digest),
@@ -622,6 +631,10 @@ fn decide_at(
         "s1_resume": evidence.s1_resume,
         "seed": evidence.seed_digest.map(|d| hex(&d)),
     });
+    if decision.timed_out {
+        ev_obj["search_budget_hit"] = json!(true);
+    }
+    record["evidence"] = ev_obj;
     // The rate each pool's capital was priced at, where it is not the ledger's.
     let mut capital: BTreeMap<String, String> = BTreeMap::new();
     for ((origin, asset), at) in &priced {
@@ -2007,6 +2020,32 @@ fn recover_live_gap(
     Ok(())
 }
 
+/// Stamp every emitted order's monotonic deadline AFTER `decide_at` returns (`#2979` / `#3001`)
+/// using the current post-compute monotonic clock plus a stated per-order-kind validity window
+/// (`2 s` IOC / cancel, `5 s` guarded resting quote) so orders are never born expired.
+fn stamp_post_compute_deadlines(requests: &mut [OrderRequest]) -> Result<(), String> {
+    // classified(measured_machine): 2s IOC/cancel and 5s guarded resting post-compute wire validity windows
+    let ioc_valid_ns = 2_000_000_000u64;
+    // classified(measured_machine): 5s post-compute wire validity window for guarded resting quotes
+    let rest_valid_ns = 5_000_000_000u64;
+    let post_now = tape::clock::now().monotonic_ns;
+    for req in requests {
+        let window = match &req.act {
+            Act::Enter {
+                immediate: false, ..
+            } => rest_valid_ns,
+            Act::Enter {
+                immediate: true, ..
+            }
+            | Act::Cancel { .. } => ioc_valid_ns,
+        };
+        req.deadline_monotonic_ns = post_now
+            .checked_add(window)
+            .ok_or("post-compute deadline overflow")?;
+    }
+    Ok(())
+}
+
 /// Live desk decision loop: holds strictly ONE `Folded` replica (1× memory instead of 3×),
 /// drains capture's ring purely in RAM with ZERO disk I/O (reading `Routes` straight from
 /// `Applied.outcome.routes`), time-slices `SystemOne` in `50 ms` slices off the ring drain,
@@ -2085,7 +2124,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut compiler = Compiler::default();
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut took = Duration::from_secs(1);
     let mut chain: Option<[u8; 32]> = None;
     let mut moved = false;
     // classified(measured_machine): 50 ms SystemOne slice keeps ring drain >400x inside 20s 1 GiB ring capacity
@@ -2126,13 +2164,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if submitter_idle && moved {
             if let Some(at_chain) = chain {
                 let started = Instant::now();
-                let deadline = tape::clock::now()
-                    .monotonic_ns
-                    .checked_add(
-                        u64::try_from(took.as_nanos()).map_err(|_| "decision time overflow")?,
-                    )
-                    .ok_or("the deadline does not fit the clock")?;
                 let cut = follower.view().cut_u64();
+                // Hard 5-second wall-clock bound on any single live search (`#3001`): when hit,
+                // decide records a clean hold (`evidence.search_budget_hit: true`) and immediately
+                // re-decides on fresh ring evidence instead of one solve owning the process.
+                // classified(measured_machine): 5s hard wall-clock live search bound preventing single-solve stall
+                let live_search_budget = Some(Duration::from_secs(5));
                 let result = tally.borrow_evidence().and_then(|evidence| {
                     decide_at(
                         follower.folded(),
@@ -2141,10 +2178,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                         &mut kinds,
                         at_chain,
                         &ledger,
-                        deadline,
+                        0,
+                        live_search_budget,
+                        false,
                     )
                 });
-                took = started.elapsed().max(Duration::from_secs(1));
+                let took = started.elapsed().max(Duration::from_secs(1));
                 let seed_out = if !tally.fills.kinds.is_empty() || !tally.rewards.kinds.is_empty() {
                     Some(snapshot_seed_evidence(&tally))
                 } else {
@@ -2152,7 +2191,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 };
                 match result {
                     Ok(None) => {}
-                    Ok(Some(made)) => {
+                    Ok(Some(mut made)) => {
+                        // Stamp post-compute monotonic order deadlines AFTER `decide_at` returns
+                        // so orders are never born expired when a solve with new columns takes
+                        // longer than the prior empty cycle (`#2979` / `#3001`).
+                        stamp_post_compute_deadlines(&mut made.requests)?;
                         last_decided_cut = cut;
                         let mut guard =
                             lock.lock().map_err(|_| "the submitter lock is poisoned")?;
@@ -2271,7 +2314,9 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         let started = Instant::now();
         let chain: [u8; 32] = Sha256::digest(env.seq.0.to_le_bytes()).into();
         let made = match tally.borrow_evidence() {
-            Ok(evidence) => decide_at(view, &mut compiler, evidence, &mut kinds, chain, &ledger, 0),
+            Ok(evidence) => {
+                decide_at(view, &mut compiler, evidence, &mut kinds, chain, &ledger, 0, None, false)
+            }
             Err(reason) => Err(reason),
         };
         let line = match made {
@@ -2311,6 +2356,7 @@ struct Cited {
     s1_deferred: Vec<S1Batch>,
     s1_resume: Vec<S1ResumeBatch>,
     counts: String,
+    search_budget_hit: bool,
 }
 
 fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
@@ -2393,6 +2439,10 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         gaps = stated.clone();
         all_s1_deferred = stated_deferred.clone();
         all_s1_resume = stated_resume.clone();
+        let search_budget_hit = evidence
+            .get("search_budget_hit")
+            .and_then(Value::as_bool)
+            .is_some_and(|v| v);
         cited.insert(
             *cut,
             Cited {
@@ -2401,6 +2451,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 s1_deferred: stated_deferred,
                 s1_resume: stated_resume,
                 counts: counts.to_owned(),
+                search_budget_hit,
             },
         );
     }
@@ -2479,6 +2530,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 s1_deferred: stated_deferred,
                 s1_resume: stated_resume,
                 counts,
+                search_budget_hit,
             } = cited.get(*cut).ok_or("a decision without its evidence")?;
             let evidence = read
                 .get(at)
@@ -2490,7 +2542,17 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             {
                 return Err(format!("the evidence the decision at {cut} cites is not the tape's count"));
             }
-            let made = decide_at(fold.folded(), &mut compiler, evidence.as_ref(), &mut kinds, chain, &ledger, 0)?
+            let made = decide_at(
+                fold.folded(),
+                &mut compiler,
+                evidence.as_ref(),
+                &mut kinds,
+                chain,
+                &ledger,
+                0,
+                None,
+                *search_budget_hit,
+            )?
                 .ok_or_else(|| format!("a decision was recorded at cut {cut} with no funded pool"))?;
             if made.record != recorded {
                 return Err(format!("the decision recorded at cut {cut} differs from its replay"));
@@ -2825,6 +2887,8 @@ mod tests {
             chain,
             &ledger,
             0,
+            None,
+            false,
         )?
         .ok_or_else(|| {
             let bankroll = BankrollState::from_view(follower.folded(), &mut compiler, numeraire());
@@ -3494,7 +3558,9 @@ mod tests {
         );
         let mut rates = BTreeMap::new();
         rates.insert(("polymarket-us".into(), usd), Q::zero());
-        let priced = decide_priced(&scoped, &bankroll, &fill_laws, &rates).expect("decide_priced");
+        let priced =
+            desk::outcome::joint::decide_priced(&scoped, &bankroll, &fill_laws, &rates)
+                .expect("decide_priced");
         let lowered = LoweredJointRelation {
             coordinate_classes: BTreeMap::new(),
             claims: Vec::new(),
@@ -3598,5 +3664,55 @@ mod tests {
         tampered.rewards[0].1.filled = 99;
         assert!(apply_seed_evidence(&mut t2, &tampered).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn post_compute_order_deadlines_never_expire_after_slow_decision() {
+        let listing = Agreement::of(Name::of(b"polymarket-us market", b"pmus-deadline-test"));
+        let mut reqs = vec![
+            OrderRequest {
+                client_order_id: "ioc-1".into(),
+                origin: "polymarket-us".into(),
+                account: None,
+                act: Act::Enter {
+                    listing: listing.clone(),
+                    intent: OrderIntent::SellLong,
+                    quantity: Q::from_u64(10),
+                    limit: Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(2).unwrap()),
+                    immediate: true,
+                    post_only: false,
+                },
+                deadline_monotonic_ns: 0,
+                decision: None,
+                guards: Vec::new(),
+            },
+            OrderRequest {
+                client_order_id: "rest-1".into(),
+                origin: "kalshi".into(),
+                account: None,
+                act: Act::Enter {
+                    listing,
+                    intent: OrderIntent::BuyLong,
+                    quantity: Q::from_u64(10),
+                    limit: Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(50).unwrap()),
+                    immediate: false,
+                    post_only: true,
+                },
+                deadline_monotonic_ns: 0,
+                decision: None,
+                guards: Vec::new(),
+            },
+        ];
+        let before = tape::clock::now().monotonic_ns;
+        stamp_post_compute_deadlines(&mut reqs).expect("stamp deadlines");
+        assert!(
+            reqs[0].deadline_monotonic_ns >= before + 2_000_000_000,
+            "IOC deadline must sit >=2s after post-compute clock"
+        );
+        assert!(
+            reqs[1].deadline_monotonic_ns >= before + 5_000_000_000,
+            "resting quote deadline must sit >=5s after post-compute clock"
+        );
+        assert!(reqs[1].deadline_monotonic_ns > reqs[0].deadline_monotonic_ns);
     }
 }

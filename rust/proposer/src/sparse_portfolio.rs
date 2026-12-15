@@ -414,6 +414,7 @@ impl Tableau {
     /// then the minimum reduced-cost ratio with smallest column on ties.
     fn dual(&mut self) -> Result<(), ProposerError> {
         loop {
+            crate::factored::check_deadline()?;
             if !self.negative.is_empty() {
                 return Err(invalid("dual simplex lost dual feasibility"));
             }
@@ -1123,6 +1124,7 @@ fn accurate_log_terms(wealth: &[Q], minimum: u64, maximum_gap: &Q) -> Result<u64
     let error = q_div(maximum_gap, &Q::from_u64(4))?;
     let mut terms = minimum;
     loop {
+        crate::factored::check_deadline()?;
         let mut sufficient = true;
         for value in wealth {
             let interval = required(exact::logarithm::log_interval(value, terms))?;
@@ -1178,6 +1180,7 @@ pub fn propose_joint_portfolio(
     let mut iterations = 0usize;
     let mut pivots = 0usize;
     let status = 'search: loop {
+        crate::factored::check_deadline()?;
         if !q_lt(maximum_gap, &best.checked.gap) {
             break JointSearchStatus::GapSatisfied;
         }
@@ -1267,6 +1270,7 @@ pub fn propose_joint_portfolio(
             .map(|wealth| q_div(wealth, &Q::from_u64(2)))
             .collect::<Result<Vec<_>, _>>()?;
         loop {
+            crate::factored::check_deadline()?;
             let (mut next, projection_pivots) =
                 rational_search_point(problem, native_columns, master_candidate, &grid)?;
             let exact_target = next == *master_candidate;

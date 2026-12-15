@@ -40,6 +40,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 struct CapturedOrders {
     decisions_received: u64,
     orders: Vec<OrderRequest>,
+    expired_deadlines: u64,
     decode_errors: Vec<String>,
 }
 
@@ -91,9 +92,15 @@ fn serve_sockets(
                 Ok(Progress::Complete(pending)) => {
                     active = true;
                     let decoded = decode_all::<OrderRequest>(&pending.payload);
+                    let recv_mono = tape::clock::now().monotonic_ns;
                     if let Ok(mut guard) = captured.lock() {
                         match decoded {
-                            Ok(req) => guard.orders.push(req),
+                            Ok(req) => {
+                                if req.deadline_monotonic_ns <= recv_mono {
+                                    guard.expired_deadlines += 1;
+                                }
+                                guard.orders.push(req);
+                            }
                             Err(e) => guard.decode_errors.push(format!("{e:?}")),
                         }
                     }
@@ -168,6 +175,13 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("append began: {e}"))?;
     writer.flush().map_err(|e| format!("flush began: {e}"))?;
     drop(writer);
+    // Symlink source tape's content-addressed blob directory into `live_tape/blobs` so
+    // `decide live --tape live_tape` resolves governing document bodies identically to live capture.
+    let live_blobs = live_tape.join("blobs");
+    if !live_blobs.exists() {
+        std::os::unix::fs::symlink(src_blobs.root(), &live_blobs)
+            .map_err(|e| format!("symlink blobs: {e}"))?;
+    }
 
     let mut publisher = Publisher::new(Intake::with_blob_store(src_blobs));
     // classified(measured_machine): 1 GiB ring matching probe-2 ashburn host plan (1 << 30)
@@ -281,13 +295,16 @@ fn run() -> Result<(), String> {
     let mut wraps = 0u64;
     let mut nonzero_rates = 0u64;
     let mut max_rate = 0.0f64;
+    let mut max_searches_s = 0.0f64;
+    let mut max_columns = 0u64;
+    let mut max_scopes_kept = 0u64;
     let mut total_acts = 0usize;
     let mut decision_orders = 0usize;
-    let mut sample_lines: Vec<String> = Vec::new();
-    // classified(measured_machine): sample printout limits for drill report readability
-    let sample_head = 5usize;
-    // classified(measured_machine): max sample lines printed in drill summary
-    let sample_max = 10usize;
+    let mut all_lines: Vec<String> = Vec::new();
+    // classified(measured_machine): print first 4 and last 8 decisions to catch late-cycle stalls
+    let sample_head = 4usize;
+    // classified(measured_machine): print tail 8 decisions in drill summary
+    let sample_tail = 8usize;
     if report_path.exists() {
         let f = fs::File::open(&report_path).map_err(|e| format!("open report: {e}"))?;
         for line in BufReader::new(f).lines() {
@@ -334,31 +351,56 @@ fn run() -> Result<(), String> {
                 Some(a) => a.len(),
                 None => 0,
             };
+            if let Some(t) = row.get("timing") {
+                if let Some(s) = t.get("searches").and_then(Value::as_f64) {
+                    max_searches_s = max_searches_s.max(s);
+                }
+                if let Some(c) = t.get("columns").and_then(Value::as_u64) {
+                    max_columns = max_columns.max(c);
+                }
+                if let Some(sk) = t.get("scopes_kept").and_then(Value::as_u64) {
+                    max_scopes_kept = max_scopes_kept.max(sk);
+                }
+            }
+            let mut searches_s = 0.0f64;
+            if let Some(s) = row
+                .get("timing")
+                .and_then(|t| t.get("searches"))
+                .and_then(Value::as_f64)
+            {
+                searches_s = s;
+            }
             total_acts += acts;
             decision_orders += ords;
-            if (sample_lines.len() < sample_head || acts > 0) && sample_lines.len() < sample_max {
-                sample_lines.push(format!(
-                    "cut={} ev={} gaps={} cash={} rate={} tier={} acts={} orders={} fills={} rew={}",
-                    dec["cut"],
-                    dec["evidence"]["cut"],
-                    gaps,
-                    dec["cash"],
-                    rate_s,
-                    dec["tier"],
-                    acts,
-                    ords,
-                    dec["fill_laws"],
-                    dec["rewards"]
-                ));
-            }
+            all_lines.push(format!(
+                "cut={} ev={} gaps={} cols={} search={:.3}s cash={} rate={} tier={} acts={} orders={} rew={}",
+                dec["cut"],
+                dec["evidence"]["cut"],
+                gaps,
+                dec["columns_total"],
+                searches_s,
+                dec["cash"],
+                rate_s,
+                dec["tier"],
+                acts,
+                ords,
+                dec["rewards"]
+            ));
+        }
+    }
+    let mut sample_lines: Vec<String> = Vec::new();
+    for (idx, line) in all_lines.iter().enumerate() {
+        if idx < sample_head || idx + sample_tail >= all_lines.len() {
+            sample_lines.push(line.clone());
         }
     }
 
-    let (dec_recv, orders, decode_errs) = {
+    let (dec_recv, orders, expired_deadlines, decode_errs) = {
         let g = captured.lock().map_err(|_| "lock poisoned")?;
         (
             g.decisions_received,
             g.orders.clone(),
+            g.expired_deadlines,
             g.decode_errors.clone(),
         )
     };
@@ -396,6 +438,7 @@ fn run() -> Result<(), String> {
     println!("decisions_written   : {decisions} (socket_received={dec_recv})");
     println!("wraps_nonzero_gaps  : {wraps}");
     println!("nonzero_ledger_rates: {nonzero_rates} (max_rate={max_rate:.6})");
+    println!("max_searches_seconds: {max_searches_s:.4}s (max_columns={max_columns}, max_scopes_kept={max_scopes_kept})");
     println!("total_acts_chosen   : {total_acts}");
     println!("orders_in_decisions : {decision_orders}");
     println!(
@@ -403,6 +446,7 @@ fn run() -> Result<(), String> {
         orders.len()
     );
     println!("order_decode_errors : {}", decode_errs.len());
+    println!("expired_deadlines   : {expired_deadlines}");
     println!("state_persisted     : {state_exists} ({})", state_path.display());
     for s in &sample_lines {
         println!("  DECISION: {s}");
@@ -449,6 +493,9 @@ fn run() -> Result<(), String> {
     }
     if !decode_errs.is_empty() {
         return Err(format!("FAIL: order decode errors: {decode_errs:?}"));
+    }
+    if expired_deadlines > 0 {
+        return Err(format!("FAIL: expired_deadlines={expired_deadlines} (#2979 regression!)"));
     }
     if orders.is_empty() {
         return Err("FAIL: 0 orders emitted on wire".into());

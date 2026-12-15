@@ -43,10 +43,11 @@ use exact::{
     sparse::{SparseCoefficient, SparseMatrix},
 };
 use proposer::{
-    factored::{solve, worst_case, FactoredProblem, WorstCase},
-    qmath::q_floor_on_grid,
+    factored::{solve, with_deadline, worst_case, FactoredProblem, WorstCase},
+    qmath::{q_floor_on_grid, ProposerError},
 };
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 use view::Key;
 
 /// Where a column comes from.
@@ -116,6 +117,9 @@ pub struct Decision {
     /// The shadow price of every portfolio row at the searched portfolio: the growth one more
     /// unit of the row's bound would add. Empty where nothing was searched.
     pub prices: Vec<Q>,
+    /// True when a hard wall-clock search budget expired and the decision held cleanly so the
+    /// decider could re-decide on fresh evidence instead of one solve owning the process.
+    pub timed_out: bool,
 }
 
 fn positive(q: &Q) -> Result<PosQ, String> {
@@ -1214,10 +1218,35 @@ fn floor_units(x: &Q) -> Q {
     }
 }
 
+fn timed_out_decision(joint: &Joint) -> Decision {
+    let mut refusals = joint.refusals.clone();
+    *refusals
+        .entry("search: wall-clock budget exceeded".to_owned())
+        .or_default() += 1;
+    Decision {
+        tier: None,
+        units: joint.hold.clone(),
+        chosen: None,
+        holding: None,
+        generated: 0,
+        rounds: 0,
+        refusals,
+        prices: Vec::new(),
+        timed_out: true,
+    }
+}
+
 /// Decide at the cut: search the joint portfolio, take its whole units, and act only where the
 /// units' certified worst case exceeds holding's certified upper bound. The same comparison
 /// with no credal laws names a certified surplus.
 pub fn decide(joint: &Joint) -> Result<Decision, String> {
+    decide_bounded(joint, None)
+}
+
+/// Decide at the cut under an optional hard wall-clock search deadline. When the deadline expires
+/// inside any simplex pivot, cutting-plane step, or world-generation round, aborts cleanly and
+/// returns a hold (`timed_out: true`) without changing solver semantics when within budget.
+pub fn decide_bounded(joint: &Joint, deadline: Option<Instant>) -> Result<Decision, String> {
     let domain = &joint.problem.domain;
     if joint.columns.is_empty() || domain.scopes.is_empty() {
         return Ok(Decision {
@@ -1229,8 +1258,17 @@ pub fn decide(joint: &Joint) -> Result<Decision, String> {
             rounds: 0,
             refusals: joint.refusals.clone(),
             prices: Vec::new(),
+            timed_out: false,
         });
     }
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Ok(timed_out_decision(joint));
+    }
+    with_deadline(deadline, || decide_inner(joint, deadline))
+}
+
+fn decide_inner(joint: &Joint, deadline: Option<Instant>) -> Result<Decision, String> {
+    let domain = &joint.problem.domain;
     // Adaptive coarse-to-fine exact certification: start at `max(joint.precision, 1/4096)`
     // (`r <= 5`, 32 secants instead of 1024 on fractional $0.0001/bankroll grids) so clear wins
     // and clear holds certify in tens of milliseconds instead of 24+ seconds; only refine toward
@@ -1242,18 +1280,27 @@ pub fn decide(joint: &Joint) -> Result<Decision, String> {
     let mut prec = joint.precision.max(&coarse_floor);
     let (acts, units, chosen, holding, solution, prices, r_final, terms_final, r_hold, terms_hold) =
         loop {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(timed_out_decision(joint));
+            }
             let (r, terms) = resolution(domain, &joint.hold, &prec)?;
-            let (holding, generated) =
-                worst_case(domain, &joint.hold, &[], terms, r).map_err(|e| e.to_string())?;
-            let solution = solve(
+            let (holding, generated) = match worst_case(domain, &joint.hold, &[], terms, r) {
+                Ok(v) => v,
+                Err(ProposerError::BudgetExceeded) => return Ok(timed_out_decision(joint)),
+                Err(e) => return Err(e.to_string()),
+            };
+            let solution = match solve(
                 &joint.problem,
                 &joint.hold,
                 &generated,
                 terms,
                 &prec,
                 r,
-            )
-            .map_err(|e| e.to_string())?;
+            ) {
+                Ok(v) => v,
+                Err(ProposerError::BudgetExceeded) => return Ok(timed_out_decision(joint)),
+                Err(e) => return Err(e.to_string()),
+            };
             let units: Vec<Q> = solution.candidate.iter().map(floor_units).collect();
             // The master's row duals are of the cost it minimises, so a row's price is its negative.
             let prices: Vec<Q> = solution
@@ -1278,13 +1325,17 @@ pub fn decide(joint: &Joint) -> Result<Decision, String> {
                         rounds: solution.rounds,
                         refusals: joint.refusals.clone(),
                         prices,
+                        timed_out: false,
                     });
                 }
             } else {
                 let (r_units, terms_units) = resolution(domain, &units, &prec)?;
                 let (chosen, _) =
-                    worst_case(domain, &units, &solution.generated, terms_units, r_units)
-                        .map_err(|e| e.to_string())?;
+                    match worst_case(domain, &units, &solution.generated, terms_units, r_units) {
+                        Ok(v) => v,
+                        Err(ProposerError::BudgetExceeded) => return Ok(timed_out_decision(joint)),
+                        Err(e) => return Err(e.to_string()),
+                    };
                 let acts = chosen.lower.lower.compare(&holding.upper) == Cmp::Greater;
                 let ambiguous = !acts
                     && prec.compare(&joint.precision) == Cmp::Greater
@@ -1315,10 +1366,16 @@ pub fn decide(joint: &Joint) -> Result<Decision, String> {
         for scope in &mut bare.scopes {
             scope.terms = Vec::new();
         }
-        let (surplus, gen) =
-            worst_case(&bare, &units, &[], terms_final, r_final).map_err(|e| e.to_string())?;
-        let (bare_hold, _) =
-            worst_case(&bare, &joint.hold, &gen, terms_hold, r_hold).map_err(|e| e.to_string())?;
+        let (surplus, gen) = match worst_case(&bare, &units, &[], terms_final, r_final) {
+            Ok(v) => v,
+            Err(ProposerError::BudgetExceeded) => return Ok(timed_out_decision(joint)),
+            Err(e) => return Err(e.to_string()),
+        };
+        let (bare_hold, _) = match worst_case(&bare, &joint.hold, &gen, terms_hold, r_hold) {
+            Ok(v) => v,
+            Err(ProposerError::BudgetExceeded) => return Ok(timed_out_decision(joint)),
+            Err(e) => return Err(e.to_string()),
+        };
         if surplus.lower.lower.compare(&bare_hold.upper) == Cmp::Greater {
             Some(Tier::CertifiedSurplus)
         } else {
@@ -1334,6 +1391,7 @@ pub fn decide(joint: &Joint) -> Result<Decision, String> {
         rounds: solution.rounds,
         refusals: joint.refusals.clone(),
         prices,
+        timed_out: false,
     })
 }
 
@@ -1417,6 +1475,22 @@ pub fn decide_priced(
     credal: &CredalSet,
     base: &BTreeMap<(String, Key), Q>,
 ) -> Result<Priced, String> {
+    decide_priced_bounded(scoped, bankroll, credal, base, None, false)
+}
+
+/// Decide at the cut with capital priced by the decision itself, under an optional hard
+/// wall-clock `search_budget`. When `search_budget` expires inside any search round (or when
+/// `force_budget_hit` is `true` during deterministic `decide replay` of a recorded timeout),
+/// returns the last completed acting decision if any or else a clean hold (`timed_out: true`).
+pub fn decide_priced_bounded(
+    scoped: &Scoped,
+    bankroll: &BankrollState,
+    credal: &CredalSet,
+    base: &BTreeMap<(String, Key), Q>,
+    search_budget: Option<Duration>,
+    force_budget_hit: bool,
+) -> Result<Priced, String> {
+    let deadline = search_budget.map(|b| Instant::now() + b);
     let mut rates = base.clone();
     let mut searches = 0usize;
     let mut acted: Option<Priced> = None;
@@ -1425,8 +1499,36 @@ pub fn decide_priced(
     let max_searches = 8usize;
     loop {
         let joint = assemble(scoped, bankroll, credal, &rates)?;
-        let decision = decide(&joint)?;
+        if force_budget_hit || deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(match acted {
+                Some(mut last) => {
+                    last.searches = searches.max(1);
+                    last
+                }
+                None => Priced {
+                    decision: timed_out_decision(&joint),
+                    joint,
+                    rates,
+                    searches: searches.max(1),
+                },
+            });
+        }
+        let decision = decide_bounded(&joint, deadline)?;
         searches += 1;
+        if decision.timed_out {
+            return Ok(match acted {
+                Some(mut last) => {
+                    last.searches = searches;
+                    last
+                }
+                None => Priced {
+                    joint,
+                    decision,
+                    rates,
+                    searches,
+                },
+            });
+        }
         if decision.tier.is_none() || taken.contains(&decision.units) || searches >= max_searches {
             return Ok(match acted {
                 Some(mut last) => {

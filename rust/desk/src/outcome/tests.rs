@@ -586,4 +586,53 @@ mod decision {
         assert!(end == Q::from_u64(20_802).mul(&per_day));
         assert!(after_business_days(&friday_noon, 0).unwrap() == friday_noon);
     }
+
+    #[test]
+    fn wall_clock_search_bound_holds_cleanly_when_budget_expires() {
+        let (scoped, bankroll, leg) = one_take(10);
+        let credal = edge(&leg);
+        let rates = BTreeMap::new();
+        // Positive control: unbounded search acts cleanly with `timed_out == false`.
+        let normal = super::super::joint::decide_priced_bounded(
+            &scoped,
+            &bankroll,
+            &credal,
+            &rates,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(normal.decision.tier, Some(Tier::CredalGrowth));
+        assert!(!normal.decision.timed_out);
+        // Adversarial control: expired budget aborts immediately, holds cleanly, and flags timeout.
+        let expired = super::super::joint::decide_priced_bounded(
+            &scoped,
+            &bankroll,
+            &credal,
+            &rates,
+            Some(std::time::Duration::ZERO),
+            false,
+        )
+        .unwrap();
+        assert_eq!(expired.decision.tier, None);
+        assert!(expired.decision.timed_out);
+        assert!(expired.decision.units == expired.joint.hold);
+        assert!(expired
+            .decision
+            .refusals
+            .contains_key("search: wall-clock budget exceeded"));
+        // Replay control: `force_budget_hit = true` reproduces the exact timed-out hold deterministically.
+        let replayed = super::super::joint::decide_priced_bounded(
+            &scoped,
+            &bankroll,
+            &credal,
+            &rates,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(replayed.decision.tier, None);
+        assert!(replayed.decision.timed_out);
+        assert!(replayed.decision.units == replayed.joint.hold);
+    }
 }

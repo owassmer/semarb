@@ -391,6 +391,7 @@ fn run_bland_phase(
 ) -> Result<Option<usize>, ProposerError> {
     let m = rows.len();
     loop {
+        crate::factored::check_deadline()?;
         // Bland entering rule: smallest column index with strictly negative reduced cost.
         let mut enter_opt: Option<usize> = None;
         let mut j: usize = 0;

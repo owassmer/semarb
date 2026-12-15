@@ -195,6 +195,7 @@ pub enum ProposerError {
     },
     Rejected(RejectReason),
     VerificationFailed(String),
+    BudgetExceeded,
 }
 
 impl fmt::Debug for ProposerError {
@@ -229,6 +230,7 @@ impl fmt::Display for ProposerError {
             ProposerError::VerificationFailed(msg) => {
                 write!(f, "witness verification failed: {msg}")
             }
+            ProposerError::BudgetExceeded => write!(f, "search wall-clock budget exceeded"),
         }
     }
 }
