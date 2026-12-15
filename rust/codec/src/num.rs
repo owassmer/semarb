@@ -16,6 +16,68 @@ pub fn read_q(bytes: &[u8]) -> Option<Q> {
     read_decimal(bytes, Exponents::UpTo { greatest: 64 })
 }
 
+// classified(wire_fact): venues write their numbers in decimal digits, each worth ten of the next
+const TEN: u128 = 10;
+
+/// The figure these bytes write, read from the digits with no rational in between: the decimal
+/// 64 bits hold where it is one, and its sign. `None` where [`read_q`] reads no numeral in them,
+/// so the two read the same tokens and refuse the same tokens. A numeral with an exponent is read
+/// whole by [`read_q`], whose bound on exponents is the source's.
+pub fn read_figure(bytes: &[u8]) -> Option<view::Figure> {
+    if bytes.iter().any(|byte| matches!(*byte, b'e' | b'E')) {
+        let q = read_q(bytes)?;
+        let sign = match &q {
+            Q::Zero => std::cmp::Ordering::Equal,
+            Q::Of { sign: Sign::Pos, .. } => std::cmp::Ordering::Greater,
+            Q::Of { sign: Sign::Neg, .. } => std::cmp::Ordering::Less,
+        };
+        return Some(view::Figure { decimal: view::Decimal64::of(&q), sign });
+    }
+    let (negative, digits) = match bytes.split_first() {
+        Some((&b'-', rest)) => (true, rest),
+        Some((&b'+', rest)) => (false, rest),
+        Some(_) | None => (false, bytes),
+    };
+    // The digits after leading zeros, as one integer while it fits; the zeros after its last
+    // other digit are counted, not taken, so a figure's units are its fewest.
+    let mut mantissa = Some(0u128);
+    let (mut count, mut fraction, mut trailing) = (0usize, 0usize, 0usize);
+    let (mut point, mut nonzero) = (false, false);
+    for &byte in digits {
+        match byte {
+            b'.' if !point => point = true,
+            b'0' => {
+                count += 1;
+                fraction += usize::from(point);
+                trailing += usize::from(nonzero);
+            }
+            b'1'..=b'9' => {
+                count += 1;
+                fraction += usize::from(point);
+                nonzero = true;
+                let digit = u128::from(byte - b'0');
+                mantissa = mantissa.and_then(|mut taken| {
+                    for _ in 0..trailing {
+                        taken = taken.checked_mul(TEN)?;
+                    }
+                    taken.checked_mul(TEN)?.checked_add(digit)
+                });
+                trailing = 0;
+            }
+            _ => return None,
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    if !nonzero {
+        return Some(view::Figure { decimal: view::Decimal64::from_digits(negative, 0, 0, 0), sign: std::cmp::Ordering::Equal });
+    }
+    let sign = if negative { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+    let decimal = mantissa.and_then(|taken| view::Decimal64::from_digits(negative, taken, trailing, fraction));
+    Some(view::Figure { decimal, sign })
+}
+
 /// Parse an exact decimal string (plain or scientific notation) into `exact::num::Q`.
 pub fn parse_q_str(origin: &str, channel: &str, field: &str, text: &str) -> Result<Q, DecodeError> {
     let trimmed = text.trim();

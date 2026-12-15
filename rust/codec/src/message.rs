@@ -44,7 +44,29 @@ fn text_at(root: Value<'_>, path: &[&str]) -> Option<String> {
     stated_text(at).map(std::borrow::Cow::into_owned)
 }
 
+/// The piece of the text at the members `path` of a frame that a message's frames are told apart
+/// by, borrowed from the frame where its text holds no escape.
+fn dispatch_piece<'d>(root: Value<'d>, path: &[&str], cut: char, index: usize) -> Option<std::borrow::Cow<'d, str>> {
+    match stated_at(root, path)? {
+        std::borrow::Cow::Borrowed(text) => text.split(cut).nth(index).map(std::borrow::Cow::Borrowed),
+        std::borrow::Cow::Owned(text) => text.split(cut).nth(index).map(|piece| std::borrow::Cow::Owned(piece.to_owned())),
+    }
+}
+
+/// The whole text at the members `path` of a frame, where it states one, borrowed from the frame
+/// where it holds no escape.
+fn stated_at<'d>(root: Value<'d>, path: &[&str]) -> Option<std::borrow::Cow<'d, str>> {
+    let mut at = root;
+    for name in path {
+        at = at.member(name)?;
+    }
+    stated_text(at)
+}
+
+pub mod books;
+
 mod generated {
+    use super::books::{BookFrame, BookStatement};
     use super::{dispatch_token, Frame, Kind, Stated, Statement, Value};
     use crate::DecodeError;
 

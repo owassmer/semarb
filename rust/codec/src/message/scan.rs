@@ -60,6 +60,17 @@ struct Node {
 pub struct Doc<'a> {
     text: &'a str,
     nodes: Vec<Node>,
+    /// The scan's other buffers, kept for [`Doc::into_buffers`].
+    open: Vec<usize>,
+    names: Vec<(usize, usize)>,
+}
+
+/// The buffers a scan fills, so a reader that scans payload after payload allocates them once.
+#[derive(Debug, Default)]
+pub struct Buffers {
+    nodes: Vec<Node>,
+    open: Vec<usize>,
+    names: Vec<(usize, usize)>,
 }
 
 /// One value of a scanned text.
@@ -236,140 +247,157 @@ fn unescape(raw: &str) -> Option<String> {
     Some(out)
 }
 
-impl<'a> Doc<'a> {
-    /// Read one JSON text: the whole payload, with nothing but whitespace after its value.
-    pub fn scan(payload: &'a [u8]) -> Result<Doc<'a>, Refusal> {
-        let text = match std::str::from_utf8(payload) {
-            Ok(text) => text,
-            Err(e) => return refuse(e.valid_up_to(), "invalid UTF-8"),
+/// Scan `bytes` into `nodes`, one per value, using `open` and `names` as the scan's working
+/// stacks.
+fn fill(bytes: &[u8], nodes: &mut Vec<Node>, open: &mut Vec<usize>, names: &mut Vec<(usize, usize)>) -> Result<(), Refusal> {
+    let mut pending: Option<(usize, usize, bool)> = None;
+    let mut i = skip(bytes, 0);
+    let name = |bytes: &[u8], i: &mut usize| -> Result<(usize, usize, bool), Refusal> {
+        if bytes.get(*i) != Some(&b'"') {
+            return refuse(*i, "expected a member name");
+        }
+        let (close, escaped) = string(bytes, *i)?;
+        let stated = (*i + 1, close, escaped);
+        *i = skip(bytes, close + 1);
+        if bytes.get(*i) != Some(&b':') {
+            return refuse(*i, "expected ':' after a member name");
+        }
+        *i = skip(bytes, *i + 1);
+        Ok(stated)
+    };
+    'value: loop {
+        let named = pending.take();
+        let at = nodes.len();
+        let mut push = |kind: Kind, start: usize, stop: usize, escaped: bool| {
+            nodes.push(Node {
+                kind,
+                start,
+                stop,
+                name: named.map(|(a, b, _)| (a, b)),
+                next: at + 1,
+                escaped,
+                name_escaped: named.is_some_and(|(_, _, e)| e),
+            });
         };
-        let bytes = payload;
-        let mut nodes: Vec<Node> = Vec::new();
-        let mut open: Vec<usize> = Vec::new();
-        let mut names: Vec<&[u8]> = Vec::new();
-        let mut pending: Option<(usize, usize, bool)> = None;
-        let mut i = skip(bytes, 0);
-        let name = |bytes: &[u8], i: &mut usize| -> Result<(usize, usize, bool), Refusal> {
-            if bytes.get(*i) != Some(&b'"') {
-                return refuse(*i, "expected a member name");
+        match bytes.get(i) {
+            Some(b'{') => {
+                push(Kind::Object, i, i, false);
+                open.push(at);
+                i = skip(bytes, i + 1);
+                if bytes.get(i) != Some(&b'}') {
+                    pending = Some(name(bytes, &mut i)?);
+                    continue 'value;
+                }
             }
-            let (close, escaped) = string(bytes, *i)?;
-            let stated = (*i + 1, close, escaped);
-            *i = skip(bytes, close + 1);
-            if bytes.get(*i) != Some(&b':') {
-                return refuse(*i, "expected ':' after a member name");
+            Some(b'[') => {
+                push(Kind::Array, i, i, false);
+                open.push(at);
+                i = skip(bytes, i + 1);
+                if bytes.get(i) != Some(&b']') {
+                    continue 'value;
+                }
             }
-            *i = skip(bytes, *i + 1);
-            Ok(stated)
-        };
-        'value: loop {
-            let named = pending.take();
-            let at = nodes.len();
-            let mut push = |kind: Kind, start: usize, stop: usize, escaped: bool| {
-                nodes.push(Node {
-                    kind,
-                    start,
-                    stop,
-                    name: named.map(|(a, b, _)| (a, b)),
-                    next: at + 1,
-                    escaped,
-                    name_escaped: named.is_some_and(|(_, _, e)| e),
-                });
+            Some(b'"') => {
+                let (close, escaped) = string(bytes, i)?;
+                push(Kind::String, i + 1, close, escaped);
+                i = close + 1;
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                let stop = number(bytes, i)?;
+                push(Kind::Number, i, stop, false);
+                i = stop;
+            }
+            Some(b't') if bytes.get(i..i + 4) == Some(b"true".as_slice()) => {
+                push(Kind::Flag(true), i, i + 4, false);
+                i += 4;
+            }
+            Some(b'f') if bytes.get(i..i + 5) == Some(b"false".as_slice()) => {
+                push(Kind::Flag(false), i, i + 5, false);
+                i += 5;
+            }
+            Some(b'n') if bytes.get(i..i + 4) == Some(b"null".as_slice()) => {
+                push(Kind::Null, i, i + 4, false);
+                i += 4;
+            }
+            Some(_) | None => return refuse(i, "expected a value"),
+        }
+        // After a value, or at the closer of a container that holds none.
+        loop {
+            i = skip(bytes, i);
+            let Some(&container) = open.last() else {
+                if i == bytes.len() {
+                    return Ok(());
+                }
+                return refuse(i, "bytes after the value");
             };
-            match bytes.get(i) {
-                Some(b'{') => {
-                    push(Kind::Object, i, i, false);
-                    open.push(at);
+            let object = nodes[container].kind == Kind::Object;
+            match (bytes.get(i), object) {
+                (Some(b'}'), true) | (Some(b']'), false) => {
+                    let end = nodes.len();
+                    if object {
+                        names.clear();
+                        let mut child = container + 1;
+                        while child < end {
+                            let node = &nodes[child];
+                            if let Some(name) = node.name {
+                                names.push(name);
+                            }
+                            child = node.next;
+                        }
+                        names.sort_unstable_by(|a, b| bytes[a.0..a.1].cmp(&bytes[b.0..b.1]));
+                        if names.iter().zip(names.iter().skip(1)).any(|(a, b)| bytes[a.0..a.1] == bytes[b.0..b.1]) {
+                            return refuse(i, "a member name stated twice in one object");
+                        }
+                    }
+                    let node = &mut nodes[container];
+                    node.stop = i + 1;
+                    node.next = end;
+                    open.pop();
+                    i += 1;
+                }
+                (Some(b','), _) => {
                     i = skip(bytes, i + 1);
-                    if bytes.get(i) != Some(&b'}') {
+                    if object {
                         pending = Some(name(bytes, &mut i)?);
-                        continue 'value;
                     }
+                    continue 'value;
                 }
-                Some(b'[') => {
-                    push(Kind::Array, i, i, false);
-                    open.push(at);
-                    i = skip(bytes, i + 1);
-                    if bytes.get(i) != Some(&b']') {
-                        continue 'value;
-                    }
-                }
-                Some(b'"') => {
-                    let (close, escaped) = string(bytes, i)?;
-                    push(Kind::String, i + 1, close, escaped);
-                    i = close + 1;
-                }
-                Some(b'-' | b'0'..=b'9') => {
-                    let stop = number(bytes, i)?;
-                    push(Kind::Number, i, stop, false);
-                    i = stop;
-                }
-                Some(b't') if bytes.get(i..i + 4) == Some(b"true".as_slice()) => {
-                    push(Kind::Flag(true), i, i + 4, false);
-                    i += 4;
-                }
-                Some(b'f') if bytes.get(i..i + 5) == Some(b"false".as_slice()) => {
-                    push(Kind::Flag(false), i, i + 5, false);
-                    i += 5;
-                }
-                Some(b'n') if bytes.get(i..i + 4) == Some(b"null".as_slice()) => {
-                    push(Kind::Null, i, i + 4, false);
-                    i += 4;
-                }
-                Some(_) | None => return refuse(i, "expected a value"),
-            }
-            // After a value, or at the closer of a container that holds none.
-            loop {
-                i = skip(bytes, i);
-                let Some(&container) = open.last() else {
-                    if i == bytes.len() {
-                        return Ok(Doc { text, nodes });
-                    }
-                    return refuse(i, "bytes after the value");
-                };
-                let object = nodes[container].kind == Kind::Object;
-                match (bytes.get(i), object) {
-                    (Some(b'}'), true) | (Some(b']'), false) => {
-                        let end = nodes.len();
-                        if object {
-                            names.clear();
-                            let mut child = container + 1;
-                            while child < end {
-                                let node = &nodes[child];
-                                if let Some((a, b)) = node.name {
-                                    names.push(&bytes[a..b]);
-                                }
-                                child = node.next;
-                            }
-                            names.sort_unstable();
-                            let mut last: Option<&[u8]> = None;
-                            for stated in &names {
-                                if last == Some(*stated) {
-                                    return refuse(i, "a member name stated twice in one object");
-                                }
-                                last = Some(*stated);
-                            }
-                        }
-                        let node = &mut nodes[container];
-                        node.stop = i + 1;
-                        node.next = end;
-                        open.pop();
-                        i += 1;
-                    }
-                    (Some(b','), _) => {
-                        i = skip(bytes, i + 1);
-                        if object {
-                            pending = Some(name(bytes, &mut i)?);
-                        }
-                        continue 'value;
-                    }
-                    (Some(_) | None, _) => {
-                        return refuse(i, "expected ',' or the end of the object or array")
-                    }
+                (Some(_) | None, _) => {
+                    return refuse(i, "expected ',' or the end of the object or array")
                 }
             }
         }
     }
+}
+
+impl<'a> Doc<'a> {
+    /// Read one JSON text: the whole payload, with nothing but whitespace after its value.
+    pub fn scan(payload: &'a [u8]) -> Result<Doc<'a>, Refusal> {
+        Self::scan_in(payload, Buffers::default()).map_err(|(why, _)| why)
+    }
+
+    /// [`Doc::scan`] in `buffers`, which the scan gives back where it refuses the payload and
+    /// [`Doc::into_buffers`] gives back after.
+    pub fn scan_in(payload: &'a [u8], buffers: Buffers) -> Result<Doc<'a>, (Refusal, Buffers)> {
+        let Buffers { mut nodes, mut open, mut names } = buffers;
+        nodes.clear();
+        open.clear();
+        names.clear();
+        let text = match std::str::from_utf8(payload) {
+            Ok(text) => text,
+            Err(e) => return Err((Refusal { at: e.valid_up_to(), why: "invalid UTF-8" }, Buffers { nodes, open, names })),
+        };
+        match fill(payload, &mut nodes, &mut open, &mut names) {
+            Ok(()) => Ok(Doc { text, nodes, open, names }),
+            Err(why) => Err((why, Buffers { nodes, open, names })),
+        }
+    }
+
+    /// The buffers this text was scanned in, for the next scan.
+    pub fn into_buffers(self) -> Buffers {
+        Buffers { nodes: self.nodes, open: self.open, names: self.names }
+    }
+
 
     /// The text's one value.
     pub fn root(&self) -> Value<'_> {

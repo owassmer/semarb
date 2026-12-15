@@ -1427,6 +1427,130 @@ fn write_record(out: &mut String, record: &Record) {
     let _ = writeln!(out, "}}");
 }
 
+/// Whether a record declares a listing's book.
+fn declares_book(record: &Record) -> bool {
+    matches!(&record.declares, Declares::Event { kind, .. } if kind == "book")
+}
+
+/// A book record read a second way, for its book alone: the same walk of the same declaration,
+/// each token handed to a [`BookStatement`] that reads a level's figures from the venue's digits
+/// as whole numbers of decimal units, with no rational in between and nothing allocated once its
+/// buffers have grown.
+fn write_book_twin(out: &mut String, record: &Record) {
+    let Declares::Event { constants, .. } = &record.declares else {
+        return;
+    };
+    let _ = writeln!(
+        out,
+        "\n/// `{}`'s `{}` record, read for its book alone.",
+        record.venue, record.name
+    );
+    let _ = writeln!(
+        out,
+        "fn books_{}(st: &mut BookStatement, r: Value<'_>) -> Result<(), DecodeError> {{",
+        record.function
+    );
+    let _ = writeln!(out, "    st.begin({}, {});", lit(&record.venue), lit(&record.name));
+    if !record.conditions.is_empty() {
+        let kinds = record.conditions.iter().map(bool::to_string).collect::<Vec<_>>().join(", ");
+        let _ = writeln!(out, "    st.conditions(&[{kinds}]);");
+    }
+    for (slot, code, slot_type) in constants {
+        match slot_type {
+            SlotType::Name => {
+                let _ = writeln!(out, "    st.slot_name_code({}, {});", lit(slot), lit(code));
+            }
+            // A book's constants are names; were another to reach here, the build stops.
+            SlotType::Asset | SlotType::Decimal | SlotType::Instant | SlotType::Agreement => {
+                let _ = writeln!(out, "    compile_error!(\"a book states a constant that is no name\");");
+            }
+        }
+    }
+    read_shape(out, 1, &record.shape, "r", &[], 0);
+    let _ = writeln!(out, "    Ok(())");
+    let _ = writeln!(out, "}}");
+}
+
+/// The walk from `from` to each record of one place, read for books alone: a book record by its
+/// twin, and any other record found only as a statement between books, which ends a batch of
+/// updates as its event does in the full reading.
+fn write_book_place(
+    out: &mut String,
+    depth: usize,
+    counter: &mut usize,
+    records: &BTreeMap<String, Record>,
+    stated: &Place,
+    from: &str,
+) -> Result<(), String> {
+    let record = records
+        .get(&stated.record)
+        .ok_or(format!("no record {:?} is declared", stated.record))?;
+    let pad = "    ".repeat(depth);
+    *counter += 1;
+    let label = format!("'b{counter}");
+    let leaves = stated.each.iter().any(|step| match step {
+        Step::Member(_) | Step::Index(_) => true,
+        Step::Each => false,
+    });
+    let on = stated.on.iter().map(|token| lit(token)).collect::<Vec<_>>().join(" | ");
+    if !on.is_empty() {
+        let _ = writeln!(out, "{pad}if matches!(&*dispatch, {on}) {{");
+    }
+    if leaves {
+        let _ = writeln!(out, "{pad}{label}: {{");
+    } else {
+        let _ = writeln!(out, "{pad}{{");
+    }
+    let mut var = from.to_owned();
+    let mut level = depth + 1;
+    let mut closers = Vec::new();
+    for step in &stated.each {
+        *counter += 1;
+        let next = format!("v{counter}");
+        let pad = "    ".repeat(level);
+        match step {
+            Step::Member(name) => {
+                let _ = writeln!(out, "{pad}let Some({next}) = {var}.member({}) else {{", lit(name));
+                let _ = writeln!(out, "{pad}    break {label};");
+                let _ = writeln!(out, "{pad}}};");
+            }
+            Step::Index(position) => {
+                let _ = writeln!(out, "{pad}let Some({next}) = {var}.elements().nth({position}) else {{");
+                let _ = writeln!(out, "{pad}    break {label};");
+                let _ = writeln!(out, "{pad}}};");
+            }
+            Step::Each => {
+                let _ = writeln!(out, "{pad}for {next} in {var}.elements() {{");
+                closers.push(level);
+                level += 1;
+            }
+        }
+        var = next;
+    }
+    let pad = "    ".repeat(level);
+    if declares_book(record) {
+        let _ = writeln!(out, "{pad}books_{}(st, {var})?;", record.function);
+        let _ = writeln!(out, "{pad}if st.holds() {{");
+        let _ = writeln!(out, "{pad}    st.finish(out)?;");
+        let _ = writeln!(out, "{pad}}}");
+        // What a book record holds is stated after it.
+        if !stated.holds.is_empty() {
+            let _ = writeln!(out, "{pad}out.barrier();");
+        }
+    } else {
+        let _ = writeln!(out, "{pad}let _ = {var};");
+        let _ = writeln!(out, "{pad}out.barrier();");
+    }
+    for level in closers.iter().rev() {
+        let _ = writeln!(out, "{}}}", "    ".repeat(*level));
+    }
+    let _ = writeln!(out, "{}}}", "    ".repeat(depth));
+    if !on.is_empty() {
+        let _ = writeln!(out, "{}}}", "    ".repeat(depth));
+    }
+    Ok(())
+}
+
 /// The statement a record's reading ends in.
 fn finish(record: &Record) -> String {
     let end = match &record.declares {
@@ -1650,6 +1774,8 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
         "// Written by build.rs from the records and messages rows/sources declares. Not edited.\n",
     );
     let mut messages: BTreeMap<String, String> = BTreeMap::new();
+    // Each message that states books, by its reading for books alone.
+    let mut book_messages: BTreeMap<String, String> = BTreeMap::new();
     // Each message's frames that are whole texts and state nothing (a keepalive's reply).
     let mut literals: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (file, doc) in sources {
@@ -1676,6 +1802,9 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
             let record = record(venue, origin, name, stated)
                 .map_err(|why| within(format!("record {name:?}: {why}")))?;
             write_record(&mut out, &record);
+            if declares_book(&record) {
+                write_book_twin(&mut out, &record);
+            }
             records.insert(name.clone(), record);
         }
         let stated_messages = stated_messages
@@ -1687,6 +1816,9 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
             let function = format!("message_{}", ident(name));
             let mut body = String::new();
             let mut counter = 0;
+            let mut book_body = String::new();
+            let mut book_counter = 0;
+            let mut books = false;
             let map = stated.as_object().ok_or(within("not an object".into()))?;
             for key in map.keys() {
                 if !matches!(key.as_str(), "provenance" | "places" | "dispatch" | "session" | "literals" | "batched") {
@@ -1760,6 +1892,8 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                 whole |= is_whole;
                 write_place(&mut body, 1, &mut counter, &records, &stated, "root", !is_whole)
                     .map_err(within)?;
+                books |= records.get(&stated.record).is_some_and(declares_book);
+                write_book_place(&mut book_body, 1, &mut book_counter, &records, &stated, "root").map_err(within)?;
                 let mut pending = vec![&stated];
                 while let Some(next) = pending.pop() {
                     held.insert(next.record.clone());
@@ -1800,32 +1934,33 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
             }
             // Frames that are the session's own (a subscription's acknowledgement), by a token
             // the declaration lists, state nothing.
-            if let Some(stated) = map.get("session") {
-                let at = path(stated.get("at").and_then(Value::as_str).ok_or(within("session states no path".into()))?)
-                    .map_err(within)?;
-                let mut members = Vec::new();
-                for step in &at {
-                    match step {
-                        Step::Member(name) => members.push(lit(name)),
-                        Step::Each | Step::Index(_) => {
-                            return Err(within("a session path is member names alone".into()))
+            let session = match map.get("session") {
+                None => None,
+                Some(stated) => {
+                    let at = path(stated.get("at").and_then(Value::as_str).ok_or(within("session states no path".into()))?)
+                        .map_err(within)?;
+                    let mut members = Vec::new();
+                    for step in &at {
+                        match step {
+                            Step::Member(name) => members.push(lit(name)),
+                            Step::Each | Step::Index(_) => {
+                                return Err(within("a session path is member names alone".into()))
+                            }
                         }
                     }
+                    let tokens = stated
+                        .get("in")
+                        .and_then(Value::as_array)
+                        .filter(|tokens| !tokens.is_empty())
+                        .ok_or(within("session lists the tokens of the session's frames".into()))?
+                        .iter()
+                        .map(|token| token.as_str().map(lit).ok_or(within("a session token is text".into())))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Some((members.join(", "), tokens.join(" | ")))
                 }
-                let tokens = stated
-                    .get("in")
-                    .and_then(Value::as_array)
-                    .filter(|tokens| !tokens.is_empty())
-                    .ok_or(within("session lists the tokens of the session's frames".into()))?
-                    .iter()
-                    .map(|token| token.as_str().map(lit).ok_or(within("a session token is text".into())))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let _ = writeln!(
-                    out,
-                    "    if matches!(super::text_at(root, &[{}]).as_deref(), Some({})) {{",
-                    members.join(", "),
-                    tokens.join(" | ")
-                );
+            };
+            if let Some((members, tokens)) = &session {
+                let _ = writeln!(out, "    if matches!(super::text_at(root, &[{members}]).as_deref(), Some({tokens})) {{");
                 let _ = writeln!(out, "        return Ok(());");
                 let _ = writeln!(out, "    }}");
             }
@@ -1853,6 +1988,49 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                 let _ = writeln!(out, "    }}");
             }
             let _ = writeln!(out, "}}");
+            if books {
+                // The same message read for its books alone, frame by frame as above.
+                let twin = format!("books_{function}");
+                let twin_one = if batched { format!("{twin}_frame") } else { twin.clone() };
+                if batched {
+                    let _ = writeln!(out, "\n/// The `{name}` message's books: one frame, or a list of frames.");
+                    let _ = writeln!(
+                        out,
+                        "fn {twin}(root: Value<'_>, st: &mut BookStatement, out: &mut BookFrame) -> Result<(), DecodeError> {{"
+                    );
+                    let _ = writeln!(out, "    if root.kind() == Kind::Array {{");
+                    let _ = writeln!(out, "        for element in root.elements() {{");
+                    let _ = writeln!(out, "            {twin_one}(element, st, out)?;");
+                    let _ = writeln!(out, "        }}");
+                    let _ = writeln!(out, "        return Ok(());");
+                    let _ = writeln!(out, "    }}");
+                    let _ = writeln!(out, "    {twin_one}(root, st, out)");
+                    let _ = writeln!(out, "}}");
+                }
+                let _ = writeln!(out, "\n/// The `{name}` message's books, where it holds them.");
+                let _ = writeln!(
+                    out,
+                    "fn {twin_one}(root: Value<'_>, st: &mut BookStatement, out: &mut BookFrame) -> Result<(), DecodeError> {{"
+                );
+                if let Some((members, tokens)) = &session {
+                    let _ = writeln!(out, "    if matches!(super::stated_at(root, &[{members}]).as_deref(), Some({tokens})) {{");
+                    let _ = writeln!(out, "        return Ok(());");
+                    let _ = writeln!(out, "    }}");
+                }
+                if let Some((members, cut, token)) = &dispatch {
+                    let _ = writeln!(
+                        out,
+                        "    let Some(dispatch) = super::dispatch_piece(root, &[{members}], {}, {token}) else {{",
+                        format!("{cut:?}").replace('"', "'")
+                    );
+                    let _ = writeln!(out, "        return Ok(());");
+                    let _ = writeln!(out, "    }};");
+                }
+                out.push_str(&book_body);
+                let _ = writeln!(out, "    Ok(())");
+                let _ = writeln!(out, "}}");
+                book_messages.insert(name.clone(), twin);
+            }
             if messages.insert(name.clone(), function).is_some() {
                 return Err(within("declared twice".into()));
             }
@@ -1920,6 +2098,34 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
     let _ = writeln!(out, "    match message {{");
     for (name, function) in &messages {
         let _ = writeln!(out, "        Message::{} => {function}(frame, root, out),", variant(name));
+    }
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "\n/// Whether a message states any listing's book.");
+    let _ = writeln!(out, "pub(super) fn states_books(message: Message) -> bool {{");
+    let _ = writeln!(out, "    match message {{");
+    for name in messages.keys() {
+        let _ = writeln!(out, "        Message::{} => {},", variant(name), book_messages.contains_key(name));
+    }
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "\n/// Read one payload's books as the message it is declared to be; nothing where it states none.");
+    // A build none of whose messages states books names no parameter it reads.
+    let (root, st, frame) = if book_messages.is_empty() { ("_root", "_st", "_out") } else { ("root", "st", "out") };
+    let _ = writeln!(
+        out,
+        "pub(super) fn read_books(message: Message, {root}: Value<'_>, {st}: &mut BookStatement, {frame}: &mut BookFrame) -> Result<(), DecodeError> {{"
+    );
+    let _ = writeln!(out, "    match message {{");
+    for name in messages.keys() {
+        match book_messages.get(name) {
+            Some(twin) => {
+                let _ = writeln!(out, "        Message::{} => {twin}(root, st, out),", variant(name));
+            }
+            None => {
+                let _ = writeln!(out, "        Message::{} => Ok(()),", variant(name));
+            }
+        }
     }
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");

@@ -548,6 +548,15 @@ impl Codecs {
             .map_err(|why| DecodeError::new(origin, channel, why))
     }
 
+    /// The reader of one socket's books on `channel`, where the declaration in force binds the
+    /// channel to a declared message that states books. `None` for every other channel.
+    pub fn book_reader(&self, origin: &str, channel: &str) -> Option<crate::message::books::BookReader> {
+        match self.reader(origin, channel) {
+            Ok((Reader::Declared(message), _)) => crate::message::books::BookReader::new(message, origin, channel),
+            Ok(_) | Err(_) => None,
+        }
+    }
+
     /// Which of a recorder's own records a frame is, where its declaration binds the channel to
     /// one. `None` for every other frame, and for a recorder's record no declaration binds.
     pub fn capture_record(&self, origin: &str, channel: &str) -> Option<CaptureRecord> {

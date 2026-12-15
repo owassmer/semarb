@@ -25,7 +25,10 @@ pub use source::{
     ConservationObligation, ConservationRequirement, ConservationSubject, OccurrenceSource,
     OrderFeeApplication, OrderFeeInputs, PostingInputs, RetainedSourceDocument,
 };
-pub use market::{decimal_units, Cell, Folded, Ladder, Lane, Market, OriginState, PreparedBooks, SocketBook, Top};
+pub use market::{
+    decimal_units, Cell, Decimal64, Figure, Folded, Ladder, Lane, Market, OriginState, PreparedBooks, SocketBook, StreamBook,
+    StreamBooks, Top, UnitsLadder,
+};
 pub use transition::{Act, DecisionRef, GuardSource, Op, OrderRequest, QuoteGuard, Transition};
 pub use state::{
     AccountKey, AccountLedger, AccountTermKey, AcquisitionGapSummary, AcquisitionObligation,

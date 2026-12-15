@@ -99,6 +99,108 @@ pub fn decimal_units(q: &Q) -> Option<(i64, u8)> {
     Some((at_scale(q, scale)?, scale))
 }
 
+/// A decimal a venue states, as a whole number of its finest units: the value is `units` times
+/// 10^-`scale`, and `scale` is the fewest places after the point that state it. Every figure of a
+/// ladder in its integer form is one, whether it came from a rational or straight from the
+/// venue's digits, so both are kept by the one integer law below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Decimal64 {
+    pub units: i64,
+    pub scale: u8,
+}
+
+impl Decimal64 {
+    /// `q` as such a decimal, where it is one that 64 bits hold in units no finer than 10^-18.
+    pub fn of(q: &Q) -> Option<Self> {
+        let (units, scale) = decimal_units(q)?;
+        Some(Self { units, scale })
+    }
+
+    /// The decimal a numeral writes with the digits `mantissa` (no zero after its last other
+    /// digit), then `trailing` zeros, `fraction` of all those digits after the point, negative
+    /// where `negative`: where it is one that 64 bits hold in units no finer than 10^-18. A
+    /// numeral of no other digit than zeros writes zero, whatever its sign.
+    pub fn from_digits(negative: bool, mantissa: u128, trailing: usize, fraction: usize) -> Option<Self> {
+        if mantissa == 0 {
+            return Some(Self { units: 0, scale: 0 });
+        }
+        let (magnitude, places) = match fraction.checked_sub(trailing) {
+            Some(places) => (mantissa, places),
+            None => {
+                let whole = POW10.get(trailing.checked_sub(fraction)?)?.unsigned_abs();
+                (mantissa.checked_mul(u128::from(whole))?, 0)
+            }
+        };
+        let Ok(scale) = u8::try_from(places) else {
+            return None;
+        };
+        let Ok(units) = i64::try_from(magnitude) else {
+            return None;
+        };
+        if scale > FINEST {
+            return None;
+        }
+        Some(Self { units: if negative { -units } else { units }, scale })
+    }
+
+    /// This decimal as a whole number of 10^-`scale`, where it is one and 64 bits hold it as a
+    /// rational's magnitude does (so never `i64::MIN`).
+    fn at(self, scale: u8) -> Option<i64> {
+        if scale > FINEST {
+            return None;
+        }
+        let finer = scale.checked_sub(self.scale)?;
+        self.units.checked_mul(*POW10.get(usize::from(finer))?).filter(|units| *units != i64::MIN)
+    }
+
+    /// The coarsest units, no coarser than 10^-`from`, in which this decimal is a whole number
+    /// that 64 bits hold.
+    fn scale_from(self, from: u8) -> Option<u8> {
+        let scale = from.max(self.scale);
+        self.at(scale).map(|_| scale)
+    }
+}
+
+/// A figure as a venue's digits state it, read without a rational: the decimal 64 bits hold,
+/// where it is one, and its sign, which is all a ladder needs of any other number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Figure {
+    pub decimal: Option<Decimal64>,
+    pub sign: Ordering,
+}
+
+/// A side's levels as whole numbers of the coarsest units that hold every one of them (each a
+/// price and a size, in the order `stated` gives them), best first; of levels at one price, the
+/// first given stands. `None` where a figure is no decimal 64 bits hold in those units, and
+/// `levels` is left empty.
+fn scaled_side(
+    stated: impl Iterator<Item = Option<(Decimal64, Decimal64)>> + Clone,
+    descending: bool,
+    levels: &mut Vec<Units>,
+) -> Option<(u8, u8)> {
+    levels.clear();
+    let (price_scale, qty_scale) = stated.clone().try_fold((0, 0), |(price, qty), level| {
+        let (p, q) = level?;
+        Some((p.scale_from(price)?, q.scale_from(qty)?))
+    })?;
+    let filled = stated.into_iter().try_for_each(|level| {
+        let (price, qty) = level?;
+        levels.push(Units { price: price.at(price_scale)?, qty: qty.at(qty_scale)? });
+        Some(())
+    });
+    if filled.is_none() {
+        levels.clear();
+        return None;
+    }
+    if descending {
+        levels.sort_by_key(|l| std::cmp::Reverse(l.price));
+    } else {
+        levels.sort_by_key(|l| l.price);
+    }
+    levels.dedup_by(|a, b| a.price == b.price);
+    Some((price_scale, qty_scale))
+}
+
 /// A whole number of 10^-`scale` as the exact rational it stands for.
 fn q_at(units: i64, scale: u8) -> Q {
     let sign = if units < 0 { Sign::Neg } else { Sign::Pos };
@@ -130,17 +232,39 @@ fn rescaled(levels: &[Units], price_by: u8, qty_by: u8) -> Option<Vec<Units>> {
         .collect()
 }
 
-/// One update on integer levels: `Some(true)` applied, `Some(false)` a level would go negative
-/// (the batch is bad), `None` a figure is no whole number of these units that fits.
-fn update_scaled(levels: &mut Vec<Units>, price_scale: u8, qty_scale: u8, u: &LevelUpdate, descending: bool) -> Option<bool> {
-    let price = at_scale(&u.price, price_scale)?;
-    let amount = at_scale(&u.qty, qty_scale)?;
+/// One update stated in decimals, on integer levels in units `scales` (price, size): applied in
+/// those units where both figures are whole numbers of them, else in the coarsest units no
+/// coarser that hold them, to which the levels widen. `Some(true)` applied, `Some(false)` a level
+/// would go negative (the batch is bad), `None` where no such units hold every figure.
+fn update_decimal(
+    levels: &mut Vec<Units>,
+    scales: &mut (u8, u8),
+    price: Decimal64,
+    qty: Decimal64,
+    op: LevelOp,
+    descending: bool,
+) -> Option<bool> {
+    if let (Some(at_price), Some(at_qty)) = (price.at(scales.0), qty.at(scales.1)) {
+        if let Some(applied) = apply_units(levels, at_price, at_qty, op, descending) {
+            return Some(applied);
+        }
+    }
+    let wider = (price.scale_from(scales.0)?, qty.scale_from(scales.1)?);
+    let mut wide = rescaled(levels, wider.0.checked_sub(scales.0)?, wider.1.checked_sub(scales.1)?)?;
+    let applied = apply_units(&mut wide, price.at(wider.0)?, qty.at(wider.1)?, op, descending)?;
+    (*scales, *levels) = (wider, wide);
+    Some(applied)
+}
+
+/// One update on integer levels, its figures in their units: `Some(true)` applied, `Some(false)`
+/// a level would go negative (the batch is bad), `None` a sum is past what 64 bits hold.
+fn apply_units(levels: &mut Vec<Units>, price: i64, amount: i64, op: LevelOp, descending: bool) -> Option<bool> {
     let at = if descending {
         levels.binary_search_by(|l| price.cmp(&l.price))
     } else {
         levels.binary_search_by(|l| l.price.cmp(&price))
     };
-    let qty = match (at, u.op) {
+    let qty = match (at, op) {
         (Ok(i), LevelOp::AddDelta) => levels[i].qty.checked_add(amount)?,
         (Err(_), LevelOp::AddDelta) | (_, LevelOp::SetLevel) => amount,
     };
@@ -229,27 +353,10 @@ impl Ladder {
     /// The levels a venue states, in its order: each price's last positive statement stands.
     pub fn from_wire(raw: &[BookLevel], descending: bool) -> Self {
         let stated = || raw.iter().rev().filter(|l| l.qty.is_positive());
-        let scaled = stated()
-            .try_fold((0, 0), |(price, qty), l| Some((scale_for(&l.price, price)?, scale_for(&l.qty, qty)?)))
-            .and_then(|(price_scale, qty_scale)| {
-                let mut levels = stated()
-                    .map(|l| {
-                        Some(Units {
-                            price: at_scale(&l.price, price_scale)?,
-                            qty: at_scale(&l.qty, qty_scale)?,
-                        })
-                    })
-                    .collect::<Option<Vec<Units>>>()?;
-                if descending {
-                    levels.sort_by_key(|l| std::cmp::Reverse(l.price));
-                } else {
-                    levels.sort_by_key(|l| l.price);
-                }
-                levels.dedup_by(|a, b| a.price == b.price);
-                Some(Levels::Scaled { price_scale, qty_scale, levels })
-            });
-        let levels = match scaled {
-            Some(levels) => levels,
+        let mut scaled = Vec::new();
+        let decimals = stated().map(|l| Some((Decimal64::of(&l.price)?, Decimal64::of(&l.qty)?)));
+        let levels = match scaled_side(decimals, descending, &mut scaled) {
+            Some((price_scale, qty_scale)) => Levels::Scaled { price_scale, qty_scale, levels: scaled },
             None => {
                 let mut levels: Vec<BookLevel> = stated().cloned().collect();
                 levels.sort_by(|a, b| in_order(&a.price, &b.price, descending));
@@ -309,18 +416,10 @@ impl Ladder {
     /// stated form; the update is applied either way.
     fn update(&mut self, u: &LevelUpdate, descending: bool) -> bool {
         if let Levels::Scaled { price_scale, qty_scale, levels } = &mut self.levels {
-            if let Some(applied) = update_scaled(levels, *price_scale, *qty_scale, u, descending) {
-                return applied;
-            }
-            let wider = scale_for(&u.price, *price_scale)
-                .zip(scale_for(&u.qty, *qty_scale))
-                .and_then(|(price, qty)| {
-                    let wide = rescaled(levels, price.checked_sub(*price_scale)?, qty.checked_sub(*qty_scale)?)?;
-                    Some((price, qty, wide))
-                });
-            if let Some((price, qty, mut wide)) = wider {
-                if let Some(applied) = update_scaled(&mut wide, price, qty, u, descending) {
-                    (*price_scale, *qty_scale, *levels) = (price, qty, wide);
+            if let (Some(price), Some(qty)) = (Decimal64::of(&u.price), Decimal64::of(&u.qty)) {
+                let mut scales = (*price_scale, *qty_scale);
+                if let Some(applied) = update_decimal(levels, &mut scales, price, qty, u.op, descending) {
+                    (*price_scale, *qty_scale) = scales;
                     return applied;
                 }
             }
@@ -386,6 +485,195 @@ impl SocketBook {
         }
         while self.changes.front().is_some_and(|oldest| cut.checked_sub(*oldest).is_some_and(|age| age > CHANGE_WINDOW)) {
             self.dropped = self.changes.pop_front();
+        }
+    }
+}
+
+/// Whether a full snapshot numbered `sequence` replaces a socket's book `current` (its epoch and
+/// last sequence): always where the socket holds none, or held it in an earlier epoch; else
+/// unless the snapshot's number goes back, or it states none where the book was numbered.
+fn takes_snapshot(current: Option<(u64, Option<u64>)>, at: OriginState, sequence: Option<u64>) -> bool {
+    match current {
+        Some((epoch, last)) if epoch == at.epoch => match (last, sequence) {
+            (Some(old), Some(new)) => new >= old,
+            (Some(_), None) => false,
+            (None, _) => true,
+        },
+        Some(_) | None => true,
+    }
+}
+
+/// Whether a socket's book of `epoch`, last numbered `last`, passes over updates numbered
+/// `sequence`: in its own epoch, where it was numbered and they are not numbered past it.
+fn passes_over(epoch: u64, last: Option<u64>, at: OriginState, sequence: Option<u64>) -> bool {
+    epoch == at.epoch && last.is_some_and(|old| sequence.is_none_or(|new| new <= old))
+}
+
+/// One side of a book as integers alone: what [`Ladder::units`] gives of the ladder the same
+/// statements build, read from the venue's digits with no rational in between. Where a figure
+/// is no decimal 64 bits hold, the ladder keeps rationals, which no integer cell carries; this
+/// side then holds no levels until a snapshot states it whole again, as the ladder's integer
+/// form does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnitsLadder {
+    scales: (u8, u8),
+    levels: Vec<Units>,
+    not_integer: bool,
+}
+
+impl UnitsLadder {
+    /// The side as a snapshot states it, `wire` its levels in the venue's order, as
+    /// [`Ladder::from_wire`] builds it.
+    pub fn restate(&mut self, wire: &[(Figure, Figure)], descending: bool) {
+        let stated = wire
+            .iter()
+            .rev()
+            .filter(|(_, qty)| qty.sign == Ordering::Greater)
+            .map(|(price, qty)| Some((price.decimal?, qty.decimal?)));
+        match scaled_side(stated, descending, &mut self.levels) {
+            Some(scales) => (self.scales, self.not_integer) = (scales, false),
+            None => self.not_integer = true,
+        }
+    }
+
+    /// One update setting a level's resting size ([`LevelOp::SetLevel`]), as the ladder applies
+    /// it: `false` where the size is negative, which makes the batch bad.
+    pub fn set(&mut self, price: Figure, qty: Figure, descending: bool) -> bool {
+        if !self.not_integer {
+            if let (Some(p), Some(q)) = (price.decimal, qty.decimal) {
+                if let Some(applied) = update_decimal(&mut self.levels, &mut self.scales, p, q, LevelOp::SetLevel, descending) {
+                    return applied;
+                }
+            }
+            self.not_integer = true;
+            self.levels.clear();
+        }
+        qty.sign != Ordering::Less
+    }
+
+    /// Every level as whole numbers of the side's units, best first, with the units' scales
+    /// (price, size), as [`Ladder::units`] gives them. `None` where a figure is no 64-bit decimal.
+    pub fn units(&self) -> Option<(u8, u8, impl Iterator<Item = (i64, i64)> + '_)> {
+        if self.not_integer {
+            return None;
+        }
+        Some((self.scales.0, self.scales.1, self.levels.iter().map(|units| (units.price, units.qty))))
+    }
+
+    pub fn len(&self) -> usize {
+        self.levels.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.levels.is_empty()
+    }
+
+    fn clear(&mut self) {
+        (self.scales, self.not_integer) = ((0, 0), false);
+        self.levels.clear();
+    }
+}
+
+/// One listing's full book as one socket's frames state it, as integers alone: what the fold's
+/// [`SocketBook`] of that socket holds, by the same rules of what a frame changes, kept apart
+/// from the fold by the connection's own reader.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamBook {
+    pub bids: UnitsLadder,
+    pub asks: UnitsLadder,
+    pub last_sequence: Option<u64>,
+    pub epoch: u64,
+    /// Whether the socket holds the book: a snapshot it took, and no bad batch or retirement
+    /// since.
+    pub held: bool,
+}
+
+impl StreamBook {
+    /// A full snapshot, its sides' levels in the venue's order, as [`Market::snapshot`] takes one
+    /// from this socket. Whether the book changed.
+    pub fn snapshot(&mut self, bids: &[(Figure, Figure)], asks: &[(Figure, Figure)], sequence: Option<u64>, at: OriginState) -> bool {
+        if at.in_maintenance || !takes_snapshot(self.held.then_some((self.epoch, self.last_sequence)), at, sequence) {
+            return false;
+        }
+        self.bids.restate(bids, true);
+        self.asks.restate(asks, false);
+        (self.last_sequence, self.epoch, self.held) = (sequence, at.epoch, true);
+        true
+    }
+
+    /// One atomic batch of updates setting levels' sizes, as [`Market::updates`] applies it to
+    /// this socket's book: a bad batch, or one from an earlier epoch, retires the book. Whether
+    /// the book changed.
+    pub fn updates(&mut self, mut updates: impl Iterator<Item = (Side, Figure, Figure)>, sequence: Option<u64>, at: OriginState) -> bool {
+        if at.in_maintenance || !self.held || passes_over(self.epoch, self.last_sequence, at, sequence) {
+            return false;
+        }
+        let applied = self.epoch == at.epoch
+            && updates.all(|(side, price, qty)| match side {
+                Side::Buy => self.bids.set(price, qty, true),
+                Side::Sell => self.asks.set(price, qty, false),
+            });
+        if applied {
+            self.last_sequence = sequence;
+        } else {
+            self.retire();
+        }
+        true
+    }
+
+    /// The socket no longer holds the book: it closed, its subscription ended, its listing ended.
+    pub fn retire(&mut self) {
+        self.bids.clear();
+        self.asks.clear();
+        (self.last_sequence, self.held) = (None, false);
+    }
+}
+
+/// Every listing's full book as one socket's frames state it, by listing, found by borrowed
+/// names so a frame allocates nothing to find its book.
+#[derive(Default)]
+pub struct StreamBooks {
+    slots: HashMap<Vec<u8>, HashMap<Vec<u8>, usize>>,
+    books: Vec<(Agreement, StreamBook)>,
+}
+
+impl StreamBooks {
+    /// The place of the book of the listing `code` in `registry`, entered the first time it is
+    /// named.
+    pub fn enter(&mut self, registry: &[u8], code: &[u8]) -> usize {
+        if let Some(at) = self.find(registry, code) {
+            return at;
+        }
+        let at = self.books.len();
+        self.books.push((Agreement::of(exact::name::Scoped::of(registry, code)), StreamBook::default()));
+        self.slots.entry(registry.to_vec()).or_default().insert(code.to_vec(), at);
+        at
+    }
+
+    pub fn find(&self, registry: &[u8], code: &[u8]) -> Option<usize> {
+        self.slots.get(registry)?.get(code).copied()
+    }
+
+    pub fn get(&self, at: usize) -> Option<&(Agreement, StreamBook)> {
+        self.books.get(at)
+    }
+
+    pub fn book_mut(&mut self, at: usize) -> Option<&mut StreamBook> {
+        self.books.get_mut(at).map(|(_, book)| book)
+    }
+
+    pub fn len(&self) -> usize {
+        self.books.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.books.is_empty()
+    }
+
+    /// The socket closed or its run ended: it holds no book.
+    pub fn retire_all(&mut self) {
+        for (_, book) in &mut self.books {
+            book.retire();
         }
     }
 }
@@ -823,15 +1111,7 @@ impl Market {
                     .as_ref()
                     .filter(|b| b.stream_id == stream_id)
                     .or_else(|| cell.alternates.iter().find(|b| b.stream_id == stream_id));
-                let accept = match current {
-                    Some(cur) if cur.epoch == at.epoch => match (cur.last_sequence, sequence) {
-                        (Some(old), Some(new)) => new >= old,
-                        (Some(_), None) => false,
-                        (None, _) => true,
-                    },
-                    Some(_) | None => true,
-                };
-                if !accept {
+                if !takes_snapshot(current.map(|cur| (cur.epoch, cur.last_sequence)), at, sequence) {
                     return;
                 }
                 let (bids, asks) = match prepared {
@@ -914,11 +1194,7 @@ impl Market {
                 None => return,
             },
         };
-        if book.epoch == at.epoch
-            && book
-                .last_sequence
-                .is_some_and(|old| sequence.is_none_or(|new| new <= old))
-        {
+        if passes_over(book.epoch, book.last_sequence, at, sequence) {
             return;
         }
         let applied = book.epoch == at.epoch
