@@ -4,8 +4,8 @@
 use super::{touch, BTreeMap, BTreeSet, GuardSource, Key, Market, QuoteGuard};
 use crate::outcome::{
     credal::Law,
-    menu::{claim_key, resolution_of, Scoped},
-    observation::{down, q_f64, up},
+    menu::{claim_key, resolution_of},
+    observation::{down, plans::Projection, q_f64, up},
     Resolution,
 };
 use exact::{
@@ -129,25 +129,26 @@ fn quote_side(qcode: &str, label: &str) -> Option<bool> {
 }
 
 impl Market<'_> {
-    fn quotes(&self, needed: &BTreeSet<Key>) -> BTreeMap<Key, Vec<Indication>> {
+    fn quotes(&self, needed: &BTreeSet<Key>, index: &Projection) -> BTreeMap<Key, Vec<Indication>> {
         let mut quotes = BTreeMap::<Key, Vec<Indication>>::new();
         if needed.is_empty() {
             return quotes;
         }
-        for cell in self.view.market.cells() {
-            let key = scoped_key(cell.listing.id());
-            if !needed.contains(&key) {
-                continue;
+        for key in needed {
+            for &slot in index.slots.get(key).into_iter().flatten() {
+                let Some(cell) = self.view.market.cell(slot) else {
+                    continue;
+                };
+                let Some(t) = touch(&self.view.market, &cell.origin, &cell.listing) else {
+                    continue;
+                };
+                quotes.entry(key.clone()).or_default().push(Indication {
+                    bid: t.bid,
+                    ask: t.ask,
+                    guards: vec![t.guard],
+                    engine: cell.origin.clone(),
+                });
             }
-            let Some(t) = touch(&self.view.market, &cell.origin, &cell.listing) else {
-                continue;
-            };
-            quotes.entry(key).or_default().push(Indication {
-                bid: t.bid,
-                ask: t.ask,
-                guards: vec![t.guard],
-                engine: cell.origin.clone(),
-            });
         }
         // Discover indicative bid/ask quote streams generically from View listings and
         // stream_ticks without any static venue or field-name lookup table.
@@ -166,8 +167,10 @@ impl Market<'_> {
             return quotes;
         }
         type StreamPairKey<'a> = (&'a Key, Key, Vec<u8>, u64);
-        let mut pairs =
-            BTreeMap::<StreamPairKey<'_>, (Option<&StreamTickState>, Option<&StreamTickState>)>::new();
+        let mut pairs = BTreeMap::<
+            StreamPairKey<'_>,
+            (Option<&StreamTickState>, Option<&StreamTickState>),
+        >::new();
         for tick in self.view.market.stream_ticks().values() {
             let Some(targets) = needed_by_code.get(tick.stream_label.as_bytes()) else {
                 continue;
@@ -236,19 +239,13 @@ impl Market<'_> {
     pub(in crate::outcome::observation) fn transport(
         &self,
         lowered: &LoweredJointRelation,
-        scoped: &Scoped,
+        index: &Projection,
         laws: &mut Vec<Law>,
         dependencies: &mut Guards,
         engines: &mut BTreeMap<String, u64>,
         refuse: &mut impl FnMut(&str),
     ) {
-        let mut active = BTreeMap::<Key, BTreeSet<String>>::new();
-        for claim in scoped.menus.iter().flat_map(|m| &m.domain.claims) {
-            active
-                .entry(claim.listing.clone())
-                .or_default()
-                .insert(claim.origin.clone());
-        }
+        let active = &index.members;
         let factors = || lowered.factors.iter().chain(&lowered.credal_factors);
         let needed = factors()
             .filter(|factor| {
@@ -259,7 +256,7 @@ impl Market<'_> {
             })
             .flat_map(|factor| factor.claims.iter().map(claim_key))
             .collect();
-        let sources = self.quotes(&needed);
+        let sources = self.quotes(&needed, index);
         let mut unique = BTreeSet::new();
         for factor in factors() {
             let Allowed::Rows(rows) = &factor.allowed else {
@@ -372,7 +369,7 @@ mod tests {
         let key = (b"polymarket-intl market".to_vec(), slug.as_bytes().to_vec());
         let prices = Public::default()
             .at(&folded, &BTreeMap::new())
-            .quotes(&BTreeSet::from([key.clone()]));
+            .quotes(&BTreeSet::from([key.clone()]), &Projection::default());
         let quote = &prices[&key][0];
         assert_eq!((quote.bid, quote.ask), (0.38, 0.39));
         assert_eq!(quote.guards.len(), 2);
