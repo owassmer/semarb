@@ -344,11 +344,16 @@ former_store = None
 if first is not None and former_tape is not None and former_tape != tape and (former_tape / 'ops').is_dir():
     former_store = str(former_tape / 'ops')
     shutil.rmtree(former_tape / 'ops')
-# The former tape's ring and book cells live in shared memory, which a closed tape only holds.
+# Everything a tape keeps in shared memory is named for it: its ring, its books' and series'
+# cells, and the cells' segments, which grow with the books. A closed tape only holds them, so
+# every file named for the former tape goes, and nothing named for this one.
 former_shm = []
 if first is not None and former_tape is not None and former_tape != tape and former_env.get('SEMARB_RING'):
-    for kept in (Path(former_env['SEMARB_RING']), Path(former_env['SEMARB_RING']).with_suffix('.cells'), Path(former_env['SEMARB_RING']).with_suffix('.series')):
-        if kept.exists() and kept not in (Path(ring), Path(ring).with_suffix('.cells'), Path(ring).with_suffix('.series')):
+    former_ring = Path(former_env['SEMARB_RING'])
+    named = former_ring.with_suffix('').name + '.'
+    own = Path(ring).with_suffix('').name + '.'
+    for kept in sorted(former_ring.parent.iterdir()):
+        if kept.name.startswith(named) and not kept.name.startswith(own):
             kept.unlink()
             former_shm.append(str(kept))
 print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'word': word, 'refusal': refusal,
