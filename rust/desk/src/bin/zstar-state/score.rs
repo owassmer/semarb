@@ -122,6 +122,8 @@ pub struct Report {
     /// Time folding System One, its readings and its lessons.
     pub system_one_ns: u128,
     pub panel_ns: u128,
+    /// `--budget`: time drawing at the sample's ticks, each standing book's admission included.
+    pub sample_ns: u128,
     /// Time building observations: the history's read of the state at the cut, coding the
     /// subjects it first meets included, and compiling the listing's settlement.
     pub observation_ns: u128,

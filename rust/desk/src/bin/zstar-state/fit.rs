@@ -77,24 +77,7 @@ impl FitOptions {
             return Err("invalid fit settings".into());
         }
         let resume = fields.remove("--resume").map(PathBuf::from);
-        let mut architecture = Architecture::default();
-        for (flag, d) in [
-            ("--width", &mut architecture.width),
-            ("--heads", &mut architecture.heads),
-            ("--layers", &mut architecture.blocks),
-            ("--scales", &mut architecture.scales),
-            ("--neighbors", &mut architecture.neighbors),
-            ("--probes", &mut architecture.probes),
-            ("--recall", &mut architecture.recall),
-        ] {
-            if let Some(s) = fields.remove(flag) {
-                if resume.is_some() {
-                    return Err("checkpoint defines architecture".into());
-                }
-                *d = s.parse().map_err(|_| format!("invalid {flag}"))?;
-            }
-        }
-        architecture.check()?;
+        let architecture = super::parse_architecture(&mut fields, resume.is_some())?;
         if !fields.is_empty() {
             return Err(format!("unknown arguments: {:?}", fields.keys()));
         }

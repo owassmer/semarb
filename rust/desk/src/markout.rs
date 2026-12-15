@@ -876,6 +876,8 @@ pub struct Fold {
     last_account_terms: BTreeMap<(String, String, Key), Vec<exact::schema::Param>>,
     last_maintenance: BTreeMap<String, bool>,
     account_count: usize,
+    // What `labelable` last resolved for each market, under the epochs `cached_terms` is held to.
+    admitted: BTreeMap<Market, CachedTerms>,
 }
 impl Fold {
     fn build(horizons: Vec<u64>, routes: Routes, auto_issue: bool) -> Result<Self, String> {
@@ -923,6 +925,7 @@ impl Fold {
             last_account_terms: BTreeMap::new(),
             last_maintenance: BTreeMap::new(),
             account_count: 0,
+            admitted: BTreeMap::new(),
         })
     }
     pub fn new(horizons: Vec<u64>, routes: Routes) -> Result<Self, String> {
@@ -1823,6 +1826,42 @@ impl Fold {
             }
         }
         Ok(())
+    }
+
+    /// Whether [`Self::request`] on the book standing on `(origin, listing)` now resolves what it
+    /// launches trials on, and if not, the reason it would refuse: the same checks of the book,
+    /// in the same order, and the same resolution of its declaration and terms, cached per market
+    /// under the epochs that resolution is cached under, so it is resolved again only where a
+    /// declaration, a venue's terms or a scheduled close moved. A sample draws only from books
+    /// this admits, so its stated chance is a chance among books a request labels.
+    pub fn labelable(&mut self, folded: &Folded, origin: &str, listing: &Agreement) -> Result<(), String> {
+        let view = &folded.view;
+        if listing_stopped(view, origin, listing) {
+            return Err("no standing book".into());
+        }
+        if view.payout_fix(listing).is_some() {
+            return Err("a fixed listing".into());
+        }
+        let (extent, book_cut) = if let Some(book) = folded.market.book(origin, listing) {
+            (BookExtent::Full, book.cut)
+        } else if let Some(top) = folded.market.top(origin, listing) {
+            (BookExtent::Top, top.cut)
+        } else {
+            return Err("no standing book".into());
+        };
+        let now = view.current_utc().ok_or("no as-of clock")?;
+        let key = (origin.to_owned(), scoped_key(listing.id()));
+        if let Some(cached) = self
+            .admitted
+            .get(&key)
+            .filter(|cached| self.cache_valid(cached, origin, extent, &now))
+        {
+            return cached.resolved.as_ref().map(|_| ()).map_err(Clone::clone);
+        }
+        let fresh = self.resolve_launch(folded, listing, book_cut, extent, &key, &now);
+        let verdict = fresh.resolved.as_ref().map(|_| ()).map_err(Clone::clone);
+        self.admitted.insert(key, fresh);
+        verdict
     }
 
     /// Issue the counterfactual orders the book standing on `(origin, listing)` at `t.cut`

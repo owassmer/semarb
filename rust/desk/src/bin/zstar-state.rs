@@ -13,6 +13,8 @@ mod replay;
 mod sample;
 #[path = "zstar-state/score.rs"]
 mod score;
+#[path = "zstar-state/texts.rs"]
+mod texts;
 #[cfg(test)]
 #[path = "zstar-state/tests.rs"]
 mod tests;
@@ -228,25 +230,10 @@ impl Options {
             readings,
             system_one,
         };
-        for (flag, d) in [
-            ("--width", &mut options.architecture.width),
-            ("--heads", &mut options.architecture.heads),
-            ("--layers", &mut options.architecture.blocks),
-            ("--scales", &mut options.architecture.scales),
-            ("--neighbors", &mut options.architecture.neighbors),
-            ("--probes", &mut options.architecture.probes),
-            ("--recall", &mut options.architecture.recall),
-        ] {
-            if let Some(s) = fields.remove(flag) {
-                if (options.through.is_none() && options.rows.is_none())
-                    || options.resume.is_some()
-                {
-                    return Err("checkpoint defines architecture".into());
-                }
-                *d = s.parse().map_err(|_| format!("invalid {flag}"))?;
-            }
-        }
-        options.architecture.check()?;
+        options.architecture = parse_architecture(
+            &mut fields,
+            (options.through.is_none() && options.rows.is_none()) || options.resume.is_some(),
+        )?;
         if options.inspect
             && (options.resume.is_some() || options.reads.is_some() || options.through != end)
         {
@@ -259,6 +246,32 @@ impl Options {
         }
         Ok(options)
     }
+}
+/// The network's architecture: the default, with each dimension a flag states. Where a checkpoint
+/// the run resumes defines it (`fixed`), a flag stating one is refused.
+fn parse_architecture(
+    fields: &mut BTreeMap<String, String>,
+    fixed: bool,
+) -> Result<latent::world::Architecture, String> {
+    let mut architecture = latent::world::Architecture::default();
+    for (flag, d) in [
+        ("--width", &mut architecture.width),
+        ("--heads", &mut architecture.heads),
+        ("--layers", &mut architecture.blocks),
+        ("--scales", &mut architecture.scales),
+        ("--neighbors", &mut architecture.neighbors),
+        ("--probes", &mut architecture.probes),
+        ("--recall", &mut architecture.recall),
+    ] {
+        if let Some(s) = fields.remove(flag) {
+            if fixed {
+                return Err("checkpoint defines architecture".into());
+            }
+            *d = s.parse().map_err(|_| format!("invalid {flag}"))?;
+        }
+    }
+    architecture.check()?;
+    Ok(architecture)
 }
 /// The step sizes a run takes (`latent::world::Rates`): `--rate` the reader's, `--head-rate` the
 /// rest of the network's, `--warmup` the steps both rise over, `--clip` the largest global gradient
@@ -303,6 +316,9 @@ fn execute() -> Result<(), String> {
         }
         if cmd == "fit" {
             return fit::FitOptions::parse(rest.iter().cloned()).and_then(fit::run);
+        }
+        if cmd == "texts" {
+            return texts::TextsOptions::parse(rest.iter().cloned()).and_then(texts::run);
         }
     }
     if let [cmd, tape, through] = words.as_slice() {

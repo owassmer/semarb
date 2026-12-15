@@ -171,3 +171,13 @@ same weights read runs without the reader, on the CPU.
   cross-category combinations (lionrock's census, 2026-12-14). A leg the view does not hold when the
   combination is read says nothing of it and is counted (`unstated_legs`). Its side is in its
   state, not its code: a combination is about its legs' markets.
+- **Read ahead, in full batches.** A pass reads a text the first time it codes a subject that states
+  it, a few at a time as subjects appear, so over a catalog of hundreds of thousands of listings the
+  reader runs on batches of a few texts. `zstar-state texts` reads every passage the recordings'
+  declarations state inline (`ListingDeclared` and `AgreementTerms`, from their ops stores' ledger
+  streams), each distinct token sequence once across every recording named, in order of length and
+  `SWEEP_TOKENS` tokens a call, so the reader's padded batches are full, and keeps them where the
+  passes find them (`Coder::keep`). Its control: on a recording whose texts are all inline, a pass
+  after the sweep reads nothing and finds every reading a pass alone made. A governing document's
+  passages are read by the pass that codes it, since which are read depends on the venue terms that
+  cite it at that cut.

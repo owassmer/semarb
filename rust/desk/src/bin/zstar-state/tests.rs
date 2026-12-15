@@ -221,6 +221,68 @@ fn a_run_without_system_one_writes_the_panels_labels_alike() -> Result<(), Box<d
     fs::remove_dir_all(&root)?;
     Ok(())
 }
+/// The readings a sweep keeps are the readings a pass looks for. On a recording whose texts are
+/// all passages its declarations state inline (no governing documents), a pass with recall, which
+/// codes every subject it tracks, reads and keeps every text it codes; a sweep of the recording's
+/// declarations into another store keeps each of those readings, under the same coder's digest;
+/// and a pass after the sweep reads none and finds every one.
+#[test]
+fn a_pass_after_a_sweep_reads_none_of_the_declarations_texts() -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeSet;
+    let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+    let root = std::env::temp_dir().join(format!("sweep-{}", tape::clock::now().monotonic_ns));
+    fs::create_dir(&root)?;
+    let offset = recording(&root.join("tape"), false)?;
+    // Every reading a store holds, by its coder's digest and its tokens' digest.
+    let kept = |store: &Path| -> Result<BTreeSet<(String, String)>, Box<dyn std::error::Error>> {
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let mut held = BTreeSet::new();
+        for coder in fs::read_dir(store)? {
+            let coder = coder?.path();
+            for shard in fs::read_dir(&coder)? {
+                let shard = shard?.path();
+                for file in fs::read_dir(&shard)? {
+                    if let (Some(c), Some(d), Some(f)) = (name(&coder), name(&shard), name(&file?.path())) {
+                        held.insert((c, format!("{d}{f}")));
+                    }
+                }
+            }
+        }
+        Ok(held)
+    };
+    let pass = |name: &str, readings: &Path| -> Result<Value, Box<dyn std::error::Error>> {
+        let mut run = options(&root, &reader, name, offset);
+        run.architecture = latent::world::Architecture::default();
+        run.reads = None;
+        run.checkpoint = PathBuf::new();
+        run.rows = Some((root.join(name), 1));
+        run.end = None;
+        run.readings = Some(readings.to_path_buf());
+        replay::run(run)?;
+        Ok(serde_json::from_slice(&fs::read(root.join(format!("{name}.json")))?)?)
+    };
+    let alone = pass("alone", &root.join("readings-alone"))?;
+    let read_alone = kept(&root.join("readings-alone"))?;
+    assert!(!read_alone.is_empty(), "the pass codes texts");
+    assert_eq!(alone["recall"]["readings_found"], serde_json::json!(0));
+    super::texts::run(super::texts::TextsOptions {
+        tapes: vec![root.join("tape")],
+        through: None,
+        reader: reader.clone(),
+        readings: root.join("readings-swept"),
+        report: root.join("texts.json"),
+        device: "flex".into(),
+        architecture: latent::world::Architecture::default(),
+    })?;
+    let swept = kept(&root.join("readings-swept"))?;
+    assert!(read_alone.is_subset(&swept), "the sweep keeps every reading a pass makes");
+    let after = pass("after", &root.join("readings-swept"))?;
+    assert_eq!(after["recall"]["readings_read"], serde_json::json!(0), "a pass after the sweep reads nothing");
+    assert_eq!(after["recall"]["readings_found"], alone["recall"]["readings_read"]);
+    assert_eq!(kept(&root.join("readings-swept"))?, swept, "and keeps nothing new");
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
 /// A declaration this build cannot read stops the run at its cut, with its reason, and does not
 /// run on with no venue terms for its origin. The declaration is IBKR's as release 64fc5d55
 /// recorded it (codec's fixture), stated as written in a declaration grammar later than this

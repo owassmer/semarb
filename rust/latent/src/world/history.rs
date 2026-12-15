@@ -225,6 +225,13 @@ impl Observation {
             .or_else(|| self.reference_scale.filter(|s| s.is_finite() && *s > 0.))
     }
 }
+/// The tokens of a passage a declaration states inline (`ParamValue::Inline`), as the history
+/// reads it. A sweep that keeps readings ahead of a pass (`zstar-state texts`) tokenizes the
+/// declarations' passages here too, so what it keeps is what the pass looks for.
+pub fn inline_tokens(bytes: &[u8], processor: &Processor) -> Result<Vec<u32>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "inline passage is not UTF-8")?;
+    processor.raw_ids(text)
+}
 fn level(out: &mut [f32], side: Option<&BookLevel>) -> Result<Option<f32>, String> {
     let Some(v) = side else { return Ok(None) };
     out[0] = 1.;
@@ -500,8 +507,7 @@ impl History {
                 tokens,
             });
         }
-        let text = std::str::from_utf8(bytes).map_err(|_| "inline passage is not UTF-8")?;
-        let tokens = Arc::new(processor.raw_ids(text)?);
+        let tokens = Arc::new(inline_tokens(bytes, processor)?);
         self.sources.insert(key, Arc::downgrade(&tokens));
         Ok(Text {
             version,

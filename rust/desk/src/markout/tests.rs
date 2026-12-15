@@ -1038,6 +1038,38 @@ fn top_quotes_lifecycle_halts_and_rejected_own_orders_label_exact_physics() {
     )));
 }
 
+/// What `labelable` admits is what `request` launches on, and what it refuses `request` refuses
+/// for the same reason: on a recorded Coinbase book with its venue's terms, the standing book is
+/// admitted and a request on it resolves; the same listing asked of an origin it has no book on is
+/// refused by both, with one reason; and a second ask of the unchanged market is answered from the
+/// cache `labelable` keeps under the epochs a request's own resolution is held to.
+#[test]
+fn labelable_admits_what_request_launches_on() {
+    let (f, t) = coinbase_book();
+    let listing = f
+        .view()
+        .resolved_listing_by_code("coinbase", "BTC-USD")
+        .unwrap()
+        .agreement;
+    let mut panel = Fold::on_request(Vec::new(), Routes::default()).unwrap();
+    assert!(panel.step(f.folded(), &t).unwrap().is_empty());
+    assert_eq!(panel.labelable(f.folded(), "coinbase", &listing), Ok(()));
+    let market = ("coinbase".to_owned(), view::scoped_key(listing.id()));
+    assert!(panel.admitted.contains_key(&market), "the resolution is kept");
+    assert_eq!(panel.labelable(f.folded(), "coinbase", &listing), Ok(()), "and asked again, found");
+    assert!(panel
+        .request(f.folded(), &t, "coinbase", &listing, &[20, 100], 1)
+        .is_ok());
+    let refused = panel.labelable(f.folded(), "kalshi", &listing);
+    assert_eq!(refused, Err("no standing book".to_owned()));
+    assert_eq!(
+        panel
+            .request(f.folded(), &t, "kalshi", &listing, &[20, 100], 1)
+            .map(|_| ()),
+        refused
+    );
+}
+
 #[test]
 fn on_request_sampling_and_scaling_controls() {
     use super::MIN_PRINT_DEDUP_NS;

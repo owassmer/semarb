@@ -20,7 +20,11 @@ use reading::{
 };
 use super::readings::{tokens_digest, Store};
 use sha2::{Digest as _, Sha256};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 /// Architecture belongs to a fitted artifact. Neither the number of markets,
 /// members in a query, observations, tokens, nor joint outcomes depends on it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -405,6 +409,84 @@ impl Coder {
                 code
             })
             .collect())
+    }
+    /// Read every text of `texts` that no run of these weights has kept, and keep it: a sweep
+    /// ahead of the passes over a recording (`zstar-state texts`), so a pass finds its texts read.
+    ///
+    /// The texts are read in order of length, a call at a time of at most [`SWEEP_TOKENS`]
+    /// tokens, so the reader's padded batches of one length bucket are full where a pass's are
+    /// a few texts each. Each is read alone, as [`Self::codes`] reads it, and the reading kept is
+    /// the reading ([`Store::put`]). Two texts of one token sequence are one reading.
+    pub fn keep(&self, texts: &[Text]) -> Result<Kept, String> {
+        self.keep_in(texts, SWEEP_TOKENS)
+    }
+    /// [`Self::keep`], a call at a time of at most `call` tokens, or of one text longer than that.
+    fn keep_in(&self, texts: &[Text], call: usize) -> Result<Kept, String> {
+        let kept = self
+            .kept
+            .as_ref()
+            .ok_or("a sweep with nowhere to keep its readings")?;
+        let mut done = Kept::default();
+        let mut met: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut fresh: Vec<([u8; 32], &Text)> = Vec::new();
+        for text in texts.iter().filter(|text| !text.tokens.is_empty()) {
+            let tokens = tokens_digest(text);
+            if !met.insert(tokens) {
+                continue;
+            }
+            if kept.holds(&tokens) {
+                done.found += 1;
+            } else {
+                fresh.push((tokens, text));
+            }
+        }
+        fresh.sort_by_key(|(_, text)| text.tokens.len());
+        let mut rest = fresh.as_slice();
+        while !rest.is_empty() {
+            let mut take = 0;
+            let mut tokens = 0;
+            for (_, text) in rest {
+                if take > 0 && tokens + text.tokens.len() > call {
+                    break;
+                }
+                tokens += text.tokens.len();
+                take += 1;
+            }
+            let (call, after) = rest.split_at(take);
+            let alone: Vec<[Text; 1]> = call.iter().map(|(_, text)| [(*text).clone()]).collect();
+            let alone: Vec<&[Text]> = alone.iter().map(|one| one.as_slice()).collect();
+            let vectors = floats(pool_texts(&self.reader, &self.pool, &alone, &self.device)?)?;
+            let (whole, left) = vectors.as_chunks::<HIDDEN>();
+            if !left.is_empty() || whole.len() != call.len() {
+                return Err("readings of the wrong width".into());
+            }
+            for ((digest, _), vector) in call.iter().zip(whole) {
+                kept.put(digest, vector)?;
+            }
+            done.read += u64::try_from(call.len()).map_err(|_| "a count of texts")?;
+            done.tokens += u64::try_from(tokens).map_err(|_| "a count of tokens")?;
+            rest = after;
+        }
+        Ok(done)
+    }
+}
+// classified(measured_machine): tokens of texts read in one pooling call of a sweep
+/// Tokens read in one pooling call of a sweep ([`Coder::keep`]): their states, padded to their
+/// length bucket (at most twice the tokens), stay under a gigabyte of device memory at `HIDDEN`
+/// floats each.
+pub const SWEEP_TOKENS: usize = 1 << 17;
+/// What a sweep came to: texts it found kept, texts it read and kept, and the tokens it read.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Kept {
+    pub found: u64,
+    pub read: u64,
+    pub tokens: u64,
+}
+impl std::ops::AddAssign for Kept {
+    fn add_assign(&mut self, other: Self) {
+        self.found += other.found;
+        self.read += other.read;
+        self.tokens += other.tokens;
     }
 }
 /// Cross-attention from a row's own tokens to the tokens of the subjects bearing on it
@@ -1254,6 +1336,54 @@ mod tests {
         three.codes(&groups)?;
         assert_eq!(three.counts(), (3, 0), "other weights find no reading of these");
         std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// A sweep keeps a reading of every distinct token sequence it is given, a call of a few texts
+    /// at a time, and keeps none twice: a second sweep of the same texts finds them all and reads
+    /// none. A coder of the same weights then codes every group from what the sweep kept, reading
+    /// nothing, and codes it as a coder that reads the texts itself does, to rounding.
+    #[test]
+    fn a_coder_after_a_sweep_reads_nothing_and_codes_alike() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::path::PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+        let device = crate::world::device("flex")?;
+        let architecture = Architecture::default();
+        let drawn = || -> Result<World, String> {
+            Ok(World::new(Reader::load(&path, device.clone())?, &device, architecture))
+        };
+        let network = drawn()?;
+        let root = std::env::temp_dir().join(format!("zstar-sweep-{}", std::process::id()));
+        let fresh = std::env::temp_dir().join(format!("zstar-sweep-fresh-{}", std::process::id()));
+        // Text 4 states text 2's tokens under another key: one reading. Text 5 states nothing.
+        let mut same = text(2, 70);
+        same.key = [4; 32];
+        let texts = [text(1, 3), text(2, 70), text(3, 200), same, text(5, 0), text(6, 64)];
+        let sweep = network.valid().coder(Some(&root))?;
+        // Calls of at most 100 tokens: 3 and 64; 70; then 200 alone, longer than a call.
+        let first = sweep.keep_in(&texts, 100)?;
+        assert_eq!((first.found, first.read, first.tokens), (0, 4, 3 + 64 + 70 + 200));
+        let again = sweep.keep_in(&texts, 100)?;
+        assert_eq!((again.found, again.read), (4, 0), "a second sweep reads nothing");
+        assert_eq!(sweep.counts(), (0, 0), "a sweep holds nothing in memory");
+
+        let groups: Vec<&[Text]> = vec![&texts[..2], &texts[2..4], &texts[4..], &texts[..]];
+        let after = drawn()?.valid().coder(Some(&root))?;
+        assert_eq!(after.kept_under(), sweep.kept_under());
+        let found = after.codes(&groups)?;
+        // A coder holds readings by text key: five keys, two of them one token sequence.
+        assert_eq!(after.counts(), (0, 5), "a coder after the sweep reads none of its texts");
+        let reading = drawn()?.valid().coder(Some(&fresh))?;
+        let read = reading.codes(&groups)?;
+        assert_eq!(reading.counts(), (5, 0));
+        let furthest = found
+            .iter()
+            .flatten()
+            .zip(read.iter().flatten())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(furthest < 1e-5, "codes from the sweep's readings, to {furthest}");
+        std::fs::remove_dir_all(&root)?;
+        std::fs::remove_dir_all(&fresh)?;
         Ok(())
     }
 

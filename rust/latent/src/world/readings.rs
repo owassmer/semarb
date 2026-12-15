@@ -72,6 +72,13 @@ impl Store {
         self.dir.join(&name[..2]).join(&name[2..])
     }
 
+    /// Whether a reading is kept for tokens of digest `tokens`: its file is there. A sweep that
+    /// reads ahead of a pass passes over what is there without reading it; a file that is not a
+    /// reading is refused where a pass reads it ([`Self::get`]).
+    pub fn holds(&self, tokens: &[u8; 32]) -> bool {
+        self.path(tokens).exists()
+    }
+
     /// The reading kept for tokens of digest `tokens`, where one is.
     pub fn get(&self, tokens: &[u8; 32]) -> Result<Option<[f32; HIDDEN]>, String> {
         let path = self.path(tokens);

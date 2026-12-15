@@ -881,10 +881,16 @@ impl Run {
     /// counterfactual orders, issued by the panel at the drawn horizon and chance, and Z*'s own reads
     /// of the drawn observation.
     fn sample(&mut self, folded: &view::Folded, t: &Transition) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        let panel = &mut self.panel;
         let draws = match &mut self.sampler {
-            Some(sampler) => sampler.step(t)?,
+            // A stratum holds the books a request labels, as the panel resolves them now.
+            Some(sampler) => sampler.step(t, &mut |origin, listing| {
+                panel.labelable(folded, origin, listing)
+            })?,
             None => return Ok(()),
         };
+        self.report.sample_ns += started.elapsed().as_nanos();
         for draw in draws {
             let started = std::time::Instant::now();
             let issued = self.panel.request(

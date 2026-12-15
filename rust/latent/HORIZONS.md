@@ -22,9 +22,18 @@ It starts from what was measured on the Dec 11 Ashburn tape on 14 Dec.
 
 ## 1. The population, and how it is sampled
 
-The population a read is for is every listing with a standing book, at every instant of the tape.
-Sampling draws (listing, instant) pairs from it with a stated chance; nothing is drawn by being
-busy.
+The population a read is for is every listing with a standing book that a request labels, at every
+instant of the tape: one whose declaration, book and venue terms resolve as markout's request
+resolves them (`markout::Fold::labelable`, the same checks and the same resolution, cached under the
+same epochs). Sampling draws (listing, instant) pairs from it with a stated chance; nothing is drawn
+by being busy, and nothing is drawn that a request would refuse. A book with no declaration yet, or
+whose venue states no terms markout can resolve, belongs to no stratum: drawing it would spend the
+budget on a draw that issues nothing, and the chance stated on every other draw would be a chance
+among books no one can trade. The census states each book left out once, by origin and by the reason
+a request would refuse it, with whether and how long after it was admitted: a declaration that
+arrives after its book is lag, and terms that never resolve are a defect of the declaration's
+owner. On tape 2002Z's first 1,048,575 receipts, before this rule, 414 of 606 draws were refused,
+among them 69 of Kalshi's 73.
 
 - **One clock per horizon.** For a horizon `h`, ticks fall once in each interval of `h / k` of the
   monotonic receipt clock itself (the clock markout's delays use), at an offset inside the interval
@@ -34,7 +43,7 @@ busy.
   instant. A tick's instant depends on the clock, the tape and the run alone, not on where a reading
   of the tape began, so a shard of a tape that warms from its start and labels from its cut draws
   exactly what one pass draws there (`zstar-state/sample.rs`, its control).
-- **Listings at a tick.** Every listing with a standing book is in one stratum, named by its origin
+- **Listings at a tick.** Every listing a request labels is in one stratum, named by its origin
   and by whether its book changed within the last `h`. A stratum with `n` listings and a budget of
   `b` observations a tick draws each listing with chance one in `ceil(n / b)`, by a digest of the
   tick and the listing. The chance is stated on every row, and markout's own draw among interior
