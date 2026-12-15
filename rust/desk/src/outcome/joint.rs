@@ -1401,6 +1401,22 @@ impl<'a> PricingCut<'a> {
         Self { scoped, bankroll, funding: Default::default() }
     }
 
+    /// Bind another law to this exact portfolio, including for resizes.
+    /// Interrupted assembly has no executable or comparable result.
+    pub fn assemble_bounded(
+        &self,
+        credal: &CredalSet,
+        rates: &BTreeMap<view::state::AccountKey, Q>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Joint>, String> {
+        let budget = Budget { deadline, interrupt: None };
+        match assemble_until(self, credal, rates, &budget) {
+            Ok(joint) => Ok(Some(joint)),
+            Err(BuildError::Interrupted) => Ok(None),
+            Err(BuildError::Invalid(reason)) => Err(reason),
+        }
+    }
+
     fn funding(&self, budget: &Budget<'_>) -> Result<Arc<Funding>, BuildError> {
         let mut cache = self.funding.lock().map_err(|_| "funding construction failed")?;
         budget.check()?;
@@ -1610,39 +1626,50 @@ fn build_funding(
             let slot = standing.entry(u.route_id).or_insert_with(Q::zero);
             *slot = slot.add(&u.quantity);
         }
+        // IDs are allocated as segments change. Live and replay may
+        // allocate them in different orders. Number rows by the first
+        // consuming column and leg, independent of those local addresses.
+        let mut order = Vec::new();
         let mut uses: BTreeMap<u64, Vec<(usize, Q)>> = BTreeMap::new();
         for (c, u) in depth.touches() {
             budget.check()?;
-            uses.entry(u.route_id)
-                .or_default()
-                .push((c, u.quantity.over(Sign::Pos, &positive(&columns[c].units)?)));
+            let users = uses.entry(u.route_id).or_insert_with(|| {
+                order.push(u.route_id);
+                Vec::new()
+            });
+            users.push((c, u.quantity.over(Sign::Pos, &positive(&columns[c].units)?)));
         }
-        // Every alias used by an outstanding or proposed order consumes its
-        // canonical resource once. Untouched routes add zero to every row.
+        let mut resources = Vec::new();
         let mut by_resource = BTreeMap::<u64, Vec<exact::liquidity::RouteCapacity>>::new();
-        for id in uses.keys().chain(standing.keys()).copied().collect::<std::collections::BTreeSet<_>>() {
+        for id in order {
             budget.check()?;
             let route = inventory.route_capacity(id).ok_or("missing portfolio route")?;
-            by_resource.entry(route.resource_id).or_default().push(route);
-        }
-        for (route_id, users) in &uses {
-            budget.check()?;
-            let route = inventory.route_capacity(*route_id).ok_or("missing portfolio route")?;
-            let held = match standing.get(route_id) {
+            let held = match standing.get(&id) {
                 Some(q) => q.clone(),
                 None => Q::zero(),
             };
-            let r = rows.row(route.capacity.sub(&held));
-            for (c, q) in users {
-                rows.add(r, *c, q.clone());
+            let row = rows.row(route.capacity.sub(&held));
+            for (c, quantity) in &uses[&id] {
+                rows.add(row, *c, quantity.clone());
+            }
+            by_resource.entry(route.resource_id).or_insert_with(|| {
+                resources.push(route.resource_id);
+                Vec::new()
+            }).push(route);
+        }
+        // Standing uses on aliases outside the proposed routes still draw
+        // on their shared resource. Count each alias once.
+        for id in standing.keys().filter(|id| !uses.contains_key(id)) {
+            budget.check()?;
+            let route = inventory.route_capacity(*id).ok_or("missing reserved route")?;
+            if let Some(routes) = by_resource.get_mut(&route.resource_id) {
+                routes.push(route);
             }
         }
-        for (id, routes) in &by_resource {
+        for id in resources {
             budget.check()?;
-            if !routes.iter().any(|route| uses.contains_key(&route.id)) {
-                continue;
-            }
-            let resource = inventory.resource_capacity(*id).ok_or("missing shared depth")?;
+            let routes = &by_resource[&id];
+            let resource = inventory.resource_capacity(id).ok_or("missing shared depth")?;
             let mut held = Q::zero();
             for route in routes {
                 if let Some(q) = standing.get(&route.id) {
@@ -2229,7 +2256,47 @@ pub fn decide_with_sleeves_bounded(
     column_sleeves: &[Sleeve],
     deadline: Option<Instant>,
 ) -> Result<Decision, String> {
-    fast::decide_exact(joint, sleeves, column_sleeves, deadline, Goal::CloseGap)
+    fast::decide_exact(joint, sleeves, column_sleeves, deadline, Goal::CloseGap, None)
+}
+
+/// Reserve the already selected exercises without crediting proceeds or
+/// moving any shared column. Native depth uses actual prefixes, while the
+/// sparse problem retains its necessary linear bounds. The caller still
+/// certifies the complete selection against the original portfolio.
+pub fn decide_remaining(
+    joint: &mut Joint,
+    reserved: &[Q],
+    sleeves: &SleeveLedger,
+    column_sleeves: &[Sleeve],
+    unavailable: &dyn Fn(&Column) -> bool,
+    deadline: Option<Instant>,
+) -> Result<Decision, String> {
+    if reserved.len() != joint.columns.len() {
+        return Err("one reservation per native column required".into());
+    }
+    let mut added = Vec::with_capacity(reserved.len());
+    let mut blocked = Vec::with_capacity(reserved.len());
+    for ((used, held), column) in reserved.iter().zip(&joint.hold).zip(joint.columns.iter()) {
+        let amount = used.sub(held);
+        if amount.is_negative() || used.compare(&column.units) == Cmp::Greater {
+            return Err("invalid armed reservation or unacknowledged release".into());
+        }
+        blocked.push(amount.is_positive() || unavailable(column));
+        added.push(amount);
+    }
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Ok(fast::timed_out_decision(joint));
+    }
+    let mut point = proposer::factored::hold_point(&joint.problem, &added)
+        .map_err(|error| error.to_string())?;
+    let residual = fast::Residual { blocked, reserved: joint.depth.with_armed(&added)? };
+    let remaining = point.split_off(joint.columns.len());
+    let bounds = std::mem::replace(&mut joint.problem.portfolio_b, remaining);
+    let decision = fast::decide_exact(
+        joint, sleeves, column_sleeves, deadline, Goal::CloseGap, Some(&residual),
+    );
+    joint.problem.portfolio_b = bounds;
+    decision
 }
 
 /// A decision under the rate each pool's capital earns, found with it.
@@ -2485,7 +2552,7 @@ impl PricingCut<'_> {
                 break;
             }
             let decision = proposer::factored::with_interrupt(interrupt.clone(), || {
-                fast::decide_exact(&joint, sleeves, &col_sleeves, deadline, goal)
+                fast::decide_exact(&joint, sleeves, &col_sleeves, deadline, goal, None)
             })?;
             if decision.timed_out {
                 break;

@@ -81,10 +81,34 @@ impl Depth {
             .map(|s| (s.column, &s.touch))
     }
 
+    /// Previously granted takes consume actual native prefixes, including
+    /// levels below the touch. They cannot participate in a residual split.
+    pub(super) fn with_armed(&self, units: &[Q]) -> Result<Vec<RouteUse>, String> {
+        let mut reserved = self.reserved.as_ref().clone();
+        for walk in &self.ladder {
+            if units[walk.column].is_positive() {
+                let quantity = walk.per_unit.mul(&units[walk.column]);
+                let mut covered = Q::zero();
+                for (before, usage) in walk.routes.prefix(&quantity) {
+                    covered = before.add(&usage.quantity);
+                    reserved.push(usage);
+                }
+                if covered != quantity {
+                    return Err("armed quantity exceeds native ladder".into());
+                }
+            }
+        }
+        Ok(reserved)
+    }
+
+    pub(super) fn conflict(&self, x: &[Q]) -> Result<BTreeMap<usize, Q>, ProposerError> {
+        self.conflict_against(x, &self.reserved)
+    }
+
     /// An exact refutation gives an excess e in native route or resource
     /// units. For m positive contributions at least one must decrease by
     /// e/m. Invert those staircase segments to cover every feasible child.
-    pub(super) fn conflict(&self, x: &[Q]) -> Result<BTreeMap<usize, Q>, ProposerError> {
+    pub(super) fn conflict_against(&self, x: &[Q], reserved: &[RouteUse]) -> Result<BTreeMap<usize, Q>, ProposerError> {
         let mut proposed = Vec::new();
         let mut selected = Vec::new();
         for walk in &self.ladder {
@@ -106,29 +130,26 @@ impl Depth {
         if proposed.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let ids: BTreeSet<_> = self
-            .reserved
-            .iter()
-            .chain(&proposed)
-            .map(|u| u.route_id)
-            .collect();
+        // Segment IDs are local to the history of the depth index. Use
+        // first economic occurrence for a reproducible conflict witness.
+        let mut ids = BTreeSet::new();
+        let mut shared = BTreeSet::new();
         let mut routes = Vec::new();
-        let mut resources = BTreeMap::new();
-        for id in ids {
-            let route = self
-                .inventory
-                .route_capacity(id)
+        let mut resources = Vec::new();
+        for usage in proposed.iter().chain(reserved) {
+            if !ids.insert(usage.route_id) {
+                continue;
+            }
+            let route = self.inventory.route_capacity(usage.route_id)
                 .ok_or_else(|| invalid("missing execution route"))?;
-            let resource = self
-                .inventory
-                .resource_capacity(route.resource_id)
-                .ok_or_else(|| invalid("missing depth resource"))?;
-            resources.insert(resource.id, resource);
+            if shared.insert(route.resource_id) {
+                resources.push(self.inventory.resource_capacity(route.resource_id)
+                    .ok_or_else(|| invalid("missing depth resource"))?);
+            }
             routes.push(route);
         }
-        let resources: Vec<_> = resources.into_values().collect();
         let (kind, index, excess) =
-            match check_shared_liquidity(&resources, &routes, &self.reserved, &proposed) {
+            match check_shared_liquidity(&resources, &routes, reserved, &proposed) {
                 Verdict::Established { .. } => return Ok(BTreeMap::new()),
                 Verdict::Refuted {
                     kind,
@@ -227,6 +248,10 @@ mod tests {
         assert!(depth.conflict(&[Q::one(), Q::one()]).unwrap().is_empty());
         let split = depth.conflict(&[Q::one(), Q::from_u64(2)]).unwrap();
         assert!(split[&0] == Q::zero() && split[&1] == Q::one());
+        let armed = depth.with_armed(&[Q::one(), Q::zero()]).unwrap();
+        let residual = depth.conflict_against(&[Q::zero(), Q::from_u64(2)], &armed).unwrap();
+        assert!(residual.len() == 1 && residual[&1] == Q::one());
+        assert!(depth.conflict_against(&[Q::zero(), Q::one()], &armed).unwrap().is_empty());
         depth.reserved = Arc::new(vec![RouteUse {
             route_id,
             quantity: half,
