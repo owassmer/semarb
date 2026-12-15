@@ -1,0 +1,251 @@
+.lab .sim {
+  color: var(--alert);
+  border-color: color-mix(in srgb, var(--alert) 32%, var(--edge));
+}
+.front {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  padding: 12px var(--pad) 13px;
+}
+.preview,
+.legend {
+  display: flex;
+  gap: clamp(20px, 3.2vw, 70px);
+}
+.preview strong {
+  display: block;
+  font-size: clamp(17px, 1.65vw, 28px);
+  letter-spacing: -0.04em;
+  margin-top: 1px;
+}
+.preview > div {
+  line-height: 1.25;
+}
+.plotframe {
+  flex: 1;
+  position: relative;
+  margin: 28px 34px 35px 14px;
+  background: repeating-linear-gradient(
+    0deg,
+    var(--hair),
+    var(--hair) 1px,
+    transparent 1px,
+    transparent 25%
+  );
+  border-bottom: 1px solid var(--rule);
+}
+.marker {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  width: 58px;
+  transform: translateX(-50%);
+  font: 12px var(--mono);
+}
+.marker:focus-visible {
+  outline-offset: 6px;
+}
+.marker .stem {
+  height: var(--floor);
+  position: absolute;
+  left: calc(50% - 6px);
+  bottom: 0;
+  width: 12px;
+  background: var(--hair);
+}
+.marker[aria-pressed="true"] .stem,
+.marker:hover .stem {
+  background: linear-gradient(
+    to top,
+    color-mix(in srgb, var(--gain) 12%, transparent),
+    color-mix(in srgb, var(--gain) 43%, transparent)
+  );
+}
+.point {
+  position: absolute;
+  left: 50%;
+  transform: translate(-50%, 50%);
+  height: 10px;
+  width: 10px;
+}
+.point::before {
+  content: "";
+  display: block;
+  background: currentColor;
+  height: 100%;
+  width: 100%;
+  outline: 2px solid var(--base);
+}
+.floor::before {
+  border-radius: 50%;
+}
+.marker[aria-pressed="true"] .point::before {
+  box-shadow: 0 0 0 6px color-mix(in srgb, currentColor 20%, transparent);
+}
+.point b {
+  position: absolute;
+  bottom: 19px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-weight: 400;
+}
+.floor {
+  bottom: var(--floor);
+  color: var(--gain);
+}
+.model {
+  bottom: var(--model);
+  color: var(--estimate);
+}
+.model::before {
+  transform: rotate(45deg);
+}
+.model b {
+  bottom: auto;
+  top: 17px;
+}
+.size {
+  position: absolute;
+  top: calc(100% + 8px);
+  color: var(--muted);
+  left: 50%;
+  transform: translateX(-50%);
+}
+.marker[aria-pressed="true"] .size,
+.marker:hover .size {
+  color: var(--ink);
+}
+.legend {
+  font-size: 11px;
+  gap: 18px;
+}
+.legend .dim {
+  margin-left: auto;
+}
+.maprow {
+  display: grid;
+  grid-template-columns: 1.35fr repeat(4, 1fr);
+  gap: 3px;
+  min-height: 32px;
+}
+.riskmap {
+  padding: 6px 10px;
+  display: grid;
+  gap: 3px;
+  grid-auto-rows: minmax(min-content, 1fr);
+}
+.maprow button,
+.maprow b {
+  font-size: 11.5px;
+  display: grid;
+  place-items: center;
+  line-height: 1.25;
+}
+.maprow > :first-child {
+  text-align: left;
+  justify-content: start;
+  padding-left: 5px;
+}
+.maprow .cell,
+.maprow.firm button {
+  font: 12px var(--mono);
+}
+.cell {
+  background: color-mix(in srgb, var(--gain) var(--intensity), var(--panel));
+  border-radius: 3px;
+}
+.cell.down {
+  background: color-mix(in srgb, var(--loss) var(--intensity), var(--panel));
+}
+.cell:hover {
+  outline: 1px solid var(--ink);
+  color: white;
+}
+.sel {
+  color: var(--focus);
+  background: var(--hover);
+  border-radius: 2px;
+}
+.lab .maprow.firm {
+  background: var(--header);
+}
+.lab .head .link {
+  white-space: nowrap;
+}
+@container (max-width:500px) {
+  .preview {
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .preview .label,
+  .legend {
+    font-size: 10px;
+  }
+  .legend {
+    gap: 10px;
+  }
+  .maprow button,
+  .maprow .cell,
+  .maprow.firm button,
+  .maprow b {
+    font-size: 10px;
+  }
+  .riskmap {
+    padding: 5px;
+  }
+  .lab .head .link {
+    font-size: 9px;
+  }
+  .maprow {
+    min-width: 320px;
+  }
+  .marker {
+    font-size: 10px;
+  }
+  .lab .front {
+    padding: 8px 12px;
+  }
+  .lab .head .badge {
+    font-size: 9px;
+  }
+}
+@container (max-height:245px) {
+  .front {
+    padding: 8px 14px;
+  }
+  .preview strong {
+    font-size: 16px;
+  }
+  .plotframe {
+    margin-block: 21px 26px;
+  }
+  .marker {
+    font-size: 11px;
+  }
+  .point b {
+    bottom: 14px;
+  }
+  .model b {
+    bottom: auto;
+    top: 15px;
+  }
+  .legend .dim {
+    display: none;
+  }
+  .maprow {
+    min-height: 25px;
+  }
+}
+@container (max-height:192px) {
+  .legend {
+    display: none;
+  }
+  .preview strong {
+    font-size: 14px;
+  }
+  .point b {
+    display: none;
+  }
+}

@@ -1,0 +1,452 @@
+/* Dark surfaces, light type. Gains, comparators, projected amounts, warnings and losses have distinct roles. */
+body {
+  --bg: var(--base);
+  --panel: var(--surface);
+  --header: var(--chrome);
+  --rule: var(--edge);
+  --hair: color-mix(in srgb, var(--edge) 65%, var(--surface));
+  --hover: color-mix(in srgb, var(--focus) 8%, var(--surface));
+  --main: var(--ink);
+  --mint: var(--focus);
+  --minus: var(--loss);
+  --warn: var(--alert);
+  --ice: var(--estimate);
+  --active: color-mix(in srgb, var(--surface) 86%, var(--focus));
+  background: var(--base);
+}
+header,
+#firm,
+.grid th,
+.sleeve,
+#colors,
+dialog {
+  background: var(--surface);
+}
+#firm,
+#blotter,
+#inspector,
+.meter,
+.tool,
+.search,
+.control,
+.badge,
+.sim,
+.outline,
+.head,
+.modalhead,
+.search kbd,
+.paused .control,
+.modalbody input,
+#context {
+  border-color: var(--edge);
+}
+.stat + .stat:before,
+.meter,
+.stripe {
+  background: var(--edge);
+}
+.badge,
+.sim,
+.search,
+.modalbody input,
+.control,
+.outline {
+  background: var(--base);
+  color: var(--muted);
+}
+.main .scope,
+.control {
+  color: var(--ink);
+}
+.search:hover,
+.control:hover,
+.outline:hover,
+.tool:hover,
+.book:hover,
+.issue:hover,
+tr[data-act]:hover,
+.release:hover {
+  background: var(--hover);
+  color: var(--main);
+}
+.grid table,
+.head h2,
+h3,
+.pair b,
+.listitem b,
+.footbtn {
+  color: var(--main);
+}
+.head .label,
+.history b,
+.history time,
+.pair,
+.listitem,
+.release time,
+.schedule small {
+  color: var(--muted);
+}
+.scope.linked,
+.linked .ic,
+.link,
+.footbtn:hover,
+.active,
+.scenario.on {
+  color: var(--focus);
+}
+.logo {
+  color: var(--gain);
+}
+.book.chosen,
+.issue.related,
+tr.picked,
+.tool[aria-pressed="true"],
+.c0 :is(td, th):nth-child(2),
+.c1 :is(td, th):nth-child(3),
+.c2 :is(td, th):nth-child(4),
+.c3 :is(td, th):nth-child(5),
+.tabs button[aria-pressed="true"] {
+  background: var(--active);
+  color: var(--ink);
+}
+.issue.related {
+  box-shadow: inset 2px 0 var(--focus);
+}
+.book.chosen > span,
+.modules button[aria-pressed="true"],
+.metrics button[aria-pressed="true"] {
+  color: var(--ink);
+}
+.modules button[aria-pressed="true"],
+.metrics button[aria-pressed="true"] {
+  background: none;
+}
+.metrics button[aria-pressed="true"]:after,
+.modules button[aria-pressed="true"]:after {
+  background: var(--focus);
+}
+.total td,
+.head,
+.modalhead,
+footer {
+  background: var(--chrome);
+}
+.splitter:before {
+  background: color-mix(in srgb, var(--edge) 64%, var(--dim));
+}
+.splitter:is(:hover, :focus-visible, .drag):after {
+  background: var(--focus);
+}
+.subtools {
+  border-color: var(--edge);
+}
+.led,
+.path i:before,
+.primary {
+  background: var(--gain);
+}
+.path i:before {
+  box-shadow: 0 0 0 3px var(--active);
+}
+.path i {
+  background: var(--edge);
+}
+.led.warn,
+.path > div:last-child i:before {
+  background: var(--alert);
+}
+.primary {
+  color: var(--base);
+}
+.primary:hover {
+  background: var(--ink);
+  color: var(--base);
+}
+.gain {
+  color: var(--gain) !important;
+}
+.plotvalue .return {
+  background: color-mix(in srgb, var(--gain) 11%, var(--surface));
+  color: var(--gain);
+}
+.estimate,
+.grand b,
+.positions td:nth-child(5) .gain,
+.options .gain,
+.release:not(.onhold) b,
+.state:not(.settled, .warn) {
+  color: var(--estimate) !important;
+}
+.onhold time,
+.onhold b,
+#alerts .head .badge,
+.warn {
+  color: var(--alert) !important;
+}
+.meter i {
+  background: var(--estimate);
+}
+.limit i {
+  background: var(--alert);
+}
+.state.settled {
+  color: var(--ink);
+}
+.symbol,
+.symbol.fund {
+  background: color-mix(in srgb, currentColor 8%, var(--panel));
+  border-color: color-mix(in srgb, currentColor 19%, var(--panel));
+}
+.symbol.fund {
+  color: var(--estimate);
+}
+.stripe {
+  background: repeating-linear-gradient(
+    120deg,
+    var(--rule),
+    var(--rule) 2px,
+    color-mix(in srgb, var(--alert) 35%, var(--surface)) 2px,
+    color-mix(in srgb, var(--alert) 35%, var(--surface)) 4px
+  );
+}
+.spark {
+  color: var(--gain);
+  opacity: 0.85;
+}
+.spark.negative {
+  color: var(--loss);
+}
+.nowKey,
+.nowKey.negative {
+  color: var(--muted);
+}
+.plotvalue {
+  margin-block: 3px 0;
+}
+.plotvalue strong {
+  letter-spacing: -0.045em;
+}
+#plot {
+  fill: var(--muted);
+}
+#legend,
+#legend button,
+.nowKey,
+.sample,
+.swatches,
+.legendlist,
+.legendlist span,
+[data-act="color"] {
+  display: flex;
+  align-items: center;
+}
+#legend {
+  gap: 19px;
+  height: 22px;
+  padding-inline: var(--pad);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+#legend button,
+.nowKey {
+  gap: 7px;
+}
+#legend button {
+  height: 22px;
+  color: var(--muted);
+  font-weight: 450;
+}
+#legend button b {
+  color: var(--prior);
+  font: 12px var(--mono);
+}
+.nowKey:before,
+#legend button i {
+  content: "";
+  width: 15px;
+  height: 0;
+  border-top: 2px solid var(--gain);
+}
+.nowKey.negative:before {
+  border-color: var(--minus);
+}
+#legend button i {
+  border-top: 2px dashed var(--prior);
+}
+#legend button[aria-pressed="false"] {
+  text-decoration: line-through;
+  opacity: 0.6;
+}
+#legend button:hover {
+  color: var(--main);
+}
+[data-act="color"] {
+  width: auto;
+  gap: 8px;
+  justify-content: center;
+  padding-inline: 7px;
+  font-weight: 500;
+  font-size: 12px;
+}
+.themeName {
+  display: block;
+  min-width: 62px;
+  text-align: left;
+}
+.sample {
+  gap: 2px;
+  transform: skew(-12deg);
+}
+.sample i {
+  display: block;
+  width: 5px;
+  height: 14px;
+  border-radius: 1px;
+}
+.sample i:nth-child(2) {
+  height: 18px;
+}
+#colors {
+  position: fixed;
+  top: 51px;
+  max-width: calc(100vw - 16px);
+  width: 365px;
+  border: 1px solid var(--edge);
+  box-shadow: 0 14px 40px #0007;
+  border-radius: 7px;
+  z-index: 15;
+  max-height: calc(100dvh - 60px);
+  overflow: auto;
+}
+#colors > button {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 96px 16px;
+  gap: 10px;
+  text-align: left;
+  align-items: center;
+  border-bottom: 1px solid var(--rule);
+  padding: 14px;
+}
+#colors button[aria-pressed="true"] {
+  color: var(--focus);
+}
+#colors button:hover {
+  background: var(--hover);
+}
+#colors strong {
+  font-size: 13px;
+}
+#colors small {
+  font-size: 11px;
+  margin-top: 2px;
+}
+.swatches {
+  height: 26px;
+  border-radius: 3px;
+  overflow: hidden;
+}
+.swatches i {
+  height: 100%;
+  flex: 1;
+}
+.legendlist {
+  gap: 8px 9px;
+  padding: 13px 12px;
+  flex-wrap: wrap;
+  background: var(--base);
+  font-size: 10px;
+  color: var(--muted);
+}
+.legendlist span {
+  gap: 6px;
+}
+.legendlist i {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+}
+.stat .note {
+  color: var(--muted);
+}
+#alerts .head .badge {
+  background: color-mix(in srgb, var(--alert) 8%, var(--panel));
+}
+@media (max-width: 1180px) {
+  .themeName {
+    display: none;
+  }
+  #legend {
+    font-size: 11px;
+    gap: 14px;
+  }
+  .plotvalue {
+    min-height: 39px;
+  }
+  .utilities {
+    gap: 1px;
+  }
+}
+@media (max-width: 820px) {
+  #app.showTray #alerts {
+    background: var(--panel);
+  }
+  .head,
+  .blothead {
+    background: var(--chrome);
+  }
+  .sample {
+    gap: 1px;
+  }
+  .sample i {
+    width: 4px;
+  }
+  .plotvalue {
+    min-height: 31px;
+    margin-top: 3px;
+  }
+  #legend {
+    height: 18px;
+    font-size: 10px;
+  }
+  #legend button b {
+    font-size: 10px;
+  }
+  .utilities .tool[data-act="color"] {
+    padding: 0 5px;
+  }
+  .utilities .tool[data-act="color"] .ic {
+    display: none;
+  }
+  #colors {
+    top: 44px;
+  }
+  .plotvalue .label {
+    font-size: 9px;
+  }
+}
+@media (max-height: 670px) {
+  .plotvalue {
+    min-height: 28px;
+    margin-top: 2px;
+  }
+  #legend {
+    height: 16px;
+    font-size: 10px;
+  }
+  .plotvalue strong {
+    font-size: 18px;
+  }
+  #chartbox {
+    margin-bottom: 6px;
+  }
+}
+@media (max-height: 510px) {
+  #legend {
+    display: none;
+  }
+  #colors {
+    max-height: calc(100dvh - 54px);
+    overflow: auto;
+  }
+}

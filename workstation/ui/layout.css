@@ -1,0 +1,423 @@
+.openTray,
+.closeTray {
+  display: none;
+}
+.sleeve {
+  border-top: 1px solid var(--rule);
+  padding: 16px var(--pad) 22px;
+  background: #101311;
+}
+.flowhead,
+.path,
+.allocationdata {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.flowhead h3 {
+  margin: 0;
+  color: var(--muted);
+}
+.path {
+  padding-top: 18px;
+  align-items: flex-start;
+}
+.path > div {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.path i {
+  height: 1px;
+  display: block;
+  width: 100%;
+  position: relative;
+  margin-block: 7px;
+  background: #37443a;
+}
+.path i:before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: -3px;
+  height: 7px;
+  width: 7px;
+  background: var(--mint);
+  border-radius: 50%;
+  box-shadow: 0 0 0 3px #22352a;
+}
+.path > div:last-child i:before {
+  background: var(--warn);
+}
+.path > div:last-child i {
+  background: none;
+}
+.path b,
+.path time {
+  color: var(--muted);
+  font: 11px var(--mono);
+}
+.path span {
+  font-size: 12px;
+}
+.allocationdata {
+  padding-top: 18px;
+}
+.allocationdata > * {
+  text-align: left;
+  flex: 1;
+  padding-inline: 15px;
+  border-left: 1px solid var(--rule);
+}
+.allocationdata > *:first-child {
+  padding-left: 0;
+  border: 0;
+}
+.allocationdata b {
+  display: block;
+  margin-top: 7px;
+  font-size: 17px;
+  letter-spacing: -0.04em;
+}
+.allocationdata .label {
+  white-space: normal;
+}
+.grid td {
+  height: clamp(31px, 3.72vh, 42px);
+}
+.grid:has(.options) {
+  min-height: 45%;
+}
+#blotter {
+  container-type: size;
+}
+@container (max-height:340px) or (max-width:720px) {
+  .sleeve {
+    display: none;
+  }
+}
+@container (max-height:380px) {
+  .sleeve {
+    padding-block: 10px 14px;
+  }
+  .allocationdata {
+    padding-top: 13px;
+  }
+  .disclosure {
+    font-size: 11px;
+    padding-block: 9px;
+  }
+  .path {
+    padding-top: 13px;
+  }
+}
+@container (min-width:1100px) {
+  .grid td {
+    font-size: 13px;
+  }
+}
+.grid table.orders td:nth-child(2),
+.grid table.orders th:nth-child(2) {
+  text-align: left;
+}
+@media (max-width: 820px) {
+  #app {
+    display: grid;
+    height: 100dvh;
+    min-height: 0;
+    grid-template-rows: 46px auto minmax(0, 1fr) 34px;
+    overflow: hidden;
+  }
+  header {
+    position: static;
+  }
+  #app main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 47%) minmax(0, 1fr);
+  }
+  #books {
+    grid-area: 1/1/2/2;
+  }
+  #chart {
+    grid-area: 2/1/3/2;
+    height: auto;
+    min-height: 0;
+  }
+  #blotter {
+    grid-area: 3/1/4/2;
+    min-height: 0;
+  }
+  #blotter .grid {
+    max-height: none;
+  }
+  #alerts,
+  #inspector {
+    display: none;
+  }
+  #app.showDetail #inspector,
+  #app.showTray #alerts {
+    display: flex;
+    position: absolute;
+    grid-area: 1/1/-1/-1;
+    inset: auto 0 0;
+    height: 80%;
+    border-top: 1px solid #444f46;
+    box-shadow: 0 -10px 40px #0007;
+    z-index: 4;
+  }
+  #app.showTray #alerts {
+    height: min(80%, 320px);
+    z-index: 5;
+    background: var(--panel);
+  }
+  #app.showTray #alerts .label {
+    display: none;
+  }
+  .closeTray,
+  .openTray {
+    display: flex;
+    font-size: 10px;
+    color: var(--mint);
+    text-transform: uppercase;
+    font-weight: 540;
+    white-space: nowrap;
+  }
+  .openTray {
+    padding: 7px 2px;
+  }
+  .statusinfo {
+    font-size: 9px;
+    white-space: nowrap;
+  }
+  .statusinfo .split {
+    display: inline;
+  }
+  footer {
+    height: auto;
+    gap: 5px;
+  }
+  .footbtn {
+    display: none;
+  }
+  .release {
+    padding-inline: 12px;
+  }
+  .blothead {
+    gap: 2px;
+  }
+  .modules {
+    scrollbar-width: none;
+    gap: 14px;
+  }
+  .blothead .modules button {
+    font-size: 10px;
+  }
+  .modules .badge {
+    font-size: 9px;
+  }
+  .disclosure {
+    font-size: 10.5px;
+    padding-block: 8px;
+  }
+  .subtools .tabs button {
+    padding-block: 4px;
+  }
+  .plotvalue {
+    min-height: 38px;
+  }
+  .grid table:not(.orders) .rowkey,
+  .orders td:nth-child(3) {
+    font-size: 11.5px;
+  }
+  .choices .spark {
+    display: none;
+  }
+  .orders :is(td, th):nth-child(5),
+  .orders :is(td, th):nth-child(7) {
+    display: none;
+  }
+  .orders :is(td, th):nth-child(4) {
+    text-align: left;
+  }
+  #inspector.tall {
+    grid-row: auto;
+  }
+}
+@media (max-width: 520px) {
+  .statusinfo {
+    width: auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    display: block;
+    line-height: 16px;
+  }
+  .statusinfo .led {
+    display: inline-block;
+    margin: 0 4px 1px 0;
+  }
+  .orders :is(td, th):first-child {
+    display: none;
+  }
+  .orders :is(td, th):nth-child(3) {
+    padding-left: 10px;
+  }
+  .orders td:last-child {
+    font-size: 10.5px;
+  }
+  .grid td,
+  .grid th {
+    padding-inline: 6px;
+  }
+  .grid td {
+    height: 34px;
+  }
+  .grid th {
+    height: 26px;
+  }
+  .subtools .label {
+    font-size: 9px;
+  }
+  .state {
+    gap: 4px;
+  }
+  .stat strong {
+    font-size: 15.5px;
+  }
+  .stat .label {
+    font-size: 8.6px;
+  }
+  .stat small {
+    white-space: nowrap;
+    font-size: 9px;
+  }
+  .tabs.metrics button {
+    font-size: 10px;
+  }
+  .grid table {
+    font-size: 11px;
+  }
+}
+@media (max-width: 365px) {
+  .stat strong {
+    font-size: 14px;
+  }
+  .stat .label {
+    font-size: 8px;
+  }
+  .stat small {
+    font-size: 8.5px;
+  }
+  .orders td:last-child,
+  .grid table.orders .rowkey,
+  .orders td:nth-child(3) {
+    font-size: 10px;
+  }
+  .grid td,
+  .grid th {
+    padding-inline: 4px;
+  }
+  .statusinfo {
+    font-size: 8.5px;
+  }
+  .openTray {
+    font-size: 9px;
+  }
+  .tabs.metrics button {
+    font-size: 9px;
+  }
+}
+@media (max-height: 700px) and (max-width: 820px) {
+  .stat {
+    height: 57px;
+  }
+  .stat small {
+    font-size: 8.5px;
+  }
+  .stat strong {
+    margin-block: 2px;
+  }
+  #app main {
+    grid-template-rows: auto minmax(0, 46%) minmax(0, 1fr);
+  }
+  #chartbox {
+    margin-bottom: 9px;
+  }
+  .plotvalue {
+    min-height: 30px;
+  }
+  .plotvalue strong {
+    font-size: 18px;
+  }
+  .book {
+    padding-block: 5px;
+  }
+  :root {
+    --head: 34px;
+  }
+}
+@media (max-height: 530px) {
+  #app {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+  }
+  #app main {
+    flex: 1;
+  }
+  #firm .stat small,
+  #firm .stat:nth-child(n + 4),
+  #chart .plotvalue,
+  .head .label {
+    display: none;
+  }
+  #firm {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .stat {
+    height: 46px;
+    padding: 4px 10px;
+  }
+  .stat strong {
+    font-size: 15px;
+  }
+  #app main {
+    grid-template-rows: auto minmax(0, 40%) minmax(0, 1fr);
+  }
+  .grid td {
+    height: 28px;
+  }
+  footer {
+    min-height: 21px;
+  }
+  .blothead {
+    padding-block: 0;
+  }
+  .chartnav {
+    display: none;
+  }
+  .book > span {
+    font-size: 10px;
+  }
+  .book b {
+    font-size: 10px;
+  }
+  .choices .book {
+    padding-block: 3px;
+  }
+  #chartbox {
+    margin: 0;
+  }
+  #app:has(main) header {
+    height: 36px;
+  }
+  .head {
+    height: 32px;
+  }
+}
+@media (max-height: 530px) and (min-width: 821px) {
+  #app main {
+    grid-template-rows: var(--top) 1fr;
+  }
+}

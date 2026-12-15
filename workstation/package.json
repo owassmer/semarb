@@ -1,0 +1,12 @@
+{
+  "name": "semarb-workstation-checks",
+  "private": true,
+  "scripts": {
+    "test": "node checks/browser.cjs",
+    "format": "prettier --write 'ui/*.{js,css}' 'lab/*.{js,css}' 'shadow/*.{js,css}' 'checks/*.cjs'"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.0",
+    "prettier": "3.6.2"
+  }
+}

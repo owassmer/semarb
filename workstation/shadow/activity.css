@@ -1,0 +1,268 @@
+.shadow .witness .funding {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) 0.8fr 1fr;
+  align-items: center;
+  gap: 6px;
+  font: 12px var(--mono);
+  text-align: right;
+  overflow-wrap: anywhere;
+  margin: 0;
+  padding: 9px 0;
+  border: none;
+  border-radius: 0;
+  border-bottom: 1px solid var(--hair);
+  background: transparent;
+}
+.shadow .funding > :first-child {
+  text-align: left;
+}
+.shadow .witness button.funding:hover {
+  background: var(--hover);
+}
+.shadow .markets .link {
+  display: flex;
+  margin: 12px 0;
+}
+.shadow .witness p,
+.policy-note {
+  line-height: 1.5;
+  margin: 12px 0;
+}
+.policy-note {
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.shadow .funding .label {
+  font-size: 10px;
+  white-space: normal;
+}
+.shadow .bounds {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 8px;
+}
+.interrupted .sourceState {
+  color: var(--alert);
+}
+.interrupted #firm {
+  border-bottom-color: var(--alert);
+}
+.interrupted #chart {
+  opacity: 0.78;
+}
+.flow {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: var(--pad);
+}
+.flowhead,
+.flowkey {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.flow svg {
+  height: 0;
+  min-height: 0;
+  width: 100%;
+  flex: 1;
+  fill: var(--muted);
+  font: 12px var(--mono);
+}
+.flowkey {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 5px 16px;
+}
+.flowkey span:before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-right: 6px;
+  background: var(--prior);
+}
+.flowkey span:nth-child(2):before {
+  background: var(--estimate);
+}
+.flowkey span:nth-child(3):before {
+  background: var(--gain);
+}
+.flowlabels,
+.routeLine {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) 50px 18% 15% 20px;
+  align-items: center;
+  text-align: left;
+  gap: 5px;
+}
+.flowlabels {
+  grid-template-columns: 106px minmax(0, 1fr) 50px calc(18% - 16px) calc(
+      15% - 13px
+    ) 20px;
+  padding: 10px 10px 10px var(--pad);
+  border-bottom: 1px solid var(--rule);
+}
+.flowlabels span {
+  font: 10px var(--mono);
+}
+.group {
+  display: grid;
+  grid-template-columns: 85px minmax(0, 1fr);
+  gap: 0;
+  padding: 0 10px 0 var(--pad);
+  border-bottom: 1px solid var(--hair);
+  align-items: stretch;
+}
+.resource {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  justify-content: center;
+  align-items: flex-start;
+  overflow: auto;
+}
+.resource b,
+.routeLine strong,
+.dest {
+  font: 12px var(--mono);
+  overflow-wrap: anywhere;
+}
+.resource b {
+  color: var(--prior);
+}
+.group > div:last-child {
+  display: grid;
+}
+.routeLine {
+  text-align: left;
+  width: 100%;
+  padding-block: 10px;
+}
+.routeLine:hover {
+  background: var(--hover);
+}
+.routeLine .asset b {
+  font: 12px var(--mono);
+}
+.asset small {
+  margin-top: 2px;
+}
+.wire {
+  height: 1px;
+  width: 85%;
+  background: var(--edge);
+  position: relative;
+}
+.wire:before,
+.wire:after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  background: var(--prior);
+  position: absolute;
+  top: -2px;
+  border-radius: 50%;
+}
+.wire:after {
+  right: 0;
+  background: var(--estimate);
+}
+.dest {
+  color: var(--dim);
+}
+.routeLine .ic {
+  color: var(--muted);
+}
+.linked {
+  display: grid;
+  grid-auto-rows: minmax(47px, 1fr);
+}
+.shadow .head .metrics {
+  gap: 15px;
+}
+.shadow .metrics button {
+  font-size: 11px;
+}
+.shadow .head > .label {
+  max-width: 30%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.shadow .sourceState {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.shadow .digest {
+  font-size: 11px;
+}
+.shadow .inset .pair {
+  font-size: 12px;
+}
+.shadow .markets .inset {
+  border-top: 1px solid var(--hair);
+}
+.shadow .blothead .label {
+  font: 10.5px var(--mono);
+}
+.shadow .ledger input {
+  font-size: 11px;
+}
+@container (max-width:545px) {
+  .shadow .group {
+    grid-template-columns: 55px minmax(0, 1fr);
+    padding-inline: 9px;
+  }
+  .shadow .wire,
+  .shadow .routeLine .ic,
+  .shadow .metrics + .label {
+    display: none;
+  }
+  .routeLine {
+    grid-template-columns: minmax(0, 1fr) 34px 20% 13%;
+  }
+  .flowlabels {
+    grid-template-columns: 50px minmax(0, 1fr) 34px calc(20% - 11px) calc(
+        13% - 7px
+      );
+    padding-inline: 9px;
+  }
+  .flowlabels span,
+  .routeLine .direction {
+    font-size: 9px;
+  }
+  .resource b,
+  .routeLine strong,
+  .dest,
+  .routeLine .asset b {
+    font-size: 11px;
+  }
+  .shadow .head .metrics {
+    width: 100%;
+    justify-content: space-between;
+    gap: 5px;
+  }
+  .shadow .metrics button {
+    font-size: 10px;
+  }
+  .shadow .flowkey {
+    font-size: 10px;
+  }
+  .shadow .flow {
+    padding: 10px;
+  }
+  .shadow .flow svg {
+    font-size: 16px;
+  }
+  .shadow .head .label {
+    max-width: 18%;
+  }
+}
