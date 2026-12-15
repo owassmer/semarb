@@ -2826,6 +2826,11 @@ fn handle_order(
             let message = Asked::read(&pending.payload)?;
             match &message {
                 Asked::Request(exercise) if exercise.request.decision.is_some() => {
+                    // The exclusive WAL prefix bounds every possible admission cut.
+                    // The fold still checks its own (possibly earlier) prefix.
+                    if exercise.request.decision.as_ref().is_some_and(|d| d.cut > writer.next_seq().0) {
+                        return Err("decision_cites_a_later_cut");
+                    }
                     let now = clock::now().monotonic_ns;
                     exercise::check(exercise, now)?;
                     let slot = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?
