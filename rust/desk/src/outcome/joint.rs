@@ -289,7 +289,7 @@ fn leg_cash(
     domain: &WorldDomain,
     w: usize,
     leg: &Leg,
-) -> Result<Q, String> {
+) -> Result<(Q, Option<Q>), String> {
     let world = &domain.worlds[w];
     let resolution = resolution_of(domain, world, leg)?;
     let (postings, _) = least_role_course(leg, &leg.quantity, &resolution)?;
@@ -317,7 +317,43 @@ fn leg_cash(
             cash = cash.add(&discounted(&value.neg(), release.as_ref(), rate, &clock.precision)?);
         }
     }
-    Ok(cash.over(Sign::Pos, total))
+    Ok((cash.over(Sign::Pos, total), release))
+}
+
+/// A delivery settles at execution in exactly two assets. Other marks
+/// cannot change its postings. Reuse the exact value for the same two
+/// rates while retaining the full joint world order in the certificate.
+fn leg_profile(
+    bankroll: &BankrollState,
+    total: &PosQ,
+    clock: &Clock<'_>,
+    domain: &WorldDomain,
+    leg: &Leg,
+) -> Result<(Vec<Q>, Option<Q>), String> {
+    let mut cash: Vec<Q> = Vec::with_capacity(domain.worlds.len());
+    let mut latest = Some(Q::zero());
+    let pair = match leg.venue().map(|v| &**v) {
+        Some(crate::markout::cash::Venue::Delivery(_, exchange)) if domain.claims.is_empty() => {
+            Some((view::scoped_key(exchange.base.id()), view::scoped_key(exchange.quote.id())))
+        }
+        _ => None,
+    };
+    let mut seen: Vec<(_, usize)> = Vec::new();
+    for (w, world) in domain.worlds.iter().enumerate() {
+        if let Some((base, quote)) = &pair {
+            let mark = |key: &view::Key| world.asset_marks.iter().find(|m| &m.asset == key);
+            let rates = (mark(base), mark(quote));
+            if let Some((_, prior)) = seen.iter().find(|(key, _)| *key == rates) {
+                cash.push(cash[*prior].clone());
+                continue;
+            }
+            seen.push((rates, w));
+        }
+        let (value, release) = leg_cash(bankroll, total, clock, domain, w, leg)?;
+        cash.push(value);
+        latest = latest.zip(release).map(|(a, b)| a.max(&b));
+    }
+    Ok((cash, latest))
 }
 
 /// The wealth the scope's held claims carry at world `w`, valued now at their release, in
@@ -1147,25 +1183,8 @@ pub fn assemble(
         for &c in &on_scope[s] {
             let mut latest: Option<Q> = Some(Q::zero());
             for (i,leg) in columns[c].unit.iter().enumerate() {
-                let mut cash = Vec::with_capacity(worlds);
-                let mut last: Option<Q> = None;
-                let mut stated = true;
-                for w in 0..worlds {
-                    cash.push(leg_cash(bankroll, &total, &clock, &menu.domain, w, leg)?);
-                    match leg_release(&clock, &menu.domain, w, leg)? {
-                        Some(seconds) => {
-                            last = Some(match last {
-                                Some(previous) => previous.max(&seconds),
-                                None => seconds,
-                            })
-                        }
-                        None => stated = false,
-                    }
-                }
-                latest = match (latest, last) {
-                    (Some(a), Some(b)) if stated => Some(a.max(&b)),
-                    (Some(_), Some(_)) | (None, _) | (_, None) => None,
-                };
+                let (cash, last) = leg_profile(bankroll, &total, &clock, &menu.domain, leg)?;
+                latest = latest.zip(last).map(|(a, b)| a.max(&b));
                 legs.push(FactoredLeg { column: c, cash });
                 // Match a forecast against the order it was issued for,
                 // including the original account binding and full size.
@@ -1183,16 +1202,25 @@ pub fn assemble(
         // What a venue pays a resting order for resting: one more leg of the order's column, set
         // where the reward accrues, with the law that it accrues, unfilled, at least so often.
         let mut accruals: Vec<(usize, FactoredLeg, Q)> = Vec::new();
-        let mut applicable = common.clone();
-        for (_, leg) in &orders {
-            applicable.extend(matching(leg));
+        // Preserve law and leg order. The key narrows the join while covers
+        // still checks the issued size. A multipart law may index a leg twice.
+        let mut applicable: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &i in &common {
+            applicable.entry(i).or_default();
         }
-        applicable.sort_unstable();
-        applicable.dedup();
-        for i in applicable {
+        for (l, (_, leg)) in orders.iter().enumerate() {
+            for i in matching(leg) {
+                let candidates = applicable.entry(i).or_default();
+                if candidates.last() != Some(&l) {
+                    candidates.push(l);
+                }
+            }
+        }
+        for (i, candidates) in applicable {
             match &credal.laws[i] {
                 Law::Contact { order, upper } => {
-                    for (l, (_, leg)) in orders.iter().enumerate() {
+                    for l in candidates {
+                        let leg = orders[l].1;
                         if order.covers(leg) {
                             let row = credal_rows.row(upper.neg());
                             for world in 0..worlds {
@@ -1208,7 +1236,8 @@ pub fn assemble(
                     positive,
                     lower,
                 } => {
-                    for (l, (_, leg)) in orders.iter().enumerate() {
+                    for l in candidates {
+                        let leg = orders[l].1;
                         if !order.covers(leg) {
                             continue;
                         }
@@ -1246,7 +1275,8 @@ pub fn assemble(
                         lower,
                         ..
                     } = &**accrual;
-                    for (l, (c, leg)) in orders.iter().enumerate() {
+                    for l in candidates {
+                        let (c, leg) = &orders[l];
                         if leg.mode.immediate() || !order.covers(leg) {
                             continue;
                         }
@@ -1324,18 +1354,16 @@ pub fn assemble(
                     // Each set of legs the event speaks to, in part order.
                     let mut matches: Vec<Vec<usize>> = Vec::new();
                     if parts.len() == 1 {
-                        for l in 0..orders.len() {
+                        for l in candidates {
                             if covers(&parts[0], l) {
                                 matches.push(vec![l]);
                             }
                         }
                     } else {
-                        for &c in &on_scope[s] {
-                            let mine: Vec<usize> =
-                                (0..orders.len()).filter(|&l| orders[l].0 == c).collect();
-                            if let Some(assigned) =
-                                assign(parts, &mine, &covers)
-                            {
+                        // Orders are appended in column order. Every leg
+                        // that can match a part is among these candidates.
+                        for mine in candidates.chunk_by(|&a, &b| orders[a].0 == orders[b].0) {
+                            if let Some(assigned) = assign(parts, mine, &covers) {
                                 matches.push(assigned);
                             }
                         }
