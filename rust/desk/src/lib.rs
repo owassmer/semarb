@@ -2,6 +2,7 @@
 //! It never links wire or capture or holds a venue connection. Both sources use the identical
 //! `intake::Fold` transition record by record.
 
+pub mod hot_path;
 pub mod markout;
 pub mod outcome;
 mod publication;
