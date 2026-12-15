@@ -221,14 +221,23 @@ impl Prior {
     pub fn pin(&self) -> &Pin {
         &self.pin
     }
-    pub(crate) fn check(&self, citation: &view::TermCitation, at_ns: u64) -> Result<(), String> {
-        if at_ns < self.before_ns || !self.members.contains(&citation.version_key()) {
-            return Err("uncited historical source or wrong recording boundary".into());
+    pub(crate) fn check(
+        &self,
+        citation: &view::TermCitation,
+        at_ns: u64,
+        before_recording: impl FnOnce(),
+    ) -> Result<(), String> {
+        if !self.members.contains(&citation.version_key()) {
+            return Err("uncited historical source".into());
+        }
+        if at_ns < self.before_ns {
+            before_recording();
+            return Err("historical source before recording boundary".into());
         }
         Ok(())
     }
     pub fn document(&self, citation: &view::TermCitation, at_ns: u64) -> Result<Document, String> {
-        self.check(citation, at_ns)?;
+        self.check(citation, at_ns, || {})?;
         self.archive
             .document(citation.version.clone())
             .map_err(|e| e.to_string())
