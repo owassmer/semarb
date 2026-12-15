@@ -68,10 +68,7 @@ impl Dispatch {
     fn write(&mut self, seq: u64, deadline: u64, inputs: &[MarketRead]) {
         self.timing.triggered_ns = clock::now().monotonic_ns;
         self.request.deadline_monotonic_ns = deadline;
-        for read in inputs {
-            self.timing.newest_input_ns = self.timing.newest_input_ns.max(read.stamp.monotonic_ns);
-        }
-        GrantTrigger::write(&mut self.bytes, seq, self.slot, deadline, inputs);
+        self.timing.newest_input_ns = GrantTrigger::bind(&mut self.bytes, seq, deadline, inputs);
         self.timing.encoded_ns = clock::now().monotonic_ns;
     }
 }
@@ -79,8 +76,9 @@ impl Dispatch {
 struct Activation {
     seq: u64,
     boundary: u64,
-    sockets: Vec<PreparedSubmission>,
-    allowed: Vec<bool>,
+    sockets: Vec<Option<PreparedSubmission>>,
+    remaining: usize,
+    withdrawn: Vec<usize>,
 }
 
 pub(super) struct Plan {
@@ -162,12 +160,14 @@ impl Plan {
                 index
             });
             templates.push(template(request, reads));
+            let mut bytes = Vec::new();
+            GrantTrigger::prepare(&mut bytes, slot, reads.len());
             dispatches[index].push(Some(Dispatch {
                 request: request.clone(),
                 slot,
                 read_count: reads.len(),
                 timing: Timing::default(),
-                bytes: Vec::with_capacity(GrantTrigger::size(reads.len())),
+                bytes,
             }));
             regions[index].conditions.extend(conditions);
             regions[index].orders.push((request.clone(), authorization));
@@ -182,7 +182,8 @@ impl Plan {
         live.prime(cells)?;
         let (activate, activation) = sync_channel(1);
         let (tx, rx) = sync_channel(remaining);
-        let work = Work {
+        let (retire, retired) = sync_channel(1);
+        let work = Box::new(Work {
             cut: decision.cut,
             activation,
             armed: None,
@@ -192,14 +193,17 @@ impl Plan {
             enabled: false,
             offers: Offers {
                 dispatches,
-                tx,
                 failed: false,
             },
+        });
+        let policy = Policy { work, tx, retire };
+        let batch = Batch {
+            packets: rx,
+            retired,
         };
-        let batch = Batch { packets: rx };
         snapshot
             .prepare
-            .send(Some((work, batch)))
+            .send(Some((policy, batch)))
             .map_err(|_| "reaction reader stopped")?;
         Ok(Self {
             cut: decision.cut,
@@ -219,7 +223,6 @@ impl Plan {
 /// Trigger.region indexes all legs of the same priced alternative.
 struct Offers {
     dispatches: Vec<Vec<Option<Dispatch>>>,
-    tx: SyncSender<(Dispatch, Result<Writing, WriteFailure>)>,
     failed: bool,
 }
 
@@ -238,13 +241,19 @@ impl Offers {
         mut reads: &[MarketRead],
         current: &AtomicU64,
         activation: &mut Activation,
+        tx: &SyncSender<Attempt>,
     ) {
         let group = &mut self.dispatches[trigger.region];
         for slot in group {
-            let (Some(mut packet), Some(socket)) = (slot.take(), activation.sockets.pop()) else {
+            let Some(mut packet) = slot.take() else {
                 self.failed = true;
                 return;
             };
+            let Some(socket) = activation.sockets[packet.slot].take() else {
+                self.failed = true;
+                return;
+            };
+            activation.remaining -= 1;
             let (own, rest) = reads.split_at(packet.read_count);
             reads = rest;
             packet.write(activation.seq, trigger.deadline_monotonic_ns, own);
@@ -255,7 +264,7 @@ impl Offers {
             if matches!(&started, Ok(frame) if frame.complete()) {
                 packet.timing.ipc_written_ns = Some(clock::now().monotonic_ns);
             }
-            self.failed |= self.tx.try_send((packet, started)).is_err();
+            self.failed |= tx.try_send((packet, started)).is_err();
         }
         debug_assert!(reads.is_empty());
     }
@@ -273,7 +282,7 @@ struct Work {
 }
 
 impl Work {
-    fn step(&mut self, generation: &AtomicU64) -> Result<bool, String> {
+    fn step(&mut self, generation: &AtomicU64, tx: &SyncSender<Attempt>) -> Result<bool, String> {
         let current = generation.load(Ordering::Acquire);
         if self.cut < current || clock::now().monotonic_ns >= self.last_expiry {
             return Ok(false);
@@ -294,15 +303,13 @@ impl Work {
                 .is_some_and(|grant| self.feed.position() >= grant.boundary);
         if activate {
             let grant = self.armed.as_ref().ok_or("missing custody readiness")?;
-            for (region, allowed) in grant.allowed.iter().enumerate() {
-                if !allowed {
-                    self.live.withdraw_region(region)?;
-                }
+            for &region in &grant.withdrawn {
+                self.live.withdraw_region(region)?;
             }
         }
         let mut emit = |trigger: Trigger<'_>, reads: &[MarketRead]| {
             if let Some(grant) = &mut self.armed {
-                offers.send(trigger, reads, generation, grant);
+                offers.send(trigger, reads, generation, grant, tx);
             } else {
                 offers.failed = true;
             }
@@ -317,19 +324,26 @@ impl Work {
         if offers.failed {
             return Err("reaction dispatch lost its receiver or unique slot".into());
         }
-        Ok(self
-            .armed
-            .as_ref()
-            .is_none_or(|grant| !grant.sockets.is_empty()))
+        Ok(self.armed.as_ref().is_none_or(|grant| grant.remaining != 0))
     }
 }
 
-type Registration = Option<(Work, Batch)>;
+type Attempt = (Dispatch, Result<Writing, WriteFailure>);
+
+// The reader transfers the entire mapping, unused sockets and order storage
+// to the submitter in one preallocated slot. Dropping tx ends the packet loop.
+struct Policy {
+    work: Box<Work>,
+    tx: SyncSender<Attempt>,
+    retire: SyncSender<Box<Work>>,
+}
+
+type Registration = Option<(Policy, Batch)>;
 
 fn consume(plans: Receiver<Registration>, current: Arc<AtomicU64>, dispatch: Sender<Batch>) {
     // The caller serializes WAL commits. Its active and pending policies
     // share this thread, each on its own cursor of the same mapped feed.
-    let mut policies: Vec<Work> = Vec::with_capacity(2);
+    let mut policies: Vec<Policy> = Vec::with_capacity(2);
     loop {
         let next = if policies.is_empty() {
             match plans.recv() {
@@ -350,20 +364,32 @@ fn consume(plans: Receiver<Registration>, current: Arc<AtomicU64>, dispatch: Sen
             Ok(None) | Err(TryRecvError::Disconnected) => return,
             Err(TryRecvError::Empty) => std::hint::spin_loop(),
         }
-        policies.retain_mut(|work| match work.step(&current) {
-            Ok(keep) => keep,
-            Err(reason) => {
-                eprintln!("decide reaction at {}: {reason}", work.cut);
-                false
+        let mut index = 0;
+        while index < policies.len() {
+            let policy = &mut policies[index];
+            match policy.work.step(&current, &policy.tx) {
+                Ok(true) => {
+                    index += 1;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(reason) => eprintln!("decide reaction at {}: {reason}", policy.work.cut),
             }
-        });
+            let Policy { work, tx, retire } = policies.remove(index);
+            if retire.try_send(work).is_err() {
+                eprintln!("decide reaction retirement receiver stopped");
+                return;
+            }
+            drop(tx);
+        }
     }
 }
 
 /// The socket worker sleeps between crossings. It can finish a partial
 /// frame but never starts a second frame for an order the reader attempted.
 struct Batch {
-    packets: Receiver<(Dispatch, Result<Writing, WriteFailure>)>,
+    packets: Receiver<Attempt>,
+    retired: Receiver<Box<Work>>,
 }
 
 impl Batch {
@@ -394,6 +420,7 @@ impl Batch {
                 Err(reason) => report(&id, &timing, Err(format!("{reason:?}"))),
             }
         }
+        drop(self.retired.recv());
         Ok(())
     }
 }

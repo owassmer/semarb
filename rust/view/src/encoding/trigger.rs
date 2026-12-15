@@ -37,34 +37,52 @@ impl<'a> GrantTrigger<'a> {
         }
     }
 
-    pub fn size(reads: usize) -> usize {
+    fn size(reads: usize) -> usize {
         PREFIX.len() + HEADER + READ * reads
     }
 
-    pub fn write(out: &mut Vec<u8>, seq: u64, slot: usize, deadline: u64, reads: &[MarketRead]) {
-        out.clear();
-        out.extend_from_slice(&PREFIX);
+    /// Reserve the whole frame before a policy enters the reaction loop.
+    pub fn prepare(out: &mut Vec<u8>, slot: usize, reads: usize) {
+        out.resize(Self::size(reads), 0);
+        let (prefix, payload) = out.split_at_mut(PREFIX.len());
+        prefix.copy_from_slice(&PREFIX);
         let slot = u64::try_from(slot).expect("local slot fits u64");
-        let count = u64::try_from(reads.len()).expect("local count fits u64");
-        for field in [seq, slot, deadline, count] {
-            out.extend_from_slice(&field.to_le_bytes());
-        }
-        for read in reads {
+        let count = u64::try_from(reads).expect("local count fits u64");
+        payload[8..16].copy_from_slice(&slot.to_le_bytes());
+        payload[24..32].copy_from_slice(&count.to_le_bytes());
+    }
+
+    /// Fill only changing fields, returning the newest input for the wire audit.
+    pub fn bind(out: &mut [u8], seq: u64, deadline: u64, reads: &[MarketRead]) -> u64 {
+        assert_eq!(out.len(), Self::size(reads.len()));
+        let (header, body) = out[PREFIX.len()..].split_at_mut(HEADER);
+        header[..8].copy_from_slice(&seq.to_le_bytes());
+        header[16..24].copy_from_slice(&deadline.to_le_bytes());
+        let mut newest = 0;
+        for (witness, read) in body.as_chunks_mut::<READ>().0.iter_mut().zip(reads) {
+            newest = newest.max(read.stamp.monotonic_ns);
             let (present, valid) = match read.valid_ns {
                 Some(ns) => (1, ns),
                 None => (0, 0),
             };
-            for field in [
+            let fields = [
                 read.cell_sequence,
                 read.cut,
                 read.stamp.wall_ns,
                 read.stamp.monotonic_ns,
                 present,
                 valid,
-            ] {
-                out.extend_from_slice(&field.to_le_bytes());
+            ];
+            for (dest, field) in witness.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
+                dest.copy_from_slice(&field.to_le_bytes());
             }
         }
+        newest
+    }
+
+    pub fn write(out: &mut Vec<u8>, seq: u64, slot: usize, deadline: u64, reads: &[MarketRead]) {
+        Self::prepare(out, slot, reads.len());
+        Self::bind(out, seq, deadline, reads);
     }
 
     pub fn decode(bytes: &'a [u8]) -> Result<Option<Self>, &'static str> {
@@ -99,13 +117,17 @@ impl<'a> GrantTrigger<'a> {
     pub fn same_witness(&self, filled: &Exercise) -> bool {
         self.deadline == filled.request.deadline_monotonic_ns
             && filled.reads.len() == self.witnesses.len()
-            && filled.reads.iter().zip(self.witnesses).all(|(read, witness)| {
-                read.cell_sequence == word(witness, 0)
-                    && read.cut == word(witness, 1)
-                    && read.stamp.wall_ns == word(witness, 2)
-                    && read.stamp.monotonic_ns == word(witness, 3)
-                    && read.valid_ns == (word(witness, 4) == 1).then(|| word(witness, 5))
-            })
+            && filled
+                .reads
+                .iter()
+                .zip(self.witnesses)
+                .all(|(read, witness)| {
+                    read.cell_sequence == word(witness, 0)
+                        && read.cut == word(witness, 1)
+                        && read.stamp.wall_ns == word(witness, 2)
+                        && read.stamp.monotonic_ns == word(witness, 3)
+                        && read.valid_ns == (word(witness, 4) == 1).then(|| word(witness, 5))
+                })
     }
 
     /// Caller resolves (seq, slot) against the active, unconsumed custody grant.
@@ -116,11 +138,7 @@ impl<'a> GrantTrigger<'a> {
             return Err("spent or mismatched exercise template");
         }
         template.request.deadline_monotonic_ns = self.deadline;
-        for (read, witness) in template
-            .reads
-            .iter_mut()
-            .zip(self.witnesses)
-        {
+        for (read, witness) in template.reads.iter_mut().zip(self.witnesses) {
             read.cell_sequence = word(witness, 0);
             read.cut = word(witness, 1);
             read.stamp = Stamp {

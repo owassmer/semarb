@@ -24,7 +24,7 @@ pub(super) fn membership(
     ack: &GrantReady,
 ) -> Result<BTreeMap<u64, bool>, String> {
     if ack.seq != seq
-        || ack.through < cut
+        || ack.through <= seq
         || seq < cut
         || usize::try_from(ack.orders).map_err(|_| "custody order count overflow")? != orders.len()
     {
@@ -117,24 +117,27 @@ impl Handle {
         if plan.cut != cut {
             return Err("superseded conditional grant".into());
         }
-        let allowed = plan
-            .columns
-            .iter()
-            .map(|column| {
-                columns
-                    .get(column)
-                    .copied()
-                    .ok_or("custody omitted a priced alternative")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut sockets = Vec::new();
+        let mut withdrawn = Vec::new();
+        for (region, column) in plan.columns.iter().enumerate() {
+            if !columns
+                .get(column)
+                .ok_or("custody omitted a priced alternative")?
+            {
+                withdrawn.push(region);
+            }
+        }
+        let mut sockets = Vec::with_capacity(requests.len());
+        let mut remaining = 0;
         for request in requests {
             let reference = request.decision.as_ref().ok_or("missing grant reference")?;
             if columns[&reference.alternative] && !matches!(request.act, Act::Cancel { .. }) {
-                sockets.push(orders.prepare().map_err(|e| e.to_string())?);
+                sockets.push(Some(orders.prepare().map_err(|e| e.to_string())?));
+                remaining += 1;
+            } else {
+                sockets.push(None);
             }
         }
-        if sockets.iter().any(|socket| socket.expired()) {
+        if sockets.iter().flatten().any(|socket| socket.expired()) {
             return Err("prepared order connection expired before activation".into());
         }
         plan.activate
@@ -142,7 +145,8 @@ impl Handle {
                 seq,
                 boundary: self.feed.reserved(),
                 sockets,
-                allowed,
+                remaining,
+                withdrawn,
             })
             .map_err(|_| "reaction policy retired before custody readiness".to_string())
     }

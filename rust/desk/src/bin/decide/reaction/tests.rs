@@ -504,7 +504,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     };
     assert!(custody::membership(2, 9, &orders, &ack).is_err());
     let mut stale = ack.clone();
-    stale.through = 1;
+    stale.through = stale.seq;
     assert!(custody::membership(2, 8, &orders, &stale).is_err());
     if peer_column == Some(0) || refuse_peer {
         let mut partial = ack.clone();
