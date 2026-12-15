@@ -4352,9 +4352,9 @@ mod plane1_custody_drills {
     }
 
     #[test]
-    fn custody_checkpoint_stays_under_100mb_and_kill9_recovery_completes_under_10s() {
-        let dir = scratch("plane1-kill9-ops");
-        let _ = fs::remove_dir_all(&dir);
+    fn custody_recovers_one_unanswered_debit_after_sigkill() {
+        use rustix::process::{getpid, kill_process, Signal};
+        use std::os::unix::process::ExitStatusExt;
         let build = [0x5Au8; 32];
         let run_id = clock::now().wall_ns;
         let ops_cfg = crate::applier::Ops {
@@ -4362,13 +4362,12 @@ mod plane1_custody_drills {
             carry_every: NonZeroU64::new(200).expect("nonzero"),
         };
 
-        // Phase 1: run Plane 1 Custody fold with per-plane `ops/<build>/custody/` store across
-        // 2,500 unpinned catalog + book frames plus live custody word/balance records.
-        {
+        if let Some(path) = std::env::var_os("SEMARB_TEST_CUSTODY_CRASH_DIR") {
+            let dir = PathBuf::from(path);
             let writer =
                 Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
             let stop = StopSignal::new();
-            let (fold_handle, ledger) = crate::applier::spawn_custody(
+            let (_fold_handle, ledger) = crate::applier::spawn_custody(
                 Arc::clone(&writer),
                 writer.tap(usize::MAX).expect("tap"),
                 Some(&ops_cfg),
@@ -4444,7 +4443,7 @@ mod plane1_custody_drills {
             }
             let tail_seq = writer.next_seq();
             let _ = ledger.at(tail_seq, |f| f.view.cut_u64()).expect("folded tail");
-            // Measure custody encoded view size directly (must be << 100 MB!).
+            // Serialized size is measured independently from resident memory.
             let encoded_bytes = ledger
                 .as_custody(|f| {
                     let mut buf = Vec::new();
@@ -4462,24 +4461,59 @@ mod plane1_custody_drills {
                 "custody footprint {encoded_bytes} bytes exceeded 100 MiB"
             );
 
-            let _ = writer.close("phase1-stop");
-            fold_handle.join().expect("phase1 custody join");
+            // The checkpoint must already exist at the instant of failure.
+            let wait = Instant::now();
+            while ledger.stored().expect("custody store").next < tail_seq.0 {
+                assert!(wait.elapsed() < Duration::from_secs(10), "custody store stalled");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let plane_dir = intake::ops::plane_dir(&dir, &build, codec::Plane::Custody);
+            let built = intake::ops::advance(
+                &plane_dir,
+                Some(tape::blob::BlobStore::for_tape_dir(&dir)),
+                ops_cfg.carry_every,
+                intake::ops::Keep::Newest,
+                &mut |_| {},
+            )
+            .expect("advance live custody ops checkpoint");
+            assert!(!built.is_empty(), "expected custody checkpoint to be built");
+
+            // Pin the crash between the durable intent and its first application.
+            // Nothing in the ops store can supply this reservation on restart.
+            let (signal, frozen) = mpsc::channel();
+            let (_resume, wait) = mpsc::channel::<()>();
+            let _blocked = ledger.ask(tail_seq, move |_| {
+                signal.send(()).expect("frozen");
+                let _ = wait.recv();
+            }).expect("freeze applier");
+            frozen.recv_timeout(Duration::from_secs(5)).expect("applier froze");
+            writer.append_durable(Record::OrderIntent {
+                origin: "kalshi".into(),
+                account: "drill".into(),
+                client_order_id: "interrupted".into(),
+                asset: "USD".into(),
+                worst_debit: "1.37".into(),
+                worst_loss: "1.37".into(),
+                deadline_monotonic_ns: u64::MAX,
+                payload: b"{}".to_vec(),
+            }).expect("durable order intent");
+            kill_process(getpid(), Signal::KILL).expect("terminate the child");
+            unreachable!("the process received SIGKILL");
         }
 
-        // Build the full checkpoint inside `ops/<build>/custody/` via `intake::ops::advance`.
-        let plane_dir = intake::ops::plane_dir(&dir, &build, codec::Plane::Custody);
-        let built = intake::ops::advance(
-            &plane_dir,
-            Some(tape::blob::BlobStore::for_tape_dir(&dir)),
-            ops_cfg.carry_every,
-            intake::ops::Keep::Newest,
-            &mut |_| {},
-        )
-        .expect("advance custody ops checkpoint");
-        assert!(!built.is_empty(), "expected custody checkpoint to be built");
+        let dir = scratch("plane1-kill9-ops");
+        let child = std::process::Command::new(std::env::current_exe().expect("test runner"))
+            .args([
+                "--exact",
+                "orders::drills::plane1_custody_drills::custody_recovers_one_unanswered_debit_after_sigkill",
+                "--nocapture",
+            ])
+            .env("SEMARB_TEST_CUSTODY_CRASH_DIR", &dir)
+            .status()
+            .expect("launch custody child");
+        assert_eq!(child.signal(), Some(Signal::KILL.as_raw()));
 
-        // Phase 2: restart custody applier from `ops/<build>/custody/` checkpoint + tail catch-up
-        // and measure total recovery time to first `as_custody` gate answer (< 10 s!).
+        // Include tape reopening, checkpoint recovery and tail catch-up in the first answer.
         let t_recover = Instant::now();
         let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("reopen"));
         let stop = StopSignal::new();
@@ -4496,9 +4530,12 @@ mod plane1_custody_drills {
             ledger.restart().is_some(),
             "custody fold must restart from ops/<build>/custody/ checkpoint"
         );
-        let (cut, listings) = ledger
-            .now(|f| (f.view.cut_u64(), f.view.listings().len()))
+        let (cut, listings, reserves) = ledger
+            .now(|f| (f.view.cut_u64(), f.view.listings().len(), f.view.open_reserves().clone()))
             .expect("custody gate answered after restart");
+        assert_eq!(reserves.len(), 1, "exactly one uncertain order");
+        let reserve = &reserves[&("kalshi".into(), "drill".into(), "interrupted".into())];
+        assert!(reserve.worst_debit == ratio(137, 100) && reserve.worst_loss == ratio(137, 100));
         let recover_ms = t_recover.elapsed().as_millis();
         eprintln!(
             "plane1_custody kill-9 restart recovery: {recover_ms} ms (cut={cut}, listings={listings})"
