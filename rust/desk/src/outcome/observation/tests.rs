@@ -417,12 +417,18 @@ fn declare_brti_alias(head: &mut Head) {
             &serde_json::to_vec(&payload).unwrap(),
         )
         .unwrap();
-    for event in &events {
+    let product: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../rows/evidence/fixtures/coinbase/rest_product_spot.json"
+    )).unwrap();
+    let instruments = intake::declared_codecs().unwrap().decode(
+        "coinbase", "rest/product", "", 1, &serde_json::to_vec(&product["payload"]).unwrap()
+    ).unwrap();
+    for event in events.iter().chain(&instruments) {
         if let Event::ListingDeclared {
-            listing, params, ..
+            listing, params, legs, ..
         } = event
         {
-            head.public.declare_listing(listing, params);
+            head.public.declare_listing(listing, params, !legs.is_empty());
         }
     }
 }
@@ -1481,7 +1487,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
     assert_eq!(range_regions.knots.len(), 2);
     let at_ms = end - 12_000;
     let path = &head.paths[&brti()];
-    let branches = regions::compile(path, &brti(), &calibrated.law, &range_regions, at_ms).unwrap();
+    let branches = regions::compile(path, &brti(), &calibrated.law, &range_regions, at_ms, &PosQ::one()).unwrap();
     assert_eq!(branches.len(), 3);
     assert_eq!(branches[1].next_sample_ms, at_ms + 1000);
     let paid = &branches[1];
@@ -1501,9 +1507,34 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
             assert_eq!(branches.iter().filter(|b| b.contains(&x)).count(), 1);
         }
     }
+    // Price the inactive tails together with every sibling on this recorded path.
+    let key = (b"recorded".to_vec(), b"range".to_vec());
+    let origin = String::from("venue");
+    let mut joint = Joint::default();
+    joint.add(brti(), calibrated.clone(), std::slice::from_ref(&origin), key.clone(),
+        evaluate_claim_regions(&range_claim).unwrap().unwrap(), 0.0);
+    let other = (key.0.clone(), b"threshold".to_vec());
+    joint.add(brti(), calibrated.clone(), std::slice::from_ref(&origin), other.clone(),
+        evaluate_claim_regions(&bin_claim).unwrap().unwrap(), 0.0);
+    let scale = PosQ::whole(PosMag::from_u64(100).unwrap());
+    let wire = regions::compile(path, &brti(), &calibrated.law, &range_regions, at_ms, &scale).unwrap();
+    let issued = view::Stamp { wall_ns: u64::try_from(at_ms).unwrap() * 1_000_000, monotonic_ns: 1234 };
+    let scales = BTreeMap::from([(brti(), scale)]);
+    let fixings = Fixings::from([((origin.clone(), key.clone()), wire)]);
+    let issue = |bound| joint.conditional(&fixings, &scales, issued, bound, |_| {});
+    assert!(issue(None).is_empty());
+    assert!(issue(Some(1_000_000_000)).is_empty());
+    let future = issue(Some(123));
+    assert_eq!(future.len(), 2);
+    for branch in future {
+        assert_eq!(branch.valid_until_ns, issued.monotonic_ns + 1_000_000_000 - 124);
+        assert_eq!(branch.claims, [(origin.clone(), key.clone()), (origin.clone(), other.clone())]);
+        assert!(branch.credal.laws.iter().any(|law| matches!(law, CredalLaw::World {at, ..} if at.len()==2)));
+        assert!(fixings.values().flatten().any(|r| r.guard == branch.guards[0] && !r.contains(&r.reference)));
+    }
     let mut unrounded = calibrated.law.clone();
     unrounded.program.places = None;
-    let raw = regions::compile(path, &brti(), &unrounded, &range_regions, at_ms).unwrap();
+    let raw = regions::compile(path, &brti(), &unrounded, &range_regions, at_ms, &PosQ::one()).unwrap();
     assert!(raw[1].contains(raw[1].guard.low.as_ref().unwrap()));
     assert!(!raw[0].contains(raw[1].guard.low.as_ref().unwrap()));
     assert!(!raw[1].contains(raw[2].guard.low.as_ref().unwrap()));

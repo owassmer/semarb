@@ -73,7 +73,10 @@ impl Head {
                         top,
                         made,
                         ..
-                    } => anchors.book(origin, listing, *top, *made),
+                    } => {
+                        anchors.book(origin, listing, *top, *made);
+                        self.public.index_book(origin, &view::scoped_key(listing.id()), made.wall_ns);
+                    }
                     Observed::Series(tick) => batch.push(self.consume(tick.clone(), &anchors)),
                     Observed::Discontinuity { .. } => {
                         // An overwrite invalidates the old book basis. The observations
@@ -194,6 +197,7 @@ impl Head {
         }
         current.sort_by_key(|tick| tick.made.receipt);
         let anchors = Anchors::new(Some(market));
+        anchors.index(&mut self.public);
         for tick in current {
             Self::apply(market, self.consume(tick, &anchors)?)?
         }

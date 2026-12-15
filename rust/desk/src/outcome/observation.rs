@@ -1225,10 +1225,10 @@ pub struct Head {
 
 impl Head {
     /// A head that states its laws at `risk`, its share of the desk's total evidence risk:
-    /// half for the calibration of its laws and half for the measurement of its series.
+    /// half for publication forecasts and half for adaptive relationship discovery.
     pub fn new(risk: &Q) -> Self {
         Self {
-            public: drivers::Public::default(),
+            public: drivers::Public::new(q_f64(risk) / 2.0),
             anchors: drivers::Anchors::default(),
             paths: BTreeMap::new(),
             pending: Vec::new(),
@@ -1238,7 +1238,7 @@ impl Head {
             encoding: Vec::new(),
             units: BTreeMap::new(),
             incompatible: std::collections::BTreeSet::new(),
-            risk: q_f64(risk),
+            risk: q_f64(risk) / 2.0,
         }
     }
 
@@ -1412,6 +1412,7 @@ impl Head {
             law,
             stratum,
             agreement,
+            trigger: None,
             market: BTreeMap::new(),
             statistic: statistic::Statistic::default(),
             inferred_schedule: None,
@@ -1490,6 +1491,7 @@ impl Head {
         }
         let mut seen = std::collections::BTreeSet::new();
         let mut fixings = Fixings::new();
+        let mut scales = BTreeMap::new();
         let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
             .map_err(|_| "observation: decision time out of range")?;
         let mut laws = Vec::new();
@@ -1622,7 +1624,15 @@ impl Head {
             if bounds.iter().any(|(_, (lo,hi))| lo.is_positive() || *hi != Q::one()) {
                 if calibrated.law.n_observed < calibrated.law.n_window {
                     let branches = if calibrated.statistic.arithmetic() {
-                        match regions::compile(path, &series, &calibrated.law, &regions, at_ms) {
+                        let (_, scale) = match regions::reference_tick(&view.market, &series, path, &calibrated.law) {
+                            Ok(reference) => reference,
+                            Err(why) => {
+                                refuse(why);
+                                continue;
+                            }
+                        };
+                        scales.insert(series.clone(), scale.clone());
+                        match regions::compile(path, &series, &calibrated.law, &regions, at_ms, &scale) {
                             Ok(branches) => branches,
                             Err(why) => {
                                 refuse(why);
@@ -1668,10 +1678,11 @@ impl Head {
                 });
             }
         }
+        let mut conditional = joint.conditional(&fixings, &scales, issued, view.clock_bound_ns(), &mut refuse);
         joint.extend(&mut laws, &mut refuse);
         drivers.transport(lowered, scoped, &mut laws, &mut dependencies, &mut by_engine, &mut refuse);
-        super::upstream::cross::project(scoped, &mut laws, &mut dependencies, refuse);
-        Ok(Forecast { credal: CredalSet { laws }, refusals, regions: fixings, dependencies, by_engine })
+        super::upstream::cross::project(scoped, &mut laws, &mut dependencies, &mut conditional, refuse);
+        Ok(Forecast { conditional, credal: CredalSet { laws }, refusals, regions: fixings, dependencies, by_engine })
     }
 }
 
@@ -1877,6 +1888,8 @@ fn agrees(mean: &Q, stated: &Q, places: u32) -> bool {
 /// A law with its calibration and measurement, ready to state bounds.
 #[derive(Clone)]
 pub struct Calibrated {
+    // A trigger replaces the entire smile, including knots contributed by sibling claims.
+    trigger: Option<super::upstream::Lognormal>,
     /// Keyed by the raw model boundary after contractual rounding. Joint
     /// projection uses each knot's smile even when a different claim added it.
     pub(super) market: BTreeMap<u64,super::upstream::Lognormal>,
@@ -1891,6 +1904,30 @@ pub struct Calibrated {
 }
 
 impl Calibrated {
+    pub(super) fn triggered(&self, low: Option<&Q>, high: Option<&Q>) -> Result<Self, Refusal> {
+        if !self.statistic.arithmetic() || self.law.n_observed == self.law.n_window {
+            return Err("trigger requires an unfinished arithmetic fixing");
+        }
+        // Before the next sample each remaining exposure loses the same elapsed
+        // time. At the sample limit the common part is just the staggered grid.
+        let law = &self.law;
+        let n = f(law.n_window - law.n_observed);
+        let residual = shared_sum_contiguous(0.0, law.n_window - law.n_observed) / (n * n);
+        let rate = law.s2_lo.exp_m1() / law.exposure_seconds;
+        let variance = ((rate * residual).ln_1p().max(0.0), law.s2_hi);
+        use super::upstream::Lognormal;
+        let model = match (low, high) {
+            (Some(l), Some(h)) if l.is_positive() => Lognormal::new((q_f64(l), q_f64(h)), variance)?,
+            (Some(l), None) => Lognormal::above(q_f64(l), variance)?,
+            (_, Some(h)) => Lognormal::below(q_f64(h), variance)?,
+            _ => return Err("trigger has no informative price bound"),
+        };
+        let mut result = self.clone();
+        result.trigger = Some(model);
+        result.market.clear();
+        Ok(result)
+    }
+
     /// One arbitrary distribution shared by every boundary of this forecast.
     pub(super) fn arbitrary_mass(&self) -> Q {
         if self.law.n_observed == self.law.n_window {
@@ -1942,7 +1979,7 @@ impl Calibrated {
             }
         } else {
             let boundary = q_f64(&c);
-            let market = self.market.get(&boundary.to_bits()).copied();
+            let market = self.trigger.or_else(|| self.market.get(&boundary.to_bits()).copied());
             let model = self.statistic.forecast(&self.law,market,boundary)?;
             self.stratum.calibrated(model.0, model.1, self.law.exposure_seconds, self.risk)
         };
