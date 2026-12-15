@@ -468,6 +468,14 @@ impl Shape {
         node
     }
 
+    /// A named tree supplies the path prefix for any members outside its typed children.
+    fn tree_prefix(&self) -> Option<&str> {
+        match self.fields.as_slice() {
+            [Field { states: Some(name), encoding: Encoding::Tree, absent: None }] if !self.members.is_empty() => Some(name),
+            _ => None,
+        }
+    }
+
     /// A place is one thing: a leaf that is read, withheld, an object of declared members, or
     /// an array. A leaf is a field or a slot (never both), and may also be an addend of a sum,
     /// reduced into a parameter, or fill slots of attached events.
@@ -478,7 +486,7 @@ impl Shape {
         if self.withheld && !self.conditions.is_empty() {
             return Err(format!("{place} is withheld and a condition"));
         }
-        let leaf = !self.fields.is_empty()
+        let leaf = (!self.fields.is_empty() && self.tree_prefix().is_none())
             || self.slot.is_some()
             || !self.addends.is_empty()
             || !self.reductions.is_empty()
@@ -1503,13 +1511,22 @@ fn read_shape(
         };
         let _ = writeln!(out, "{pad}{line}");
     }
-    if !shape.fields.is_empty() {
+    let mut prefix;
+    let place = if let Some(name) = shape.tree_prefix() {
+        prefix = vec![name.replace('{', "{{").replace('}', "}}")];
+        for index in 0..indices {
+            prefix.push(format!("[{{_i{index}}}]"));
+        }
+        prefix.as_slice()
+    } else if shape.fields.is_empty() {
+        place
+    } else {
         for field in &shape.fields {
             let name = name_expr(field.states.as_deref(), place, indices);
             read_field(out, &pad, field, &name, var);
         }
         return;
-    }
+    };
     // A book level's slot is ranked by the element of the array it is read in, one level per
     // element; every other slot by its declared rank.
     let ranked = |rank: &usize| match (shape.by_element, indices.checked_sub(1)) {

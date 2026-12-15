@@ -970,3 +970,45 @@ fn a_position_total_is_distinct_from_unit_price_and_fees() {
     assert!(basis.principal == Some(q("0")) && basis.position_fee_cost.is_none());
     assert!(basis.fees_paid == Some(q("0.17")));
 }
+
+/// A structured strike may supply the only bound, or a different precision
+/// from the top-level price. Each number cites the token at its own path.
+#[test]
+fn nested_strikes_preserve_both_precisions_and_empty_caps() {
+    let payload = include_bytes!("../fixtures/kalshi_custom_strike.json");
+    let stated = message::read(page_message(), FRAME, payload).expect("settled market");
+    let Event::ListingDeclared { params, .. } = &stated.events[0] else { panic!("listing") };
+    assert!(params.contains(&decimal("custom_strike.floor_strike", "0.1349999")));
+    assert!(params.contains(&decimal("custom_strike.round_digits", "7")));
+    assert!(!params.iter().any(|p| matches!(name(p).as_str(), "floor strike" | "cap strike" | "custom_strike.cap_strike")));
+    let index = params.iter().position(|p| name(p) == "custom_strike.floor_strike").expect("floor");
+    let [(start, end)] = stated.cited[0].spans[index].as_slice() else { panic!("one token") };
+    assert_eq!(&payload[*start..*end], b"0.1349999");
+
+    // The two prices recorded for KXDOGE15M-26DEC030615-15 on 20261205T0700Z.
+    let mut frame: Value = serde_json::from_slice(payload).expect("market");
+    frame["markets"][0]["floor_strike"] = serde_json::json!(0.054105);
+    frame["markets"][0]["custom_strike"]["floor_strike"] = serde_json::json!("0.0541052");
+    let bytes = serde_json::to_vec(&frame).expect("two statements");
+    let both = message::read(page_message(), FRAME, &bytes).expect("distinct bounds");
+    let Event::ListingDeclared { params, .. } = &both.events[0] else { panic!("listing") };
+    assert!(params.contains(&decimal("floor strike", "0.054105")));
+    assert!(params.contains(&decimal("custom_strike.floor_strike", "0.0541052")));
+}
+
+#[test]
+fn created_and_updated_lifecycle_messages_bind_the_same_structured_bounds() {
+    for (file, nested) in [("kalshi/lifecycle_created.json", true), ("kalshi/lifecycle_metadata_updated.json", false)] {
+        let mut frame: Value = serde_json::from_slice(&recorded_payload(file)).expect("lifecycle");
+        let msg = &mut frame["msg"];
+        let metadata = if nested { &mut msg["additional_metadata"] } else { msg };
+        metadata["custom_strike"]["floor_strike"] = metadata["floor_strike"].clone();
+        metadata["custom_strike"]["cap_strike"] = serde_json::json!("0");
+        let bytes = serde_json::to_vec(&frame).expect("structured bounds");
+        let events = codec::declared_frame("kalshi", "ws/v2", "", 1, &bytes).expect("lifecycle");
+        let [Event::ListingDeclared { params, .. }] = events.as_slice() else { panic!("listing") };
+        assert_eq!(params.iter().filter(|p| name(p) == "floor strike").count(), 1);
+        assert_eq!(params.iter().filter(|p| name(p) == "custom_strike.floor_strike").count(), 1);
+        assert!(params.contains(&decimal("custom_strike.cap_strike", "0")));
+    }
+}
