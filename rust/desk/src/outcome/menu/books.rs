@@ -237,7 +237,7 @@ pub struct MenuState {
     roster: BTreeMap<Name, Roster>,
     exposed: BTreeSet<Name>,
     depth_funding: Arc<[super::super::world::PoolAccount]>,
-    prior: BTreeMap<Name, super::WorldDomain>,
+    prior: Vec<Option<super::WorldDomain>>,
     delta: MenuDelta,
     pub(super) courses: Vec<Courses>,
     readers: BTreeMap<Key, BTreeSet<usize>>,
@@ -280,14 +280,26 @@ impl MenuDelta {
     }
 }
 
+fn same_domain(old: &super::WorldDomain, current: &super::WorldDomain) -> bool {
+    old.same_grid(current)
+        && old.claims.len() == current.claims.len()
+        && old.claims.iter().zip(&current.claims).all(|(a, b)| same_claim(a, b))
+}
+
 fn same_claim(left: &super::ClaimEntry, right: &super::ClaimEntry) -> bool {
     let a = &left.settlement;
     let b = &right.settlement;
-    left.origin == right.origin
-        && left.listing == right.listing
-        && left.admits_void_refund == right.admits_void_refund
-        && left.close == right.close
-        && a.asset == b.asset
+    if left.origin != right.origin
+        || left.listing != right.listing
+        || left.admits_void_refund != right.admits_void_refund
+        || left.close != right.close
+    {
+        return false;
+    }
+    if Arc::ptr_eq(a, b) {
+        return true;
+    }
+    a.asset == b.asset
         && a.term_id == b.term_id
         && a.records == b.records
         && a.law == b.law
@@ -435,36 +447,43 @@ impl MenuState {
             .checked_add(1)
             .ok_or("menu revision overflow")?;
         let mut changed = BTreeSet::new();
-        let mut next = BTreeMap::new();
-        let mut mark = |domain: &super::WorldDomain| {
-            changed.extend(
-                domain
-                    .claims
-                    .iter()
-                    .map(|c| (c.origin.clone(), c.listing.clone())),
-            );
-        };
         let mut positions = BTreeMap::<Name, Vec<(usize, usize)>>::new();
+        // Stable coordinates need no key allocation or index mutation.
+        // On movement collect just the displaced domains, then match by
+        // claim identity before reporting a semantic edit to prediction.
+        let mut displaced = BTreeMap::new();
+        let mut incoming = Vec::new();
         for (scope, menu) in menus.iter().enumerate() {
             if menu.cut != self.cut || menu.at != issued || menu.now != now {
                 self.lost_parent = true;
                 return Err("menu publication has inconsistent cut or clock".into());
             }
             let domain = &menu.domain;
-            let Some(first) = domain.claims.first() else {
+            let prior = self.prior.get(scope).and_then(Option::as_ref);
+            if !self.lost_parent && prior.is_some_and(|old| same_domain(old, domain)) {
                 continue;
-            };
+            }
+            if prior.is_some() || !domain.claims.is_empty() {
+                incoming.push(scope);
+            }
+        }
+        for scope in incoming.iter().copied().chain(menus.len()..self.prior.len()) {
+            if let Some(old) = self.prior.get_mut(scope).and_then(Option::take) {
+                let first = &old.claims[0];
+                displaced.insert((first.origin.clone(), first.listing.clone()), old);
+            }
+        }
+        self.prior.resize_with(menus.len(), || None);
+        let mut mark = |domain: &super::WorldDomain| {
+            changed.extend(domain.claims.iter().map(|c| (c.origin.clone(), c.listing.clone())));
+        };
+        for scope in incoming {
+            let domain = &menus[scope].domain;
+            let Some(first) = domain.claims.first() else { continue };
             let key = (first.origin.clone(), first.listing.clone());
-            if let Some(old) = self.prior.remove(&key) {
-                if !self.lost_parent && old.same_grid(domain)
-                    && old.claims.len() == domain.claims.len()
-                    && old
-                        .claims
-                        .iter()
-                        .zip(&domain.claims)
-                        .all(|(a, b)| same_claim(a, b))
-                {
-                    next.insert(key, old);
+            if let Some(old) = displaced.remove(&key) {
+                if !self.lost_parent && same_domain(&old, domain) {
+                    self.prior[scope] = Some(old);
                     continue;
                 }
                 mark(&old);
@@ -474,12 +493,11 @@ impl MenuState {
                 positions.entry(name).or_default().push((scope, i));
             }
             mark(domain);
-            next.insert(key, domain.clone());
+            self.prior[scope] = Some(domain.clone());
         }
-        for removed in self.prior.values() {
+        for removed in displaced.values() {
             mark(removed);
         }
-        self.prior = next;
         self.delta = MenuDelta {
             issued: Some(issued),
             parent: (self.delta.revision != 0 && !self.lost_parent).then_some(self.delta.cut),
@@ -676,6 +694,43 @@ mod tests {
         schema::BookExtent,
     };
     use view::{market::MarketClockIndex, Event, OriginState, Stamp};
+
+    #[test]
+    fn moved_claims_retain_evidence_until_revision_or_retirement() {
+        use crate::outcome::tests::decision::one_take;
+        let (mut scoped, _, _) = one_take(10);
+        scoped.menus.extend(one_take(5).0.menus);
+        let menus = &mut scoped.menus;
+        let stamp = menus[0].at;
+        for menu in menus.iter_mut() {
+            menu.at = stamp;
+            menu.now = view::terms::utc_from_wall_ns(stamp.wall_ns);
+        }
+        menus[1].domain.claims[0].listing.1.push(1);
+        let target = &menus[1].domain.claims[0];
+        let key = (target.origin.clone(), target.listing.clone());
+        let mut state = MenuState { cut: menus[0].cut, ..MenuState::default() };
+        state.publish(menus, stamp).unwrap();
+        assert_eq!(state.delta().positions(&key), &[(1, 0)]);
+        state.publish(menus, stamp).unwrap();
+        assert!(state.delta().changed_claims.is_empty());
+        menus.swap(0, 1);
+        state.publish(menus, stamp).unwrap();
+        assert!(state.delta().changed_claims.is_empty());
+        menus[0].domain.claims[0].admits_void_refund = false;
+        state.publish(menus, stamp).unwrap();
+        assert_eq!(state.delta().positions(&key), &[(0, 0)]);
+        menus.remove(0);
+        state.publish(menus, stamp).unwrap();
+        assert_eq!(state.delta().changed_claims, BTreeSet::from([key.clone()]));
+        assert!(state.delta().positions(&key).is_empty());
+        menus[0].cut += 1;
+        assert!(state.publish(menus, stamp).is_err());
+        menus[0].cut -= 1;
+        state.publish(menus, stamp).unwrap();
+        assert!(state.delta().parent.is_none());
+        assert_eq!(state.delta().changed_claims.len(), 1);
+    }
 
     #[test]
     fn recorded_books_keep_socket_continuity_only_until_retirement() {

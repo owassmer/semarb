@@ -29,7 +29,7 @@
 //! constraints with checked prices can enter the opportunity cost of capital.
 
 use desk::markout::{latency::Routes, Fold as Markout};
-use desk::outcome::menu::{BookIndex, current_at, validity_ns};
+use desk::outcome::menu::{BookIndex, MENU_VERSION, current_at, validity_ns};
 use desk::outcome::{
     credal::{source_risk, CredalSet, JointRead},
     fills::Fills,
@@ -324,7 +324,7 @@ fn positive(q: &Q) -> Result<PosQ, String> {
 /// The digest of a cut's joint menu: every scope's menu, in order, at its chain and cut.
 fn menu_digest(scoped: &Scoped) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"semarb:joint-menu:v1");
+    h.update(b"semarb:joint-menu:v2");
     h.update(scoped.cut.to_le_bytes());
     h.update(scoped.chain);
     h.update(scoped.menus.len().to_le_bytes());
@@ -587,7 +587,7 @@ struct EvidenceRef<'a> {
     s1_deferred_mode: bool,
     s1_deferred: &'a [S1Batch],
     seed_digest: Option<[u8; 32]>,
-    lowered: &'a LoweredJointRelation,
+    lowered: &'a Arc<LoweredJointRelation>,
     semantic_delta: &'a Delta,
     census: Value,
     totals: Totals,
@@ -663,6 +663,7 @@ type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 
 #[derive(Default)]
 struct EconomicState {
+    system_laws: desk::outcome::credal::SystemLaws,
     funding: Arc<desk::outcome::joint::FundingState>,
     admissions: Arc<conditional::Selections>,
     menus: desk::outcome::menu::MenuState,
@@ -776,9 +777,10 @@ fn prepare_at(
         snapshot.freeze(&scoped, menu, Arc::clone(&books.clocks))?;
     }
     // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
-    let (credal, refused) = CredalSet::from_system_one(lowered, &source_risk(2), kinds)?;
-    for (reason, n) in refused {
-        *scoped.refusals.entry(reason).or_default() += n;
+    let system = state.system_laws.at(lowered, kinds)?;
+    let credal = system.credal.clone();
+    for (reason, n) in &system.refusals {
+        *scoped.refusals.entry(reason.clone()).or_default() += *n;
     }
     // Pricing and arrival share the same contingent settlement coordinates.
     let mut active_only = CredalSet::vacuous();
@@ -1197,8 +1199,8 @@ fn decision_predicted_return(joint: &Joint, decision: &Decision) -> f64 {
     }
     let bankroll_usd = q_f64(&joint.bankroll.to_q());
     let mut new_risk_usd = 0.0;
-    for (c, u) in decision.units.iter().enumerate() {
-        let delta = u.sub(&joint.hold[c]);
+    for &c in &decision.changed {
+        let delta = decision.units[c].sub(&joint.hold[c]);
         if !delta.is_positive() {
             continue;
         }
@@ -1459,6 +1461,7 @@ fn record(
         "cut": cut,
         "chain": hex(&chain),
         "menu": hex(&menu),
+        "menu_version": MENU_VERSION,
         "at_ns": ratio(at_ns),
         "cash": ratio(cash),
         "observed_equity_log_rate_per_second": rate.as_ref().map(ratio),
@@ -2890,6 +2893,9 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     for (cut, bytes) in &recorded {
         let record: Value =
             serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
+        if record.get("menu_version").and_then(Value::as_u64) != Some(MENU_VERSION) {
+            return Err(format!("decision at {cut} needs its original menu protocol for replay"));
+        }
         let evidence = record
             .get("evidence")
             .ok_or_else(|| format!("the decision at {cut} cites no evidence"))?;
@@ -4169,7 +4175,7 @@ mod tests {
             domain,
             inventory: Arc::new(view::liquidity::PortfolioInventory::default()),
             reserved_uses: Arc::new(Vec::new()),
-            alternatives: vec![Alternative::hold(), unwind_alt],
+            alternatives: vec![Alternative::hold(), unwind_alt].into(),
             holdings: vec![0],
             working: Vec::new(),
             now: now.clone(),

@@ -1,6 +1,6 @@
 //! Immutable native alternatives live as long as the funding, depth,
 //! terms and sizing inputs that established them.
-use super::{Alternative, Anchors, Arc, BTreeMap, BookLevel, LiveBook};
+use super::{Alternative, Alternatives, Anchors, Arc, BTreeMap, BookLevel, LiveBook};
 use crate::outcome::{reward::AnchorQuote, world::PoolAccount, Holding};
 use std::sync::Mutex;
 
@@ -18,7 +18,7 @@ struct Plan {
     exposed: bool,
     holdings: Vec<Holding>,
     anchors: [Vec<AnchorQuote>; 2],
-    orders: Vec<Alternative>,
+    orders: Alternatives,
     refusals: BTreeMap<String, u64>,
 }
 
@@ -51,7 +51,7 @@ impl Inputs<'_> {
 
     pub fn reuse(
         &self,
-        alternatives: &mut Vec<Alternative>,
+        alternatives: &mut Alternatives,
         refusals: &mut BTreeMap<String, u64>,
     ) -> Result<bool, String> {
         let m = self.book;
@@ -73,7 +73,11 @@ impl Inputs<'_> {
         {
             return Ok(false);
         }
-        alternatives.extend_from_slice(&plan.orders);
+        if alternatives.len() == 1 {
+            *alternatives = plan.orders.clone();
+        } else {
+            alternatives.extend_from_slice(&plan.orders[1..]);
+        }
         for (reason, count) in &plan.refusals {
             *refusals.entry(reason.clone()).or_default() += count;
         }
@@ -82,7 +86,8 @@ impl Inputs<'_> {
 
     pub fn remember(
         self,
-        acts: &[Alternative],
+        acts: &Alternatives,
+        start: usize,
         refusals: BTreeMap<String, u64>,
     ) -> Result<(), String> {
         let m = self.book;
@@ -97,7 +102,13 @@ impl Inputs<'_> {
             exposed: self.exposed,
             anchors: [self.anchors(true).to_vec(), self.anchors(false).to_vec()],
             holdings: self.held,
-            orders: acts.to_vec(),
+            orders: if start == 1 {
+                acts.clone()
+            } else {
+                let mut native = vec![Alternative::hold()];
+                native.extend_from_slice(&acts[start..]);
+                native.into()
+            },
             refusals,
         };
         *m.plans.0.lock().map_err(|_| "order plan poisoned")? = Some(plan);
@@ -148,17 +159,43 @@ mod tests {
         let mut cold = alt.clone();
         let _ = std::ops::DerefMut::deref_mut(&mut cold);
         let funding = funds.pools.clone().into();
-        Inputs {
+        assert!(alt.compiled().is_some());
+        assert!(alt.id() == cold.id());
+        let anchors = Anchors::default();
+        let inputs = || Inputs {
             book: &book,
             funding: &funding,
             exposed: false,
             held: Vec::new(),
-            rewards: &Anchors::default(),
-        }
-        .remember(std::slice::from_ref(alt), BTreeMap::new())
-        .unwrap();
-        assert!(alt.compiled().is_some());
-        assert!(alt.id() == cold.id());
+            rewards: &anchors,
+        };
+        let batch = &scope.menus[0].alternatives;
+        inputs().remember(batch, 1, BTreeMap::new()).unwrap();
+        let mut next = Alternatives::from(vec![Alternative::hold()]);
+        assert!(inputs().reuse(&mut next, &mut BTreeMap::new()).unwrap());
+        next.admit(|_, _| true);
+        assert!(batch.identity().ptr_eq(&next.identity()));
+        next.admit(|order, _| order.legs.is_empty());
+        assert!(!batch.identity().ptr_eq(&next.identity()));
+        assert_eq!(next.len(), 1);
+        assert_eq!(batch.len(), 2);
+        let mut ladder = batch.clone();
+        ladder.push(batch[1].clone());
+        let filter = |mut orders: Alternatives| {
+            let mut visits = Vec::new();
+            orders.admit(|order, count| {
+                visits.push(count);
+                order.legs.is_empty()
+            });
+            assert_eq!(visits, [1, 2]);
+            orders
+        };
+        let filtered = filter(ladder.clone());
+        assert!(filtered.identity().ptr_eq(&filter(ladder.clone()).identity()));
+        ladder.pop();
+        let mut counts = Vec::new();
+        ladder.admit(|_, count| { counts.push(count); true });
+        assert_eq!(counts, [1, 1]);
         let laws = CredalSet::vacuous();
         let rates = BTreeMap::new();
         let first = assemble(&scope, &funds, &laws, &rates).unwrap();

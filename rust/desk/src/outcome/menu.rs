@@ -33,11 +33,13 @@ use view::{
     scoped_key, Folded, Key, LifecycleKind, TermRole, View,
 };
 
+mod admission;
 mod books;
 mod directory;
 mod plan;
 pub use books::{BookChanges, BookIndex, MenuDelta, MenuState};
 
+pub const MENU_VERSION: u64 = 2;
 pub type MenuId = [u8; 32];
 pub type AlternativeId = [u8; 32];
 
@@ -216,10 +218,6 @@ impl Alternative {
         *self.0.id.get_or_init(|| self.compute_id())
     }
 
-    pub(super) fn identity(&self) -> std::sync::Weak<Orders> {
-        Arc::downgrade(&self.0)
-    }
-
     pub(super) fn compiled(&self) -> Option<&super::joint::CompiledOrder> {
         self.0.compiled.as_ref()
     }
@@ -256,6 +254,51 @@ impl Alternative {
     }
 }
 
+/// An immutable ordered batch carries a single identity through native
+/// planning, admission, fill pricing and projection. Any edit detaches
+/// weak references, even if the menu is the only remaining owner.
+#[derive(Clone)]
+pub struct Alternatives(Arc<Vec<Alternative>>, Arc<BatchMemo>);
+
+#[derive(Default)]
+struct BatchMemo {
+    digest: OnceLock<[u8; 32]>,
+    inputs: OnceLock<admission::InputGroups>,
+}
+
+pub(super) type BatchId = std::sync::Weak<Vec<Alternative>>;
+
+impl From<Vec<Alternative>> for Alternatives {
+    fn from(rows: Vec<Alternative>) -> Self {
+        Self(Arc::new(rows), Arc::default())
+    }
+}
+
+impl std::ops::Deref for Alternatives {
+    type Target = Vec<Alternative>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Alternatives {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if let Some(memo) = Arc::get_mut(&mut self.1) {
+            memo.digest.take();
+            memo.inputs.take();
+        } else {
+            self.1 = Arc::default();
+        }
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl Alternatives {
+    pub(super) fn identity(&self) -> BatchId {
+        Arc::downgrade(&self.0)
+    }
+}
+
 /// Content-addressed menu of one scope's acts at a single decision cut, bound to the bus
 /// chain digest and the cut's deduplicated [`PortfolioInventory`].
 pub struct Menu {
@@ -268,7 +311,7 @@ pub struct Menu {
     pub inventory: Arc<PortfolioInventory>,
     pub reserved_uses: Arc<Vec<RouteUse>>,
     /// `alternatives[0]` is always [`Alternative::hold`].
-    pub alternatives: Vec<Alternative>,
+    pub alternatives: Alternatives,
     /// The bankroll's held claims in this scope (indices into its holdings), each in exactly
     /// one scope of the cut.
     pub holdings: Vec<usize>,
@@ -294,22 +337,35 @@ fn listing_active(view: &View, origin: &str, listing: &Agreement, now: &exact::i
     rec.effective_at.as_ref().is_some_and(|eff| eff.ticks_ns().compare(now.ticks_ns()) == Cmp::Greater)
 }
 
+impl Alternatives {
+    // This commitment survives only as long as the exact ordered batch.
+    // The cut and authority chain are always rebound by compute_menu_id.
+    fn commitment(&self) -> [u8; 32] {
+        *self.1.digest.get_or_init(|| {
+            let mut h = Sha256::new();
+            h.update(b"semarb:ordered-alternatives:v1");
+            h.update(self.len().to_le_bytes());
+            for alternative in self.iter() {
+                h.update(alternative.id());
+            }
+            h.finalize()
+        })
+    }
+}
+
 fn compute_menu_id(
     cut: u64,
     chain: &[u8; 32],
     numeraire: &Key,
-    alternatives: &[Alternative],
+    alternatives: &Alternatives,
 ) -> MenuId {
     let mut h = Sha256::new();
-    h.update(b"semarb:menu:v1");
+    h.update(b"semarb:menu:v2");
     h.update(cut.to_le_bytes());
     h.update(chain);
     field(&mut h, &numeraire.0);
     field(&mut h, &numeraire.1);
-    h.update(alternatives.len().to_le_bytes());
-    for alt in alternatives {
-        h.update(alt.id());
-    }
+    h.update(alternatives.commitment());
     h.finalize()
 }
 
@@ -325,10 +381,11 @@ impl Menu {
         domain: WorldDomain,
         inventory: Arc<PortfolioInventory>,
         reserved_uses: Arc<Vec<RouteUse>>,
-        alternatives: Vec<Alternative>,
+        alternatives: impl Into<Alternatives>,
         holdings: Vec<usize>,
         working: Vec<Working>,
     ) -> Result<Self, String> {
+        let alternatives = alternatives.into();
         if alternatives.is_empty() || alternatives[0].kind != ActKind::Hold {
             return Err("menu must start with Alternative::hold() at index 0".into());
         }
@@ -1078,6 +1135,8 @@ impl Scoped {
     /// Remove whole new actions when any required leg lacks authority.
     /// A stale book never removes its settlement worlds or existing exposure.
     /// Record each evidence slot once, only after an entire bundle passes.
+    /// Native freshness depends on listing, immediacy and maker side.
+    /// Price and size guards bind the selected orders after funding.
     pub fn require_inputs(
         &mut self,
         mut check: impl FnMut(&Leg) -> Result<usize, String>,
@@ -1087,7 +1146,7 @@ impl Scoped {
         let mut pending = Vec::new();
         for menu in &mut self.menus {
             let before = menu.alternatives.len();
-            menu.alternatives.retain(|alternative| {
+            menu.alternatives.admit(|alternative, count| {
                 pending.clear();
                 for (index, leg) in alternative.legs.iter().enumerate() {
                     match check(leg) {
@@ -1100,7 +1159,7 @@ impl Scoped {
                             }
                         }
                         Err(why) => {
-                            *self.refusals.entry(why).or_default() += 1;
+                            *self.refusals.entry(why).or_default() += count;
                             return false;
                         }
                     }
@@ -1253,16 +1312,12 @@ impl Scoped {
                 for chunk in cells.chunks(cells.len().div_ceil(threads)) {
                     let mut local = compiler.fork();
                     let build = &build_books;
-                    workers.push(scope.spawn(move || {
-                        let (batch, fresh) = build(chunk, &mut local);
-                        (local, batch, fresh)
-                    }));
+                    workers.push(scope.spawn(move || build(chunk, &mut local)));
                 }
                 let mut updates = Vec::with_capacity(cells.len());
                 let mut fresh = Vec::new();
                 for worker in workers {
-                    let (local, batch, slots) = worker.join().expect("book compiler panicked");
-                    compiler.merge(local);
+                    let (batch, slots) = worker.join().expect("book compiler panicked");
                     updates.extend(batch);
                     fresh.extend(slots);
                 }
@@ -1704,9 +1759,11 @@ impl Scoped {
             }
         }
         let factors = scope_factors(lowered, factors_by_claim, &claims, refusals)?;
-        let mut alternatives = vec![Alternative::hold()];
+        let mut alternatives = Alternatives::from(vec![Alternative::hold()]);
         for m in &books {
-            alternatives.extend_from_slice(&m.quotes);
+            if !m.quotes.is_empty() {
+                alternatives.extend_from_slice(&m.quotes);
+            }
             if !m.immediate && !m.resting {
                 continue;
             }
@@ -1982,7 +2039,7 @@ impl Scoped {
                 }
             }
             if complete_routes {
-                inputs.remember(&alternatives[start..], reasons)?;
+                inputs.remember(&alternatives, start, reasons)?;
             }
         }
         // Conversion circuits across the scope's spot books.
@@ -1991,7 +2048,10 @@ impl Scoped {
             .copied()
             .filter(|m| m.immediate && matches!(&*m.venue, Venue::Delivery(..)))
             .collect();
-        alternatives.extend(circuits(&spot, bankroll, inventory, refusals));
+        let conversions = circuits(&spot, bankroll, inventory, refusals);
+        if !conversions.is_empty() {
+            alternatives.extend(conversions);
+        }
         let bounds = Self::asset_bounds(bankroll, &books, &claims, &working, &alternatives, reward_anchors);
         let domain = worlds.compile(claims, &factors, &bounds)
             .map_err(|e| format!("world domain: {e}"))?;
@@ -2213,6 +2273,32 @@ fn circuits(
 mod tests {
     use super::*;
     use crate::outcome::world::PoolAccount;
+
+    #[test]
+    fn recorded_menu_reuses_order_commitment_and_rebinds_each_evidence_cut() {
+        let (scoped, _, _) = crate::outcome::tests::decision::one_take(10);
+        let menu = &scoped.menus[0];
+        let batch = &menu.alternatives;
+        let mut shared = batch.clone();
+        let id = |rows: &Alternatives| compute_menu_id(menu.cut, &menu.chain, &menu.numeraire, rows);
+        assert_eq!(menu.id, id(&shared));
+        assert!(std::ptr::eq(batch.1.digest.get().unwrap(), shared.1.digest.get().unwrap()));
+        assert_ne!(id(batch), compute_menu_id(menu.cut + 1, &menu.chain, &menu.numeraire, batch));
+        assert_ne!(id(batch), compute_menu_id(menu.cut, &[1; 32], &menu.numeraire, batch));
+        let mut other = menu.numeraire.clone();
+        other.1.push(1);
+        assert_ne!(id(batch), compute_menu_id(menu.cut, &menu.chain, &other, batch));
+        shared[1].legs[0].quantity = shared[1].lots[0].to_q();
+        assert!(shared.1.digest.get().is_none());
+        assert_ne!(id(batch), id(&shared));
+        assert_eq!(id(&shared), id(&Alternatives::from(shared.to_vec())));
+        let mut reversed = shared.clone();
+        reversed.swap(0, 1);
+        assert_ne!(id(&reversed), id(&shared));
+        shared.truncate(1);
+        assert_ne!(id(&shared), id(batch));
+        assert_eq!(menu.id, id(batch));
+    }
 
     #[test]
     fn recorded_exchange_prefixes_match_native_depth_through_the_exhausted_touch() {
