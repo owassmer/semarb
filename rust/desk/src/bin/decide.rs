@@ -708,6 +708,7 @@ fn prepare_at(
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
     // source of the desk's risk (`source_risk(1)`).
     let Forecast {
+        delta: forecast_delta,
         credal: obs_laws,
         refusals: obs_refused,
         regions: fixings,
@@ -761,7 +762,7 @@ fn prepare_at(
     }
     // Pricing and arrival share the same contingent settlement coordinates.
     let mut credal = credal.with(obs_laws);
-    let (fill_laws, refused) = fills.laws_indexed(view, &scoped, &credal, &books, &mut state.fills)?;
+    let (fill_laws, refused) = fills.laws_indexed(view, &scoped, &forecast_delta, &books, &mut state.fills)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
