@@ -128,12 +128,27 @@ pub struct ForecastAttribution {
     pub modeled_discounted_net_lower_usd: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AttributedOrder {
     #[serde(flatten)]
     pub leg: SleeveOrderRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forecast: Option<ForecastAttribution>,
+}
+
+// The WAL uses arbitrary-precision JSON. Serde flatten buffers numeric
+// tokens as maps, so decode the original leg through the JSON number reader.
+impl<'de> Deserialize<'de> for AttributedOrder {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut row = serde_json::Value::deserialize(deserializer)?;
+        let forecast = row.as_object_mut()
+            .and_then(|object| object.remove("forecast"))
+            .map(serde_json::from_value)
+            .transpose().map_err(D::Error::custom)?;
+        let leg = serde_json::from_value(row).map_err(D::Error::custom)?;
+        Ok(Self { leg, forecast })
+    }
 }
 
 /// Permanent association with the WAL, independent of pending quote
