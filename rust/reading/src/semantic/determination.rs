@@ -33,7 +33,7 @@ use exact::num::{Mag, PosMag, PosQ, Q, Sign};
 
 use crate::corpus::Document;
 use crate::formula::synthesis::{Narrowing, Source, Trial, VersionSpace};
-use crate::formula::{Awards, Bindings, Clock, FlowKey, Graph, ValueExpr};
+use crate::formula::{Awards, Bindings, Clock, FlowKey, Graph, Program, ValueExpr};
 use crate::quantity::quantity;
 use crate::semantic::execution::{derive_supervision, CandidateInterpretation, ObservedHistory};
 use crate::semantic::graph::{BindingTarget, ByteSpan, GraphChoice, TypedEdge};
@@ -143,7 +143,7 @@ pub struct ConstructionPrograms {
     /// The issuer sources whose constructions read each other's listings ([`pool_of_sources`]).
     pub pool: String,
     pub cases: usize,
-    pub programs: Vec<Graph>,
+    pub programs: Vec<Program>,
     pub unexplained: Option<String>,
 }
 
@@ -756,7 +756,7 @@ struct Construction {
 /// case's determination paid. Programs that read alike over the texts are one candidate; a
 /// program that reads a coordinate the case does not have is no reading of this case.
 fn candidates_for(
-    programs: &[&Graph],
+    programs: &[&Program],
     member: &Prepared<'_>,
     bodies: &BTreeMap<String, BodyRecord>,
     census: &mut DeterminationCensus,
@@ -986,7 +986,7 @@ pub fn lessons(
         //    listing's own texts. Only a listing whose own construction is explained has a
         //    meaning among them.
         if explained {
-            let pooled: Vec<&Graph> = pools
+            let pooled: Vec<&Program> = pools
                 .get(&pool)
                 .ok_or("a pool just made")?
                 .iter()

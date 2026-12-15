@@ -1,17 +1,20 @@
 //! The compositional heads fitted on a frozen reader, scored on constructions they never saw.
 //!
 //! Reads every reading lesson of a set (`--rows`), at most `--cap` of a construction, and holds out
-//! whole constructions: in the order of a digest of the seed and each construction's name, until
-//! the held-out lessons reach `--held-percent` of all. It reads every distinct page and descriptor the lessons cite once, with the reader
-//! (`--reader`) frozen on `--device`, and fits the heads alone for `--epochs` passes of `--batch`
-//! lessons at the Adam rate `--rate`. After each pass (pass 0 is the heads as initialized) it
-//! states each task's loss, its uniform reference ln(n/k) and its spreads, over the training and
-//! the held-out lessons, one JSON line a pass, and writes them all to `--report`. With `--census`
-//! it states what the lessons cite and stops before reading.
+//! whole constructions: ranked by a digest of the seed and each construction's name, the ones at
+//! rank `--fold` modulo `--folds` (every fold in turn, where `--fold` is not given), so the folds
+//! of one seed hold out every construction once. It reads every distinct page and descriptor the
+//! lessons cite once, with the reader (`--reader`) frozen on `--device`, and for each fold fits
+//! the heads alone, drawn from `--seed`, for `--epochs` passes of `--batch` lessons at the Adam
+//! rate `--rate`. After each pass (pass 0 is the heads as drawn) it states each task's loss, its
+//! uniform reference ln(n/k) and its spreads, over the training and the held-out lessons, one
+//! JSON line a pass, and writes them all to `--report`; with `--energies <json>` it also writes
+//! every lesson's energies at pass 0, one file a fold. With `--census` it states what the lessons
+//! cite and stops before reading.
 //!
 //! cargo run --release -p desk --features cuda --example head_fit -- --rows <set> \
-//!     --reader <dir> --device cuda:0 --held-percent 20 --cap 200 --epochs 8 --batch 16 --rate 3e-4 \
-//!     --seed 1 --chunk 32 --report <json>
+//!     --reader <dir> --device cuda:0 --folds 5 --fold 0 --cap 200 --epochs 8 --batch 16 \
+//!     --rate 3e-4 --seed 1 --chunk 32 --report <json>
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -32,7 +35,9 @@ struct Options {
     rows: PathBuf,
     reader: PathBuf,
     device: String,
-    held_percent: usize,
+    folds: usize,
+    /// One fold, or every fold where none is named.
+    fold: Option<usize>,
     cap: usize,
     epochs: usize,
     batch: usize,
@@ -40,6 +45,7 @@ struct Options {
     seed: u64,
     chunk: usize,
     report: PathBuf,
+    energies: Option<PathBuf>,
     census: bool,
 }
 
@@ -62,13 +68,20 @@ fn options() -> Result<Options, String> {
             .cloned()
             .ok_or_else(|| format!("{name} is required"))
     };
+    let folds: usize = get("--folds")?.parse().map_err(|_| "invalid --folds")?;
+    let fold = match named.get("--fold") {
+        Some(f) => Some(f.parse::<usize>().map_err(|_| "invalid --fold")?),
+        None => None,
+    };
+    if folds == 0 || fold.is_some_and(|f| f >= folds) {
+        return Err("--fold names no fold of --folds".into());
+    }
     Ok(Options {
         rows: PathBuf::from(get("--rows")?),
         reader: PathBuf::from(get("--reader")?),
         device: get("--device")?,
-        held_percent: get("--held-percent")?
-            .parse()
-            .map_err(|_| "invalid --held-percent")?,
+        folds,
+        fold,
         cap: get("--cap")?.parse().map_err(|_| "invalid --cap")?,
         epochs: get("--epochs")?.parse().map_err(|_| "invalid --epochs")?,
         batch: get("--batch")?.parse().map_err(|_| "invalid --batch")?,
@@ -76,6 +89,7 @@ fn options() -> Result<Options, String> {
         seed: get("--seed")?.parse().map_err(|_| "invalid --seed")?,
         chunk: get("--chunk")?.parse().map_err(|_| "invalid --chunk")?,
         report: PathBuf::from(get("--report")?),
+        energies: named.get("--energies").map(PathBuf::from),
         census,
     })
 }
@@ -166,32 +180,25 @@ fn main() -> Result<(), String> {
         *n += 1;
         lessons.push(lesson);
     }
-    // Whole constructions held out, in the order of their digest, until they hold `held` of all.
+    // Whole constructions held out: those whose rank by the seed's digest is the fold's.
     let mut by_construction = BTreeMap::<&str, usize>::new();
     for lesson in &lessons {
         *by_construction.entry(lesson.construction.as_str()).or_default() += 1;
     }
-    let mut ranked: Vec<(&str, usize)> = by_construction.iter().map(|(c, n)| (*c, *n)).collect();
-    ranked.sort_by_key(|(c, _)| rank(o.seed, c));
-    let want = lessons
-        .len()
-        .checked_mul(o.held_percent)
-        .ok_or("too many lessons to hold out a share of")?
-        .div_ceil(100);
-    let mut held_out = BTreeSet::<&str>::new();
-    let mut taken = 0usize;
-    for (construction, n) in &ranked {
-        if taken >= want {
-            break;
-        }
-        held_out.insert(construction);
-        taken += n;
-    }
-    let (held, train): (Vec<&Arc<Lesson>>, Vec<&Arc<Lesson>>) = lessons
-        .iter()
-        .partition(|l| held_out.contains(l.construction.as_str()));
-    let train_cases = cases(&train);
-    let held_cases = cases(&held);
+    let mut ranked: Vec<&str> = by_construction.keys().copied().collect();
+    ranked.sort_by_key(|c| rank(o.seed, c));
+    let held_out_of = |fold: usize| -> BTreeSet<&str> {
+        ranked
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % o.folds == fold)
+            .map(|(_, c)| *c)
+            .collect()
+    };
+    let folds: Vec<usize> = match o.fold {
+        Some(f) => vec![f],
+        None => (0..o.folds).collect(),
+    };
     let mut texts = BTreeSet::<[u8; 32]>::new();
     let mut text_bytes = 0usize;
     let mut cited_bytes = 0usize;
@@ -210,9 +217,6 @@ fn main() -> Result<(), String> {
         "cap": o.cap,
         "constructions": by_construction.len(),
         "lessons_by_construction": by_construction,
-        "held_out_constructions": held_out,
-        "train_lessons": train.len(),
-        "held_lessons": held.len(),
         "distinct_texts": texts.len(),
         "distinct_text_bytes": text_bytes,
         "cited_text_bytes": cited_bytes,
@@ -223,9 +227,6 @@ fn main() -> Result<(), String> {
         std::fs::write(&o.report, serde_json::to_vec_pretty(&census).map_err(|e| e.to_string())?)
             .map_err(|e| format!("{}: {e}", o.report.display()))?;
         return Ok(());
-    }
-    if train.is_empty() || held.is_empty() {
-        return Err("a fit needs lessons both to train on and to hold out".into());
     }
     let dev = device(&o.device)?;
     let processor = Processor::load(&o.reader).map_err(|e| e.to_string())?;
@@ -254,15 +255,78 @@ fn main() -> Result<(), String> {
         "reader_sha256": initial.iter().map(|b| format!("{b:02x}")).collect::<String>(),
     });
     println!("{}", json!({ "frozen": frozen_json }));
-    let heads = SemanticHeads::new(&dev);
-    let mut epochs: Vec<Value> = Vec::new();
     let settings = Fit {
         epochs: o.epochs,
         batch: o.batch,
         rate: o.rate,
         seed: o.seed,
     };
-    let report = |epochs: &[Value]| -> Result<(), String> {
+    // Every fold of this seed over the one frozen reading: each from heads drawn afresh from the
+    // seed, so a fold's figures are the heads' and the seed's alone.
+    let mut reported = serde_json::Map::new();
+    for fold in folds {
+        let held_out = held_out_of(fold);
+        let (held, train): (Vec<&Arc<Lesson>>, Vec<&Arc<Lesson>>) = lessons
+            .iter()
+            .partition(|l| held_out.contains(l.construction.as_str()));
+        if train.is_empty() || held.is_empty() {
+            return Err(format!("fold {fold} has no lesson to train on or none to hold out"));
+        }
+        let train_cases = cases(&train);
+        let held_cases = cases(&held);
+        let split = json!({
+            "fold": fold,
+            "held_out_constructions": held_out,
+            "train_lessons": train.len(),
+            "held_lessons": held.len(),
+        });
+        println!("{split}");
+        let mut epochs: Vec<Value> = Vec::new();
+        fit(
+            SemanticHeads::drawn(o.seed, &dev),
+            &frozen,
+            &processor,
+            &train_cases,
+            &held_cases,
+            settings,
+            |e: &Epoch| {
+                let line = json!({
+                    "fold": fold,
+                    "pass": e.epoch,
+                    "steps": e.steps,
+                    "train_loss": e.loss,
+                    "seconds": e.seconds,
+                    "train": stated(&e.train)?,
+                    "held": stated(&e.held)?,
+                });
+                println!("{line}");
+                epochs.push(line);
+                if let (0, Some(path)) = (e.epoch, &o.energies) {
+                    let of = |f: &BTreeMap<String, Figures>| -> BTreeMap<String, Vec<Vec<f32>>> {
+                        f.iter().map(|(task, f)| (task.clone(), f.energies.clone())).collect()
+                    };
+                    // Each task's choices by id, in the order their energies are.
+                    let ids = |cases: &[Case<'_>]| -> BTreeMap<String, Vec<String>> {
+                        let mut out = BTreeMap::<String, Vec<String>>::new();
+                        for c in cases {
+                            out.entry(c.choice.task.clone()).or_default().push(c.choice.id.clone());
+                        }
+                        out
+                    };
+                    let both = json!({
+                        "train": of(&e.train),
+                        "held": of(&e.held),
+                        "train_ids": ids(&train_cases),
+                        "held_ids": ids(&held_cases),
+                    });
+                    let path = path.with_extension(format!("fold{fold}.json"));
+                    std::fs::write(&path, serde_json::to_vec(&both).map_err(|e| e.to_string())?)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                Ok(())
+            },
+        )?;
+        reported.insert(fold.to_string(), json!({ "split": split, "passes": epochs }));
         let whole = json!({
             "census": census,
             "frozen": frozen_json,
@@ -272,34 +336,13 @@ fn main() -> Result<(), String> {
                 "rate": o.rate,
                 "seed": o.seed,
                 "device": o.device,
-                "held_percent": o.held_percent,
+                "folds": o.folds,
                 "cap": o.cap,
             },
-            "passes": epochs,
+            "folds": reported,
         });
         std::fs::write(&o.report, serde_json::to_vec_pretty(&whole).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("{}: {e}", o.report.display()))
-    };
-    fit(
-        heads,
-        &frozen,
-        &processor,
-        &train_cases,
-        &held_cases,
-        settings,
-        |e: &Epoch| {
-            let line = json!({
-                "pass": e.epoch,
-                "steps": e.steps,
-                "train_loss": e.loss,
-                "seconds": e.seconds,
-                "train": stated(&e.train)?,
-                "held": stated(&e.held)?,
-            });
-            println!("{line}");
-            epochs.push(line);
-            report(&epochs)
-        },
-    )?;
+            .map_err(|e| format!("{}: {e}", o.report.display()))?;
+    }
     Ok(())
 }

@@ -807,7 +807,7 @@ fn scope_factors(
                 }
                 out.push(ScopeFactor::Function {
                     claims: held.iter().map(|&(_, i)| i).collect(),
-                    program: program.clone(),
+                    program: program.graph().clone(),
                 });
             }
         }

@@ -33,7 +33,7 @@ use exact::amount::{Rounding, ScalarExpr as E};
 use exact::num::{Cmp, Mag, PosMag, Q, Sign};
 use sha2::{Digest, Sha256};
 
-use crate::formula::{cells, Bindings, Difference, Graph, Statement, ValueExpr};
+use crate::formula::{cells, Bindings, Difference, Graph, Program, Statement, ValueExpr};
 use crate::semantic::determination::{port_name, ports, Port};
 use crate::semantic::graph::ByteSpan;
 use crate::source_text::address;
@@ -288,7 +288,7 @@ pub enum Allowed {
     /// The last claim's payout as a program of the others' (a combination over its legs): the
     /// program reads `leg{i}`, the payout of the claim at position `i`. A functional relation
     /// stays a program, so a scope's worst world is found in time linear in its legs.
-    Function { program: Graph },
+    Function { program: Program },
 }
 
 /// One typed hyperedge payload asserted by a clause inside the Credal E-Graph.
@@ -316,7 +316,7 @@ pub enum HyperEdgeKind {
     NormativeBranch {
         coords: Vec<CoordSpan>,
         overrides: Vec<ClauseId>,
-        program: Graph,
+        program: Program,
     },
     /// A reading of one claim: the programs its texts can mean, each with the reader's exact
     /// weight, kept whole (never convexified into one program) until every admissible world
@@ -479,13 +479,13 @@ impl HyperEdge {
 pub struct CredalAlternative {
     pub label: String,
     pub weight: Q,
-    pub program: Graph,
+    pub program: Program,
 }
 
 /// Result of attempting exact lossless single-hyperedge collapse (`localHyperedgeLosslessCollapse`).
 pub enum CollapseVerdict {
     /// Every positive-weight alternative agrees on EVERY admissible world in `Γ` (`TV = 0`).
-    LosslessCollapsed { consensus: Graph },
+    LosslessCollapsed { consensus: Program },
     /// Competing positive-weight alternatives disagree on admissible world `witness.history`;
     /// all competing interpretations remain intact (zero mode collapse).
     RetainedCompeting {
@@ -665,7 +665,7 @@ pub struct LoweredWall {
 /// its alternatives equal, or kept whole with the world that separates two of them.
 pub enum LoweredReading {
     Collapsed {
-        program: Graph,
+        program: Program,
     },
     Competing {
         alternatives: Vec<CredalAlternative>,
@@ -688,7 +688,7 @@ pub struct LoweredClaim {
     /// How many slots its texts fill.
     pub slots: usize,
     /// Every program it can be read as.
-    pub programs: Vec<Graph>,
+    pub programs: Vec<Program>,
     pub reading: LoweredReading,
     /// The fixing it pays on, where the fold reads one: the published series and the operators
     /// its venue's recorded values reproduce (`observed`). Stated by the fold at lowering.
@@ -741,12 +741,40 @@ pub struct LoweredJointRelation {
     /// Inferred walls stated over coordinates, with their counts.
     pub credal_walls: Vec<LoweredWall>,
     /// Intact non-convexified normative payoff branches.
-    pub normative_programs: Vec<(ClauseId, String, Graph)>,
+    pub normative_programs: Vec<(ClauseId, String, Program)>,
     /// Observations whose claims yield no factor, by why: none is dropped silently.
     pub unlowered: Vec<(CoordSpan, Unlowered)>,
 }
 
 impl LoweredJointRelation {
+    /// Every program the lowering names, once, by its digest: its claims' programs and
+    /// readings, its factors' functions and its normative branches.
+    pub fn programs(&self) -> BTreeMap<[u8; 32], Program> {
+        let mut out = BTreeMap::new();
+        let mut name = |p: &Program| {
+            out.entry(*p.id()).or_insert_with(|| p.clone());
+        };
+        for c in &self.claims {
+            c.programs.iter().for_each(&mut name);
+            match &c.reading {
+                LoweredReading::Collapsed { program } => name(program),
+                LoweredReading::Competing { alternatives, .. } => {
+                    alternatives.iter().for_each(|a| name(&a.program));
+                }
+            }
+        }
+        for f in self.factors.iter().chain(&self.credal_factors) {
+            match &f.allowed {
+                Allowed::Function { program } => name(program),
+                Allowed::Rows(_) => {}
+            }
+        }
+        for (_, _, program) in &self.normative_programs {
+            name(program);
+        }
+        out
+    }
+
     /// Bring a whole lowering up to date with the lowering of the clauses that changed since it
     /// was made ([`CredalEGraph::take_changed`], [`CredalEGraph::lower_changed`]): everything it
     /// held of those clauses goes, and what they state now takes its place. The order of its
@@ -1837,7 +1865,7 @@ impl CredalEGraph {
 
     /// Every program a claim's reading keeps whole, one per alternative of each reading: what a
     /// census weighs the graph's memory by.
-    pub fn reading_programs(&self) -> impl Iterator<Item = &Graph> {
+    pub fn reading_programs(&self) -> impl Iterator<Item = &Program> {
         self.clauses.values().flatten().flat_map(|edge| match &edge.kind {
             HyperEdgeKind::NormativeReading { alternatives, .. } => {
                 alternatives.iter().map(|a| &a.program).collect::<Vec<_>>()
@@ -2154,7 +2182,7 @@ impl CredalEGraph {
                 continue;
             }
             let table = ports(c.slots);
-            let reads_observation = |g: &Graph| {
+            let reads_observation = |g: &Program| {
                 g.ports().into_iter().any(|name| {
                     name == stated
                         || matches!(table.get(name), Some(Port::LessSlot(_) | Port::IsSlot(_)))
@@ -2329,7 +2357,7 @@ fn factor_over(
                         by_construction.insert(k.as_str(), groups.len());
                         positions.push((groups.len(), 0));
                         groups.push(Group {
-                            programs: c.programs.iter().collect(),
+                            programs: c.programs.iter().map(Program::graph).collect(),
                             members: vec![member],
                         });
                     }
@@ -2586,12 +2614,12 @@ mod tests {
             CredalAlternative {
                 label: "reading-a".into(),
                 weight: q("3/5"),
-                program: g1.clone(),
+                program: Program::new(g1.clone()),
             },
             CredalAlternative {
                 label: "reading-b".into(),
                 weight: q("2/5"),
-                program: g1_same,
+                program: Program::new(g1_same),
             },
         ];
         assert!(matches!(
@@ -2604,12 +2632,12 @@ mod tests {
             CredalAlternative {
                 label: "overrides".into(),
                 weight: q("3/5"),
-                program: g1,
+                program: Program::new(g1),
             },
             CredalAlternative {
                 label: "supplements".into(),
                 weight: q("2/5"),
-                program: g0,
+                program: Program::new(g0),
             },
         ];
         match collapse_if_lossless(&competing, &[], &Bindings::new()).unwrap() {
@@ -2693,7 +2721,7 @@ mod tests {
         let bad_weights = vec![CredalAlternative {
             label: "unnormalized".into(),
             weight: q("1/2"),
-            program: simple_graph("1"),
+            program: Program::new(simple_graph("1")),
         }];
         assert!(collapse_if_lossless(&bad_weights, &[], &Bindings::new()).is_err());
 
@@ -2775,7 +2803,7 @@ mod tests {
                 alternatives: vec![CredalAlternative {
                     label: "only".into(),
                     weight: Q::one(),
-                    program: above_strike(),
+                    program: Program::new(above_strike()),
                 }],
             },
         }

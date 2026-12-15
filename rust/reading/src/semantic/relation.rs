@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use exact::num::Q;
 
-use crate::formula::Graph;
+use crate::formula::Program;
 use crate::quantity::quantity;
 use crate::semantic::determination::{
     edges_of, layout_of, number_text, pool_of_sources, ports, ConstructionPrograms, Governing,
@@ -67,7 +67,7 @@ pub struct ListingCandidates {
     pub writes: Vec<(String, Option<Q>)>,
     /// The agreements the listing is declared under: its event, its series.
     pub parents: Vec<Name>,
-    pub programs: Vec<Graph>,
+    pub programs: Vec<Program>,
     /// Each program's edges over the listing's texts, in `programs`' order.
     pub alternatives: Vec<Vec<TypedEdge>>,
 }
@@ -151,7 +151,7 @@ pub fn candidates(
     constructions: &[ConstructionPrograms],
 ) -> Result<(Vec<ListingCandidates>, RelationCensus), String> {
     let mut census = RelationCensus::default();
-    let mut by_pool: BTreeMap<&str, Vec<&Graph>> = BTreeMap::new();
+    let mut by_pool: BTreeMap<&str, Vec<&Program>> = BTreeMap::new();
     let mut by_shape: BTreeMap<(&str, &str), Vec<&ConstructionPrograms>> = BTreeMap::new();
     for c in constructions {
         if c.unexplained.is_none() {
@@ -217,7 +217,7 @@ pub fn candidates(
             Some([one]) => Some(*one),
             Some(_) | None => None,
         };
-        let pooled: Vec<&Graph> = match own {
+        let pooled: Vec<&Program> = match own {
             Some(c) => c.programs.iter().collect(),
             None => by_pool.get(pool.as_str()).into_iter().flatten().copied().collect(),
         };

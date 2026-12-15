@@ -59,7 +59,9 @@ use view::{Event, Listing, PayoutFix, SourceResolution, View};
 use crate::align::tokens;
 use crate::corpus::Document;
 use crate::formula::synthesis::{Narrowing, Source, Trial, VersionSpace};
-use crate::formula::{Awards, Bindings, Clock, Flow, FlowKey, Graph, Requirement, ValueExpr};
+use crate::formula::{
+    Awards, Bindings, Clock, Flow, FlowKey, Graph, Program, Programs, Requirement, ValueExpr,
+};
 use crate::archive::Prior;
 use crate::outcome::{Compiler, Settlement};
 use crate::quantity::quantity;
@@ -234,11 +236,29 @@ struct Read {
     /// name, each as the id the fold holds it under ([`intern`]): what a slot of one of its texts
     /// may write.
     fields: Arc<BTreeMap<usize, usize>>,
+    /// What the declaration says some of its parameters are, by role: `outcome` names the
+    /// parameter whose text is the name of the outcome the listing pays on. (A `grouping`,
+    /// which a listing may state several of, sets the parameter it names beside the agreements
+    /// the listing is declared under.)
+    roles: BTreeMap<String, String>,
+    /// Where each declared text's own words stand in the layer.
+    text_spans: Vec<(String, Range<usize>)>,
 }
 
-/// A declared number the governing text writes: the parameter, its value, and the first span
-/// that writes it.
-type Written = (String, Q, Range<usize>);
+/// The registry a role's value is named in: the declared parameter it says the role of.
+const DECLARED_PARAMETER: &str = "declared parameter";
+
+/// What a listing writes at one of its coordinates: a declared number, or the declared name of
+/// the outcome it pays on.
+#[derive(Clone, PartialEq, Eq)]
+enum Coordinate {
+    Number(Q),
+    Word(Arc<str>),
+}
+
+/// A coordinate the governing text writes: the parameter, its value, and the span that writes
+/// it (a number's first numeral, an outcome's own text).
+type Written = (String, Coordinate, Range<usize>);
 
 impl Read {
     fn layer(&self) -> String {
@@ -258,10 +278,24 @@ impl Read {
                 continue;
             }
             if let Some((_, span)) = self.numerals.iter().find(|(q, _)| q == value) {
-                out.push((name.clone(), value.clone(), span.clone()));
+                out.push((name.clone(), Coordinate::Number(value.clone()), span.clone()));
+            }
+        }
+        if let Some((name, word, span)) = self.outcome() {
+            if coordinates.contains(name) {
+                out.push((name.to_owned(), Coordinate::Word(word.clone()), span));
             }
         }
         out
+    }
+
+    /// The parameter its declaration names as the outcome's name, where that parameter is one of
+    /// its texts: the name, its words, and where they stand in the layer.
+    fn outcome(&self) -> Option<(&str, &Arc<str>, Range<usize>)> {
+        let name = self.roles.get("outcome")?;
+        let (_, words) = self.texts.iter().find(|(n, _)| n == name)?;
+        let (_, span) = self.text_spans.iter().find(|(n, _)| n == name)?;
+        Some((name.as_str(), words, span.clone()))
     }
 
     fn construction(&self, written: &[Written]) -> String {
@@ -334,7 +368,8 @@ pub enum Untried {
     Unit,
     /// The venue states no value the determination rests on.
     Unstated,
-    /// The value it states is a word, not a number.
+    /// The value it states is a word, not a number, and its listing writes no outcome's name to
+    /// compare it with.
     Word,
 }
 
@@ -379,12 +414,23 @@ fn read(
     let mut scalars = Vec::new();
     let mut sources = Vec::new();
     let mut fields: BTreeMap<String, Vec<Declared>> = BTreeMap::new();
+    let mut roles = BTreeMap::new();
+    let mut groupings = BTreeSet::new();
+    let mut named = Vec::new();
     for p in &listing.params {
         let name = utf8(p.quantity.id().code())?;
         match &p.value {
             ParamValue::Quantity { quantity } => {
                 let (r, c) = scoped(quantity.id())?;
-                terms.push((name, format!("{r} {c}")));
+                match (r == DECLARED_PARAMETER, name.as_str()) {
+                    (true, "grouping") => {
+                        groupings.insert(c);
+                    }
+                    (true, _) => {
+                        roles.insert(name, c);
+                    }
+                    (false, _) => named.push((name, r, c)),
+                }
             }
             ParamValue::Flag { value } => terms.push((name, value.to_string())),
             ParamValue::Agreement { agreement } => parents.push(scoped(agreement.id())?),
@@ -425,6 +471,16 @@ fn read(
             }
         }
     }
+    // A parameter its declaration says groups listings (a publisher's grouping: neither a term of
+    // the contract nor its terms' source) stands beside the agreements it is declared under; every
+    // other names a categorical term.
+    for (name, r, c) in named {
+        if groupings.contains(&name) {
+            parents.push((r, c));
+        } else {
+            terms.push((name, format!("{r} {c}")));
+        }
+    }
     sources.sort();
     sources.dedup();
     let mut legs = Vec::with_capacity(listing.legs.len());
@@ -450,9 +506,11 @@ fn read(
     }
     // One layer: each text under its parameter's name, in parameter order.
     let mut text = String::new();
+    let mut text_spans = Vec::with_capacity(texts.len());
     for (name, body) in &texts {
         text.push_str(name);
         text.push('\n');
+        text_spans.push((name.clone(), text.len()..text.len() + body.len()));
         text.push_str(body);
         text.push('\n');
     }
@@ -487,6 +545,8 @@ fn read(
                 .map(|(name, value)| intern(name, value))
                 .collect(),
         ),
+        roles,
+        text_spans,
     })
 }
 
@@ -585,14 +645,34 @@ fn trial(written: &[Written], fix: &PayoutFix) -> Result<Result<(Trial, String),
     let Some(stated) = &fix.stated_underlying else {
         return Ok(Err(Untried::Unstated));
     };
-    let Some(value) = &stated.value else {
+    let words = written.iter().any(|(_, c, _)| matches!(c, Coordinate::Word(_)));
+    if stated.value.is_none() && !words {
         return Ok(Err(Untried::Word));
-    };
+    }
+    // What the trial observed: the stated value where it is a number, each number the listing
+    // writes and the stated value less it, and for the outcome's name it writes, whether the
+    // stated word is that name, byte for byte.
     let mut history = Bindings::new();
-    history.insert(port_name(Port::Stated), value.clone());
-    for (k, (_, number, _)) in written.iter().enumerate() {
-        history.insert(port_name(Port::Slot(k)), number.clone());
-        history.insert(port_name(Port::LessSlot(k)), value.sub(number));
+    if let Some(value) = &stated.value {
+        history.insert(port_name(Port::Stated), value.clone());
+    }
+    for (k, (_, coordinate, _)) in written.iter().enumerate() {
+        match coordinate {
+            Coordinate::Number(number) => {
+                history.insert(port_name(Port::Slot(k)), number.clone());
+                if let Some(value) = &stated.value {
+                    history.insert(port_name(Port::LessSlot(k)), value.sub(number));
+                }
+            }
+            Coordinate::Word(word) => {
+                let same = if stated.text.as_str() == &**word {
+                    Q::one()
+                } else {
+                    Q::zero()
+                };
+                history.insert(port_name(Port::IsSlot(k)), same);
+            }
+        }
     }
     let key = match payout_key(asset) {
         Ok(k) => k,
@@ -733,7 +813,7 @@ struct Construction {
 /// The numbers any of these programs reads, among `slots`: the payout's parameters. Programs a
 /// construction's determinations leave can read different ones (a bucket whose cap is always one
 /// above its floor is paid by a program of either), so each counts.
-fn strikes_of(programs: &[Graph], slots: usize) -> BTreeSet<usize> {
+fn strikes_of(programs: &[Program], slots: usize) -> BTreeSet<usize> {
     let table = ports(slots);
     let mut strikes = BTreeSet::new();
     for g in programs {
@@ -750,7 +830,7 @@ fn strikes_of(programs: &[Graph], slots: usize) -> BTreeSet<usize> {
 }
 
 impl Construction {
-    fn programs(&self) -> &[Graph] {
+    fn programs(&self) -> &[Program] {
         match (&self.space, &self.unexplained) {
             (Some(space), None) => space.graphs(),
             (Some(_) | None, Some(_)) | (None, None) => &[],
@@ -770,14 +850,14 @@ struct Listed {
     /// Its determination: the record it came in, its trial, and the stated value's text.
     determined: Option<(Mag, Trial, String)>,
     /// The program its declared terms compile, with the term as its authority.
-    declared: Option<(Graph, WallAuthority)>,
+    declared: Option<(Program, WallAuthority)>,
     /// Every page of each governing document it names that the view holds: layer and text.
     governing: Vec<(String, String)>,
     /// The latest record its declaration and governing documents were stated at.
     evidence: Mag,
     /// What it pays as a function of the legs it declares, where it declares any and its terms
     /// compile its payout asset.
-    combination: Option<Graph>,
+    combination: Option<Program>,
 }
 
 impl Listed {
@@ -867,8 +947,53 @@ pub struct Lesson {
     pub evidence: Mag,
     pub record: Mag,
     pub choice: GraphChoice,
+    /// The programs the choice is between, in its order, each named by its digest: alternative
+    /// `i` is program `i` read over the listing's texts, pared to what distinguishes it
+    /// ([`Lesson::rendered`]).
+    pub programs: Vec<Program>,
+    /// The listing's pages the programs are read over, each with its length in bytes.
+    pub layers: Vec<(String, usize)>,
+    /// The span each of the listing's slots is written in.
+    pub slots: Vec<(String, ByteSpan)>,
     pub bodies: BTreeMap<String, String>,
     pub construction: String,
+}
+
+impl Lesson {
+    /// The choice among `programs`, each read over `layers` and `slots`, with the edges every
+    /// alternative shares taken away: what a lesson's `choice` is, and what a set reads it back
+    /// as from the programs it holds once.
+    pub fn rendered(
+        id: String,
+        task: String,
+        programs: &[Program],
+        compatible: Vec<bool>,
+        layers: &[(String, usize)],
+        slots: &[(String, ByteSpan)],
+    ) -> Result<GraphChoice, String> {
+        let named: Vec<(&str, usize)> = layers.iter().map(|(l, n)| (l.as_str(), *n)).collect();
+        let mut alternatives = Vec::with_capacity(programs.len());
+        for p in programs {
+            alternatives.push(program_edges(p, &named, slots)?);
+        }
+        GraphChoice {
+            id,
+            task,
+            alternatives,
+            compatible,
+        }
+        .distinguishing()
+    }
+}
+
+/// What a lesson is read over beside its choice: its programs in the choice's order, the
+/// listing's pages and slots they are read over, its text layers and its construction.
+struct Taught {
+    programs: Vec<Program>,
+    layers: Vec<(String, usize)>,
+    slots: Vec<(String, ByteSpan)>,
+    bodies: BTreeMap<String, String>,
+    construction: String,
 }
 
 /// What the fold has read, by why: nothing is dropped silently.
@@ -982,7 +1107,10 @@ pub struct SystemOne {
     pools: BTreeMap<String, BTreeSet<String>>,
     /// Every distinct program each issuer pays by, with how many of its constructions hold it:
     /// kept as constructions' programs change, never recounted from them.
-    pool_programs: BTreeMap<String, Vec<(Graph, usize)>>,
+    pool_programs: BTreeMap<String, Vec<(Program, usize)>>,
+    /// Every program the fold holds, each in one allocation however many readings, pools,
+    /// constructions and listings name it.
+    programs: Programs,
     /// The pages of each governing document version the view holds, by digest: each page's
     /// layer name and text.
     pages: BTreeMap<String, Vec<(String, String)>>,
@@ -993,7 +1121,7 @@ pub struct SystemOne {
     naming: BTreeMap<(String, String), BTreeSet<ClaimKey>>,
     /// The programs each listing was read as at tick zero, among its issuer's, before anything
     /// settled it.
-    at_tick_zero: BTreeMap<ClaimKey, Vec<Graph>>,
+    at_tick_zero: BTreeMap<ClaimKey, Vec<Program>>,
     /// For each issuer: settled listings once read at tick zero, and how many settled on an
     /// award none of the programs they were read as pays.
     tick_zero: BTreeMap<String, (u64, u64)>,
@@ -1027,6 +1155,10 @@ pub struct SystemOne {
 struct Family {
     first: BTreeMap<String, Q>,
     coordinates: BTreeSet<String>,
+    /// The outcome's name each listing's declaration names, its first words, and the names
+    /// whose words differ between two listings.
+    first_word: BTreeMap<String, Arc<str>>,
+    words: BTreeSet<String>,
     members: BTreeSet<ClaimKey>,
     declaring: BTreeMap<String, usize>,
     writing: BTreeMap<String, usize>,
@@ -1038,19 +1170,28 @@ impl Family {
     /// constant) is written by that listing alone, so it names no construction, and a family's
     /// listings are one construction whatever their texts happen to contain.
     fn layout(&self) -> BTreeSet<String> {
-        self.coordinates
-            .iter()
-            .filter(|name| {
-                self.declaring
-                    .get(*name)
-                    .is_some_and(|declares| self.writing.get(*name) == Some(declares))
-            })
-            .cloned()
-            .collect()
+        let every = |name: &&String| {
+            self.declaring
+                .get(*name)
+                .is_some_and(|declares| self.writing.get(*name) == Some(declares))
+        };
+        let numbers: BTreeSet<String> = self.coordinates.iter().filter(every).cloned().collect();
+        // Where the numbers are the coordinates, they are the outcome's coordinates too: the
+        // name a listing gives its outcome there restates them ("45° to 46°"). Elsewhere the
+        // outcome's name, where it differs from one listing to the next, is the coordinate.
+        if !numbers.is_empty() {
+            return numbers;
+        }
+        self.words.iter().filter(every).cloned().collect()
     }
 
     /// Count what a listing declares and writes in (`add`), or out.
     fn tally(&mut self, read: &Read, add: bool) {
+        // An outcome's name is its own text, so every listing that names one writes it.
+        if let Some((name, _, _)) = read.outcome() {
+            bump(&mut self.declaring, name, add);
+            bump(&mut self.writing, name, add);
+        }
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         for (name, value) in &read.scalars {
             if !seen.insert(name.as_str()) {
@@ -1112,6 +1253,7 @@ impl SystemOne {
             weighed: BTreeMap::new(),
             pools: BTreeMap::new(),
             pool_programs: BTreeMap::new(),
+            programs: Programs::default(),
             pages: BTreeMap::new(),
             unreadable_governing: BTreeMap::new(),
             bodies: None,
@@ -1169,19 +1311,24 @@ impl SystemOne {
     /// walk's memory goes, not for any decision.
     pub fn footprint(&self) -> BTreeMap<&'static str, (usize, usize)> {
         use view::encoding::Encoded as _;
-        let bytes = |g: &Graph| {
+        let bytes = |g: &Program| {
             let mut out = Vec::new();
-            g.encode(&mut out);
+            g.graph().encode(&mut out);
             out.len()
         };
         let mut out = BTreeMap::new();
-        let mut entry = |name: &'static str, programs: &mut dyn Iterator<Item = &Graph>| {
-            let mut total = (0usize, 0usize);
-            for g in programs {
-                total.0 += 1;
-                total.1 += bytes(g);
+        // Each structure's programs: how many it names, and the bytes of the allocations they
+        // hold, each counted once however many name it.
+        let mut held = BTreeMap::<usize, usize>::new();
+        let mut entry = |name: &'static str, programs: &mut dyn Iterator<Item = &Program>| {
+            let mut named = 0usize;
+            let mut own = BTreeMap::<usize, usize>::new();
+            for p in programs {
+                named += 1;
+                own.entry(p.allocation()).or_insert_with(|| bytes(p));
             }
-            out.insert(name, total);
+            held.extend(own.iter().map(|(a, b)| (*a, *b)));
+            out.insert(name, (named, own.values().sum()));
         };
         entry("tick-zero programs kept per listing", &mut self.at_tick_zero.values().flatten());
         entry("pool programs", &mut self.pool_programs.values().flatten().map(|(g, _)| g));
@@ -1190,6 +1337,7 @@ impl SystemOne {
             "construction programs",
             &mut self.constructions.values().flat_map(|c| c.programs().iter()),
         );
+        out.insert("programs held, each once", (held.len(), held.values().sum()));
         out.insert(
             "listing texts",
             (
@@ -1466,7 +1614,7 @@ impl SystemOne {
     }
 
     /// Every program its issuer pays by, each once.
-    fn pool_programs(&self, pool: &str) -> Vec<Graph> {
+    fn pool_programs(&self, pool: &str) -> Vec<Program> {
         self.pool_programs
             .get(pool)
             .into_iter()
@@ -1478,7 +1626,7 @@ impl SystemOne {
     /// A construction's programs went from `before` to `after`: keep its issuer's distinct
     /// programs, and return those that entered or left that set (a program no construction of it
     /// held, or one none holds any more).
-    fn pool_shift(&mut self, pool: &str, before: &[Graph], after: &[Graph]) -> Vec<Graph> {
+    fn pool_shift(&mut self, pool: &str, before: &[Program], after: &[Program]) -> Vec<Program> {
         let held = self.pool_programs.entry(pool.to_owned()).or_default();
         let mut changed = Vec::new();
         for g in before {
@@ -1510,13 +1658,13 @@ impl SystemOne {
     fn tick_zero_clauses_reading(
         &self,
         pool: &str,
-        changed: &[Graph],
+        changed: &[Program],
     ) -> Result<BTreeSet<ClauseId>, String> {
         let mut out = BTreeSet::new();
         if changed.is_empty() {
             return Ok(out);
         }
-        let needs: Vec<BTreeSet<&str>> = changed.iter().map(Graph::ports).collect();
+        let needs: Vec<BTreeSet<&str>> = changed.iter().map(|p| p.ports()).collect();
         for name in self.pools.get(pool).into_iter().flatten() {
             let Some(c) = self.constructions.get(name) else {
                 continue;
@@ -1709,6 +1857,18 @@ impl SystemOne {
                     }
                 }
             }
+            if let Some((name, word, _)) = read.outcome() {
+                match family.first_word.get(name) {
+                    None => {
+                        family.first_word.insert(name.to_owned(), word.clone());
+                    }
+                    Some(first) => {
+                        if first != word {
+                            family.words.insert(name.to_owned());
+                        }
+                    }
+                }
+            }
             family.tally(read, true);
             if family.layout() != before && !moved.contains(&key) {
                 moved.push(key);
@@ -1819,7 +1979,7 @@ impl SystemOne {
                 let before = c.trials.len();
                 c.trials.retain(|(_, k), _| k != claim);
                 if c.members.is_empty() {
-                    let gone: Vec<Graph> = c.programs().to_vec();
+                    let gone: Vec<Program> = c.programs().to_vec();
                     self.constructions.remove(&previous.construction);
                     if let Some(set) = self.pools.get_mut(&previous.read.pool) {
                         set.remove(&previous.construction);
@@ -1947,9 +2107,9 @@ impl SystemOne {
                 (Ok(_), true) | (Err(_), true | false) => None,
             };
             let declared = match compiled {
-                Ok(program) => {
+                Ok((program, authority)) => {
                     self.undeclared.remove(claim);
-                    Some(program)
+                    Some((self.programs.intern(program), authority))
                 }
                 Err(why) => {
                     self.undeclared.insert(claim.clone(), why);
@@ -1961,6 +2121,7 @@ impl SystemOne {
             }
             // A combination read by its legs' function names no observation in its own texts: it
             // is filed in no text family, so no sibling's alignment ever restates it.
+            let combination = combination.map(|g| self.programs.intern(g));
             let texts = if combination.is_some() { Vec::new() } else { families_of(form, &read) };
             let fields = read.fields.clone();
             self.listings.insert(
@@ -2128,11 +2289,11 @@ impl SystemOne {
         c.trials.retain(|(_, k), _| *k != claim);
         c.trials
             .insert((Record(fix.record.clone()), claim.clone()), new_trial.clone());
-        let mut narrowed: Option<(Vec<Graph>, Vec<bool>)> = None;
+        let mut narrowed: Option<(Vec<Program>, Vec<bool>)> = None;
         if previous.is_some() || rebuild.contains(&construction) {
             rebuild.insert(construction.clone());
         } else {
-            let before: Vec<Graph> = c.programs().to_vec();
+            let before: Vec<Program> = c.programs().to_vec();
             let narrowing = match &mut c.space {
                 Some(space) => {
                     if c.unexplained.is_none() {
@@ -2171,6 +2332,9 @@ impl SystemOne {
                 }
                 Some(Narrowing::Seeded | Narrowing::Confirmed) | None => {}
             }
+            if let Some(space) = &mut c.space {
+                space.share(&mut self.programs);
+            }
             if c.programs() != before.as_slice() {
                 c.strikes = strikes_of(c.programs(), c.slots);
                 let pool = c.pool.clone();
@@ -2186,7 +2350,7 @@ impl SystemOne {
                 }
                 // Its issuer's tick-zero readings are among its programs: restated where this
                 // changed which programs those are.
-                let now: Vec<Graph> = match self.constructions.get(&construction) {
+                let now: Vec<Program> = match self.constructions.get(&construction) {
                     Some(c) => c.programs().to_vec(),
                     None => Vec::new(),
                 };
@@ -2285,7 +2449,7 @@ impl SystemOne {
         let Some(c) = self.constructions.get_mut(construction) else {
             return Ok(touched);
         };
-        let before: Vec<Graph> = c.programs().to_vec();
+        let before: Vec<Program> = c.programs().to_vec();
         c.space = None;
         c.unexplained = None;
         let mut first = true;
@@ -2312,6 +2476,9 @@ impl SystemOne {
                 }
             }
         }
+        if let Some(space) = &mut c.space {
+            space.share(&mut self.programs);
+        }
         c.strikes = strikes_of(c.programs(), c.slots);
         let pool = c.pool.clone();
         let mut families = BTreeSet::new();
@@ -2324,7 +2491,7 @@ impl SystemOne {
         for key in families {
             touched.extend(self.reobserve(&key)?);
         }
-        let now: Vec<Graph> = match self.constructions.get(construction) {
+        let now: Vec<Program> = match self.constructions.get(construction) {
             Some(c) => c.programs().to_vec(),
             None => Vec::new(),
         };
@@ -2341,7 +2508,7 @@ impl SystemOne {
         claim: &ClaimKey,
         record: &Mag,
         trial: &Trial,
-        alternatives: Vec<Graph>,
+        alternatives: Vec<Program>,
         admitted: &[bool],
     ) -> Result<(), String> {
         let Some(listed) = self.listings.get(claim) else {
@@ -2374,10 +2541,15 @@ impl SystemOne {
             &Bindings::new(),
         )?;
         if let Some(choice) = supervision.choice {
-            let bodies = listed.bodies();
+            let taught = Taught {
+                programs: candidates.into_iter().map(|c| c.program).collect(),
+                layers: listed.layers(),
+                slots: listed.slots()?,
+                bodies: listed.bodies(),
+                construction: listed.construction.clone(),
+            };
             let evidence = listed.evidence.clone();
-            let construction = listed.construction.clone();
-            self.teach(evidence, record, choice, bodies, construction);
+            self.teach(evidence, record, choice, taught);
         }
         Ok(())
     }
@@ -2392,6 +2564,7 @@ impl SystemOne {
         };
         let mut alternatives: Vec<Vec<TypedEdge>> = Vec::new();
         let mut compatible: Vec<bool> = Vec::new();
+        let mut programs: Vec<Program> = Vec::new();
         for g in self.pool_programs(&listed.read.pool) {
             let Ok(edges) = listed.edges(&g) else {
                 continue;
@@ -2401,6 +2574,7 @@ impl SystemOne {
             }
             alternatives.push(edges);
             compatible.push(pays(&g, trial));
+            programs.push(g);
         }
         // classified(wire_fact): a choice is between two alternatives at least
         if alternatives.len() < 2 || !compatible.contains(&true) || !compatible.contains(&false) {
@@ -2413,29 +2587,37 @@ impl SystemOne {
             compatible,
         }
         .distinguishing()?;
-        let bodies = listed.bodies();
+        let taught = Taught {
+            programs,
+            layers: listed.layers(),
+            slots: listed.slots()?,
+            bodies: listed.bodies(),
+            construction: listed.construction.clone(),
+        };
         let evidence = listed.evidence.clone();
-        let construction = listed.construction.clone();
-        self.teach(evidence, record, choice, bodies, construction);
+        self.teach(evidence, record, choice, taught);
         Ok(())
     }
 
-    fn teach(
-        &mut self,
-        evidence: Mag,
-        record: &Mag,
-        choice: GraphChoice,
-        bodies: BTreeMap<String, String>,
-        construction: String,
-    ) {
+    fn teach(&mut self, evidence: Mag, record: &Mag, choice: GraphChoice, taught: Taught) {
         *self.taught.entry(choice.task.clone()).or_default() += 1;
         if !self.keeping {
             return;
         }
+        let Taught {
+            programs,
+            layers,
+            slots,
+            bodies,
+            construction,
+        } = taught;
         self.lessons.push(Lesson {
             evidence,
             record: record.clone(),
             choice,
+            programs,
+            layers,
+            slots,
             bodies,
             construction,
         });
@@ -2689,7 +2871,7 @@ impl SystemOne {
         // texts write: credal, one choice for its construction, counted on its issuer's settled
         // tick-zero readings.
         let (candidates, shared, basis, tick_zero): (
-            Vec<Graph>,
+            Vec<Program>,
             Option<String>,
             Option<WallAuthority>,
             bool,
@@ -2745,7 +2927,7 @@ impl SystemOne {
         }
         // Each candidate over the listing's texts. At tick zero a program reading what its texts
         // do not write is no reading of it, and programs reading alike over them are one.
-        let mut programs: Vec<Graph> = Vec::new();
+        let mut programs: Vec<Program> = Vec::new();
         let mut alternatives: Vec<Vec<TypedEdge>> = Vec::new();
         for g in candidates {
             let read_over = match listed.edges(&g) {
@@ -2804,7 +2986,10 @@ impl SystemOne {
         let Some(listed) = self.listings.get(claim) else {
             return Ok(());
         };
-        for (k, (_, value, _)) in listed.written.iter().enumerate() {
+        for (k, (_, coordinate, _)) in listed.written.iter().enumerate() {
+            let Coordinate::Number(value) = coordinate else {
+                continue;
+            };
             let span = coords.get(k + 1).ok_or("a written number with no span")?;
             let edge_id = format!("writes {} {} {}", span.layer, span.bytes.start, span.bytes.end);
             if edges.iter().any(|e| e.id == edge_id) {

@@ -4,7 +4,7 @@
 //! (obligation, asset and clocks); examples do not establish legal scope.
 use super::{
     expression::{apply, constant},
-    Awards, Bindings, Flow, FlowKey, Graph, Requirement, Statement, ValueExpr,
+    Awards, Bindings, Flow, FlowKey, Graph, Program, Programs, Requirement, Statement, ValueExpr,
 };
 use crate::{
     align::tokens,
@@ -394,13 +394,13 @@ pub enum Narrowing {
     /// met, and `admitted` says which of its programs pay what the trial paid; the survivors are
     /// exactly the minimum-cost space over every trial so far.
     Narrowed {
-        before: Vec<Graph>,
+        before: Vec<Program>,
         admitted: Vec<bool>,
     },
     /// No program of the space pays what this trial paid. `before` is the space it met; the
     /// space now is synthesised again from the trials that refuted earlier spaces, and every
     /// program in it pays what every trial so far paid.
-    Revised { before: Vec<Graph> },
+    Revised { before: Vec<Program> },
     /// No program of the search language pays what every trial so far paid: why. The space
     /// takes no further trial.
     Unexplained(String),
@@ -424,7 +424,7 @@ pub struct VersionSpace {
     /// What each history seen paid, by the history's bytes: a trial with a history already seen
     /// is known in the time of a lookup.
     paid: BTreeMap<Vec<u8>, Awards>,
-    graphs: Vec<Graph>,
+    graphs: Vec<Program>,
     unexplained: Option<String>,
 }
 
@@ -474,8 +474,14 @@ impl VersionSpace {
     pub fn source(&self) -> &Source {
         &self.source
     }
-    pub fn graphs(&self) -> &[Graph] {
+    pub fn graphs(&self) -> &[Program] {
         &self.graphs
+    }
+    /// Hold each of its programs in the allocation `programs` holds under its digest.
+    pub fn share(&mut self, programs: &mut Programs) {
+        for g in &mut self.graphs {
+            *g = programs.share(g);
+        }
     }
     pub fn trials(&self) -> usize {
         self.seen.len()
@@ -545,7 +551,7 @@ impl VersionSpace {
             self.seen.push(trial);
             return Ok(match self.resynthesize()? {
                 Ok(graphs) => {
-                    self.graphs = graphs;
+                    self.graphs = graphs.into_iter().map(Program::new).collect();
                     Narrowing::Seeded
                 }
                 Err(why) => {
@@ -575,7 +581,7 @@ impl VersionSpace {
         self.working.push(trial);
         Ok(match self.resynthesize()? {
             Ok(graphs) => {
-                self.graphs = graphs;
+                self.graphs = graphs.into_iter().map(Program::new).collect();
                 Narrowing::Revised { before }
             }
             Err(why) => {

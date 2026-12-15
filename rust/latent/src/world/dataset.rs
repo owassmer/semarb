@@ -33,7 +33,9 @@ use exact::{
     num::{Mag, PosMag, Q, Sign},
     schema::{Digest, Side, SourceVersion},
 };
-use reading::semantic::graph::{BindingTarget, ByteSpan, GraphChoice, TypedEdge};
+use reading::formula::{Graph, Program};
+use reading::semantic::graph::ByteSpan;
+use view::encoding::{decode_all, Encoded as _};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
@@ -44,7 +46,7 @@ use std::{
 };
 use view::Stamp;
 
-const MAGIC: &[u8] = b"semarb examples 4\n";
+const MAGIC: &[u8] = b"semarb examples 5\n";
 const COMPLETE: &str = "complete";
 const SEALED: &str = "examples";
 const OPEN: &str = "partial";
@@ -281,49 +283,32 @@ fn put_span(out: &mut Vec<u8>, x: &ByteSpan) -> Result<(), String> {
     put_len(out, x.start)?;
     put_len(out, x.end)
 }
-fn put_binding(out: &mut Vec<u8>, x: &BindingTarget) -> Result<(), String> {
-    match x {
-        BindingTarget::Span { layer, bytes } => {
-            out.push(0);
-            put_bytes(out, layer.as_bytes())?;
-            put_span(out, bytes)
-        }
-        BindingTarget::Descriptor(text) => {
-            out.push(1);
-            put_bytes(out, text.as_bytes())
-        }
-        BindingTarget::Null => {
-            out.push(2);
-            Ok(())
-        }
-        BindingTarget::Composed { head, parts } => {
-            out.push(3);
-            put_bytes(out, head.as_bytes())?;
-            put_len(out, parts.len())?;
-            for (role, part) in parts {
-                put_bytes(out, role.as_bytes())?;
-                put_binding(out, part)?;
-            }
-            Ok(())
-        }
+/// A lesson as its programs' places in the segment, its compatible flags, and the listing's
+/// layers and slots its choice is read over: the choice itself is those programs rendered
+/// ([`Lesson::rendered`]), so it is not written.
+fn put_lesson(out: &mut Vec<u8>, x: &Lesson, places: &[u64]) -> Result<(), String> {
+    if places.len() != x.choice.alternatives.len() || places.len() != x.programs.len() {
+        return Err("a lesson whose programs and alternatives differ in number".into());
     }
-}
-fn put_lesson(out: &mut Vec<u8>, x: &Lesson) -> Result<(), String> {
     put_mag(out, &x.evidence)?;
     put_mag(out, &x.record)?;
     put_bytes(out, x.choice.id.as_bytes())?;
     put_bytes(out, x.choice.task.as_bytes())?;
-    put_len(out, x.choice.alternatives.len())?;
-    for alternative in &x.choice.alternatives {
-        put_len(out, alternative.len())?;
-        for edge in alternative {
-            put_bytes(out, edge.source_layer.as_bytes())?;
-            put_span(out, &edge.source_bytes)?;
-            put_bytes(out, edge.relation.as_bytes())?;
-            put_binding(out, &edge.target)?;
-        }
+    put_len(out, places.len())?;
+    for place in places {
+        put_u64(out, *place);
     }
     put_bools(out, &x.choice.compatible)?;
+    put_len(out, x.layers.len())?;
+    for (layer, length) in &x.layers {
+        put_bytes(out, layer.as_bytes())?;
+        put_len(out, *length)?;
+    }
+    put_len(out, x.slots.len())?;
+    for (layer, span) in &x.slots {
+        put_bytes(out, layer.as_bytes())?;
+        put_span(out, span)?;
+    }
     put_len(out, x.bodies.len())?;
     for (layer, body) in &x.bodies {
         put_bytes(out, layer.as_bytes())?;
@@ -504,37 +489,18 @@ impl<'a> Cursor<'a> {
         let end = self.usize()?;
         ByteSpan::new(start, end)
     }
-    fn binding(&mut self) -> Result<BindingTarget, String> {
-        match self.u8()? {
-            0 => Ok(BindingTarget::Span {
-                layer: self.string()?,
-                bytes: self.span()?,
-            }),
-            1 => Ok(BindingTarget::Descriptor(self.string()?)),
-            2 => Ok(BindingTarget::Null),
-            3 => Ok(BindingTarget::Composed {
-                head: self.string()?,
-                parts: self.list(|c| Ok((c.string()?, c.binding()?)))?,
-            }),
-            other => Err(format!("{other} where a binding target's kind stands")),
-        }
-    }
-    fn lesson(&mut self) -> Result<Lesson, String> {
+    fn lesson(&mut self, held: &[Program]) -> Result<Lesson, String> {
         let evidence = self.mag()?;
         let record = self.mag()?;
         let id = self.string()?;
         let task = self.string()?;
-        let alternatives = self.list(|c| {
-            c.list(|c| {
-                Ok(TypedEdge {
-                    source_layer: c.string()?,
-                    source_bytes: c.span()?,
-                    relation: c.string()?,
-                    target: c.binding()?,
-                })
-            })
-        })?;
+        let mut programs = Vec::new();
+        for _ in 0..self.count()? {
+            programs.push(place(held, self, "a program")?);
+        }
         let compatible = self.list(Self::bool)?;
+        let layers = self.list(|c| Ok((c.string()?, c.usize()?)))?;
+        let slots = self.list(|c| Ok((c.string()?, c.span()?)))?;
         let mut bodies = BTreeMap::new();
         for _ in 0..self.count()? {
             let layer = self.string()?;
@@ -543,15 +509,14 @@ impl<'a> Cursor<'a> {
             }
         }
         let construction = self.string()?;
+        let choice = Lesson::rendered(id, task, &programs, compatible, &layers, &slots)?;
         Ok(Lesson {
             evidence,
             record,
-            choice: GraphChoice {
-                id,
-                task,
-                alternatives,
-                compatible,
-            },
+            choice,
+            programs,
+            layers,
+            slots,
             bodies,
             construction,
         })
@@ -669,6 +634,8 @@ struct Open {
     /// By address. Each observation is held here while the segment is open, so no other can
     /// come to stand at its address.
     observations: BTreeMap<usize, (u64, Arc<Observation>)>,
+    /// A program's place by its digest: each is written once, at its first use.
+    programs: BTreeMap<[u8; 32], u64>,
     rows: u64,
 }
 impl Open {
@@ -679,8 +646,24 @@ impl Open {
             body,
             texts: BTreeMap::new(),
             observations: BTreeMap::new(),
+            programs: BTreeMap::new(),
             rows: 0,
         })
+    }
+    /// The place of a program in the segment, written at its first use: its digest, then its
+    /// graph's bytes in `view::encoding`'s form.
+    fn program(&mut self, p: &Program) -> Result<u64, String> {
+        if let Some(place) = self.programs.get(p.id()) {
+            return Ok(*place);
+        }
+        let place = len(self.programs.len())?;
+        let mut bytes = Vec::new();
+        p.graph().encode(&mut bytes);
+        self.body.push(4);
+        self.body.extend_from_slice(p.id());
+        put_bytes(&mut self.body, &bytes)?;
+        self.programs.insert(*p.id(), place);
+        Ok(place)
     }
     /// The place of the text's tokens in the segment, written at their first use. One key is
     /// one run of tokens: other tokens under a key already written are refused.
@@ -842,8 +825,12 @@ impl Open {
                 put_bools(&mut row, compatible)?;
             }
             Target::Reading(lesson) => {
+                let mut places = Vec::with_capacity(lesson.programs.len());
+                for p in &lesson.programs {
+                    places.push(self.program(p)?);
+                }
                 row.push(4);
-                put_lesson(&mut row, lesson)?;
+                put_lesson(&mut row, lesson, &places)?;
             }
         }
         self.body.push(3);
@@ -862,6 +849,17 @@ impl Open {
         self.body.extend_from_slice(&digest);
         (digest, self.body)
     }
+}
+
+/// A program record: its digest, then its graph's bytes, refused unless they hash to it.
+fn take_program(c: &mut Cursor<'_>) -> Result<Program, String> {
+    let id: [u8; 32] = c.array()?;
+    let graph: Graph = decode_all(c.bytes()?).map_err(|e| format!("a program's bytes: {e}"))?;
+    let program = Program::new(graph);
+    if *program.id() != id {
+        return Err("a program whose bytes are not its digest".into());
+    }
+    Ok(program)
 }
 
 fn take_floats_list<const N: usize>(c: &mut Cursor<'_>) -> Result<Vec<[f32; N]>, String> {
@@ -991,7 +989,11 @@ fn take_native(c: &mut Cursor<'_>, observations: &[Arc<Observation>]) -> Result<
         outcomes: c.list(|c| c.list(Cursor::award))?,
     })
 }
-fn take_row(c: &mut Cursor<'_>, observations: &[Arc<Observation>]) -> Result<Row, String> {
+fn take_row(
+    c: &mut Cursor<'_>,
+    observations: &[Arc<Observation>],
+    programs: &[Program],
+) -> Result<Row, String> {
     let usable = c.u64()?;
     let table = c.reference()?;
     let target = match c.u8()? {
@@ -1023,7 +1025,7 @@ fn take_row(c: &mut Cursor<'_>, observations: &[Arc<Observation>]) -> Result<Row
             domain: take_native(c, observations)?,
             compatible: c.list(Cursor::bool)?,
         },
-        4 => Target::Reading(Arc::new(c.lesson()?)),
+        4 => Target::Reading(Arc::new(c.lesson(programs)?)),
         other => return Err(format!("{other} where a target's kind stands")),
     };
     if let Some(reference) = table {
@@ -1056,13 +1058,15 @@ fn open_segment(bytes: &[u8]) -> Result<Sealed, String> {
     let (origin, segment) = take_origin(&mut c)?;
     let mut texts = Vec::new();
     let mut observations = Vec::new();
+    let mut programs = Vec::new();
     let mut rows = Vec::new();
     loop {
         match c.u8()? {
             0 => break,
             1 => texts.push(take_tokens(&mut c)?),
             2 => observations.push(Arc::new(take_observation(&mut c, &texts)?)),
-            3 => rows.push(take_row(&mut c, &observations)?),
+            3 => rows.push(take_row(&mut c, &observations, &programs)?),
+            4 => programs.push(take_program(&mut c)?),
             other => return Err(format!("{other} where a record's kind stands")),
         }
     }
@@ -1476,40 +1480,50 @@ mod tests {
             one_in: 6,
         }
     }
+    /// Two programs that pay alike but for their amount, the one the lesson's determination
+    /// paid and the one it did not, read over one page and one slot.
     fn lesson() -> Lesson {
-        let span = |start, end| ByteSpan::new(start, end).expect("a span");
+        use exact::amount::ScalarExpr;
+        use reading::formula::{Clock, Flow, FlowKey};
+        let pays = |amount: u64| {
+            Program::new(Graph {
+                requirements: Vec::new(),
+                flows: vec![Flow {
+                    key: FlowKey {
+                        obligation: "settlement".into(),
+                        asset: (b"currency".to_vec(), b"USD".to_vec()),
+                        observation: Clock::Event("determination".into()),
+                        due: Clock::Event("payment".into()),
+                    },
+                    when: ScalarExpr::Const { value: Q::one() },
+                    amount: ScalarExpr::Const {
+                        value: Q::from_u64(amount),
+                    },
+                    evidence: Vec::new(),
+                }],
+            })
+        };
+        let body = "Pays above the floor.";
+        let programs = vec![pays(1), pays(0)];
+        let layers = vec![("rules".to_owned(), body.len())];
+        let slots = vec![("rules".to_owned(), ByteSpan::new(5, 10).expect("a span"))];
+        let choice = Lesson::rendered(
+            "choice".into(),
+            "determination reading".into(),
+            &programs,
+            vec![true, false],
+            &layers,
+            &slots,
+        )
+        .expect("the programs render over the page");
         Lesson {
             evidence: Mag::from_u64(5),
             record: Mag::from_u64(9),
-            choice: GraphChoice {
-                id: "choice".into(),
-                task: "determination reading".into(),
-                alternatives: vec![
-                    vec![TypedEdge {
-                        source_layer: "rules".into(),
-                        source_bytes: span(0, 4),
-                        relation: "pays on".into(),
-                        target: BindingTarget::Composed {
-                            head: "above".into(),
-                            parts: vec![
-                                ("left".into(), BindingTarget::Span {
-                                    layer: "rules".into(),
-                                    bytes: span(5, 9),
-                                }),
-                                ("right".into(), BindingTarget::Descriptor("term: floor".into())),
-                            ],
-                        },
-                    }],
-                    vec![TypedEdge {
-                        source_layer: "rules".into(),
-                        source_bytes: span(0, 4),
-                        relation: "pays on".into(),
-                        target: BindingTarget::Null,
-                    }],
-                ],
-                compatible: vec![true, false],
-            },
-            bodies: BTreeMap::from([("rules".to_owned(), "Pays above the floor.".to_owned())]),
+            choice,
+            programs,
+            layers,
+            slots,
+            bodies: BTreeMap::from([("rules".to_owned(), body.to_owned())]),
             construction: "pays above the floor".into(),
         }
     }
@@ -1932,14 +1946,14 @@ mod tests {
         let (body, _) = bytes.split_last_chunk::<32>().expect("a seal");
         let mut former = body.to_vec();
         let at = MAGIC.len() - 2;
-        former[at] = b'3';
+        former[at] = b'4';
         let digest: [u8; 32] = Sha256::digest(&former).into();
         former.extend_from_slice(&digest);
         let refused = match open_segment(&former) {
             Err(why) => why,
             Ok(_) => panic!("a segment of a former format was read"),
         };
-        assert_eq!(refused, "a segment of examples of format 3, and this build reads format 4");
+        assert_eq!(refused, "a segment of examples of format 4, and this build reads format 5");
         let mut other = body.to_vec();
         other[0] = b'X';
         let digest: [u8; 32] = Sha256::digest(&other).into();
@@ -1971,5 +1985,74 @@ mod tests {
         };
         open.row(&row(&first), None).expect("first");
         assert!(open.row(&row(&second), None).is_err());
+    }
+
+    fn reading_rows(n: usize) -> Vec<(Example, Option<f32>)> {
+        (0..n)
+            .map(|_| {
+                (
+                    Example {
+                        usable: 9,
+                        target: Target::Reading(Arc::new(lesson())),
+                    },
+                    None,
+                )
+            })
+            .collect()
+    }
+
+    /// A segment holds each program once however many lessons choose among it, and a lesson
+    /// read back is the lesson written: its programs by digest, and its choice rendered from
+    /// them, edge for edge.
+    #[test]
+    fn a_program_is_written_once_and_a_lesson_reads_back_whole() {
+        let rows = reading_rows(3);
+        let bytes = sealed(&rows);
+        let written = lesson();
+        for p in &written.programs {
+            assert_eq!(bytes.windows(32).filter(|w| *w == p.id()).count(), 1);
+        }
+        let read = open_segment(&bytes).expect("sealed segment opens");
+        assert_eq!(read.rows.len(), rows.len());
+        for row in &read.rows {
+            let Target::Reading(back) = &row.example.target else {
+                panic!("a reading row");
+            };
+            assert_eq!(back.choice, written.choice);
+            assert_eq!(back.programs, written.programs);
+            assert_eq!((&back.layers, &back.slots), (&written.layers, &written.slots));
+            assert_eq!(back.bodies, written.bodies);
+        }
+        let again: Vec<(Example, Option<f32>)> =
+            read.rows.into_iter().map(|row| (row.example, row.table)).collect();
+        assert_eq!(sealed(&again), bytes);
+    }
+
+    /// Adversarial: a program record whose digest is not its bytes', and a lesson naming a
+    /// program the segment has not given, are each refused by name.
+    #[test]
+    fn a_misnamed_program_and_an_ungiven_place_are_refused() {
+        let bytes = sealed(&reading_rows(1));
+        let (body, _) = bytes.split_last_chunk::<32>().expect("a seal");
+        let id = *lesson().programs[0].id();
+        let at = body
+            .windows(32)
+            .position(|w| *w == id)
+            .expect("the program's record");
+        let mut misnamed = body.to_vec();
+        misnamed[at] ^= 1;
+        let digest: [u8; 32] = Sha256::digest(&misnamed).into();
+        misnamed.extend_from_slice(&digest);
+        match open_segment(&misnamed) {
+            Err(why) => assert_eq!(why, "a program whose bytes are not its digest"),
+            Ok(_) => panic!("a misnamed program was read"),
+        }
+        let mut row = Vec::new();
+        put_lesson(&mut row, &lesson(), &[0, 2]).expect("a row");
+        let held = lesson().programs;
+        match (Cursor { bytes: &row }).lesson(&held) {
+            Err(why) => assert_eq!(why, "a program the segment has not given"),
+            Ok(_) => panic!("a lesson naming an ungiven program was read"),
+        }
     }
 }

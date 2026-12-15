@@ -1535,14 +1535,17 @@ impl<'f> Statement<'f> {
     }
 
     /// End the statement as the declaration of a listing constituted by the source `code` of
-    /// `registry`, with the legs it states where the declaration names them. A record that
-    /// states no parameter of the listing declares nothing of it; what it states beside the
-    /// listing (a lifecycle signal, a determination) stands.
+    /// `registry`, with the legs it states where the declaration names them, and, where the
+    /// declaration names the field whose words name the outcome the listing pays on and the
+    /// record states that field, the parameter saying so: `outcome`, naming that field as a
+    /// declared parameter. A record that states no parameter of the listing declares nothing of
+    /// it; what it states beside the listing (a lifecycle signal, a determination) stands.
     pub fn listing(
         mut self,
         registry: &str,
         code: &str,
         legs: Option<[&str; 4]>,
+        outcome: Option<&str>,
         determination_first: bool,
         out: &mut Stated,
     ) -> Result<(), DecodeError> {
@@ -1552,6 +1555,16 @@ impl<'f> Statement<'f> {
             Some(named) => self.legs(named)?,
             None => Vec::new(),
         };
+        if let Some(field) = outcome {
+            if self.params.iter().any(|p| p.quantity == term(field)) {
+                self.params.push(Param {
+                    quantity: term("outcome"),
+                    value: ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(b"declared parameter", field.as_bytes())),
+                    },
+                });
+            }
+        }
         if !self.params.is_empty() {
             out.cited.push(self.cited());
             out.events.push(Event::ListingDeclared {

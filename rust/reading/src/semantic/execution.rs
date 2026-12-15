@@ -14,7 +14,7 @@
 //!    via `formula::Graph::separate` so active inquiry / corpus acquisition knows the exact
 //!    question that distinguishes them.
 
-use crate::formula::{Awards, Bindings, Difference, Graph, ValueExpr};
+use crate::formula::{Awards, Bindings, Difference, Program, ValueExpr};
 use crate::semantic::graph::{GraphChoice, TypedEdge};
 
 /// An independently observed world history and its realized exact rational award vector.
@@ -29,7 +29,7 @@ pub struct ObservedHistory {
 #[derive(Clone)]
 pub struct CandidateInterpretation {
     pub edges: Vec<TypedEdge>,
-    pub program: Graph,
+    pub program: Program,
 }
 
 /// Exact outcome of checking one candidate interpretation against all supplied observations.
@@ -157,7 +157,7 @@ mod tests {
     use super::*;
     use crate::calendar::Day;
     use crate::corpus::Document;
-    use crate::formula::{Clock, Flow, FlowKey as Key, Requirement, ValueExpr};
+    use crate::formula::{Clock, Flow, FlowKey as Key, Graph, Requirement, ValueExpr};
     use crate::quantity::quantity;
     use crate::semantic::graph::{BindingTarget, ByteSpan};
     use crate::source_text::SourceText;
@@ -264,7 +264,7 @@ mod tests {
                     target: BindingTarget::Descriptor(desc.into()),
                 },
             ],
-            program: program_with_guard(g),
+            program: Program::new(program_with_guard(g)),
         };
         let candidates = vec![
             mk("rule", "gte_100", le(strike.clone(), var("x"))),

@@ -515,7 +515,9 @@ enum Declares {
     /// listing as a combination of others, `legs` names the declared parameters that hold each
     /// leg's instrument and its side, and the side's token for a leg held long and for one
     /// held short.
-    Listing { registry: String, code: String, legs: Option<[String; 4]> },
+    ///
+    /// `outcome` names the field whose words name the outcome the listing pays on.
+    Listing { registry: String, code: String, legs: Option<[String; 4]>, outcome: Option<String> },
     /// Terms of an agreement that listings are under.
     Agreement,
     /// Terms of an account at the venue, scoped by the subject. `whole` where each record is
@@ -624,9 +626,19 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                 | "legs"
                 | "unit"
                 | "role"
+                | "outcome"
         ) {
             return Err(format!("unknown member {key:?}"));
         }
+    }
+    // The field whose words name the outcome a listing pays on, where the record names one.
+    let outcome = match map.get("outcome") {
+        None => None,
+        Some(Value::String(name)) if !name.is_empty() => Some(name.clone()),
+        Some(_) => return Err("outcome names one of the record's fields by what it states".into()),
+    };
+    if outcome.is_some() && map.get("declares").and_then(Value::as_str) != Some("listing") {
+        return Err("only a listing names its outcome".into());
     }
     provenance(map.get("provenance"))?;
     let text = |of: &Value, key: &str| {
@@ -703,6 +715,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         ((Some("listing"), Some(source), None, None), None) => Declares::Listing {
             registry: text(source, "registry").ok_or("constituting_source states no registry")?,
             code: text(source, "code").ok_or("constituting_source states no code")?,
+            outcome: outcome.clone(),
             legs: match map.get("legs") {
                 None => None,
                 Some(stated) => {
@@ -933,6 +946,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
             ))
         }
     };
+    let mut declared_fields: Vec<String> = Vec::new();
     for stated in map.get("fields").and_then(Value::as_array).ok_or("no fields")? {
         let within = |why: &str| format!("field {stated}: {why}");
         if let Some(reduce) = stated.get("reduce") {
@@ -962,7 +976,15 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         if node.fields.iter().any(|known| known.states == field.states) {
             return Err(format!("a field is declared twice: {stated}"));
         }
+        if let Some(states) = &field.states {
+            declared_fields.push(states.clone());
+        }
         node.fields.push(field);
+    }
+    if let Some(name) = &outcome {
+        if !declared_fields.contains(name) {
+            return Err(format!("outcome {name:?} names no field the record declares"));
+        }
     }
     let mut attached_constants = Vec::new();
     if let Some(events) = map.get("events") {
@@ -1863,14 +1885,18 @@ fn write_book_place(
 /// The statement a record's reading ends in.
 fn finish(record: &Record) -> String {
     let end = match &record.declares {
-        Declares::Listing { registry, code, legs } => {
+        Declares::Listing { registry, code, legs, outcome } => {
             let legs = match legs {
                 None => "None".to_owned(),
                 Some([instrument, side, long, short]) => {
                     format!("Some([{}, {}, {}, {}])", lit(instrument), lit(side), lit(long), lit(short))
                 }
             };
-            format!("st.listing({}, {}, {legs}, {}, out)?;", lit(registry), lit(code), record.binary.is_some())
+            let outcome = match outcome {
+                None => "None".to_owned(),
+                Some(name) => format!("Some({})", lit(name)),
+            };
+            format!("st.listing({}, {}, {legs}, {outcome}, {}, out)?;", lit(registry), lit(code), record.binary.is_some())
         }
         Declares::Agreement => "st.agreement_terms(out)?;".into(),
         Declares::AccountTerms { whole } => format!("st.account_terms({whole}, out)?;"),

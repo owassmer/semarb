@@ -1306,7 +1306,7 @@ fn calibration_counts_are_ordered_and_bounded() {
 #[test]
 fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_brti() {
     use exact::amount::ScalarExpr as E;
-    use reading::formula::{Clock as FClock, Flow, FlowKey as FKey, Graph};
+    use reading::formula::{Clock as FClock, Flow, FlowKey as FKey, Graph, Program};
     use reading::semantic::egraph::{ClaimKey, ClauseId, CoordSpan, LoweredReading};
     use reading::semantic::model::ByteSpan;
 
@@ -1374,8 +1374,10 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         observation: span.clone(),
         fixed: bin_fixed,
         slots: 1,
-        programs: vec![bin_graph.clone()],
-        reading: LoweredReading::Collapsed { program: bin_graph },
+        programs: vec![Program::new(bin_graph.clone())],
+        reading: LoweredReading::Collapsed {
+            program: Program::new(bin_graph),
+        },
         observation_term: None,
     };
     let bin_regions = evaluate_claim_regions(&bin_claim)
@@ -1427,9 +1429,9 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         observation: span,
         fixed: range_fixed,
         slots: 2,
-        programs: vec![range_graph.clone()],
+        programs: vec![Program::new(range_graph.clone())],
         reading: LoweredReading::Collapsed {
-            program: range_graph,
+            program: Program::new(range_graph),
         },
         observation_term: None,
     };

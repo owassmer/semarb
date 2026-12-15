@@ -484,6 +484,41 @@ impl SemanticHeads {
             equivalence: EquivalenceHead::new(device),
         }
     }
+
+    /// Heads drawn from `seed`: on the CPU, every parameter read once in the module's order, then
+    /// moved to `device`. Burn draws a parameter when it is first read, on whatever device it
+    /// stands on then, from that backend's generator; read here, each is drawn from this seed. So
+    /// the heads are a function of the seed alone, the same on every device and in every build
+    /// whose heads have these parameters.
+    pub fn drawn(seed: u64, device: &Device) -> Self {
+        let host = Device::flex().autodiff();
+        let drawn = {
+            let _drawing = match DRAWING.lock() {
+                Ok(held) => held,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            host.seed(seed);
+            let heads = Self::new(&host);
+            heads.visit(&mut Drawing);
+            heads
+        };
+        drawn.fork(device)
+    }
+}
+
+/// The seed heads are drawn from where no fit names one ([`SemanticGraph::from_reader`]).
+pub const HEADS_DRAWN_FROM: u64 = 0x6865_6164_735f_6f6e;
+
+/// Held while heads are drawn: the CPU backend draws from one generator for its whole process,
+/// so two draws at once must not interleave.
+static DRAWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Reads every float parameter of a module once, which draws each one not yet drawn.
+struct Drawing;
+impl burn::module::ModuleVisitor for Drawing {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        let _drawn = param.val();
+    }
 }
 
 /// Full open-vocabulary System One compositional semantic model.
@@ -1233,7 +1268,7 @@ impl SemanticGraph {
     pub fn from_reader(reader: Reader, device: &Device) -> Self {
         Self {
             reader,
-            heads: SemanticHeads::new(device),
+            heads: SemanticHeads::drawn(HEADS_DRAWN_FROM, device),
         }
     }
 

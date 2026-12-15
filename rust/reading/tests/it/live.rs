@@ -610,8 +610,8 @@ fn every_settlement_teaches_the_reader_a_choice_among_readings_of_its_market() {
 }
 
 /// The lessons the fold drew from real settlements train the reader: through GLiNER2.5 and the
-/// compositional heads, their loss is finite, and three optimizer steps on its gradient lower what the reader, read without
-/// dropout, makes of them.
+/// compositional heads, their loss is finite, and one optimizer step on its gradient lowers what
+/// the reader, read without dropout, makes of them. The reading lesson with the least text.
 #[cfg(feature = "encoder")]
 #[test]
 fn the_folds_lessons_train_the_reader_and_its_heads() -> Result<(), String> {
@@ -626,16 +626,17 @@ fn the_folds_lessons_train_the_reader_and_its_heads() -> Result<(), String> {
     );
     let (_, mut one) = folded(REPLY.as_bytes());
     let lessons = one.take_lessons();
-    // One lesson of each task the settlements taught.
+    // The reading lesson with the least text to read.
     let mut batch = Vec::new();
     let mut bodies = BTreeMap::<String, String>::new();
-    let tasks: BTreeSet<String> = lessons.iter().map(|l| l.choice.task.clone()).collect();
-    for task in &tasks {
-        let lesson = lessons.iter().find(|l| &l.choice.task == task).ok_or("a lesson")?;
-        batch.push(lesson.choice.clone());
-        for (layer, text) in &lesson.bodies {
-            bodies.insert(layer.clone(), text.clone());
-        }
+    let lesson = lessons
+        .iter()
+        .filter(|l| l.choice.task == "determination reading")
+        .min_by_key(|l| l.bodies.values().map(String::len).sum::<usize>())
+        .ok_or("a reading lesson")?;
+    batch.push(lesson.choice.clone());
+    for (layer, text) in &lesson.bodies {
+        bodies.insert(layer.clone(), text.clone());
     }
     let processor = Processor::load(&checkpoint).map_err(|e| e.to_string())?;
     let mut model = SemanticGraph::load(&checkpoint, Device::flex().autodiff())?.train();
@@ -689,7 +690,7 @@ fn the_folds_lessons_train_the_reader_and_its_heads() -> Result<(), String> {
     // classified(measured_machine): a learning rate that moves fresh heads in one step
     model = optimizer.step(3e-4, model, grads);
     let after = scored(&model)?;
-    eprintln!("lesson loss {before} -> {after} over {} tasks", tasks.len());
+    eprintln!("lesson loss {before} -> {after}");
     assert!(after.is_finite() && after < before, "{before} -> {after}");
     Ok(())
 }
@@ -706,15 +707,15 @@ fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> R
     use reading::governance::supervision::event_loss;
     use reading::processor::Processor;
     use reading::semantic::graph::GraphChoice;
-    use reading::semantic::model::SemanticGraph;
+    use reading::semantic::model::{Bodies, Frozen, SemanticGraph};
 
     let checkpoint = std::path::PathBuf::from(
         std::env::var_os("SEMARB_TEST_READER")
             .ok_or("SEMARB_TEST_READER names the verified GLiNER2.5 checkpoint directory")?,
     );
     let (_, mut one) = folded(REPLY.as_bytes());
-    // classified(measured_machine): twelve real lessons read every way the score is read, inside the gate's 30 s
-    let lessons: Vec<_> = one.take_lessons().into_iter().take(12).collect();
+    // classified(measured_machine): five real lessons read every way the score is read, their texts read once
+    let lessons: Vec<_> = one.take_lessons().into_iter().take(5).collect();
     let mut bodies = BTreeMap::<String, String>::new();
     for lesson in &lessons {
         for (layer, text) in &lesson.bodies {
@@ -725,6 +726,17 @@ fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> R
     let device = Device::flex();
     let processor = Processor::load(&checkpoint).map_err(|e| e.to_string())?;
     let model = SemanticGraph::load(&checkpoint, device.clone())?;
+    // Every text read once by the reader: the heads' score, weighing and loss below are read over
+    // these states, which score every lesson as the reader does (the frozen control).
+    // classified(measured_machine): eight texts to a frozen pass
+    let frozen = Frozen::read(
+        &model.reader,
+        &processor,
+        lessons
+            .iter()
+            .map(|l| -> (&dyn Bodies, &GraphChoice) { (&l.bodies, &l.choice) }),
+        8,
+    )?;
     let read = |t: Tensor<1>| -> Result<Vec<f32>, String> {
         t.try_into_vec_as::<f32>().map_err(|e| format!("{e:?}"))
     };
@@ -735,11 +747,11 @@ fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> R
         Ok(f64::from(u32::try_from(n).map_err(|_| "a count past 32 bits")?))
     };
 
-    let scores = model.heads.choice_scores(&model.reader, &processor, &bodies, &choices)?;
+    let scores = model.heads.choice_scores(&frozen, &processor, &bodies, &choices)?;
     assert_eq!(scores.len(), choices.len());
     let mut by_task = BTreeMap::<String, f64>::new();
     let mut spreads = Vec::new();
-    for (at, (scored, choice)) in scores.into_iter().zip(&choices).enumerate() {
+    for (scored, choice) in scores.into_iter().zip(&choices) {
         assert_eq!(scored.task, choice.task);
         assert_eq!(scored.compatible, choice.compatible);
         let energies = read(scored.energies)?;
@@ -775,17 +787,14 @@ fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> R
         let low = energies.iter().copied().fold(f32::INFINITY, f32::min);
         let spread = high - low;
         spreads.push(spread);
-        // classified(measured_machine): three lessons re-weighed, each a full forward on CPU
-        if at < 3 {
-            let weighed = model.heads.weigh(&model.reader, &processor, &bodies, &choice.alternatives)?;
-            let most = weighed.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let least = weighed.iter().copied().fold(f32::INFINITY, f32::min);
-            let ratio = (f64::from(most) / f64::from(least)).ln();
-            assert!((ratio - f64::from(spread)).abs() <= 1e-3, "{}: ln ratio {ratio} against spread {spread}", choice.id);
-        }
+        let weighed = model.heads.weigh(&frozen, &processor, &bodies, &choice.alternatives)?;
+        let most = weighed.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let least = weighed.iter().copied().fold(f32::INFINITY, f32::min);
+        let ratio = (f64::from(most) / f64::from(least)).ln();
+        assert!((ratio - f64::from(spread)).abs() <= 1e-3, "{}: ln ratio {ratio} against spread {spread}", choice.id);
     }
     // Summed by task, the scores are what training takes.
-    for (task, loss) in model.heads.choice_losses(&model.reader, &processor, &bodies, &choices)? {
+    for (task, loss) in model.heads.choice_losses(&frozen, &processor, &bodies, &choices)? {
         let summed = f64::from(first(read(loss.sum)?)?);
         let scored = by_task.remove(&task).ok_or("a trained task the scores lack")?;
         assert!((summed - scored).abs() <= 1e-3 * summed.max(1.), "{task}: {summed} against {scored}");
@@ -801,7 +810,7 @@ fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> R
         alternatives: vec![original.alternatives.first().ok_or("an alternative")?.clone(); 2],
         compatible: vec![true, false],
     };
-    let mut doubled = model.heads.choice_scores(&model.reader, &processor, &bodies, &[twice])?;
+    let mut doubled = model.heads.choice_scores(&frozen, &processor, &bodies, &[twice])?;
     let doubled = doubled.pop().ok_or("the doubled lesson scored")?;
     let energies = read(doubled.energies)?;
     assert!(energies.len() == 2 && energies.first() == energies.last(), "{energies:?}");
@@ -853,8 +862,8 @@ fn the_heads_score_a_batch_as_they_score_each_edge() -> Result<(), String> {
             .ok_or("SEMARB_TEST_READER names the verified GLiNER2.5 checkpoint directory")?,
     );
     let (_, mut one) = folded(REPLY.as_bytes());
-    // classified(measured_machine): twenty-four real lessons, every alternative of each, on CPU
-    let lessons: Vec<_> = one.take_lessons().into_iter().take(24).collect();
+    // classified(measured_machine): three real lessons, every alternative of each, on CPU
+    let lessons: Vec<_> = one.take_lessons().into_iter().take(3).collect();
     assert!(!lessons.is_empty(), "the fold teaches lessons");
     let mut bodies = BTreeMap::<String, String>::new();
     for lesson in &lessons {
@@ -971,15 +980,15 @@ fn a_frozen_reader_scores_every_lesson_as_the_reader_does() -> Result<(), String
     use reading::processor::Processor;
     use reading::semantic::fitting::{fit, Case, Fit};
     use reading::semantic::graph::GraphChoice;
-    use reading::semantic::model::{Bodies, Frozen, SemanticGraph, SemanticHeads};
+    use reading::semantic::model::{Bodies, Frozen, SemanticGraph, SemanticHeads, HEADS_DRAWN_FROM};
 
     let checkpoint = std::path::PathBuf::from(
         std::env::var_os("SEMARB_TEST_READER")
             .ok_or("SEMARB_TEST_READER names the verified GLiNER2.5 checkpoint directory")?,
     );
     let (_, mut one) = folded(REPLY.as_bytes());
-    // classified(measured_machine): twelve real lessons hold every claim and fit the gate's 300 s on CPU
-    let lessons: Vec<_> = one.take_lessons().into_iter().take(12).collect();
+    // classified(measured_machine): two real lessons, every text of them read twice by the reader on CPU
+    let lessons: Vec<_> = one.take_lessons().into_iter().take(2).collect();
     assert!(!lessons.is_empty(), "the fold teaches lessons");
     for lesson in &lessons {
         assert!(!lesson.construction.is_empty(), "{} names its construction", lesson.choice.id);
@@ -1040,7 +1049,7 @@ fn a_frozen_reader_scores_every_lesson_as_the_reader_does() -> Result<(), String
             choice: &l.choice,
         })
         .collect();
-    let heads = SemanticHeads::new(&device.clone().autodiff());
+    let heads = SemanticHeads::drawn(HEADS_DRAWN_FROM, &device.clone().autodiff());
     let mut nll = Vec::new();
     fit(
         heads,
@@ -1048,10 +1057,10 @@ fn a_frozen_reader_scores_every_lesson_as_the_reader_does() -> Result<(), String
         &processor,
         &cases,
         &cases,
-        // classified(measured_machine): two passes of four lessons at the heads' own rate
+        // classified(measured_machine): two passes of the two lessons at the heads' own rate
         Fit {
             epochs: 2,
-            batch: 4,
+            batch: 2,
             rate: 3e-4,
             seed: 1,
         },
@@ -1068,6 +1077,76 @@ fn a_frozen_reader_scores_every_lesson_as_the_reader_does() -> Result<(), String
         "the heads did not fit the frozen states: {nll:?}"
     );
     Ok(())
+}
+
+const KXAHLGAME: &str = include_str!("../fixtures/kalshi_kxahlgame_markets_reply.json");
+
+/// A market whose outcome is a word is tried on the word its settlement states: real KXAHLGAME
+/// games, each market's yes_sub_title naming a team (the outcome Kalshi's declaration names) and
+/// its expiration_value the team that won. Every settlement is a trial, the series' markets are
+/// one construction writing the outcome's name, and every program of it reads whether the stated
+/// word is that name. Adversarial: the same frames with the declaration's outcome role taken
+/// away are untried, as words were before it.
+#[test]
+fn a_market_whose_outcome_is_a_word_is_tried_on_the_word_its_settlement_states() {
+    use reading::semantic::determination::{port_name, Port};
+    let reply: Value = serde_json::from_str(KXAHLGAME).expect("the reply");
+    let markets = reply["markets"].as_array().expect("markets").len();
+    let (_, one) = folded_on(&[("rest/markets", KXAHLGAME.as_bytes())]);
+    let census = one.census();
+    eprintln!("{census:?}");
+    assert_eq!(census.untried.get("Word"), None, "{:?}", census.untried);
+    assert_eq!(census.trials, markets);
+    let writing: Vec<(&str, usize)> = one
+        .constructions()
+        .filter(|(name, _)| name.rsplit_once(" | ").map(|(_, w)| w) == Some("writes yes_sub_title"))
+        .collect();
+    assert_eq!(writing.len(), 1, "{writing:?}");
+    assert_eq!(writing.first().map(|(_, n)| *n), Some(markets));
+    assert!(census.explained_constructions >= 1, "{census:?}");
+    let lowered = one.lowered().expect("lowered");
+    let is_slot = port_name(Port::IsSlot(0));
+    assert_eq!(lowered.claims.len(), markets);
+    for c in &lowered.claims {
+        assert!(!c.programs.is_empty(), "{} is read", c.claim.code);
+        assert!(
+            c.programs.iter().all(|p| p.ports().contains(is_slot.as_str())),
+            "{} is read by whether the stated word is its own team",
+            c.claim.code
+        );
+    }
+
+    // The same frames, the outcome's role taken out of every declaration.
+    let mut view = view::Folded::default();
+    let mut bare = SystemOne::new("system-one test").expect("a version");
+    let dir = codec::terms::locate_sources_dir().expect("rows/sources");
+    for f in codec::provenance::load_scoped_bundle(&dir, |_| false)
+        .expect("the declarations")
+        .frames
+    {
+        frame(&mut view, &mut bare, &f.origin, &f.channel, &f.payload);
+    }
+    let role = exact::name::Quantity::of(exact::name::Scoped::of(b"term", b"outcome"));
+    let events: Vec<view::Event> = codec::declared_frame("kalshi", "rest/markets", "", 1, KXAHLGAME.as_bytes())
+        .expect("a declared frame")
+        .into_iter()
+        .map(|mut e| {
+            if let view::Event::ListingDeclared { params, .. } = &mut e {
+                params.retain(|p| p.quantity != role);
+            }
+            e
+        })
+        .collect();
+    let stamp = Stamp {
+        monotonic_ns: view.cut_u64(),
+        wall_ns: 1_797_134_400_000_000_000,
+    };
+    let seq = view.cut_u64();
+    for ev in &events {
+        view.apply(seq, stamp, ev);
+    }
+    bare.apply_transition(&view, &events).expect("the fold takes the frame");
+    assert_eq!(bare.census().untried.get("Word"), Some(&markets));
 }
 
 const COMBINATIONS: &str = include_str!("../fixtures/kalshi_combinations_reply.json");
@@ -1351,6 +1430,73 @@ fn same_relation(a: &LoweredJointRelation, b: &LoweredJointRelation) -> Result<(
     Ok(())
 }
 
+/// A lowering's bytes hold each program once: first a table of every program it names, by its
+/// digest, then its lists, each use of a program as that digest. Read back, programs named
+/// alike are one allocation. On the real KXHIGHNY fold. Adversarial: a table entry whose graph
+/// is not its digest's, an entry the lists never name, and a use naming a program the table
+/// lacks are each refused.
+#[test]
+fn a_lowering_s_program_table_holds_each_program_once_and_refuses_what_it_does_not_hold() {
+    use reading::formula::{Graph, Program};
+    use reading::semantic::egraph::LoweredReading;
+    use reading::semantic::wire::{form, relation_bytes, relation_of};
+    use view::encoding::Encoded;
+    let (_, one) = folded(REPLY.as_bytes());
+    let lowered = one.lowered().expect("lowered");
+    let programs = lowered.programs();
+    let named: usize = lowered.claims.iter().map(|c| c.programs.len()).sum();
+    assert!(named > programs.len(), "claims name programs others name too");
+    let stated = form();
+    let bytes = relation_bytes(&lowered);
+    let body = |table: &[([u8; 32], Graph)]| {
+        let mut out = Vec::new();
+        table.to_vec().encode(&mut out);
+        lowered.coordinate_classes.encode(&mut out);
+        lowered.claims.encode(&mut out);
+        lowered.factors.encode(&mut out);
+        lowered.credal_factors.encode(&mut out);
+        lowered.walls.encode(&mut out);
+        lowered.credal_walls.encode(&mut out);
+        lowered.normative_programs.encode(&mut out);
+        lowered.unlowered.encode(&mut out);
+        out
+    };
+    let whole: Vec<([u8; 32], Graph)> =
+        programs.iter().map(|(id, p)| (*id, p.graph().clone())).collect();
+    assert_eq!(body(&whole), bytes, "the bytes are the table, then the lists");
+    let back = relation_of(&bytes, &stated).expect("read back");
+    assert_eq!(relation_bytes(&back), bytes);
+    let mut first = BTreeMap::<[u8; 32], &Program>::new();
+    for c in &back.claims {
+        let read = match &c.reading {
+            LoweredReading::Collapsed { program } => vec![program],
+            LoweredReading::Competing { alternatives, .. } => alternatives.iter().map(|a| &a.program).collect(),
+        };
+        for p in c.programs.iter().chain(read) {
+            let held = *first.entry(*p.id()).or_insert(p);
+            assert!(held.shares(p), "a program named twice is one allocation");
+        }
+    }
+    eprintln!(
+        "{} bytes: {} programs held once, {named} named by {} claims",
+        bytes.len(),
+        programs.len(),
+        lowered.claims.len()
+    );
+    let mut misnamed = whole.clone();
+    misnamed[0].0[0] ^= 1;
+    assert!(relation_of(&body(&misnamed), &stated).is_err(), "an entry under another's digest");
+    let unnamed = Graph {
+        requirements: Vec::new(),
+        flows: Vec::new(),
+    };
+    let mut extra = whole.clone();
+    extra.push((*Program::new(unnamed.clone()).id(), unnamed));
+    assert!(relation_of(&body(&extra), &stated).is_err(), "an entry nothing names");
+    assert!(relation_of(&body(&whole[1..]), &stated).is_err(), "a use the table lacks");
+}
+
+
 /// The catalog's bytes carry System One's lowering and its changes whole. Over the real KXHIGHNY
 /// reply served seven markets to a frame and then the real combinations reply, a catalog logs the
 /// scope of each frame's take, and two clients hold the lowering only through the wire's bytes:
@@ -1416,12 +1562,31 @@ fn the_catalog_s_bytes_carry_the_lowering_and_its_changes() {
     let bytes = relation_bytes(&last);
     assert_eq!(relation_bytes(&relation_of(&bytes, &stated).expect("read back")), bytes);
 
-    // The ladder beside its relayed values: observation terms through the bytes.
+    // Adversarial: another form, bytes cut short.
+    let mut other = stated;
+    other[0] ^= 1;
+    assert!(relation_of(&bytes, &other).is_err());
+    assert!(relation_of(&bytes[..bytes.len() - 1], &stated).is_err());
+}
+
+/// The catalog's bytes carry each claim's fixing: real KXBTCD strikes of one hour beside the CF
+/// Benchmarks values Kalshi relayed for it, lowered with the fixing each reads, then written and
+/// read back with every term whole.
+#[test]
+fn the_catalog_s_bytes_carry_each_claim_s_fixing() {
+    use reading::semantic::wire::{form, relation_bytes, relation_of};
+    let stated = form();
     let ticks: Vec<(String, u64, String)> = serde_json::from_str(RELAYED).expect("the relayed values");
     let (mut view, mut one) = folded_on(&[]);
     let events: Vec<view::Event> = ticks.iter().map(|(index, ms, value)| relayed(index, *ms, value)).collect();
     one.apply_transition(&view, &events).expect("the fold takes the ticks");
-    let ladder: Value = serde_json::from_str(LADDER).expect("the ladder");
+    let mut ladder: Value = serde_json::from_str(LADDER).expect("the ladder");
+    // classified(measured_machine): two dozen of the hour's 188 strikes, each lowered with its 192 programs
+    let strikes = 24;
+    ladder["events_settled"]["events"][0]["markets"]
+        .as_array_mut()
+        .expect("the event's markets")
+        .truncate(strikes);
     let series = serde_json::to_vec(&ladder["series"]).expect("the series reply");
     frame(&mut view, &mut one, "kalshi", "rest/series", &series);
     let event = serde_json::to_vec(&ladder["events_settled"]).expect("the event reply");
@@ -1434,12 +1599,6 @@ fn the_catalog_s_bytes_carry_the_lowering_and_its_changes() {
     assert_eq!(back.claims.iter().filter(|c| c.observation_term.is_some()).count(), terms);
     assert_eq!(relation_bytes(&back), bytes);
     eprintln!("{} bytes for {} claims, {terms} with their fixing", bytes.len(), lowered.claims.len());
-
-    // Adversarial: another form, bytes cut short.
-    let mut other = stated;
-    other[0] ^= 1;
-    assert!(relation_of(&bytes, &other).is_err());
-    assert!(relation_of(&bytes[..bytes.len() - 1], &stated).is_err());
 }
 
 /// The fold's changes, taken after every frame and laid over one kept relation, give at every

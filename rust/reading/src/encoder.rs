@@ -1089,8 +1089,9 @@ mod tests {
     /// repeated to `[b, heads, n, n]` over projections repeated to every batch row. Held on
     /// GLiNER2.5's own weights (`SEMARB_TEST_READER`), over real contract text (the rules of the
     /// 120 KXHIGHNY markets Kalshi served on 14 December 2026, tokenized by the checkpoint's
-    /// processor), padded in batches: all twelve heads at once (b = 3, n = 512) and in head
-    /// chunks (b = 4, n = 2048, three heads a chunk). The forward is the same bit for bit; the
+    /// processor), padded in batches: all twelve heads at once (b = 3, n = 512) and in head chunks
+    /// of three, as the encoder reads 4,096 tokens (b = 1, n = 1024, past the 512 where the log
+    /// buckets saturate). The forward is the same bit for bit; the
     /// gradient each sends back to layer 0's query and key maps and to the position embeddings
     /// is the same to the rounding of a sum's order.
     #[test]
@@ -1127,13 +1128,12 @@ mod tests {
             }
         }
         let model = &encoder.model;
-        // classified(measured_machine): two rows of 2,048 still exceed the score budget, so the
-        // second shape is read head-chunked, at half the tokens of four rows
-        for (b, n) in [(3usize, 512usize), (2, 2048)] {
+        // classified(measured_machine): all heads over three rows of 512, then one row of 1,024 in the
+        // three-head chunks the encoder reads 4,096 tokens in
+        for (b, n, chunk) in [(3usize, 512usize, head_chunk_size(3, 512)), (1, 1024, 3)] {
             if tokens.len() < b * n {
                 return Err(format!("{} tokens of real text for {b} rows of {n}", tokens.len()));
             }
-            let chunk = head_chunk_size(b, n);
             // Rows of real text, each a different stretch, as the layers see them: embedded and
             // normalized.
             let mut ids = Vec::with_capacity(b * n);

@@ -45,6 +45,147 @@ pub struct Graph {
     pub requirements: Vec<Requirement>,
     pub flows: Vec<Flow>,
 }
+
+/// A program held once and named by its digest: the SHA-256 of its graph's encoding in
+/// `view::encoding`'s form (as `crate::semantic::wire` writes it). However many claims,
+/// readings, constructions and lessons name a program, its graph is one allocation, and two
+/// programs are equal exactly when their digests are, which is when their graphs are.
+#[derive(Clone)]
+pub struct Program {
+    id: [u8; 32],
+    graph: std::sync::Arc<Graph>,
+}
+
+impl Program {
+    /// The program `graph` is, named by its digest.
+    pub fn new(graph: Graph) -> Self {
+        Self {
+            id: Self::digest_of(&graph),
+            graph: std::sync::Arc::new(graph),
+        }
+    }
+
+    /// The digest a program of `graph` is named by.
+    pub fn digest_of(graph: &Graph) -> [u8; 32] {
+        use sha2::Digest as _;
+        use view::encoding::Encoded as _;
+        let mut bytes = Vec::new();
+        graph.encode(&mut bytes);
+        sha2::Sha256::digest(&bytes).into()
+    }
+
+    /// Its digest.
+    pub fn id(&self) -> &[u8; 32] {
+        &self.id
+    }
+
+    /// Its graph.
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    /// Whether `self` and `other` hold their graph in one allocation.
+    pub fn shares(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.graph, &other.graph)
+    }
+
+    /// The address of the allocation its graph is held in: equal for two programs exactly when
+    /// they share one.
+    pub fn allocation(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.graph).addr()
+    }
+}
+
+impl std::ops::Deref for Program {
+    type Target = Graph;
+    fn deref(&self) -> &Graph {
+        &self.graph
+    }
+}
+
+impl PartialEq for Program {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for Program {}
+
+impl std::fmt::Debug for Program {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Program(")?;
+        for b in &self.id {
+            write!(f, "{b:02x}")?;
+        }
+        write!(f, ")")
+    }
+}
+
+/// The fold's programs, each held once: a graph met again under its digest is given the
+/// allocation already held, so every reading, construction and pool that names one program
+/// shares it. A program no holder names any longer leaves at the next [`Programs::sweep`].
+#[derive(Default)]
+pub struct Programs {
+    held: std::collections::HashMap<[u8; 32], std::sync::Weak<Graph>>,
+    /// How many it held after its last sweep: it sweeps again once it holds twice that.
+    swept: usize,
+}
+
+impl Programs {
+    /// The program `graph` is, sharing the allocation of the one held under its digest.
+    pub fn intern(&mut self, graph: Graph) -> Program {
+        let id = Program::digest_of(&graph);
+        if let Some(graph) = self.held.get(&id).and_then(std::sync::Weak::upgrade) {
+            return Program { id, graph };
+        }
+        let graph = std::sync::Arc::new(graph);
+        self.held.insert(id, std::sync::Arc::downgrade(&graph));
+        self.grown();
+        Program { id, graph }
+    }
+
+    /// `program`, sharing the allocation of the one held under its digest.
+    pub fn share(&mut self, program: &Program) -> Program {
+        if let Some(graph) = self.held.get(&program.id).and_then(std::sync::Weak::upgrade) {
+            return Program { id: program.id, graph };
+        }
+        self.held.insert(program.id, std::sync::Arc::downgrade(&program.graph));
+        self.grown();
+        program.clone()
+    }
+
+    /// Forget every program nothing holds.
+    pub fn sweep(&mut self) {
+        self.held.retain(|_, graph| graph.strong_count() > 0);
+        self.swept = self.held.len();
+    }
+
+    /// Sweep once it holds twice what it held after the last sweep, so a fold that makes and
+    /// drops programs for ever holds no more entries than twice the programs alive.
+    fn grown(&mut self) {
+        if self
+            .swept
+            .checked_add(self.swept)
+            .is_none_or(|twice| self.held.len() > twice)
+        {
+            self.sweep();
+        }
+    }
+
+    /// How many programs are held, and their graphs' encoded bytes.
+    pub fn census(&self) -> (usize, usize) {
+        use view::encoding::Encoded as _;
+        let mut bytes = 0usize;
+        let mut count = 0usize;
+        for graph in self.held.values().filter_map(std::sync::Weak::upgrade) {
+            let mut out = Vec::new();
+            graph.encode(&mut out);
+            count += 1;
+            bytes += out.len();
+        }
+        (count, bytes)
+    }
+}
 pub type Awards = BTreeMap<Key, Q>;
 pub struct Difference {
     pub history: Bindings,

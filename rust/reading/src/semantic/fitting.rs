@@ -39,6 +39,8 @@ pub struct Figures {
     /// Each choice's energy spread, its largest alternative energy less its smallest: a spread
     /// of s weighs no alternative more than e^s times another.
     pub spreads: Vec<f32>,
+    /// Each choice's energies, one per alternative, in the order the choices were given.
+    pub energies: Vec<Vec<f32>>,
 }
 
 /// How the heads are fitted: passes over the training choices, choices to a step, the Adam
@@ -140,6 +142,7 @@ pub fn figures(
             entry.nll += f64::from(loss);
             entry.uniform += (alternatives / fitting).ln();
             entry.spreads.push(high - low);
+            entry.energies.push(own.to_vec());
         }
         if at != energies.len() {
             return Err("more energies than the choices' alternatives".into());

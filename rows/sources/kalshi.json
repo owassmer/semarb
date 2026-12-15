@@ -275,6 +275,7 @@
       "declares": "listing",
       "subject": {"at": "$.ticker", "registry": "kalshi market"},
       "constituting_source": {"registry": "kalshi source", "code": "kalshi_rulebook"},
+      "outcome": "yes_sub_title",
       "legs": {"instrument": "leg market", "side": "leg side", "long": "yes", "short": "no"},
       "provenance": [
         {"doc_key": "kalshi_openapi", "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3", "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml", "from": "    Market:", "through": "x-omitempty: false"}
@@ -373,6 +374,7 @@
       "declares": "listing",
       "subject": {"at": "$.market_ticker", "registry": "kalshi market"},
       "constituting_source": {"registry": "kalshi source", "code": "kalshi_rulebook"},
+      "outcome": "yes_sub_title",
       "provenance": [
         {"doc_key": "kalshi_asyncapi", "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39", "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml", "from": "    marketLifecycleV2Payload:", "through": "$ref: '#/components/schemas/sendingTimestampMs'"},
         {"doc_key": "kalshi_asyncapi", "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39", "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml", "from": "    lifecycleAdditionalMetadata:", "through": "custom_strike:\n          type: object"}

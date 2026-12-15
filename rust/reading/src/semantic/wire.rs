@@ -12,7 +12,9 @@ use view::encoding::{decode_all, malformed, Encoded, Form, Forms, Input, Malform
 use view::terms::{Fixing, Operator, PublishedSeries};
 use view::{encoded_choice, encoded_record};
 
-use crate::formula::{Clock, Difference, Flow, FlowKey, Graph, Requirement};
+use std::cell::RefCell;
+
+use crate::formula::{Clock, Difference, Flow, FlowKey, Graph, Program, Requirement};
 use crate::semantic::egraph::{
     Allowed, ClaimKey, ClauseId, CoordSpan, CredalAlternative, JointFactor, LoweredClaim,
     LoweredJointRelation, LoweredReading, LoweredWall, NormativeOutcome, Unlowered, WallAuthority,
@@ -86,16 +88,113 @@ encoded_choice!(Unlowered {
     3 => NotPiecewise(f0),
     4 => OneOutcome,
 });
-encoded_record!(LoweredJointRelation {
-    coordinate_classes,
-    claims,
-    factors,
-    credal_factors,
-    walls,
-    credal_walls,
-    normative_programs,
-    unlowered,
-});
+
+thread_local! {
+    /// The programs of the lowering being read: a use of a program names its digest, which
+    /// resolves only against the table the same bytes gave.
+    static TABLE: RefCell<Option<BTreeMap<[u8; 32], Program>>> = const { RefCell::new(None) };
+}
+
+/// A lowering's program table, held while the rest of its bytes are read, and the table held
+/// before it given back after.
+struct Holding(Option<BTreeMap<[u8; 32], Program>>);
+
+impl Holding {
+    fn hold(table: BTreeMap<[u8; 32], Program>) -> Self {
+        Self(TABLE.with(|t| t.borrow_mut().replace(table)))
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        TABLE.with(|t| *t.borrow_mut() = before);
+    }
+}
+
+/// A use of a program: its digest, read back as the program its lowering's table holds under
+/// it. A digest the table lacks is refused, and so is a program read outside a lowering.
+impl Encoded for Program {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.id().encode(out);
+    }
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        let id = <[u8; 32]>::decode(input)?;
+        match TABLE.with(|t| t.borrow().as_ref().and_then(|t| t.get(&id).cloned())) {
+            Some(program) => Ok(program),
+            None => malformed("Program"),
+        }
+    }
+    fn form(form: &mut Form) {
+        form.record(std::any::type_name::<Self>(), vec![("id", <[u8; 32]>::form)]);
+    }
+}
+
+/// A lowering: first every program it names, once, as its digest and its graph, in the order
+/// of their digests; then its lists, each use of a program written as its digest. Read back, a
+/// table entry whose graph does not hash to its digest, one the lists never name, and a use
+/// naming a digest the table lacks are each refused.
+impl Encoded for LoweredJointRelation {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let table: Vec<([u8; 32], Graph)> = self
+            .programs()
+            .into_iter()
+            .map(|(id, program)| (id, program.graph().clone()))
+            .collect();
+        table.encode(out);
+        self.coordinate_classes.encode(out);
+        self.claims.encode(out);
+        self.factors.encode(out);
+        self.credal_factors.encode(out);
+        self.walls.encode(out);
+        self.credal_walls.encode(out);
+        self.normative_programs.encode(out);
+        self.unlowered.encode(out);
+    }
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        let mut table = BTreeMap::new();
+        for (id, graph) in Vec::<([u8; 32], Graph)>::decode(input)? {
+            let program = Program::new(graph);
+            if *program.id() != id || table.insert(id, program).is_some() {
+                return malformed("a lowering's program table");
+            }
+        }
+        let held: BTreeSet<[u8; 32]> = table.keys().copied().collect();
+        let relation = {
+            let _holding = Holding::hold(table);
+            LoweredJointRelation {
+                coordinate_classes: Encoded::decode(input)?,
+                claims: Encoded::decode(input)?,
+                factors: Encoded::decode(input)?,
+                credal_factors: Encoded::decode(input)?,
+                walls: Encoded::decode(input)?,
+                credal_walls: Encoded::decode(input)?,
+                normative_programs: Encoded::decode(input)?,
+                unlowered: Encoded::decode(input)?,
+            }
+        };
+        if relation.programs().into_keys().collect::<BTreeSet<_>>() != held {
+            return malformed("a lowering's program table");
+        }
+        Ok(relation)
+    }
+    fn form(form: &mut Form) {
+        form.record(
+            std::any::type_name::<Self>(),
+            vec![
+                ("programs", Vec::<([u8; 32], Graph)>::form),
+                ("coordinate_classes", BTreeMap::<CoordSpan, BTreeSet<CoordSpan>>::form),
+                ("claims", Vec::<LoweredClaim>::form),
+                ("factors", Vec::<JointFactor>::form),
+                ("credal_factors", Vec::<JointFactor>::form),
+                ("walls", Vec::<LoweredWall>::form),
+                ("credal_walls", Vec::<LoweredWall>::form),
+                ("normative_programs", Vec::<(ClauseId, String, Program)>::form),
+                ("unlowered", Vec::<(CoordSpan, Unlowered)>::form),
+            ],
+        );
+    }
+}
 
 /// A span's bytes, read back through [`ByteSpan::new`]: an empty or inverted span is refused.
 impl Encoded for ByteSpan {

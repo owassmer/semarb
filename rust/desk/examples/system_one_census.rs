@@ -230,6 +230,54 @@ fn main() -> Result<(), String> {
         .collect();
     let smallest: Vec<&str> = by_size.iter().rev().take(EXAMPLES).map(|(_, name)| *name).collect();
     let lower_seconds = started.elapsed().as_secs_f64();
+    // The lowering as the catalog writes it (each program once, each use its digest), against
+    // what it would take with each use carrying its program's graph.
+    let written = reading::semantic::wire::relation_bytes(&lowered).len();
+    let held = lowered.programs();
+    let graph_bytes = |id: &[u8; 32]| {
+        use view::encoding::Encoded as _;
+        let mut out = Vec::new();
+        if let Some(p) = held.get(id) {
+            p.graph().encode(&mut out);
+        }
+        out.len()
+    };
+    let mut uses = 0usize;
+    let mut by_value = written;
+    let mut table = 0usize;
+    for id in held.keys() {
+        table += graph_bytes(id) + id.len();
+    }
+    by_value -= table;
+    for c in &lowered.claims {
+        let read: Vec<&reading::formula::Program> = match &c.reading {
+            reading::semantic::egraph::LoweredReading::Collapsed { program } => vec![program],
+            reading::semantic::egraph::LoweredReading::Competing { alternatives, .. } => {
+                alternatives.iter().map(|a| &a.program).collect()
+            }
+        };
+        for p in c.programs.iter().chain(read) {
+            uses += 1;
+            by_value = by_value - p.id().len() + graph_bytes(p.id());
+        }
+    }
+    let functions = lowered
+        .factors
+        .iter()
+        .chain(&lowered.credal_factors)
+        .filter_map(|f| match &f.allowed {
+            reading::semantic::egraph::Allowed::Function { program } => Some(program),
+            reading::semantic::egraph::Allowed::Rows(_) => None,
+        });
+    for p in functions.chain(lowered.normative_programs.iter().map(|(_, _, p)| p)) {
+        by_value = by_value - p.id().len() + graph_bytes(p.id());
+    }
+    let wire = json!({
+        "bytes": written,
+        "programs_held": held.len(),
+        "program_uses_by_claims": uses,
+        "bytes_with_each_use_carrying_its_program": by_value,
+    });
     // What one contract of each determined listing paid, in its asset.
     let mut paid = BTreeMap::new();
     for fix in view.payout_fixes().values() {
@@ -359,6 +407,7 @@ fn main() -> Result<(), String> {
                 .into_iter()
                 .map(|(name, (entries, bytes))| (name.to_owned(), json!({ "entries": entries, "bytes": bytes })))
                 .collect::<serde_json::Map<String, Value>>(),
+            "lowered_bytes": wire,
             "determinations_in_view": view.payout_fixes().len(),
             "fold_seconds": fold_seconds,
             "lower_seconds": lower_seconds,

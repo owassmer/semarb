@@ -9,5 +9,6 @@ pub mod synthesis;
 
 pub use expression::{Bindings, Statement, ValueExpr};
 pub use graph::{
-    Awards, Clock, Difference, Failure, Flow, Graph, Key as FlowKey, Requirement, Violation,
+    Awards, Clock, Difference, Failure, Flow, Graph, Key as FlowKey, Program, Programs, Requirement,
+    Violation,
 };
