@@ -15,6 +15,7 @@ use std::sync::Arc;
 use view::{scoped_key, Event, Folded, GuardSource, Key, QuoteGuard};
 
 mod surface;
+pub(super) use surface::Surfaces;
 mod transport;
 
 // classified(wire_fact): the annual IV convention is 365 twenty-four-hour days.
@@ -368,6 +369,7 @@ struct Catalog {
 #[derive(Clone)]
 pub(super) struct Public {
     catalog: Arc<Catalog>,
+    pub(super) discontinuity: u64,
     indexed: bool,
     risk: f64,
     nominations: u64,
@@ -390,6 +392,7 @@ impl Public {
     pub(super) fn new(risk: f64) -> Self {
         Self {
             catalog: Arc::default(),
+            discontinuity: 0,
             indexed: false,
             risk,
             nominations: 0,
@@ -498,6 +501,7 @@ impl Public {
     }
 
     pub(super) fn reset_basis(&mut self) {
+        self.discontinuity += 1;
         self.basis.clear();
         self.coherence.clear();
         self.opaque_last.clear();
@@ -876,26 +880,44 @@ impl Public {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn at<'a>(
         &'a self,
         view: &'a Folded,
         units: &'a BTreeMap<Series, UnitSpec>,
     ) -> Market<'a> {
+        let mut surfaces = Surfaces::default();
+        let sources = view
+            .market
+            .stream_ticks()
+            .keys()
+            .map(|(p, q, _)| (p.clone(), q.clone()))
+            .collect();
+        surfaces.update(view, &sources, &BTreeSet::new());
+        self.indexed_market(view, units, Arc::new(surfaces))
+    }
+
+    pub(super) fn indexed_market<'a>(
+        &'a self,
+        view: &'a Folded,
+        units: &'a BTreeMap<Series, UnitSpec>,
+        surfaces: Arc<Surfaces>,
+    ) -> Market<'a> {
         Market {
             view,
             public: self,
             units,
-            surfaces: surface::Surfaces::read(view),
+            surfaces,
             leads: std::cell::RefCell::default(),
         }
     }
 }
 
 pub(super) struct Market<'a> {
-    view: &'a Folded,
+    pub(super) view: &'a Folded,
     public: &'a Public,
     units: &'a BTreeMap<Series, UnitSpec>,
-    surfaces: surface::Surfaces,
+    surfaces: Arc<Surfaces>,
     leads: std::cell::RefCell<BTreeMap<(Series, i64, u64), Lead>>,
 }
 
@@ -914,7 +936,26 @@ pub(super) struct Price {
 }
 
 impl Market<'_> {
-    fn resolve_surface_pair(&self, target: &Series) -> Option<(String, String)> {
+    pub(super) fn lead_inputs(&self, series: &Series) -> BTreeSet<(String, Key)> {
+        let start = (series.clone(), String::new(), (Vec::new(), Vec::new()));
+        let declared = self
+            .public
+            .basis
+            .range(start.clone()..)
+            .take_while(|((s, ..), _)| s == series)
+            .filter(|(_, b)| !b.eproc.refuted)
+            .map(|((_, o, k), _)| (o.clone(), k.clone()));
+        let learned = self
+            .public
+            .coherence
+            .range(start..)
+            .take_while(|((s, ..), _)| s == series)
+            .filter(|(_, c)| c.is_promoted())
+            .map(|((_, o, k), _)| (o.clone(), k.clone()));
+        declared.chain(learned).collect()
+    }
+
+    pub(super) fn resolve_surface_pair(&self, target: &Series) -> Option<(String, String)> {
         if let Some(pair) =
             series_coordinate(target, self.units, &self.public.catalog.series_aliases)
         {
