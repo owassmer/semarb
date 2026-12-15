@@ -2,7 +2,8 @@
 
 IBKR's session for the desk runs on the desk host itself (probe-2), not on anyone's machine: IB
 Gateway 10.53, logged in by IBC 3.24.2, with its API on 127.0.0.1:4001. capture's brokerage worker
-dials it and redials by itself after any drop, so nothing here needs a capture restart.
+dials it there directly (the broker gateway in `/data/operating/config/sources.json`) and redials
+by itself after any drop, so nothing here needs a capture restart.
 
 ## What runs
 
@@ -10,9 +11,8 @@ dials it and redials by itself after any drop, so nothing here needs a capture r
 |---|---|
 | `semarb-ibgateway-display` | Xvfb on `:41`, the gateway's screen (no window manager) |
 | `semarb-ibgateway` | IBC starting IB Gateway as the `ibgateway` user; live mode; API port 4001 |
-| `semarb-ibgateway-socket` | socat from the unix socket capture's `sources.json` names to 127.0.0.1:4001; it goes once `sources.json` names `127.0.0.1:4001` |
 
-All three are at `OOMScoreAdjust=-900`, so the kernel takes every process the desk can restart
+Both are at `OOMScoreAdjust=-900`, so the kernel takes every process the desk can restart
 before them, and the host plan (`deploy/hosts/ashburn.json`, applied by `release.py`) gives them
 CPUs 6,14. `semarb-ibgateway` has `Restart=no`: every start outside the gateway's own daily
 restart (11:45 PM New York, which needs no code) is a full login, and a login that fails must not
@@ -48,7 +48,7 @@ the phone, and none of this is needed.
    Linux x64 standalone installer, unattended, into `/opt/ibgateway/ibgateway`, with
    `/opt/ibgateway/Jts/ibgateway/1053` linked to it) and IBC 3.24.2 (`IBCLinux-3.24.2.zip` from
    IbcAlpha/IBC's releases, checksum checked, into `/opt/ibc`). Packages: `xvfb`, `xdotool`,
-   `socat`, `x11-apps` (xwd) and `imagemagick` (to read the screen when something needs looking at).
+   `x11-apps` (xwd) and `imagemagick` (to read the screen when something needs looking at).
 2. `sudo sh deploy/ibkr/install.sh` writes the units, the helpers and the configuration, enables
    the units and starts nothing.
 3. `sudo semarb-ib-login` writes the login into IBC's configuration, prompting with echo off.

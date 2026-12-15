@@ -10,7 +10,13 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "run as root: sudo sh $0" >&2; exit 1; }
 id ibgateway >/dev/null 2>&1 || { echo "no ibgateway user: install the gateway first (README.md)" >&2; exit 1; }
-for unit in semarb-ibgateway-display semarb-ibgateway semarb-ibgateway-socket; do
+# capture dials the gateway at 127.0.0.1:4001 itself (sources.json's broker gateway), so the
+# socat forwarder it once dialed through is retired wherever it is still installed.
+if [ -e /etc/systemd/system/semarb-ibgateway-socket.service ]; then
+    systemctl disable --now semarb-ibgateway-socket || true
+    rm -rf /etc/systemd/system/semarb-ibgateway-socket.service /etc/systemd/system/semarb-ibgateway-socket.service.d
+fi
+for unit in semarb-ibgateway-display semarb-ibgateway; do
     install -m 0644 "$here/$unit.service" "/etc/systemd/system/$unit.service"
     # OOMScoreAdjust is in the unit itself now; the drop-in that carried it goes.
     rm -f "/etc/systemd/system/$unit.service.d/oom.conf"
@@ -24,7 +30,7 @@ if [ ! -e /etc/semarb/ibc/config.ini ]; then
 fi
 systemctl daemon-reload
 # The display has no [Install]: the gateway pulls it in (Requires=).
-systemctl enable semarb-ibgateway semarb-ibgateway-socket
-for unit in semarb-ibgateway-display semarb-ibgateway semarb-ibgateway-socket; do
+systemctl enable semarb-ibgateway
+for unit in semarb-ibgateway-display semarb-ibgateway; do
     echo "$unit: $(systemctl is-active "$unit") (OOMScoreAdjust $(systemctl show -p OOMScoreAdjust --value "$unit"))"
 done

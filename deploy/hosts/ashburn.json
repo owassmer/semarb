@@ -110,8 +110,7 @@
       {
         "units": [
           "semarb-ibgateway.service",
-          "semarb-ibgateway-display.service",
-          "semarb-ibgateway-socket.service"
+          "semarb-ibgateway-display.service"
         ],
         "cpus": "6,14"
       },
