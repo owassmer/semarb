@@ -114,6 +114,7 @@ use crate::terms::{WsNumbered, WsSubscribe};
 use crate::transition::Act;
 use crate::transition::DecisionRef;
 use crate::transition::GuardSource;
+use crate::transition::MarketRead;
 use crate::transition::Op;
 use crate::transition::OrderRequest;
 use crate::transition::QuoteGuard;
@@ -1416,6 +1417,10 @@ choice!(GuardSource {
     1 => Stream { party, quantity },
 });
 record!(QuoteGuard { source, low, high });
+record!(MarketRead {
+    source, stream_label, run, slot, cell_sequence, epoch, stream_id, generation, version, cut, stamp,
+    valid_ns, max_age_ns
+});
 record!(OrderRequest { client_order_id, origin, account, act, deadline_monotonic_ns, decision, guards });
 choice!(Act {
     0 => Enter { listing, intent, quantity, limit, immediate, post_only },
@@ -2028,6 +2033,26 @@ mod tests {
             guards: Vec::new(),
         };
         assert!(round(&enter) && round(&cancel));
+        let reads: Vec<_> = enter.guards.iter().enumerate().map(|(slot, guard)| MarketRead {
+            source: guard.source.clone(),
+            stream_label: (slot == 1).then(|| "index".to_owned()),
+            run: 29,
+            slot: u32::try_from(slot).expect("two guards"),
+            cell_sequence: 66,
+            epoch: (slot == 0).then_some(5),
+            stream_id: Some(90),
+            generation: 24,
+            version: [31; 32],
+            cut: 509,
+            stamp: Stamp { wall_ns: 12_000, monotonic_ns: 99 },
+            valid_ns: (slot == 1).then_some(30),
+            max_age_ns: 75,
+        }).collect();
+        assert!(round(&reads));
+        let mut observed = Vec::new();
+        reads.encode(&mut observed);
+        observed.pop();
+        assert!(decode_all::<Vec<MarketRead>>(&observed).is_err());
         let mut bytes = Vec::new();
         enter.encode(&mut bytes);
         bytes.pop();

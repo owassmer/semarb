@@ -57,6 +57,28 @@ pub struct QuoteGuard {
     pub high: Option<Q>,
 }
 
+/// A market observation used to exercise a conditional order. Reads are in
+/// guard order, followed by the target book for an immediate entry. The cut
+/// is exclusive. A cell sequence identifies a complete publication within
+/// one run and slot. Age and validity are evaluated on the monotonic clock.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MarketRead {
+    pub source: GuardSource,
+    /// The declared stream label for series, absent for books.
+    pub stream_label: Option<String>,
+    pub run: u64,
+    pub slot: u32,
+    pub cell_sequence: u64,
+    pub epoch: Option<u64>,
+    pub stream_id: Option<u64>,
+    pub generation: u64,
+    pub version: [u8; 32],
+    pub cut: u64,
+    pub stamp: Stamp,
+    pub valid_ns: Option<u64>,
+    pub max_age_ns: u64,
+}
+
 /// An order as its decider asks for it on capture's submission socket: what to do at a venue,
 /// by when, and the decision it comes from. It names no venue path and carries no venue body:
 /// capture writes the venue's wire from the venue's own declared terms, and reserves the worst
