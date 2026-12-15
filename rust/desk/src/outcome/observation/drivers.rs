@@ -480,6 +480,9 @@ pub(super) struct Public {
     risk: f64,
     nominations: u64,
     responses: BTreeMap<Series, response::Responses>,
+    // Includes dormant studies and pending response trials. A publisher
+    // correction may leave a conservative entry until book retirement.
+    readers: BTreeMap<Book, BTreeSet<Series>>,
     network: response::Network,
     updates: BTreeMap<u128, (String, Key)>,
     latest: BTreeMap<(String, Key), u128>,
@@ -553,6 +556,7 @@ impl Public {
             risk,
             nominations: 0,
             responses: BTreeMap::new(),
+            readers: BTreeMap::new(),
             network: Default::default(),
             updates: BTreeMap::new(),
             latest: BTreeMap::new(),
@@ -629,63 +633,69 @@ impl Public {
         if cat.book_meta.get(&key) == Some(&meta) {
             return;
         }
-        let previous = cat.book_meta.insert(key.clone(), meta);
-        let Some(origins) = cat.origins_of_key.remove(&key) else {
-            return;
-        };
+        let origins = cat.origins_of_key.remove(&key).unwrap_or_default();
+        for origin in &origins {
+            self.remove_book(&(origin.clone(), key.clone()));
+        }
+        Arc::make_mut(&mut self.catalog).book_meta.insert(key.clone(), meta);
         for origin in origins {
-            let pair = (origin.clone(), key.clone());
-            let cat = Arc::make_mut(&mut self.catalog);
-            cat.price_books.remove(&pair);
-            if let Some(old) = &previous {
-                if let Some(set) = old.base.as_ref().and_then(|base| cat.by_base.get_mut(base)) {
-                    set.remove(&pair);
-                }
-                if let Some(set) = old
-                    .direct_series
-                    .as_ref()
-                    .and_then(|id| cat.by_direct_series.get_mut(id))
-                {
-                    set.remove(&pair);
-                }
-            }
-            if let Some(generation) = self.latest.remove(&pair) {
-                self.updates.remove(&generation);
-            }
-            self.invalidate_leads(|_, k| *k == key);
             self.index_book(&origin, &key);
         }
     }
 
-    fn invalidate_leads(&mut self, applies: impl Fn(&str, &Key) -> bool) {
-        self.vintages.history.retain(|(o, k), _| !applies(o, k));
-        for (series, responses) in &mut self.responses {
-            if responses.retire(series, &applies, &mut self.commitment) {
-                self.leads.record(series);
+    fn remove_book(&mut self, book: &Book) {
+        if let Some(version) = self.latest.remove(book) {
+            self.updates.remove(&version);
+        }
+        self.vintages.history.remove(book);
+        for series in self.readers.remove(book).into_iter().flatten() {
+            let id = (series.clone(), book.0.clone(), book.1.clone());
+            if let Some(responses) = self.responses.get_mut(&series) {
+                if responses.retire(
+                    &series,
+                    &|o, k| o == book.0 && k == &book.1,
+                    &mut self.commitment,
+                ) {
+                    self.leads.record(&series);
+                }
+            }
+            if let Some(basis) = self.basis.remove(&id) {
+                self.leads.record(&series);
+                if !basis.eproc.refuted {
+                    self.commitment.set(lead_id(b"basis", &id), None);
+                }
+            }
+            self.studies.remove(&id);
+            if let Some(coherence) = self.coherence.remove(&id) {
+                self.leads.record(&series);
+                if coherence.is_promoted() {
+                    self.commitment.set(lead_id(b"coherence", &id), None);
+                }
             }
         }
-        let mut keep = |(series, origin, key): &(Series, String, Key)| {
-            if !applies(origin, key) {
-                return true;
+        if !self.catalog.price_books.contains(book) {
+            return;
+        }
+        let cat = Arc::make_mut(&mut self.catalog);
+        cat.price_books.remove(book);
+        if let Some(origins) = cat.origins_of_key.get_mut(&book.1) {
+            origins.remove(&book.0);
+            if origins.is_empty() {
+                cat.origins_of_key.remove(&book.1);
             }
-            self.leads.record(series);
-            false
-        };
-        self.basis.retain(|id, b| {
-            let retained = keep(id);
-            if !retained && !b.eproc.refuted {
-                self.commitment.set(lead_id(b"basis", id), None);
+        }
+        if let Some(meta) = cat.book_meta.get(&book.1) {
+            if let Some(set) = meta.base.as_ref().and_then(|base| cat.by_base.get_mut(base)) {
+                set.remove(book);
             }
-            retained
-        });
-        self.studies.retain(|(_, o, k), _| !applies(o, k));
-        self.coherence.retain(|id, c| {
-            let retained = keep(id);
-            if !retained && c.is_promoted() {
-                self.commitment.set(lead_id(b"coherence", id), None);
+            if let Some(set) = meta
+                .direct_series
+                .as_ref()
+                .and_then(|id| cat.by_direct_series.get_mut(id))
+            {
+                set.remove(book);
             }
-            retained
-        });
+        }
     }
 
     pub(super) fn reset_basis(&mut self) {
@@ -696,6 +706,7 @@ impl Public {
         self.studies.clear();
         self.quiet.clear();
         self.responses.clear();
+        self.readers.clear();
         self.network = Default::default();
         self.latest.clear();
         self.updates.clear();
@@ -709,35 +720,23 @@ impl Public {
         origin: &str,
         listing: Option<&Agreement>,
     ) {
-        let applies = |who: &str, key: &Key| {
-            who == origin
-                && listing.is_none_or(|id| id.id().registry() == key.0 && id.id().code() == key.1)
-        };
-        anchors.0.retain(|(who, key), _| !applies(who, key));
-        self.invalidate_leads(applies);
-        self.latest.retain(|(who, key), _| !applies(who, key));
-        self.updates.retain(|_, (who, key)| !applies(who, key));
-        let cat = Arc::make_mut(&mut self.catalog);
-        cat.price_books.retain(|(who, key)| !applies(who, key));
-        if let Some(id) = listing {
-            let k = scoped_key(id.id());
-            if let Some(origins) = cat.origins_of_key.get_mut(&k) {
-                origins.remove(origin);
-                if origins.is_empty() {
-                    cat.origins_of_key.remove(&k);
-                }
-            }
-        } else {
-            cat.origins_of_key.retain(|_, origins| {
-                origins.remove(origin);
-                !origins.is_empty()
-            });
+        if let Some(listing) = listing {
+            let book = (origin.to_owned(), scoped_key(listing.id()));
+            anchors.0.remove(&book);
+            self.remove_book(&book);
+            return;
         }
-        for books in cat.by_base.values_mut() {
-            books.retain(|(who, key)| !applies(who, key));
-        }
-        for books in cat.by_direct_series.values_mut() {
-            books.retain(|(who, key)| !applies(who, key));
+        // Anchors may lack an indexed book with no usable midpoint.
+        let start = (origin.to_owned(), Key::default());
+        let books: BTreeSet<_> = self.catalog.price_books.range(start.clone()..)
+            .take_while(|(who, _)| who == origin)
+            .chain(anchors.0.range(start..).map(|(book, _)| book)
+                .take_while(|(who, _)| who == origin))
+            .cloned()
+            .collect();
+        for book in books {
+            anchors.0.remove(&book);
+            self.remove_book(&book);
         }
     }
 
@@ -952,6 +951,10 @@ impl Public {
                 if t.cut >= cut || t.wall_ns > stamp.wall_ns || t.value <= 0.0 {
                     continue;
                 }
+                self.readers
+                    .entry((origin.clone(), key.clone()))
+                    .or_default()
+                    .insert(series.clone());
                 let id = (series.clone(), origin, key);
                 let basis = self.basis.entry(id.clone()).or_default();
                 if basis.cut != 0 && basis.reference_ms >= at_ms {
@@ -1032,12 +1035,18 @@ impl Public {
                     let before = prior.zip(prev_disc).and_then(|(a, (_, _, generation))| {
                         self.vintages.at(pair, generation).map(|point| (point, a))
                     });
-                    let previous = responses.observe(
+                    let observation = responses.observe(
                         &Source::Book(pair.0.clone(), pair.1.clone()),
                         source,
                         before,
                         || allocate(risk, &mut self.nominations),
-                    )?;
+                    );
+                    // observe issues trials only for a usable pair. The same
+                    // pair is required to nominate a coherence study below.
+                    if !matches!(observation, Ok(None)) {
+                        self.readers.entry(pair.clone()).or_default().insert(series.clone());
+                    }
+                    let previous = observation?;
                     if !declared_set.contains(pair) {
                         candidates.insert(pair.clone(), Some((source, previous)));
                     }
@@ -1589,6 +1598,57 @@ impl Market<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_retirement_matches_filtering_the_recorded_book_and_preserves_other_origins() {
+        let snapshot = include_bytes!(
+            "../../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json"
+        );
+        let events = intake::declared_codecs()
+            .unwrap()
+            .decode("coinbase", "ws/advanced", "", 1, snapshot)
+            .unwrap();
+        let mut folded = Folded::default();
+        for event in &events {
+            folded.apply(1, view::Stamp { wall_ns: 1, monotonic_ns: 1 }, event);
+        }
+        let mut anchors = Anchors::new(Some(&folded.market));
+        let ((origin, key), point) = anchors.0.first_key_value().unwrap();
+        let origin = origin.clone();
+        let key = key.clone();
+        let listing = Agreement::of(Scoped::of(&key.0, &key.1));
+        let peer = (format!("{origin}-peer"), key.clone());
+        anchors.0.insert(peer.clone(), *point);
+        let mut public = Public::default();
+        anchors.index(&mut public);
+        public.index_book(&origin, &key);
+        public.vintages.freeze(public.generation, &public.updates, &|o, k| {
+            anchors.0.get(&(o.to_owned(), k.clone())).copied()
+        });
+        let frozen = public.clone();
+        for listing in [Some(&listing), None] {
+            let mut live = frozen.clone();
+            let mut active = anchors.clone();
+            let keep = |book: &Book| book.0 != origin || (listing.is_some() && book.1 != key);
+            let mut expected = frozen.latest.clone();
+            expected.retain(|book, _| keep(book));
+            let mut changes = frozen.updates.clone();
+            changes.retain(|_, book| keep(book));
+            for _ in 0..2 {
+                live.retire(&mut active, &origin, listing);
+                assert_eq!(live.latest, expected);
+                assert_eq!(live.updates, changes);
+                assert!(active.0.keys().eq(expected.keys()));
+                assert!(live.vintages.history.keys().eq(expected.keys()));
+                assert!(live.catalog.price_books.iter().eq(expected.keys()));
+                assert_eq!(live.catalog.origins_of_key[&key], BTreeSet::from([peer.0.clone()]));
+                assert!(frozen.catalog.origins_of_key[&key].contains(&origin));
+            }
+            live.index_book(&origin, &key);
+            assert!(live.latest[&(origin.clone(), key.clone())] > frozen.generation);
+            assert_eq!(live.catalog.price_books, frozen.catalog.price_books);
+        }
+    }
 
     #[test]
     fn recorded_small_returns_and_quiet_ticks_count_against_the_same_null() {
