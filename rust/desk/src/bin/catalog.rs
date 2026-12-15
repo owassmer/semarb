@@ -76,7 +76,7 @@ use tape::{
 use view::{
     custody::{catalog_forms, CatalogReply, CatalogRequest, Pinned},
     encoding::{decode_all, Encoded},
-    scoped_key, Event, Key, Op, ScheduledTradingClose, Transition, View,
+    scoped_key, BlobRead, Event, Key, Op, ScheduledTradingClose, Transition, View,
 };
 
 #[global_allocator]
@@ -223,6 +223,8 @@ fn serve(options: &Serve) -> Result<(), String> {
     let plane = ops::plane_named("catalog").ok_or("this build names no catalog plane")?;
     let dir = ops::plane_dir(tape, &build, plane);
     let blobs = blob_store(tape, options.blob_dir.as_ref())?;
+    // A pin carries the governing documents its listing cites, which the view keeps by digest.
+    let bodies = desk::tape_bodies(blobs.clone());
     // The fold restarts from the plane's store as capture restarts from its own: its newest
     // checkpoint and the steps stored after it as far as the fold's session is known, then the
     // tape from there; or from the empty catalog fold where the store holds no checkpoint yet.
@@ -276,6 +278,7 @@ fn serve(options: &Serve) -> Result<(), String> {
         queued: BTreeMap::new(),
         send,
         refused,
+        bodies: bodies.clone(),
     };
     // Custody may lack a life the tape stated before this start, or a pin sent before it that
     // capture never recorded: every pinned listing is compared once, on the view as restored.
@@ -288,7 +291,7 @@ fn serve(options: &Serve) -> Result<(), String> {
         // Answer what was asked meanwhile, from the view as it stands.
         let chain = publisher.chain();
         while let Ok((request, reply_to)) = asked.try_recv() {
-            let reply = answer(publisher.view(), chain, request);
+            let reply = answer(publisher.view(), chain, request, Some(&*bodies));
             if reply_to.send(reply).is_err() {
                 eprintln!("catalog: a client left before its reply");
             }
@@ -319,6 +322,8 @@ struct Repins {
     send: mpsc::Sender<(Key, Vec<u8>)>,
     /// The listings whose sent pin capture refused.
     refused: mpsc::Receiver<Key>,
+    /// The tape's governing documents, which a pin carries, read by digest.
+    bodies: reading::corpus::Bodies,
 }
 
 impl Repins {
@@ -371,12 +376,22 @@ impl Repins {
     /// the life custody holds and from the life a pin already on its way states.
     fn check(&mut self, view: &View, chain: [u8; 32], held: &Pinned) -> Result<(), String> {
         let key = scoped_key(held.listing.id());
-        let Some(fresh) = view.extract_pin_listing(&held.origin, &held.listing, chain) else {
-            eprintln!(
-                "catalog: custody holds a pin of {} that the catalog does not declare at its cut",
-                String::from_utf8_lossy(held.listing.id().code())
-            );
-            return Ok(());
+        let fresh = match view.extract_pin_listing(&held.origin, &held.listing, chain, Some(&*self.bodies)) {
+            Ok(Some(fresh)) => fresh,
+            Ok(None) => {
+                eprintln!(
+                    "catalog: custody holds a pin of {} that the catalog does not declare at its cut",
+                    String::from_utf8_lossy(held.listing.id().code())
+                );
+                return Ok(());
+            }
+            Err(why) => {
+                eprintln!(
+                    "catalog: the pin of {} cannot be read whole: {why}",
+                    String::from_utf8_lossy(held.listing.id().code())
+                );
+                return Ok(());
+            }
         };
         let life = fresh.life();
         if life == held.life() {
@@ -500,19 +515,23 @@ fn take(
 
 /// A request answered from the catalog's view at its cut; `chain` is the publisher's chain
 /// through that cut, which a pin names.
-fn answer(view: &View, chain: [u8; 32], request: CatalogRequest) -> CatalogReply {
+fn answer(view: &View, chain: [u8; 32], request: CatalogRequest, read: Option<BlobRead<'_>>) -> CatalogReply {
     let cut = view.cut_u64();
     match request {
         CatalogRequest::Pin { origin, listing } => {
-            match view.extract_pin_listing(&origin, &listing, chain) {
-                Some(pin) => match pin.validate() {
+            match view.extract_pin_listing(&origin, &listing, chain, read) {
+                Err(why) => CatalogReply::Unknown {
+                    why: format!("its pin cannot be read whole: {why}"),
+                    cut,
+                },
+                Ok(Some(pin)) => match pin.validate() {
                     Ok(()) => CatalogReply::Pinned(Box::new(pin)),
                     Err(why) => CatalogReply::Unknown {
                         why: format!("its pin does not hold together: {why}"),
                         cut,
                     },
                 },
-                None => CatalogReply::Unknown {
+                Ok(None) => CatalogReply::Unknown {
                     why: "the catalog holds no declaration of this listing at its cut".to_owned(),
                     cut,
                 },
@@ -810,6 +829,7 @@ mod tests {
         recording(&tape)?;
         let blobs = TapeReader::open(&tape)?.blob_store();
         let blobs_for_repin = blobs.clone();
+        let bodies = desk::tape_bodies(blobs.clone());
 
         // The whole fold, as capture's publisher folds the tape.
         let mut whole = Fold::with_blob_store(blobs.clone());
@@ -829,7 +849,7 @@ mod tests {
         let mut carry = Carry { every: 1, since: 0, bytes: Vec::new() };
         let (send, _sent) = mpsc::channel();
         let (_refuse, refused) = mpsc::channel();
-        let mut repins = Repins { queued: BTreeMap::new(), send, refused };
+        let mut repins = Repins { queued: BTreeMap::new(), send, refused, bodies: bodies.clone() };
         let mut reader = TapeReader::open(&tape)?;
         while !fold_slice(&mut reader, &mut publisher, &mut store, &mut carry, &mut repins)? {}
         store.flush()?;
@@ -840,12 +860,12 @@ mod tests {
         assert!(!declared.is_empty(), "the recording declares listings");
         for listing in &declared {
             let asked = CatalogRequest::Pin { origin: "kalshi".to_owned(), listing: listing.clone() };
-            let CatalogReply::Pinned(pin) = answer(publisher.view(), publisher.chain(), asked) else {
+            let CatalogReply::Pinned(pin) = answer(publisher.view(), publisher.chain(), asked, Some(&*bodies)) else {
                 return Err(format!("the catalog does not pin {}", named(listing)).into());
             };
             assert_eq!(pin.validate(), Ok(()));
             assert_eq!(pin.catalog_chain, publisher.chain(), "a pin names the catalog's chain");
-            let expected = whole.view().extract_pin_listing("kalshi", listing, [0; 32]).ok_or("the whole fold's pin")?;
+            let expected = whole.view().extract_pin_listing("kalshi", listing, [0; 32], Some(&*bodies))?.ok_or("the whole fold's pin")?;
             assert!(unchained(*pin) == unchained(expected), "the catalog's pin of {} is the whole fold's", named(listing));
         }
 
@@ -854,6 +874,7 @@ mod tests {
             publisher.view(),
             publisher.chain(),
             CatalogRequest::Search { issuer: Some("kalshi".to_owned()), kind: None, parent: None, open_at: None, expiring_before: None },
+            Some(&*bodies),
         );
         let CatalogReply::Found { listings, .. } = found else { return Err("a search by issuer is answered".into()) };
         assert!(listings == declared, "a search by issuer names every listing the catalog pins");
@@ -865,6 +886,7 @@ mod tests {
                 publisher.view(),
                 publisher.chain(),
                 CatalogRequest::Search { issuer: None, kind: None, parent: None, open_at: None, expiring_before: Some(Box::new(before)) },
+                Some(&*bodies),
             )
         };
         let declaring: Vec<Agreement> = whole
@@ -896,7 +918,7 @@ mod tests {
             (CatalogRequest::FactorsSince { cut: 0 }, FACTORS_ELSEWHERE),
         ];
         for (asked, said) in refusals {
-            let CatalogReply::Unknown { why, cut: at } = answer(publisher.view(), publisher.chain(), asked) else {
+            let CatalogReply::Unknown { why, cut: at } = answer(publisher.view(), publisher.chain(), asked, Some(&*bodies)) else {
                 return Err("a refusal is answered Unknown".into());
             };
             assert_eq!(why, said);
@@ -956,7 +978,7 @@ mod tests {
         for env in records.iter().take(at) {
             ahead.take(env)?;
         }
-        let pin = ahead.view().extract_pin_listing("kalshi", &listing, ahead.chain()).ok_or("the listing's pin before its determination")?;
+        let pin = ahead.view().extract_pin_listing("kalshi", &listing, ahead.chain(), Some(&*bodies))?.ok_or("the listing's pin before its determination")?;
         assert!(pin.payout_fix.is_none(), "before its determination the pin states none");
         let pinned_tape = root.join("pinned");
         let pinned = copied(&records, &pinned_tape, &[(at, intake::pin::encode_record(&pin))])?;
@@ -971,7 +993,7 @@ mod tests {
         let mut repin_carry = Carry { every: 1, since: 0, bytes: Vec::new() };
         let (send, sent) = mpsc::channel::<(Key, Vec<u8>)>();
         let (refuse, refused) = mpsc::channel::<Key>();
-        let mut repins = Repins { queued: BTreeMap::new(), send, refused };
+        let mut repins = Repins { queued: BTreeMap::new(), send, refused, bodies: bodies.clone() };
         for env in pinned.iter().take(pin_at) {
             take(env, &mut catalog, &mut repin_store, &mut repin_carry, &mut repins)?;
         }
@@ -1015,7 +1037,7 @@ mod tests {
         }
         assert!(!pins.is_empty(), "the determination re-pins the listing");
         let last = pins.last().ok_or("a re-pin")?;
-        let expected = whole.view().extract_pin_listing("kalshi", &listing, [0; 32]).ok_or("the whole fold's pin")?;
+        let expected = whole.view().extract_pin_listing("kalshi", &listing, [0; 32], Some(&*bodies))?.ok_or("the whole fold's pin")?;
         assert!(
             last.payout_fix.is_some() && last.life() == expected.life(),
             "the re-pin states the life the whole fold states, its determination among it"
@@ -1045,7 +1067,7 @@ mod tests {
         let mut third_carry = Carry { every: u64::MAX, since: 0, bytes: Vec::new() };
         let (send, sent) = mpsc::channel::<(Key, Vec<u8>)>();
         let (_refuse, refused) = mpsc::channel::<Key>();
-        let mut repins = Repins { queued: BTreeMap::new(), send, refused };
+        let mut repins = Repins { queued: BTreeMap::new(), send, refused, bodies: bodies.clone() };
         let mut sends = 0usize;
         let mut came_back = false;
         for env in &repinned {
@@ -1074,7 +1096,7 @@ mod tests {
         CatalogRequest::Pin { origin: "kalshi".to_owned(), listing }.encode(&mut bytes);
         write_frame(&mut client, &bytes)?;
         let (request, reply_to) = asked.recv()?;
-        reply_to.send(answer(publisher.view(), publisher.chain(), request)).map_err(|_| "the client's reply")?;
+        reply_to.send(answer(publisher.view(), publisher.chain(), request, Some(&*bodies))).map_err(|_| "the client's reply")?;
         let reply: CatalogReply = decode_all(&read_frame(&mut client)?.ok_or("the reply frame")?).map_err(|m| format!("{m:?}"))?;
         assert!(matches!(reply, CatalogReply::Pinned(_)), "the socket's reply is the pin");
         std::fs::remove_dir_all(root)?;
