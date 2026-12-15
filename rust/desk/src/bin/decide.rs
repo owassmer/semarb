@@ -715,7 +715,6 @@ fn prepare_at(
         dependencies,
         conditional,
         by_engine,
-        ..
     } = evidence.obs.laws_incremental(
         lowered, &scoped, issued, kinds, view, state.menus.delta(), evidence.semantic_delta,
     )?;
@@ -752,7 +751,7 @@ fn prepare_at(
     });
     drop(checked);
     let menu = menu_digest(&scoped);
-    let obs_law_count: usize = forecast_delta.segments().values().map(|rows| rows.len()).sum();
+    let obs_law_count = forecast_delta.law_count();
     if let Some((snapshot, _)) = reaction {
         snapshot.freeze(&scoped, menu, Arc::clone(&books.clocks))?;
     }
