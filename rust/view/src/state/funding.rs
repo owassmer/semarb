@@ -159,6 +159,8 @@ impl View {
 // hydration starts cold and derives it from the restored keeper evidence.
 #[derive(Default, Clone)]
 pub(super) struct FundingIndex {
+    exposure: std::sync::OnceLock<Exposure>,
+    shards: std::sync::OnceLock<Shards>,
     pools: std::sync::OnceLock<BTreeMap<AccountKey, BasisCell>>,
     fills: std::sync::OnceLock<BTreeMap<(String, String), FillCell>>,
 }
@@ -187,7 +189,16 @@ impl FundingIndex {
         self.fills.take();
     }
 
+    pub(super) fn listing_changed(&mut self, code: &[u8]) {
+        if self.shards.get().is_some_and(|index| index.dependencies.contains_key(code)) {
+            self.shards.take();
+        }
+    }
+
     pub(super) fn observe(&mut self, event: &Event) {
+        if let Event::ListingDeclared { listing, .. } | Event::AgreementTerms { agreement: listing, .. } = event {
+            self.listing_changed(listing.id().code());
+        }
         if self.pools.get().is_none() && self.fills.get().is_none() {
             return;
         }
@@ -380,35 +391,153 @@ impl View {
             accounts,
             reserves: Vec::new(),
         };
-        for r in self.open_reserves.values() {
-            if r.worst_debit.is_zero() {
-                continue;
+        let exposure = self.funding_index.exposure.get_or_init(|| {
+            let mut totals = Exposure::default();
+            for reserve in self.open_reserves.values() {
+                totals.update(reserve, true);
             }
-            if r.origin == origin && r.account == account && r.asset == *asset {
-                basis.reserves.push(Opt::Some {
-                    value: r.worst_debit.clone(),
-                });
-            } else if basis.shares(&r.origin, &r.account) {
-                return Err(FundingInvalid::ReserveMissing);
-            }
-        }
-        // Collapse only well-formed amounts. A negative row must still
-        // reach the exact verifier and retain its typed rejection.
-        if basis.reserves.len() > 1 {
-            let amounts: Option<Vec<_>> = basis
-                .reserves
-                .iter()
-                .map(|row| match row {
-                    Opt::Some { value } if !value.is_negative() => Some(value.clone()),
-                    Opt::None | Opt::Some { .. } => None,
-                })
-                .collect();
-            if let Some(amounts) = amounts {
-                basis.reserves = vec![Opt::Some {
-                    value: sum_postings(&amounts),
-                }];
+            totals
+        });
+        for owner in &basis.accounts {
+            let Some(wallets) = exposure.0.get(owner) else { continue };
+            for (unit, amounts) in wallets {
+                if owner.0 != origin || owner.1 != account || *unit != root.2 {
+                    return Err(FundingInvalid::ReserveMissing);
+                }
+                basis.reserves.extend(amounts.values().cloned().map(|value| Opt::Some { value }));
             }
         }
         Ok(basis)
+    }
+}
+
+// Keep negative debits separate so a positive hold cannot mask the exact
+// verifier's ReserveNegative verdict. Empty coordinates carry no constraint.
+type Owner = (String, String);
+type Wallets = BTreeMap<Key, BTreeMap<bool, Q>>;
+
+#[derive(Default, Clone)]
+struct Exposure(BTreeMap<Owner, Wallets>);
+
+fn adjust<K: Ord>(totals: &mut BTreeMap<K, Q>, key: K, value: &Q, adding: bool) {
+    use std::collections::btree_map::Entry;
+    if value.is_zero() {
+        return;
+    }
+    match totals.entry(key) {
+        Entry::Vacant(row) => {
+            assert!(adding, "removing an unindexed reserve");
+            row.insert(value.clone());
+        }
+        Entry::Occupied(mut row) => {
+            let next = if adding { row.get().add(value) } else { row.get().sub(value) };
+            if next.is_zero() {
+                row.remove();
+            } else {
+                row.insert(next);
+            }
+        }
+    }
+}
+
+impl Exposure {
+    fn update(&mut self, reserve: &Reserve, adding: bool) {
+        let owner = (reserve.origin.clone(), reserve.account.clone());
+        let wallets = self.0.entry(owner.clone()).or_default();
+        let asset = scoped_key(reserve.asset.id());
+        let amounts = wallets.entry(asset.clone()).or_default();
+        adjust(amounts, reserve.worst_debit.is_negative(), &reserve.worst_debit, adding);
+        if amounts.is_empty() {
+            wallets.remove(&asset);
+        }
+        if wallets.is_empty() {
+            self.0.remove(&owner);
+        }
+    }
+}
+
+// A missing listing or shard charges every shard. Exact encoding preserves
+// the same rational equality as the venue's exchange_index parameter.
+#[derive(Clone, Default)]
+struct Shards {
+    totals: BTreeMap<(Owner, Option<Vec<u8>>), Q>,
+    dependencies: BTreeMap<Vec<u8>, usize>,
+}
+
+impl Shards {
+    fn update(&mut self, reserve: &Reserve, shard: Option<Vec<u8>>, codes: Vec<Vec<u8>>, adding: bool) {
+        for code in codes {
+            if adding {
+                *self.dependencies.entry(code).or_default() += 1;
+            } else {
+                let count = self.dependencies.get_mut(&code).expect("indexed shard dependency");
+                *count -= 1;
+                if *count == 0 {
+                    self.dependencies.remove(&code);
+                }
+            }
+        }
+        let owner = (reserve.origin.clone(), reserve.account.clone());
+        adjust(&mut self.totals, (owner, shard), &reserve.worst_debit, adding);
+    }
+}
+
+fn shard_key(value: &Q) -> Vec<u8> {
+    use crate::encoding::Encoded;
+    let mut bytes = Vec::new();
+    value.encode(&mut bytes);
+    bytes
+}
+
+impl View {
+    fn reserve_shard(&self, reserve: &Reserve) -> (Option<Vec<u8>>, Vec<Vec<u8>>) {
+        let Some(listing) = &reserve.listing else { return (None, Vec::new()) };
+        let code = listing.id().code();
+        let Ok(name) = std::str::from_utf8(code) else { return (None, Vec::new()) };
+        let resolved = self.resolved_listing_by_code(&reserve.origin, name);
+        let Some(raw) = resolved else { return (None, vec![code.to_vec()]) };
+        let codes = self.agreement_lineage_keys(&raw.agreement).into_iter().map(|key| key.1).collect();
+        let shard = raw.scalar(b"exchange_index").map(shard_key);
+        (shard, codes)
+    }
+
+    pub(super) fn shard_held(&self, origin: &str, account: &str, shard: &Q) -> Q {
+        let totals = self.funding_index.shards.get_or_init(|| {
+            let mut rows = Shards::default();
+            for reserve in self.open_reserves.values().filter(|r| r.worst_debit.is_positive()) {
+                let (shard, codes) = self.reserve_shard(reserve);
+                rows.update(reserve, shard, codes, true);
+            }
+            rows
+        });
+        let owner = (origin.to_owned(), account.to_owned());
+        let known = totals.totals.get(&(owner.clone(), Some(shard_key(shard))));
+        let unknown = totals.totals.get(&(owner, None));
+        known.into_iter().chain(unknown).fold(Q::zero(), |sum, debit| sum.add(debit))
+    }
+
+    fn update_exposure(&mut self, reserve: &Reserve, adding: bool) {
+        if let Some(totals) = self.funding_index.exposure.get_mut() {
+            totals.update(reserve, adding);
+        }
+        if reserve.worst_debit.is_positive() && self.funding_index.shards.get().is_some() {
+            let (shard, codes) = self.reserve_shard(reserve);
+            let totals = self.funding_index.shards.get_mut().expect("initialized shard totals");
+            totals.update(reserve, shard, codes, adding);
+        }
+    }
+
+    pub(super) fn put_reserve(&mut self, key: ReserveKey, reserve: Reserve) {
+        self.update_exposure(&reserve, true);
+        if let Some(old) = self.open_reserves.insert(key, reserve) {
+            self.update_exposure(&old, false);
+        }
+    }
+
+    pub(super) fn remove_reserve(&mut self, key: &ReserveKey) -> Option<Reserve> {
+        self.reserve_notices.changed(key);
+        let removed = self.open_reserves.remove(key)?;
+        self.update_exposure(&removed, false);
+        Some(removed)
     }
 }

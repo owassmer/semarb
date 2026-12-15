@@ -322,6 +322,17 @@ pub struct Listing {
 }
 
 impl Listing {
+    fn scalar(&self, param_code: &[u8]) -> Option<&Q> {
+        for p in &self.params {
+            if p.quantity.id().code() == param_code {
+                if let ParamValue::Scalar { value } = &p.value {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
     /// Origin qualification is part of the agreement registry, not a
     /// search for a first listing with matching display text.
     pub fn belongs_to(&self, origin: &str) -> bool {
@@ -3479,7 +3490,7 @@ impl View {
                     && !self.committed_filled_loss.contains_key(&rkey)
                     && !self.released_zero_fill_reserves.contains_key(&rkey)
                 {
-                    self.open_reserves.insert(
+                    self.put_reserve(
                         rkey.clone(),
                         Reserve {
                             client_order_id: client_order_id.clone(),
@@ -5316,7 +5327,7 @@ impl View {
             } else if !due.is_zero() && (committed || due != reserve.worst_debit) {
                 self.committed_filled_loss.remove(&rkey);
                 reserve.worst_debit = due;
-                self.open_reserves.insert(rkey, reserve);
+                self.put_reserve(rkey, reserve);
                 self.note_capital_change(cut);
             }
         }
@@ -6560,23 +6571,7 @@ impl View {
         // Venue shard balances (e.g. Kalshi `balance_breakdown`) are gross of resting orders, so
         // every folded open reserve on this shard (or with an unresolvable shard, fail closed)
         // must be deducted alongside the candidate + pending overlay `needed`.
-        let held = self
-            .open_reserves
-            .values()
-            .filter(|r| r.origin == origin && r.account == account && r.worst_debit.is_positive())
-            .filter(|r| {
-                let Some(listing) = r.listing.as_ref() else {
-                    return true;
-                };
-                let Ok(code) = std::str::from_utf8(listing.id().code()) else {
-                    return true;
-                };
-                match self.listing_param_scalar(origin, code, b"exchange_index") {
-                    Some(other) => other == ex_q,
-                    None => true,
-                }
-            })
-            .fold(Q::zero(), |sum, r| sum.add(&r.worst_debit));
+        let held = self.shard_held(origin, account, &ex_q);
         !matches!(bal.compare(&held.add(needed)), Cmp::Less)
     }
 
@@ -6766,11 +6761,6 @@ impl View {
         }
     }
 
-    fn remove_reserve(&mut self, key: &ReserveKey) -> Option<Reserve> {
-        self.reserve_notices.changed(key);
-        self.open_reserves.remove(key)
-    }
-
     pub fn open_reserves(&self) -> &BTreeMap<ReserveKey, Reserve> {
         &self.open_reserves
     }
@@ -6894,14 +6884,7 @@ impl View {
         param_code: &[u8],
     ) -> Option<Q> {
         let resolved = self.resolved_listing_by_code(origin, ticker_or_code)?;
-        for p in &resolved.params {
-            if p.quantity.id().code() == param_code {
-                if let ParamValue::Scalar { value } = &p.value {
-                    return Some(value.clone());
-                }
-            }
-        }
-        None
+        resolved.scalar(param_code).cloned()
     }
 
     /// Look up an inherited symbolic quantity parameter (`fee_type`, `product_type`, etc.) from `View`.
@@ -8893,7 +8876,7 @@ mod tests {
         // Corrected evidence can reinstate a reservation before the next
         // admission. The final state decides and the watch must be renewed.
         let saved = view.view.remove_reserve(&key).expect("submitted reserve");
-        view.view.open_reserves.insert(key.clone(), saved);
+        view.view.put_reserve(key.clone(), saved);
         assert!(cursor.closed(&view.view, untouched()).is_empty());
         view.apply(
             11,
@@ -9738,6 +9721,25 @@ mod tests {
         );
         assert!(view.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(2)));
         assert!(!view.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(3)));
+        for (cut, outcome, available) in [
+            (24, DispatchOutcome::PreSendRefused, 4),
+            (25, DispatchOutcome::WireUncertain, 2),
+        ] {
+            view.apply(cut, stamp(cut), &Event::OrderDispatched {
+                origin: "kalshi".into(), account: "acct-a".into(),
+                client_order_id: "unknown-shard".into(), outcome,
+            });
+            let cold = {
+                use crate::encoding::{decode_all, Encoded};
+                let mut bytes = Vec::new();
+                view.view.encode(&mut bytes);
+                decode_all::<View>(&bytes).expect("restore shard exposure")
+            };
+            for ledger in [&view.view, &cold] {
+                assert!(ledger.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(available)));
+                assert!(!ledger.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(available + 1)));
+            }
+        }
     }
 
     #[test]

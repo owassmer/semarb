@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Ord, PartialOrd, Eq, PartialEq)]
 enum Input {
     Listing(Key),
+    ListingCode(Vec<u8>),
     Source(Key),
     Venue(String),
     Account(String, String),
@@ -94,14 +95,22 @@ impl Bindings {
         self.0.get_mut().expect("custody bindings").remove(&Input::Listing(key.clone()));
     }
 
+    pub(super) fn listing_changed(&mut self, key: &Key) {
+        let inputs = self.0.get_mut().expect("custody bindings");
+        if !inputs.is_empty() {
+            inputs.remove(&Input::Listing(key.clone()));
+            inputs.remove(&Input::ListingCode(key.1.clone()));
+        }
+    }
+
     pub(super) fn observe(&mut self, event: &Event) {
         let inputs = self.0.get_mut().expect("custody bindings");
         if inputs.is_empty() {
             return;
         }
         let changed = match event {
-            Event::ListingDeclared { listing, .. }
-            | Event::AgreementTerms { agreement: listing, .. }
+            Event::ListingDeclared { listing, .. } => return self.listing_changed(&scoped_key(listing.id())),
+            Event::AgreementTerms { agreement: listing, .. }
             | Event::LifecycleSignal { target: listing, .. }
             | Event::Determination { listing, .. }
             | Event::SettlementFinalized { listing } => Input::Listing(scoped_key(listing.id())),
@@ -176,6 +185,8 @@ impl View {
             deps.insert(Input::Tender(origin.to_owned(), id.to_owned()));
         }
         for listing in listings {
+            // Native code resolution selects the first matching registry.
+            deps.insert(Input::ListingCode(listing.id().code().to_vec()));
             for key in self.agreement_lineage_keys(listing) {
                 if let Some(raw) = self.listings.get(&key) {
                     deps.insert(Input::Source(scoped_key(&self.names.scoped(raw.constituting_source))));
