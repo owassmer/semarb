@@ -35,6 +35,14 @@ arrives after its book is lag, and terms that never resolve are a defect of the 
 owner. On tape 2002Z's first 1,048,575 receipts, before this rule, 414 of 606 draws were refused,
 among them 69 of Kalshi's 73.
 
+Each origin's standing books are put to a request's checks all at once on a count, at most 8 s of
+tape apart (`RECOUNT_NS`), and a stratum holds the books admitted at their origin's last count. A
+book drawn is put to them again, and one a request no longer labels is not issued and is counted
+(`dropped`). So a tick costs one check a draw, not one a standing book: checking every standing book
+at every tick of the 1 s clock took 47% of a pass on 2002Z, whose ~60,000 standing books are mostly
+Kalshi parlays and Polymarket intl markets no request labels. Every book of the frame still has its
+stated chance; a book declared since its origin's last count joins it at the next.
+
 - **One clock per horizon.** For a horizon `h`, ticks fall once in each interval of `h / k` of the
   monotonic receipt clock itself (the clock markout's delays use), at an offset inside the interval
   drawn from a digest of the tape, the run (named by its `Began` record's cut), the horizon and the

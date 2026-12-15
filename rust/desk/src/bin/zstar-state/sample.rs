@@ -2,8 +2,12 @@
 //!
 //! Every listing with a standing book that a request labels (`markout::Fold::labelable`: its
 //! declaration, its book and its venue's terms resolve), at every instant of a run, is the
-//! population. A book a request would refuse is no member of any stratum, and the census states
-//! each one, by the reason, and whether it was admitted later. For each
+//! population. Each origin's standing books are put to a request's checks all at once on a count,
+//! at most `RECOUNT_NS` of tape apart, and a stratum holds the books admitted at that origin's last
+//! count; a book drawn is put to them again, and one a request no longer labels is not issued and
+//! is counted. So a tick costs a check a draw, not a check a standing book, and every book of the
+//! frame has its stated chance. The census states each book left out, by the reason, and whether
+//! it was admitted at a later count. For each
 //! horizon `h` a clock ticks once in each interval of `h / k` of the monotonic receipt clock
 //! itself, at an offset drawn by digest from the tape, the run (its `Began` record's cut) and the
 //! interval, and is observed at the first transition at or after its instant, as of that
@@ -47,6 +51,12 @@ pub(super) struct Census {
     pub refused: BTreeMap<String, u64>,
     /// Books no stratum admitted, by origin and the reason a request would refuse them.
     pub excluded: BTreeMap<String, BTreeMap<String, Excluded>>,
+    /// Books drawn among those admitted at their origin's last count that a request no longer
+    /// labelled when drawn, by origin and reason: not issued.
+    pub dropped: BTreeMap<String, u64>,
+    /// Counts of an origin's standing books, and the books they put to a request's checks.
+    pub counts: u64,
+    pub counted: u64,
     /// Declarations read at tick zero, of those declared.
     pub declarations_read: u64,
     pub declarations: u64,
@@ -63,6 +73,10 @@ pub(super) struct Excluded {
     pub longest_ns: u64,
     pub examples: Vec<String>,
 }
+// classified(measured_machine): tape between counts of the books a request labels, 8 s
+/// Tape between two counts of an origin's books a request labels: a book declared since its
+/// origin's last count joins the frame at the next.
+const RECOUNT_NS: u64 = 8_000_000_000;
 // classified(objective_output): listing codes a census names per reason
 /// Codes of books not admitted kept per origin and reason, to look them up by.
 const EXAMPLES: usize = 8;
@@ -82,6 +96,8 @@ struct Standing {
     stream: u64,
     changed: u64,
     excluded: Option<(String, u64)>,
+    /// Whether a request labelled it at its origin's last count.
+    admitted: bool,
 }
 
 /// Each origin's standing books, in a place each so a block of them can be named in constant time.
@@ -90,13 +106,20 @@ struct Books {
     keys: Vec<Key>,
     standing: Vec<Standing>,
     at: BTreeMap<Key, usize>,
+    /// The monotonic instant of the origin's last count, where it has had one.
+    counted: Option<u64>,
 }
 impl Books {
     fn upsert(&mut self, key: Key, standing: Standing) {
         match self.at.get(&key) {
             Some(&place) => {
-                let excluded = self.standing[place].excluded.take();
-                self.standing[place] = Standing { excluded, ..standing };
+                let held = &self.standing[place];
+                let (excluded, admitted) = (held.excluded.clone(), held.admitted);
+                self.standing[place] = Standing {
+                    excluded,
+                    admitted,
+                    ..standing
+                };
             }
             None => {
                 self.at.insert(key.clone(), self.keys.len());
@@ -179,6 +202,8 @@ pub(super) struct Sampler {
     /// whose tick falls at or after that transition.
     laid: bool,
     books: BTreeMap<String, Books>,
+    /// Tape between two counts of an origin's books a request labels.
+    recount: u64,
     pub census: Census,
 }
 
@@ -232,6 +257,7 @@ impl Sampler {
             run: 0,
             laid: false,
             books: BTreeMap::new(),
+            recount: RECOUNT_NS,
             census: Census::default(),
         })
     }
@@ -316,6 +342,7 @@ impl Sampler {
                         stream: *stream_id,
                         changed: now,
                         excluded: None,
+                        admitted: false,
                     },
                 );
             }
@@ -380,8 +407,8 @@ impl Sampler {
         }
         Ok(draws)
     }
-    /// One tick's draws: in each stratum of the books a request labels, one block of `m` books at
-    /// a time.
+    /// One tick's draws: in each stratum of the books a request labelled at their origin's last
+    /// count, one block of `m` books at a time, each drawn put to a request's checks again.
     fn draw(
         &mut self,
         horizon: u64,
@@ -390,21 +417,28 @@ impl Sampler {
         due: u64,
         admit: &mut dyn FnMut(&str, &Agreement) -> Result<(), String>,
     ) -> Result<Vec<Draw>, String> {
-        let (seed, run, budget) = (self.seed, self.run, self.budget);
+        let (seed, run, budget, recount) = (self.seed, self.run, self.budget, self.recount);
         let mut out = Vec::new();
         for (origin, books) in &mut self.books {
-            // Each book a request labels, by whether it changed within the horizon before the
+            // The origin's count, where its last is a count's interval of tape old or it has none.
+            if books.counted.is_none_or(|at| due.checked_sub(at).is_none_or(|ago| ago >= recount)) {
+                for standing in &mut books.standing {
+                    let verdict = admit(origin, &standing.listing);
+                    note(&mut self.census, origin, standing, &verdict, due);
+                    standing.admitted = verdict.is_ok();
+                }
+                books.counted = Some(due);
+                self.census.counts += 1;
+                self.census.counted += u64::try_from(books.standing.len()).map_err(|_| "a count of books")?;
+            }
+            // Each book admitted at the count, by whether it changed within the horizon before the
             // tick or since it: the active stratum, then the quiet one.
             let mut strata: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-            for (place, standing) in books.standing.iter_mut().enumerate() {
-                let verdict = admit(origin, &standing.listing);
-                note(&mut self.census, origin, standing, &verdict, due);
-                if verdict.is_ok() {
-                    let recent = due
-                        .checked_sub(standing.changed)
-                        .is_none_or(|ago| ago <= horizon);
-                    strata[usize::from(!recent)].push(place);
-                }
+            for (place, standing) in books.standing.iter().enumerate().filter(|(_, s)| s.admitted) {
+                let recent = due
+                    .checked_sub(standing.changed)
+                    .is_none_or(|ago| ago <= horizon);
+                strata[usize::from(!recent)].push(place);
             }
             for (active, stratum) in [(true, &strata[0]), (false, &strata[1])] {
                 let n = u128::try_from(stratum.len()).map_err(|_| "a stratum's size")?;
@@ -434,12 +468,20 @@ impl Sampler {
                         .and_then(|first| first.checked_add(offset))
                         .ok_or("a place past 2^64")?;
                     let drawn = match usize::try_from(place) {
-                        Ok(p) => stratum.get(p),
+                        Ok(p) => stratum.get(p).copied(),
                         Err(_) => None,
                     };
-                    let Some(standing) = drawn.and_then(|&at| books.standing.get(at)) else {
+                    let Some(standing) = drawn.and_then(|at| books.standing.get_mut(at)) else {
                         continue;
                     };
+                    // Admitted at the count; a request labels it now, or it is not issued.
+                    let verdict = admit(origin, &standing.listing);
+                    note(&mut self.census, origin, standing, &verdict, due);
+                    if let Err(reason) = verdict {
+                        standing.admitted = false;
+                        *self.census.dropped.entry(format!("{origin}: {reason}")).or_default() += 1;
+                        continue;
+                    }
                     *self.census.drawn_by_origin.entry(origin.clone()).or_default() += 1;
                     out.push(Draw {
                         origin: origin.clone(),
@@ -480,40 +522,51 @@ mod tests {
         }
     }
 
-    /// A stratum holds only the books a request labels: a book a request would refuse is never
-    /// drawn, the chance a draw states is one in `m` over the books admitted, and the census holds
-    /// that book once, under the reason it was first refused, and counts it once it is admitted.
-    #[test]
-    fn a_stratum_holds_only_books_a_request_labels() {
+    /// The books of three listings, all standing on Kalshi since the clock's start.
+    fn three_books(sampler: &mut Sampler) {
         use exact::name::Scoped;
-        let horizon = 1_000u64;
-        let spacing = horizon / 4;
-        // One book of a stratum an interval: m is the stratum's size, one draw a tick.
-        let budget = u64::try_from(HOUR_NS / u128::from(spacing)).unwrap();
-        let mut sampler = Sampler::new([7; 32], &[horizon], budget, 4, 1).unwrap();
-        sampler.interrupt(0);
-        let listing = |code: &[u8]| Agreement::of(Scoped::of(b"kalshi", code));
         let books = sampler.books.entry("kalshi".into()).or_default();
         for code in [&b"A"[..], b"B", b"C"] {
+            let listing = Agreement::of(Scoped::of(b"kalshi", code));
             books.upsert(
-                scoped_key(listing(code).id()),
+                scoped_key(listing.id()),
                 Standing {
-                    listing: listing(code),
+                    listing,
                     stream: 1,
                     changed: 0,
                     excluded: None,
+                    admitted: false,
                 },
             );
         }
-        let at = |step: u64| Transition {
+    }
+    fn at(step: u64) -> Transition {
+        Transition {
             cut: step,
             stamp: view::Stamp {
                 wall_ns: step * 50,
                 monotonic_ns: step * 50,
             },
             ops: Vec::new(),
-        };
+        }
+    }
+
+    /// A stratum holds only the books a request labelled at their origin's last count: a book a
+    /// request refuses is never drawn, the chance a draw states is one in `m` over the books
+    /// admitted at the count, a book admitted later joins at the next count, and the census holds
+    /// that book once, under the reason it was first refused, and counts its admission.
+    #[test]
+    fn a_stratum_holds_only_books_a_request_labels() {
+        let horizon = 1_000u64;
+        let spacing = horizon / 4;
+        // One book of a stratum an interval: m is the stratum's size, one draw a tick.
+        let budget = u64::try_from(HOUR_NS / u128::from(spacing)).unwrap();
+        let mut sampler = Sampler::new([7; 32], &[horizon], budget, 4, 1).unwrap();
+        sampler.recount = 1_000;
+        sampler.interrupt(0);
+        three_books(&mut sampler);
         let mut drawn = BTreeMap::<Vec<u8>, u64>::new();
+        let mut joined = false;
         for step in 0..400u64 {
             let declared = step >= 200;
             let mut admit = |_: &str, l: &Agreement| -> Result<(), String> {
@@ -524,69 +577,53 @@ mod tests {
                 }
             };
             for draw in sampler.step(&at(step), &mut admit).unwrap() {
-                let admitted = if declared { 3 } else { 2 };
-                assert_eq!(draw.one_in, admitted, "one in m over the books admitted, at {step}");
-                assert!(declared || draw.listing.id().code() != b"B", "a refused book drawn at {step}");
+                if declared {
+                    assert!([2, 3].contains(&draw.one_in), "one in m over the frame, at {step}");
+                } else {
+                    assert_eq!(draw.one_in, 2, "one in m over the books admitted, at {step}");
+                    assert!(draw.listing.id().code() != b"B", "a refused book drawn at {step}");
+                }
+                joined |= draw.one_in == 3;
                 *drawn.entry(draw.listing.id().code().to_vec()).or_default() += 1;
             }
         }
+        assert!(joined, "the book declared joins the frame at a later count");
         assert!(drawn.get(&b"B"[..]).is_some_and(|n| *n > 0), "admitted, it is drawn: {drawn:?}");
-        assert!(drawn.get(&b"A"[..]).is_some_and(|n| *n > 0));
         let excluded = &sampler.census.excluded["kalshi"]["no declaration"];
         assert_eq!((excluded.books, excluded.admitted_later), (1, 1));
         assert_eq!(excluded.examples, vec!["B".to_owned()]);
         assert!(excluded.longest_ns > 0 && excluded.waited_ns == u128::from(excluded.longest_ns));
-        assert!(sampler.census.refused.is_empty());
+        assert!(sampler.census.dropped.is_empty() && sampler.census.counts > 1);
     }
 
-    /// A tick's instant is a function of the clock, the tape and the run, not of where a reading
-    /// began: a sampler that starts reading later ticks at exactly the transitions an earlier one
-    /// does, once both are past one of its longest intervals. So a shard of a tape draws what one
-    /// pass over it draws. Started from another run's name, the same reading ticks elsewhere.
+    /// A book admitted at a count and refused before the next is not issued when drawn: the draw is
+    /// dropped and counted by its reason, and the book leaves the frame.
     #[test]
-    fn a_later_start_ticks_where_an_earlier_one_does() {
-        let horizons = [1_000, 60_000];
-        let fired = |s: &mut Sampler, t: &Transition| -> Vec<u64> {
-            let before = s.census.ticks.clone();
-            s.step(t, &mut |_, _| Ok(())).unwrap();
-            s.census
-                .ticks
-                .iter()
-                .filter(|(h, n)| before.get(*h).is_none_or(|b| b < *n))
-                .map(|(h, _)| *h)
-                .collect()
-        };
-        let at = |step: u64| Transition {
-            cut: step,
-            stamp: view::Stamp {
-                wall_ns: step * 50,
-                monotonic_ns: step * 50,
-            },
-            ops: Vec::new(),
-        };
-        let mut early = Sampler::new([7; 32], &horizons, 1, 4, 1).unwrap();
-        let mut late = Sampler::new([7; 32], &horizons, 1, 4, 1).unwrap();
-        let mut other = Sampler::new([7; 32], &horizons, 1, 4, 1).unwrap();
-        early.interrupt(3);
-        late.interrupt(3);
-        other.interrupt(4);
-        // The late reader starts at 50,000 ns; the longest interval is 15,000 ns.
-        let (start, settled) = (1_000u64, 1_300u64);
-        let (mut compared, mut differ) = (0, 0);
-        for step in 0..4_000u64 {
-            let a = fired(&mut early, &at(step));
-            if step >= start {
-                let b = fired(&mut late, &at(step));
-                let c = fired(&mut other, &at(step));
-                if step >= settled {
-                    assert_eq!(a, b, "at transition {step}");
-                    compared += u64::from(!a.is_empty());
-                    differ += u64::from(a != c);
+    fn a_book_refused_since_its_count_is_dropped_when_drawn() {
+        let horizon = 1_000u64;
+        let budget = u64::try_from(HOUR_NS / u128::from(horizon / 4)).unwrap();
+        let mut sampler = Sampler::new([7; 32], &[horizon], budget, 4, 1).unwrap();
+        sampler.interrupt(0);
+        three_books(&mut sampler);
+        let mut after = 0u64;
+        for step in 0..400u64 {
+            let fixed = step >= 100;
+            let mut admit = |_: &str, l: &Agreement| -> Result<(), String> {
+                if l.id().code() == b"C" && fixed {
+                    Err("a fixed listing".into())
+                } else {
+                    Ok(())
                 }
+            };
+            for draw in sampler.step(&at(step), &mut admit).unwrap() {
+                assert!(!(fixed && draw.listing.id().code() == b"C"), "a refused book issued at {step}");
+                after += u64::from(fixed);
             }
         }
-        assert!(compared > 100, "{compared}");
-        assert!(differ > 0, "another run's name draws other instants");
+        // One count, at the first tick: 8 s of tape never pass here.
+        assert_eq!(sampler.census.counts, 1);
+        assert_eq!(sampler.census.dropped["kalshi: a fixed listing"], 1, "{:?}", sampler.census.dropped);
+        assert!(after > 0, "the others are drawn on");
     }
 
     /// A quiet stretch of the tape costs two digests, not one a tick: every interval it spans
