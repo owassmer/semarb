@@ -8,6 +8,7 @@ use exact::{
 use std::collections::BTreeMap;
 use view::{GuardSource, Key, QuoteGuard};
 
+#[derive(Clone)]
 pub struct ConditionalLaw {
     pub claims: Vec<(String, Key)>,
     pub guards: Vec<QuoteGuard>,
@@ -16,6 +17,7 @@ pub struct ConditionalLaw {
 }
 
 pub struct Forecast {
+    pub delta: super::ForecastDelta,
     pub credal: CredalSet,
     pub conditional: Vec<ConditionalLaw>,
     pub refusals: BTreeMap<String, u64>,
@@ -26,6 +28,7 @@ pub struct Forecast {
 
 pub type Fixings = BTreeMap<(String, Key), Vec<FixingRegion>>;
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct FixingRegion {
     /// A branch of a disjunction. Select one branch per act, never require all at once.
     pub guard: QuoteGuard,

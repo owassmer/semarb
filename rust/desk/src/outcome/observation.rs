@@ -56,6 +56,7 @@ use std::collections::BTreeMap;
 use view::encoding::Encoded;
 use view::{scoped_key, terms::Fixing, Event, Key};
 
+mod delta;
 mod drivers;
 mod graph;
 mod overlay;
@@ -63,6 +64,7 @@ mod plans;
 mod pricing;
 mod regions;
 mod statistic;
+pub use delta::{ForecastDelta, ForecastOutput};
 pub use regions::{ConditionalLaw, FixingRegion, Fixings, Forecast, CELL_PLACES};
 
 /// A published series: its publisher, by its key in the registry of publishers, and the
@@ -1312,6 +1314,7 @@ fn statistic(label: &str) -> Option<Statistic> {
 /// The observation head.
 #[derive(Clone)]
 pub struct Head {
+    outputs: delta::Publisher,
     plans: plans::Plans,
     partitions: super::upstream::Partitions,
     public: drivers::Public,
@@ -1335,6 +1338,7 @@ impl Head {
     /// half for publication forecasts and half for adaptive relationship discovery.
     pub fn new(risk: &Q) -> Self {
         Self {
+            outputs: delta::Publisher::default(),
             plans: plans::Plans::default(),
             partitions: super::upstream::Partitions::default(),
             public: drivers::Public::new(q_f64(risk) / 2.0),
@@ -1552,6 +1556,7 @@ impl Head {
     /// Snapshot of recorded paths and calibration state for passing off the tally thread.
     pub fn snapshot(&self) -> Self {
         Self {
+            outputs: self.outputs.clone(),
             plans: self.plans.clone(),
             partitions: self.partitions.clone(),
             public: self.public.clone(),
@@ -1663,7 +1668,7 @@ impl Head {
         // The shared graph owns the actual trial history. Keep query-local
         // stratum ordinals out of the writer so the frozen head can be borrowed.
         let mut strata = self.strata.clone();
-        let plans::Snapshot { active, projection, mut refusals } = self.plans.resolve(lowered, scoped, &view.market, changes)?;
+        let plans::Snapshot { active, projection, mut refusals } = self.plans.resolve(lowered, scoped, &view.market, changes.as_ref())?;
         let mut fixings = Fixings::new();
         let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
             .map_err(|_| "observation: decision time out of range")?;
@@ -1796,7 +1801,11 @@ impl Head {
             &mut conditional,
             refuse,
         );
+        let delta = self.outputs.publish(
+            changes.as_ref(), &laws, &conditional, &dependencies, &fixings,
+        )?;
         Ok(Forecast {
+            delta,
             conditional,
             credal: CredalSet { laws },
             refusals,

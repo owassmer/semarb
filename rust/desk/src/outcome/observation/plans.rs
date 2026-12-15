@@ -73,7 +73,7 @@ pub(super) struct Changes<'a> {
 }
 
 impl Changes<'_> {
-    fn follows(&self, previous: Revision) -> bool {
+    pub(super) fn follows(&self, previous: Revision) -> bool {
         (self.current.menu == previous.menu && self.current.cut == previous.cut
             || self.parent_cut == Some(previous.cut)
                 && previous.menu.checked_add(1) == Some(self.current.menu))
@@ -160,7 +160,7 @@ impl Plans {
         lowered: &LoweredJointRelation,
         scoped: &Scoped,
         market: &view::Market,
-        changes: Option<Changes<'_>>,
+        changes: Option<&Changes<'_>>,
     ) -> Result<Snapshot, String> {
         let inputs = scoped
             .menus
@@ -190,7 +190,7 @@ impl Plans {
         market: &view::Market,
         lowered: &[super::LoweredClaim],
         inputs: impl IntoIterator<Item = Result<Input<'a>, Refusal>>,
-        changes: Option<Changes<'_>>,
+        changes: Option<&Changes<'_>>,
     ) -> Result<Snapshot, String> {
         let mut state = self.0.lock().map_err(|_| "observation plans interrupted")?;
         let mut dirty = BTreeSet::new();
@@ -206,7 +206,7 @@ impl Plans {
                     dirty.extend(delta.names.iter().cloned());
                 }
                 if old.semantics != delta.current.semantics {
-                    listings = delta.listings;
+                    listings.clone_from(&delta.listings);
                 }
                 for name in &dirty {
                     state.remove(name);
