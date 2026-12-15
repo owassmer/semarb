@@ -2059,26 +2059,91 @@ fn nextest_config_file(paths: &Paths, scratch: &Path) -> Result<PathBuf, String>
     Ok(merged)
 }
 
-/// The gate's test lane, in the release target the shipping binaries come from:
+/// How the gate compiles what it tests.
+///
+/// A release gate (the default) builds in the release target the shipping binaries come from,
+/// with no incremental state, so the binaries it publishes are the ones its tests ran.
+///
+/// A land gate (the runner sets `SEMARB_XTASK_GATE_LAND=1`) checks a change before it lands and
+/// publishes nothing, so it compiles incrementally, in 256 codegen units per crate: rustc reuses
+/// every unit whose inputs the change left alone. LLVM codegen was 80-90% of each workspace
+/// crate's compile on the 8-vCPU gate-1 (eee0d0d6: codec 10.6 s front-end, 35.7 s codegen;
+/// capture 6.4 s and 52.9 s), and without incremental state every gate generated it again for
+/// the changed crate and every crate after it. The settings are the release profile's in every
+/// other respect (opt-level, overflow checks, no debug assertions), so a test sees the code the
+/// release compiles, and clippy's release lints read the same `cfg`. The binaries that ship get
+/// their own release gate before a release is staged (`deploy/release.py stage`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GateBuild {
+    Release,
+    Land,
+}
+
+impl GateBuild {
+    fn from_env() -> Self {
+        match env::var("SEMARB_XTASK_GATE_LAND").as_deref() {
+            Ok("1") => Self::Land,
+            Ok(_) | Err(_) => Self::Release,
+        }
+    }
+
+    /// The compile settings of one cargo command of the test lane or the clippy lane. They are
+    /// set on the command, never on the gate's process, so the formal lane's read of the release
+    /// profile and the checks lane's cached builds see the profile as the repository states it.
+    fn apply(self, cmd: &mut Command) {
+        match self {
+            Self::Release => {
+                cmd.env("CARGO_INCREMENTAL", "0");
+            }
+            Self::Land => {
+                cmd.env("CARGO_INCREMENTAL", "1")
+                    .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "256");
+            }
+        }
+    }
+}
+
+/// The gate's test lane:
 /// 1. One build (`nextest list`, which builds what `nextest run` runs): every test binary and
 ///    every unit of the shipping binaries, scheduled by cargo across a slot per CPU. `--lib --bins
 ///    --tests` leaves out the examples, whose release codegen was 279.9 of 1,672.7 CPU-s of
 ///    255dad8b's test build: they are research programs nothing ships, clippy's `--all-targets`
 ///    type-checks and lints every one of them, an example with tests of its own declares
 ///    `test = true` and is built and run by `--tests`, and a build job builds any one in full.
-/// 2. The shipping binaries: all of their units are built by then, so this hashes them.
+/// 2. A release gate's shipping binaries: all of their units are built by then, so this hashes
+///    them. A land gate builds none (see [`GateBuild`]).
 /// 3. The tests (`nextest run` on the binaries the build listed, so it calls no cargo) and the
-///    doctests (`cargo test --doc`, which takes cargo's target lock) side by side.
+///    doctests (`cargo test --doc`, which takes cargo's target lock) side by side. The doctests
+///    compile with the test build's settings, so they link the libraries it built.
 fn run_test_lane(
     paths: &Paths,
     scratch: &Path,
     accel: &CiAccel,
     cores: usize,
     skip_repro_build: bool,
+    gate_build: GateBuild,
 ) -> Result<TestLaneOut, String> {
     let t0 = Instant::now();
     let build_jobs = cores.max(4).to_string();
-    let test_threads = if cores > 4 { cores - 4 } else { 4 }.to_string();
+    // A land gate's clippy is incremental and its shipping build is gone, so less of the machine
+    // is taken by the other lanes when the tests run.
+    let test_threads = match gate_build {
+        GateBuild::Release => {
+            if cores > 4 {
+                cores - 4
+            } else {
+                4
+            }
+        }
+        GateBuild::Land => {
+            if cores > 6 {
+                cores - 2
+            } else {
+                4
+            }
+        }
+    }
+    .to_string();
     let nextest_config = nextest_config_file(paths, scratch)?;
     let binaries_metadata = scratch.join("nextest-binaries.json");
     let cargo_metadata = scratch.join("nextest-cargo-metadata.json");
@@ -2087,8 +2152,9 @@ fn run_test_lane(
     build
         .current_dir(&paths.rust_dir)
         .env("PATH", &paths.path_env)
-        .env("CARGO_INCREMENTAL", "0")
-        .env("CARGO_BUILD_JOBS", &build_jobs)
+        .env("CARGO_BUILD_JOBS", &build_jobs);
+    gate_build.apply(&mut build);
+    build
         .args([
             "nextest",
             "list",
@@ -2132,7 +2198,7 @@ fn run_test_lane(
     let build_ms = t0.elapsed().as_millis();
 
     let t_bins = Instant::now();
-    let release_binaries = if skip_repro_build {
+    let release_binaries = if skip_repro_build || gate_build == GateBuild::Land {
         Value::Null
     } else {
         build_release_binaries(paths, accel, &build_jobs)?
@@ -2172,8 +2238,9 @@ fn run_test_lane(
             doctests
                 .current_dir(&paths.rust_dir)
                 .env("PATH", &paths.path_env)
-                .env("CARGO_INCREMENTAL", "0")
-                .env("CARGO_BUILD_JOBS", &build_jobs)
+                .env("CARGO_BUILD_JOBS", &build_jobs);
+            gate_build.apply(&mut doctests);
+            doctests
                 .args([
                     "test",
                     "--doc",
@@ -2233,6 +2300,7 @@ fn cmd_gate_inner(
 ) -> Result<(), String> {
     let t_total = Instant::now();
     let accel = CiAccel::detect(paths);
+    let gate_build = GateBuild::from_env();
     let rustc_v = run_checked(
         Command::new("rustc")
             .env("PATH", &paths.path_env)
@@ -2275,9 +2343,10 @@ fn cmd_gate_inner(
             clippy
                 .current_dir(&paths.rust_dir)
                 .env("PATH", &paths.path_env)
-                .env("CARGO_INCREMENTAL", "0")
                 .env("CARGO_BUILD_JOBS", &clippy_jobs)
-                .env("CARGO_TARGET_DIR", &clippy_target)
+                .env("CARGO_TARGET_DIR", &clippy_target);
+            gate_build.apply(&mut clippy);
+            clippy
                 .args([
                     "clippy",
                     "--workspace",
@@ -2295,7 +2364,7 @@ fn cmd_gate_inner(
         });
 
         let h_tests =
-            scope.spawn(|| run_test_lane(paths, scratch, &accel, cores, skip_repro_build));
+            scope.spawn(|| run_test_lane(paths, scratch, &accel, cores, skip_repro_build, gate_build));
 
         let h_checks = scope.spawn(move || -> Result<ChecksLaneOut, String> {
             let t0 = Instant::now();
@@ -2467,6 +2536,10 @@ fn cmd_gate_inner(
         "lean_toolchain": lean_toolchain.trim(),
         "release_profile": checks.release_profile,
         "ci_acceleration": accel.summary_json(),
+        "gate_build": match gate_build {
+            GateBuild::Release => "release: the shipping binaries' target, non-incremental",
+            GateBuild::Land => "land: incremental, 256 codegen units, no shipping binaries",
+        },
         "roadmap_lock": checks.roadmap_lock,
         "ast_audit": checks.ast_audit,
         "test_modules": checks.test_modules,

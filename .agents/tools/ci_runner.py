@@ -50,6 +50,15 @@ QUEUE_COMMITTER = {"GIT_COMMITTER_NAME": "SemArb merge queue", "GIT_COMMITTER_EM
 # Per-commit verdict modes. A branch job in one of these modes whose content is already in
 # integration is dropped; release-gate and build-bin jobs name an exact commit's artifacts and stay.
 PER_COMMIT_MODES = ("fast", "release")
+# The gate a land job's candidates take: every check of the release gate, compiled incrementally
+# and publishing no binaries (rust/xtask/src/main.rs, GateBuild). The release gate keeps the
+# shipping binaries' target and publishes what it tested; a release is staged from one.
+LAND_GATE_MODE = "land-gate"
+# Each gate's targets, so neither gate's compile settings ever meet the other's units.
+GATE_TARGETS = {
+    "release-gate": ("ci-release", "ci-clippy"),
+    LAND_GATE_MODE: ("ci-land", "ci-clippy-land"),
+}
 LOGS_ROOT = Path(os.environ.get("SEMARB_CI_LOGS", "/work/data/ci"))
 FAST_ROOT = Path(os.environ.get("SEMARB_CI_FAST", "/fast"))
 FAST_WORK_DIR = FAST_ROOT / "ci-work"
@@ -153,6 +162,26 @@ def base_rustflags(work_dir: Path, path_env: str) -> tuple[str, str]:
     if linker_flag:
         flags.append(linker_flag)
     return linker_name, " ".join(flags)
+
+
+def seeded_target(name: str, seed: str) -> Path:
+    """The target directory `name` under /fast, made on first use as a copy of `seed`'s.
+
+    Third-party crates build once per target and never incrementally, so a new gate target that
+    starts as a copy of the release target reuses every dependency the release target compiled
+    and builds only the workspace's own crates under its settings. The copy keeps mtimes (cp -a),
+    and is staged beside the target and renamed into place, so a copy a stop cut short is never
+    taken for a target."""
+    target = FAST_ROOT / name
+    source = FAST_ROOT / seed
+    if target.is_dir() or not source.is_dir() or name == seed:
+        return target
+    staged = FAST_ROOT / f".{name}.seeding"
+    if staged.exists():
+        shutil.rmtree(staged)
+    subprocess.run(["cp", "-a", str(source), str(staged)], check=True)
+    os.replace(staged, target)
+    return target
 
 
 def base_env(
@@ -513,7 +542,7 @@ def nextest_config_args(work_dir: Path, tmp_dir: Path) -> list[str]:
 
 # Every Cargo target the runner's jobs build in. The pre-warm's own (/fast/ci-prewarm) is repaired
 # by the pre-warm, under its lock.
-CI_TARGET_DIRS = ("ci-release", "ci-release-test", "ci-test", "ci-clippy", "ci-formal")
+CI_TARGET_DIRS = ("ci-release", "ci-release-test", "ci-test", "ci-clippy", "ci-formal", "ci-land", "ci-clippy-land")
 # Directories of a Cargo target that hold no unit fingerprints, so the scan never walks them.
 _NOT_UNITS = {"out", "deps", "incremental", "examples", ".fingerprint", "cargo-timings", "doc", "tmp", "lib", "package"}
 
@@ -1013,10 +1042,13 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
     stop = LaneStop(enabled=not bool(job.get("all_lanes", False)))
 
     try:
-        if mode == "release-gate":
-            rel_target = FAST_ROOT / "ci-release"
+        if mode in GATE_TARGETS:
+            target_name, clippy_name = GATE_TARGETS[mode]
+            rel_target = seeded_target(target_name, "ci-release")
             env = base_env(WORK_DIR, rel_target, tmp_dir, rustflags, incremental=False)
-            env["SEMARB_XTASK_CLIPPY_DIR"] = str(FAST_ROOT / "ci-clippy")
+            env["SEMARB_XTASK_CLIPPY_DIR"] = str(seeded_target(clippy_name, "ci-clippy"))
+            if mode == LAND_GATE_MODE:
+                env["SEMARB_XTASK_GATE_LAND"] = "1"
             # xtask gate manages its own parallel Rust/formal/Lean lanes; overlap Python concurrently.
             # Its tests and its shipping binaries build in this one target, tests first.
             clear_timing_reports(rel_target)
@@ -1052,7 +1084,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     log_dir,
                     started_utc,
                 )
-                if exit_code == 0
+                if exit_code == 0 and mode == "release-gate"
                 else {}
             )
             verdict = {
@@ -1748,7 +1780,7 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
         # Positions whose changes rode in with the one before share its commit and its gate.
         commit = chain[k - 1][1]
         if commit not in gated:
-            gated[commit] = run_ci_job({"sha": commit, "mode": "release-gate", "merge": False, "all_lanes": all_lanes})
+            gated[commit] = run_ci_job({"sha": commit, "mode": LAND_GATE_MODE, "merge": False, "all_lanes": all_lanes})
         gates[k] = gated[commit]
         green_here = gates[k].get("exit_code") == 0
         # A green prefix lands at once, not after the bisection ends: every later candidate of
@@ -1800,7 +1832,7 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
                     "replayed": replayed,
                     "landed_as": chain[green - 1][1],
                     "integration": integ,
-                    "gate_verdict": str(VERDICTS_DIR / "release-gate" / f"{chain[green - 1][1]}.json"),
+                    "gate_verdict": str(VERDICTS_DIR / LAND_GATE_MODE / f"{chain[green - 1][1]}.json"),
                 },
             )
         elif position == red:
@@ -1816,7 +1848,7 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
                     "candidate": candidate,
                     "replayed": replayed,
                     "reason": f"the release gate is red with this change and green on {before}",
-                    "gate_verdict": str(VERDICTS_DIR / "release-gate" / f"{candidate}.json"),
+                    "gate_verdict": str(VERDICTS_DIR / LAND_GATE_MODE / f"{candidate}.json"),
                 },
             )
         else:
@@ -1877,7 +1909,7 @@ def dropped_record_path(mode_key: str, sha: str) -> Path:
 
 def integration_verdicts(tip: str) -> dict[str, str]:
     found: dict[str, str] = {}
-    for mode in (*PER_COMMIT_MODES, "release-gate"):
+    for mode in (*PER_COMMIT_MODES, "release-gate", LAND_GATE_MODE):
         path = VERDICTS_DIR / mode / f"{tip}.json"
         if path.is_file():
             try:
@@ -2045,12 +2077,17 @@ def queue_rank(data: dict[str, Any]) -> tuple[int, int]:
     `--next` is the release lane: a change the live desk is waiting for, which the integrator
     sends to gate alone and ahead of everything queued (twice on 14 Dec a release stack waited
     behind ordinary batches until the queue was held by hand: avior's at 17:27Z, liesma's at
-    18:41Z, room #2755). It waits only for the job already running. A build is about a minute of compile that moves no ref, and a
+    18:41Z, room #2755). It waits for the job already running, which for a red batch is every gate
+    of its bisection (15 Dec 01:38-02:07Z, one bisection held gloas's refusal fix half an hour). A
+    build is about a minute of compile that moves no ref, and a
     read of a real tape waits on its binary; ranked behind lands, three builds waited 75-85 minutes
     on 14 Dec while every new land entered ahead of them (room #2622)."""
     if is_next_land(data):
         return (-2, 0)
-    if data.get("mode") == "build-bin":
+    # A release gate without `--merge` is asked for by `release.py stage`, for the commit a
+    # release is staged from, and the builds of its binaries follow it at the same rank. A merge
+    # queue candidate's release gate (`--release-gate --merge`) keeps its priority.
+    if data.get("mode") == "build-bin" or (data.get("mode") == "release-gate" and not data.get("merge")):
         return (-1, 0)
     return (int(data.get("priority", 1)), 1)
 

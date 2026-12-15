@@ -849,16 +849,16 @@ def test_replay_onto_tip_names_the_commit_and_files_that_conflict(tmp_path: Path
 
 
 def _fake_gate(runner, mirror: Path, gates: list, *, red_if_tree_has: str = "", on_gate=None):
-    """A release gate that is red exactly when the commit's tree holds `red_if_tree_has`."""
+    """A land gate that is red exactly when the commit's tree holds `red_if_tree_has`."""
 
     def fake_run_ci_job(job):
-        assert job["mode"] == "release-gate" and job["merge"] is False
+        assert job["mode"] == "land-gate" and job["merge"] is False
         gates.append(job["sha"])
         if on_gate is not None:
             on_gate()
         names = _git(mirror, "ls-tree", "--name-only", job["sha"]).split()
         red = bool(red_if_tree_has) and red_if_tree_has in names
-        return {"sha": job["sha"], "mode": "release-gate", "status": "FAIL" if red else "PASS", "exit_code": 1 if red else 0, "lanes": {}}
+        return {"sha": job["sha"], "mode": "land-gate", "status": "FAIL" if red else "PASS", "exit_code": 1 if red else 0, "lanes": {}}
 
     return fake_run_ci_job
 
@@ -1411,3 +1411,104 @@ def test_every_verdict_names_the_quarantine_the_tree_states() -> None:
     # No test is quarantined: the two lesson tests left it with their fix (4d8bd373).
     assert stated == ""
     assert runner.quarantine(ROOT / "absent") == ""
+
+
+def _gate_world(tmp_path: Path, monkeypatch):
+    """run_ci_job's gate body with its outside steps stubbed: the checkout, the cargo and Python
+    lanes, the timing reports. What it hands each step and what it writes are its own."""
+    runner = _load("ci_runner")
+    fast = tmp_path / "fast"
+    (fast / "ci-release" / "release" / "deps").mkdir(parents=True)
+    (fast / "ci-release" / "release" / "deps" / "libdep.rlib").write_text("dep\n", encoding="utf-8")
+    (fast / "ci-clippy").mkdir()
+    for name, value in {
+        "FAST_ROOT": fast,
+        "VERDICTS_DIR": tmp_path / "verdicts",
+        "LOGS_ROOT": tmp_path / "logs",
+        "SHM_ROOT": tmp_path / "shm",
+        "TEST_PRIORITIES": tmp_path / "priorities.toml",
+    }.items():
+        monkeypatch.setattr(runner, name, value)
+    monkeypatch.setattr(runner, "checkout_commit", lambda sha, log_dir: {"ok": True, "elapsed_ms": 1})
+    monkeypatch.setattr(runner, "base_rustflags", lambda work_dir, path_env: ("mold", ""))
+    monkeypatch.setattr(runner, "repair_torn_units", lambda dirs: [])
+    steps: list[dict] = []
+
+    def fake_step(argv, *, cwd, env, log_path, stop):
+        steps.append({"argv": argv, "env": dict(env)})
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("", encoding="utf-8")
+        return {"cmd": argv, "exit_code": 0, "elapsed_ms": 1}
+
+    monkeypatch.setattr(runner, "run_step", fake_step)
+    monkeypatch.setattr(runner, "run_python_suite", lambda *a, **k: {"exit_code": 0, "elapsed_ms": 1})
+    monkeypatch.setattr(runner, "cargo_build_timings", lambda *a, **k: {})
+    monkeypatch.setattr(runner, "workspace_bin_names", lambda work_dir, env: ["desk"])
+    published: list[str] = []
+    monkeypatch.setattr(runner, "publish_release_gate_binaries", lambda sha, *a, **k: published.append(sha) or {"desk": {}})
+    return runner, fast, steps, published
+
+
+def test_a_land_gate_compiles_incrementally_in_its_own_targets_and_publishes_nothing(tmp_path: Path, monkeypatch) -> None:
+    runner, fast, steps, published = _gate_world(tmp_path, monkeypatch)
+    sha = "a" * 40
+    verdict = runner.run_ci_job({"sha": sha, "mode": runner.LAND_GATE_MODE})
+    assert verdict["status"] == "PASS" and verdict["mode"] == "land-gate"
+    env = steps[0]["env"]
+    assert env["SEMARB_XTASK_GATE_LAND"] == "1"
+    assert env["CARGO_TARGET_DIR"] == str(fast / "ci-land")
+    assert env["SEMARB_XTASK_CLIPPY_DIR"] == str(fast / "ci-clippy-land")
+    # The land target starts as the release target's copy: its dependencies are built already.
+    assert (fast / "ci-land" / "release" / "deps" / "libdep.rlib").read_text(encoding="utf-8") == "dep\n"
+    assert (fast / "ci-clippy-land").is_dir()
+    # No binary is published from it, and its verdict is not a release gate's.
+    assert published == [] and verdict["published_bins"] == {}
+    assert (tmp_path / "verdicts" / "land-gate" / f"{sha}.json").is_file()
+    assert not (tmp_path / "verdicts" / "release-gate" / f"{sha}.json").exists()
+
+
+def test_a_release_gate_keeps_the_shipping_target_and_publishes_what_it_tested(tmp_path: Path, monkeypatch) -> None:
+    runner, fast, steps, published = _gate_world(tmp_path, monkeypatch)
+    sha = "b" * 40
+    verdict = runner.run_ci_job({"sha": sha, "mode": "release-gate"})
+    assert verdict["status"] == "PASS"
+    env = steps[0]["env"]
+    assert "SEMARB_XTASK_GATE_LAND" not in env
+    assert env["CARGO_TARGET_DIR"] == str(fast / "ci-release")
+    assert env["SEMARB_XTASK_CLIPPY_DIR"] == str(fast / "ci-clippy")
+    assert env["CARGO_INCREMENTAL"] == "0"
+    assert published == [sha]
+    assert (tmp_path / "verdicts" / "release-gate" / f"{sha}.json").is_file()
+    # A release gate never makes the land targets.
+    assert not (fast / "ci-land").exists()
+
+
+def test_a_seeded_target_is_copied_once_and_never_half(tmp_path: Path, monkeypatch) -> None:
+    runner = _load("ci_runner")
+    monkeypatch.setattr(runner, "FAST_ROOT", tmp_path)
+    (tmp_path / "seed" / "deps").mkdir(parents=True)
+    (tmp_path / "seed" / "deps" / "a").write_text("1", encoding="utf-8")
+    # A copy a stop cut short is staged beside the target, never in its place.
+    (tmp_path / ".made.seeding").mkdir()
+    (tmp_path / ".made.seeding" / "partial").write_text("x", encoding="utf-8")
+    made = runner.seeded_target("made", "seed")
+    assert (made / "deps" / "a").read_text(encoding="utf-8") == "1"
+    assert not (made / "partial").exists() and not (tmp_path / ".made.seeding").exists()
+    # Once made, the target is its own: the seed's later contents never reach it.
+    (tmp_path / "seed" / "deps" / "b").write_text("2", encoding="utf-8")
+    runner.seeded_target("made", "seed")
+    assert not (made / "deps" / "b").exists()
+    # With no seed there is nothing to copy, and the target is made by its first build.
+    assert runner.seeded_target("other", "absent") == tmp_path / "other"
+    assert not (tmp_path / "other").exists()
+
+
+def test_a_release_gate_staging_asks_for_ranks_ahead_of_lands_and_a_merge_candidate_does_not() -> None:
+    runner = _load("ci_runner")
+    land = {"mode": "land", "priority": 0}
+    staging = {"mode": "release-gate", "priority": 0}
+    candidate = {"mode": "release-gate", "merge": True, "priority": 0}
+    next_land = {"mode": "land", "priority": 0, "next": True}
+    assert runner.queue_rank(next_land) < runner.queue_rank(staging) < runner.queue_rank(land)
+    assert runner.queue_rank(staging) == runner.queue_rank({"mode": "build-bin", "priority": 1})
+    assert runner.queue_rank(candidate) == runner.queue_rank(land)

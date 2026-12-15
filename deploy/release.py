@@ -607,6 +607,13 @@ print(json.dumps({'retired': unit, 'state': state, 'capture': sh('systemctl', 'i
 
 def stage(host, sha: str) -> dict:
     verdict = json.loads(ci('--release-gate', '--status', sha, '--json'))
+    if verdict.get('state') != 'done':
+        # A commit lands on a land gate, which compiles incrementally and publishes no binaries.
+        # The release gate builds the shipping binaries in their own target, tests those binaries
+        # and publishes them; the runner takes it ahead of queued lands. This waits for it.
+        run([sys.executable, str(REPO / '.agents' / 'tools' / 'ci.py'), sha, '--release-gate'],
+            check=False)
+        verdict = json.loads(ci('--release-gate', '--status', sha, '--json'))
     if verdict.get('state') != 'done' or verdict['verdict'].get('exit_code') != 0:
         raise SystemExit(f'no passing release-gate verdict for {sha}')
     # Every binary is queued before any is waited for, so the runner builds them one after
