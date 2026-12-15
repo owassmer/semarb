@@ -133,9 +133,20 @@ fn delivered_assets_follow_the_wallet_and_the_native_order_total() {
     send(&mut f, body(10, "rest/transactions", &posted["body"]));
     send(&mut f, req(11, "rest/fills", FILLS, "fills", 100));
     send(&mut f, body(12, "rest/fills", &x[3]["body"]));
+    assert!(f.view().physical_delivery(ledger(&f)).is_err());
     send(&mut f, body(13, "rest/orders", &x[2]["body"]));
     send(&mut f, body(14, "rest/orders", &x[2]["body"]));
-    assert_eq!(f.view().physical_delivery(ledger(&f)).unwrap().len(), 2);
+    use view::encoding::{decode_all, Encoded};
+    let deliveries = |state: &view::View| {
+        let quote = state.account("coinbase", "coverage-control", &codec::num::usd_asset()).unwrap();
+        state.physical_delivery(quote)
+    };
+    let warm = deliveries(f.view()).unwrap();
+    assert_eq!(warm.len(), 2);
+    let mut checkpoint = Vec::new();
+    f.view().encode(&mut checkpoint);
+    let restored: view::View = decode_all(&checkpoint).unwrap();
+    assert_eq!(deliveries(&restored).unwrap(), warm);
     assert!(!matches!(
         f.view().check_funded(
             "coinbase",
@@ -148,7 +159,10 @@ fn delivered_assets_follow_the_wallet_and_the_native_order_total() {
     let mut changed = x[2]["body"].clone();
     changed["orders"][0]["filled_size"] = json!("90.0000097087960664");
     send(&mut f, body(15, "rest/orders", &changed));
-    assert!(f.view().physical_delivery(ledger(&f)).is_err());
+    assert!(deliveries(f.view()).is_err());
+    checkpoint.clear();
+    f.view().encode(&mut checkpoint);
+    assert_eq!(deliveries(&decode_all(&checkpoint).unwrap()), deliveries(f.view()));
 }
 
 #[test]
