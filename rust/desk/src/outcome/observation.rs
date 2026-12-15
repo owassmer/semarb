@@ -1663,7 +1663,7 @@ impl Head {
         // The shared graph owns the actual trial history. Keep query-local
         // stratum ordinals out of the writer so the frozen head can be borrowed.
         let mut strata = self.strata.clone();
-        let plans::Snapshot { active, mut refusals } = self.plans.resolve(lowered, scoped, changes)?;
+        let plans::Snapshot { active, projection, mut refusals } = self.plans.resolve(lowered, scoped, &view.market, changes)?;
         let mut fixings = Fixings::new();
         let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
             .map_err(|_| "observation: decision time out of range")?;
@@ -1783,7 +1783,7 @@ impl Head {
         joint.extend(&mut laws, &mut refuse);
         drivers.transport(
             lowered,
-            scoped,
+            &projection,
             &mut laws,
             &mut dependencies,
             &mut by_engine,
