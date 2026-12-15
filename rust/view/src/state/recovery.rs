@@ -420,6 +420,106 @@ impl View {
         resting
     }
 
+    /// Inventory available to a reduce-only instruction. A sell consumes
+    /// positive inventory, a buy consumes negative inventory. Include every
+    /// other instruction that can take that side of the same position, even
+    /// one whose own terms allow crossing through zero.
+    pub fn check_close_inventory(
+        &self,
+        origin: &str,
+        account: &str,
+        listing: &Agreement,
+        side: Side,
+        quantity: &Q,
+        pending: impl Iterator<Item = Q>,
+    ) -> Funded {
+        let missing = Funded::Invalid { reason: FundingInvalid::BalanceMissing };
+        let Some(positions) = self.account_positions(origin, account) else {
+            return missing;
+        };
+        let Some(cut) = positions.inventory_cut else {
+            return missing;
+        };
+        if !conservation_admits(&self.check_account_positions(origin, account)) {
+            return missing;
+        }
+        let Some((_, (_, quantities))) = positions.snapshots.range(..=cut).next_back() else {
+            return missing;
+        };
+        let key = scoped_key(listing.id());
+        let signed = match quantities.get(&key) {
+            Some(value) => value.clone(),
+            None => Q::zero(),
+        };
+        let held = match side {
+            Side::Sell => signed,
+            Side::Buy => signed.neg(),
+        };
+        let mut reserved: Vec<_> = pending.map(|value| Opt::Some { value }).collect();
+        for client in self.open_reserves.keys().chain(self.committed_filled_loss.keys()) {
+            if client.0 != origin || client.1 != account {
+                continue;
+            }
+            let Some((_, order)) = self.recoveries.submitted.get(client) else {
+                return missing;
+            };
+            if order.listing.as_ref() != Some(listing)
+                || order.order_intent.is_some_and(|intent| intent.yes_side() != side)
+            {
+                continue;
+            }
+            let Some((total, _)) = self.recoveries.limits.get(client) else {
+                return missing;
+            };
+            let value = match self.covered_remainder(client, order, positions, cut, total) {
+                Some(remaining) => remaining,
+                None => total.clone(),
+            };
+            reserved.push(Opt::Some { value });
+        }
+        funded(&Opt::Some { value: held }, &reserved, &Opt::Some { value: quantity.clone() })
+    }
+
+    /// The order stream may lead both the position journal and the next
+    /// inventory. Only credit executions represented in all three. Until
+    /// then the original quantity remains committed.
+    fn covered_remainder(
+        &self,
+        client: &ReserveKey,
+        reserve: &Reserve,
+        positions: &AccountPositions,
+        cut: u64,
+        total: &Q,
+    ) -> Option<Q> {
+        let ledger = self.account(&client.0, &client.1, &reserve.asset)?;
+        let id = self.posting_order(client)?;
+        let order = ledger.orders.get(id)?;
+        if order.cut > cut || !self.matches_limit(client, ledger, id) {
+            return None;
+        }
+        let listing = scoped_key(order.listing.id());
+        let position = positions.positions.get(&listing)?;
+        for fill in ledger.fills.values().filter(|fill| fill.order_id == id) {
+            if fill.cut > cut || !position.received.iter().any(|(posting, at)| {
+                *at <= cut && positions.posting_inputs.get(posting).is_some_and(|fact| {
+                    fact.order_id.as_deref() == Some(id)
+                        && fact.record_id == fill.trade_id
+                        && fact.kind == "execution_position"
+                        && fact.listing == order.listing
+                })
+            }) {
+                return None;
+            }
+        }
+        if order.terminal {
+            return Some(Q::zero());
+        }
+        match remaining_commitment(total, order.filled.as_ref()?) {
+            Verdict::Established { checked } => Some(checked),
+            Verdict::Rejected { .. } | Verdict::Refuted { .. } => None,
+        }
+    }
+
     /// The reserve under `key` is of an order custody holds because the venue states it open
     /// ([`Self::hold_order`]), not of one the desk submitted.
     pub fn held_order(&self, key: &ReserveKey) -> bool {
@@ -652,6 +752,34 @@ impl View {
             ),
             Cumulative::Agrees { .. }
         )
+    }
+
+    /// A count-only create receipt has no limit or direction of its own.
+    /// Read them from the authenticated submission. The venue's average
+    /// execution price is never the order's price limit.
+    pub(super) fn acknowledged_terms(
+        &self,
+        key: &ReserveKey,
+        asset: &Asset,
+        qty: &Q,
+    ) -> Option<(Agreement, OrderIntent, Q)> {
+        let (_, submitted) = self.entry_intent(key)?;
+        let (entered, limit) = self.recoveries.limits.get(key)?;
+        if submitted.dispatch_status != Some(DispatchOutcome::Accepted)
+            || &submitted.asset != asset
+            || entered != qty
+        {
+            return None;
+        }
+        Some((submitted.listing.clone()?, submitted.order_intent?, limit.clone()))
+    }
+
+    /// The ticket and outstanding quantity must still be covered after a
+    /// native update. A client id alone cannot bind an amended limit.
+    pub(super) fn reserve_matches_ticket(&self, key: &ReserveKey, order: &OrderRecord) -> bool {
+        self.recoveries.limits.get(key).is_some_and(|(qty, limit)| {
+            &order.qty == qty && &order.limit == limit
+        }) && self.posting_order(key) == Some(order.order_id.as_str())
     }
 
     fn matches_limit(&self, key: &ReserveKey, ledger: &AccountLedger, id: &str) -> bool {

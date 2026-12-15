@@ -32,6 +32,30 @@ impl View {
         rows
     }
 
+    /// Orders with remaining execution rights whose account has no
+    /// matching reservation. The exchange can report them before the
+    /// listing or its terms. That affects this clearing component only.
+    pub fn orders_without_reserve<'a>(
+        &'a self,
+        ledger: &'a AccountLedger,
+    ) -> impl Iterator<Item = &'a OrderRecord> + 'a {
+        ledger.live_orders.iter().filter_map(|id| {
+            let order = ledger.orders.get(id)?;
+            let key = (
+                ledger.origin.clone(),
+                ledger.account.clone(),
+                held_order_client_key(id, &order.client_order_id),
+            );
+            let bound = self.open_reserves.get(&key).is_some_and(|reserve| {
+                reserve.asset == ledger.asset
+                    && reserve.listing.as_ref() == Some(&order.listing)
+                    && reserve.order_intent == Some(order.intent)
+                    && self.reserve_matches_ticket(&key, order)
+            });
+            (!bound).then_some(order)
+        })
+    }
+
     /// Follow directed clearing links and every unit of an undivided
     /// account. A currency match alone creates no edge.
     pub fn funding_component(
@@ -112,7 +136,11 @@ impl View {
                     .attested_available
                     .as_ref()
                     .is_some_and(|q| !q.is_negative())
-                && (i == root || ledger.orders.values().all(|o| o.terminal))
+                && if i == root {
+                    self.orders_without_reserve(ledger).next().is_none()
+                } else {
+                    ledger.live_orders.is_empty()
+                }
                 && conservation_admits(&self.check_pool_conservation(
                     &ledger.origin,
                     &ledger.account,

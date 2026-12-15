@@ -438,6 +438,9 @@ pub fn write_order_body_bytes(
             body_out.extend_from_slice(b",\"time_in_force\":");
             write_json_str(body_out, tif_str);
             body_out.extend_from_slice(b",\"self_trade_prevention_type\":\"taker_at_cross\"");
+            if !intent.intent.is_buy() {
+                body_out.extend_from_slice(br#","reduce_only":true"#);
+            }
             if intent.post_only {
                 body_out.extend_from_slice(b",\"post_only\":true");
             }
@@ -916,6 +919,8 @@ pub struct DecodedOrderWire {
     pub listing_code: String,
     pub side: Side,
     pub intent: OrderIntent,
+    /// Native close instruction. A two-way ask alone does not imply a close.
+    pub reduce_only: bool,
     pub qty: OrderQtyWire,
     pub post_only: bool,
     pub immediate: bool,
@@ -924,6 +929,13 @@ pub struct DecodedOrderWire {
 }
 
 impl DecodedOrderWire {
+    pub fn position_commitment(&self) -> Option<(Side, Q)> {
+        match &self.qty {
+            OrderQtyWire::ContractsAtLimit { qty, .. } => Some((self.side, qty.clone())),
+            OrderQtyWire::QuoteBuy { .. } | OrderQtyWire::RfqQuote { .. } => None,
+        }
+    }
+
     pub fn check_conditions(&self, terms: &view::ResolvedVenueTerms) -> Result<(), &'static str> {
         match &self.qty {
             OrderQtyWire::ContractsAtLimit { qty, limit_price, .. } => {
@@ -1179,6 +1191,8 @@ struct KalshiWireBody<'a> {
     #[serde(borrow)]
     post_only: Option<&'a RawValue>,
     #[serde(borrow)]
+    reduce_only: Option<&'a RawValue>,
+    #[serde(borrow)]
     updated_client_order_id: Option<&'a RawValue>,
 }
 
@@ -1392,6 +1406,7 @@ pub fn decode_order_wire_bytes(
                     return Err("unbounded_rfq_exposure");
                 }
                 return Ok(DecodedOrderWire {
+                    reduce_only: false,
                     listing_code,
                     post_only: false,
                     immediate: false,
@@ -1453,7 +1468,12 @@ pub fn decode_order_wire_bytes(
                     _ => return Err("invalid_order_stp"),
                 }
             }
+            let reduce_only = match body.reduce_only {
+                Some(raw) => read_raw_bool(raw).ok_or("invalid_order_reduce_only")?,
+                None => false,
+            };
             Ok(DecodedOrderWire {
+                reduce_only,
                 listing_code: ticker.into_owned(),
                 post_only: body.post_only.and_then(read_raw_bool) == Some(true),
                 immediate: matches!(
@@ -1521,6 +1541,7 @@ pub fn decode_order_wire_bytes(
                 None => false,
             };
             Ok(DecodedOrderWire {
+                reduce_only: !order_intent.is_buy(),
                 listing_code: slug.into_owned(),
                 post_only,
                 immediate: matches!(
@@ -1576,6 +1597,7 @@ pub fn decode_order_wire_bytes(
                     return Err("market_order_unbounded");
                 };
                 return Ok(DecodedOrderWire {
+                    reduce_only: false,
                     listing_code: product_id.into_owned(),
                     post_only,
                     immediate,
@@ -1595,6 +1617,7 @@ pub fn decode_order_wire_bytes(
                     Some(raw) => Some(read_raw_q(raw).ok_or("invalid_order_body_price")?),
                 };
                 Ok(DecodedOrderWire {
+                    reduce_only: false,
                     listing_code: product_id.into_owned(),
                     post_only,
                     immediate,
@@ -1612,6 +1635,7 @@ pub fn decode_order_wire_bytes(
                     return Err("invalid_order_body_bounds");
                 }
                 Ok(DecodedOrderWire {
+                    reduce_only: false,
                     listing_code: product_id.into_owned(),
                     post_only,
                     immediate,
@@ -1695,6 +1719,7 @@ pub fn decode_order_wire_bytes(
                 tags.push(("sec_type".to_owned(), st.into_owned()));
             }
             Ok(DecodedOrderWire {
+                reduce_only: false,
                 listing_code: listing_code.into_owned(),
                 post_only: false,
                 immediate: matches!(tif.as_ref(), "IOC" | "FOK"),

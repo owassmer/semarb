@@ -2686,6 +2686,7 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
             asset: exact::name::Asset::of(exact::name::Scoped::of(b"asset", b"USD")),
             worst_debit: admitted.effective_debit,
             listing_code: admitted.listing_code,
+            position: admitted.position,
             liquidity: admitted.liquidity.map(|c| c.reservation),
             released: admitted.cancel,
             acted: false,
@@ -4044,7 +4045,7 @@ mod plane1_custody_drills {
                             "order_id": oid,
                             "client_order_id": cid,
                             "fill_count": "0.00",
-                            "remaining_count": "5.00",
+                            "remaining_count": req_json["count"].as_str().expect("submitted quantity"),
                             "ts_ms": 1796885233179u64
                         })
                         .to_string();

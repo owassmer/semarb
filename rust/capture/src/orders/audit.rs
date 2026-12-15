@@ -21,7 +21,6 @@ use std::path::{Path, PathBuf};
 
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::name::{Asset, Scoped};
-use exact::num::Q;
 use intake::bus::Publisher;
 use intake::execution::Cited;
 use intake::Fold;
@@ -266,8 +265,10 @@ impl Auditor {
                     );
                 }
                 Record::OrderIntent { .. } => {
-                    let finding = self.judge(&env)?;
-                    self.record_pending_intent(&env);
+                    let mut finding = self.judge(&env)?;
+                    if let Err(reason) = self.record_pending_intent(&env) {
+                        finding.verdict = Verdict::Contradicted(reason.to_owned());
+                    }
                     let retain_cut = if self.guard_cancel_jumped {
                         self.last_non_guard_cut
                     } else {
@@ -287,7 +288,7 @@ impl Auditor {
         }
     }
 
-    fn record_pending_intent(&mut self, env: &Envelope) {
+    fn record_pending_intent(&mut self, env: &Envelope) -> Result<(), &'static str> {
         let Record::OrderIntent {
             client_order_id,
             origin,
@@ -298,15 +299,18 @@ impl Auditor {
             ..
         } = &env.record
         else {
-            return;
+            return Err("missing pending order");
         };
-        let debit = read_decimal(worst_debit.as_bytes(), Exponents::None);
-        let (mut listing_code, mut liquidity) = (None, None);
+        let worst_debit = read_decimal(worst_debit.as_bytes(), Exponents::None)
+            .filter(|value| !value.is_negative())
+            .ok_or("invalid pending order debit")?;
+        let (mut listing_code, mut position, mut liquidity) = (None, None, None);
         if let Ok(meta) = serde_json::from_slice::<Value>(payload) {
             if let Some(body) = meta.get("body") {
                 if let Ok(wire) =
                     codec::order_wire::decode_order_wire(origin, body, self.fold.folded())
                 {
+                    position = wire.position_commitment();
                     listing_code = Some(wire.listing_code);
                 }
             }
@@ -318,11 +322,8 @@ impl Auditor {
                 }
             }
         }
-        let (released, worst_debit) = match debit {
-            Some(q) if q.is_positive() => (false, q),
-            Some(q) => (true, q),
-            None => (true, Q::zero()),
-        };
+        // An instruction that reserves no cash can still commit inventory or depth.
+        let released = listing_code.is_none() && worst_debit.is_zero();
         self.pending_tape.push(PendingIntent {
             seq: env.seq.0,
             origin: origin.clone(),
@@ -331,10 +332,12 @@ impl Auditor {
             asset: Asset::of(Scoped::of(b"asset", asset.as_bytes())),
             worst_debit,
             listing_code,
+            position,
             liquidity,
             released,
             acted: false,
         });
+        Ok(())
     }
 
     fn judge(&mut self, env: &Envelope) -> Result<Finding, String> {

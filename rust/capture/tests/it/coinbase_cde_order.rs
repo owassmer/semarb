@@ -196,6 +196,7 @@ fn coinbase_cde_future_routes_through_recourse_subaccount_and_enforces_bounds() 
         asset: exact::name::Asset::of(Scoped::of(b"asset", b"USDC")),
         worst_debit: dec("100"),
         listing_code: None,
+        position: None,
         liquidity: None,
         released: false,
         acted: false,

@@ -540,6 +540,7 @@ pub struct PendingIntent {
     pub asset: Asset,
     pub worst_debit: Q,
     pub listing_code: Option<String>,
+    pub position: Option<(exact::schema::Side, Q)>,
     pub liquidity: Option<view::liquidity::RecordedLiquidityReservation>,
     /// True once a pre-send refusal or venue rejection proves this intent holds no live exposure
     /// (or for a zero-debit cancel). Its `client_order_id` still blocks duplicates until folded.
@@ -1365,6 +1366,7 @@ pub struct Admitted {
     pub cancel: bool,
     pub effective_debit: Q,
     pub listing_code: Option<String>,
+    pub position: Option<(exact::schema::Side, Q)>,
     pub liquidity: Option<intake::liquidity::CheckedLiquidity>,
     /// Plane 2 shared-memory cell witness recorded when a taking order verified depth from
     /// `tape::shm::cells::CellsReader` on a Plane 1 Custody fold (`Market::apart()`).
@@ -1898,21 +1900,41 @@ fn check_pending_funding(
     }
 }
 
-fn check_clearing_account(
+fn check_order_account(
     view: &View,
     origin: &str,
     account: &str,
     wire: &DecodedOrderWire,
     at: &UtcInstant,
+    overlay: &[&PendingIntent],
 ) -> Result<(), Refusal> {
     let Some((_, law)) = view.capital_environment_term(origin, at) else {
         return Err(Refusal::recorded(account, "missing_venue_terms"));
     };
-    if law.account_routes.is_empty() {
+    if law.account_routes.is_empty() && !wire.reduce_only {
         return Ok(());
     }
     let listing = view.resolved_listing_by_code(origin, &wire.listing_code)
         .ok_or_else(|| Refusal::recorded(account, "missing_listing"))?;
+    if wire.reduce_only {
+        let Some((side, quantity)) = wire.position_commitment() else {
+            return Err(Refusal::recorded(account, "missing_close_quantity"));
+        };
+        let pending = overlay.iter().filter_map(|intent| {
+            let (direction, qty) = intent.position.as_ref()?;
+            (!intent.released && intent.origin == origin && intent.account == account
+                && intent.listing_code.as_ref() == Some(&wire.listing_code) && side == *direction)
+                .then(|| qty.clone())
+        });
+        match view.check_close_inventory(origin, account, &listing.agreement, side, &quantity, pending) {
+            Funded::Admits { .. } => {}
+            Funded::Short { .. } => return Err(Refusal::recorded(account, "close_quantity_exceeded")),
+            Funded::Invalid { .. } => return Err(Refusal::recorded(account, "position_unproven")),
+        }
+    }
+    if law.account_routes.is_empty() {
+        return Ok(());
+    }
     intake::clearing::clearing_account(view, origin, &listing, at, [account])
         .map_err(|_| Refusal::recorded(account, "listing_account_mismatch"))?;
     Ok(())
@@ -2073,6 +2095,7 @@ fn admit_prepared_with_overlay_and_cell(
         check_pending_funding(view, origin, account, &asset, &effective_debit, &active_overlay)?;
     }
 
+    let mut position = None;
     let mut listing_code = None;
     let (liquidity, cell_witness) = if is_cancel {
         (None, None)
@@ -2080,7 +2103,8 @@ fn admit_prepared_with_overlay_and_cell(
         let Some((ref wire, _, _)) = prep.decoded else {
             return Err(Refusal::recorded(account, "missing_order_body"));
         };
-        check_clearing_account(view, origin, account, wire, &now_utc)?;
+        check_order_account(view, origin, account, wire, &now_utc, &active_overlay)?;
+        position = wire.position_commitment();
         let our_shard = view.listing_param_scalar(origin, &wire.listing_code, b"exchange_index");
         let pending_shard_debit = match our_shard.as_ref() {
             Some(shard) => active_overlay
@@ -2187,6 +2211,7 @@ fn admit_prepared_with_overlay_and_cell(
         cancel: is_cancel,
         effective_debit,
         listing_code,
+        position,
         liquidity,
         cell_witness,
         broker_cancel,
@@ -2592,11 +2617,13 @@ pub fn admit_with_overlay_and_cell(
         check_pending_funding(view, origin, account, &asset, &effective_debit, &active_overlay)?;
     }
 
+    let mut position = None;
     let mut listing_code = None;
     if let Some(raw_body) = req.get("body") {
         if !is_cancel {
             if let Ok(wire) = decode_order_wire(origin, raw_body, folded) {
-                check_clearing_account(view, origin, account, &wire, &now_utc)?;
+                check_order_account(view, origin, account, &wire, &now_utc, &active_overlay)?;
+                position = wire.position_commitment();
                 let our_shard =
                     view.listing_param_scalar(origin, &wire.listing_code, b"exchange_index");
                 let pending_shard_debit = match our_shard.as_ref() {
@@ -2751,6 +2778,7 @@ pub fn admit_with_overlay_and_cell(
         cancel: is_cancel,
         effective_debit,
         listing_code,
+        position,
         liquidity,
         cell_witness,
         broker_cancel,
@@ -2984,6 +3012,7 @@ fn handle_order(
         cancel: is_cancel,
         effective_debit,
         listing_code,
+        position,
         liquidity,
         cell_witness,
         broker_cancel,
@@ -3395,6 +3424,7 @@ fn handle_order(
         asset: Asset::of(Scoped::of(b"asset", asset_code.as_bytes())),
         worst_debit: effective_debit,
         listing_code: listing_code.clone(),
+        position,
         liquidity: liquidity.map(|checked| checked.reservation),
         released: is_cancel,
         acted: false,
@@ -3953,6 +3983,7 @@ fn fire_guard_cancel(
         asset: Asset::of(Scoped::of(b"asset", entry.asset.as_bytes())),
         worst_debit: Q::zero(),
         listing_code: entry.listing_code.clone(),
+        position: None,
         liquidity: None,
         released: true,
         acted: false,

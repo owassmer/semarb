@@ -590,6 +590,9 @@ pub struct AccountLedger {
     pub postings: BTreeMap<String, PostingRecord>,
     pub fills: BTreeMap<String, FillRecord>,
     pub orders: BTreeMap<String, OrderRecord>,
+    /// Nonterminal exchange order ids, indexed independently of whether
+    /// their governing terms have arrived or the order has a client id.
+    live_orders: BTreeSet<String>,
     pub order_cancellations: BTreeMap<String, Vec<OrderCancellationRecord>>,
     pub attested_total_cash: Option<Q>,
     last_total_change: u64,
@@ -643,6 +646,7 @@ impl AccountLedger {
             postings: BTreeMap::new(),
             fills: BTreeMap::new(),
             orders: BTreeMap::new(),
+            live_orders: BTreeSet::new(),
             order_cancellations: BTreeMap::new(),
             attested_total_cash: None,
             last_total_change: 0,
@@ -2846,10 +2850,6 @@ impl View {
                 terminal,
                 status,
             } => {
-                let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
-                let ledger = self.accounts.entry(key).or_insert_with(|| {
-                    AccountLedger::new(origin.clone(), account.clone(), asset.clone())
-                });
                 let resolved_cid = if !client_order_id.is_empty() {
                     client_order_id.clone()
                 } else {
@@ -2862,6 +2862,17 @@ impl View {
                         None => String::new(),
                     }
                 };
+                let submitted = if listing.id().code().is_empty() && !resolved_cid.is_empty() {
+                    self.acknowledged_terms(
+                        &(origin.clone(), account.clone(), resolved_cid.clone()), asset, qty,
+                    )
+                } else {
+                    None
+                };
+                let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
+                let ledger = self.accounts.entry(key).or_insert_with(|| {
+                    AccountLedger::new(origin.clone(), account.clone(), asset.clone())
+                });
                 // Monotonic progression: never regress a terminal order back to non-terminal or
                 // reduce cumulative filled quantity on stale polls. A terminal cancellation
                 // that omits cumulative fills cannot turn an earlier count into a final count.
@@ -2947,17 +2958,23 @@ impl View {
                         }
                     }
                 } else {
-                    let (listing,side,intent,limit,qty) = match previous {
-                        Some(o) if listing.id().code().is_empty() => (&o.listing,&o.side,&o.intent,&o.limit,&o.qty),
-                        _ => (listing,side,intent,limit,qty),
+                    let (listing, side, intent, limit) = match (&submitted, previous) {
+                        (_, Some(old)) if listing.id().code().is_empty()
+                            && !old.listing.id().code().is_empty() => {
+                            (&old.listing, old.side, old.intent, &old.limit)
+                        }
+                        (Some((listed, direction, price)), _) => {
+                            (listed, direction.yes_side(), *direction, price)
+                        }
+                        _ => (listing, *side, *intent, limit),
                     };
                     let terminal = *terminal || cancellation_known;
                     let record = OrderRecord {
                         order_id: order_id.clone(),
                         client_order_id: resolved_cid.clone(),
                         listing: listing.clone(),
-                        side: *side,
-                        intent: *intent,
+                        side,
+                        intent,
                         limit: limit.clone(),
                         qty: qty.clone(),
                         filled: if terminal {
@@ -2974,6 +2991,11 @@ impl View {
                         },
                         cut,
                     };
+                    if terminal {
+                        ledger.live_orders.remove(order_id);
+                    } else {
+                        ledger.live_orders.insert(order_id.clone());
+                    }
                     ledger.orders.insert(order_id.clone(), record);
                 }
                 if identified {
@@ -4340,6 +4362,7 @@ impl View {
                             .push(format!("conflicting cancellation client for {order_id}"));
                     }
                     if !order.terminal {
+                        ledger.live_orders.remove(order_id);
                         order.terminal = true;
                         order.filled = None;
                         order.cut = cut;
@@ -8500,6 +8523,42 @@ mod tests {
     }
 
     #[test]
+    fn count_only_acknowledgement_does_not_overwrite_submitted_terms_or_cover_a_larger_order() {
+        let mut state = crate::Folded::default();
+        let stamp = Stamp { wall_ns: 1, monotonic_ns: 1 };
+        let key = ("kalshi".to_owned(), "a".to_owned(), "short".to_owned());
+        let limit = ratio(37, 100);
+        state.apply(1, stamp, &Event::OrderSubmitted {
+            origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+            asset: usd(), worst_debit: Q::from_u64(2), worst_loss: Q::from_u64(2),
+            order_intent: Some(OrderIntent::BuyShort), listing: Some(mkt("KX-PART")),
+            body_sha256: Some(crate::source::sha256_digest(b"request")), body_bytes: 7,
+            governing_term_sources: Vec::new(),
+        });
+        state.view.record_order_limit(key.clone(), 1, Q::from_u64(2), limit.clone()).expect("limit");
+        state.apply(2, stamp, &Event::OrderDispatched {
+            origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+            outcome: DispatchOutcome::Accepted,
+        });
+        let ack = |count| Event::OrderState {
+            origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+            asset: usd(), listing: mkt(""), order_id: "ex-1".to_owned(),
+            side: Side::Buy, intent: OrderIntent::BuyLong, limit: ratio(45, 100),
+            qty: Q::from_u64(count), filled: Some(Q::one()), terminal: false,
+            status: "resting".to_owned(),
+        };
+        state.apply(3, stamp, &ack(2));
+        let ledger = state.view.account(&key.0, &key.1, &usd()).expect("ledger");
+        let order = &ledger.orders["ex-1"];
+        assert!(order.listing == mkt("KX-PART") && order.intent == OrderIntent::BuyShort);
+        assert!(order.side == Side::Sell && order.limit == limit);
+        assert!(state.view.orders_without_reserve(ledger).next().is_none());
+        state.apply(4, stamp, &ack(5));
+        let ledger = state.view.account(&key.0, &key.1, &usd()).expect("ledger");
+        assert_eq!(state.view.orders_without_reserve(ledger).count(), 1);
+    }
+
+    #[test]
     fn non_terminal_partial_fill_never_releases_buying_power_reserve_on_balance_read() {
         let mut view = crate::Folded::default();
         let st = |c: u64| Stamp {
@@ -10271,7 +10330,7 @@ crate::encoding::record!(OrderCancellationRecord { order_id, client_order_id, ca
 crate::encoding::record!(PositionLedger { listing, postings, received, attestation });
 crate::encoding::record!(AccountPositions { positions, inventory, inventory_cut, snapshots, latest_posting_cut, last_quantity_change, execution_span, conflicts, posting_terms, occurrences, occurrence_sources, posting_inputs, evidence_cut, published_posting_terms, postings_held, attestations_held, law });
 crate::encoding::record!(PostingEvidence { occurrence_id, term_id, order_id });
-crate::encoding::record!(AccountLedger { origin, account, asset, postings, fills, orders, order_cancellations, attested_total_cash, last_total_change, attested_available, attested_hold, attested_net_liquidation, attested_cut, attested_stamp, available_cut, available_stamp, hold_cut, hold_stamp, net_liquidation_cut, net_liquidation_stamp, attestation_sources, cash_attestations, conflicts, posting_terms, occurrences, occurrence_sources, posting_inputs, evidence_cut, published_posting_terms, settlement_claims, order_fee_inputs, execution_postings, separate_commissions, physical_fills, wallet_legs, recourse, law, claims });
+crate::encoding::record!(AccountLedger { origin, account, asset, postings, fills, orders, live_orders, order_cancellations, attested_total_cash, last_total_change, attested_available, attested_hold, attested_net_liquidation, attested_cut, attested_stamp, available_cut, available_stamp, hold_cut, hold_stamp, net_liquidation_cut, net_liquidation_stamp, attestation_sources, cash_attestations, conflicts, posting_terms, occurrences, occurrence_sources, posting_inputs, evidence_cut, published_posting_terms, settlement_claims, order_fee_inputs, execution_postings, separate_commissions, physical_fills, wallet_legs, recourse, law, claims });
 crate::encoding::record!(CashLaw { seen, stale, has_conflicts, custody, clock, clock_read, orders, own, received, first, opening, after, through, explained, stopped, last, figure, never, checked, key_counts, duplicate_keys, key_failures, term_failures, by_order, by_trade, by_occurrence, by_term, by_agreement, by_code, unapplied_claims, derived });
 crate::encoding::record!(ClockBound { custody_wall_ns, bound_ns });
 crate::encoding::record!(SourceRevision { version, version_tag, published_at, effective_at, observed_at, observed_cut, record, supersedes, content_type, body, body_len, body_stored });

@@ -281,6 +281,50 @@ fn fold_checked(name: &str) -> (Fold, u64) {
 }
 
 #[test]
+fn native_orders_precede_their_declarations_on_the_2137z_opening_walk() {
+    // The original word, order response and the eight pages that establish
+    // these listings. No second order response arrives to trigger adoption.
+    let records = load_records("tape-20261214T2137Z-pmus-open/records.bin");
+    let mut fold = Fold::declared().expect("declarations");
+    fold.load_default_venue_terms().expect("terms");
+    let mut adopted = 0;
+    for receipt in &records {
+        let out = fold.take(receipt);
+        assert!(out.decode_error.is_none(), "receipt {} refused", receipt.seq.0);
+        adopted += out.events.iter().filter(|event| matches!(event,
+            view::Event::AccountEvidence { fact: view::AccountFact::HeldOrder { .. }, .. }
+        )).count();
+        if receipt.seq.0 < 204 {
+            continue;
+        }
+        let view = fold.view();
+        let ledger = view.accounts().values().next().expect("PMUS order account");
+        assert_eq!(ledger.orders.len(), 30);
+        assert_eq!(view.open_reserves().len(), adopted);
+        let uncovered = view.orders_without_reserve(ledger).count();
+        assert_eq!(uncovered + adopted, 30);
+        if receipt.seq.0 < 225_203 {
+            assert!(uncovered > 0);
+            assert!(!matches!(
+                view.check_funded(&ledger.origin, &ledger.account, &ledger.asset, &Q::zero()),
+                Funded::Admits { .. }
+            ));
+        }
+        if receipt.seq.0 == 170_432 {
+            assert_eq!(uncovered, 1);
+        }
+    }
+    assert_eq!(adopted, 30);
+    let view = fold.view();
+    let mut debit = Q::zero();
+    for (key, reserve) in view.open_reserves() {
+        assert!(view.held_order(key));
+        debit = debit.add(&reserve.worst_debit);
+    }
+    assert!(debit == q(256_341, 2_000), "exact aggregate reserve on all 30 tickets");
+}
+
+#[test]
 fn pmus_0536z_resting_order_and_redelivered_history_step_without_deriving() {
     let records = load_records(PMUS_RESTING_WEDGE);
     let mut fold = Fold::declared().expect("checked-in declarations");
@@ -838,9 +882,37 @@ fn a_paid_terminal_exit_releases_its_debit_while_the_claim_is_still_open() {
     let (inventory, earlier) = records.split_last().expect("the final position statement");
     assert!(matches!(&inventory.record, tape::record::Record::Frame { channel, .. }
         if channel == "rest/positions"));
+    let mut exits = 0;
     for receipt in earlier {
-        assert!(fold.take(receipt).decode_error.is_none(), "receipt {}", receipt.seq.0);
+        if let tape::record::Record::OrderIntent { origin, account, payload, .. } = &receipt.record {
+            let meta: serde_json::Value = serde_json::from_slice(payload).expect("order");
+            let wire = codec::order_wire::decode_order_wire(origin, &meta["body"], fold.folded())
+                .expect("venue close");
+            assert!(wire.reduce_only && wire.side == exact::schema::Side::Sell);
+            let listing = fold.view().resolved_listing_by_code(origin, &wire.listing_code)
+                .expect("executed listing").agreement;
+            let (side, qty) = wire.position_commitment().expect("contracts");
+            assert!(qty == q(17, 100));
+            let check = |view: &View, quantity: Q, pending: Option<Q>| {
+                view.check_close_inventory(origin, account, &listing, side, &quantity, pending.into_iter())
+            };
+            let allowed = q(142, 100);
+            let exceeds = q(145, 100);
+            assert!(matches!(check(fold.view(), allowed.clone(), Some(qty.clone())),
+                Funded::Admits { left } if left.is_zero()));
+            assert!(matches!(check(fold.view(), exceeds.clone(), Some(qty)),
+                Funded::Short { by } if by == q(3, 100)));
+            assert!(fold.take(receipt).decode_error.is_none());
+            assert!(matches!(check(fold.view(), allowed, None),
+                Funded::Admits { left } if left.is_zero()));
+            assert!(matches!(check(fold.view(), exceeds, None),
+                Funded::Short { by } if by == q(3, 100)));
+            exits += 1;
+        } else {
+            assert!(fold.take(receipt).decode_error.is_none(), "receipt {}", receipt.seq.0);
+        }
     }
+    assert_eq!(exits, 1);
     let (key, held) = fold.view().open_reserves().first_key_value().expect("uncovered execution");
     let key = key.clone();
     let asset = held.asset.clone();
@@ -851,6 +923,11 @@ fn a_paid_terminal_exit_releases_its_debit_while_the_claim_is_still_open() {
     assert!(fold.take(inventory).decode_error.is_none());
     let view = fold.view();
     let retained = view.open_reserves().get(&key).expect("remaining claim risk");
+    let listing = retained.listing.as_ref().expect("unwound listing");
+    assert!(matches!(view.check_close_inventory(&key.0, &key.1, listing, exact::schema::Side::Sell,
+        &q(142, 100), std::iter::empty()), Funded::Admits { left } if left.is_zero()));
+    assert!(!matches!(view.check_close_inventory(&key.0, &key.1, listing, exact::schema::Side::Buy,
+        &q(1, 100), std::iter::empty()), Funded::Admits { .. }));
     assert!(retained.worst_debit.is_zero() && retained.worst_loss == loss);
     assert!(view.capital_release(&key).is_none());
     assert!(view.check_laws().is_ok());
