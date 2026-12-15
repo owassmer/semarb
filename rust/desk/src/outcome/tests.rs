@@ -611,6 +611,48 @@ pub(super) mod decision {
         assert!(bound.rates.is_empty());
         let row = bound.joint.pool_rows[0].unwrap();
         assert!(bound.decision.prices[row].is_positive());
+
+        use crate::outcome::{
+            joint::{LawBook, PricingCut, SearchBudget},
+            sleeve::SleeveLedger,
+        };
+        use proposer::factored::envelope::Goal;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let evidence = edge(&leg);
+        let laws = LawBook::new(&evidence.laws, &[]);
+        let cut = PricingCut::for_family(&scoped, &short, &laws, &[]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut reports = Vec::new();
+        let live = cut.price_reporting(
+            &laws, &BTreeMap::new(), Goal::CloseGap, &SleeveLedger::new(), None,
+            SearchBudget { interrupt: Some(stop.clone()), ..Default::default() },
+            |answer| {
+                assert!(!answer.decision.timed_out);
+                assert!(answer.decision.tier == Some(Tier::CredalGrowth));
+                reports.push((answer.searches, answer.decision.units.clone()));
+                stop.store(true, Ordering::Release);
+            },
+        ).unwrap();
+        assert!(reports == [(1, bound.decision.units.clone())]);
+        assert_eq!(live.decision.interrupted_after, Some(1));
+        assert!(live.decision.units == reports[0].1);
+        for count in [0, 1] {
+            let replay = cut.price_reporting(
+                &laws, &BTreeMap::new(), Goal::CloseGap, &SleeveLedger::new(), None,
+                SearchBudget { replay_after: Some(count), ..Default::default() },
+                |answer| assert_eq!(answer.searches, count),
+            ).unwrap();
+            assert_eq!(replay.searches, count);
+            assert_eq!(replay.decision.timed_out, count == 0);
+            if count == 0 {
+                assert!(replay.joint.columns.is_empty());
+            } else {
+                assert!(replay.decision.units == live.decision.units);
+                assert!(replay.rates == live.rates);
+                assert_eq!(replay.decision.interrupted_after, live.decision.interrupted_after);
+            }
+        }
     }
 
     #[test]

@@ -2837,6 +2837,23 @@ impl PricingCut<'_> {
         sleeve_of: Option<&dyn Fn(&Column) -> Sleeve>,
         control: SearchBudget,
     ) -> Result<Priced, String> {
+        self.price_reporting(credal, base, goal, sleeves, sleeve_of, control, |_| {})
+    }
+
+    /// Report a completed comparison before continuing to reprice binding
+    /// capital. Stopping at this boundary returns that same funded portfolio
+    /// with its completed iteration count for replay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_reporting(
+        &self,
+        credal: &LawBook<'_>,
+        base: &BTreeMap<view::state::AccountKey, Q>,
+        goal: Goal,
+        sleeves: &SleeveLedger,
+        sleeve_of: Option<&dyn Fn(&Column) -> Sleeve>,
+        control: SearchBudget,
+        mut report: impl FnMut(&Priced),
+    ) -> Result<Priced, String> {
         let scoped = self.scoped;
         let bankroll = self.bankroll;
         let SearchBudget { duration: search_budget, interrupt, replay_after } = control;
@@ -2945,6 +2962,7 @@ impl PricingCut<'_> {
                 let slot = rates.entry(pool).or_insert_with(Q::zero);
                 *slot = slot.add(&more);
             }
+            report(&current);
             acted = Some(current);
         }
         if let Some(mut last) = acted {
