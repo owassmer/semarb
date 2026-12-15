@@ -773,12 +773,33 @@ pub struct OriginState {
 /// Each listing's slot, by origin, then registry, then code.
 type Slots = HashMap<String, HashMap<Vec<u8>, HashMap<Vec<u8>, usize>>>;
 
+/// A slot enters the queue once per freeze, even for a burst of deltas.
+/// Receipt application only sets a bit and appends to a reusable vector.
+#[derive(Clone, Default)]
+struct ChangedSlots {
+    marked: Vec<bool>,
+    pending: Vec<usize>,
+}
+
+impl ChangedSlots {
+    fn insert(&mut self, slot: usize) {
+        if slot >= self.marked.len() {
+            self.marked.resize(slot + 1, false);
+        }
+        if !self.marked[slot] {
+            self.marked[slot] = true;
+            self.pending.push(slot);
+        }
+    }
+}
+
 /// The market: every listing's cell, by slot, and what sits beside the cells.
 #[derive(Clone, Default)]
 pub struct Market {
     /// Each listing's slot, by origin, then registry, then code. It is found by borrowed names,
     /// so a book update allocates nothing to find its cell.
     slots: Slots,
+    changed: ChangedSlots,
     /// Each origin's slots, so an origin's maintenance reaches only its cells.
     by_origin: HashMap<String, Vec<usize>>,
     cells: Vec<Cell>,
@@ -813,6 +834,16 @@ struct Ending {
 crate::encoding::record!(Ending { ended, swept, retired });
 
 impl Market {
+    /// Published full books and tops changed since the previous drain.
+    /// One freeze drains once and shares the result across all consumers.
+    /// A restored market publishes every slot on its first freeze.
+    pub fn take_changed_slots(&mut self) -> BTreeSet<usize> {
+        for &slot in &self.changed.pending {
+            self.changed.marked[slot] = false;
+        }
+        self.changed.pending.drain(..).collect()
+    }
+
     /// The market of a fold whose market a lane holds ([`Lane`]): it takes no op, so the fold
     /// applies every op's ledger half alone, and every read of the market is the lane's.
     pub fn apart() -> Market {
@@ -982,6 +1013,7 @@ impl Market {
             .filter_map(|(origin, registries)| registries.get(&key.0)?.get(&key.1).map(|slot| (origin.clone(), *slot)))
             .collect();
         for (origin, slot) in slots {
+            self.changed.insert(slot);
             let cell = &mut self.cells[slot];
             let mut streams: Vec<u64> = cell.alternates.drain(..).map(|book| book.stream_id).collect();
             if let Some(book) = cell.book.take() {
@@ -1098,6 +1130,7 @@ impl Market {
 
     /// Publish `book` as its cell's full book; the socket it replaces becomes an alternate.
     fn publish(&mut self, slot: usize, book: SocketBook) {
+        self.changed.insert(slot);
         let cell = &mut self.cells[slot];
         let stream_id = book.stream_id;
         cell.alternates.retain(|b| b.stream_id != stream_id);
@@ -1115,6 +1148,7 @@ impl Market {
     fn drop_socket(&mut self, slot: usize, stream_id: u64, underflow: bool, epoch: u64) {
         let cell = &mut self.cells[slot];
         self.sockets.remove(&(cell.origin.clone(), stream_id, slot));
+        self.changed.insert(slot);
         if !cell.book.as_ref().is_some_and(|b| b.stream_id == stream_id) {
             cell.alternates.retain(|b| b.stream_id != stream_id);
             return;
@@ -1202,6 +1236,7 @@ impl Market {
                     self.top_sockets.remove(&(origin.to_owned(), old.stream_id, slot));
                 }
                 self.top_sockets.insert((origin.to_owned(), stream_id, slot));
+                self.changed.insert(slot);
                 cell.top = Some(Top {
                     stream_id,
                     bids: Ladder::from_wire(bids, true),
@@ -1265,6 +1300,7 @@ impl Market {
         book.updated_at = stamp;
         book.cut = cut;
         book.changed(cut);
+        self.changed.insert(slot);
         if let Some(i) = alternate {
             let promoted = cell.alternates.swap_remove(i);
             self.publish(slot, promoted);
@@ -1310,6 +1346,7 @@ impl Market {
             BookExtent::Top => {
                 let cell = &mut self.cells[slot];
                 if cell.top.as_ref().is_some_and(|t| t.stream_id == stream_id) {
+                    self.changed.insert(slot);
                     cell.top = None;
                     self.top_sockets.remove(&(origin.to_owned(), stream_id, slot));
                 }
@@ -1331,6 +1368,7 @@ impl Market {
             self.top_sockets.remove(&(origin.to_owned(), stream_id, slot));
             let cell = &mut self.cells[slot];
             if cell.top.as_ref().is_some_and(|t| t.stream_id == stream_id) {
+                self.changed.insert(slot);
                 cell.top = None;
             }
         }
@@ -1344,6 +1382,7 @@ impl Market {
         };
         for slot in slots {
             let cell = &mut self.cells[*slot];
+            self.changed.insert(*slot);
             cell.book = None;
             cell.alternates.clear();
             cell.top = None;
@@ -1364,7 +1403,8 @@ impl Market {
     /// listing keeps its slot across runs.
     pub fn retire_all(&mut self) -> usize {
         let removed = self.cells.iter().filter(|c| c.book.is_some()).count();
-        for cell in &mut self.cells {
+        for (slot, cell) in self.cells.iter_mut().enumerate() {
+            self.changed.insert(slot);
             cell.book = None;
             cell.alternates.clear();
             cell.top = None;
@@ -1983,7 +2023,7 @@ crate::encoding::record!(Folded { view, market });
 /// appended (a cell's slot is its place), so they are rebuilt and never written.
 impl crate::encoding::Encoded for Market {
     fn encode(&self, out: &mut Vec<u8>) {
-        let Market { slots: _, by_origin: _, cells, sockets, top_sockets, ticks, trade_prints, ending, apart: _ } = self;
+        let Market { changed: _, slots: _, by_origin: _, cells, sockets, top_sockets, ticks, trade_prints, ending, apart: _ } = self;
         cells.encode(out);
         sockets.encode(out);
         top_sockets.encode(out);
@@ -2004,6 +2044,10 @@ impl crate::encoding::Encoded for Market {
             by_origin.entry(cell.origin.clone()).or_default().push(slot);
         }
         Ok(Market {
+            changed: ChangedSlots {
+                marked: vec![true; cells.len()],
+                pending: (0..cells.len()).collect(),
+            },
             slots,
             by_origin,
             cells,
@@ -2019,7 +2063,7 @@ impl crate::encoding::Encoded for Market {
         use crate::encoding::field;
         // Every field is written or rebuilt: one added stops the build here.
         let _ = |market: Market| {
-            let Market { slots: _, by_origin: _, cells: _, sockets: _, top_sockets: _, ticks: _, trade_prints: _, ending: _, apart: _ } = market;
+            let Market { changed: _, slots: _, by_origin: _, cells: _, sockets: _, top_sockets: _, ticks: _, trade_prints: _, ending: _, apart: _ } = market;
         };
         form.record(
             std::any::type_name::<Self>(),
