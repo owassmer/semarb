@@ -143,10 +143,12 @@ struct Group {
 
 type GroupKey = (Series, Program);
 
+type Layouts = BTreeMap<GroupKey, Arc<Partition>>;
+
 /// A branch's payout geometry is independent of prices, clock, guards
 /// and calibration. Exact structural equality authorizes reuse across cuts.
 #[derive(Clone, Default)]
-pub(super) struct Partitions(Arc<Mutex<BTreeMap<GroupKey, Arc<Partition>>>>);
+pub(super) struct Partitions(Arc<Mutex<Layouts>>);
 
 struct Partition {
     readings: Vec<Reading>,
@@ -215,7 +217,10 @@ impl Joint {
                 .cloned();
             let partition = group
                 .partition
-                .get_or_init(|| existing.unwrap_or_else(|| group.compile()));
+                .get_or_init(|| match existing {
+                    Some(partition) => partition,
+                    None => group.compile(),
+                });
             next.insert(key.clone(), partition.clone());
         }
         *retained
