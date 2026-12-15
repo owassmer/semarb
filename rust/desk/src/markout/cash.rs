@@ -35,7 +35,10 @@ fn role_fees(
     let mut fees = Vec::with_capacity(fills.len());
     for (fill, role) in fills.iter().zip(roles) {
         let (schedule, trade) = match role {
-            TermRole::Taker => (&terms.taker_fee, &terms.taker_trade_rounding),
+            TermRole::Taker => (
+                terms.taker_fee.as_ref().map_err(|&reason| reason)?,
+                &terms.taker_trade_rounding,
+            ),
             TermRole::Maker => (
                 terms.maker_fee.as_ref().ok_or("missing maker fee schedule")?,
                 &terms.maker_trade_rounding,

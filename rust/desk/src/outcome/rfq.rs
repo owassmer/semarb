@@ -141,6 +141,7 @@ pub(super) fn bind(
     } else {
         LimitMode::GTC
     };
+    terms.require_fees(mode.immediate(), mode.post_only)?;
     let mut legs = Vec::new();
     for (side, bid) in [(Side::Buy, &mut plan.yes_bid), (Side::Sell, &mut plan.no_bid)] {
         if side == Side::Sell && !terms.admits_sell { *bid = Q::zero(); }

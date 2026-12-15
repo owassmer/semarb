@@ -2041,3 +2041,28 @@ fn the_actual_wallet_and_futures_pool_cannot_fund_the_same_trade_twice() {
     });
     assert!(state.total_liquid_numeraire().expect("net owned cash").to_q() == counted);
 }
+
+
+#[test]
+fn recorded_maker_survives_a_missing_taker_rule_without_zero_pricing() {
+    use exact::schema::{BookLevel, Side};
+    use view::TermRole;
+    let (_, _, venue, _, lot, ask, _) = eth_market();
+    let mut terms = venue.terms().clone();
+    let fills = [BookLevel { price: ask, qty: lot.to_q() }];
+    let maker = venue.execution(Side::Buy, TermRole::Maker, &fills, false).unwrap();
+    assert!(terms.require_fees(true, false).is_ok());
+    terms.taker_fee = Err("missing taker schedule");
+    assert!(terms.role_schedules(Some(TermRole::Taker)).is_empty());
+    assert!(terms.fee_schedules(false, true).is_ok());
+    for immediate in [true, false] {
+        assert_eq!(terms.require_fees(immediate, false), Err("missing taker schedule"));
+        assert!(terms.reachable_term_ids(immediate, false).is_err());
+    }
+    let restricted = Venue::Claim(terms);
+    assert!(restricted.execution(Side::Buy, TermRole::Maker, &fills, false).unwrap() == maker);
+    assert_eq!(
+        restricted.execution(Side::Buy, TermRole::Taker, &fills, false).err().as_deref(),
+        Some("missing taker schedule"),
+    );
+}

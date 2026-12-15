@@ -806,7 +806,7 @@ fn fee_floor(m: &LiveBook, price: &Q) -> Result<Q, String> {
         exact::funding::AwardFunding::Complement { full } => full,
         exact::funding::AwardFunding::Premium { .. } => price.clone(),
     };
-    match exact::fees::fee_floor_per_unit(&terms.taker_fee, price, &full) {
+    match exact::fees::fee_floor_per_unit(terms.taker_fee.as_ref().map_err(|&reason| reason)?, price, &full) {
         Opt::Some { value } => Ok(value),
         Opt::None => Err("the taker schedule is malformed at the price".into()),
     }
@@ -1315,7 +1315,15 @@ impl Scoped {
                     };
                     for book in alternatives {
                         match book {
-                            Ok(m) => markets.push(Arc::new(m)),
+                            Ok(mut m) => {
+                                if m.immediate {
+                                    if let Err(reason) = m.venue.terms().require_fees(true, false) {
+                                        *refusals.entry(format!("book immediate: {reason}")).or_default() += 1;
+                                        m.immediate = false;
+                                    }
+                                }
+                                markets.push(Arc::new(m));
+                            }
                             Err(reason) => *refusals.entry(reason).or_default() += 1,
                         }
                     }
@@ -1812,6 +1820,10 @@ impl Scoped {
                 let Some(mode) = passive else {
                     continue;
                 };
+                if let Err(reason) = m.venue.terms().require_fees(false, mode.post_only) {
+                    refuse(format!("book resting: {reason}"));
+                    continue;
+                }
                 let (own, opp, round, inward) = if side == Side::Buy {
                     (&m.bids, &m.asks, Rounding::Down, m.tick.to_q())
                 } else {
