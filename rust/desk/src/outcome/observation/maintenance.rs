@@ -126,6 +126,7 @@ impl Engine {
             || state.wall_ms.is_some_and(|last| at_ms < last)
             || head.signals.revision < state.signals;
         if reset {
+            state.publisher.reset();
             let publisher = std::mem::take(&mut state.publisher);
             *state = State {
                 publisher,
