@@ -2955,7 +2955,6 @@ fn handle_order(
             let active = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?;
             active.slot(trigger.seq, trigger.slot)?.clone()
         };
-        slot.check()?;
         Ok((Asked::Request(slot.exercise(&trigger)?), Some(slot)))
     };
     let (source, prepared) = match read() {

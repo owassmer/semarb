@@ -88,7 +88,7 @@ fn structure(exercise: &Exercise) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn clocks(exercise: &Exercise, now: u64) -> Result<(), &'static str> {
+pub(super) fn clocks(exercise: &Exercise, now: u64) -> Result<(), &'static str> {
     let request = &exercise.request;
     for read in &exercise.reads {
         if read.cut == 0 || read.cell_sequence == 0 || !read.cell_sequence.is_multiple_of(2) {

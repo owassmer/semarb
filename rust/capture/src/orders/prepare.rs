@@ -45,9 +45,18 @@ impl Slot {
     /// The template is allocated before publication. Bind it once and share
     /// that exact exercise through admission, retry and the durable audit.
     pub(super) fn exercise(&self, trigger: &GrantTrigger<'_>) -> Result<Arc<Exercise>, &'static str> {
+        let now = self.group.check()?;
         let mut template = self.template.try_lock().map_err(|_| "grant_in_use")?;
         if template.request.deadline_monotonic_ns == 0 {
-            trigger.apply(Arc::get_mut(&mut template).ok_or("unbound_grant_shared")?)?;
+            if trigger.deadline <= now || trigger.deadline > self.wire.deadline_monotonic_ns {
+                return Err("decision_order_expired_or_extended");
+            }
+            let first = Arc::get_mut(&mut template).ok_or("unbound_grant_shared")?;
+            trigger.apply(first)?;
+            if let Err(reason) = exercise::clocks(first, now) {
+                GrantTrigger::reset(first);
+                return Err(reason);
+            }
         } else if !trigger.same_witness(&template) {
             return Err("grant_witness_changed");
         }
@@ -67,7 +76,7 @@ impl Slot {
     }
 
     pub(crate) fn check(&self) -> Result<(), &'static str> {
-        self.group.check()
+        self.group.check().map(|_| ())
     }
 }
 
@@ -97,7 +106,7 @@ impl Group {
         group
     }
 
-    fn check(&self) -> Result<(), &'static str> {
+    fn check(&self) -> Result<u64, &'static str> {
         if !self.valid.current() {
             return Err("custody_evidence_changed");
         }
@@ -107,7 +116,7 @@ impl Group {
         {
             return Err("prepared_evidence_expired");
         }
-        Ok(())
+        Ok(now.monotonic_ns)
     }
 }
 
@@ -307,7 +316,7 @@ impl Context {
             }
             let group = if members.len() == required {
                 let group = Group::bind(&evidence);
-                group.check().map(|()| Arc::new(group))
+                group.check().map(|_| Arc::new(group))
             } else {
                 Err("alternative_incomplete")
             };

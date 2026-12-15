@@ -4278,9 +4278,18 @@ mod plane1_custody_drills {
             use view::encoding::GrantTrigger;
             let slot = publication.grants.lock().unwrap().slot(seq.0, 0).unwrap().clone();
             let trigger = GrantTrigger::decode(&bytes).unwrap().unwrap();
+            // A malformed first attempt cannot poison the only prepared slot.
+            let mut other = Vec::new();
+            GrantTrigger::write(&mut other, seq.0, 0, order.deadline_monotonic_ns + 1, &exercise.reads);
+            let extended = GrantTrigger::decode(&other).unwrap().unwrap();
+            assert!(matches!(slot.exercise(&extended), Err("decision_order_expired_or_extended")));
+            let mut invalid = exercise.reads.clone();
+            invalid[0].cut = 0;
+            GrantTrigger::write(&mut other, seq.0, 0, order.deadline_monotonic_ns, &invalid);
+            let missing = GrantTrigger::decode(&other).unwrap().unwrap();
+            assert!(matches!(slot.exercise(&missing), Err("invalid_market_publication")));
             let bound = slot.exercise(&trigger).unwrap();
             assert!(*bound == exercise);
-            let mut other = Vec::new();
             let mut changed = exercise.reads.clone();
             changed[0].cut ^= 1;
             GrantTrigger::write(&mut other, seq.0, 0, order.deadline_monotonic_ns, &changed);
