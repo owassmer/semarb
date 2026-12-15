@@ -50,7 +50,7 @@ pub struct MarketClocks {
     pub revision: u64,
     books: Pages<BookKey, Stamp>,
     latest: Pages<Socket, u64>,
-    series: Pages<Series, u64>,
+    series: Pages<Series, (u64, u64)>,
 }
 
 impl MarketClocks {
@@ -72,16 +72,31 @@ impl MarketClocks {
     }
 
     /// Only the selected publication may borrow its socket's continuity.
-    pub fn publication(&self, key: &BookKey, stream: u64, raw: u64) -> Option<u64> {
+    pub fn publication(
+        &self,
+        key: &BookKey,
+        stream: u64,
+        raw: u64,
+        epoch: u64,
+        exclusive_cut: u64,
+    ) -> Option<u64> {
         let stamp = *self.books.get(key)?;
-        if (stamp.stream, stamp.raw) != (stream, raw) {
+        if (stamp.stream, stamp.raw, stamp.epoch) != (stream, raw, epoch)
+            || stamp.receipt.checked_add(1)? != exclusive_cut
+        {
             return None;
         }
         self.arrival(&key.0, stamp)
     }
 
     pub fn stream(&self, key: &Series) -> Option<u64> {
-        self.series.get(key).copied()
+        self.series.get(key).map(|&(ns, _)| ns)
+    }
+
+    /// A newer tick may have the same timestamp as the priced one.
+    pub fn measurement(&self, key: &Series, exclusive_cut: u64) -> Option<u64> {
+        let &(ns, receipt) = self.series.get(key)?;
+        (receipt.checked_add(1)? == exclusive_cut).then_some(ns)
     }
 
     fn update_series(&mut self, market: &Market, key: &Series) {
@@ -91,7 +106,9 @@ impl MarketClocks {
             .range((party.clone(), quantity.clone(), String::new())..)
             .take_while(|((p, q, _), _)| p == party && q == quantity);
         match (rows.next(), rows.next()) {
-            (Some((_, tick)), None) => self.series.insert(key.clone(), tick.stamp.monotonic_ns),
+            (Some((_, tick)), None) => self
+                .series
+                .insert(key.clone(), (tick.stamp.monotonic_ns, tick.cut)),
             _ => self.series.remove(key),
         }
     }

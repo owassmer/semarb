@@ -1783,9 +1783,11 @@ mod tests {
         publish(&mut f, 5, "A", 8, BookExtent::Top);
         let pricing = freeze(&mut f);
         assert_eq!(pricing.observed(&key("rest")), Some(1));
-        assert_eq!(pricing.publication(&key("A"), 7, 2), Some(4));
-        assert_eq!(pricing.publication(&key("A"), 8, 5), None);
-        assert_eq!(pricing.publication(&key("A"), 7, 1), None);
+        assert_eq!(pricing.publication(&key("A"), 7, 2, 0, 3), Some(4));
+        assert_eq!(pricing.publication(&key("A"), 8, 5, 0, 6), None);
+        assert_eq!(pricing.publication(&key("A"), 7, 1, 0, 3), None);
+        assert_eq!(pricing.publication(&key("A"), 7, 2, 1, 3), None);
+        assert_eq!(pricing.publication(&key("A"), 7, 2, 0, 4), None);
         f.market.retire_subscription("feed", 7, &mkt("B"), BookExtent::Full, 0);
         let promoted = freeze(&mut f);
         assert_eq!(pricing.cut, promoted.cut);
@@ -1798,7 +1800,7 @@ mod tests {
         f.market.retire_stream_books("feed", 7, 0);
         let top = freeze(&mut f);
         assert_eq!(top.observed(&key("A")), Some(5));
-        assert_eq!(top.publication(&key("A"), 7, 2), None);
+        assert_eq!(top.publication(&key("A"), 7, 2, 0, 3), None);
         f.market.retire_all();
         assert_eq!(freeze(&mut f).observed(&key("A")), None);
         assert_eq!(pricing.observed(&key("A")), Some(4));
@@ -1828,6 +1830,8 @@ mod tests {
         let ambiguous = publish(3, "b");
         assert_eq!(one.stream(&key), Some(1));
         assert_eq!(updated.stream(&key), Some(2));
+        assert_eq!(updated.measurement(&key, 3), Some(2));
+        assert_eq!(updated.measurement(&key, 2), None);
         assert_eq!(ambiguous.stream(&key), None);
     }
 

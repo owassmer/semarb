@@ -1161,20 +1161,22 @@ fn bind_freshness(
                 Some(id) => id,
                 None => 0,
             };
+            let Input::Book { epoch } = &input.input else {
+                return Err("book clock requires a depth publication".into());
+            };
             clocks
                 .publication(
                     &(origin.clone(), view::scoped_key(listing.id())),
                     stream,
                     raw,
+                    *epoch,
+                    input.publication.cut,
                 )
                 .ok_or("book revision differs from the selected market clock")?
         }
         GuardSource::Stream { party, quantity } => {
-            if clocks.stream(&(
-                view::scoped_key(party.id()),
-                view::scoped_key(quantity.id()),
-            )) != Some(raw)
-            {
+            let key = (view::scoped_key(party.id()), view::scoped_key(quantity.id()));
+            if clocks.measurement(&key, input.publication.cut) != Some(raw) {
                 return Err("measurement differs from the selected market clock".into());
             }
             return Ok(());
