@@ -1054,7 +1054,7 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
     // Each distinct outcome once, and each row as its outcomes' places among them: rows are then
     // ordered, so one already found is known in the time of a lookup, not of a scan of them all.
     let mut outcomes: Vec<NormativeOutcome> = Vec::new();
-    let mut place = |o: NormativeOutcome| -> usize {
+    fn place(outcomes: &mut Vec<NormativeOutcome>, o: NormativeOutcome) -> usize {
         match outcomes.iter().position(|held| *held == o) {
             Some(i) => i,
             None => {
@@ -1062,7 +1062,7 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
                 outcomes.len() - 1
             }
         }
-    };
+    }
     // What a member's program paid inside each interval of its own cells where every expression
     // it reads is constant: found once, and the same at every world inside that interval.
     let mut paid_inside: Vec<Vec<Vec<Vec<Option<usize>>>>> = bound
@@ -1079,15 +1079,18 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
                 .collect()
         })
         .collect();
-    let mut found: BTreeSet<Vec<Vec<usize>>> = BTreeSet::new();
-    let mut order: Vec<Vec<Vec<usize>>> = Vec::new();
-    for (x, _) in worlds {
-        let mut partial: Vec<Vec<Vec<usize>>> = vec![Vec::new()];
+    let width = groups.iter().map(|group| group.members.len()).sum();
+    let mut found = BTreeSet::new();
+    let mut rows = Vec::new();
+    let mut row = Vec::with_capacity(width);
+    'world: for (x, _) in worlds {
+        row.clear();
+        let mut choices = Vec::new();
         for (g, programs) in bound.iter().enumerate() {
             let mut options: Vec<Vec<usize>> = Vec::new();
             let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
+            let start = row.len();
             for (p, members) in programs.iter().enumerate() {
-                let mut paid = Vec::with_capacity(members.len());
                 for (m, (b, pieces)) in members.iter().enumerate() {
                     let inside = match pieces.place(&x) {
                         cells::Place::Inside(i) if pieces.constant(i) => Some(i),
@@ -1098,7 +1101,7 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
                         Some(at) => at,
                         None => {
                             let at = match pay(b, &x)? {
-                                Ok(o) => place(o),
+                                Ok(o) => place(&mut outcomes, o),
                                 Err(why) => return Ok(Err(why)),
                             };
                             if let Some(i) = inside {
@@ -1109,36 +1112,51 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
                             at
                         }
                     };
-                    paid.push(at);
+                    row.push(at);
                 }
-                if seen.insert(paid.clone()) {
-                    options.push(paid);
-                }
-            }
-            let mut next = Vec::with_capacity(partial.len() * options.len());
-            for prefix in &partial {
-                for o in &options {
-                    let mut row = prefix.clone();
-                    row.push(o.clone());
-                    next.push(row);
+                if programs.len() > 1 {
+                    let paid = row.split_off(start);
+                    if seen.insert(paid.clone()) {
+                        options.push(paid);
+                    }
                 }
             }
-            partial = next;
+            if programs.len() != 1 {
+                let Some(first) = options.first() else { continue 'world };
+                row.extend_from_slice(first);
+                if options.len() > 1 {
+                    choices.push((start..row.len(), options, 0));
+                }
+            }
         }
-        for row in partial {
-            if found.insert(row.clone()) {
-                order.push(row);
+        // Enumerate the same Cartesian product in declaration order, last
+        // group fastest. Only a group with distinct payouts needs a cursor.
+        // A deterministic ladder writes each payout once per world.
+        'product: loop {
+            if !found.contains(&row) {
+                found.insert(row.clone());
+                let mut offset = 0;
+                let mut realized = Vec::with_capacity(groups.len());
+                for group in groups {
+                    let end = offset + group.members.len();
+                    realized.push(row[offset..end].iter().map(|&i| outcomes[i].clone()).collect());
+                    offset = end;
+                }
+                rows.push(realized);
             }
+            for (span, options, index) in choices.iter_mut().rev() {
+                *index += 1;
+                if *index == options.len() {
+                    *index = 0;
+                }
+                row[span.clone()].copy_from_slice(&options[*index]);
+                if *index != 0 {
+                    continue 'product;
+                }
+            }
+            break;
         }
     }
-    let rows: Vec<GroupRow> = order
-        .into_iter()
-        .map(|row| {
-            row.into_iter()
-                .map(|group| group.into_iter().map(|i| outcomes[i].clone()).collect())
-                .collect()
-        })
-        .collect();
     Ok(Ok(rows))
 }
 
@@ -1162,7 +1180,7 @@ pub struct CredalEGraph {
     revision: u64,
     /// The rows the last lowering found for each set of claims, by the clauses that state them
     /// as they stood: a set whose clauses have not changed since is not searched again.
-    lowered_rows: std::cell::RefCell<BTreeMap<RowsKey, Result<Allowed, Unlowered>>>,
+    lowered_rows: std::cell::RefCell<BTreeMap<ClauseId, FactorRows>>,
     /// Since the last [`Self::take_changed`]: the clauses whose edges changed, and every span of
     /// the components those changes touched, before and after.
     changed_clauses: BTreeSet<ClauseId>,
@@ -1174,6 +1192,11 @@ pub struct CredalEGraph {
 
 /// The claims of one factor, in order, each with its clause and that clause's revision.
 type RowsKey = Vec<(ClauseId, u64, ClaimKey)>;
+
+/// A closed component contains every member of each of its factors, including
+/// the first. Use that clause to locate a bucket, and the entire ordered key
+/// to decide whether the rows are reusable.
+type FactorRows = BTreeMap<RowsKey, std::sync::Arc<Result<Allowed, Unlowered>>>;
 
 fn hash_mag(h: &mut Sha256, m: &Mag) {
     let n = m.limb_len();
@@ -2239,20 +2262,7 @@ impl CredalEGraph {
         // last lowering keeps the rows found then; the rest are searched, and only this
         // lowering's sets are kept.
         let keep = domain.is_empty() && fixed.is_empty();
-        let mut before = if keep {
-            std::mem::take(&mut *self.lowered_rows.borrow_mut())
-        } else {
-            BTreeMap::new()
-        };
-        // A scope's lowering replaces only what its own clauses state: every other set is kept.
-        let mut kept: BTreeMap<RowsKey, Result<Allowed, Unlowered>> = BTreeMap::new();
-        if let Some(scope) = scope {
-            let (inside, outside) = std::mem::take(&mut before)
-                .into_iter()
-                .partition(|(key, _)| key.iter().any(|(clause, _, _)| scope.contains(clause)));
-            before = inside;
-            kept = outside;
-        }
+        let mut kept: BTreeMap<ClauseId, FactorRows> = BTreeMap::new();
         let mut rows_of = |claims: &[LoweredClaim], members: &[usize]| -> Result<Result<Allowed, Unlowered>, String> {
             if !keep {
                 return factor_over(claims, members);
@@ -2263,15 +2273,20 @@ impl CredalEGraph {
                 let revision = self.revisions.get(&c.clause).copied().ok_or("a claim of no clause")?;
                 key.push((c.clause.clone(), revision, c.claim.clone()));
             }
-            if let Some(found) = kept.get(&key) {
-                return Ok(found.clone());
+            let (owner, _, _) = key.first().ok_or("a factor without claims")?;
+            let rows = kept.entry(owner.clone()).or_default();
+            if let Some(found) = rows.get(&key) {
+                return Ok(found.as_ref().clone());
             }
-            let found = match before.get(&key) {
-                Some(found) => found.clone(),
-                None => factor_over(claims, members)?,
+            let cached = self.lowered_rows.borrow().get(owner)
+                .and_then(|bucket| bucket.get(&key)).cloned();
+            let found = match cached {
+                Some(found) => found,
+                None => std::sync::Arc::new(factor_over(claims, members)?),
             };
-            kept.insert(key, found.clone());
-            Ok(found)
+            let result = found.as_ref().clone();
+            rows.insert(key, found);
+            Ok(result)
         };
         let mut certified_factors = Vec::new();
         let mut credal_factors = Vec::new();
@@ -2342,7 +2357,19 @@ impl CredalEGraph {
             }
         }
         if keep {
-            *self.lowered_rows.borrow_mut() = kept;
+            // Commit only after every factor lowered. A withdrawn final member
+            // leaves an empty bucket, so remove its old rows even without a replacement.
+            let mut cache = self.lowered_rows.borrow_mut();
+            if let Some(scope) = scope {
+                for clause in scope {
+                    cache.remove(clause);
+                }
+                for (owner, rows) in kept {
+                    cache.insert(owner, rows);
+                }
+            } else {
+                *cache = kept;
+            }
         }
         Ok(out)
     }
@@ -2859,6 +2886,62 @@ mod tests {
         rows.iter()
             .map(|r| r.iter().map(|v| NormativeOutcome::Cash(q(v))).collect())
             .collect()
+    }
+
+    #[test]
+    fn joint_choices_preserve_program_coupling_and_world_order() {
+        let zero = simple_graph("0");
+        let one = simple_graph("1");
+        let fixed = Bindings::new();
+        let member = || Member { fixed: &fixed, slots: 0 };
+        let groups = [
+            Group { members: vec![member(), member()], programs: vec![&zero, &one, &zero] },
+            Group { members: vec![member()], programs: vec![&one] },
+            Group { members: vec![member()], programs: vec![&one, &zero] },
+        ];
+        let Ok(rows) = joint_rows(&groups).unwrap() else { panic!("cash awards") };
+        let cash = |v| NormativeOutcome::Cash(Q::from_u64(v));
+        let expected: Vec<GroupRow> = [(0, 1), (0, 0), (1, 1), (1, 0)].into_iter()
+            .map(|(a, b)| vec![vec![cash(a), cash(a)], vec![cash(1)], vec![cash(b)]])
+            .collect();
+        assert!(rows == expected);
+    }
+
+    #[test]
+    fn scoped_rows_survive_an_unrelated_revision_and_leave_on_withdrawal() {
+        let mut graph = CredalEGraph::default();
+        let strike = |graph: &mut CredalEGraph, layer: &str, series: &str, value: &str| {
+            let slot = span(layer, 10, 12);
+            let observation = span(series, 0, 9);
+            graph.apply_clause_delta(clause(layer, 0, 60), vec![
+                reading(layer, &observation, &slot),
+                writes(layer, &slot, value),
+            ]).unwrap();
+        };
+        strike(&mut graph, "a", "first", "52");
+        strike(&mut graph, "b", "first", "53");
+        strike(&mut graph, "c", "second", "52");
+        strike(&mut graph, "d", "second", "53");
+        let first = graph.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert_eq!(first.factors.len(), 2);
+        let cached = |graph: &CredalEGraph, layer: &str| {
+            graph.lowered_rows.borrow()[&clause(layer, 0, 60)].values().next().unwrap().clone()
+        };
+        let unchanged = cached(&graph, "c");
+        graph.track_changes();
+        strike(&mut graph, "b", "first", "52");
+        let mut scope = graph.take_changed();
+        graph.connected(&mut scope);
+        let revised = graph.lower_changed(&scope).unwrap();
+        assert_eq!(revised.factors.len(), 1);
+        assert_eq!(rows_of(&revised.factors[0].allowed).len(), 2);
+        assert!(Arc::ptr_eq(&unchanged, &cached(&graph, "c")));
+        graph.apply_clause_delta(clause("b", 0, 60), Vec::new()).unwrap();
+        let mut scope = graph.take_changed();
+        graph.connected(&mut scope);
+        assert!(graph.lower_changed(&scope).unwrap().factors.is_empty());
+        assert_eq!(graph.lowered_rows.borrow().len(), 1);
+        assert!(Arc::ptr_eq(&unchanged, &cached(&graph, "c")));
     }
 
     /// Two strikes on one observation admit exactly the rows of an implication: the higher

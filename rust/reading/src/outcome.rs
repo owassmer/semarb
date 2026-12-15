@@ -181,7 +181,12 @@ impl Compiler {
         }
     }
 
-    fn witnesses(&mut self, view: &View, term: &VenueTermRecord) -> Result<Arc<[Witness]>, String> {
+    fn witnesses(
+        &mut self,
+        view: &View,
+        term: &VenueTermRecord,
+        retry: &mut dyn FnMut(&SourceVersion),
+    ) -> Result<Arc<[Witness]>, String> {
         if term.provenance.is_empty() {
             return Err("uncited settlement terms".into());
         }
@@ -226,7 +231,7 @@ impl Compiler {
             let doc = if let Some(r) = recorded {
                 let retained = r.body.as_ref().ok_or("missing retained publication")?;
                 let load = crate::corpus::blob_read(&self.bodies);
-                Document::from_retained(retained, load)?
+                Document::from_retained(retained, load).inspect_err(|_| retry(&c.version))?
             } else {
                 self.prior
                     .as_ref()
@@ -259,6 +264,16 @@ impl Compiler {
     /// Deriving the outcome from underlying facts additionally needs the
     /// applicable governing program or the parent's bound leg circuit.
     pub fn compile(&mut self, view: &View, listing: &Listing) -> Result<Settlement, String> {
+        self.compile_tracking(view, listing, &mut |_| {})
+    }
+
+    /// A retained body can become readable again without a change of edition.
+    pub(crate) fn compile_tracking(
+        &mut self,
+        view: &View,
+        listing: &Listing,
+        retry: &mut dyn FnMut(&SourceVersion),
+    ) -> Result<Settlement, String> {
         let current = view.listing(&listing.agreement).ok_or("retired listing")?;
         if current.params != listing.params
             || current.records != listing.records
@@ -271,7 +286,7 @@ impl Compiler {
         let (term, spec) = view
             .public_spec(listing)?
             .ok_or("no applicable settlement terms")?;
-        let witnesses = self.witnesses(view, term)?;
+        let witnesses = self.witnesses(view, term, retry)?;
         let mut records = listing.records.clone();
         records.extend_from_slice(view.venue_term_records(&term.origin, &term.id));
         records.extend(witnesses.iter().filter_map(|w| match &w.provenance {
