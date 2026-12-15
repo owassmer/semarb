@@ -157,12 +157,12 @@ impl Split {
         if let Some(step) = self.publisher.take(env).map_err(|e| e.to_string())? {
             self.lane.apply(&step.step.transition);
             self.stage()?;
-            let Followed::Step(applied) = self.follower.poll().map_err(|e| format!("{e:?}"))?
+            let Followed::Step(mut applied) = self.follower.poll().map_err(|e| format!("{e:?}"))?
             else {
                 return Err(format!("missing exact publication at {}", env.seq.0));
             };
             if tally.s1_deferred_mode {
-                tally.step_published(&applied, self.folded())?;
+                tally.step_published(&mut applied, self.folded())?;
             } else {
                 tally.step(&applied.receipt, self.folded(), &applied.outcome)?;
             }

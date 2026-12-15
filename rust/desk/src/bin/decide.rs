@@ -57,7 +57,7 @@ use reading::outcome::Compiler;
 use reading::semantic::{
     egraph::LoweredJointRelation,
     publication::{Delta, Publication, Totals},
-    live::SystemOne,
+    live::{SystemOne, TermClock},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -750,7 +750,7 @@ fn prepare_at(
     let menu = menu_digest(&scoped);
     let obs_law_count = obs_laws.laws.len();
     if let Some((snapshot, _)) = reaction {
-        snapshot.freeze(&scoped, menu);
+        snapshot.freeze(&scoped, menu, Arc::clone(&books.clocks))?;
     }
     // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
     let (credal, refused) = CredalSet::from_system_one(lowered, &source_risk(2), kinds)?;
@@ -810,6 +810,7 @@ fn prepare_at(
     }
     let semantic_revision = evidence.semantic_delta.revision;
     let semantic_revision_claims = evidence.semantic_delta.changed_claims.len();
+    let semantic_lowered_claims = evidence.semantic_delta.lowered_claims;
     let system_one = lowered_summary(&evidence.census, &evidence.totals, lowered, &credal);
     let sleeves = evidence.sleeves.clone();
     let realized_cash = sleeves.realized_cash(&view.view);
@@ -885,6 +886,7 @@ fn prepare_at(
                     "menu_stages": scoped.timing,
                     "semantic_revision": semantic_revision,
                     "semantic_revision_claims": semantic_revision_claims,
+                    "semantic_lowered_claims": semantic_lowered_claims,
                 });
                 let authorizations =
                     authorize_requests(&mut requests, |request| times.observed(request, issued_at))?;
@@ -1549,6 +1551,7 @@ struct Tally {
     s1_deferred_mode: bool,
     s1_queue: VecDeque<SemanticReceipt>,
     s1_view: Folded,
+    term_clock: TermClock,
     s1_deferred: Vec<S1Batch>,
     seed_digest: Option<[u8; 32]>,
     first_ns: u64,
@@ -1580,6 +1583,7 @@ impl Tally {
             s1_deferred_mode,
             s1_queue: VecDeque::new(),
             s1_view: Folded::default(),
+            term_clock: TermClock::default(),
             s1_deferred: Vec::new(),
             seed_digest: None,
             first_ns: 0,
@@ -1657,7 +1661,8 @@ impl Tally {
         view: &Folded,
         step: &intake::FoldOutcome,
     ) -> Result<(), String> {
-        if step.events.iter().any(semantic_event) {
+        let crossed = self.term_clock.receipt(step.stamp.wall_ns, &step.events);
+        if crossed || step.events.iter().any(semantic_event) {
             self.apply_semantics(view, &step.events)?;
         }
         self.step_fast_only(receipt, view, step)
@@ -1677,7 +1682,8 @@ impl Tally {
         step: &mut intake::FoldOutcome,
     ) -> Result<(), String> {
         self.step_fast_only(receipt, view, step)?;
-        if step.events.iter().any(semantic_event) {
+        let crossed = self.term_clock.receipt(step.stamp.wall_ns, &step.events);
+        if crossed || step.events.iter().any(semantic_event) {
             let mut events = std::mem::take(&mut step.events);
             events.retain(semantic_event);
             self.s1_queue.push_back(SemanticReceipt { seq: step.cut, stamp: step.stamp, events });
@@ -1688,6 +1694,9 @@ impl Tally {
     fn apply_deferred(&mut self, receipt: SemanticReceipt) -> Result<(), String> {
         // A later receipt may already have superseded this listing or its
         // source on the market follower. Advance only the semantic projection.
+        if receipt.events.iter().all(|e| matches!(e, view::Event::StreamTick { .. })) {
+            self.s1_view.view.advance(receipt.seq, receipt.stamp);
+        }
         for event in &receipt.events {
             if !matches!(event, view::Event::StreamTick { .. }) {
                 self.s1_view.apply(receipt.seq, receipt.stamp, event);

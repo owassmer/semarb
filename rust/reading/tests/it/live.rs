@@ -572,10 +572,10 @@ fn a_stored_issuer_pdf_recovers_on_verified_redelivery_and_matches_inline_loweri
     }));
     let mut header = codec::declared_frame("issuer", "http/governing", "", 1, &governing_record(url, body))
         .expect("governing frame");
-    let [view::Event::SourceServed { body, body_stored, .. }] = header.as_mut_slice() else {
+    let [view::Event::SourceServed { body_stored, .. }] = header.as_mut_slice() else {
         return Err("expected one governing publication".into());
     };
-    *body = None;
+    // Intake hydrates the bytes for the view to verify before retaining only the digest.
     *body_stored = true;
     let publish = |view: &mut view::Folded, one: &mut SystemOne| {
         let seq = view.cut_u64();
@@ -1356,6 +1356,13 @@ fn a_combination_is_a_certified_function_of_the_legs_it_declares() {
     assert_eq!(functions.len(), 2);
     for f in &functions {
         assert!(f.authorities.iter().all(WallAuthority::certified));
+        // Entering a component through a leg must also reach its output.
+        let leg = f.claims.first().expect("a combination leg");
+        let agreement = exact::name::Agreement::of(exact::name::Scoped::of(
+            leg.registry.as_bytes(), leg.code.as_bytes(),
+        ));
+        let component = one.factors(&[agreement]).expect("leg closure");
+        assert!(component.factors.iter().any(|other| other.claims == f.claims));
         // The legs, then the combination itself.
         assert!(f.claims.len() == 3 || f.claims.len() == 4, "{}", f.claims.len());
     }
@@ -1801,13 +1808,32 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
     let mut restated = 0;
     let mut step = |view: &mut view::Folded, one: &mut SystemOne, kept: &mut reading::semantic::publication::Publication, body: Vec<u8>| {
         frame(view, one, "kalshi", "rest/markets", &body);
+        let prior = kept.delta().revision;
         let scope = kept.update(one).expect("the frame's changes");
-        restated += kept.snapshot().claims.iter().filter(|c| scope.contains(&c.clause)).count();
+        assert_eq!(kept.delta().parent, Some(prior));
+        assert_eq!(kept.delta().revision, prior + 1);
+        for claim in &kept.snapshot().claims {
+            if scope.contains(&claim.clause) {
+                assert!(kept.delta().changed_claims.contains(&claim.claim));
+            }
+        }
+        restated += kept.delta().lowered_claims;
         let whole = one.lowered().expect("lowered");
         same_relation(kept.snapshot(), &whole).expect("the kept relation is the whole lowering");
+        let rows = |factors: &[reading::semantic::egraph::JointFactor]| {
+            factors.iter().map(|factor| match &factor.allowed {
+                Allowed::Function { .. } => 0,
+                Allowed::Rows(values) => values.len(),
+            }).sum::<usize>()
+        };
+        assert_eq!(kept.totals().factor_rows, rows(&whole.factors));
+        assert_eq!(kept.totals().credal_factor_rows, rows(&whole.credal_factors));
+        assert_eq!(kept.totals().unlowered.values().sum::<usize>(), whole.unlowered.len());
+        let delta = kept.delta().clone();
         let held = kept.snapshot().clone();
         assert!(kept.update(one).expect("no change").is_empty());
         assert!(std::sync::Arc::ptr_eq(&held, kept.snapshot()));
+        assert!(std::sync::Arc::ptr_eq(&delta, kept.delta()));
         frames += 1;
     };
     for chunk in markets.chunks(7) {
@@ -1934,7 +1960,7 @@ fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart
                     Some("observation term its issuer's groups read, among those reproducing the values recorded"),
                     "{kind}"
                 );
-                assert_eq!((*pairs, *disagreements), (u64::try_from(KEPT).expect("a count"), 0));
+                assert_eq!((*pairs, *disagreements), (1, 0), "one release per strike ladder");
             }
             WallAuthority::VenueEnforced { .. } | WallAuthority::Compiled { .. } => {
                 panic!("a term induced from recorded values is credal")
@@ -2001,4 +2027,28 @@ fn late_publication_completes_the_recorded_window_once() -> Result<(), String> {
     }
     assert_eq!(one.census().observed.determinations, 188);
     Ok(())
+}
+
+#[test]
+fn declared_contract_boundaries_invalidate_on_the_first_crossing_in_either_direction() {
+    let mut clock = reading::semantic::live::TermClock::default();
+    let (view, _) = folded_on(&[]);
+    let mut term = view.all_structural_venue_terms()
+        .find(|term| matches!(term.rule, view::terms::VenueTermRule::ContractSpec(_)))
+        .expect("recorded contract specification").clone();
+    let start = 1_797_134_400_000_000_000;
+    let end = start + 10;
+    term.effective_from = Some(view::terms::utc_from_wall_ns(start));
+    term.effective_until = Some(view::terms::utc_from_wall_ns(end));
+    let event = view::Event::VenueTermDeclared(term.clone());
+    assert!(!clock.receipt(start - 1, &[event]));
+    assert!(clock.receipt(start, &[]));
+    assert!(!clock.receipt(end - 1, &[]));
+    assert!(clock.receipt(end, &[]));
+    assert!(!clock.receipt(end, &[]));
+    assert!(clock.receipt(end - 1, &[]));
+    term.effective_until = None;
+    assert!(!clock.receipt(end - 1, &[view::Event::VenueTermDeclared(term)]));
+    assert!(!clock.receipt(end, &[]));
+    assert!(clock.receipt(start - 1, &[]));
 }

@@ -1709,6 +1709,30 @@ mod tests {
     }
 
     #[test]
+    fn menu_changes_span_skipped_cuts_and_restart_requires_a_full_read() {
+        use crate::encoding::{decode_all, Encoded};
+        let mut f = setup(false);
+        let first = f.cut_u64();
+        declare(&mut f, "A", first);
+        f.apply(first + 1, stamp(first + 1), &Event::LifecycleSignal {
+            origin: "venue".into(), target: agreement("X_NO"), kind: LifecycleKind::Halted,
+            detail: "halt".into(), effective_at: None,
+        });
+        f.apply(first + 2, stamp(first + 2), &Event::WordStated { acting: vec!["venue".into()] });
+        let changes = f.menu_changes_since(first).unwrap();
+        assert_eq!(changes.listings, BTreeSet::from([scoped_key(agreement("A").id())]));
+        assert_eq!(changes.lifecycle, BTreeSet::from([scoped_key(agreement("X_NO").id())]));
+        assert!(changes.all_funding);
+        assert_eq!(f.menu_changes_since(first).unwrap(), changes);
+        assert!(f.menu_changes_since(first + 1).unwrap().listings.is_empty());
+        let mut bytes = Vec::new();
+        f.view.encode(&mut bytes);
+        let restored: View = decode_all(&bytes).unwrap();
+        assert!(restored.menu_changes_since(first).is_none());
+        assert_eq!(restored.menu_changes_since(f.cut_u64()).unwrap(), MenuChanges::default());
+    }
+
+    #[test]
     fn a_quiet_canonical_book_invalidates_its_alias_at_the_effective_halt() {
         let mut f = setup(true);
         let mut index = DepthIndex::default();
