@@ -67,6 +67,52 @@ fn each_plane_reads_its_own_frames_and_only_advances_past_the_others() {
     }
 }
 
+fn open_book() -> (Vec<u8>, String) {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/fixtures/polymarket-us/book_open_no_settlement.json"
+    )).expect("recorded PMUS book");
+    let payload = &fixture["payload"];
+    let slug = payload["marketData"]["marketSlug"].as_str().expect("market slug");
+    (serde_json::to_vec(payload).expect("market frame"), slug.to_owned())
+}
+
+#[test]
+fn native_depth_preserves_the_recorded_book_and_rejects_malformed_sides_atomically() {
+    use intake::liquidity::{apply_cell, cell_read_to_market, socket_book_to_cell_read};
+    use view::{Event, Market, OriginState, Stamp};
+
+    let origin = "polymarket-us";
+    let (payload, _) = open_book();
+    let events = codec::declared_frame(origin, "ws/markets", "", 303, &payload).unwrap();
+    let snapshot = events.iter().find(|event| matches!(event, Event::BookSnapshot { .. })).unwrap();
+    let Event::BookSnapshot { listing, sequence, .. } = snapshot else { unreachable!() };
+    let mut reference = Market::default();
+    let stamp = Stamp { wall_ns: 123, monotonic_ns: 91 };
+    reference.apply_delivery(42, stamp, snapshot, sequence.is_some(), None, |_| {
+        OriginState { epoch: 2, in_maintenance: false }
+    });
+    let book = reference.book(origin, listing).expect("whole recorded book");
+    let cell = socket_book_to_cell_read(book);
+    assert_eq!((cell.bids.len(), cell.asks.len()), (31, 14));
+    let mut market = cell_read_to_market(origin, listing, &cell).unwrap();
+    assert_eq!(market.book(origin, listing), Some(book));
+    assert_eq!(socket_book_to_cell_read(market.book(origin, listing).unwrap()), cell);
+
+    let mut invalid = cell.clone();
+    invalid.bids.swap(0, 1);
+    assert!(apply_cell(&mut market, origin, listing, &invalid).is_err());
+    invalid = cell.clone();
+    invalid.asks[1].0 = invalid.asks[0].0;
+    assert!(apply_cell(&mut market, origin, listing, &invalid).is_err());
+    invalid = cell.clone();
+    invalid.asks.last_mut().unwrap().1 = 0;
+    assert!(apply_cell(&mut market, origin, listing, &invalid).is_err());
+    invalid = cell;
+    invalid.ask_scales.1 = u8::MAX;
+    assert!(apply_cell(&mut market, origin, listing, &invalid).is_err());
+    assert_eq!(market.book(origin, listing), Some(book));
+}
+
 /// A PMUS open is carried by a market-only book. Capture retains the venue's lifecycle
 /// independently so both the catalog and the exact ledger see it after a restart.
 #[test]
@@ -75,10 +121,7 @@ fn a_market_only_open_reaches_the_catalog_through_its_retained_lifecycle() {
     use tape::record::{Direction, Record, Seq};
     use view::Event;
 
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../rows/evidence/fixtures/polymarket-us/book_open_no_settlement.json"
-    )).expect("recorded PMUS book");
-    let payload = serde_json::to_vec(&fixture["payload"]).expect("market frame");
+    let (payload, listing_code) = open_book();
     let origin = "polymarket-us";
     let channel = "ws/markets";
     let stream = 303;
@@ -164,7 +207,7 @@ fn a_market_only_open_reaches_the_catalog_through_its_retained_lifecycle() {
         cut: Seq(1),
         model_training_cut: Seq(0),
         listing_registry: "polymarket-us market".into(),
-        listing_code: fixture["payload"]["marketData"]["marketSlug"].as_str().unwrap().into(),
+        listing_code,
         probabilities: vec!["0.5".into(), "0.5".into()],
         weights_sha256: [0; 32],
         manifest_blob: None,
@@ -212,10 +255,7 @@ fn a_sparse_checkpoint_is_due_by_receipts_and_restarts_at_its_step() {
     use intake::{bus::Publisher, lifecycle, ops};
     use std::num::NonZeroU64;
     use tape::record::{Direction, Record, Seq};
-    let data: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../rows/evidence/fixtures/polymarket-us/book_open_no_settlement.json"
-    )).unwrap();
-    let payload = serde_json::to_vec(&data["payload"]).unwrap();
+    let (payload, _) = open_book();
     let event = codec::declared_frame("polymarket-us", "ws/markets", "", 303, &payload).unwrap()
         .into_iter().find(|event| matches!(event, view::Event::LifecycleSignal { .. })).unwrap();
     for keep in [ops::Keep::Every, ops::Keep::Newest] {

@@ -10,7 +10,7 @@ use exact::instant::UtcInstant;
 use exact::liquidity::RouteUse;
 use exact::name::Agreement;
 use exact::num::{Cmp, Mag, PosMag, Sign, Q};
-use exact::schema::{BookExtent, BookLevel, Side};
+use exact::schema::{BookExtent, Side};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tape::record::Seq;
@@ -18,7 +18,7 @@ use tape::shm::cells::{CellRead, NO_BOOK, NO_SEQUENCE, NOT_INTEGER};
 use view::liquidity::{
     check_inventory_uses, reserved_uses_with_extra, RecordedLiquidityReservation, RecordedRouteUse,
 };
-use view::{Event, OriginState, Stamp};
+use view::{Ladder, OriginState, Stamp};
 
 // classified(wire_fact): base-10 decimal radix for tape::shm::cells fixed-point book levels
 const DECIMAL_BASE: u128 = 10;
@@ -55,65 +55,35 @@ pub fn cell_read_to_market(
     listing: &Agreement,
     cell: &CellRead,
 ) -> Result<view::Market, String> {
-    let (event, stamp, state, sequenced) = cell_read_to_snapshot(origin, listing, cell)?;
     let mut market = view::Market::default();
-    market.apply_delivery(cell.receipt, stamp, &event, sequenced, None, |_| state);
+    apply_cell(&mut market, origin, listing, cell)?;
     Ok(market)
 }
 
-/// A cell's book as the full-book snapshot a fold applies, with the stamps of the receipt that
-/// changed it, the origin's state as the cell states it (its epoch, and not in maintenance: an
-/// origin's maintenance is its own cell's), and whether the venue sequences the book. The one
-/// conversion from a cell to the fold's market: [`cell_read_to_market`] applies it to a market of
-/// its own, [`crate::markets::Markets::overlay`] to a follower's.
-pub fn cell_read_to_snapshot(
+/// Apply the cell's complete decimal ladders in their own units. Both the
+/// follower and custody use the fold's snapshot rules at the cell's receipt.
+pub fn apply_cell(
+    market: &mut view::Market,
     origin: &str,
     listing: &Agreement,
     cell: &CellRead,
-) -> Result<(Event, Stamp, OriginState, bool), String> {
+) -> Result<(), &'static str> {
     if (cell.flags & NO_BOOK) != 0 {
-        return Err("liquidity_authoritative_book_unestablished".to_owned());
+        return Err("liquidity_authoritative_book_unestablished");
     }
     if (cell.flags & NOT_INTEGER) != 0 {
-        return Err("liquidity_cell_not_integer".to_owned());
+        return Err("liquidity_cell_not_integer");
     }
-    let mut bids = Vec::with_capacity(cell.bids.len());
-    for &(price, qty) in &cell.bids {
-        bids.push(BookLevel {
-            price: scaled_i64_to_q(price, cell.bid_scales.0)?,
-            qty: scaled_i64_to_q(qty, cell.bid_scales.1)?,
-        });
-    }
-    let mut asks = Vec::with_capacity(cell.asks.len());
-    for &(price, qty) in &cell.asks {
-        asks.push(BookLevel {
-            price: scaled_i64_to_q(price, cell.ask_scales.0)?,
-            qty: scaled_i64_to_q(qty, cell.ask_scales.1)?,
-        });
-    }
-    let sequence = if (cell.flags & NO_SEQUENCE) != 0 {
-        None
-    } else {
-        Some(cell.book_sequence)
-    };
-    let event = Event::BookSnapshot {
-        origin: origin.to_owned(),
-        stream_id: cell.stream_id,
-        listing: listing.clone(),
-        extent: BookExtent::Full,
-        bids,
-        asks,
-        sequence,
-    };
-    let stamp = Stamp {
-        wall_ns: cell.wall_ns,
-        monotonic_ns: cell.monotonic_ns,
-    };
-    let state = OriginState {
-        epoch: cell.epoch,
-        in_maintenance: false,
-    };
-    Ok((event, stamp, state, sequence.is_some()))
+    let bids = Ladder::from_units(&cell.bids, cell.bid_scales, true).ok_or("liquidity_cell_invalid_bids")?;
+    let asks = Ladder::from_units(&cell.asks, cell.ask_scales, false).ok_or("liquidity_cell_invalid_asks")?;
+    let sequence = (cell.flags & NO_SEQUENCE == 0).then_some(cell.book_sequence);
+    market.snapshot(
+        origin, cell.stream_id, listing, BookExtent::Full, &[], &[], sequence,
+        OriginState { epoch: cell.epoch, in_maintenance: false }, sequence.is_some(), None,
+        cell.receipt, Stamp { wall_ns: cell.wall_ns, monotonic_ns: cell.monotonic_ns },
+        Some((bids, asks)),
+    );
+    Ok(())
 }
 
 /// Convert a [`view::SocketBook`] replayed from tape into its exact [`CellRead`] representation:

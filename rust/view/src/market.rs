@@ -375,6 +375,27 @@ impl PartialEq for Ladder {
 impl Eq for Ladder {}
 
 impl Ladder {
+    /// Reconstitute the whole side emitted by `units`. A cell already carries
+    /// positive sizes in strict best-first order, one level per price. Check
+    /// that contract before admitting the side as executable depth.
+    pub fn from_units(raw: &[(i64, i64)], scales: (u8, u8), descending: bool) -> Option<Self> {
+        let (price_scale, qty_scale) = scales;
+        if price_scale > FINEST || qty_scale > FINEST {
+            return None;
+        }
+        let order = if descending { Ordering::Greater } else { Ordering::Less };
+        let mut levels = Vec::with_capacity(raw.len());
+        let mut previous: Option<i64> = None;
+        for &(price, qty) in raw {
+            if qty <= 0 || previous.is_some_and(|p| p.cmp(&price) != order) {
+                return None;
+            }
+            levels.push(Units { price, qty });
+            previous = Some(price);
+        }
+        Some(Self { levels: Levels::Scaled { price_scale, qty_scale, levels } })
+    }
+
     /// The levels a venue states, in its order: each price's last positive statement stands.
     pub fn from_wire(raw: &[BookLevel], descending: bool) -> Self {
         let stated = || raw.iter().rev().filter(|l| l.qty.is_positive());
@@ -824,7 +845,7 @@ impl Market {
         if let Some(listing) = event.ends() {
             self.ending.ended.insert((cut, scoped_key(listing.id())));
         }
-        if let Event::BookSnapshot { listing, .. } | Event::BookUpdates { listing, .. } = event {
+        if let Event::BookUpdates { listing, .. } = event {
             if self.is_retired(listing) {
                 return;
             }
@@ -1129,7 +1150,7 @@ impl Market {
         stamp: Stamp,
         prepared: Option<(Ladder, Ladder)>,
     ) {
-        if at.in_maintenance {
+        if self.is_apart() || !self.takes(cut, listing) || at.in_maintenance {
             return;
         }
         let slot = self.slot_for(origin, listing);
@@ -1523,9 +1544,6 @@ impl PreparedBooks {
             if let Event::BookSnapshot { origin, stream_id, listing, extent: BookExtent::Full, bids, asks, sequence } = event {
                 let prepared = self.ladders.pop_front().expect("one pair of ladders per full snapshot");
                 folded.view.advance(cut, stamp);
-                if folded.market.is_apart() || !folded.market.takes(cut, listing) {
-                    continue;
-                }
                 let at = folded.view.origin_state(origin);
                 folded.market.snapshot(
                     origin, *stream_id, listing, BookExtent::Full, bids, asks, *sequence, at, false, None, cut, stamp,
