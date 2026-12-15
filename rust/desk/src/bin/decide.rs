@@ -29,6 +29,7 @@
 //! constraints with checked prices can enter the opportunity cost of capital.
 
 use desk::markout::{latency::Routes, Fold as Markout};
+use desk::outcome::menu::{current_at, validity_ns};
 use desk::outcome::{
     credal::{source_risk, CredalSet, JointRead},
     fills::Fills,
@@ -2128,27 +2129,6 @@ impl InputTimes {
             }
         }
         current_at(first, at, leg.mode.immediate())
-    }
-}
-
-fn current_at(observed: u64, at: u64, immediate: bool) -> Result<(), String> {
-    if observed > at {
-        return Err("order cites future evidence".into());
-    }
-    let deadline = observed.checked_add(validity_ns(immediate)).ok_or("deadline overflow")?;
-    if deadline <= at {
-        return Err("order evidence expired at decision cut".into());
-    }
-    Ok(())
-}
-
-fn validity_ns(immediate: bool) -> u64 {
-    if immediate {
-        // classified(measured_machine): IOC and cancellation window at observed input
-        2_000_000_000
-    } else {
-        // classified(measured_machine): guarded resting window at observed input
-        5_000_000_000
     }
 }
 

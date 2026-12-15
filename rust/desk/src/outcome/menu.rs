@@ -283,6 +283,27 @@ impl Menu {
     }
 }
 
+pub fn current_at(observed: u64, at: u64, immediate: bool) -> Result<(), String> {
+    if observed > at {
+        return Err("order cites future evidence".into());
+    }
+    let deadline = observed.checked_add(validity_ns(immediate)).ok_or("deadline overflow")?;
+    if deadline <= at {
+        return Err("order evidence expired at decision cut".into());
+    }
+    Ok(())
+}
+
+pub fn validity_ns(immediate: bool) -> u64 {
+    if immediate {
+        // classified(measured_machine): IOC and cancellation window at observed input
+        2_000_000_000
+    } else {
+        // classified(measured_machine): guarded resting window at observed input
+        5_000_000_000
+    }
+}
+
 /// A market the desk can act on at this cut: its displayed book, the terms it
 /// trades under and, for a claim, the settlement terms it pays under.
 struct LiveBook {
@@ -299,6 +320,8 @@ struct LiveBook {
     tick: PosQ,
     units: Q,
     admits_sell: bool,
+    immediate: bool,
+    resting: bool,
     buy_routes: OnceLock<RouteLadder>,
     sell_routes: OnceLock<RouteLadder>,
 }
@@ -309,11 +332,13 @@ fn live_books(
     view: &View,
     bankroll: &BankrollState,
     compiler: &mut Compiler,
-    origin: &str,
-    agreement: &Agreement,
+    cell: &view::market::Cell,
     (bids, asks): (&view::market::Ladder, &view::market::Ladder),
+    (immediate, resting): (bool, bool),
     at: &exact::instant::UtcInstant,
 ) -> Result<Vec<Result<LiveBook, String>>, String> {
+    let origin = cell.origin.as_str();
+    let agreement = &cell.listing;
     if !listing_active(view, origin, agreement, at) {
         return Err("book: listing not open for trading".into());
     }
@@ -339,10 +364,18 @@ fn live_books(
             )),
             Venue::Delivery(..) => None,
         };
-        let (bids, asks) = levels.get_or_insert_with(|| (
-            bids.iter().collect::<Arc<[BookLevel]>>(), asks.iter().collect::<Arc<[BookLevel]>>(),
-        ));
+        // Stale markets still contribute their settlement worlds and
+        // coupling. Only executable orders need a materialized ladder.
+        let (bids, asks) = levels.get_or_insert_with(|| {
+            if immediate || resting {
+                (bids.iter().collect::<Arc<[BookLevel]>>(), asks.iter().collect::<Arc<[BookLevel]>>())
+            } else {
+                (Arc::from([]), Arc::from([]))
+            }
+        });
         Ok(LiveBook {
+            immediate,
+            resting,
             account: account.to_owned(),
             origin: origin.to_owned(),
             agreement: agreement.clone(),
@@ -915,9 +948,9 @@ impl Scoped {
         let mut markets = Vec::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         for cell in &cells {
-            let (bids, asks) = match (&cell.book, &cell.top) {
-                (Some(book), _) => (&book.bids, &book.asks),
-                (None, Some(top)) => (&top.bids, &top.asks),
+            let (bids, asks, stamp) = match (&cell.book, &cell.top) {
+                (Some(book), _) => (&book.bids, &book.asks, book.updated_at),
+                (None, Some(top)) => (&top.bids, &top.asks, top.updated_at),
                 (None, None) => continue,
             };
             let origin = cell.origin.as_str();
@@ -927,7 +960,20 @@ impl Scoped {
                     .or_default() += 1;
                 continue;
             }
-            let alternatives = match live_books(view, bankroll, compiler, origin, &cell.listing, (bids, asks), &now) {
+            let mut eligible = |immediate| {
+                match current_at(stamp.monotonic_ns, at.monotonic_ns, immediate) {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        let mode = if immediate { "immediate" } else { "resting" };
+                        *refusals.entry(format!("book {mode}: {reason}")).or_default() += 1;
+                        false
+                    }
+                }
+            };
+            let modes = (eligible(true), eligible(false));
+            let alternatives = match live_books(
+                view, bankroll, compiler, cell, (bids, asks), modes, &now,
+            ) {
                 Ok(books) => books,
                 Err(reason) => {
                     *refusals.entry(reason).or_default() += 1;
@@ -945,7 +991,7 @@ impl Scoped {
 
         // for_orders adds every outstanding reservation, including alias
         // routes, even when that book is no longer eligible for a new order.
-        let roster = markets.iter().map(|m| (m.origin.clone(), m.agreement.clone()));
+        let roster = markets.iter().filter(|m| m.immediate).map(|m| (m.origin.clone(), m.agreement.clone()));
         let inventory = Arc::new(LiquidityInventory::for_orders(view, &now, roster));
         let reserved = Arc::new(reserved_uses(view, &inventory).map_err(|e| format!("{e:?}"))?);
         let mut routes: BTreeMap<NativeRouteKey, u64> = BTreeMap::new();
@@ -1295,6 +1341,9 @@ impl Scoped {
 
         let mut alternatives = vec![Alternative::hold()];
         for m in &books {
+            if !m.immediate && !m.resting {
+                continue;
+            }
             let conditions = match view::terms::OrderConditions::read(&m.listing, &m.units) {
                 Ok(c) => c,
                 Err(reason) => {
@@ -1306,7 +1355,7 @@ impl Scoped {
             for held in holdings
                 .iter()
                 .map(|&h| &bankroll.holdings[h])
-                .filter(|h| h.origin == m.origin && h.account == m.account && h.holding.listing == m.key)
+                .filter(|h| m.immediate && h.origin == m.origin && h.account == m.account && h.holding.listing == m.key)
             {
                 let exit = opposite(held.holding.side);
                 if exit == Side::Sell && !m.admits_sell {
@@ -1356,7 +1405,7 @@ impl Scoped {
                 // Takes at every displayed level: the order at each level's
                 // price for everything displayed up to it. The decision sizes
                 // each and walks them from the touch.
-                if conditions.limit_mode(false, true).is_ok() {
+                if m.immediate && conditions.limit_mode(false, true).is_ok() {
                     let (levels, round) = if side == Side::Buy {
                         (&m.asks, Rounding::Up)
                     } else {
@@ -1394,6 +1443,9 @@ impl Scoped {
                 }
                 // Resting quotes at the own-side touch and one tick inside
                 // it, sized to what the order's pool could reserve.
+                if !m.resting {
+                    continue;
+                }
                 let passive = if conditions.limit_mode(true, false).is_ok() {
                     Some(LimitMode::POST_ONLY)
                 } else if conditions.limit_mode(false, false).is_ok() {
@@ -1507,7 +1559,7 @@ impl Scoped {
         let claim_books: Vec<&LiveBook> = books
             .iter()
             .copied()
-            .filter(|m| m.settlement.is_some())
+            .filter(|m| m.immediate && m.settlement.is_some())
             .collect();
         match surplus_basket(&domain, &claim_books, routes) {
             Ok(Some(alt)) => alternatives.push(alt),
@@ -1518,7 +1570,7 @@ impl Scoped {
         let spot: Vec<&LiveBook> = books
             .iter()
             .copied()
-            .filter(|m| matches!(&*m.venue, Venue::Delivery(..)))
+            .filter(|m| m.immediate && matches!(&*m.venue, Venue::Delivery(..)))
             .collect();
         alternatives.extend(circuits(&spot, bankroll, routes, refusals));
         Menu::build(
