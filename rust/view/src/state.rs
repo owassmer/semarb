@@ -6635,15 +6635,18 @@ impl View {
                             return;
                         }
                     }
+                    self.bindings.tender(&key);
                     self.rfqs.insert(key, row);
                 }
                 return;
             }
             RfqAction::Deleted => {
+                self.bindings.tender(&key);
                 self.rfqs.remove(&key);
                 return;
             }
             RfqAction::QuoteAccepted | RfqAction::QuoteConfirmed | RfqAction::QuoteExecuted => {
+                self.bindings.tender(&key);
                 if let Some(invitation) = self.rfqs.remove(&key) {
                     row.inherit_terms(&invitation);
                 }

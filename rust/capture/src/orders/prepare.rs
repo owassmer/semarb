@@ -32,6 +32,7 @@ pub(crate) struct Slot {
 
 struct Evidence {
     binding: CustodyBinding,
+    venue: Arc<CustodyBinding>,
     expires: u64,
     prepared_at: u64,
     until: Option<UtcInstant>,
@@ -47,7 +48,7 @@ fn check_group(group: &[Evidence]) -> Result<(), &'static str> {
         let now = clock::now();
         let at = utc_from_wall_ns(now.wall_ns);
         for evidence in group {
-            if !evidence.binding.current() {
+            if !evidence.binding.current() || !evidence.venue.current() {
                 return Err("custody_evidence_changed");
             }
             if now.monotonic_ns >= evidence.expires || now.wall_ns < evidence.prepared_at
@@ -92,6 +93,8 @@ fn bind(
     expires: u64,
     creds: &Credentials,
     failures: &BTreeMap<(String, view::Key), String>,
+    venues: &mut BTreeMap<String, (Arc<CustodyBinding>, Option<UtcInstant>)>,
+    pending: &[PendingIntent],
 ) -> Result<(PreparedSubmission, String, Evidence), String> {
     let view = &folded.view;
     let mut request = exercise.request.clone();
@@ -112,7 +115,10 @@ fn bind(
     let (_, _, account) = destination(view, origin, request.account.as_deref(), &local, &at)
         .map_err(|err| err.reason)?;
     let targets = listings(view, &request)?;
-    let mut until = None;
+    let (venue, mut until) = venues.entry(origin.clone()).or_insert_with(|| {
+        let (binding, until) = view.bind_venue(origin, &at);
+        (Arc::new(binding), until)
+    }).clone();
     for listing in &targets {
         let key = view::scoped_key(listing.id());
         if let Some(reason) = failures.get(&(origin.clone(), key.clone())) {
@@ -138,25 +144,19 @@ fn bind(
         }
     }
     let wire = prepare_request_bytes(folded, &request, &local).map_err(|err| err.reason)?;
-    if let Some((_, debit, _)) = &wire.decoded {
+    if let Some((decoded, debit, _)) = &wire.decoded {
         let asset = Asset::of(Scoped::of(b"asset", wire.asset.as_bytes()));
-        check_pending_funding(view, origin, &account, &asset, debit, &[]).map_err(|err| err.reason)?;
+        let prior: Vec<_> = pending.iter().collect();
+        check_pending_funding(view, origin, &account, &asset, debit, &prior).map_err(|err| err.reason)?;
+        check_order_account(view, origin, &account, decoded, &at, &prior).map_err(|err| err.reason)?;
+        check_shard(view, origin, &account, decoded, &asset, debit, &prior).map_err(|err| err.reason)?;
     }
     let tender = match &request.act {
         Act::RfqQuote { rfq_id, .. } => Some(rfq_id.as_str()),
         _ => None,
     };
-    for (_, term) in view.venue_terms().range((origin.clone(), String::new())..)
-        .take_while(|((venue, _), _)| venue == origin)
-    {
-        for end in [&term.effective_from, &term.effective_until].into_iter().flatten() {
-            if !at.starts_at_or_after(end) {
-                earlier(&mut until, end);
-            }
-        }
-    }
     let binding = view.bind_custody(origin, &account, &targets, tender);
-    Ok((wire, account, Evidence { binding, expires, prepared_at: now.wall_ns, until }))
+    Ok((wire, account, Evidence { binding, venue, expires, prepared_at: now.wall_ns, until }))
 }
 
 impl Context {
@@ -207,8 +207,25 @@ impl Context {
         let creds = self.credentials.clone();
         let work = templates.clone();
         let (through, bound) = self.ledger.now(move |folded| {
+            folded.view.prune_custody_bindings();
+            let mut venues = BTreeMap::new();
+            let mut alternatives = BTreeMap::<u64, Vec<PendingIntent>>::new();
             let rows = work.iter().zip(expires).map(|(exercise, expiry)| {
-                bind(folded, exercise, expiry, &creds, &failures)
+                let column = exercise.request.decision.as_ref().ok_or("missing_decision_reference")?.alternative;
+                let pending = alternatives.entry(column).or_default();
+                let row = bind(folded, exercise, expiry, &creds, &failures, &mut venues, pending)?;
+                let (wire, account, _) = &row;
+                if let Some((decoded, debit, _)) = &wire.decoded {
+                    pending.push(PendingIntent {
+                        seq: folded.view.cut_u64(),
+                        origin: wire.origin.clone(), account: account.clone(),
+                        client_order_id: wire.client_order_id.clone(),
+                        asset: Asset::of(Scoped::of(b"asset", wire.asset.as_bytes())),
+                        worst_debit: debit.clone(), listing_code: Some(decoded.listing_code.clone()),
+                        position: decoded.position_commitment(), liquidity: None, released: false, acted: false,
+                    });
+                }
+                Ok::<_, String>(row)
             }).collect::<Vec<_>>();
             (folded.view.cut_u64(), rows)
         }).map_err(|_| "custody_ledger_ended")?;

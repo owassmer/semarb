@@ -1903,6 +1903,40 @@ fn prepare_request_bytes(
     }
 }
 
+fn check_shard(
+    view: &View,
+    origin: &str,
+    account: &str,
+    wire: &DecodedOrderWire,
+    asset: &Asset,
+    debit: &Q,
+    active_overlay: &[&PendingIntent],
+) -> Result<(), Refusal> {
+    let our_shard = view.listing_param_scalar(origin, &wire.listing_code, b"exchange_index");
+    let pending_shard_debit = match our_shard.as_ref() {
+        Some(shard) => active_overlay
+            .iter()
+            .filter(|pending| {
+                !pending.released
+                    && pending.origin == origin
+                    && pending.account == account
+                    && &pending.asset == asset
+                    && pending.listing_code.as_deref().is_some_and(|code| {
+                        view.listing_param_scalar(origin, code, b"exchange_index")
+                            .as_ref()
+                            == Some(shard)
+                    })
+            })
+            .fold(Q::zero(), |sum, pending| sum.add(&pending.worst_debit)),
+        None => Q::zero(),
+    };
+    let total_shard_debit = debit.add(&pending_shard_debit);
+    if !view.check_shard_funded(origin, account, &wire.listing_code, &total_shard_debit) {
+        return Err(Refusal::recorded(account, "insufficient_shard_balance"));
+    }
+    Ok(())
+}
+
 /// A not-yet-folded order must constrain the very same funding coordinates
 /// as an open order in the keeper. A different currency on the same account
 /// or a recourse-linked account can invalidate the available figure.
@@ -2133,28 +2167,7 @@ fn admit_prepared_with_overlay_and_cell(
         };
         check_order_account(view, origin, account, wire, &now_utc, &active_overlay)?;
         position = wire.position_commitment();
-        let our_shard = view.listing_param_scalar(origin, &wire.listing_code, b"exchange_index");
-        let pending_shard_debit = match our_shard.as_ref() {
-            Some(shard) => active_overlay
-                .iter()
-                .filter(|pending| {
-                    !pending.released
-                        && pending.origin == origin
-                        && pending.account == account
-                        && pending.asset == asset
-                        && pending.listing_code.as_deref().is_some_and(|code| {
-                            view.listing_param_scalar(origin, code, b"exchange_index")
-                                .as_ref()
-                                == Some(shard)
-                        })
-                })
-                .fold(Q::zero(), |sum, pending| sum.add(&pending.worst_debit)),
-            None => Q::zero(),
-        };
-        let total_shard_debit = effective_debit.add(&pending_shard_debit);
-        if !view.check_shard_funded(origin, account, &wire.listing_code, &total_shard_debit) {
-            return Err(Refusal::recorded(account, "insufficient_shard_balance"));
-        }
+        check_shard(view, origin, account, wire, &asset, &effective_debit, &active_overlay)?;
         listing_code = Some(wire.listing_code.clone());
         let listing = view
             .resolved_listing_by_code(origin, &wire.listing_code)
@@ -2658,34 +2671,7 @@ pub fn admit_with_overlay_and_cell(
             if let Ok(wire) = decode_order_wire(origin, raw_body, folded) {
                 check_order_account(view, origin, account, &wire, &now_utc, &active_overlay)?;
                 position = wire.position_commitment();
-                let our_shard =
-                    view.listing_param_scalar(origin, &wire.listing_code, b"exchange_index");
-                let pending_shard_debit = match our_shard.as_ref() {
-                    Some(shard) => active_overlay
-                        .iter()
-                        .filter(|pending| {
-                            !pending.released
-                                && pending.origin == origin
-                                && pending.account == account
-                                && pending.asset == asset
-                                && pending.listing_code.as_deref().is_some_and(|code| {
-                                    view.listing_param_scalar(origin, code, b"exchange_index")
-                                        .as_ref()
-                                        == Some(shard)
-                                })
-                        })
-                        .fold(Q::zero(), |sum, pending| sum.add(&pending.worst_debit)),
-                    None => Q::zero(),
-                };
-                let total_shard_debit = effective_debit.add(&pending_shard_debit);
-                if !view.check_shard_funded(
-                    origin,
-                    account,
-                    &wire.listing_code,
-                    &total_shard_debit,
-                ) {
-                    return Err(Refusal::recorded(account, "insufficient_shard_balance"));
-                }
+                check_shard(view, origin, account, &wire, &asset, &effective_debit, &active_overlay)?;
                 listing_code = Some(wire.listing_code);
             }
         }
