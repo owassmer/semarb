@@ -95,7 +95,7 @@ pub(super) fn publication(
 
 struct Remaining<'a> {
     law: &'a Law,
-    sum: Q,
+    sum: &'a Q,
     count: PosQ,
 }
 
@@ -114,7 +114,7 @@ impl Remaining<'_> {
         let boundary = self.law.boundary(k, enters)?;
         let value = boundary
             .mul(&Q::from_u64(self.law.n_window))
-            .sub(&self.sum)
+            .sub(self.sum)
             .over(Sign::Pos, &self.count);
         if self.law.program.places.is_none() && lower == enters {
             return Ok(Some(value));
@@ -155,10 +155,11 @@ pub(super) fn compile(
     if next <= at_ms {
         return Err("observation: missing past samples prevent a forward guard");
     }
-    let sum = path
-        .values
-        .range(first..next)
-        .fold(Q::zero(), |s, (_, p)| s.add(&p.value));
+    let sum = law.partial_sum.get_or_init(|| {
+        path.values
+            .range(first..next)
+            .fold(Q::zero(), |s, (_, p)| s.add(&p.value))
+    });
     let remaining = Remaining {
         law,
         sum,
