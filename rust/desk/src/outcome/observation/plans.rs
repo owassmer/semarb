@@ -10,6 +10,7 @@ use view::{terms::Fixing, Key};
 type Name = (String, Key);
 type Active = Arc<BTreeMap<Name, Arc<Plan>>>;
 
+#[derive(PartialEq)]
 pub(super) struct Plan {
     pub(super) fixing: Fixing,
     pub(super) regions: ClaimRegions,
@@ -70,6 +71,9 @@ pub(super) struct Changes<'a> {
     pub(super) parent_semantics: Option<u64>,
     pub(super) names: &'a BTreeSet<Name>,
     pub(super) listings: BTreeSet<Key>,
+    pub(super) slots: &'a BTreeSet<usize>,
+    pub(super) streams: &'a BTreeSet<(Key, Key)>,
+    pub(super) declarations: &'a BTreeSet<Key>,
 }
 
 impl Changes<'_> {
@@ -113,14 +117,16 @@ impl Projection {
 }
 
 pub(super) struct Snapshot {
+    pub(super) touched: BTreeSet<Name>,
     pub(super) projection: Projection,
     pub(super) active: Active,
     pub(super) refusals: BTreeMap<String, u64>,
 }
 
 impl State {
-    fn snapshot(&self) -> Snapshot {
+    fn snapshot(&self, touched: BTreeSet<Name>) -> Snapshot {
         Snapshot {
+            touched,
             projection: self.projection.clone(),
             active: self.active.clone(),
             refusals: self.counts.clone(),
@@ -161,7 +167,14 @@ impl Plans {
         scoped: &Scoped,
         market: &view::Market,
         changes: Option<&Changes<'_>>,
+        reset: bool,
     ) -> Result<Snapshot, String> {
+        if reset {
+            self.0
+                .lock()
+                .map_err(|_| "observation plans interrupted")?
+                .revision = None;
+        }
         let inputs = scoped
             .menus
             .iter()
@@ -242,6 +255,7 @@ impl Plans {
                 if !seen.insert(name.clone()) {
                     continue;
                 }
+                dirty.insert(name.clone());
                 state.remove(&name);
                 Arc::make_mut(&mut state.projection.members)
                     .entry(listing.clone())
@@ -267,6 +281,6 @@ impl Plans {
         }
         state.projection.append(market);
         state.revision = current;
-        Ok(state.snapshot())
+        Ok(state.snapshot(dirty))
     }
 }

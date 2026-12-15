@@ -1,7 +1,7 @@
 //! Push forward ONE distribution on a published fixing through every claim reading it.
 //! The joint atoms are the refinement of their payout partitions, never the Cartesian
 //! product of independently priced claims. All statements here belong to K, not Γ.
-mod conditional;
+pub(in crate::outcome) mod conditional;
 pub(super) mod cross;
 mod lognormal;
 pub use lognormal::Lognormal;
@@ -216,12 +216,10 @@ impl Joint {
                 .get(key)
                 .filter(|p| p.readings == group.readings)
                 .cloned();
-            let partition = group
-                .partition
-                .get_or_init(|| match existing {
-                    Some(partition) => partition,
-                    None => group.compile(),
-                });
+            let partition = group.partition.get_or_init(|| match existing {
+                Some(partition) => partition,
+                None => group.compile(),
+            });
             next.insert(key.clone(), partition.clone());
         }
         *retained
@@ -231,6 +229,21 @@ impl Joint {
         Ok(())
     }
 
+    pub(super) fn group_laws(
+        &self,
+        program: &Program,
+        series: &Series,
+        laws: &mut Vec<Law>,
+    ) -> Result<(), Refusal> {
+        if let Some(group) = self.0.get(&(series.clone(), program.clone())) {
+            if group.readings.len() > 1 {
+                group.push_forward(&group.calibrated, laws)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn extend(self, laws: &mut Vec<Law>, mut refuse: impl FnMut(&str)) {
         for group in self.0.into_values() {
             if group.readings.len() > 1 {

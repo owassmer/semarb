@@ -1,14 +1,17 @@
 //! Interpolate total variance in forward log-moneyness and time. Indicative IV
 //! marks are predictors only. Never treat them as executable options or a
 //! risk-neutral measure which certifies a physical payout probability.
-use super::{
-    instant_ns, q_f64, BTreeMap, Folded, GuardSource, Key, Law, QuoteGuard, YEAR,
-};
+use super::{instant_ns, q_f64, BTreeMap, Folded, GuardSource, Key, Law, QuoteGuard, YEAR};
 use exact::{
     schema::{Param, ParamValue},
     unit::{Denominator, Dimension},
 };
-use view::StreamTickState;
+use std::collections::BTreeSet;
+use view::{state::StreamTickKey, StreamTickState};
+type Source = (Key, Key);
+type Pair = (String, String);
+type Slice = (Pair, u64);
+type StreamIndex = BTreeMap<Source, Vec<(StreamTickKey, Option<Key>)>>;
 
 #[derive(Clone)]
 struct Reading {
@@ -62,7 +65,12 @@ fn asset_code(params: &[Param], label: &[u8]) -> Option<String> {
 }
 
 #[derive(Default)]
-pub(super) struct Surfaces {
+pub(in crate::outcome::observation) struct Surfaces {
+    streams: StreamIndex,
+    labels: BTreeMap<Vec<u8>, BTreeSet<StreamTickKey>>,
+    instruments: BTreeMap<Key, BTreeSet<StreamTickKey>>,
+    locations: BTreeMap<Key, Slice>,
+    slices: BTreeMap<Slice, BTreeMap<Key, Node>>,
     curves: BTreeMap<(String, String), BTreeMap<u64, Smile>>,
 }
 
@@ -138,6 +146,7 @@ impl Smile {
     }
 }
 
+#[derive(Clone)]
 struct Node {
     strike: f64,
     forward: Option<Reading>,
@@ -210,9 +219,133 @@ fn lerp(left: f64, right: f64, t: f64) -> f64 {
 }
 
 impl Surfaces {
-    pub fn read(view: &Folded) -> Self {
-        let mut by_instrument = BTreeMap::<Key, Instrument>::new();
-        for tick in view.market.stream_ticks().values() {
+    fn subject(tick: &StreamTickState) -> Option<Key> {
+        if tick.quantity.id().code() != tick.stream_label.as_bytes() {
+            return None;
+        }
+        let (Ok(who), Ok(measure)) = (
+            std::str::from_utf8(tick.party.id().code()),
+            std::str::from_utf8(tick.quantity.id().registry()),
+        ) else {
+            return None;
+        };
+        let meaning = intake::series_meaning(who, measure)?;
+        Some(view::scoped_key(
+            meaning.subject_of(&tick.stream_label)?.id(),
+        ))
+    }
+
+    pub(super) fn labeled(&self, label: &[u8]) -> impl Iterator<Item = &StreamTickKey> {
+        self.labels.get(label).into_iter().flatten()
+    }
+
+    /// Replace the full label set for a changed (publisher, quantity).
+    /// A vanished label invalidates its former subject and quote relations.
+    pub fn update(
+        &mut self,
+        view: &Folded,
+        sources: &BTreeSet<Source>,
+        listings: &BTreeSet<Key>,
+    ) -> (BTreeSet<Pair>, BTreeSet<Vec<u8>>) {
+        let ticks = view.market.stream_ticks();
+        let mut dirty = BTreeSet::new();
+        let mut labels = BTreeSet::new();
+        for (party, quantity) in sources {
+            let source = (party.clone(), quantity.clone());
+            if let Some(previous) = self.streams.remove(&source) {
+                for (id, subject) in previous {
+                    labels.insert(id.2.as_bytes().to_vec());
+                    if let Some(set) = self.labels.get_mut(id.2.as_bytes()) {
+                        set.remove(&id);
+                        if set.is_empty() {
+                            self.labels.remove(id.2.as_bytes());
+                        }
+                    }
+                    if let Some(key) = subject {
+                        if let Some(set) = self.instruments.get_mut(&key) {
+                            set.remove(&id);
+                            if set.is_empty() {
+                                self.instruments.remove(&key);
+                            }
+                        }
+                        dirty.insert(key);
+                    }
+                }
+            }
+            let start = (party.clone(), quantity.clone(), String::new());
+            for (id, tick) in ticks
+                .range(start..)
+                .take_while(|((p, q, _), _)| p == party && q == quantity)
+            {
+                let subject = Self::subject(tick);
+                if let Some(key) = &subject {
+                    dirty.insert(key.clone());
+                    self.instruments
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(id.clone());
+                }
+                let label = id.2.as_bytes().to_vec();
+                labels.insert(label.clone());
+                self.labels.entry(label).or_default().insert(id.clone());
+                self.streams
+                    .entry(source.clone())
+                    .or_default()
+                    .push((id.clone(), subject));
+            }
+        }
+        dirty.extend(
+            listings
+                .iter()
+                .filter(|k| self.instruments.contains_key(*k))
+                .cloned(),
+        );
+        let mut slices = BTreeSet::new();
+        for key in dirty {
+            if let Some(old) = self.locations.remove(&key) {
+                if let Some(nodes) = self.slices.get_mut(&old) {
+                    nodes.remove(&key);
+                    if nodes.is_empty() {
+                        self.slices.remove(&old);
+                    }
+                }
+                slices.insert(old);
+            }
+            if let Some((slice, node)) = self.instrument(view, &key) {
+                self.locations.insert(key.clone(), slice.clone());
+                self.slices
+                    .entry(slice.clone())
+                    .or_default()
+                    .insert(key, node);
+                slices.insert(slice);
+            }
+        }
+        let mut pairs = BTreeSet::new();
+        for slice in slices {
+            let (pair, expiry) = &slice;
+            pairs.insert(pair.clone());
+            let curve = self.curves.entry(pair.clone()).or_default();
+            if let Some(nodes) = self.slices.get(&slice) {
+                let mut smile = Smile::default();
+                for node in nodes.values() {
+                    smile.insert(node.clone());
+                }
+                smile.index();
+                curve.insert(*expiry, smile);
+            } else {
+                curve.remove(expiry);
+                if curve.is_empty() {
+                    self.curves.remove(pair);
+                }
+            }
+        }
+        (pairs, labels)
+    }
+
+    fn instrument(&self, view: &Folded, key: &Key) -> Option<(Slice, Node)> {
+        let mut instrument = Instrument::default();
+        for id in self.instruments.get(key)? {
+            let tick = view.market.stream_ticks().get(id)?;
             let (Ok(who), Ok(measure)) = (
                 std::str::from_utf8(tick.party.id().code()),
                 std::str::from_utf8(tick.quantity.id().registry()),
@@ -222,18 +355,9 @@ impl Surfaces {
             let Some(meaning) = intake::series_meaning(who, measure) else {
                 continue;
             };
-            if tick.quantity.id().code() != tick.stream_label.as_bytes() {
-                continue;
-            }
-            let Some(subject) = meaning.subject_of(&tick.stream_label) else {
-                continue;
-            };
             let Some(reading) = Reading::of(tick) else {
                 continue;
             };
-            let instrument = by_instrument
-                .entry(view::scoped_key(subject.id()))
-                .or_default();
             if !matches!(tick.unit.denominator(), Denominator::One) {
                 continue;
             }
@@ -259,49 +383,28 @@ impl Surfaces {
                 *target = Some(reading);
             }
         }
-        let mut result = Self::default();
-        for ((reg, code), instrument) in by_instrument {
-            if instrument.iv.is_empty() {
-                continue;
-            }
-            let subject = exact::name::Agreement::of(exact::name::Scoped::of(&reg, &code));
-            let Some(listing) = view.listing(&subject) else {
-                continue;
-            };
-            let params = listing.params;
-            let Some(ParamValue::Instant { value }) = field(&params, b"expiration") else {
-                continue;
-            };
-            let Ok(expiry) =
-                instant_ns(value).and_then(|n| u64::try_from(n).map_err(|_| "invalid expiry"))
-            else {
-                continue;
-            };
-            let (Some(base), Some(counter)) = (
-                asset_code(&params, b"base currency"),
-                asset_code(&params, b"counter currency"),
-            ) else {
-                continue;
-            };
-            let Some(node) = Node::of(instrument, &params) else {
-                continue;
-            };
-            result
-                .curves
-                .entry((base, counter))
-                .or_default()
-                .entry(expiry)
-                .or_default()
-                .insert(node);
+        if instrument.iv.is_empty() {
+            return None;
         }
-        for smile in result
-            .curves
-            .values_mut()
-            .flat_map(|curve| curve.values_mut())
-        {
-            smile.index();
-        }
-        result
+        let subject = exact::name::Agreement::of(exact::name::Scoped::of(&key.0, &key.1));
+        let listing = view.listing(&subject)?;
+        let params = listing.params;
+        let Some(ParamValue::Instant { value }) = field(&params, b"expiration") else {
+            return None;
+        };
+        let Ok(expiry) =
+            instant_ns(value).and_then(|n| u64::try_from(n).map_err(|_| "invalid expiry"))
+        else {
+            return None;
+        };
+        let (Some(base), Some(counter)) = (
+            asset_code(&params, b"base currency"),
+            asset_code(&params, b"counter currency"),
+        ) else {
+            return None;
+        };
+        let node = Node::of(instrument, &params)?;
+        Some((((base, counter), expiry), node))
     }
 
     pub fn at(&self, base: &str, counter: &str, law: &Law, level: f64) -> Option<Implied> {

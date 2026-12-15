@@ -12,11 +12,8 @@ use exact::{
     name::{Agreement, Scoped as ScopedName},
     num::{Cmp, Q},
 };
-use reading::semantic::egraph::{Allowed, LoweredJointRelation, NormativeOutcome, WallAuthority};
+use reading::semantic::egraph::{Allowed, JointFactor, NormativeOutcome, WallAuthority};
 use view::{scoped_key, StreamTickState};
-
-type Target = (String, Key);
-type Guards = BTreeMap<Target, Vec<QuoteGuard>>;
 
 struct Indication {
     bid: f64,
@@ -171,7 +168,11 @@ impl Market<'_> {
             StreamPairKey<'_>,
             (Option<&StreamTickState>, Option<&StreamTickState>),
         >::new();
-        for tick in self.view.market.stream_ticks().values() {
+        for tick in needed_by_code
+            .keys()
+            .flat_map(|label| self.surfaces.labeled(label))
+            .filter_map(|id| self.view.market.stream_ticks().get(id))
+        {
             let Some(targets) = needed_by_code.get(tick.stream_label.as_bytes()) else {
                 continue;
             };
@@ -238,16 +239,22 @@ impl Market<'_> {
 
     pub(in crate::outcome::observation) fn transport(
         &self,
-        lowered: &LoweredJointRelation,
+        target_key: &Key,
+        factors: &[std::sync::Arc<JointFactor>],
         index: &Projection,
-        laws: &mut Vec<Law>,
-        dependencies: &mut Guards,
-        engines: &mut BTreeMap<String, u64>,
-        refuse: &mut impl FnMut(&str),
+        output: &mut super::super::delta::Block,
     ) {
+        let super::super::delta::Block {
+            laws,
+            guards: dependencies,
+            engines,
+            refusals,
+            ..
+        } = output;
+        let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
         let active = &index.members;
-        let factors = || lowered.factors.iter().chain(&lowered.credal_factors);
-        let needed = factors()
+        let needed = factors
+            .iter()
             .filter(|factor| {
                 factor
                     .claims
@@ -258,7 +265,7 @@ impl Market<'_> {
             .collect();
         let sources = self.quotes(&needed, index);
         let mut unique = BTreeSet::new();
-        for factor in factors() {
+        for factor in factors {
             let Allowed::Rows(rows) = &factor.allowed else {
                 continue;
             };
@@ -290,6 +297,9 @@ impl Market<'_> {
                         continue;
                     }
                     let key = claim_key(target);
+                    if key != *target_key {
+                        continue;
+                    }
                     let Some(origins) = active.get(&key) else {
                         continue;
                     };
