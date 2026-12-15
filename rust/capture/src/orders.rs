@@ -1932,11 +1932,9 @@ fn check_shard<'a>(
                     && pending.origin == origin
                     && pending.account == account
                     && &pending.asset == asset
-                    && pending.listing_code.as_deref().is_some_and(|code| {
-                        view.listing_param_scalar(origin, code, b"exchange_index")
-                            .as_ref()
-                            == Some(shard)
-                    })
+                    && pending.listing_code.as_deref()
+                        .and_then(|code| view.listing_param_scalar(origin, code, b"exchange_index"))
+                        .is_none_or(|other| &other == shard)
             })
             .fold(Q::zero(), |sum, pending| sum.add(&pending.worst_debit)),
         None => Q::zero(),
