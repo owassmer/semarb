@@ -487,6 +487,11 @@ pub struct Path {
 }
 
 impl Path {
+    fn variance_lookback(shortest_ms: i64) -> i64 {
+        // classified(estimated_band): variance_band starts its first octave at a minute or the window span.
+        shortest_ms.max(60_000)
+    }
+
     fn rebuild_prefix(&mut self) {
         self.extrema = statistic::History::default();
         let mut vc = 0u64;
@@ -660,8 +665,7 @@ impl Path {
     /// fixing's own window) that the path holds: the least and the most of them. `None` where no
     /// lookback holds two returns. Evaluated in O(log N) per octave via inline prefix sums.
     pub fn variance_band(&self, at_ms: i64, shortest_ms: i64) -> Option<(f64, f64)> {
-        // classified(wire_fact): minimum variance estimation window is 60 seconds
-        let mut lookback_ms = shortest_ms.max(60_000);
+        let mut lookback_ms = Self::variance_lookback(shortest_ms);
         let first = self.first_ms()?;
         let hi = self.values.range(..=at_ms).next_back()?.1;
         // classified(wire_fact): variance requires at least two consecutive returns
@@ -1551,6 +1555,7 @@ impl Head {
             agreement,
             trigger: None,
             market: BTreeMap::new(),
+            time_weighted: false,
             statistic,
             risk,
         })
@@ -1887,6 +1892,7 @@ pub struct Calibrated {
     /// Keyed by the raw model boundary after contractual rounding. Joint
     /// projection uses each knot's smile even when a different claim added it.
     pub(super) market: BTreeMap<u64, super::upstream::Lognormal>,
+    time_weighted: bool,
     statistic: statistic::Statistic,
     pub law: Law,
     pub stratum: Stratum,

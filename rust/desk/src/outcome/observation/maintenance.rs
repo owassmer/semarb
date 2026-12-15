@@ -353,7 +353,7 @@ impl State {
                 Ok(mut calibrated) => {
                     let result =
                         price.price(name, &market, &mut calibrated, head, at_ms, &mut output);
-                    price.next = next_time(head, price, &calibrated, &output, at_ms);
+                    price.next = next_time(head, price, &calibrated, at_ms);
                     match result {
                         Ok(()) => Some(calibrated),
                         Err(why) => {
@@ -566,12 +566,14 @@ fn upcoming(head: &Head, series: &Series, at: i64) -> Option<i64> {
 // An IV/realized-variance mixture has continuously changing weights.
 // Other forecasts only change when a sample enters, a return leaves an
 // octave's left edge, or a previously received publication becomes valid.
-fn next_time(head: &Head, price: &Price, c: &Calibrated, out: &Block, at: i64) -> Option<i64> {
+fn next_time(head: &Head, price: &Price, c: &Calibrated, at: i64) -> Option<i64> {
     let law = &c.law;
     if law.n_observed == law.n_window {
         return None;
     }
-    if law.realized_variance && out.engines.contains_key("options surface") {
+    // This input changes even when the preceding probability envelope
+    // was vacuous and emitted no laws or engine counts.
+    if c.time_weighted {
         return at.checked_add(1);
     }
     let path = &head.paths[&price.series];
@@ -586,7 +588,7 @@ fn next_time(head: &Head, price: &Price, c: &Calibrated, out: &Block, at: i64) -
         schedule(first + n * 1000);
     }
     if let Some(first) = path.first_ms() {
-        let mut span = (law.program.seconds * 1000).max(60_000);
+        let mut span = super::Path::variance_lookback(law.program.seconds * 1000);
         loop {
             // variance_band excludes t < at-span+1000. The first
             // retained sample ceases to count at t+span-1000+1.
