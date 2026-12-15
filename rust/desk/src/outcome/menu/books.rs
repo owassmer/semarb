@@ -251,6 +251,7 @@ fn same_claim(left: &super::ClaimEntry, right: &super::ClaimEntry) -> bool {
         && a.term_id == b.term_id
         && a.records == b.records
         && a.law == b.law
+        && a.fixing == b.fixing
         && a.schedule == b.schedule
         && a.quotation_multiplier == b.quotation_multiplier
         && a.witnesses.len() == b.witnesses.len()

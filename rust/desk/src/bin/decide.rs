@@ -708,7 +708,9 @@ fn prepare_at(
         regions: fixings,
         dependencies,
         by_engine,
-    } = obs.laws(lowered, &scoped, issued, kinds, view)?;
+    } = obs.laws_incremental(
+        lowered, &scoped, issued, kinds, view, state.menus.delta(), evidence.semantic_delta,
+    )?;
     for (reason, n) in obs_refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }

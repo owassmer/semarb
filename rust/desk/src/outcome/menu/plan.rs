@@ -42,6 +42,7 @@ impl Basis {
                     && a.listing == b.listing
                     && a.asset == b.asset
                     && a.law == b.law
+                    && a.fixing == b.fixing
                     && a.schedule == b.schedule
                     && a.quotation_multiplier == b.quotation_multiplier
             }
