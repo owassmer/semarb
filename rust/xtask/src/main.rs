@@ -18,6 +18,7 @@
 
 mod ast_audit;
 mod formal;
+mod test_cache;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -227,7 +228,7 @@ pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
     out
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     let bytes =
         fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     Ok(sha256_bytes(&bytes))
@@ -341,7 +342,7 @@ impl CiAccel {
 /// or nextest (`PASS [ t] (i/n) BINARY PATH`). A test's path is its name, or its name under the
 /// module it sits in (`accounts::NAME` in a crate's one integration test binary): the path is cut
 /// at `::` and its last segment compared whole.
-fn test_output_passed_test(output: &str, test_name: &str) -> bool {
+pub(crate) fn test_output_passed_test(output: &str, test_name: &str) -> bool {
     let named = |path: &str| path.rsplit("::").next() == Some(test_name);
     output.lines().any(|line| {
         let toks: Vec<&str> = line.split_whitespace().collect();
@@ -2114,7 +2115,10 @@ impl GateBuild {
 ///    them. A land gate builds none (see [`GateBuild`]).
 /// 3. The tests (`nextest run` on the binaries the build listed, so it calls no cargo) and the
 ///    doctests (`cargo test --doc`, which takes cargo's target lock) side by side. The doctests
-///    compile with the test build's settings, so they link the libraries it built.
+///    compile with the test build's settings, so they link the libraries it built. A land gate
+///    runs only the test binaries no passing run recorded with the same bytes, package
+///    executables and runtime inputs (see test_cache.rs), and reports the others' passes under the
+///    commit whose gate ran them; a release gate runs every one.
 fn run_test_lane(
     paths: &Paths,
     scratch: &Path,
@@ -2177,8 +2181,44 @@ fn run_test_lane(
         .arg(&nextest_config);
     accel.apply(&mut build);
     let listed = run_checked(&mut build, "workspace release test build")?;
-    fs::write(&binaries_metadata, listed)
+    fs::write(&binaries_metadata, &listed)
         .map_err(|err| format!("failed to write {}: {err}", binaries_metadata.display()))?;
+    // A land gate runs the test binaries no passing run recorded with these bytes and inputs
+    // (test_cache.rs); a release gate runs them all.
+    // The record never fails a gate: where it cannot be read or kept, every binary runs.
+    let cache = match test_cache::TestCache::from_env(&paths.repo_root, gate_build == GateBuild::Land) {
+        Ok(cache) => cache,
+        Err(why) => {
+            eprintln!("semarb test cache: off for this gate: {why}");
+            None
+        }
+    };
+    let planned = match &cache {
+        Some(cache) => match serde_json::from_str::<Value>(&listed)
+            .map_err(|err| format!("the test build's binary list is no JSON: {err}"))
+            .and_then(|listed_json| {
+                let plan = cache.plan(&listed_json)?;
+                let run_metadata = scratch.join("nextest-binaries-run.json");
+                fs::write(
+                    &run_metadata,
+                    test_cache::metadata_to_run(&listed_json, &plan.to_run).to_string(),
+                )
+                .map_err(|err| format!("failed to write {}: {err}", run_metadata.display()))?;
+                Ok((plan, run_metadata))
+            }) {
+            Ok(planned) => Some(planned),
+            Err(why) => {
+                eprintln!("semarb test cache: every binary runs: {why}");
+                None
+            }
+        },
+        None => None,
+    };
+    let (plan, run_metadata) = match planned {
+        Some((plan, run_metadata)) => (Some(plan), run_metadata),
+        None => (None, binaries_metadata.clone()),
+    };
+    let runs_nothing = plan.as_ref().is_some_and(|plan| plan.to_run.is_empty());
     let mut metadata = Command::new(&paths.cargo_bin);
     metadata
         .current_dir(&paths.rust_dir)
@@ -2208,13 +2248,16 @@ fn run_test_lane(
     let (run, doc) = thread::scope(|inner| {
         let h_run = inner.spawn(|| {
             let t = Instant::now();
+            if runs_nothing {
+                return (Ok(String::new()), t.elapsed().as_millis());
+            }
             let mut nextest = Command::new(&paths.cargo_bin);
             nextest
                 .current_dir(&paths.rust_dir)
                 .env("PATH", &paths.path_env)
                 .env("NEXTEST_TEST_THREADS", &test_threads)
                 .args(["nextest", "run", "--binaries-metadata"])
-                .arg(&binaries_metadata)
+                .arg(&run_metadata)
                 .arg("--cargo-metadata")
                 .arg(&cargo_metadata)
                 .arg("--config-file")
@@ -2268,9 +2311,36 @@ fn run_test_lane(
     });
     let (run_out, run_ms) = run?;
     let (doc_out, doc_ms) = doc?;
+    // What the record holds and what this gate adds to it: the runner reads the summary line, and
+    // the gate's own checks read a reused pass as the line its recording run printed.
+    let mut reused = String::new();
+    if let (Some(cache), Some(plan)) = (&cache, &plan) {
+        let recorded = match &run_out {
+            Ok(nx) => match run_checked(
+                Command::new("git").current_dir(&paths.repo_root).args(["rev-parse", "HEAD"]),
+                "git rev-parse HEAD",
+            )
+            .and_then(|head| cache.record(plan, nx, head.trim()))
+            {
+                Ok(recorded) => json!(recorded),
+                Err(why) => json!({ "not_recorded": why }),
+            },
+            Err(_) => json!(0),
+        };
+        let summary = json!({
+            "binaries": plan.to_run.len() + plan.cached.len(),
+            "ran": plan.to_run.len(),
+            "cached": plan.cached.len(),
+            "unkeyed": plan.unkeyed,
+            "recorded": recorded,
+            "cached_binaries": plan.cached.iter().map(|b| b.binary_id.clone()).collect::<Vec<_>>(),
+            "inputs_sha256": cache.inputs(),
+        });
+        reused = format!("semarb test cache: {summary}\n{}", test_cache::cached_lines(&plan.cached));
+    }
     match (run_out, doc_out) {
         (Ok(nx), Ok(doc)) => Ok(TestLaneOut {
-            stdout: format!("{nx}\n{doc}"),
+            stdout: format!("{reused}{nx}\n{doc}"),
             release_binaries,
             build_ms,
             bins_ms,

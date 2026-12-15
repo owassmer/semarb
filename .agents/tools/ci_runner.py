@@ -54,6 +54,9 @@ PER_COMMIT_MODES = ("fast", "release")
 # and publishing no binaries (rust/xtask/src/main.rs, GateBuild). The release gate keeps the
 # shipping binaries' target and publishes what it tested; a release is staged from one.
 LAND_GATE_MODE = "land-gate"
+# A land gate's record of the test binaries that passed (rust/xtask/src/test_cache.rs): a binary
+# whose bytes and runtime inputs a passing run recorded is not run again. A release gate has none.
+TEST_CACHE_NAME = "ci-test-results"
 # Each gate's targets, so neither gate's compile settings ever meet the other's units.
 GATE_TARGETS = {
     "release-gate": ("ci-release", "ci-clippy"),
@@ -228,6 +231,7 @@ def base_env(
     # suite runs under it, and a release gate built from that environment took it (15 Dec, every
     # land after 15afe544 red on its own test).
     env.pop("SEMARB_XTASK_GATE_LAND", None)
+    env.pop("SEMARB_XTASK_TEST_CACHE", None)
 
     # No compiler wrapper: a wrapper that returns rustc's output at the end of the compile (sccache)
     # hides each library's metadata from cargo until its codegen is done, so nothing pipelines.
@@ -464,6 +468,16 @@ def parse_nextest_log(log_path: Path) -> dict[str, Any]:
                 summary_line = line.strip()
                 break
 
+    cache: dict[str, Any] = {}
+    for line in text.splitlines():
+        head, sep, rest = line.strip().partition(": ")
+        if sep and head == "semarb test cache":
+            try:
+                cache = json.loads(rest)
+            except json.JSONDecodeError:
+                cache = {"unreadable": rest[:200]}
+            break
+
     rows: list[tuple[float, str, str]] = []
     failed: list[str] = []
     for raw in body.splitlines():
@@ -487,6 +501,7 @@ def parse_nextest_log(log_path: Path) -> dict[str, Any]:
         "slowest": slowest,
         "summary": summary_line,
         "unaccounted": unaccounted,
+        "cache": cache,
     }
 
 
@@ -1054,6 +1069,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             env["SEMARB_XTASK_CLIPPY_DIR"] = str(seeded_target(clippy_name, "ci-clippy"))
             if mode == LAND_GATE_MODE:
                 env["SEMARB_XTASK_GATE_LAND"] = "1"
+                env["SEMARB_XTASK_TEST_CACHE"] = str(FAST_ROOT / TEST_CACHE_NAME)
             # xtask gate manages its own parallel Rust/formal/Lean lanes; overlap Python concurrently.
             # Its tests and its shipping binaries build in this one target, tests first.
             clear_timing_reports(rel_target)
@@ -1075,7 +1091,10 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 "bins": cargo_build_timings(rel_target, log_dir, "gate_bins"),
             }
             gate_step["tests"] = parse_nextest_log(log_dir / "xtask_gate.log")
-            if gate_step.get("exit_code") == 0:
+            # A run that took binaries from the record ran only some tests, and the slowest of
+            # those are not the slowest of the suite: the priorities stand as the last full run
+            # wrote them.
+            if gate_step.get("exit_code") == 0 and not gate_step["tests"].get("cache", {}).get("cached"):
                 gate_step["tests"]["priorities_written"] = write_test_priorities(gate_step["tests"])
             gate_lanes = {"xtask_gate": gate_step, "python": py_step, "shm": shm_guard(shm_before)}
             outcome = lane_outcome(gate_lanes, stop)

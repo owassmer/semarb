@@ -1437,7 +1437,7 @@ def _gate_world(tmp_path: Path, monkeypatch):
     def fake_step(argv, *, cwd, env, log_path, stop):
         steps.append({"argv": argv, "env": dict(env)})
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text("", encoding="utf-8")
+        log_path.write_text(getattr(runner, "_fake_gate_log", ""), encoding="utf-8")
         return {"cmd": argv, "exit_code": 0, "elapsed_ms": 1}
 
     monkeypatch.setattr(runner, "run_step", fake_step)
@@ -1456,6 +1456,7 @@ def test_a_land_gate_compiles_incrementally_in_its_own_targets_and_publishes_not
     assert verdict["status"] == "PASS" and verdict["mode"] == "land-gate"
     env = steps[0]["env"]
     assert env["SEMARB_XTASK_GATE_LAND"] == "1"
+    assert env["SEMARB_XTASK_TEST_CACHE"] == str(fast / "ci-test-results")
     assert env["CARGO_TARGET_DIR"] == str(fast / "ci-land")
     assert env["SEMARB_XTASK_CLIPPY_DIR"] == str(fast / "ci-clippy-land")
     # The land target starts as the release target's copy: its dependencies are built already.
@@ -1472,11 +1473,14 @@ def test_a_release_gate_keeps_the_shipping_target_and_publishes_what_it_tested(t
     # The suite itself runs inside a land gate, whose environment states the land build: a
     # release gate started from it is a release gate still.
     monkeypatch.setenv("SEMARB_XTASK_GATE_LAND", "1")
+    monkeypatch.setenv("SEMARB_XTASK_TEST_CACHE", "/fast/ci-test-results")
     sha = "b" * 40
     verdict = runner.run_ci_job({"sha": sha, "mode": "release-gate"})
     assert verdict["status"] == "PASS"
     env = steps[0]["env"]
     assert "SEMARB_XTASK_GATE_LAND" not in env
+    # A release gate runs every test on the binaries it publishes: it reads no record of passes.
+    assert "SEMARB_XTASK_TEST_CACHE" not in env
     assert env["CARGO_TARGET_DIR"] == str(fast / "ci-release")
     assert env["SEMARB_XTASK_CLIPPY_DIR"] == str(fast / "ci-clippy")
     assert env["CARGO_INCREMENTAL"] == "0"
@@ -1515,3 +1519,40 @@ def test_a_release_gate_staging_asks_for_ranks_ahead_of_lands_and_a_merge_candid
     assert runner.queue_rank(next_land) < runner.queue_rank(staging) < runner.queue_rank(land)
     assert runner.queue_rank(staging) == runner.queue_rank({"mode": "build-bin", "priority": 1})
     assert runner.queue_rank(candidate) == runner.queue_rank(land)
+
+
+CACHED_RUN_LOG = """semarb test cache: {"binaries": 3, "ran": 1, "cached": 2, "recorded": 1, "cached_binaries": ["desk", "view"], "inputs_sha256": "ab"}
+        PASS [cached from 0123456789ab] desk live_vs_replay_equivalence_on_real_four_venue_tapes
+        PASS [cached from 0123456789ab] view state::merges
+        PASS [  12.500s] (1/1) capture::it ops::captures_fold_restarts
+     Summary [  12.600s] 1 test run: 1 passed, 0 skipped
+"""
+
+
+def test_the_runner_reads_a_land_gates_record_and_counts_only_the_tests_it_ran(tmp_path: Path) -> None:
+    runner = _load("ci_runner")
+    log = tmp_path / "xtask_gate.log"
+    log.write_text(CACHED_RUN_LOG, encoding="utf-8")
+    parsed = runner.parse_nextest_log(log)
+    assert parsed["cache"]["cached"] == 2 and parsed["cache"]["cached_binaries"] == ["desk", "view"]
+    # A reused pass is not a test this run ran: it is neither counted nor among the slowest.
+    assert parsed["parsed"] == 1
+    assert [row["test"] for row in parsed["slowest"]] == ["capture::it ops::captures_fold_restarts"]
+    assert parsed["unaccounted"] == 0
+
+
+def test_a_run_that_took_binaries_from_the_record_leaves_the_priorities_as_the_last_full_run_wrote_them(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runner, fast, steps, published = _gate_world(tmp_path, monkeypatch)
+    priorities = tmp_path / "priorities.toml"
+    priorities.write_text("# the last full run's\n", encoding="utf-8")
+    runner._fake_gate_log = CACHED_RUN_LOG
+    verdict = runner.run_ci_job({"sha": "c" * 40, "mode": runner.LAND_GATE_MODE})
+    assert verdict["status"] == "PASS"
+    assert verdict["lanes"]["xtask_gate"]["tests"]["cache"]["cached"] == 2
+    assert priorities.read_text(encoding="utf-8") == "# the last full run's\n"
+    # A run that ran every binary writes them as before.
+    runner._fake_gate_log = CACHED_RUN_LOG.replace('"cached": 2', '"cached": 0')
+    runner.run_ci_job({"sha": "d" * 40, "mode": runner.LAND_GATE_MODE})
+    assert "filter = 'test(=ops::captures_fold_restarts)'" in priorities.read_text(encoding="utf-8")
