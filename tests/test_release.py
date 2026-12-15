@@ -330,6 +330,7 @@ def test_catalog_follows_capture_and_retires_only_removed_timer_jobs(tmp_path):
 def test_release_score_uses_the_current_run_and_requires_recorded_progress(monkeypatch):
     import sys
     monkeypatch.setitem(sys.modules, "release", release)
+    monkeypatch.syspath_prepend(str(ROOT / "deploy"))
     advance = load(ROOT / "deploy" / "advance.py", "advance")
     # Cut and receipt numbers from the first two valuations of the 163330Z run.
     def row(cut, receipt, at, run=1):
@@ -431,7 +432,15 @@ def test_recorded_holds_must_advance_and_belong_to_this_process(tmp_path):
     assert health.assess(rows, started, now, limit)[0] == "no_comparison"
     value = {"lower": "1", "upper": "1"}
     rows[-1]["decision"].update(chosen=value, holding=value, rounds=1)
+    assert health.assess(rows, started, now, limit)[0] == "publication_unverified"
+    rows[-1]["decision"]["authorizations"] = []
+    rows[-1]["decision"]["orders"] = []
+    rows[-1]["published_ns"] = now
     assert health.assess(rows, started, now, limit)[0] == "advancing"
+    assert health.assess(rows, started, now + 999_999_999, limit)[0] == "stale_comparison"
+    rows[-1]["published_ns"] = now + 999_999_999
+    assert health.assess(rows, started, now + 999_999_999, limit)[0] == "late_comparison"
+    rows[-1]["published_ns"] = now
     assert health.assess(rows, started, now + limit, limit)[0] == "stalled"
     assert health.assess(rows, now, now, limit)[0] == "starting"
     assert health.assess(rows, now, now + limit + 1, limit)[0] == "stalled"
@@ -443,6 +452,7 @@ def test_recorded_holds_must_advance_and_belong_to_this_process(tmp_path):
 def test_release_superseded_while_staging_cannot_activate(monkeypatch):
     import sys
     monkeypatch.setitem(sys.modules, "release", release)
+    monkeypatch.syspath_prepend(str(ROOT / "deploy"))
     advance = load(ROOT / "deploy" / "advance.py", "advance")
     tips = iter(["candidate", "newer"])
     monkeypatch.setattr(advance, "tip", lambda host: next(tips))
@@ -450,3 +460,38 @@ def test_release_superseded_while_staging_cannot_activate(monkeypatch):
     monkeypatch.setattr(release, "stage", lambda host, sha: {"manifest": "verified"})
     monkeypatch.setattr(release, "on_desk", lambda *a: pytest.fail("stale promotion"))
     assert not advance.activate({}, "live", "candidate")
+
+def test_btc_execution_window_and_conditional_submission(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "deploy"))
+    advance = load(ROOT / "deploy" / "advance.py", "advance")
+    # 0735Z cut 7653. Vary publication across its immutable authorization boundary.
+    read = 24941840381153
+    expires = 24942227637614
+    order = "1701f0d9dce313ee4ffaf11a2e78e120"
+    grant = dict(client_order_id=order, cut=7653, expires_monotonic_ns=expires)
+    market = dict(run=1797320105231880462, wall_ns=1797320108471377940, monotonic_ns=read, gaps=[])
+    decision = dict(cut=7653, evidence=dict(market=market), columns_total=21655,
+                    search_interrupted=False, acts=[{}], orders=[order], economics={}, sleeves={},
+                    cash="0", capital=dict(ledgers=[]), chosen={}, holding={}, authorizations=[grant])
+    row = dict(decision=decision, recorded={"Ok": "recorded:139235"}, sent=[],
+               timing=dict(menus=1.033939976, credal=0.395560068, searches=1.396495344))
+    report = advance.summarize([row], 0)
+    cut = report["cuts"][0]
+    assert cut["combined_seconds"] == pytest.approx(2.825995388)
+    assert cut["authorizations"][0]["window_at_read_ns"] == 387256461
+    assert report["completed_comparisons"] == 1 and report["timely_comparisons"] == 0
+    row.update(recording_started_ns=read + 100, recording_finished_ns=read + 200,
+               published_ns=expires)
+    expired = advance.summarize([row], 0)
+    assert expired["expired_at_publication"] == 1 and expired["timely_comparisons"] == 0
+    row["published_ns"] = read + 300
+    timing = dict(newest_input_ns=read + 500, triggered_ns=read + 600,
+                  encoded_ns=read + 700, ipc_begin_ns=read + 800, ipc_written_ns=read + 900)
+    reaction = dict(conditional_order=order, monotonic=timing, reply={"Err": "refused"})
+    report = advance.summarize([row], 0, [reaction])
+    assert report["timely_comparisons"] == 1 and report["successful_replies"] == 0
+    assert report["conditional_submissions"] == [
+        dict(id=order, input_to_trigger_ns=100, input_to_ipc_write_ns=400, successful_reply=False)]
+    timing["ipc_written_ns"] = read + 799
+    with pytest.raises(ValueError, match="conditional submission clock"):
+        advance.summarize([row], 0, [reaction])

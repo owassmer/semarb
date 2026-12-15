@@ -12,9 +12,10 @@ import sys
 import time
 
 import release
+from desk_health import decision_outcome
 
 
-def summarize(rows, start_ns):
+def summarize(rows, start_ns, reactions=()):
     """Keep the raw order and custody distinctions visible across restarts."""
     cuts = []
     successful = 0
@@ -22,6 +23,7 @@ def summarize(rows, start_ns):
     selected = 0
     failures = []
     latest = None
+    grants = {}
     for row in rows:
         decision = row.get("decision", {})
         market = decision.get("evidence", {}).get("market")
@@ -49,9 +51,26 @@ def summarize(rows, start_ns):
             "comparison": not decision["search_interrupted"] and decision.get("holding") is not None
                           and decision.get("chosen") is not None,
             "stage_seconds": {key: timing[key] for key in ("menus", "credal", "searches")},
+            "menu_stages": timing.get("menu_stages"),
+            "outcome": decision_outcome(row),
+            "rounds": decision.get("rounds"),
+            "authorizations": [],
             "selected": len(decision["acts"]), "orders": len(decision["orders"]),
             "calls": len(row["sent"]), "economics": decision["economics"],
         })
+        cut = cuts[-1]
+        cut["combined_seconds"] = sum(cut["stage_seconds"].values())
+        published = row.get("published_ns")
+        for grant in decision.get("authorizations", []):
+            order_id = grant["client_order_id"]
+            if order_id in grants or grant["cut"] != decision["cut"]:
+                raise ValueError("ambiguous order authorization")
+            deadline = grant["expires_monotonic_ns"]
+            entry = {"id": order_id, "window_at_read_ns": deadline - market["monotonic_ns"]}
+            if published is not None:
+                entry["window_at_publication_ns"] = deadline - published
+            grants[order_id] = entry
+            cut["authorizations"].append(entry)
         if "recording_started_ns" in row:
             read = market["monotonic_ns"]
             started = row["recording_started_ns"]
@@ -60,11 +79,15 @@ def summarize(rows, start_ns):
                 raise ValueError("decision clock regressed")
             cuts[-1]["read_to_recording_ns"] = started - read
             cuts[-1]["recording_ns"] = finished - started
+            if published is not None:
+                if published < finished:
+                    raise ValueError("publication clock regressed")
+                cut["read_to_publication_ns"] = published - read
             orders = []
             for result in row["sent"]:
                 begin = result["submission_started_ns"]
                 end = result["capture_reply_ns"]
-                if not finished <= begin <= end:
+                if not (published or finished) <= begin <= end:
                     raise ValueError("submission clock regressed")
                 deadline = result["deadline_ns"]
                 orders.append({"id": result["id"], "read_to_submission_ns": begin - read,
@@ -72,8 +95,29 @@ def summarize(rows, start_ns):
                                "remaining_ns": deadline - begin if deadline else None})
             cuts[-1]["direct_submissions"] = orders
         latest = decision
+    conditional = []
+    for reaction in reactions:
+        order_id = reaction["conditional_order"]
+        if order_id not in grants:
+            continue
+        timing = reaction["monotonic"]
+        newest = timing["newest_input_ns"]
+        trigger = timing["triggered_ns"]
+        written = timing["ipc_written_ns"]
+        if not (0 < newest <= trigger <= timing["encoded_ns"] <= timing["ipc_begin_ns"]):
+            raise ValueError("conditional clock regressed")
+        if written is not None and written < timing["ipc_begin_ns"]:
+            raise ValueError("conditional submission clock regressed")
+        conditional.append({"id": order_id, "input_to_trigger_ns": trigger - newest,
+                            "input_to_ipc_write_ns": written - newest if written is not None else None,
+                            "successful_reply": "Ok" in reaction["reply"]})
     report = {
         "cuts": cuts, "recording_failures": failures, "selected_actions": selected,
+        "conditional_submissions": conditional,
+        "authorized_orders": len(grants),
+        "expired_at_publication": sum(entry["window_at_publication_ns"] <= 0
+                                      for entry in grants.values() if "window_at_publication_ns" in entry),
+        "timely_comparisons": sum(cut["outcome"] == "compared" for cut in cuts),
         "completed_comparisons": sum(cut["comparison"] for cut in cuts),
         "interrupted_searches": sum(cut["interrupted"] for cut in cuts),
         "submission_results": calls, "successful_replies": successful,
@@ -125,8 +169,10 @@ def observe(host, verdict):
                 .replace(tzinfo=timezone.utc) for s in services.values()]
     began = max(starts)
     start_ns = int(began.timestamp()) * 1_000_000_000
-    with (root / "desk-decisions.jsonl").open("rb") as log:
-        report = summarize((json.loads(line) for line in log if line.endswith(b"\n")), start_ns)
+    with (root / "desk-decisions.jsonl").open("rb") as log, (root / "desk.err").open("rb") as err:
+        reactions = (json.loads(line) for line in err
+                     if line.startswith(b'{') and b'"conditional_order":' in line and line.endswith(b"\n"))
+        report = summarize((json.loads(line) for line in log if line.endswith(b"\n")), start_ns, reactions)
     availability = inspect_desk(root, Path(env["SEMARB_TAPE"]), 120_000_000_000, False)
     report["availability"] = availability
     if report["cuts"]:

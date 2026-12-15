@@ -2053,8 +2053,10 @@ fn submitter_loop(
                     .map_err(|e| e.to_string());
                 let recording_finished = tape::clock::now().monotonic_ns;
                 let mut sent = Vec::new();
+                let mut published_ns = None;
                 if recorded.is_ok() {
                     reactor.publish(job.cut, made.plan)?;
+                    published_ns = Some(tape::clock::now().monotonic_ns);
                     for r in &made.requests {
                         let mut bytes = Vec::new();
                         r.encode(&mut bytes);
@@ -2076,6 +2078,7 @@ fn submitter_loop(
                     "recorded": recorded,
                     "recording_started_ns": recording_started,
                     "recording_finished_ns": recording_finished,
+                    "published_ns": published_ns,
                     "sent": sent,
                     "timing": made.timing,
                 });
