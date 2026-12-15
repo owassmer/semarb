@@ -417,15 +417,24 @@ impl Search {
     }
 }
 
-fn select(joint: &Joint, bids: &[Bid], search: &mut Search) -> Result<Vec<usize>, String> {
+fn select(
+    joint: &Joint,
+    base: &[Q],
+    bids: &[Bid],
+    search: &mut Search,
+) -> Result<Vec<usize>, String> {
     let mut best = Vec::new();
     let mut chosen = Vec::new();
-    let mut pending = vec![(0, 0, joint.hold.clone())];
+    let mut pending = vec![(0, 0, base.to_vec())];
     while let Some((mut i, prefix, mut reserved)) = pending.pop() {
         chosen.truncate(prefix);
         while i < bids.len() && chosen.len() + bids.len() - i > best.len() {
-            if !best.is_empty() && search.stopped() {
-                return Ok(best);
+            if (!best.is_empty() || !chosen.is_empty()) && search.stopped() {
+                return Ok(if chosen.len() > best.len() {
+                    chosen
+                } else {
+                    best
+                });
             }
             search.completed += 1;
             let bid = &bids[i];
@@ -601,13 +610,14 @@ pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
         limit: input.selection_limit,
         completed: 0,
     };
-    let chosen = select(joint, &bids, &mut search)?;
+    let chosen = select(joint, &joint.hold, &bids, &mut search)?;
     let mut reserved = joint.hold.clone();
     for &i in &chosen {
         reserved = combined(joint, &reserved, &bids[i])?.ok_or("invalid selection")?;
     }
     let mut displaced = None;
     let mut selected = Vec::new();
+    let mut resize = Vec::new();
     for (i, bid) in bids.into_iter().enumerate() {
         if chosen.binary_search(&i).is_ok() {
             selected.push(bid);
@@ -615,35 +625,7 @@ pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
         }
         if let Some(index) = bid.index {
             branches[index] = json!({"index":index,"refusal":"shared exposure or depth","qualified":true,"same_law_lower":super::ratio(&bid.gain)});
-            if search.stopped() {
-                continue;
-            }
-            let law = &input.contingent[index];
-            let credal = replace(input.branch_base, law)?;
-            let mut residual =
-                desk::outcome::joint::assemble(input.scoped, input.bankroll, &credal, &bid.rates)?;
-            coordinates(joint, &residual)?;
-            let decision = input.search_remaining(&mut residual, &reserved, start, Some(law))?;
-            let proposal = Priced {
-                joint: residual,
-                decision,
-                rates: bid.rates,
-                searches: 1,
-            };
-            if proposal.decision.timed_out {
-                search.limit = Some(search.completed);
-                continue;
-            }
-            search.completed += 1;
-            if proposal.decision.tier.is_some() {
-                let affected = affected_claims(law, &outputs, &listings);
-                if let Ok(smaller) = input.bid(&proposal, Some(index), &affected)? {
-                    if let Some(total) = combined(joint, &reserved, &smaller)? {
-                        reserved = total;
-                        selected.push(smaller);
-                    }
-                }
-            }
+            resize.push((index, bid.rates));
         } else {
             displaced = Some(json!({
                 "economics":bid.economics,
@@ -651,6 +633,84 @@ pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
                 "alternatives":bid.orders.iter().filter(|order| !matches!(order.act,Act::Cancel{..})).filter_map(|order| order.decision.as_ref().map(|d| d.alternative)).collect::<BTreeSet<_>>(),
                 "orders":bid.orders.iter().map(|order| &order.client_order_id).collect::<Vec<_>>()
             }));
+        }
+    }
+    // Price all possible reductions against the SAME certified reserve.
+    // A resize cannot claim cash or depth ahead of another resize.
+    if !resize.is_empty() && !search.stopped() {
+        let mut smaller = Vec::new();
+        let workers = std::thread::available_parallelism()
+            .map_err(|e| e.to_string())?
+            .get();
+        for batch in resize.chunks(workers) {
+            if search.stopped() {
+                break;
+            }
+            let remaining = match search.limit {
+                Some(limit) => limit
+                    .checked_sub(search.completed)
+                    .ok_or("selection evidence out of order")?,
+                None => batch.len(),
+            };
+            let options = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (index, rates) in batch.iter().take(remaining) {
+                    let law = &input.contingent[*index];
+                    let affected = affected_claims(law, &outputs, &listings);
+                    let input = &input;
+                    let reserved = &reserved;
+                    handles.push(scope.spawn(move || {
+                        let credal = replace(input.branch_base, law)?;
+                        let mut residual = desk::outcome::joint::assemble(
+                            input.scoped,
+                            input.bankroll,
+                            &credal,
+                            rates,
+                        )?;
+                        coordinates(joint, &residual)?;
+                        let decision =
+                            input.search_remaining(&mut residual, reserved, start, Some(law))?;
+                        if decision.timed_out {
+                            return Ok::<_, String>(None);
+                        }
+                        let bid = if decision.tier.is_some() {
+                            let proposal = Priced {
+                                joint: residual,
+                                decision,
+                                rates: rates.clone(),
+                                searches: 1,
+                            };
+                            Some(input.bid(&proposal, Some(*index), &affected)?)
+                        } else {
+                            None
+                        };
+                        Ok(Some(bid))
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().map_err(|_| "resize worker panicked")?)
+                    .collect::<Result<Vec<_>, String>>()
+            })?;
+            for option in options {
+                let Some(bid) = option else {
+                    search.limit = Some(search.completed);
+                    break;
+                };
+                search.completed += 1;
+                if let Some(Ok(bid)) = bid {
+                    smaller.push(bid);
+                }
+            }
+        }
+        smaller.sort_by(rank);
+        if !smaller.is_empty() && !search.stopped() {
+            let chosen = select(joint, &reserved, &smaller, &mut search)?;
+            for (i, bid) in smaller.into_iter().enumerate() {
+                if chosen.binary_search(&i).is_ok() {
+                    selected.push(bid);
+                }
+            }
         }
     }
     selected.sort_by_key(|bid| bid.index);
@@ -861,7 +921,7 @@ pub(super) fn prepare(
     snapshot: &mut reaction::Snapshot,
 ) -> Result<(), String> {
     let orders: Vec<_> = entries(made).cloned().collect();
-    snapshot.register(&orders,&made.record);
+    snapshot.register(&orders, &made.record);
     if orders.is_empty() {
         return Ok(());
     }
