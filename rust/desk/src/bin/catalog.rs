@@ -107,8 +107,33 @@ const FACTORS_ELSEWHERE: &str = "this catalog holds no System One yet: on an ope
 /// Why a search naming an open instant is refused.
 const NO_OPEN: &str = "a listing's open instant is not among what the view states of a listing; search by issuer, kind, parent and expiring_before";
 
-/// A request, and where its reply goes.
-type Asked = (CatalogRequest, mpsc::Sender<CatalogReply>);
+/// The socket travels with the request until its reply is ready. Dropping a
+/// withdrawn request closes the socket and wakes the thread waiting for it.
+struct Asked {
+    request: CatalogRequest,
+    stream: UnixStream,
+    reply_to: mpsc::Sender<(UnixStream, CatalogReply)>,
+}
+
+impl Asked {
+    /// A client can shut down writes and still read the answer. Only a full
+    /// hangup withdraws the ask. An interrupted check leaves it pending.
+    fn withdrawn(&self) -> bool {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+        // Poll the reply direction. Darwin reports HUP on the read side
+        // even when the client has only finished sending its request.
+        let mut socket = [PollFd::new(&self.stream, PollFlags::OUT)];
+        match poll(&mut socket, Some(&Timespec::default())) {
+            Ok(_) => socket[0].revents().contains(PollFlags::HUP),
+            Err(rustix::io::Errno::INTR) => false,
+            Err(e) => {
+                eprintln!("catalog: check a waiting client: {e}");
+                false
+            }
+        }
+    }
+}
 
 const USAGE: &str = "catalog serve --tape DIR --carry-every N [--blob-dir DIR] | catalog checkpoint --tape DIR --every N --keep newest|every [--blob-dir DIR]";
 
@@ -296,9 +321,9 @@ fn serve(options: &Serve) -> Result<(), String> {
         }
         // Answer what was asked meanwhile, from the view as it stands, and what was held for a
         // receipt the fold has now taken.
-        for (request, reply_to) in held.due(asked.try_iter(), publisher.taken()) {
+        for Asked { request, stream, reply_to } in held.due(asked.try_iter(), publisher.taken()) {
             let reply = answer(&publisher, request, Some(&*bodies));
-            if reply_to.send(reply).is_err() {
+            if reply_to.send((stream, reply)).is_err() {
                 eprintln!("catalog: a client left before its reply");
             }
         }
@@ -321,14 +346,15 @@ impl Held {
     /// taken every receipt below `taken`; the rest stay held.
     fn due(&mut self, asked: impl IntoIterator<Item = Asked>, taken: u64) -> Vec<Asked> {
         let mut due = Vec::new();
-        for (request, reply_to) in std::mem::take(&mut self.asked).into_iter().chain(asked) {
-            if let CatalogRequest::Pin { at_least, .. } = &request {
+        let waiting = std::mem::take(&mut self.asked);
+        for ask in waiting.into_iter().filter(|ask| !ask.withdrawn()).chain(asked) {
+            if let CatalogRequest::Pin { at_least, .. } = &ask.request {
                 if *at_least > taken {
-                    self.asked.push((request, reply_to));
+                    self.asked.push(ask);
                     continue;
                 }
             }
-            due.push((request, reply_to));
+            due.push(ask);
         }
         due
     }
@@ -720,9 +746,12 @@ fn converse(mut stream: UnixStream, asks: &mpsc::Sender<Asked>) -> Result<(), St
         let request: CatalogRequest =
             decode_all(&request).map_err(|m| format!("a request this build does not read: {m:?}"))?;
         let (reply_to, replied) = mpsc::channel();
-        asks.send((request, reply_to))
+        asks.send(Asked { request, stream, reply_to })
             .map_err(|_| "the catalog's fold has stopped".to_owned())?;
-        let reply = replied.recv().map_err(|_| "the catalog's fold has stopped".to_owned())?;
+        let Ok((connection, reply)) = replied.recv() else {
+            return Ok(());
+        };
+        stream = connection;
         bytes.clear();
         reply.encode(&mut bytes);
         write_frame(&mut stream, &bytes).map_err(|e| format!("send a reply: {e}"))?;
@@ -1228,26 +1257,45 @@ mod tests {
         assert!(forms == catalog_forms(), "a connection is first told the catalog's forms");
         let listing = declared.first().ok_or("a listing")?.clone();
         let mut bytes = Vec::new();
-        CatalogRequest::Pin { origin: "kalshi".to_owned(), listing, at_least: 0 }.encode(&mut bytes);
+        CatalogRequest::Pin { origin: "kalshi".to_owned(), listing: listing.clone(), at_least: 0 }.encode(&mut bytes);
         write_frame(&mut client, &bytes)?;
-        let (request, reply_to) = asked.recv()?;
-        reply_to.send(answer(&publisher, request, Some(&*bodies))).map_err(|_| "the client's reply")?;
+        let Asked { request, stream, reply_to } = asked.recv()?;
+        reply_to.send((stream, answer(&publisher, request, Some(&*bodies)))).map_err(|_| "the client's reply")?;
         let reply: CatalogReply = decode_all(&read_frame(&mut client)?.ok_or("the reply frame")?).map_err(|m| format!("{m:?}"))?;
         assert!(matches!(reply, CatalogReply::Pinned(_)), "the socket's reply is the pin");
+        // Request a real listing beyond the frontier. Closing only the write
+        // side preserves the reply, but a vanished peer must release the waiter.
+        let mut held = super::Held::default();
+        let mut bytes = Vec::new();
+        CatalogRequest::Pin { origin: "kalshi".to_owned(), listing, at_least: u64::MAX }.encode(&mut bytes);
+        write_frame(&mut client, &bytes)?;
+        let pending = asked.recv()?;
+        assert!(held.due([pending], publisher.taken()).is_empty());
+        client.shutdown(std::net::Shutdown::Write)?;
+        assert!(held.due([], publisher.taken()).is_empty());
+        assert_eq!(held.asked.len(), 1);
+        drop(client);
+        assert!(held.due([], publisher.taken()).is_empty());
+        assert!(held.asked.is_empty(), "a dead client left a held pin");
+
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
     #[test]
     fn a_pin_asked_at_a_cut_the_fold_has_not_reached_is_answered_on_the_step_that_reaches_it() {
-        let pin_at = |at_least: u64| {
-            let (reply_to, _reply) = mpsc::channel::<CatalogReply>();
+        let mut clients = Vec::new();
+        let mut pin_at = |at_least: u64| {
+            let (stream, client) = UnixStream::pair().expect("a waiting client");
+            clients.push(client);
+            let (reply_to, _reply) = mpsc::channel();
             let listing = Agreement::of(Scoped::of(b"kalshi market", b"KX-HELD"));
-            (CatalogRequest::Pin { origin: "kalshi".to_owned(), listing, at_least }, reply_to)
+            let request = CatalogRequest::Pin { origin: "kalshi".to_owned(), listing, at_least };
+            Asked { request, stream, reply_to }
         };
         let at = |due: &[Asked]| -> Vec<u64> {
             due.iter()
-                .filter_map(|(request, _)| match request {
+                .filter_map(|ask| match &ask.request {
                     CatalogRequest::Pin { at_least, .. } => Some(*at_least),
                     CatalogRequest::Search { .. } | CatalogRequest::Factors { .. } | CatalogRequest::FactorsSince { .. } => None,
                 })

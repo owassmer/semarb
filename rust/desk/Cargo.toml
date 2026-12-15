@@ -22,6 +22,7 @@ intake = { path = "../intake" }
 latent = { path = "../latent" }
 proposer = { path = "../proposer" }
 reading = { path = "../reading", default-features = false }
+rustix = { version = "1", features = ["event"] }
 serde = "1"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tape = { path = "../tape" }
