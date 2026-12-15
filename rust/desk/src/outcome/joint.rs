@@ -29,6 +29,7 @@
 mod adverse;
 mod laws;
 pub use laws::LawBook;
+pub(super) use laws::FillBlock;
 mod depth;
 mod exposure;
 use exposure::ExposureIndex;
@@ -1418,7 +1419,7 @@ struct Geometry {
     columns: Arc<Vec<Column>>,
     reserved: Arc<Vec<Debits>>,
     depth: Arc<depth::Depth>,
-    bounds: Vec<Q>,
+    bounds: proposer::factored::Bounds,
     pool_rows: Vec<Option<usize>>,
     free: Q,
     tick: Option<Q>,
@@ -1908,7 +1909,7 @@ fn compile_geometry(
         columns: Arc::new(columns),
         reserved: Arc::new(reserved),
         depth: Arc::new(depth),
-        bounds: rows.bounds,
+        bounds: rows.bounds.into(),
         pool_rows,
         free: free.over(Sign::Pos, scale),
         tick,
@@ -2032,7 +2033,7 @@ fn assemble_until(
         let mut applicable = BTreeMap::new();
         for (l, (_, leg)) in orders.iter().enumerate() {
             let key = super::credal::OrderKey::of(leg);
-            for (i, law) in credal.orders(&key) {
+            for (i, law) in credal.orders(key) {
                 let (_, candidates) = applicable.entry(i).or_insert_with(|| (law, Vec::new()));
                 if candidates.last() != Some(&l) {
                     candidates.push(l);
@@ -2425,7 +2426,8 @@ pub fn decide_remaining(
             return Err("invalid armed reservation or unacknowledged release".into());
         }
     }
-    let remaining = joint.exposure.remaining(added, &joint.problem.portfolio_b)?;
+    let changed = joint.exposure.remaining(added, &joint.problem.portfolio_b)?;
+    let remaining = joint.problem.portfolio_b.revised(changed)?;
     let residual = fast::Residual {
         added,
         unavailable,

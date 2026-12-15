@@ -1806,6 +1806,23 @@ fn the_catalog_s_bytes_carry_each_claim_s_fixing() {
     eprintln!("{} bytes for {} claims, {terms} with their fixing", bytes.len(), lowered.claims.len());
 }
 
+fn check_decision_counts(one: &mut SystemOne) {
+    let full = one.census();
+    let kept = one.decision_census();
+    assert_eq!(kept.listings, full.listings);
+    assert_eq!(kept.unread, full.unread);
+    assert_eq!(kept.determinations, full.determinations);
+    assert_eq!(kept.trials, full.trials);
+    assert_eq!(kept.untried, full.untried);
+    assert_eq!(kept.constructions, full.constructions);
+    assert_eq!(kept.explained_constructions, full.explained_constructions);
+    assert_eq!(kept.unexplained_constructions, full.unexplained_constructions);
+    assert_eq!(kept.readings, full.readings);
+    assert_eq!(kept.without_program, full.without_program);
+    assert_eq!(kept.unexplained, full.unexplained);
+    assert_eq!(kept.refuted_kinds, full.refuted_kinds);
+}
+
 /// The fold's changes, taken after every frame and laid over one kept relation, give at every
 /// frame the relation a whole lowering gives there. The real KXHIGHNY reply is served seven
 /// markets to a frame (its 120 markets in the venue's order, so a day's six arrive across
@@ -1824,11 +1841,26 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
     let mut restated = 0;
     let mut step = |view: &mut view::Folded, one: &mut SystemOne, kept: &mut reading::semantic::publication::Publication, body: Vec<u8>| {
         frame(view, one, "kalshi", "rest/markets", &body);
+        check_decision_counts(one);
         let prior = kept.delta().revision;
         let scope = kept.update(one).expect("the frame's changes");
         assert_eq!(kept.delta().parent, Some(prior));
         assert_eq!(kept.delta().revision, prior + 1);
+        let mut totals = BTreeMap::new();
+        for placement in one.placements().expect("placements") {
+            if placement.determined {
+                let name = format!("programs induced from the settled determinations of {}", placement.construction);
+                *totals.entry(name).or_insert(0u64) += 1;
+            }
+        }
         for claim in &kept.snapshot().claims {
+            if let Some(WallAuthority::Inferred { kind, pairs, .. }) = &claim.basis {
+                if let Some(total) = totals.get(kind) {
+                    assert_eq!(total, pairs, "all confirmations at this cut");
+                }
+            }
+            let key = (claim.claim.registry.as_bytes().to_vec(), claim.claim.code.as_bytes().to_vec());
+            assert!(kept.delta().readings(&key).any(|row| std::ptr::eq(row, claim)));
             if scope.contains(&claim.clause) {
                 assert!(kept.delta().changed_claims.contains(&claim.claim));
             }
@@ -2014,7 +2046,9 @@ fn preliminary_and_disputed_awards_supply_no_training_trials() -> Result<(), Str
     apply(&mut one, &events)?;
     assert_eq!(one.census().trials, 0);
     assert_eq!(one.census().untried.get("Preliminary"), Some(&120));
+    check_decision_counts(&mut one);
     apply(&mut one, &awards)?;
+    check_decision_counts(&mut one);
     assert_eq!(one.census().trials, 120);
     let first = awards.first_mut().ok_or("expected an award")?;
     if let view::Event::Determination { value, .. } = first {
@@ -2022,6 +2056,7 @@ fn preliminary_and_disputed_awards_supply_no_training_trials() -> Result<(), Str
     }
     for _ in 0..2 {
         apply(&mut one, std::slice::from_ref(first))?;
+        check_decision_counts(&mut one);
         assert_eq!(one.census().trials, 119);
         assert_eq!(one.census().untried.get("Disputed"), Some(&1));
         assert!(one.lowered()?.credal_factors.iter().flat_map(|f| &f.authorities)
@@ -2046,7 +2081,32 @@ fn late_publication_completes_the_recorded_window_once() -> Result<(), String> {
         assert_eq!(one.lowered()?.claims.iter().filter(|c| c.observation_term.is_some()).count(), expected);
     }
     assert_eq!(one.census().observed.determinations, 188);
-    Ok(())
+    let mut kept = reading::semantic::publication::Publication::start(&mut one)?;
+    let before = kept.snapshot().clone();
+    let other: Vec<_> = ticks.iter().filter(|(id, _, _)| id != "BRTI")
+        .map(|(id, time, value)| relayed(id, *time, value)).collect();
+    one.apply_transition(&view, &other)?;
+    assert_eq!(one.census().observed.series, 23);
+    assert!(kept.update(&mut one)?.is_empty());
+    assert!(std::sync::Arc::ptr_eq(&before, kept.snapshot()));
+
+    // A second publisher using the identical series name and values
+    // destroys the unique attribution, even though every number agrees.
+    use exact::name::{Party, Quantity, Scoped};
+    let duplicate: Vec<_> = ticks.iter().filter(|(id, _, _)| id == "BRTI")
+        .map(|(id, time, value)| {
+            let mut tick = relayed(id, *time, value);
+            if let view::Event::StreamTick { party, quantity, .. } = &mut tick {
+                *party = Party::of(Scoped::of(b"publisher", b"other publisher"));
+                *quantity = Quantity::of(Scoped::of(b"other publisher", id.as_bytes()));
+            }
+            tick
+        }).collect();
+    one.apply_transition(&view, &duplicate)?;
+    assert!(!kept.update(&mut one)?.is_empty());
+    assert_eq!(kept.delta().changed_claims.len(), 188);
+    assert!(kept.snapshot().claims.iter().all(|claim| claim.observation_term.is_none()));
+    same_relation(kept.snapshot(), &one.lowered()?)
 }
 
 #[test]

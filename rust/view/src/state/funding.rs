@@ -304,7 +304,7 @@ impl View {
                     .values()
                     .filter(|unit| backers.contains(&(unit.origin.as_str(), unit.account.as_str())))
                     .all(|unit| {
-                        none_since(unit) && unit.orders.values().all(|order| order.terminal)
+                        none_since(unit) && unit.live_orders.is_empty()
                     })
         };
         // The balance an order is funded from: the latest available figure, less every debit

@@ -23,6 +23,14 @@ pub(super) struct Requirements {
     sell: bool,
 }
 
+impl Requirements {
+    pub(super) fn include(&mut self, other: Self) {
+        self.coupled |= other.coupled;
+        self.buy |= other.buy;
+        self.sell |= other.sell;
+    }
+}
+
 fn restrictions<'a>(law: &'a Law, mut visit: impl FnMut(&'a Key, Option<bool>)) {
     let valid = |lower: &Q| !lower.is_negative() && !lower.sub(&Q::one()).is_positive();
     let force = |order: &'a OrderRef| (&order.listing, Some(order.buy));

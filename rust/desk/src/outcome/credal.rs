@@ -102,7 +102,7 @@ pub(super) struct OrderKey<'a> {
     origin: &'a str,
     account: Option<&'a str>,
     solicitation: Option<&'a str>,
-    listing: &'a Key,
+    pub(super) listing: &'a Key,
     buy: bool,
     closing: bool,
     immediate: bool,

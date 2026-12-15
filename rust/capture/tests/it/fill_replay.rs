@@ -414,6 +414,26 @@ fn replay_pmus_with_terms(pmus_terms_json: &[u8]) -> VenueReport {
         }
     }
 
+    use view::encoding::{decode_all, Encoded};
+    let mut checkpoint = Vec::new();
+    view.view.encode(&mut checkpoint);
+    let restored: view::View = decode_all(&checkpoint).expect("restore recorded PMUS orders");
+    for state in [&view.view, &restored] {
+        let mut visited = 0;
+        for (id, order) in &by_order {
+            let expected: BTreeMap<_, _> = order.fills.iter().map(|row| (
+                row.exec["id"].as_str().unwrap(), parse_q_val(&row.exec["lastShares"]),
+            )).collect();
+            let matched: BTreeMap<_, _> = state.accounts().values()
+                .flat_map(|ledger| ledger.order_fills(id))
+                .map(|fill| (fill.trade_id.as_str(), fill.qty.clone()))
+                .collect();
+            assert!(matched == expected, "wrong execution partition for {id}");
+            visited += matched.len();
+        }
+        assert_eq!(visited, 1258);
+    }
+
     let tags = api_tags();
 
     for (oid, agg) in &mut by_order {
