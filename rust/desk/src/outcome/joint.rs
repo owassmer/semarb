@@ -32,6 +32,7 @@ pub use laws::LawBook;
 mod depth;
 mod exposure;
 use exposure::ExposureIndex;
+pub use exposure::ExposureKey;
 mod fast;
 
 use super::{

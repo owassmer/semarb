@@ -9,7 +9,7 @@ use exact::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 pub(super) struct ExposureIndex {
@@ -88,13 +88,37 @@ impl ExposureIndex {
     }
 }
 
+/// Only the original published cut can identify a search. The producer
+/// rotates exposure when bounds or holds change. Weak identities prevent
+/// address reuse without retaining the old matrix or market inventory.
+pub struct ExposureKey {
+    exposure: Weak<ExposureIndex>,
+    columns: Weak<Vec<Column>>,
+    matrix: Weak<SparseMatrix>,
+    depth: Weak<super::depth::Depth>,
+}
+
+impl ExposureKey {
+    pub fn matches(&self, joint: &Joint) -> bool {
+        self.exposure.as_ptr() == Arc::as_ptr(&joint.exposure)
+            && self.columns.as_ptr() == Arc::as_ptr(&joint.columns)
+            && self.matrix.as_ptr() == Arc::as_ptr(&joint.problem.portfolio_a)
+            && self.depth.as_ptr() == Arc::as_ptr(&joint.depth)
+    }
+}
+
 impl Joint {
-    /// Every branch must refer to the same retained native projection.
+    pub fn exposure_key(&self) -> ExposureKey {
+        ExposureKey {
+            exposure: Arc::downgrade(&self.exposure),
+            columns: Arc::downgrade(&self.columns),
+            matrix: Arc::downgrade(&self.problem.portfolio_a),
+            depth: Arc::downgrade(&self.depth),
+        }
+    }
+
     pub fn shares_exposure(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.exposure, &other.exposure)
-            && Arc::ptr_eq(&self.columns, &other.columns)
-            && Arc::ptr_eq(&self.problem.portfolio_a, &other.problem.portfolio_a)
-            && Arc::ptr_eq(&self.depth, &other.depth)
+        self.exposure_key().matches(other)
     }
 
     pub fn require_debits(&self) -> Result<(), String> {

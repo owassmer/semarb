@@ -26,6 +26,7 @@ pub(super) type Listings = BTreeMap<Key, BTreeSet<String>>;
 
 pub(super) struct Pricing<'a> {
     pub listings: &'a Listings,
+    pub admissions: &'a Selections,
     pub scoped: &'a Scoped,
     pub funding: &'a desk::outcome::joint::FundingState,
     pub bankroll: &'a BankrollState,
@@ -393,7 +394,83 @@ impl Search {
     }
 }
 
+// A frontier proves only feasibility and rank among freshly priced bids.
+// Neither guards, grants nor economics cross a valuation boundary.
+#[derive(Default)]
+pub(super) struct Selections {
+    initial: std::sync::Mutex<Option<Frontier>>,
+    resized: std::sync::Mutex<Option<Frontier>>,
+}
+
+struct Frontier {
+    exposure: desk::outcome::joint::ExposureKey,
+    base: Armed,
+    bids: Vec<Armed>,
+    pending: Vec<(usize, usize)>,
+    chosen: Vec<usize>,
+    best: Vec<usize>,
+    steps: usize,
+}
+
+impl Frontier {
+    fn new(joint: &Joint, base: &Armed, bids: Vec<Armed>) -> Self {
+        Self {
+            exposure: joint.exposure_key(),
+            base: base.clone(),
+            bids,
+            pending: vec![(0, 0)],
+            chosen: Vec::new(),
+            best: Vec::new(),
+            steps: 0,
+        }
+    }
+
+    fn advance(&mut self, joint: &Joint, search: &mut Search) -> Result<Vec<usize>, String> {
+        // The WAL counts the equivalent cold traversal, even after a resume.
+        search.completed += self.steps;
+        if self.pending.is_empty() {
+            return Ok(self.best.clone());
+        }
+        let mut reserved = joint.admissions(&self.base)?;
+        for &index in &self.chosen {
+            if !reserved.push(&self.bids[index])? {
+                return Err("retained exposure no longer admits its search prefix".into());
+            }
+        }
+        let count = self.bids.len();
+        while let Some((mut i, prefix)) = self.pending.pop() {
+            for _ in self.chosen.drain(prefix..) {
+                reserved.pop();
+            }
+            while i < count && self.chosen.len() + count - i > self.best.len() {
+                if !self.best.is_empty() && search.stopped() {
+                    self.pending.push((i, self.chosen.len()));
+                    return Ok(if self.chosen.len() > self.best.len() {
+                        self.chosen.clone()
+                    } else {
+                        self.best.clone()
+                    });
+                }
+                search.completed += 1;
+                self.steps += 1;
+                if reserved.push(&self.bids[i])? {
+                    self.pending.push((i + 1, self.chosen.len()));
+                    self.chosen.push(i);
+                }
+                i += 1;
+            }
+            // Include first in economic order. The first solution of each
+            // cardinality wins all ties, including after a suspension.
+            if self.chosen.len() > self.best.len() {
+                self.best.clone_from(&self.chosen);
+            }
+        }
+        Ok(self.best.clone())
+    }
+}
+
 fn select(
+    slot: &std::sync::Mutex<Option<Frontier>>,
     joint: &Joint,
     base: &Armed,
     bids: &[Bid],
@@ -402,37 +479,31 @@ fn select(
     if bids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut best = Vec::new();
-    let mut chosen: Vec<usize> = Vec::new();
-    let mut reserved = joint.admissions(base)?;
-    let mut pending = vec![(0, 0)];
-    while let Some((mut i, prefix)) = pending.pop() {
-        for _ in chosen.drain(prefix..) {
-            reserved.pop();
-        }
-        while i < bids.len() && chosen.len() + bids.len() - i > best.len() {
-            if !best.is_empty() && search.stopped() {
-                return Ok(if chosen.len() > best.len() {
-                    chosen
-                } else {
-                    best
-                });
-            }
-            search.completed += 1;
-            let bid = &bids[i];
-            if reserved.push(&bid.units)? {
-                pending.push((i + 1, chosen.len()));
-                chosen.push(i);
-            }
-            i += 1;
-        }
-        // Include-first traversal in economic order visits the preferred
-        // solution first at each cardinality.
-        if chosen.len() > best.len() {
-            best.clone_from(&chosen);
-        }
-    }
-    Ok(best)
+    let prior = slot
+        .lock()
+        .map_err(|_| "admission frontier poisoned")?
+        .take();
+    let retained = prior.filter(|previous| {
+        previous.exposure.matches(joint)
+            && previous.base == *base
+            && previous.bids.iter().eq(bids.iter().map(|bid| &bid.units))
+            && search.limit.is_none_or(|limit| {
+                limit
+                    .checked_sub(search.completed)
+                    .is_some_and(|left| previous.steps <= left)
+            })
+    });
+    let mut frontier = match retained {
+        Some(frontier) => frontier,
+        None => Frontier::new(
+            joint,
+            base,
+            bids.iter().map(|bid| bid.units.clone()).collect(),
+        ),
+    };
+    let chosen = frontier.advance(joint, search)?;
+    *slot.lock().map_err(|_| "admission frontier poisoned")? = Some(frontier);
+    Ok(chosen)
 }
 
 fn hold(priced: &mut Priced) {
@@ -649,6 +720,33 @@ pub(super) fn assert_ready_before_straggler(priced: Priced) {
     assert!(!search.push(&added).unwrap());
     search.pop();
     assert!(search.push(&added).unwrap());
+    let bids = vec![added.clone(); 3];
+    let mut warm = Frontier::new(joint, &Armed::new(), bids.clone());
+    let mut cold = Frontier::new(joint, &Armed::new(), bids);
+    let mut interrupted = Search {
+        deadline: None,
+        limit: Some(3),
+        completed: 0,
+    };
+    assert_eq!(warm.advance(joint, &mut interrupted).unwrap(), vec![0]);
+    assert!(!warm.pending.is_empty());
+    let mut resumed = Search {
+        deadline: None,
+        limit: None,
+        completed: 0,
+    };
+    let mut replay = Search {
+        deadline: None,
+        limit: None,
+        completed: 0,
+    };
+    assert_eq!(
+        warm.advance(joint, &mut resumed).unwrap(),
+        cold.advance(joint, &mut replay).unwrap()
+    );
+    assert!(warm.pending.is_empty());
+    assert_eq!(resumed.completed, replay.completed);
+    assert!(resumed.completed > interrupted.completed);
     let column = priced.decision.changed[0];
     let excess = joint.columns[column].units.add(&Q::one());
     assert!(!joint.can_arm(&Armed::from([(column, excess)])).unwrap());
@@ -831,7 +929,7 @@ pub(super) fn publish(
             completed: 0,
         };
         let mut armed = Armed::new();
-        let chosen = select(joint, &armed, &bids, &mut search)?;
+        let chosen = select(&input.admissions.initial, joint, &armed, &bids, &mut search)?;
         for &i in &chosen {
             armed.extend(bids[i].units.clone());
         }
@@ -928,7 +1026,13 @@ pub(super) fn publish(
             }
             smaller.sort_by(rank);
             if !smaller.is_empty() && !search.stopped() {
-                let chosen = select(joint, &armed, &smaller, &mut search)?;
+                let chosen = select(
+                    &input.admissions.resized,
+                    joint,
+                    &armed,
+                    &smaller,
+                    &mut search,
+                )?;
                 for (i, bid) in smaller.into_iter().enumerate() {
                     if chosen.binary_search(&i).is_ok() {
                         armed.extend(bid.units.clone());
