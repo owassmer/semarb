@@ -506,6 +506,7 @@ impl SemanticHeads {
     }
 }
 
+// classified(wire_fact): the bytes of "heads_on", a seed fixed once so every untrained reader starts alike
 /// The seed heads are drawn from where no fit names one ([`SemanticGraph::from_reader`]).
 pub const HEADS_DRAWN_FROM: u64 = 0x6865_6164_735f_6f6e;
 

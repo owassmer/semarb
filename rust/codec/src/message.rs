@@ -1555,14 +1555,17 @@ impl<'f> Statement<'f> {
             Some(named) => self.legs(named)?,
             None => Vec::new(),
         };
+        // The role is read from the named field's own token: that the record states the field.
         if let Some(field) = outcome {
-            if self.params.iter().any(|p| p.quantity == term(field)) {
+            if let Some(at) = self.params.iter().position(|p| p.quantity == term(field)) {
+                let spans = self.spans.get(at).cloned().ok_or_else(|| self.refused("a parameter with no citation".into()))?;
                 self.params.push(Param {
                     quantity: term("outcome"),
                     value: ParamValue::Quantity {
                         quantity: Quantity::of(Scoped::of(b"declared parameter", field.as_bytes())),
                     },
                 });
+                self.spans.push(spans);
             }
         }
         if !self.params.is_empty() {

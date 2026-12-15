@@ -360,6 +360,15 @@ fn each_parameter_cites_its_own_token(payload: &[u8], stated: &Stated, frame: Fr
                 ParamValue::Agreement { agreement } => {
                     assert_eq!(token, agreement.id().code(), "{at}");
                 }
+                // A role names another field of the record: it is cited by that field's own token,
+                // which the same statement states.
+                ParamValue::Quantity { quantity } if quantity.id().registry() == b"declared parameter" => {
+                    let named = params
+                        .iter()
+                        .zip(&citation.spans)
+                        .find(|(p, _)| p.quantity == Quantity::of(Scoped::of(b"term", quantity.id().code())));
+                    assert!(named.is_some_and(|(_, cited)| cited == spans), "{at}");
+                }
                 ParamValue::Quantity { quantity } => assert_eq!(token, quantity.id().code(), "{at}"),
                 ParamValue::Source { source } => assert_eq!(token, source.id().code(), "{at}"),
                 ParamValue::Inline { text, .. } => {
