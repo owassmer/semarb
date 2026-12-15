@@ -339,6 +339,17 @@ impl View {
     /// the recorded history (the fold that produced the op got the same one), so it is not an
     /// error here.
     pub(crate) fn apply_op(&mut self, cut: u64, stamp: Stamp, op: &Op) {
+        if let Op::OrderEntered { key, .. } | Op::BindEntry { key, .. }
+            | Op::LiquidityReservation { key, .. } = op
+        {
+            self.depth_events.account(cut, &key.0, &key.1);
+        }
+        if let Op::KeeperDelivery(delivery) = op {
+            self.depth_events.account(cut, &delivery.origin, &delivery.account);
+        }
+        if let Op::RetireKeeperStream { .. } = op {
+            self.depth_events.funding(cut);
+        }
         match op {
             Op::Advance => self.advance(cut, stamp),
             Op::Apply { event, .. } => self.apply_ledger(cut, stamp, event),
