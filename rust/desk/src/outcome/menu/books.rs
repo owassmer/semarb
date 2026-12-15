@@ -227,6 +227,7 @@ struct ApplicableTerm {
 
 #[derive(Default)]
 pub struct MenuState {
+    pub(super) layout: super::layout::Cache,
     pub(super) directory: super::directory::Directory,
     pub(super) worlds: super::super::world::WorldCache,
     pub(super) depth: view::liquidity::DepthIndex,
@@ -429,11 +430,6 @@ impl MenuState {
         // native route even if this listing received no price update.
         for name in self.depth.changed_books() {
             self.directory.clear_routes(name);
-            if let Some(roster) = self.roster.get(name) {
-                for account in &roster.accounts {
-                    account.plans.invalidate();
-                }
-            }
         }
         inventory
     }
