@@ -21,6 +21,7 @@
 use super::{Leg, Resolution};
 use reading::semantic::egraph::{Allowed, LoweredJointRelation, WallAuthority};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
 use exact::{
     num::{Cmp, PosMag, Sign, Q},
     schema::Side,
@@ -238,6 +239,37 @@ pub struct JointRead {
 #[derive(Clone, Default)]
 pub struct CredalSet {
     pub laws: Vec<Law>,
+}
+
+/// A publication owns both the governing programs and their measured
+/// authority counts. Publication edits use Arc::make_mut, which detaches
+/// this weak handle even when the editor is the only remaining owner.
+#[derive(Default)]
+pub struct SystemLaws {
+    source: Weak<LoweredJointRelation>,
+    kinds: BTreeMap<String, u64>,
+    pub credal: Arc<CredalSet>,
+    pub refusals: BTreeMap<String, u64>,
+}
+
+impl SystemLaws {
+    pub fn at(
+        &mut self,
+        source: &Arc<LoweredJointRelation>,
+        kinds: &mut BTreeMap<String, u64>,
+    ) -> Result<&Self, String> {
+        let identity = Arc::downgrade(source);
+        if !self.source.ptr_eq(&identity) || self.kinds != *kinds {
+            let (credal, refusals) = CredalSet::from_system_one(source, &source_risk(2), kinds)?;
+            *self = Self {
+                source: identity,
+                kinds: kinds.clone(),
+                credal: Arc::new(credal),
+                refusals,
+            };
+        }
+        Ok(self)
+    }
 }
 
 impl CredalSet {

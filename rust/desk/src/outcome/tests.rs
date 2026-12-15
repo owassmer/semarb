@@ -1737,6 +1737,20 @@ pub(super) mod decision {
         let (mut credal, _) =
             CredalSet::from_system_one(&lowered, &super::super::credal::source_risk(2), &mut kinds)
                 .expect("extract two 15-leg combination laws");
+        use super::super::credal::SystemLaws;
+        let mut relation = Arc::new(lowered);
+        let mut retained = SystemLaws::default();
+        let first = retained.at(&relation, &mut kinds).unwrap().credal.clone();
+        let steady = retained.at(&relation, &mut kinds).unwrap();
+        assert!(Arc::ptr_eq(&first, &steady.credal));
+        assert_eq!(first.laws.len(), credal.laws.len());
+        kinds.insert("updated authority order".into(), 0);
+        let reordered = retained.at(&relation, &mut kinds).unwrap();
+        assert!(!Arc::ptr_eq(&first, &reordered.credal));
+        Arc::make_mut(&mut relation).factors.remove(0);
+        let revised = retained.at(&relation, &mut kinds).unwrap();
+        assert_eq!(revised.credal.laws.len(), 1);
+        assert_eq!(first.laws.len(), 2);
         assert_eq!(credal.laws.len(), 2);
         // Shared leg L0 has P(L0 = Yes) <= 0.10, forcing P(COMBO-A = Yes) <= 0.10 and P(COMBO-B = Yes) <= 0.10.
         let ten_pct = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(10).unwrap());
