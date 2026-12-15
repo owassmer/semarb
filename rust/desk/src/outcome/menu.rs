@@ -38,6 +38,7 @@ mod directory;
 mod plan;
 pub use books::{BookChanges, BookIndex, MenuDelta, MenuState};
 
+pub const MENU_VERSION: u64 = 2;
 pub type MenuId = [u8; 32];
 pub type AlternativeId = [u8; 32];
 
@@ -256,13 +257,18 @@ impl Alternative {
 /// planning, admission, fill pricing and projection. Any edit detaches
 /// weak references, even if the menu is the only remaining owner.
 #[derive(Clone)]
-pub struct Alternatives(Arc<Vec<Alternative>>);
+pub struct Alternatives(Arc<Vec<Alternative>>, Arc<BatchMemo>);
+
+#[derive(Default)]
+struct BatchMemo {
+    digest: OnceLock<[u8; 32]>,
+}
 
 pub(super) type BatchId = std::sync::Weak<Vec<Alternative>>;
 
 impl From<Vec<Alternative>> for Alternatives {
     fn from(rows: Vec<Alternative>) -> Self {
-        Self(Arc::new(rows))
+        Self(Arc::new(rows), Arc::default())
     }
 }
 
@@ -275,6 +281,11 @@ impl std::ops::Deref for Alternatives {
 
 impl std::ops::DerefMut for Alternatives {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        if let Some(memo) = Arc::get_mut(&mut self.1) {
+            memo.digest.take();
+        } else {
+            self.1 = Arc::default();
+        }
         Arc::make_mut(&mut self.0)
     }
 }
@@ -333,22 +344,35 @@ fn listing_active(view: &View, origin: &str, listing: &Agreement, now: &exact::i
     rec.effective_at.as_ref().is_some_and(|eff| eff.ticks_ns().compare(now.ticks_ns()) == Cmp::Greater)
 }
 
+impl Alternatives {
+    // This commitment survives only as long as the exact ordered batch.
+    // The cut and authority chain are always rebound by compute_menu_id.
+    fn commitment(&self) -> [u8; 32] {
+        *self.1.digest.get_or_init(|| {
+            let mut h = Sha256::new();
+            h.update(b"semarb:ordered-alternatives:v1");
+            h.update(self.len().to_le_bytes());
+            for alternative in self.iter() {
+                h.update(alternative.id());
+            }
+            h.finalize()
+        })
+    }
+}
+
 fn compute_menu_id(
     cut: u64,
     chain: &[u8; 32],
     numeraire: &Key,
-    alternatives: &[Alternative],
+    alternatives: &Alternatives,
 ) -> MenuId {
     let mut h = Sha256::new();
-    h.update(b"semarb:menu:v1");
+    h.update(b"semarb:menu:v2");
     h.update(cut.to_le_bytes());
     h.update(chain);
     field(&mut h, &numeraire.0);
     field(&mut h, &numeraire.1);
-    h.update(alternatives.len().to_le_bytes());
-    for alt in alternatives {
-        h.update(alt.id());
-    }
+    h.update(alternatives.commitment());
     h.finalize()
 }
 
@@ -2254,6 +2278,32 @@ fn circuits(
 mod tests {
     use super::*;
     use crate::outcome::world::PoolAccount;
+
+    #[test]
+    fn recorded_menu_reuses_order_commitment_and_rebinds_each_evidence_cut() {
+        let (scoped, _, _) = crate::outcome::tests::decision::one_take(10);
+        let menu = &scoped.menus[0];
+        let batch = &menu.alternatives;
+        let mut shared = batch.clone();
+        let id = |rows: &Alternatives| compute_menu_id(menu.cut, &menu.chain, &menu.numeraire, rows);
+        assert_eq!(menu.id, id(&shared));
+        assert!(std::ptr::eq(batch.1.digest.get().unwrap(), shared.1.digest.get().unwrap()));
+        assert_ne!(id(batch), compute_menu_id(menu.cut + 1, &menu.chain, &menu.numeraire, batch));
+        assert_ne!(id(batch), compute_menu_id(menu.cut, &[1; 32], &menu.numeraire, batch));
+        let mut other = menu.numeraire.clone();
+        other.1.push(1);
+        assert_ne!(id(batch), compute_menu_id(menu.cut, &menu.chain, &other, batch));
+        shared[1].legs[0].quantity = shared[1].lots[0].to_q();
+        assert!(shared.1.digest.get().is_none());
+        assert_ne!(id(batch), id(&shared));
+        assert_eq!(id(&shared), id(&Alternatives::from(shared.to_vec())));
+        let mut reversed = shared.clone();
+        reversed.swap(0, 1);
+        assert_ne!(id(&reversed), id(&shared));
+        shared.truncate(1);
+        assert_ne!(id(&shared), id(batch));
+        assert_eq!(menu.id, id(batch));
+    }
 
     #[test]
     fn recorded_exchange_prefixes_match_native_depth_through_the_exhausted_touch() {
