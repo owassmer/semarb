@@ -38,7 +38,6 @@
 
 use intake::{bus::{Followed, Follower, Publisher, Replica}, ops, Fold};
 use mimalloc::MiMalloc;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -116,7 +115,7 @@ impl Asked {
     }
 }
 
-const USAGE: &str = "catalog serve --tape DIR --ring FILE --capture FILE [--blob-dir DIR]";
+const USAGE: &str = "catalog serve --tape DIR --ring FILE [--blob-dir DIR]";
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -152,7 +151,6 @@ fn none_left(fields: &BTreeMap<String, String>) -> Result<(), String> {
 struct Serve {
     tape: PathBuf,
     ring: PathBuf,
-    capture: PathBuf,
     blob_dir: Option<PathBuf>,
 }
 
@@ -161,13 +159,11 @@ impl Serve {
         let mut fields = flags(args)?;
         let tape = PathBuf::from(fields.remove("--tape").ok_or("missing --tape")?);
         let ring = PathBuf::from(fields.remove("--ring").ok_or("missing --ring")?);
-        let capture = PathBuf::from(fields.remove("--capture").ok_or("missing --capture")?);
         let blob_dir = fields.remove("--blob-dir").map(PathBuf::from);
         none_left(&fields)?;
         Ok(Self {
             tape,
             ring,
-            capture,
             blob_dir,
         })
     }
@@ -185,9 +181,7 @@ fn blob_store(tape: &Path, blob_dir: Option<&PathBuf>) -> Result<BlobStore, Stri
 
 fn serve(options: &Serve) -> Result<(), String> {
     let tape = &options.tape;
-    let bytes = fs::read(&options.capture).map_err(|e| format!("{}: {e}", options.capture.display()))?;
-    let build = Sha256::digest(bytes).into();
-    let dir = ops::store_dir(tape, &build);
+    let dir = ops::store_dir(tape, &ops::identity());
     let blobs = blob_store(tape, options.blob_dir.as_ref())?;
     let bodies = desk::tape_bodies(blobs.clone());
     let mut identity = ring_identity(&options.ring)?;

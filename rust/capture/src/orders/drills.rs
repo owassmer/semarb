@@ -4730,7 +4730,7 @@ mod plane1_custody_drills {
         let build = [0x5Au8; 32];
         let run_id = clock::now().wall_ns;
         let ops_cfg = crate::applier::Ops {
-            build,
+            forms: build,
             carry_every: NonZeroU64::new(200).expect("nonzero"),
         };
 

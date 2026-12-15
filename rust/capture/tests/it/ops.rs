@@ -27,7 +27,6 @@ use tape::clock;
 use tape::record::{Record, Seq};
 use tape::retention::StorageClass;
 use tape::store::{TapeConfig, TapeReader, TapeWriter};
-use wire::sign::sha256;
 
 const PREFIX: &str = "operating-20261213T0105Z-prefix";
 /// The first run's receipts recorded before the second run's, and the second run's: the start of
@@ -82,7 +81,7 @@ fn seeded(dir: &Path) {
 
 fn ops() -> Ops {
     Ops {
-        build: BUILD,
+        forms: BUILD,
         carry_every: NonZeroU64::new(100).expect("nonzero"),
     }
 }
@@ -115,7 +114,9 @@ fn run(dir: &Path, run_id: u64, during: impl FnOnce(&applier::Ledger)) -> Option
         .append_durable(Record::Began {
             run_id,
             monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
-            binary_sha256: BUILD,
+            // Each run is another binary's: a store is continued by its forms, whichever binary
+            // wrote it, so every restart below is a restart from another binary's store.
+            binary_sha256: [u8::try_from(run_id).expect("a small run id"); 32],
         })
         .expect("began");
     ledger.now(|view| view.cut_u64()).expect("the fold holds the tape");
@@ -345,9 +346,9 @@ fn captures_fold_restarts_from_its_ops_store_after_a_stop_and_after_a_crash() {
     let _ = fs::remove_dir_all(&crashed);
 }
 
-/// `capture checkpoint --plane` builds the checkpoints of the store one plane's fold keeps, under
-/// the build of the binary that runs it, as the catalog service's timer runs it beside the
-/// service: the catalog plane's store, written under the capture binary's own SHA-256 with a
+/// `capture checkpoint --plane` builds the checkpoints of the store one plane's fold keeps, in
+/// the forms of the binary that runs it, as the catalog service's timer runs it beside the
+/// service: the catalog plane's store, written under those forms' identity with a
 /// carried checkpoint at the tape's last receipt, gets its checkpoint there, the publisher's own
 /// snapshot byte for byte, and the build's own store gets none. A plane with no store, and a name
 /// that is no plane, are refused by name.
@@ -356,7 +357,7 @@ fn the_checkpointer_builds_a_planes_checkpoints_under_its_own_build() {
     let tape = scratch("plane");
     seeded(&tape);
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_capture"));
-    let build = sha256(&fs::read(&binary).expect("the capture binary"));
+    let build = intake::ops::identity();
     let catalog = plane_dir(&tape, &build, Plane::Catalog);
     let mut store = Store::open_dir(&catalog, u64::MAX).expect("the catalog plane's store");
     let mut reader = TapeReader::open(&tape).expect("open the tape");

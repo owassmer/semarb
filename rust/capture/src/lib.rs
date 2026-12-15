@@ -263,9 +263,8 @@ pub fn available_bytes(dir: &Path) -> Result<u64, String> {
 /// Build the next full checkpoints of an ops store this build keeps beside the tape `tape`, from
 /// the store alone ([`intake::ops::advance`]), reading governing bodies from `blob_dir` or the
 /// tape's own blob store as capture does: the store of the whole fold, or with `plane` the store
-/// of that plane's fold ([`intake::ops::plane_dir`]). The store is this binary's ([`build`]),
-/// since a store is the build that wrote it: a plane's checkpoints are built by the binary that
-/// folds the plane.
+/// of that plane's fold ([`intake::ops::plane_dir`]). The store is the one in this build's forms
+/// ([`intake::ops::identity`]), which the capture of the same release writes.
 pub fn checkpoint(
     tape: &Path,
     plane: Option<codec::Plane>,
@@ -274,10 +273,10 @@ pub fn checkpoint(
     keep: intake::ops::Keep,
     each: &mut dyn FnMut(&intake::ops::Advanced),
 ) -> Result<Vec<intake::ops::Advanced>, String> {
-    let build = build()?;
+    let forms = intake::ops::identity();
     let dir = match plane {
-        Some(plane) => intake::ops::plane_dir(tape, &build, plane),
-        None => intake::ops::store_dir(tape, &build),
+        Some(plane) => intake::ops::plane_dir(tape, &forms, plane),
+        None => intake::ops::store_dir(tape, &forms),
     };
     let blobs = match blob_dir {
         Some(dir) => tape::blob::BlobStore::new(dir),
@@ -286,9 +285,8 @@ pub fn checkpoint(
     intake::ops::advance(&dir, Some(blobs), every, keep, each).map_err(|err| format!("{}: {err}", dir.display()))
 }
 
-/// This build: the SHA-256 of the running binary, which a run records in its `Began` and every
-/// ops store it writes, or builds checkpoints of, is keyed by. A binary that cannot read itself
-/// has no build to state, and does neither.
+/// This build: the SHA-256 of the running binary, which a run records in its `Began`. A binary
+/// that cannot read itself has no build to state, and records no run.
 pub fn build() -> Result<[u8; 32], String> {
     let exe = std::env::current_exe().map_err(|err| format!("this build's binary: {err}"))?;
     let bytes = fs::read(&exe).map_err(|err| format!("read this build's binary {}: {err}", exe.display()))?;
@@ -591,7 +589,7 @@ fn run_with(
             config.disk_floor_bytes
         ));
     }
-    // The build this run records in its `Began` and keys its ops store by.
+    // The build this run records in its `Began`.
     let build = build()?;
 
     let tape_cfg = TapeConfig {
@@ -610,7 +608,7 @@ fn run_with(
     );
 
     let run_id = clock::now().wall_ns;
-    let ops = config.ops.map(|carry_every| applier::Ops { build, carry_every });
+    let ops = config.ops.map(|carry_every| applier::Ops { forms: intake::ops::identity(), carry_every });
     let latency_registry = Arc::new(latency::LatencyRegistry::new());
     let started = applier::spawn_run(
         &writer, config.bus.as_ref(), ops.as_ref(), run_id, &latency_registry, &stop,
