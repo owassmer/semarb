@@ -1064,6 +1064,8 @@ pub fn encode_rfq_quote(
     let (rule, form) = cfg.endpoints.iter()
         .find_map(|rule| Some((rule, rule.quote.as_deref()?)))
         .ok_or("no declared quotation endpoint")?;
+    // Decoding also passes through this check during canonical re-encoding.
+    check_quote_mode(form, post_only)?;
     if rfq_id.is_empty() {
         return Err("missing_rfq_id".to_owned());
     }
@@ -1099,6 +1101,13 @@ pub fn encode_rfq_quote(
         }
     }
     Ok((rule.method.clone(), rule.path.clone(), Value::Object(obj)))
+}
+
+fn check_quote_mode(form: &view::QuoteForm, post_only: bool) -> Result<(), &'static str> {
+    if form.requires_post_only && !post_only {
+        return Err("quote_requires_post_only");
+    }
+    Ok(())
 }
 
 fn decode_quote(origin: &str, raw: &[u8], view: &View) -> Result<DecodedOrderWire, &'static str> {
@@ -2014,6 +2023,8 @@ pub fn quote_specs(
     let OrderQtyWire::RfqQuote { qty, target_cost, yes_bid, no_bid, .. } = &wire.qty else {
         return Err("not_a_quote");
     };
+    wire.check_conditions(terms)?;
+    check_quote_mode(form, wire.post_only)?;
     use exact::funding::QuoteSize;
     let stated = match (qty, target_cost) {
         (Some(q), None) => QuoteSize::Contracts { quantity: q.clone() },

@@ -2755,8 +2755,11 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
 
 fn main() -> Result<(), String> {
     let var = |name: &str| std::env::var(name).map_err(|e| format!("{name}: {e}"));
-    let dir = PathBuf::from(var("CARGO_MANIFEST_DIR")?).join("../../rows/sources");
-    let dir = dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
+    // Cargo can reuse this output in a different checkout sharing the target directory.
+    // Watch paths relative to the package and resolve includes when rustc compiles the crate.
+    let dir = PathBuf::from("../../rows/sources");
+    // Switching back to a checkout with older mtimes would otherwise skip generation entirely.
+    println!("cargo:rerun-if-env-changed=PWD");
     println!("cargo:rerun-if-changed={}", dir.display());
     println!("cargo:rerun-if-changed=build.rs");
     let mut paths = Vec::new();
@@ -2789,14 +2792,16 @@ fn main() -> Result<(), String> {
     for (file, _) in &sources {
         let path = PathBuf::from(file);
         let name = path.file_name().and_then(|name| name.to_str()).ok_or(format!("{file}: no name"))?;
-        let _ = writeln!(embedded, "    ({}, include_bytes!({})),", lit(name), lit(file));
+        let _ = writeln!(embedded,
+            "    ({}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {}))),",
+            lit(name), lit(&format!("/{file}")));
     }
     embedded.push_str("];\n");
     let out = out_dir.join("sources.rs");
     std::fs::write(&out, embedded).map_err(|e| format!("{}: {e}", out.display()))?;
     // The decoders of the binary schemas the declarations state, from the archived schemas.
     println!("cargo:rerun-if-changed=build_sbe.rs");
-    let evidence = dir.join("../evidence");
+    let evidence = PathBuf::from("../../rows/evidence");
     let (decoders, schemas) = sbe::generate(&sources, &evidence)?;
     for schema in schemas {
         println!("cargo:rerun-if-changed={}", schema.display());

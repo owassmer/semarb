@@ -5,7 +5,7 @@
 //! refute strict structural surplus. No draw, route or reward may finance
 //! another action by taking one of these columns.
 use super::{
-    BankrollState, Budget, BuildError, Column, Debits, Key, Law, LawBook, Menu, Scoped, Q,
+    BankrollState, Budget, BuildError, Column, Debits, Key, Law, LawBook, Menu, Q,
 };
 use crate::outcome::{credal::OrderRef, menu::least_role_course, observation::ConditionalLaw, Due};
 use crate::outcome::{
@@ -13,12 +13,12 @@ use crate::outcome::{
     world::{PoolAccount, WorldGrid},
 };
 use exact::schema::Side;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Requirements {
-    coupled: bool,
+    pub(super) coupled: bool,
     buy: bool,
     sell: bool,
 }
@@ -88,19 +88,9 @@ pub(super) struct Family<'a> {
 impl Family<'_> {
     pub fn index<'a>(
         &'a self,
-        scoped: &'a Scoped,
         budget: &Budget<'_>,
     ) -> Result<BTreeMap<&'a Key, Requirements>, BuildError> {
-        let mut seen = BTreeSet::new();
         let mut rows = self.active.requirements().clone();
-        for menu in &scoped.menus {
-            budget.check()?;
-            for claim in &menu.domain.claims {
-                if !seen.insert(&claim.listing) {
-                    rows.entry(&claim.listing).or_default().coupled = true;
-                }
-            }
-        }
         for branch in self.branches {
             budget.check()?;
             for (_, key) in &branch.claims {

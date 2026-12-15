@@ -160,8 +160,10 @@ impl View {
 #[derive(Default, Clone)]
 pub(super) struct FundingIndex {
     pools: std::sync::OnceLock<BTreeMap<AccountKey, BasisCell>>,
+    fills: std::sync::OnceLock<BTreeMap<(String, String), FillCell>>,
 }
 
+type FillCell = std::sync::OnceLock<Result<(), String>>;
 type BasisCell = std::sync::OnceLock<Result<FundingBasis, FundingInvalid>>;
 
 #[derive(Clone)]
@@ -182,10 +184,11 @@ impl FundingBasis {
 impl FundingIndex {
     pub(super) fn clear(&mut self) {
         self.pools.take();
+        self.fills.take();
     }
 
     pub(super) fn observe(&mut self, event: &Event) {
-        if self.pools.get().is_none() {
+        if self.pools.get().is_none() && self.fills.get().is_none() {
             return;
         }
         let (origin, account) = match event {
@@ -229,6 +232,11 @@ impl FundingIndex {
                 origin, account, ..
             } => (origin, account),
         };
+        if let Some(fills) = self.fills.get_mut() {
+            if let Some(cell) = fills.get_mut(&(origin.clone(), account.clone())) {
+                cell.take();
+            }
+        }
         if let Some(pools) = self.pools.get_mut() {
             for cell in pools.values_mut() {
                 if cell.get().is_some_and(|result| match result {
@@ -243,6 +251,21 @@ impl FundingIndex {
 }
 
 impl View {
+    /// All wallets in an account share the same native order namespace.
+    /// Reuse its admission verdict only while the custody evidence is identical.
+    pub fn check_account_fills(&self, origin: &str, account: &str) -> Result<(), String> {
+        let accounts = self.funding_index.fills.get_or_init(|| {
+            self.accounts.keys()
+                .map(|(venue, owner, _)| ((venue.clone(), owner.clone()), FillCell::default()))
+                .collect()
+        });
+        let check = || self.verify_account_fills(origin, account);
+        match accounts.get(&(origin.to_owned(), account.to_owned())) {
+            Some(cell) => cell.get_or_init(check).clone(),
+            None => check(),
+        }
+    }
+
     pub(super) fn funding_basis(
         &self,
         origin: &str,

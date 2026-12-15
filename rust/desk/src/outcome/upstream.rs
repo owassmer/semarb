@@ -198,6 +198,7 @@ impl Joint {
     /// current joint holds the surviving groups, including unedited windows.
     pub(super) fn prepare(&self, previous: &Self) {
         for (key, group) in &self.0 {
+            // classified(objective_output): a joint payout partition relates at least two readings.
             if group.readings.len() < 2 {
                 continue;
             }

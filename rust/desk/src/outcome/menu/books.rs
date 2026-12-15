@@ -590,7 +590,7 @@ impl MenuState {
         let mut invalid = std::mem::take(&mut self.retry);
         if let Some(changes) = view.menu_changes_since(self.cut) {
             self.pending_listings.extend(changes.listings.iter().cloned());
-            for key in &changes.lifecycle {
+            for key in changes.lifecycle.iter().chain(&changes.listings) {
                 self.directory.invalidate(key);
             }
             for key in changes

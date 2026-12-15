@@ -136,12 +136,11 @@ pub(super) fn bind(
         (None, Some(cash)) => QuoteSize::SpendCap { cash: cash.clone() },
         _ => return Err("ambiguous RFQ quantity".into()),
     };
-    let mode = if form.requires_post_only {
+    let mode = if terms.conditions.quote_post_only(form)? {
         LimitMode::POST_ONLY
     } else {
         LimitMode::GTC
     };
-    terms.conditions.limit_mode(mode.post_only, false)?;
     let mut legs = Vec::new();
     for (side, bid) in [(Side::Buy, &mut plan.yes_bid), (Side::Sell, &mut plan.no_bid)] {
         if side == Side::Sell && !terms.admits_sell { *bid = Q::zero(); }

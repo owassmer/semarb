@@ -38,7 +38,8 @@ pub(super) struct Directory {
     scheduled: BTreeMap<usize, u64>,
     by_key: BTreeMap<Key, BTreeSet<usize>>,
     pub dirty: BTreeSet<usize>,
-    entries: BTreeMap<Name, Entry>,
+    admitted: BTreeMap<Name, Vec<Arc<LiveBook>>>,
+    refusals: BTreeMap<Name, Refusals>,
     changed: BTreeSet<Name>,
     pub rebased: bool,
     totals: Refusals,
@@ -56,13 +57,15 @@ impl Directory {
     }
 
     pub fn active(&self, name: &Name) -> impl Iterator<Item = &Arc<LiveBook>> + Clone {
-        self.entries.get(name).into_iter().flat_map(|entry| entry.books.iter()).filter(|m| m.immediate)
+        self.admitted.get(name).into_iter().flatten().filter(|m| m.immediate)
     }
 
     fn remove(&mut self, name: &Name) {
-        if let Some(entry) = self.entries.remove(name) {
+        if self.admitted.remove(name).is_some() {
             self.changed.insert(name.clone());
-            for (reason, count) in entry.refused {
+        }
+        if let Some(refused) = self.refusals.remove(name) {
+            for (reason, count) in refused {
                 let total = self.totals.get_mut(&reason).expect("recorded refusal");
                 *total -= count;
                 if *total == 0 {
@@ -77,13 +80,18 @@ impl Directory {
         for (reason, count) in &entry.refused {
             *self.totals.entry(reason.clone()).or_default() += count;
         }
-        self.changed.insert(name.clone());
-        self.entries.insert(name, entry);
+        if !entry.refused.is_empty() {
+            self.refusals.insert(name.clone(), entry.refused);
+        }
+        if !entry.books.is_empty() {
+            self.changed.insert(name.clone());
+            self.admitted.insert(name, entry.books);
+        }
     }
 
     pub fn clear_routes(&mut self, name: &Name) {
-        if let Some(entry) = self.entries.get_mut(name) {
-            for book in &mut entry.books {
+        if let Some(books) = self.admitted.get_mut(name) {
+            for book in books {
                 if book.buy_routes.get().is_some() || book.sell_routes.get().is_some() {
                     let book = Arc::make_mut(book);
                     book.buy_routes.take();
@@ -95,9 +103,10 @@ impl Directory {
 
     pub fn materialize(&self) -> (Vec<Arc<LiveBook>>, Refusals) {
         let books = self
-            .entries
+            .admitted
             .values()
-            .flat_map(|entry| entry.books.iter().cloned())
+            .flatten()
+            .cloned()
             .collect();
         (books, self.totals.clone())
     }

@@ -668,7 +668,7 @@ impl View {
     }
 
     /// [`View::check_own_fills`] for the orders and fills of one account.
-    pub fn check_account_fills(&self, origin: &str, account: &str) -> Result<(), String> {
+    pub(super) fn verify_account_fills(&self, origin: &str, account: &str) -> Result<(), String> {
         let start = (origin.to_owned(), account.to_owned(), String::new());
         let local = |key: &ReserveKey| key.0 == origin && key.1 == account;
         if self.recoveries.contradicted.range(start.clone()..).next().is_some_and(local) {

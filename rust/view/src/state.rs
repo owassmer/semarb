@@ -1632,6 +1632,7 @@ pub struct View {
     clock_truths: BTreeMap<Key, ClockTruth>,
     accounts: BTreeMap<AccountKey, AccountLedger>,
     funding_index: funding::FundingIndex,
+    deliveries: std::sync::OnceLock<physical::Deliveries>,
     pub(crate) depth_events: crate::liquidity::DepthEvents,
     account_positions: BTreeMap<(String, String), AccountPositions>,
     source_lineages: BTreeMap<Key, SourceLineage>,
@@ -2919,6 +2920,7 @@ impl View {
                         );
                     }
                 }
+                self.update_delivery(origin, account, asset, physical::Change::Posting(posting_id));
             }
             Event::AccountEvidence {
                 origin,
@@ -2927,6 +2929,12 @@ impl View {
                 fact,
             } => {
                 self.apply_account_fact(origin, account, asset, fact, cut, &mut reconciled);
+                if let AccountFact::PhysicalFill { trade_id, .. } = fact {
+                    self.update_delivery(origin, account, asset, physical::Change::Trade(trade_id));
+                }
+                if let AccountFact::WalletLeg { posting_id, .. } = fact {
+                    self.update_delivery(origin, account, asset, physical::Change::Posting(posting_id));
+                }
             }
             Event::PositionEvidence {
                 origin,
@@ -3025,6 +3033,7 @@ impl View {
                         }
                     }
                 }
+                self.update_delivery(origin, account, asset, physical::Change::Trade(trade_id));
             }
             Event::OrderState {
                 origin,
@@ -3202,6 +3211,7 @@ impl View {
                         }
                     }
                 }
+                self.update_delivery(origin, account, asset, physical::Change::Order(order_id));
             }
             Event::SourceServed {
                 source,
@@ -6202,7 +6212,7 @@ impl View {
     /// The conservation law's walk over one account's cash, from its opening to its last
     /// posting (ACCEPTANCE B2): where it does not hold, the verdict it ends on and the step.
     fn conserved_ledger(&self, ledger: &AccountLedger) -> Result<(), Box<(Verdict<Q>, PoolCause)>> {
-        if let Err(reason) = self.physical_delivery(ledger) {
+        if let Err(reason) = self.delivery_receipts(ledger) {
             return Err(Box::new((
                 Verdict::Rejected {
                     reason: RejectReason::IncompleteHistory,
@@ -8694,6 +8704,7 @@ mod tests {
                 (good, 2, Err("fills exceed submitted quantity".to_owned())),
             ] {
                 let mut resumed: crate::Folded = decode_all(&bytes).unwrap();
+                assert_eq!(resumed.check_account_fills(&key.0, &key.1), Ok(()));
                 resumed.apply(6, stamp(6), &execution("next", price, qty));
                 assert_eq!(resumed.check_account_fills(&key.0, &key.1), expected);
             }
@@ -10808,5 +10819,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index, depth_events });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index, depth_events, deliveries });
 crate::encoding::record!(OpenSet { members, completed, closed });

@@ -16157,41 +16157,8 @@ def cumulative.Cumulative.Insts.CoreCmpEq : core.cmp.Eq cumulative.Cumulative
     cumulative.Cumulative.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::cumulative::summed]: loop body 0:
-    Source: 'exact/src/cumulative.rs', lines 33:4-36:5 -/
-@[rust_loop_body]
-def cumulative.summed_loop.body
-  (quantities : Slice num.Q) (total : num.Q) (i : Std.Usize) :
-  Result (ControlFlow (num.Q × Std.Usize) num.Q)
-  := do
-  let i1 := Slice.len quantities
-  if i < i1
-  then
-    let q ← Slice.index_usize quantities i
-    let total1 ← num.Q.add total q
-    let i2 ← i + 1#usize
-    ok (cont (total1, i2))
-  else ok (done total)
-
-/-- [exact::cumulative::summed]: loop 0:
-    Source: 'exact/src/cumulative.rs', lines 33:4-36:5 -/
-@[rust_loop]
-def cumulative.summed_loop
-  (quantities : Slice num.Q) (total : num.Q) (i : Std.Usize) :
-  Result num.Q
-  := do
-  loop
-    (fun (total1, i1) => cumulative.summed_loop.body quantities total1 i1)
-    (total, i)
-
-/-- [exact::cumulative::summed]:
-    Source: 'exact/src/cumulative.rs', lines 30:0-38:1 -/
-def cumulative.summed (quantities : Slice num.Q) : Result num.Q := do
-  let total ← num.Q.zero
-  cumulative.summed_loop quantities total 0#usize
-
 /-- [exact::cumulative::compared]:
-    Source: 'exact/src/cumulative.rs', lines 41:0-55:1 -/
+    Source: 'exact/src/cumulative.rs', lines 30:0-44:1 -/
 def cumulative.compared
   (stated : num.Q) (total : num.Q) (fills : Std.Usize) :
   Result cumulative.Cumulative
@@ -16204,15 +16171,14 @@ def cumulative.compared
     let q1 ← num.Q.Insts.CoreCloneClone.clone stated
     ok (cumulative.Cumulative.Differs q1 total fills)
 
-/-- [exact::cumulative::cumulative]:
-    Source: 'exact/src/cumulative.rs', lines 60:0-76:1
+/-- [exact::cumulative::cumulative_from_total]:
+    Source: 'exact/src/cumulative.rs', lines 55:0-74:1
     Visibility: public -/
-def cumulative.cumulative
-  (stated : opt.Opt num.Q) (terminal : Bool) (fills : Slice num.Q) :
+def cumulative.cumulative_from_total
+  (stated : opt.Opt num.Q) (terminal : Bool) (total : num.Q)
+  (count : Std.Usize) :
   Result cumulative.Cumulative
   := do
-  let total ← cumulative.summed fills
-  let count := Slice.len fills
   if terminal
   then
     match stated with
@@ -16220,6 +16186,17 @@ def cumulative.cumulative
       ok (cumulative.Cumulative.MissingStatedFilled total count)
     | opt.Opt.Some value => cumulative.compared value total count
   else ok (cumulative.Cumulative.OrderOpen total count)
+
+/-- [exact::cumulative::cumulative]:
+    Source: 'exact/src/cumulative.rs', lines 49:0-51:1
+    Visibility: public -/
+def cumulative.cumulative
+  (stated : opt.Opt num.Q) (terminal : Bool) (fills : Slice num.Q) :
+  Result cumulative.Cumulative
+  := do
+  let q ← conservation.sum_postings fills
+  let i := Slice.len fills
+  cumulative.cumulative_from_total stated terminal q i
 
 /-- [exact::decimal::{impl core::clone::Clone for exact::decimal::Exponents}::clone]:
     Source: 'exact/src/decimal.rs', lines 36:9-36:14

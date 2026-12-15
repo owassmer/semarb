@@ -989,7 +989,27 @@ fn build_release_binaries(
     let target_dir =
         resolve_target_dir(&paths.rust_dir, env::var_os("CARGO_TARGET_DIR").as_deref());
     let release_dir = target_dir.join("release");
+    let metadata = run_checked(
+        Command::new(&paths.cargo_bin)
+            .current_dir(&paths.rust_dir)
+            .args(["metadata", "--format-version", "1", "--no-deps", "--locked", "--offline"]),
+        "release product metadata",
+    )?;
+    let packages: Value = serde_json::from_str(&metadata).map_err(|err| err.to_string())?;
+    let mut executables = BTreeMap::new();
+    for package in packages["packages"].as_array().ok_or("missing packages")? {
+        if package["name"] == "xtask" {
+            continue;
+        }
+        for target in package["targets"].as_array().ok_or("missing targets")? {
+            if target["kind"] == json!(["bin"]) {
+                let name = target["name"].as_str().ok_or("unnamed executable")?;
+                executables.insert(name, sha256_file(&release_dir.join(name))?);
+            }
+        }
+    }
     Ok(json!({
+        "executables": executables,
         "capture_sha256": sha256_file(&release_dir.join("capture"))?,
         "desk_sha256": sha256_file(&release_dir.join("desk"))?,
         "supervisor_sha256": sha256_file(&paths.repo_root.join("deploy/start_capture.py"))?,
@@ -1848,6 +1868,17 @@ fn verify_exact_extraction_or_cached(
                             return Ok((audit, true, input_sha, input_digests));
                         }
                     }
+                    let generated = receipt_path.with_extension("lean");
+                    if let Ok(audit) = audit_extracted_lean(&generated) {
+                        if rec_types == Some(audit.types_sha256.as_str())
+                            && rec_funs == Some(audit.funs_sha256.as_str())
+                        {
+                            return Err(format!(
+                                "committed lean/Exact differs from the audited extraction at {}",
+                                generated.display()
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1863,7 +1894,29 @@ fn verify_exact_extraction_or_cached(
         Some("charon-exact"),
     )?;
     let audit = audit_extracted_lean(&exact_out).map_err(|refusal| refusal.to_string())?;
-    for file in ["Types.lean", "Funs.lean"] {
+    // The extractor's result depends on Rust and the pinned tools. The
+    // checked-in model is a separate input to the downstream equality check.
+    // Keep both generated files even when that check refuses this revision.
+    let generated = receipt_path.with_extension("lean");
+    fs::create_dir_all(&generated).map_err(|err| err.to_string())?;
+    for file in formal::MODEL_FILES {
+        let text = fs::read_to_string(exact_out.join(file)).map_err(|err| err.to_string())?;
+        write_atomic(&generated.join(file), &text)?;
+    }
+    if let Some(parent) = receipt_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let receipt = json!({
+        "input_sha256": input_sha,
+        "covered_digests": input_digests,
+        "types_sha256": audit.types_sha256,
+        "funs_sha256": audit.funs_sha256
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&receipt) {
+        write_atomic(&receipt_path, &text)?;
+    }
+    audit_extracted_lean(&committed_dir).map_err(|refusal| refusal.to_string())?;
+    for file in formal::MODEL_FILES {
         let fresh = fs::read(exact_out.join(file))
             .map_err(|err| format!("failed to read fresh {file}: {err}"))?;
         let committed = fs::read(committed_dir.join(file)).map_err(|err| {
@@ -1877,18 +1930,6 @@ fn verify_exact_extraction_or_cached(
                 "committed lean/Exact/{file} differs from fresh release Aeneas extraction"
             ));
         }
-    }
-    if let Some(parent) = receipt_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let receipt = json!({
-        "input_sha256": input_sha,
-        "covered_digests": input_digests,
-        "types_sha256": audit.types_sha256,
-        "funs_sha256": audit.funs_sha256
-    });
-    if let Ok(text) = serde_json::to_string_pretty(&receipt) {
-        write_atomic(&receipt_path, &text)?;
     }
     Ok((audit, false, input_sha, input_digests))
 }
@@ -2166,8 +2207,7 @@ fn run_test_lane(
     let listed = run_checked(&mut build, "workspace release test build")?;
     fs::write(&binaries_metadata, &listed)
         .map_err(|err| format!("failed to write {}: {err}", binaries_metadata.display()))?;
-    // A land gate runs the test binaries no passing run recorded with these bytes and inputs
-    // (test_cache.rs); a release gate runs them all.
+    // Reuse passes only for the exact executable and verified runtime inputs.
     // The record never fails a gate: where it cannot be read or kept, every binary runs.
     let cache = match test_cache::TestCache::from_env(&paths.repo_root, gate_build == GateBuild::Land) {
         Ok(cache) => cache,
@@ -2298,6 +2338,8 @@ fn run_test_lane(
     // the gate's own checks read a reused pass as the line its recording run printed.
     let mut reused = String::new();
     if let (Some(cache), Some(plan)) = (&cache, &plan) {
+        let metadata = serde_json::from_str(&listed).map_err(|err| err.to_string())?;
+        cache.revalidate(&paths.repo_root, &metadata, plan)?;
         let recorded = match &run_out {
             Ok(nx) => match run_checked(
                 Command::new("git").current_dir(&paths.repo_root).args(["rev-parse", "HEAD"]),
@@ -2318,6 +2360,7 @@ fn run_test_lane(
             "recorded": recorded,
             "cached_binaries": plan.cached.iter().map(|b| b.binary_id.clone()).collect::<Vec<_>>(),
             "inputs_sha256": cache.inputs(),
+            "nodes": plan.keys,
         });
         reused = format!("semarb test cache: {summary}\n{}", test_cache::cached_lines(&plan.cached));
     }
@@ -2631,6 +2674,9 @@ fn cmd_gate_inner(
             "total": total_ms
         }
     });
+    if let Some(path) = env::var_os("SEMARB_VERIFIED_MANIFEST") {
+        fs::write(path, manifest.to_string()).map_err(|err| err.to_string())?;
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&manifest).map_err(|err| format!("json error: {err}"))?
