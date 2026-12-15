@@ -3,6 +3,7 @@
 //! product of independently priced claims. All statements here belong to K, not Γ.
 pub(super) mod cross;
 mod lognormal;
+mod conditional;
 pub use lognormal::Lognormal;
 
 use super::{
@@ -131,7 +132,7 @@ pub(super) fn marginal(
 struct Reading {
     claims: Vec<(String, Key)>,
     regions: ClaimRegions,
-    error: Q,
+    error: f64,
 }
 
 /// Claims on a common declared publisher, series, sampling window and rounding law.
@@ -172,14 +173,14 @@ impl Joint {
         group.readings.push(Reading {
             claims: origins.iter().map(|o| (o.clone(), key.clone())).collect(),
             regions,
-            error: up(error),
+            error,
         });
     }
 
     pub(super) fn extend(self, laws: &mut Vec<Law>, mut refuse: impl FnMut(&str)) {
         for group in self.0.into_values() {
             if group.readings.len() > 1 {
-                if let Err(why) = group.push_forward(laws) {
+                if let Err(why) = group.push_forward(&group.calibrated, laws) {
                     refuse(why);
                 }
             }
@@ -196,9 +197,9 @@ fn order(a: &Q, b: &Q) -> std::cmp::Ordering {
 }
 
 impl Group {
-    fn push_forward(self, laws: &mut Vec<Law>) -> Result<(), Refusal> {
-        let common=self.schedules.values().fold(up(self.calibrated.measurement()), |e,risk|e.add(risk));
-        let error = self.readings.iter().fold(common, |e, r| e.add(&r.error));
+    fn push_forward(&self, calibrated: &Calibrated, laws: &mut Vec<Law>) -> Result<(), Refusal> {
+        let common=self.schedules.values().fold(up(calibrated.measurement()), |e,risk|e.add(risk));
+        let error = self.readings.iter().fold(common, |e, r| e.add(&up(r.error)));
         if error.compare(&Q::one()) != Cmp::Less {
             return Err("joint fixing measurement and authority errors cover the unit interval");
         }
@@ -209,7 +210,7 @@ impl Group {
             .collect();
         knots.sort_by(order);
         knots.dedup();
-        let distribution = Distribution::of(&knots, &self.calibrated)?;
+        let distribution = Distribution::of(&knots, calibrated)?;
         let mut rows = BTreeMap::<Vec<u8>, (Vec<At>, Q)>::new();
         let mut previous: Option<Vec<u8>> = None;
         let mut start = 0;

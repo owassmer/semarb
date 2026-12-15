@@ -34,10 +34,6 @@ const JUMP_FLOOR: f64 = 0.005;
 const JUMP_CAP: f64 = 0.025;
 // classified(wire_fact): seconds in an hour.
 const HOUR_SECONDS: f64 = 3600.0;
-// classified(estimated_band): 1 bp minimum benchmark move before evaluating empirical return coherence.
-const MIN_DISCOVERY_MOVE: f64 = 0.0001;
-// classified(wire_fact): minimum interval between empirical coherence sweeps per series (1 second).
-const DISCOVERY_CADENCE_MS: i64 = 1000;
 // classified(wire_fact): 5-second active book recency window bounding empirical candidate scans.
 const RECENT_BOOK_WINDOW_NS: u64 = 5_000_000_000;
 // classified(estimated_band): same-numeraire 1:1 linear scale band [0.90, 1.10] admitting spot/perps/futures carry while rejecting options/binaries.
@@ -50,10 +46,6 @@ const CROSS_QUOTE_PARITY_LO: f64 = 0.98;
 const CROSS_QUOTE_PARITY_HI: f64 = 1.02;
 // classified(estimated_band): minimum relative precision (5% of best predictor) to include a secondary lead venue.
 const MIN_LEAD_RELATIVE_PRECISION: f64 = 0.05;
-// classified(wire_fact): lower clamp protecting logarithms from zero risk.
-const RISK_FLOOR: f64 = 1e-12;
-// classified(wire_fact): upper risk bound for two-sided betting e-processes.
-const RISK_CEIL: f64 = 0.5;
 
 /// Horizon-scaled jump/model-failure prior mass, shrinking cleanly as calibrated trials accumulate.
 pub(super) fn jump_mass(exposure_seconds: f64, trials: u64) -> f64 {
@@ -125,45 +117,17 @@ fn extract_book_meta(params: &[Param], has_legs: bool) -> BookMeta {
         };
     }
     let contract_size = param_scalar(params, b"contract_size");
-    let mut base = param_text(params, b"base_currency")
+    let base = param_text(params, b"base_currency")
         .or_else(|| param_text(params, b"base currency"))
         .or_else(|| param_text(params, b"contract_root_unit"))
         .map(|s| s.to_ascii_uppercase());
-    let mut quote = param_text(params, b"quote_currency")
+    let quote = param_text(params, b"quote_currency")
         .or_else(|| param_text(params, b"counter currency"))
         .or_else(|| param_text(params, b"settlement currency"))
         .map(|s| s.to_ascii_uppercase());
     let mut direct_series = None;
-    if let Some(raw_underlying) = param_text(params, b"underlying_ticker") {
-        direct_series = Some(raw_underlying.to_ascii_lowercase().into_bytes());
-        if base.is_none() {
-            if let Some((lhs, rhs)) = raw_underlying.split_once('/') {
-                let b = match lhs.rsplit_once('.') {
-                    Some((_, tail)) => tail,
-                    None => lhs,
-                };
-                if !b.is_empty() {
-                    base = Some(b.to_ascii_uppercase());
-                }
-                if quote.is_none() && !rhs.is_empty() {
-                    quote = Some(rhs.to_ascii_uppercase());
-                }
-            } else if raw_underlying.split_once('_').is_none() {
-                base = Some(raw_underlying.to_ascii_uppercase());
-            }
-        }
-    }
-    if let Some(fam) = param_text(params, b"instrument family")
-        .or_else(|| param_text(params, b"uly"))
-    {
-        if let Some((lhs, rhs)) = fam.split_once('-') {
-            if base.is_none() && !lhs.is_empty() {
-                base = Some(lhs.to_ascii_uppercase());
-            }
-            if quote.is_none() && !rhs.is_empty() {
-                quote = Some(rhs.to_ascii_uppercase());
-            }
-        }
+    if let Some(underlying) = param_text(params, b"underlying_ticker") {
+        direct_series = Some(underlying.to_ascii_lowercase().into_bytes());
     }
     BookMeta {
         base,
@@ -185,52 +149,19 @@ fn unit_counter(units: &BTreeMap<Series, UnitSpec>, target: &Series) -> Option<S
     }
 }
 
-/// Derive canonical `(base, counter)` for any published series from its own declared
-/// `UnitSpec`, declared listing aliases (`index_symbol` + `asset_symbol`), and
-/// delimiter structure (`/` or `_<TAG>`). Zero hardcoded coin or commodity lists.
+/// An opaque series identifier has no economic grammar. Resolve it only
+/// through a declared alias and reject a conflicting published numeraire.
 fn series_coordinate(
     target: &Series,
     units: &BTreeMap<Series, UnitSpec>,
     aliases: &BTreeMap<Vec<u8>, (String, String)>,
 ) -> Option<(String, String)> {
-    let counter_from_unit = unit_counter(units, target);
-    if let Some((b, c)) = aliases.get(&target.id.to_ascii_lowercase()) {
-        let counter = match counter_from_unit {
-            Some(u) => u,
-            None => c.clone(),
-        };
-        return Some((b.clone(), counter));
-    }
-    let Ok(id_str) = std::str::from_utf8(&target.id) else {
+    let (base, counter) = aliases.get(&target.id.to_ascii_lowercase())?;
+    let quote = unit_counter(units, target)?;
+    if !counter.is_empty() && counter != &quote {
         return None;
-    };
-    // 1. Slash-delimited benchmark grammar (`<Category>[.<Sub>].<BASE>/<QUOTE>`, e.g. Pyth).
-    if let Some((lhs, rhs)) = id_str.split_once('/') {
-        let base_tok = match lhs.rsplit_once('.') {
-            Some((_, tail)) => tail,
-            None => lhs,
-        };
-        if !base_tok.is_empty() && !rhs.is_empty() {
-            let counter = match counter_from_unit {
-                Some(u) => u,
-                None => rhs.to_ascii_uppercase(),
-            };
-            return Some((base_tok.to_ascii_uppercase(), counter));
-        }
     }
-    // 2. Underscore-tagged `<BASE><COUNTER>_<TAG>` where `<COUNTER>` is the series' own declared unit.
-    if let (Some((head, _tag)), Some(counter)) = (id_str.split_once('_'), counter_from_unit) {
-        if head.len() > counter.len() {
-            let split = head.len() - counter.len();
-            if head[split..].eq_ignore_ascii_case(&counter) {
-                let base_tok = &head[..split];
-                if !base_tok.is_empty() && base_tok.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                    return Some((base_tok.to_ascii_uppercase(), counter));
-                }
-            }
-        }
-    }
-    None
+    Some((base.clone(), quote))
 }
 
 struct Touch {
@@ -308,6 +239,12 @@ impl Anchors {
         out
     }
 
+    pub(super) fn index(&self, public: &mut Public) {
+        for ((origin, key), mid) in &self.0 {
+            public.index_book(origin, key, mid.wall_ns);
+        }
+    }
+
     pub(super) fn book(
         &mut self,
         origin: &str,
@@ -347,12 +284,10 @@ impl Anchors {
     }
 }
 
-/// Anytime-valid Ville betting e-process testing H0: book moves do NOT reduce
-/// squared log-return prediction error below the null ("no change") baseline.
-/// Uses bounded scale-invariant score `x_k = (r_k^2 - e_k^2) / (r_k^2 + e_k^2) in [-1, 1]`
-/// and strictly F_{k-1}-predictable Kelly bets `lambda_k in [0, 1/2]`.
-/// Zero magic trial-count or error-share cutoffs: promotion occurs iff `E_n >= M / alpha`
-/// under exact Ville + union-bound FWER control at the head's declared `risk = alpha`.
+/// Test the conditional null E[x | past] <= 0 for the bounded relative
+/// improvement x = (r² - e²)/(r² + e²). This is a score for return
+/// coherence, not a test of raw MSE, causality, or profitability.
+/// The stake uses only earlier scores. No independence is required.
 #[derive(Default, Clone)]
 struct EProcess {
     trials: u64,
@@ -386,19 +321,15 @@ impl EProcess {
         self.sum_x2 += x * x;
         self.sum_r2 += r2;
         self.sum_e2 += e2;
-        let alpha = risk.clamp(RISK_FLOOR, RISK_CEIL);
+        let alpha = risk;
         if self.log_e <= alpha.ln() {
             self.refuted = true;
         }
     }
 
-    fn is_promoted(&self, hypotheses: usize, risk: f64) -> bool {
-        if self.refuted || self.trials == 0 || self.sum_e2 >= self.sum_r2 {
-            return false;
-        }
-        let alpha = risk.clamp(RISK_FLOOR, RISK_CEIL);
-        let threshold = (super::fu(hypotheses.max(1)) / alpha).ln();
-        self.log_e >= threshold
+    fn is_promoted(&self, alpha: f64) -> bool {
+        !self.refuted && self.trials > 0 && self.sum_e2 < self.sum_r2
+            && self.log_e >= -alpha.ln()
     }
 }
 
@@ -414,12 +345,11 @@ struct Basis {
     eproc: EProcess,
 }
 
-/// Online scale-invariant empirical return-coherence accumulator backed by an
-/// anytime-valid Ville betting e-process. Nominating step `t_0` contributes zero
-/// wealth to `eproc` (eliminating selection bias); strictly subsequent ticks `t_1..`
-/// drive promotion at exact `E_n >= M / alpha`.
-#[derive(Default, Clone)]
+/// Allocate the error budget once, before the first scored observation.
+/// Book retirement and stream resets never recycle this hypothesis number.
+#[derive(Clone)]
 struct Coherence {
+    alpha: f64,
     last_ms: i64,
     cut: u64,
     last_spot: f64,
@@ -428,8 +358,8 @@ struct Coherence {
 }
 
 impl Coherence {
-    fn is_promoted(&self, hypotheses: usize, risk: f64) -> bool {
-        self.eproc.is_promoted(hypotheses, risk)
+    fn is_promoted(&self) -> bool {
+        self.eproc.is_promoted(self.alpha)
     }
 
     fn as_basis(&self) -> Basis {
@@ -468,7 +398,8 @@ struct Catalog {
 pub(super) struct Public {
     catalog: Arc<Catalog>,
     risk: f64,
-    opaque_last: BTreeMap<(String, Key), (i64, u64, f64)>,
+    nominations: u64,
+    opaque_last: BTreeMap<(Series, String, Key), (i64, f64)>,
     recent_opaque: BTreeMap<(String, Key), u64>,
     basis: BTreeMap<(Series, String, Key), Basis>,
     coherence: BTreeMap<(Series, String, Key), Coherence>,
@@ -477,7 +408,7 @@ pub(super) struct Public {
 
 impl Default for Public {
     fn default() -> Self {
-        Self::new(RISK_CEIL)
+        Self::new(0.0)
     }
 }
 
@@ -485,7 +416,8 @@ impl Public {
     pub(super) fn new(risk: f64) -> Self {
         Self {
             catalog: Arc::default(),
-            risk: risk.clamp(RISK_FLOOR, RISK_CEIL),
+            risk,
+            nominations: 0,
             opaque_last: BTreeMap::new(),
             recent_opaque: BTreeMap::new(),
             basis: BTreeMap::new(),
@@ -508,27 +440,17 @@ impl Public {
         {
             return true;
         }
-        // Walk up to 4 parent agreement hops (e.g. market -> event -> series) matching View::inherit.
-        // classified(wire_fact): maximum transitive parent-agreement depth (market -> event -> series -> root)
-        let max_depth = 4_usize;
-        let mut frontier: Vec<&Key> = match self.catalog.agreement_parents.get(key) {
-            Some(parents) => parents.iter().collect(),
-            None => return false,
-        };
-        for _ in 0..max_depth {
-            if frontier.is_empty() {
-                break;
-            }
-            let mut next = Vec::new();
-            for parent in frontier {
-                if self.catalog.agreement_fixing_hint.contains(parent) {
+        let mut pending = vec![key];
+        let mut visited = BTreeSet::new();
+        while let Some(current) = pending.pop() {
+            if visited.insert(current) {
+                if self.catalog.agreement_fixing_hint.contains(current) {
                     return true;
                 }
-                if let Some(gp) = self.catalog.agreement_parents.get(parent) {
-                    next.extend(gp.iter());
+                if let Some(parents) = self.catalog.agreement_parents.get(current) {
+                    pending.extend(parents);
                 }
             }
-            frontier = next;
         }
         false
     }
@@ -575,7 +497,7 @@ impl Public {
         }
     }
 
-    fn index_book(&mut self, origin: &str, key: &Key, wall_ns: u64) {
+    pub(super) fn index_book(&mut self, origin: &str, key: &Key, wall_ns: u64) {
         let entry = (origin.to_owned(), key.clone());
         if self.catalog.price_books.contains(&entry) {
             if self.catalog.opaque_books.contains(&entry) {
@@ -703,7 +625,7 @@ impl Public {
                     let pair = (o, key.clone());
                     cat.price_books.remove(&pair);
                     cat.opaque_books.remove(&pair);
-                    self.opaque_last.remove(&pair);
+                    self.opaque_last.retain(|(_, who, k), _| (who, k) != (&pair.0, &pair.1));
                     self.recent_opaque.remove(&pair);
                 }
                 for books in cat.by_base.values_mut() {
@@ -766,7 +688,7 @@ impl Public {
         anchors.0.retain(|(who, key), _| !applies(who, key));
         self.basis.retain(|(_, who, key), _| !applies(who, key));
         self.coherence.retain(|(_, who, key), _| !applies(who, key));
-        self.opaque_last.retain(|(who, key), _| !applies(who, key));
+        self.opaque_last.retain(|(_, who, key), _| !applies(who, key));
         self.recent_opaque.retain(|(who, key), _| !applies(who, key));
         let cat = Arc::make_mut(&mut self.catalog);
         cat.price_books.retain(|(who, key)| !applies(who, key));
@@ -796,7 +718,7 @@ impl Public {
     pub(super) fn digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(b"semarb:observation-public:v3");
-        let hypotheses = self.catalog.opaque_books.len();
+        h.update(self.nominations.to_le_bytes());
         for ((series, origin, key), b) in &self.basis {
             if b.eproc.refuted {
                 continue;
@@ -822,7 +744,7 @@ impl Public {
             h.update(b.trials.to_le_bytes());
         }
         for ((series, origin, key), c) in &self.coherence {
-            if !c.is_promoted(hypotheses, self.risk) {
+            if !c.is_promoted() {
                 continue;
             }
             h.update(b"coh");
@@ -999,17 +921,6 @@ impl Public {
         paths: &BTreeMap<Series, Path>,
         units: &BTreeMap<Series, UnitSpec>,
     ) -> Result<(), String> {
-        // Ensure any live book present in anchors is indexed for Layer A/B lookup.
-        for ((origin, key), mid) in &anchors.0 {
-            if !self
-                .catalog
-                .book_meta
-                .get(key)
-                .is_some_and(|m| m.has_legs)
-            {
-                self.index_book(origin, key, mid.wall_ns);
-            }
-        }
         self.record_at(
             |origin, key| anchors.0.get(&(origin.to_owned(), key.clone())).copied(),
             std::slice::from_ref(event),
@@ -1066,7 +977,7 @@ impl Public {
                 let Some(t) = midpoint(&origin, &key) else {
                     continue;
                 };
-                if t.cut > cut || t.wall_ns > stamp.wall_ns || t.value <= 0.0 {
+                if t.cut >= cut || t.wall_ns > stamp.wall_ns || t.value <= 0.0 {
                     continue;
                 }
                 if !self.quote_compatible(
@@ -1094,9 +1005,7 @@ impl Public {
                     basis.reference_error +=
                         (unchanged * unchanged - basis.reference_error) / f(basis.trials);
                     basis.error += (residual * residual - basis.error) / f(basis.trials);
-                    if unchanged.abs() >= MIN_DISCOVERY_MOVE {
-                        basis.eproc.update(unchanged, book_move, risk);
-                    }
+                    basis.eproc.update(unchanged, book_move, risk);
                 }
                 basis.reference_ms = at_ms;
                 basis.reference = spot;
@@ -1107,15 +1016,7 @@ impl Public {
             // active opaque books lacking a declared base (CDE futures, OKX, Kraken, etc.).
             // Nominating move `t_0` contributes zero wealth to `eproc` (zero selection bias).
             let prev_disc = self.last_discovery.get(&series).copied();
-            let sweep = match prev_disc {
-                None => true,
-                Some((prev_ms, prev_spot)) => {
-                    at_ms >= prev_ms + DISCOVERY_CADENCE_MS
-                        && prev_spot > 0.0
-                        && (spot / prev_spot).ln().abs() >= MIN_DISCOVERY_MOVE
-                }
-            };
-            if sweep && !self.catalog.opaque_books.is_empty() {
+            if prev_disc.is_none_or(|(ms, _)| ms < at_ms) && !self.catalog.opaque_books.is_empty() {
                 self.last_discovery.insert(series.clone(), (at_ms, spot));
                 let cutoff_ns = stamp.wall_ns.checked_sub(RECENT_BOOK_WINDOW_NS);
                 if let Some(min_wall) = cutoff_ns {
@@ -1146,11 +1047,9 @@ impl Public {
                     let Some(t) = midpoint(&origin, &key) else {
                         continue;
                     };
-                    if t.cut > cut || t.wall_ns > stamp.wall_ns || t.value <= 0.0 {
+                    if t.cut >= cut || t.wall_ns > stamp.wall_ns || t.value <= 0.0 {
                         continue;
                     }
-                    let book_pair = (origin.clone(), key.clone());
-                    let prev_book = self.opaque_last.get(&book_pair).copied();
                     let ratio = t.value / spot;
                     let coh_key = (series.clone(), origin, key);
                     if let Some(coh) = self.coherence.get_mut(&coh_key) {
@@ -1159,37 +1058,34 @@ impl Public {
                                 let r = (spot / coh.last_spot).ln();
                                 let old_b = coh.last_ratio * coh.last_spot;
                                 let m = (t.value / old_b).ln();
-                                if r.abs() >= MIN_DISCOVERY_MOVE {
-                                    coh.eproc.update(r, m, risk);
-                                }
+                                coh.eproc.update(r, m, coh.alpha);
                             }
                             coh.last_ms = at_ms;
                             coh.cut = t.cut;
                             coh.last_spot = spot;
                             coh.last_ratio = ratio;
                         }
-                    } else if let (Some(r), Some((_, _, pb))) = (r_series, prev_book) {
-                        if pb > 0.0 && r.abs() >= MIN_DISCOVERY_MOVE {
-                            let m = (t.value / pb).ln();
-                            let e = m - r;
-                            // Nominate when step t_0 strictly beats null (e^2 < r^2);
-                            // start eproc fresh at E_0 = 1 so nomination creates zero bias.
-                            if e * e < r * r {
-                                self.coherence.insert(
-                                    coh_key,
-                                    Coherence {
-                                        last_ms: at_ms,
-                                        cut: t.cut,
-                                        last_spot: spot,
-                                        last_ratio: ratio,
-                                        eproc: EProcess::default(),
-                                    },
-                                );
-                            }
+                    } else {
+                        let previous = self.opaque_last.insert(coh_key.clone(), (at_ms, t.value));
+                        let (Some(r), Some((ms, pb))) = (r_series, previous) else { continue };
+                        if prev_disc.is_none_or(|(last, _)| last != ms) || pb <= 0.0 {
+                            continue;
                         }
-                    }
-                    if prev_book.is_none_or(|(pms, _, _)| pms < at_ms) {
-                        self.opaque_last.insert(book_pair, (at_ms, t.cut, t.value));
+                        let error = (t.value / pb).ln() - r;
+                        if error * error < r * r {
+                            let alpha = self.risk / super::fk(self.nominations);
+                            self.nominations = self.nominations.checked_add(1)
+                                .ok_or("observation hypothesis count overflow")?;
+                            self.opaque_last.remove(&coh_key);
+                            self.coherence.insert(coh_key, Coherence {
+                                alpha,
+                                last_ms: at_ms,
+                                cut: t.cut,
+                                last_spot: spot,
+                                last_ratio: ratio,
+                                eproc: EProcess::default(),
+                            });
+                        }
                     }
                 }
             }
@@ -1221,16 +1117,6 @@ pub(super) struct Price {
     pub guards: Vec<QuoteGuard>,
 }
 
-pub(super) struct DominantLead {
-    pub origin: String,
-    pub listing: Agreement,
-    pub basis_ratio: f64,
-    pub weight: f64,
-    pub noise: f64,
-    pub bid: f64,
-    pub ask: f64,
-}
-
 impl Market<'_> {
     fn resolve_surface_pair(&self, target: &Series) -> Option<(String, String)> {
         if let Some(pair) =
@@ -1241,7 +1127,6 @@ impl Market<'_> {
         // Transitive equivariance: if an empirically promoted predictor book declares a base
         // currency, inherit that base for options IV lookup (zero ticker-string guessing).
         let counter = unit_counter(self.units, target)?;
-        let hypotheses = self.public.catalog.opaque_books.len();
         let start = (target.clone(), String::new(), (Vec::new(), Vec::new()));
         for ((_, _, key), coh) in self
             .public
@@ -1249,7 +1134,7 @@ impl Market<'_> {
             .range(start..)
             .take_while(|((s, ..), _)| s == target)
         {
-            if !coh.is_promoted(hypotheses, self.public.risk) {
+            if !coh.is_promoted() {
                 continue;
             }
             if let Some(base) = self
@@ -1302,80 +1187,6 @@ impl Market<'_> {
         band.map(|b| (b, guards))
     }
 
-    /// Return the highest-precision non-refuted linear lead book anchored to `law.reference_ms`
-    /// for pre-armed conditional trigger compilation (does not require the book to have already
-    /// moved after `b.cut`).
-    pub(super) fn dominant_lead(&self, series: &Series, law: &Law) -> Option<DominantLead> {
-        let series_counter = unit_counter(self.units, series);
-        let hypotheses = self.public.catalog.opaque_books.len();
-        let mut best: Option<(f64, DominantLead)> = None;
-        let mut seen = BTreeSet::new();
-        let mut consider = |origin: &str, key: &Key, b: &Basis| {
-            if b.eproc.refuted || !seen.insert((origin.to_owned(), key.clone())) {
-                return;
-            }
-            let instrument = Agreement::of(Scoped::of(&key.0, &key.1));
-            let Some(t) = touch(&self.view.market, origin, &instrument) else {
-                return;
-            };
-            if b.reference_ms != law.reference_ms || t.bid <= 0.0 || b.price <= 0.0 {
-                return;
-            }
-            let same_quote = match (&series_counter, self.quote_asset_of(key)) {
-                (Some(c), Some(q)) => c == &q,
-                _ => false,
-            };
-            // classified(estimated_band): one bp initial common-quote basis error,
-            // three bps for distinct quote asset or cross-contract basis, updated by realized returns.
-            let prior = if same_quote { 0.0001_f64 } else { 0.0003_f64 };
-            let risk = prior.powi(2) + b.error * f(b.trials);
-            let persistence = prior.powi(2) + b.reference_error * f(b.trials);
-            let noise = (risk / (1.0 + f(b.trials))).sqrt();
-            let half_spread = ((t.ask - t.bid) / (t.bid + t.ask)).max(0.0);
-            let var = noise * noise + half_spread * half_spread;
-            if !(var.is_finite() && var > 0.0) {
-                return;
-            }
-            let prec = 1.0 / var;
-            let weight = persistence / (persistence + risk);
-            if best.as_ref().is_none_or(|(bp, _)| prec > *bp) {
-                best = Some((
-                    prec,
-                    DominantLead {
-                        origin: origin.to_owned(),
-                        listing: instrument,
-                        basis_ratio: b.price,
-                        weight,
-                        noise,
-                        bid: t.bid,
-                        ask: t.ask,
-                    },
-                ));
-            }
-        };
-        let start = (series.clone(), String::new(), (Vec::new(), Vec::new()));
-        for ((_, origin, key), b) in self
-            .public
-            .basis
-            .range(start.clone()..)
-            .take_while(|((s, ..), _)| s == series)
-        {
-            consider(origin, key, b);
-        }
-        for ((_, origin, key), coh) in self
-            .public
-            .coherence
-            .range(start..)
-            .take_while(|((s, ..), _)| s == series)
-        {
-            if coh.is_promoted(hypotheses, self.public.risk) {
-                let b = coh.as_basis();
-                consider(origin, key, &b);
-            }
-        }
-        best.map(|(_, lead)| lead)
-    }
-
     pub(super) fn condition(
         &self,
         series: &Series,
@@ -1421,24 +1232,9 @@ impl Market<'_> {
             return out;
         }
         let mut variance = (law.s2_lo, law.s2_hi);
-        let mut iv_band: Option<(f64, f64)> = None;
-        if let Some((base, counter)) = self.resolve_surface_pair(series) {
-            for (i, level) in [levels.0, levels.1].into_iter().enumerate() {
-                if i > 0 && level == levels.0 {
-                    continue;
-                }
-                let Some(iv) = self.surfaces.at(&base, &counter, law, level) else {
-                    continue;
-                };
-                iv_band = Some(match iv_band {
-                    None => iv.variance,
-                    Some((lo, hi)) => (lo.min(iv.variance.0), hi.max(iv.variance.1)),
-                });
-                out.guards.extend(iv.guards);
-                out.engines.insert("options surface".into());
-            }
-        }
-        if let Some(iv) = iv_band {
+        if let Some((iv, guards)) = self.iv_band(series, law, levels) {
+            out.guards.extend(guards);
+            out.engines.insert("options surface".into());
             // Horizon-weighted convex variance combination: short horizons trust live local
             // realized variance; longer horizons transition smoothly to term-matched IV.
             if !law.realized_variance {
@@ -1455,7 +1251,6 @@ impl Market<'_> {
             }
         }
         let series_counter = unit_counter(self.units, series);
-        let hypotheses = self.public.catalog.opaque_books.len();
         // Collect all active Layer A (declared, non-refuted) + Layer B (Ville-promoted) predictors
         // and combine them with inverse-variance (signal-to-noise) weighting so tight liquid
         // books dominate without wide/stale books widening the band or churning guards.
@@ -1518,7 +1313,7 @@ impl Market<'_> {
             .range(start..)
             .take_while(|((s, ..), _)| s == series)
         {
-            if coh.is_promoted(hypotheses, self.public.risk) {
+            if coh.is_promoted() {
                 let b = coh.as_basis();
                 collect_basis(origin, key, &b, "empirical lead");
             }

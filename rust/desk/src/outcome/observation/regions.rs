@@ -61,6 +61,15 @@ pub(super) fn publication(
     path: &Path,
     law: &Law,
 ) -> Result<QuoteGuard, Refusal> {
+    reference_tick(market, series, path, law).map(|(guard, _)| guard)
+}
+
+pub(super) fn reference_tick(
+    market: &view::Market,
+    series: &Series,
+    path: &Path,
+    law: &Law,
+) -> Result<(QuoteGuard, PosQ), Refusal> {
     let q = (series.publisher.1.clone(), series.id.clone());
     let reference = path
         .value(law.reference_ms)
@@ -83,20 +92,21 @@ pub(super) fn publication(
     if matched.any(|other| other.value != tick.value || other.unit != tick.unit) {
         return Err("observation: conflicting native units for guard publication");
     }
-    Ok(QuoteGuard {
+    Ok((QuoteGuard {
         source: GuardSource::Stream {
             party: tick.party.clone(),
             quantity: tick.quantity.clone(),
         },
         low: Some(tick.value.clone()),
         high: Some(tick.value.clone()),
-    })
+    }, tick.unit.scale().clone()))
 }
 
 struct Remaining<'a> {
     law: &'a Law,
     sum: Q,
     count: PosQ,
+    native_scale: &'a PosQ,
 }
 
 impl Remaining<'_> {
@@ -115,7 +125,8 @@ impl Remaining<'_> {
         let value = boundary
             .mul(&Q::from_u64(self.law.n_window))
             .sub(&self.sum)
-            .over(Sign::Pos, &self.count);
+            .over(Sign::Pos, &self.count)
+            .over(Sign::Pos, self.native_scale);
         if self.law.program.places.is_none() && lower == enters {
             return Ok(Some(value));
         }
@@ -140,6 +151,7 @@ pub(super) fn compile(
     law: &Law,
     regions: &ClaimRegions,
     at_ms: i64,
+    native_scale: &PosQ,
 ) -> Result<Vec<FixingRegion>, Refusal> {
     let Some(n) = PosMag::from_u64(law.n_window - law.n_observed) else {
         return Ok(Vec::new());
@@ -163,6 +175,7 @@ pub(super) fn compile(
         law,
         sum,
         count: PosQ::whole(n),
+        native_scale,
     };
     let reference = path
         .value(law.reference_ms)
@@ -198,7 +211,7 @@ pub(super) fn compile(
                     },
                     resolution,
                     next_sample_ms: next,
-                    reference: reference.clone(),
+                    reference: reference.over(Sign::Pos, native_scale),
                 });
             }
         }
