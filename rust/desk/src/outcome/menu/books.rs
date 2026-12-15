@@ -637,7 +637,7 @@ mod tests {
         let mut menus = MenuState::default();
         let mut freeze = |market: &mut Market, cut| {
             let changed = market.take_changed_slots();
-            let clock = clocks.freeze(market, cut, &changed, &BTreeSet::new());
+            let clock = clocks.freeze(market, cut, &changed);
             let frozen = changes.freeze(market, &mut menus, &changed, clock);
             let cold = view::market::MarketClocks::at(market, cut);
             for key in frozen.books.keys() {
