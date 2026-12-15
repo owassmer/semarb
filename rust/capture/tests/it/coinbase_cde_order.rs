@@ -621,6 +621,15 @@ fn recorded_book_capacity_survives_freezes_and_reach_changes_without_depth_dupli
     let folded = fold.folded_mut();
     let listing = folded.view.resolved_listing_by_code("coinbase", "BTC-USD").unwrap().agreement;
     let at = folded.view.current_utc().unwrap();
+    let clocks = view::market::MarketClocks::at(&folded.market, folded.cut_u64());
+    let book = folded.market.book("coinbase", &listing).unwrap();
+    let name = ("coinbase".to_owned(), view::scoped_key(listing.id()));
+    let raw = book.updated_at.monotonic_ns;
+    let publication = |epoch, cut| clocks.publication(&name, book.stream_id, raw, epoch, cut);
+    assert_eq!(clocks.observed(&name), Some(raw));
+    assert_eq!(publication(book.epoch, book.cut + 1), Some(raw));
+    assert_eq!(publication(book.epoch, book.cut), None);
+    assert_eq!(publication(book.epoch + 1, book.cut + 1), None);
     let mut index = DepthIndex::default();
     let mut freeze = |reaches: Option<Vec<Option<OrderReach>>>| {
         let slots = folded.market.take_changed_slots();
