@@ -978,17 +978,20 @@ fn scope_wealth(scope: &FactoredScope, candidate: &[Q], w: usize, fills: &[bool]
 }
 
 /// `rows` with one scope's terms at its world and bits of a point added.
-fn scope_activity(scope: &FactoredScope, w: usize, fills: &[bool], rows: Vec<Q>) -> Vec<Q> {
+fn scope_activity(
+    scope: &FactoredScope,
+    w: usize,
+    fills: &[bool],
+    mass: &Q,
+    rows: Vec<Q>,
+) -> Vec<Q> {
     let mut rows = rows;
-    let mut t = 0usize;
-    while t < scope.terms.len() {
-        let counted = scope.terms[t].world == w && all_set(fills, &scope.terms[t].legs);
-        let row = scope.terms[t].row;
-        rows[row] = if counted {
-            rows[row].add(&scope.terms[t].coefficient)
-        } else {
-            rows[row].clone()
-        };
+    let mut t = world_terms_start(scope, w);
+    while t < scope.terms.len() && scope.terms[t].world == w {
+        if all_set(fills, &scope.terms[t].legs) {
+            let row = scope.terms[t].row;
+            rows[row] = rows[row].add(&mass.mul(&scope.terms[t].coefficient));
+        }
         t += 1;
     }
     rows
@@ -1018,11 +1021,15 @@ pub fn point_value(
         let w = point.worlds[s];
         wealth = wealth.add(&scope_wealth(scope, candidate, w, &point.fills[s]));
         continuation = continuation.add(&scope.continuation[w]);
-        rows = scope_activity(scope, w, &point.fills[s], rows);
+        rows = scope_activity(scope, w, &point.fills[s], &Q::one(), rows);
         s += 1;
     }
     Opt::Some {
-        value: (wealth, continuation, joint::activity(&domain.atoms, &point.worlds, rows)),
+        value: (
+            wealth,
+            continuation,
+            joint::activity(&domain.atoms, &point.worlds, &Q::one(), rows),
+        ),
     }
 }
 
@@ -1036,19 +1043,108 @@ fn law_total(law: &[Q]) -> Q {
     total
 }
 
-/// `rows + mass · activity`.
-fn add_scaled(rows: Vec<Q>, activity: &[Q], mass: &Q) -> Vec<Q> {
-    let mut rows = rows;
-    let mut r = 0usize;
-    while r < rows.len() && r < activity.len() {
-        rows[r] = rows[r].add(&mass.mul(&activity[r]));
-        r += 1;
+fn same_fills(left: &[bool], right: &[bool]) -> bool {
+    let mut i = 0usize;
+    while i < left.len() && i < right.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
     }
-    rows
+    left.len() == right.len()
 }
 
-/// The law's expected value of `log W + continuation` enclosed from above, and its activity in
-/// every row.
+/// Every point is dimension-checked before sharing any work, including
+/// points of mass zero. An unchanged world alone is insufficient: different
+/// fill bits change cash and the activity of product rows.
+fn invariant_on_support(support: &[FactoredPoint], scope: usize) -> bool {
+    let mut j = 1usize;
+    while j < support.len() {
+        if support[j].worlds[scope] != support[0].worlds[scope] {
+            return false;
+        }
+        if !same_fills(&support[j].fills[scope], &support[0].fills[scope]) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn varying_value(
+    domain: &FactoredDomain,
+    candidate: &[Q],
+    point: &FactoredPoint,
+    mass: &Q,
+    varying: &[usize],
+    fixed: &Q,
+    activity: Vec<Q>,
+) -> (Q, Q, Vec<Q>) {
+    let mut wealth = fixed.clone();
+    let mut continuation = Q::zero();
+    let mut rows = activity;
+    let mut i = 0usize;
+    while i < varying.len() {
+        let index = varying[i];
+        let scope = &domain.scopes[index];
+        let w = point.worlds[index];
+        wealth = wealth.add(&scope_wealth(scope, candidate, w, &point.fills[index]));
+        continuation = continuation.add(&scope.continuation[w]);
+        rows = scope_activity(scope, w, &point.fills[index], mass, rows);
+        i += 1;
+    }
+    (
+        wealth,
+        continuation,
+        joint::activity(&domain.atoms, &point.worlds, mass, rows),
+    )
+}
+
+fn support_fits(domain: &FactoredDomain, support: &[FactoredPoint]) -> bool {
+    let mut p = 0usize;
+    while p < support.len() {
+        if !point_fits(domain, &support[p]) {
+            return false;
+        }
+        p += 1;
+    }
+    true
+}
+
+/// Extract terms whose inputs are identical at every point of the law.
+/// The law totals one, so their row contributions use mass one.
+fn fixed_part(
+    domain: &FactoredDomain,
+    candidate: &[Q],
+    support: &[FactoredPoint],
+) -> (Q, Q, Vec<Q>, Vec<usize>) {
+    let mut activity = Vec::new();
+    let mut r = 0usize;
+    while r < domain.bounds.len() {
+        activity.push(Q::zero());
+        r += 1;
+    }
+    let mut fixed = domain.free_wealth.clone();
+    let mut upper = Q::zero();
+    let mut varying = Vec::new();
+    let mut s = 0usize;
+    while s < domain.scopes.len() {
+        if invariant_on_support(support, s) {
+            let scope = &domain.scopes[s];
+            let w = support[0].worlds[s];
+            fixed = fixed.add(&scope_wealth(scope, candidate, w, &support[0].fills[s]));
+            upper = upper.add(&scope.continuation[w]);
+            activity = scope_activity(scope, w, &support[0].fills[s], &Q::one(), activity);
+        } else {
+            varying.push(s);
+        }
+        s += 1;
+    }
+    (fixed, upper, activity, varying)
+}
+
+/// The common wealth remains inside each logarithm. Joint predicates
+/// always see the complete assignment.
 fn law_value(
     domain: &FactoredDomain,
     candidate: &[Q],
@@ -1056,23 +1152,18 @@ fn law_value(
     law: &[Q],
     terms: u64,
 ) -> Verdict<(Q, Vec<Q>)> {
-    let mut activity = Vec::new();
-    let mut r = 0usize;
-    while r < domain.bounds.len() {
-        activity.push(Q::zero());
-        r += 1;
-    }
-    let mut upper = Q::zero();
+    let (fixed, mut upper, mut activity, varying) = fixed_part(domain, candidate, support);
     let mut j = 0usize;
     while j < support.len() {
-        let (wealth, continuation, rows) = match point_value(domain, candidate, &support[j]) {
-            Opt::Some { value } => value,
-            Opt::None => {
-                return Verdict::Rejected {
-                    reason: RejectReason::DimensionMismatch,
-                }
-            }
-        };
+        let (wealth, continuation, rows) = varying_value(
+            domain,
+            candidate,
+            &support[j],
+            &law[j],
+            &varying,
+            &fixed,
+            activity,
+        );
         let log = match log_interval(&wealth, terms) {
             Opt::Some { value } => value,
             Opt::None => {
@@ -1084,7 +1175,7 @@ fn law_value(
             }
         };
         upper = upper.add(&law[j].mul(&log.upper.add(&continuation)));
-        activity = add_scaled(activity, &rows, &law[j]);
+        activity = rows;
         j += 1;
     }
     Verdict::Established {
@@ -1132,7 +1223,7 @@ pub fn check_factored_upper(
             }
         }
     }
-    if support.is_empty() || support.len() != law.len() {
+    if support.is_empty() || support.len() != law.len() || !support_fits(domain, support) {
         return Verdict::Rejected {
             reason: RejectReason::DimensionMismatch,
         };

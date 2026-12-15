@@ -255,6 +255,96 @@ fn a_dual_that_holds_at_every_joint_world_bounds_every_law_from_below() {
 }
 
 #[test]
+fn a_shared_law_keeps_partial_assignments_and_mixed_product_rows_exact() {
+    use exact::factored::joint::{JointAtom, WorldTest};
+    let mut d = domain();
+    d.atoms.push(JointAtom {
+        row: 2,
+        coefficient: q(-1, 7),
+        tests: vec![
+            WorldTest {
+                scope: 0,
+                worlds: vec![2],
+            },
+            WorldTest {
+                scope: 1,
+                worlds: vec![0],
+            },
+        ],
+    });
+    let x = [q(1, 2), q(1, 1), q(2, 1)];
+    let law = [q(1, 7), q(0, 1), q(1, 3), q(11, 21)];
+    let point = |a, b, c| FactoredPoint {
+        worlds: vec![2, b],
+        fills: vec![vec![true, a], vec![c]],
+    };
+    // Hold each of the two scopes fixed in turn. Vary both the world and
+    // the bits of the other, then vary only its product at a fixed world.
+    for mut support in [
+        [
+            point(true, 0, true),
+            point(true, 1, false),
+            point(true, 0, true),
+            point(true, 1, true),
+        ],
+        [
+            point(true, 0, true),
+            point(false, 0, true),
+            point(true, 0, true),
+            point(false, 0, true),
+        ],
+        [
+            point(true, 1, false),
+            point(true, 1, false),
+            point(true, 1, false),
+            point(true, 1, false),
+        ],
+    ] {
+        let mut expected = Q::zero();
+        d.bounds.fill(Q::zero());
+        for (p, mass) in support.iter().zip(&law) {
+            let (wealth, continuation, rows) = evaluate(&d, &x, p);
+            let Opt::Some { value: log } = log_interval(&wealth, 8) else {
+                panic!("the portfolio is solvent")
+            };
+            expected = expected.add(&mass.mul(&log.upper.add(&continuation)));
+            for (bound, activity) in d.bounds.iter_mut().zip(rows) {
+                *bound = bound.add(&mass.mul(&activity));
+            }
+        }
+        assert!(matches!(check_factored_upper(&d,&x,&support,&law,8),
+            Verdict::Established {checked} if checked == expected));
+        for row in 0..d.bounds.len() {
+            let saved = d.bounds[row].clone();
+            d.bounds[row] = saved.add(&q(1, 1_000_000));
+            assert!(matches!(
+                check_factored_upper(&d, &x, &support, &law, 8),
+                Verdict::Refuted {
+                    kind: WitnessKind::InvalidProbabilityProjection,
+                    ..
+                }
+            ));
+            d.bounds[row] = saved;
+        }
+        let mut bad = law.clone();
+        bad[1] = Q::one();
+        assert!(matches!(
+            check_factored_upper(&d, &x, &support, &bad, 8),
+            Verdict::Rejected {
+                reason: RejectReason::InvalidProbabilityLaw
+            }
+        ));
+        support[1].fills[0].pop();
+        assert!(matches!(
+            check_factored_upper(&d, &x, &support, &law, 8),
+            Verdict::Rejected {
+                reason: RejectReason::DimensionMismatch
+            }
+        ));
+    }
+}
+
+#[test]
 fn breakpoints_that_miss_some_joint_wealth_carry_no_minorant() {
     let domain = domain();
     let candidate = vec![q(1, 2), q(1, 1), q(2, 1)];

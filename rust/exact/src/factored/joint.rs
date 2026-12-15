@@ -82,12 +82,12 @@ fn term_value(a: &JointAtom, worlds: &[usize]) -> Q {
     Q::zero()
 }
 
-pub(super) fn activity(atoms: &[JointAtom], worlds: &[usize], rows: Vec<Q>) -> Vec<Q> {
+pub(super) fn activity(atoms: &[JointAtom], worlds: &[usize], mass: &Q, rows: Vec<Q>) -> Vec<Q> {
     let mut rows = rows;
     let mut i = 0usize;
     while i < atoms.len() {
         let row = atoms[i].row;
-        let delta = term_value(&atoms[i], worlds);
+        let delta = mass.mul(&term_value(&atoms[i], worlds));
         rows[row] = rows[row].add(&delta);
         i += 1;
     }

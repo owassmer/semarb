@@ -17118,7 +17118,7 @@ def factored.joint.term_value
 @[rust_loop_body]
 def factored.joint.activity_loop.body
   (atoms : Slice factored.joint.JointAtom) (worlds : Slice Std.Usize)
-  (rows : alloc.vec.Vec num.Q) (i : Std.Usize) :
+  (mass : num.Q) (rows : alloc.vec.Vec num.Q) (i : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
     num.Q))
   := do
@@ -17126,16 +17126,17 @@ def factored.joint.activity_loop.body
   if i < i1
   then
     let ja ← Slice.index_usize atoms i
-    let delta ← factored.joint.term_value ja worlds
-    let q ←
+    let q ← factored.joint.term_value ja worlds
+    let delta ← num.Q.mul mass q
+    let q1 ←
       alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) rows
         ja.row
-    let q1 ← num.Q.add q delta
+    let q2 ← num.Q.add q1 delta
     let (_, index_mut_back) ←
       alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice num.Q)
         rows ja.row
     let i2 ← i + 1#usize
-    let rows1 := index_mut_back q1
+    let rows1 := index_mut_back q2
     ok (cont (rows1, i2))
   else ok (done rows)
 
@@ -17144,12 +17145,12 @@ def factored.joint.activity_loop.body
 @[rust_loop]
 def factored.joint.activity_loop
   (atoms : Slice factored.joint.JointAtom) (worlds : Slice Std.Usize)
-  (rows : alloc.vec.Vec num.Q) (i : Std.Usize) :
+  (mass : num.Q) (rows : alloc.vec.Vec num.Q) (i : Std.Usize) :
   Result (alloc.vec.Vec num.Q)
   := do
   loop
-    (fun (rows1, i1) => factored.joint.activity_loop.body atoms worlds rows1
-      i1)
+    (fun (rows1, i1) => factored.joint.activity_loop.body atoms worlds mass
+      rows1 i1)
     (rows, i)
 
 /-- [exact::factored::joint::activity]:
@@ -17157,10 +17158,10 @@ def factored.joint.activity_loop
 @[reducible]
 def factored.joint.activity
   (atoms : Slice factored.joint.JointAtom) (worlds : Slice Std.Usize)
-  (rows : alloc.vec.Vec num.Q) :
+  (mass : num.Q) (rows : alloc.vec.Vec num.Q) :
   Result (alloc.vec.Vec num.Q)
   := do
-  factored.joint.activity_loop atoms worlds rows 0#usize
+  factored.joint.activity_loop atoms worlds mass rows 0#usize
 
 /-- [exact::factored::joint::root]: loop body 0:
     Source: 'exact/src/factored/joint.rs', lines 101:4-106:5
@@ -21838,11 +21839,11 @@ def factored.scope_wealth
   factored.scope_wealth_loop scope.legs candidate w fills wealth 0#usize
 
 /-- [exact::factored::scope_activity]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 984:4-993:5 -/
+    Source: 'exact/src/factored.rs', lines 990:4-996:5 -/
 @[rust_loop_body]
 def factored.scope_activity_loop.body
   (scope : factored.FactoredScope) (w : Std.Usize) (fills : Slice Bool)
-  (rows : alloc.vec.Vec num.Q) (t : Std.Usize) :
+  (mass : num.Q) (rows : alloc.vec.Vec num.Q) (t : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
     num.Q))
   := do
@@ -21852,58 +21853,54 @@ def factored.scope_activity_loop.body
     let ft ←
       alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
         factored.FactoredTerm) scope.terms t
-    let counted ←
-      if ft.world = w
-      then let s := alloc.vec.Vec.deref ft.legs
-           factored.all_set fills s
-      else ok false
-    let q ←
-      if counted
-      then
-        do
-        let q1 ←
-          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
-            rows ft.row
-        num.Q.add q1 ft.coefficient
-      else
-        do
-        let q1 ←
-          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
-            rows ft.row
-        num.Q.Insts.CoreCloneClone.clone q1
-    let (_, index_mut_back) ←
-      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice num.Q)
-        rows ft.row
-    let t1 ← t + 1#usize
-    let rows1 := index_mut_back q
-    ok (cont (rows1, t1))
+    if ft.world = w
+    then
+      let s := alloc.vec.Vec.deref ft.legs
+      let b ← factored.all_set fills s
+      let rows1 ←
+        if b
+        then
+          do
+          let q ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+              rows ft.row
+          let q1 ← num.Q.mul mass ft.coefficient
+          let q2 ← num.Q.add q q1
+          let (_, index_mut_back) ←
+            alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+              num.Q) rows ft.row
+          ok (index_mut_back q2)
+        else ok rows
+      let t1 ← t + 1#usize
+      ok (cont (rows1, t1))
+    else ok (done rows)
   else ok (done rows)
 
 /-- [exact::factored::scope_activity]: loop 0:
-    Source: 'exact/src/factored.rs', lines 984:4-993:5 -/
+    Source: 'exact/src/factored.rs', lines 990:4-996:5 -/
 @[rust_loop]
 def factored.scope_activity_loop
   (scope : factored.FactoredScope) (w : Std.Usize) (fills : Slice Bool)
-  (rows : alloc.vec.Vec num.Q) (t : Std.Usize) :
+  (mass : num.Q) (rows : alloc.vec.Vec num.Q) (t : Std.Usize) :
   Result (alloc.vec.Vec num.Q)
   := do
   loop
-    (fun (rows1, t1) => factored.scope_activity_loop.body scope w fills rows1
-      t1)
+    (fun (rows1, t1) => factored.scope_activity_loop.body scope w fills mass
+      rows1 t1)
     (rows, t)
 
 /-- [exact::factored::scope_activity]:
-    Source: 'exact/src/factored.rs', lines 981:0-995:1 -/
-@[reducible]
+    Source: 'exact/src/factored.rs', lines 981:0-998:1 -/
 def factored.scope_activity
   (scope : factored.FactoredScope) (w : Std.Usize) (fills : Slice Bool)
-  (rows : alloc.vec.Vec num.Q) :
+  (mass : num.Q) (rows : alloc.vec.Vec num.Q) :
   Result (alloc.vec.Vec num.Q)
   := do
-  factored.scope_activity_loop scope w fills rows 0#usize
+  let t ← factored.world_terms_start scope w
+  factored.scope_activity_loop scope w fills mass rows t
 
 /-- [exact::factored::point_value]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 1011:4-1014:5
+    Source: 'exact/src/factored.rs', lines 1014:4-1017:5
     Visibility: public -/
 @[rust_loop_body]
 def factored.point_value_loop0.body
@@ -21921,7 +21918,7 @@ def factored.point_value_loop0.body
   else ok (done rows)
 
 /-- [exact::factored::point_value]: loop 0:
-    Source: 'exact/src/factored.rs', lines 1011:4-1014:5
+    Source: 'exact/src/factored.rs', lines 1014:4-1017:5
     Visibility: public -/
 @[rust_loop]
 def factored.point_value_loop0
@@ -21935,7 +21932,7 @@ def factored.point_value_loop0
     (rows, r)
 
 /-- [exact::factored::point_value]: loop body 1:
-    Source: 'exact/src/factored.rs', lines 1016:4-1023:5
+    Source: 'exact/src/factored.rs', lines 1019:4-1026:5
     Visibility: public -/
 @[rust_loop_body]
 def factored.point_value_loop1.body
@@ -21965,13 +21962,14 @@ def factored.point_value_loop1.body
         scope.continuation w
     let continuation1 ← num.Q.add continuation q1
     let s2 := alloc.vec.Vec.deref v1
-    let rows1 ← factored.scope_activity scope w s2 rows
+    let q2 ← num.Q.one
+    let rows1 ← factored.scope_activity scope w s2 q2 rows
     let s3 ← s + 1#usize
     ok (cont (wealth1, continuation1, rows1, s3))
   else ok (done (point, wealth, continuation, rows))
 
 /-- [exact::factored::point_value]: loop 1:
-    Source: 'exact/src/factored.rs', lines 1016:4-1023:5
+    Source: 'exact/src/factored.rs', lines 1019:4-1026:5
     Visibility: public -/
 @[rust_loop]
 def factored.point_value_loop1
@@ -21986,7 +21984,7 @@ def factored.point_value_loop1
     (wealth, continuation, rows, s)
 
 /-- [exact::factored::point_value]:
-    Source: 'exact/src/factored.rs', lines 999:0-1027:1
+    Source: 'exact/src/factored.rs', lines 1002:0-1034:1
     Visibility: public -/
 def factored.point_value
   (domain : factored.FactoredDomain) (candidate : Slice num.Q)
@@ -22009,13 +22007,14 @@ def factored.point_value
           continuation rows 0#usize
       let s := alloc.vec.Vec.deref domain.atoms
       let s1 := alloc.vec.Vec.deref point1.worlds
-      let v ← factored.joint.activity s s1 rows1
+      let q ← num.Q.one
+      let v ← factored.joint.activity s s1 q rows1
       ok (opt.Opt.Some (wealth1, continuation1, v))
     else ok opt.Opt.None
   else ok opt.Opt.None
 
 /-- [exact::factored::law_total]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 1032:4-1035:5 -/
+    Source: 'exact/src/factored.rs', lines 1039:4-1042:5 -/
 @[rust_loop_body]
 def factored.law_total_loop.body
   (law : Slice num.Q) (total : num.Q) (j : Std.Usize) :
@@ -22031,7 +22030,7 @@ def factored.law_total_loop.body
   else ok (done total)
 
 /-- [exact::factored::law_total]: loop 0:
-    Source: 'exact/src/factored.rs', lines 1032:4-1035:5 -/
+    Source: 'exact/src/factored.rs', lines 1039:4-1042:5 -/
 @[rust_loop]
 def factored.law_total_loop
   (law : Slice num.Q) (total : num.Q) (j : Std.Usize) : Result num.Q := do
@@ -22040,72 +22039,232 @@ def factored.law_total_loop
     (total, j)
 
 /-- [exact::factored::law_total]:
-    Source: 'exact/src/factored.rs', lines 1029:0-1037:1 -/
+    Source: 'exact/src/factored.rs', lines 1036:0-1044:1 -/
 def factored.law_total (law : Slice num.Q) : Result num.Q := do
   let total ← num.Q.zero
   factored.law_total_loop law total 0#usize
 
-/-- [exact::factored::add_scaled]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 1043:4-1046:5 -/
+/-- [exact::factored::same_fills]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 1048:4-1055:1 -/
 @[rust_loop_body]
-def factored.add_scaled_loop.body
-  (activity : Slice num.Q) (mass : num.Q) (rows : alloc.vec.Vec num.Q)
-  (r : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
-    num.Q))
+def factored.same_fills_loop.body
+  (left : Slice Bool) (right : Slice Bool) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
   := do
-  let i := alloc.vec.Vec.len rows
-  if r < i
+  let i1 := Slice.len left
+  if i < i1
   then
-    let i1 := Slice.len activity
-    if r < i1
+    let i2 := Slice.len right
+    if i < i2
     then
-      let q ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) rows
-          r
-      let q1 ← Slice.index_usize activity r
-      let q2 ← num.Q.mul mass q1
-      let q3 ← num.Q.add q q2
-      let (_, index_mut_back) ←
-        alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice num.Q)
-          rows r
-      let r1 ← r + 1#usize
-      let rows1 := index_mut_back q3
-      ok (cont (rows1, r1))
-    else ok (done rows)
-  else ok (done rows)
+      let b ← Slice.index_usize left i
+      let b1 ← Slice.index_usize right i
+      if b != b1
+      then ok (done false)
+      else let i3 ← i + 1#usize
+           ok (cont i3)
+    else let i3 := Slice.len left
+         let i4 := Slice.len right
+         ok (done (i3 = i4))
+  else let i2 := Slice.len left
+       let i3 := Slice.len right
+       ok (done (i2 = i3))
 
-/-- [exact::factored::add_scaled]: loop 0:
-    Source: 'exact/src/factored.rs', lines 1043:4-1046:5 -/
+/-- [exact::factored::same_fills]: loop 0:
+    Source: 'exact/src/factored.rs', lines 1048:4-1055:1 -/
 @[rust_loop]
-def factored.add_scaled_loop
-  (activity : Slice num.Q) (mass : num.Q) (rows : alloc.vec.Vec num.Q)
-  (r : Std.Usize) :
-  Result (alloc.vec.Vec num.Q)
+def factored.same_fills_loop
+  (left : Slice Bool) (right : Slice Bool) (i : Std.Usize) : Result Bool := do
+  loop
+    (fun i1 => factored.same_fills_loop.body left right i1)
+    i
+
+/-- [exact::factored::same_fills]:
+    Source: 'exact/src/factored.rs', lines 1046:0-1055:1 -/
+@[reducible]
+def factored.same_fills
+  (left : Slice Bool) (right : Slice Bool) : Result Bool := do
+  factored.same_fills_loop left right 0#usize
+
+/-- [exact::factored::invariant_on_support]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 1062:4-1072:1 -/
+@[rust_loop_body]
+def factored.invariant_on_support_loop.body
+  (support : Slice factored.FactoredPoint) (scope : Std.Usize) (j : Std.Usize)
+  :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i := Slice.len support
+  if j < i
+  then
+    let fp ← Slice.index_usize support j
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        fp.worlds scope
+    let fp1 ← Slice.index_usize support 0#usize
+    let i2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        fp1.worlds scope
+    if i1 != i2
+    then ok (done false)
+    else
+      let v ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (alloc.vec.Vec Bool)) fp.fills scope
+      let s := alloc.vec.Vec.deref v
+      let v1 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (alloc.vec.Vec Bool)) fp1.fills scope
+      let s1 := alloc.vec.Vec.deref v1
+      let b ← factored.same_fills s s1
+      if b
+      then let j1 ← j + 1#usize
+           ok (cont j1)
+      else ok (done false)
+  else ok (done true)
+
+/-- [exact::factored::invariant_on_support]: loop 0:
+    Source: 'exact/src/factored.rs', lines 1062:4-1072:1 -/
+@[rust_loop]
+def factored.invariant_on_support_loop
+  (support : Slice factored.FactoredPoint) (scope : Std.Usize) (j : Std.Usize)
+  :
+  Result Bool
   := do
   loop
-    (fun (rows1, r1) => factored.add_scaled_loop.body activity mass rows1 r1)
-    (rows, r)
+    (fun j1 => factored.invariant_on_support_loop.body support scope j1)
+    j
 
-/-- [exact::factored::add_scaled]:
-    Source: 'exact/src/factored.rs', lines 1040:0-1048:1 -/
+/-- [exact::factored::invariant_on_support]:
+    Source: 'exact/src/factored.rs', lines 1060:0-1072:1 -/
 @[reducible]
-def factored.add_scaled
-  (rows : alloc.vec.Vec num.Q) (activity : Slice num.Q) (mass : num.Q) :
-  Result (alloc.vec.Vec num.Q)
+def factored.invariant_on_support
+  (support : Slice factored.FactoredPoint) (scope : Std.Usize) :
+  Result Bool
   := do
-  factored.add_scaled_loop activity mass rows 0#usize
+  factored.invariant_on_support_loop support scope 1#usize
 
-/-- [exact::factored::law_value]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 1061:4-1064:5 -/
+/-- [exact::factored::varying_value]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 1087:4-1095:5 -/
 @[rust_loop_body]
-def factored.law_value_loop0.body
+def factored.varying_value_loop.body
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (point : factored.FactoredPoint) (mass : num.Q) (varying : Slice Std.Usize)
+  (wealth : num.Q) (continuation : num.Q) (rows : alloc.vec.Vec num.Q)
+  (i : Std.Usize) :
+  Result (ControlFlow (num.Q × num.Q × (alloc.vec.Vec num.Q) × Std.Usize)
+    (factored.FactoredDomain × factored.FactoredPoint × num.Q × num.Q ×
+    (alloc.vec.Vec num.Q)))
+  := do
+  let i1 := Slice.len varying
+  if i < i1
+  then
+    let index ← Slice.index_usize varying i
+    let scope ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredScope) domain.scopes index
+    let w ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        point.worlds index
+    let v ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (alloc.vec.Vec
+        Bool)) point.fills index
+    let s := alloc.vec.Vec.deref v
+    let q ← factored.scope_wealth scope candidate w s
+    let wealth1 ← num.Q.add wealth q
+    let q1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+        scope.continuation w
+    let continuation1 ← num.Q.add continuation q1
+    let s1 := alloc.vec.Vec.deref v
+    let rows1 ← factored.scope_activity scope w s1 mass rows
+    let i2 ← i + 1#usize
+    ok (cont (wealth1, continuation1, rows1, i2))
+  else ok (done (domain, point, wealth, continuation, rows))
+
+/-- [exact::factored::varying_value]: loop 0:
+    Source: 'exact/src/factored.rs', lines 1087:4-1095:5 -/
+@[rust_loop]
+def factored.varying_value_loop
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (point : factored.FactoredPoint) (mass : num.Q) (varying : Slice Std.Usize)
+  (wealth : num.Q) (continuation : num.Q) (rows : alloc.vec.Vec num.Q)
+  (i : Std.Usize) :
+  Result (factored.FactoredDomain × factored.FactoredPoint × num.Q × num.Q
+    × (alloc.vec.Vec num.Q))
+  := do
+  loop
+    (fun (wealth1, continuation1, rows1, i1) =>
+      factored.varying_value_loop.body domain candidate point mass varying
+      wealth1 continuation1 rows1 i1)
+    (wealth, continuation, rows, i)
+
+/-- [exact::factored::varying_value]:
+    Source: 'exact/src/factored.rs', lines 1074:0-1101:1 -/
+def factored.varying_value
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (point : factored.FactoredPoint) (mass : num.Q) (varying : Slice Std.Usize)
+  (fixed : num.Q) (activity : alloc.vec.Vec num.Q) :
+  Result (num.Q × num.Q × (alloc.vec.Vec num.Q))
+  := do
+  let wealth ← num.Q.Insts.CoreCloneClone.clone fixed
+  let continuation ← num.Q.zero
+  let (domain1, point1, wealth1, continuation1, rows) ←
+    factored.varying_value_loop domain candidate point mass varying wealth
+      continuation activity 0#usize
+  let s := alloc.vec.Vec.deref domain1.atoms
+  let s1 := alloc.vec.Vec.deref point1.worlds
+  let v ← factored.joint.activity s s1 mass rows
+  ok (wealth1, continuation1, v)
+
+/-- [exact::factored::support_fits]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 1105:4-1112:1 -/
+@[rust_loop_body]
+def factored.support_fits_loop.body
+  (domain : factored.FactoredDomain) (support : Slice factored.FactoredPoint)
+  (p : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i := Slice.len support
+  if p < i
+  then
+    let fp ← Slice.index_usize support p
+    let b ← factored.point_fits domain fp
+    if b
+    then let p1 ← p + 1#usize
+         ok (cont p1)
+    else ok (done false)
+  else ok (done true)
+
+/-- [exact::factored::support_fits]: loop 0:
+    Source: 'exact/src/factored.rs', lines 1105:4-1112:1 -/
+@[rust_loop]
+def factored.support_fits_loop
+  (domain : factored.FactoredDomain) (support : Slice factored.FactoredPoint)
+  (p : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun p1 => factored.support_fits_loop.body domain support p1)
+    p
+
+/-- [exact::factored::support_fits]:
+    Source: 'exact/src/factored.rs', lines 1103:0-1112:1 -/
+@[reducible]
+def factored.support_fits
+  (domain : factored.FactoredDomain) (support : Slice factored.FactoredPoint) :
+  Result Bool
+  := do
+  factored.support_fits_loop domain support 0#usize
+
+/-- [exact::factored::fixed_part]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 1123:4-1126:5 -/
+@[rust_loop_body]
+def factored.fixed_part_loop0.body
   (domain : factored.FactoredDomain) (activity : alloc.vec.Vec num.Q)
   (r : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) ((alloc.vec.Vec
-    factored.joint.JointAtom) × num.Q × (alloc.vec.Vec
-    factored.FactoredScope) × (alloc.vec.Vec num.Q) × Std.Usize ×
-    (alloc.vec.Vec num.Q)))
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (num.Q ×
+    (alloc.vec.Vec factored.FactoredScope) × (alloc.vec.Vec num.Q)))
   := do
   let i := alloc.vec.Vec.len domain.bounds
   if r < i
@@ -22114,107 +22273,168 @@ def factored.law_value_loop0.body
     let activity1 ← alloc.vec.Vec.push activity q
     let r1 ← r + 1#usize
     ok (cont (activity1, r1))
-  else
-    ok (done (domain.atoms, domain.free_wealth, domain.scopes, domain.bounds,
-      domain.columns, activity))
+  else ok (done (domain.free_wealth, domain.scopes, activity))
 
-/-- [exact::factored::law_value]: loop 0:
-    Source: 'exact/src/factored.rs', lines 1061:4-1064:5 -/
+/-- [exact::factored::fixed_part]: loop 0:
+    Source: 'exact/src/factored.rs', lines 1123:4-1126:5 -/
 @[rust_loop]
-def factored.law_value_loop0
+def factored.fixed_part_loop0
   (domain : factored.FactoredDomain) (activity : alloc.vec.Vec num.Q)
   (r : Std.Usize) :
-  Result ((alloc.vec.Vec factored.joint.JointAtom) × num.Q × (alloc.vec.Vec
-    factored.FactoredScope) × (alloc.vec.Vec num.Q) × Std.Usize ×
-    (alloc.vec.Vec num.Q))
+  Result (num.Q × (alloc.vec.Vec factored.FactoredScope) × (alloc.vec.Vec
+    num.Q))
   := do
   loop
-    (fun (activity1, r1) => factored.law_value_loop0.body domain activity1 r1)
+    (fun (activity1, r1) => factored.fixed_part_loop0.body domain activity1 r1)
     (activity, r)
 
-/-- [exact::factored::law_value]: loop body 1:
-    Source: 'exact/src/factored.rs', lines 1067:4-1093:1 -/
+/-- [exact::factored::fixed_part]: loop body 1:
+    Source: 'exact/src/factored.rs', lines 1131:4-1142:5 -/
 @[rust_loop_body]
-def factored.law_value_loop1.body
-  (v : alloc.vec.Vec factored.joint.JointAtom) (q : num.Q)
-  (v1 : alloc.vec.Vec factored.FactoredScope) (v2 : alloc.vec.Vec num.Q)
-  (i : Std.Usize) (candidate : Slice num.Q)
+def factored.fixed_part_loop1.body
+  (v : alloc.vec.Vec factored.FactoredScope) (candidate : Slice num.Q)
+  (support : Slice factored.FactoredPoint) (activity : alloc.vec.Vec num.Q)
+  (fixed : num.Q) (upper : num.Q) (varying : alloc.vec.Vec Std.Usize)
+  (s : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × num.Q × num.Q ×
+    (alloc.vec.Vec Std.Usize) × Std.Usize) (num.Q × num.Q × (alloc.vec.Vec
+    num.Q) × (alloc.vec.Vec Std.Usize)))
+  := do
+  let i := alloc.vec.Vec.len v
+  if s < i
+  then
+    let b ← factored.invariant_on_support support s
+    let (activity1, fixed1, upper1, varying1) ←
+      if b
+      then
+        do
+        let scope ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            factored.FactoredScope) v s
+        let fp ← Slice.index_usize support 0#usize
+        let w ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+            fp.worlds s
+        let v1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            (alloc.vec.Vec Bool)) fp.fills s
+        let s1 := alloc.vec.Vec.deref v1
+        let q ← factored.scope_wealth scope candidate w s1
+        let fixed2 ← num.Q.add fixed q
+        let q1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+            scope.continuation w
+        let upper2 ← num.Q.add upper q1
+        let v2 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            (alloc.vec.Vec Bool)) fp.fills s
+        let s2 := alloc.vec.Vec.deref v2
+        let q2 ← num.Q.one
+        let activity2 ← factored.scope_activity scope w s2 q2 activity
+        ok (activity2, fixed2, upper2, varying)
+      else
+        do
+        let varying2 ← alloc.vec.Vec.push varying s
+        ok (activity, fixed, upper, varying2)
+    let s1 ← s + 1#usize
+    ok (cont (activity1, fixed1, upper1, varying1, s1))
+  else ok (done (fixed, upper, activity, varying))
+
+/-- [exact::factored::fixed_part]: loop 1:
+    Source: 'exact/src/factored.rs', lines 1131:4-1142:5 -/
+@[rust_loop]
+def factored.fixed_part_loop1
+  (v : alloc.vec.Vec factored.FactoredScope) (candidate : Slice num.Q)
+  (support : Slice factored.FactoredPoint) (activity : alloc.vec.Vec num.Q)
+  (fixed : num.Q) (upper : num.Q) (varying : alloc.vec.Vec Std.Usize)
+  (s : Std.Usize) :
+  Result (num.Q × num.Q × (alloc.vec.Vec num.Q) × (alloc.vec.Vec Std.Usize))
+  := do
+  loop
+    (fun (activity1, fixed1, upper1, varying1, s1) =>
+      factored.fixed_part_loop1.body v candidate support activity1 fixed1
+      upper1 varying1 s1)
+    (activity, fixed, upper, varying, s)
+
+/-- [exact::factored::fixed_part]:
+    Source: 'exact/src/factored.rs', lines 1116:0-1144:1 -/
+def factored.fixed_part
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (support : Slice factored.FactoredPoint) :
+  Result (num.Q × num.Q × (alloc.vec.Vec num.Q) × (alloc.vec.Vec Std.Usize))
+  := do
+  let (q, v, activity) ←
+    factored.fixed_part_loop0 domain (alloc.vec.Vec.new num.Q) 0#usize
+  let fixed ← num.Q.Insts.CoreCloneClone.clone q
+  let upper ← num.Q.zero
+  factored.fixed_part_loop1 v candidate support activity fixed upper
+    (alloc.vec.Vec.new Std.Usize) 0#usize
+
+/-- [exact::factored::law_value]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 1157:4-1184:1 -/
+@[rust_loop_body]
+def factored.law_value_loop.body
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
   (support : Slice factored.FactoredPoint) (law : Slice num.Q)
-  (terms : Std.U64) (activity : alloc.vec.Vec num.Q) (upper : num.Q)
-  (j : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec num.Q) × num.Q × Std.Usize)
+  (terms : Std.U64) (fixed : num.Q) (varying : alloc.vec.Vec Std.Usize)
+  (upper : num.Q) (activity : alloc.vec.Vec num.Q) (j : Std.Usize) :
+  Result (ControlFlow (num.Q × (alloc.vec.Vec num.Q) × Std.Usize)
     (certificate.Verdict (num.Q × (alloc.vec.Vec num.Q))))
   := do
-  let i1 := Slice.len support
-  if j < i1
+  let i := Slice.len support
+  if j < i
   then
     let fp ← Slice.index_usize support j
-    let o ←
-      factored.point_value
-        {
-          atoms := v,
-          free_wealth := q,
-          scopes := v1,
-          bounds := v2,
-          columns := i
-        } candidate fp
+    let q ← Slice.index_usize law j
+    let s := alloc.vec.Vec.deref varying
+    let (wealth, continuation, rows) ←
+      factored.varying_value domain candidate fp q s fixed activity
+    let o ← logarithm.log_interval wealth terms
     match o with
     | opt.Opt.None =>
-      ok (done (certificate.Verdict.Rejected
-        certificate.RejectReason.DimensionMismatch))
+      let q1 ← num.Q.neg wealth
+      ok (done (certificate.Verdict.Refuted
+        certificate.WitnessKind.NonPositiveWealth (certificate.WitnessLoc.Index
+        j) q1))
     | opt.Opt.Some value =>
-      let (wealth, continuation, rows) := value
-      let o1 ← logarithm.log_interval wealth terms
-      match o1 with
-      | opt.Opt.None =>
-        let q1 ← num.Q.neg wealth
-        ok (done (certificate.Verdict.Refuted
-          certificate.WitnessKind.NonPositiveWealth
-          (certificate.WitnessLoc.Index j) q1))
-      | opt.Opt.Some value1 =>
-        let q1 ← Slice.index_usize law j
-        let q2 ← num.Q.add value1.upper continuation
-        let q3 ← num.Q.mul q1 q2
-        let upper1 ← num.Q.add upper q3
-        let s := alloc.vec.Vec.deref rows
-        let activity1 ← factored.add_scaled activity s q1
-        let j1 ← j + 1#usize
-        ok (cont (activity1, upper1, j1))
+      let q1 ← num.Q.add value.upper continuation
+      let q2 ← num.Q.mul q q1
+      let upper1 ← num.Q.add upper q2
+      let j1 ← j + 1#usize
+      ok (cont (upper1, rows, j1))
   else ok (done (certificate.Verdict.Established (upper, activity)))
 
-/-- [exact::factored::law_value]: loop 1:
-    Source: 'exact/src/factored.rs', lines 1067:4-1093:1 -/
+/-- [exact::factored::law_value]: loop 0:
+    Source: 'exact/src/factored.rs', lines 1157:4-1184:1 -/
 @[rust_loop]
-def factored.law_value_loop1
-  (v : alloc.vec.Vec factored.joint.JointAtom) (q : num.Q)
-  (v1 : alloc.vec.Vec factored.FactoredScope) (v2 : alloc.vec.Vec num.Q)
-  (i : Std.Usize) (candidate : Slice num.Q)
+def factored.law_value_loop
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
   (support : Slice factored.FactoredPoint) (law : Slice num.Q)
-  (terms : Std.U64) (activity : alloc.vec.Vec num.Q) (upper : num.Q)
+  (terms : Std.U64) (fixed : num.Q) (upper : num.Q)
+  (activity : alloc.vec.Vec num.Q) (varying : alloc.vec.Vec Std.Usize)
   (j : Std.Usize) :
   Result (certificate.Verdict (num.Q × (alloc.vec.Vec num.Q)))
   := do
   loop
-    (fun (activity1, upper1, j1) => factored.law_value_loop1.body v q v1 v2 i
-      candidate support law terms activity1 upper1 j1)
-    (activity, upper, j)
+    (fun (upper1, activity1, j1) => factored.law_value_loop.body domain
+      candidate support law terms fixed varying upper1 activity1 j1)
+    (upper, activity, j)
 
 /-- [exact::factored::law_value]:
-    Source: 'exact/src/factored.rs', lines 1052:0-1093:1 -/
+    Source: 'exact/src/factored.rs', lines 1148:0-1184:1 -/
 def factored.law_value
   (domain : factored.FactoredDomain) (candidate : Slice num.Q)
   (support : Slice factored.FactoredPoint) (law : Slice num.Q)
   (terms : Std.U64) :
   Result (certificate.Verdict (num.Q × (alloc.vec.Vec num.Q)))
   := do
-  let (v, q, v1, v2, i, activity) ←
-    factored.law_value_loop0 domain (alloc.vec.Vec.new num.Q) 0#usize
-  let upper ← num.Q.zero
-  factored.law_value_loop1 v q v1 v2 i candidate support law terms activity
-    upper 0#usize
+  let (fixed, upper, activity, varying) ←
+    factored.fixed_part domain candidate support
+  factored.law_value_loop domain candidate support law terms fixed upper
+    activity varying 0#usize
 
 /-- [exact::factored::rows_met]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 1098:4-1109:1 -/
+    Source: 'exact/src/factored.rs', lines 1189:4-1200:1 -/
 @[rust_loop_body]
 def factored.rows_met_loop.body
   (activity : Slice num.Q) (bounds : Slice num.Q) (r : Std.Usize) :
@@ -22241,7 +22461,7 @@ def factored.rows_met_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::factored::rows_met]: loop 0:
-    Source: 'exact/src/factored.rs', lines 1098:4-1109:1 -/
+    Source: 'exact/src/factored.rs', lines 1189:4-1200:1 -/
 @[rust_loop]
 def factored.rows_met_loop
   (activity : Slice num.Q) (bounds : Slice num.Q) (r : Std.Usize) :
@@ -22252,7 +22472,7 @@ def factored.rows_met_loop
     r
 
 /-- [exact::factored::rows_met]:
-    Source: 'exact/src/factored.rs', lines 1096:0-1109:1 -/
+    Source: 'exact/src/factored.rs', lines 1187:0-1200:1 -/
 @[reducible]
 def factored.rows_met
   (activity : Slice num.Q) (bounds : Slice num.Q) :
@@ -22261,7 +22481,7 @@ def factored.rows_met
   factored.rows_met_loop activity bounds 0#usize
 
 /-- [exact::factored::check_factored_upper]:
-    Source: 'exact/src/factored.rs', lines 1113:0-1176:1
+    Source: 'exact/src/factored.rs', lines 1204:0-1267:1
     Visibility: public -/
 def factored.check_factored_upper
   (domain : factored.FactoredDomain) (candidate : Slice num.Q)
@@ -22285,43 +22505,49 @@ def factored.check_factored_upper
         ok (certificate.Verdict.Rejected
           certificate.RejectReason.DimensionMismatch)
       else
-        let b1 ← factored.nonnegative law
+        let b1 ← factored.support_fits domain support
         if b1
         then
-          let q ← factored.law_total law
-          let q1 ← num.Q.one
-          let c ← num.Q.compare q q1
-          let b2 ←
-            match c with
-            | num.Cmp.Less => ok false
-            | num.Cmp.Equal => ok true
-            | num.Cmp.Greater => ok false
+          let b2 ← factored.nonnegative law
           if b2
           then
-            let v1 ← factored.law_value domain candidate support law terms
-            match v1 with
-            | certificate.Verdict.Established checked =>
-              let (upper, activity) := checked
-              let s := alloc.vec.Vec.deref activity
-              let s1 := alloc.vec.Vec.deref domain.bounds
-              let v2 ← factored.rows_met s s1
-              match v2 with
-              | certificate.Verdict.Established _ =>
-                ok (certificate.Verdict.Established upper)
+            let q ← factored.law_total law
+            let q1 ← num.Q.one
+            let c ← num.Q.compare q q1
+            let b3 ←
+              match c with
+              | num.Cmp.Less => ok false
+              | num.Cmp.Equal => ok true
+              | num.Cmp.Greater => ok false
+            if b3
+            then
+              let v1 ← factored.law_value domain candidate support law terms
+              match v1 with
+              | certificate.Verdict.Established checked =>
+                let (upper, activity) := checked
+                let s := alloc.vec.Vec.deref activity
+                let s1 := alloc.vec.Vec.deref domain.bounds
+                let v2 ← factored.rows_met s s1
+                match v2 with
+                | certificate.Verdict.Established _ =>
+                  ok (certificate.Verdict.Established upper)
+                | certificate.Verdict.Refuted kind loc violation =>
+                  ok (certificate.Verdict.Refuted kind loc violation)
+                | certificate.Verdict.Rejected reason =>
+                  ok (certificate.Verdict.Rejected reason)
               | certificate.Verdict.Refuted kind loc violation =>
                 ok (certificate.Verdict.Refuted kind loc violation)
               | certificate.Verdict.Rejected reason =>
                 ok (certificate.Verdict.Rejected reason)
-            | certificate.Verdict.Refuted kind loc violation =>
-              ok (certificate.Verdict.Refuted kind loc violation)
-            | certificate.Verdict.Rejected reason =>
-              ok (certificate.Verdict.Rejected reason)
+            else
+              ok (certificate.Verdict.Rejected
+                certificate.RejectReason.InvalidProbabilityLaw)
           else
             ok (certificate.Verdict.Rejected
               certificate.RejectReason.InvalidProbabilityLaw)
         else
           ok (certificate.Verdict.Rejected
-            certificate.RejectReason.InvalidProbabilityLaw)
+            certificate.RejectReason.DimensionMismatch)
   | certificate.Verdict.Refuted kind loc violation =>
     ok (certificate.Verdict.Refuted kind loc violation)
   | certificate.Verdict.Rejected reason =>
