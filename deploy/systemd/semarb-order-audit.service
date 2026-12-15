@@ -14,7 +14,7 @@ UMask=0077
 Nice=10
 IOSchedulingClass=idle
 EnvironmentFile=/data/operating/config/capture.env
-ExecStart=/opt/semarb/current/order_audit ${SEMARB_TAPE} --stop-file ${SEMARB_TAPE}/stop --follow
+ExecStart=/opt/semarb/current/order_audit ${SEMARB_TAPE} --releases /opt/semarb/releases --stop-file ${SEMARB_TAPE}/stop --follow
 # Exit 1 is a contradiction: the desk is stopped and stays stopped until someone has read it.
 Restart=on-failure
 RestartPreventExitStatus=1

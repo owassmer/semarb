@@ -1,4 +1,4 @@
-//! `order_audit TAPE [--archive DIR] [--blob-dir DIR] [--stop-file PATH] [--follow]`
+//! `order_audit TAPE [--releases DIR] [--archive DIR] [--blob-dir DIR] [--stop-file PATH] [--follow]`
 //!
 //! Derive every recorded order admission again from the recording
 //! ([`capture::orders::audit`]) and print one JSON line for each intent. At the first intent
@@ -22,7 +22,7 @@ use tape::blob::BlobStore;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str =
-    "order_audit TAPE [--archive DIR] [--blob-dir DIR] [--stop-file PATH] [--follow] [--custody]";
+    "order_audit TAPE [--releases DIR] [--archive DIR] [--blob-dir DIR] [--stop-file PATH] [--follow] [--custody]";
 
 /// The tape directory's changes: a write to a file in it, or a file created in or moved into it.
 #[cfg(target_os = "linux")]
@@ -72,6 +72,7 @@ impl Changes {
 fn run() -> Result<ExitCode, String> {
     let mut args = env::args().skip(1);
     let tape = PathBuf::from(args.next().ok_or_else(|| USAGE.to_owned())?);
+    let mut releases = None;
     let (mut archive, mut blobs, mut stop_file, mut follow, mut custody) =
         (None, None, None, false, false);
     while let Some(flag) = args.next() {
@@ -85,6 +86,7 @@ fn run() -> Result<ExitCode, String> {
         }
         let value = args.next().ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
         match flag.as_str() {
+            "--releases" => releases = Some(PathBuf::from(value)),
             "--archive" => archive = Some(PathBuf::from(value)),
             "--blob-dir" => blobs = Some(PathBuf::from(value)),
             "--stop-file" => stop_file = Some(PathBuf::from(value)),
@@ -103,6 +105,7 @@ fn run() -> Result<ExitCode, String> {
         Auditor::open(&tape, archive.as_deref(), blobs)
     }
     .map_err(|err| format!("open {}: {err}", tape.display()))?;
+    auditor.bind_releases(releases, stop_file.is_some())?;
     loop {
         let Some(finding) = auditor.judge_next()? else {
             match &mut changes {

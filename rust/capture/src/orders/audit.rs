@@ -32,6 +32,9 @@ use tape::store::TapeReader;
 use super::{admit_with_overlay_and_cell, note_pending_outcome, Local, PendingIntent};
 use crate::applier::Undecoded;
 
+mod releases;
+use releases::{Releases, Review};
+
 /// The reading an order was admitted on, as its intent records it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +86,8 @@ pub struct Finding {
 /// past the one before it, so the fold never has to go back.
 pub struct Auditor {
     scan: TapeReader,
+    build: Option<[u8; 32]>,
+    releases: Releases,
     replay: TapeReader,
     fold: Publisher,
     custody_only: bool,
@@ -130,6 +135,8 @@ impl Auditor {
         };
         Ok(Self {
             scan: open()?,
+            build: None,
+            releases: Releases::Single,
             replay: open()?,
             fold: Publisher::new(fold),
             custody_only,
@@ -143,6 +150,13 @@ impl Auditor {
             archive: archive.map(Path::to_owned),
             blobs,
         })
+    }
+
+    /// Dispatch through the installed release pairs. A subprocess has no
+    /// authority over the stop file and only reads its own capture's orders.
+    pub fn bind_releases(&mut self, root: Option<PathBuf>, controls_stop: bool) -> Result<(), String> {
+        self.releases = Releases::open(root, controls_stop)?;
+        Ok(())
     }
 
     /// Fold the replay forward until it holds every receipt before `cut`.
@@ -340,6 +354,27 @@ impl Auditor {
             if matches!(env.record, Record::Began { .. } | Record::OrderOutcome { .. }) {
                 self.dispatch_gaps.note(&env, super::uncertain_dispatch(&env).as_ref());
             }
+            if let Record::OrderIntent { origin, account, client_order_id, .. } = &env.record {
+                let review = self.releases.review(
+                    self.build, &self.dir, self.archive.as_deref(), self.blobs.root(),
+                    self.custody_only, &env,
+                );
+                let recorded = match review {
+                    Ok(Review::Here) => None,
+                    Ok(Review::OtherBuild) => continue,
+                    Ok(Review::Recorded(verdict)) => Some(verdict),
+                    Err(reason) => Some(Verdict::Contradicted(reason)),
+                };
+                if let Some(verdict) = recorded {
+                    return Ok(Some(Finding {
+                        intent: env.seq,
+                        origin: origin.clone(),
+                        account: account.clone(),
+                        client_order_id: client_order_id.clone(),
+                        verdict,
+                    }));
+                }
+            }
             match &env.record {
                 Record::OrderOutcome {
                     origin,
@@ -389,8 +424,10 @@ impl Auditor {
                     self.pending_pins.retain(|(seq, _, _)| *seq >= retain_cut);
                     return Ok(Some(finding));
                 }
-                Record::Began { .. }
-                | Record::Frame { .. }
+                Record::Began { binary_sha256, .. } => {
+                    self.build = Some(*binary_sha256);
+                }
+                Record::Frame { .. }
                 | Record::Forecast { .. }
                 | Record::EconomicDecision { .. }
                 | Record::Word { .. }
