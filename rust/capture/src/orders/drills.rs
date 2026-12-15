@@ -2650,8 +2650,8 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
     let local = super::Local {
         wall_ns: now.wall_ns,
         monotonic_ns: now.monotonic_ns,
-        host: Some("api.elections.kalshi.com:443".to_owned()),
-        credential_account: "drill-key".to_owned(),
+        host: Some("api.elections.kalshi.com:443".into()),
+        credential_account: "drill-key".into(),
         credentialed: true,
         sessions: Default::default(),
     };
@@ -4040,6 +4040,7 @@ mod plane1_custody_drills {
         .expect("bind loopback catalog");
 
         // Loopback TLS venue server accepting enters + DELETE guard cancels.
+        let (handshake_tx, handshake_rx) = mpsc::channel();
         let server_stop = Arc::new(AtomicBool::new(false));
         let (cancel_tx, cancel_rx) = mpsc::channel::<(String, Instant)>();
         let server_stop_srv = Arc::clone(&server_stop);
@@ -4057,11 +4058,18 @@ mod plane1_custody_drills {
                 };
                 let server_cfg = Arc::clone(&server_cfg);
                 let cancel_tx = cancel_tx.clone();
+                let handshake_tx = handshake_tx.clone();
                 thread::spawn(move || {
                     stream.set_nonblocking(false).expect("blocking");
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                     let conn = ServerConnection::new(server_cfg).expect("srv conn");
                     let mut tls = StreamOwned::new(conn, stream);
+                    while tls.conn.is_handshaking() {
+                        if tls.conn.complete_io(&mut tls.sock).is_err() {
+                            return;
+                        }
+                    }
+                    let _ = handshake_tx.send(());
                     while let Some((method, target, body)) = read_request(&mut tls) {
                         if method == "DELETE" {
                             let _ = cancel_tx.send((target.clone(), Instant::now()));
@@ -4115,6 +4123,7 @@ mod plane1_custody_drills {
         let submitter = Submitter::new(&dir);
         let mut publication = crate::decisions::grants::Publication::new(None);
         let grants = publication.grants.clone();
+        let warmup = Arc::new(super::super::Warmup::default());
         let boundary = {
             let writer = Arc::clone(&writer);
             let ledger = ledger.clone();
@@ -4125,6 +4134,7 @@ mod plane1_custody_drills {
             let stop = stop.clone();
             let planes = PlaneBoundaryConfig {
                 grants,
+                warmup: warmup.clone(),
                 catalog_socket: Some(catalog_path.clone()),
                 cells_path: Some(cells_path.clone()),
             };
@@ -4228,6 +4238,8 @@ mod plane1_custody_drills {
             payload: serde_json::to_vec(&grant).expect("grant bytes"),
         }, &[snap_env.seq]).expect("publish decision");
         let mut preparation = super::super::prepare::Context {
+            warmup,
+            hosts: cfg.host_overrides.clone(),
             sources: super::super::exercise::Sources::new(cells_path.clone(), run_id),
             ledger: ledger.clone(),
             credentials: cfg.credentials.clone(),
@@ -4246,9 +4258,19 @@ mod plane1_custody_drills {
             preparation.prepare(&writer, &publication.grants, prepare(requests.clone())),
             Err(reason) if reason == "grant_membership_mismatch"
         ));
+        // Invalid membership must not expand the independent entry/cancel pair.
+        for _ in 0..2 {
+            handshake_rx.recv_timeout(Duration::from_secs(5)).expect("initial TLS reserve");
+        }
+        assert!(handshake_rx.try_recv().is_err());
         requests.swap(1, 2);
         let ready = preparation.prepare(&writer, &publication.grants, prepare(requests)).unwrap();
         assert_eq!(ready.orders, 3);
+        // All three authenticated templates start warming before pin checks.
+        // Even a failed sibling cannot consume the separate cancellation reserve.
+        for _ in 0..2 {
+            handshake_rx.recv_timeout(Duration::from_secs(5)).expect("grant TLS fanout");
+        }
         assert_eq!(ready.failed["p1-sibling"], "alternative_incomplete");
         assert_eq!(ready.failed["p1-missing"], "catalog_unknown@3:not_in_catalog");
         for index in [1, 2] {
@@ -4703,6 +4725,7 @@ mod plane1_custody_drills {
             let stop = stop.clone();
             let planes = PlaneBoundaryConfig {
                 grants: Default::default(),
+                warmup: Default::default(),
                 catalog_socket: Some(catalog_path),
                 cells_path: None,
             };
@@ -5264,8 +5287,8 @@ mod order_fast_path_drills {
         let local = Local {
             wall_ns: now.wall_ns,
             monotonic_ns: now.monotonic_ns,
-            host: Some(host.clone()),
-            credential_account: acct,
+            host: Some(host.as_str().into()),
+            credential_account: acct.into(),
             credentialed: true,
             sessions: Default::default(),
         };

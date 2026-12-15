@@ -131,7 +131,7 @@ fn coinbase_cde_future_routes_through_recourse_subaccount_and_enforces_bounds() 
         wall_ns: last_wall,
         monotonic_ns: last_mono,
         host: None,
-        credential_account: spot_account.clone(),
+        credential_account: spot_account.as_str().into(),
         credentialed: true,
         sessions: Default::default(),
     };
@@ -504,7 +504,7 @@ fn coinbase_cde_custody_mode_matches_full_fold_bounds_while_dropping_other_produ
         wall_ns: last_wall,
         monotonic_ns: last_mono,
         host: None,
-        credential_account: spot_account,
+        credential_account: spot_account.into(),
         credentialed: true,
         sessions: Default::default(),
     };

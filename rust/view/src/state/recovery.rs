@@ -1692,6 +1692,7 @@ impl View {
                 self.recoveries
                     .active
                     .insert(key.clone(), self.recoveries.history.len());
+                self.classify_reservation(key, Some((r.at, !r.cash.trades.is_empty())));
             }
             if let Some(changes) = self.recoveries.changed.get_mut() {
                 changes.insert((r.at, self.recoveries.history.len()));

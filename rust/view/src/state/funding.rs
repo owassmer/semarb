@@ -613,8 +613,10 @@ impl View {
 
     pub(super) fn put_reserve(&mut self, key: ReserveKey, reserve: Reserve) {
         self.update_exposure(&reserve, true);
-        if let Some(old) = self.open_reserves.insert(key, reserve) {
+        if let Some(old) = self.open_reserves.insert(key.clone(), reserve) {
             self.update_exposure(&old, false);
+        } else {
+            self.refresh_reservation(&key);
         }
     }
 
@@ -622,6 +624,7 @@ impl View {
         self.reserve_notices.changed(key);
         let removed = self.open_reserves.remove(key)?;
         self.update_exposure(&removed, false);
+        self.refresh_reservation(key);
         Some(removed)
     }
 }

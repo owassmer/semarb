@@ -89,7 +89,7 @@ fn an_order_the_venue_states_open_at_the_tape_start_is_held_and_its_cancel_admit
         wall_ns,
         monotonic_ns: 0,
         host: None,
-        credential_account: String::new(),
+        credential_account: Default::default(),
         credentialed: false,
         sessions: Default::default(),
     };

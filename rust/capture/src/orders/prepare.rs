@@ -17,6 +17,8 @@ pub(crate) enum Request {
 }
 
 pub(crate) struct Context {
+    pub warmup: Arc<Warmup>,
+    pub hosts: BTreeMap<String, String>,
     pub ledger: Ledger,
     pub sources: exercise::Sources,
     pub credentials: Arc<Credentials>,
@@ -27,6 +29,8 @@ pub(crate) struct Context {
 pub(crate) struct Slot {
     template: std::sync::Mutex<Arc<Exercise>>,
     pub(super) cancel: bool,
+    pub(super) local: Local,
+    pub(super) pin: Option<(String, view::Key)>,
     pub(super) market: exercise::Market,
     pub(super) wire: PreparedSubmission,
     pub(super) account: String,
@@ -151,7 +155,7 @@ fn bind(
     folded: &view::Folded,
     exercise: &Exercise,
     expires: u64,
-    creds: &Credentials,
+    local: &mut Local,
     failures: &BTreeMap<(String, view::Key), String>,
     venues: &mut BTreeMap<String, (Arc<CustodyBinding>, Option<UtcInstant>)>,
     pending: &[PendingIntent],
@@ -164,15 +168,10 @@ fn bind(
     if now.monotonic_ns >= expires {
         return Err("decision_order_expired_or_extended".into());
     }
-    let local = Local {
-        wall_ns: now.wall_ns,
-        monotonic_ns: now.monotonic_ns,
-        credential_account: creds.account_id(origin).to_owned(),
-        credentialed: creds.get(origin).is_some(),
-        ..Local::default()
-    };
+    local.wall_ns = now.wall_ns;
+    local.monotonic_ns = now.monotonic_ns;
     let at = utc_from_wall_ns(now.wall_ns);
-    let (_, _, account) = destination(view, origin, request.account.as_deref(), &local, &at)
+    let (_, _, account) = destination(view, origin, request.account.as_deref(), local, &at)
         .map_err(|err| err.reason)?;
     let targets = listings(view, &request)?;
     let (venue, mut until) = venues.entry(origin.clone()).or_insert_with(|| {
@@ -203,7 +202,7 @@ fn bind(
             return Err("disputed_settlement".into());
         }
     }
-    let wire = prepare_request_bytes(folded, &request, &local).map_err(|err| err.reason)?;
+    let wire = prepare_request_bytes(folded, &request, local).map_err(|err| err.reason)?;
     if let Some((decoded, debit, _)) = &wire.decoded {
         let asset = Asset::of(Scoped::of(b"asset", wire.asset.as_bytes()));
         check_pending_funding(view, origin, &account, &asset, debit, pending.iter()).map_err(|err| err.reason)?;
@@ -216,6 +215,24 @@ fn bind(
     };
     let binding = view.bind_custody(origin, &account, &targets, tender);
     Ok((wire, account, Evidence { binding, venue, expires, prepared_at: now.wall_ns, until }))
+}
+
+/// Siblings execute together. Distinct alternatives may compete for the
+/// same invitation until the first durable commitment across accounts.
+#[derive(Default)]
+pub(super) struct Invitations<'a>(BTreeSet<(u64, &'a str, &'a str)>);
+
+impl<'a> Invitations<'a> {
+    pub(super) fn claim(&mut self, view: &View, column: u64, request: &'a OrderRequest) -> Result<(), &'static str> {
+        if let Act::RfqQuote { rfq_id, .. } = &request.act {
+            if !self.0.insert((column, &request.origin, rfq_id))
+                || view.solicitation_committed(&request.origin, rfq_id)
+            {
+                return Err("rfq_already_committed");
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Context {
@@ -238,6 +255,7 @@ impl Context {
         // Hash the canonical templates off the publication/WAL lock.
         let bindings = grants.lock().map_err(|_| "decision_publication_lost")?.unprepared(seq)?;
         let expires = bindings.verify(&templates)?;
+        self.warmup.request(&templates, &expires)?;
         let templates = Arc::new(templates);
         let scan = templates.clone();
         let missing = self.ledger.view_at(Seq(seq.checked_add(1).ok_or("invalid_decision_seq")?), move |v| {
@@ -258,16 +276,20 @@ impl Context {
             missing
         }).map_err(|_| "custody_ledger_ended")?;
         let failures = pins::preload(missing, &mut self.catalog, writer, &self.ledger, &self.stop)?;
-        let creds = self.credentials.clone();
+        let locals: Vec<_> = templates.iter().map(|exercise| {
+            Local::deployment(&exercise.request.origin, &self.hosts, &self.credentials)
+        }).collect();
         let work = templates.clone();
         let (through, split, bound) = self.ledger.now(move |folded| {
             folded.view.prune_custody_bindings();
             let mut venues = BTreeMap::new();
             let mut alternatives = BTreeMap::<u64, Vec<PendingIntent>>::new();
-            let rows = work.iter().zip(expires).map(|(exercise, expiry)| {
+            let mut invitations = Invitations::default();
+            let rows = work.iter().zip(expires).zip(locals).map(|((exercise, expiry), mut local)| {
                 let column = exercise.request.decision.as_ref().ok_or("missing_decision_reference")?.alternative;
+                invitations.claim(&folded.view, column, &exercise.request)?;
                 let pending = alternatives.entry(column).or_default();
-                let row = bind(folded, exercise, expiry, &creds, &failures, &mut venues, pending)?;
+                let row = bind(folded, exercise, expiry, &mut local, &failures, &mut venues, pending)?;
                 let (wire, account, _) = &row;
                 if let Some((decoded, debit, _)) = &wire.decoded {
                     pending.push(PendingIntent {
@@ -279,7 +301,7 @@ impl Context {
                         position: decoded.position_commitment(), liquidity: None, released: false, acted: false,
                     });
                 }
-                Ok::<_, String>(row)
+                Ok::<_, String>((row, local))
             }).collect::<Vec<_>>();
             (folded.view.cut_u64(), folded.market.is_apart(), rows)
         }).map_err(|_| "custody_ledger_ended")?;
@@ -298,10 +320,10 @@ impl Context {
             let mut members = Vec::new();
             for (i, row) in rows {
                 match row {
-                    Ok((wire, account, binding)) => {
+                    Ok(((wire, account, binding), local)) => {
                         match self.sources.bind(&templates[i], split) {
                             Ok(market) => {
-                                members.push((i, wire, account, market));
+                                members.push((i, wire, account, market, local));
                                 evidence.push(binding);
                             }
                             Err(reason) => {
@@ -320,7 +342,7 @@ impl Context {
             } else {
                 Err("alternative_incomplete")
             };
-            for (i, mut wire, account, market) in members {
+            for (i, mut wire, account, market, local) in members {
                 let template = templates[i].clone();
                 let id = template.request.client_order_id.clone();
                 let group = match &group {
@@ -332,6 +354,8 @@ impl Context {
                 };
                 wire.grant = Some(Arc::new(GrantBytes::prepare(&template)));
                 let slot = Arc::new(Slot {
+                    local,
+                    pin: template.request.pin_target(),
                     cancel: matches!(template.request.act, Act::Cancel { .. }),
                     template: std::sync::Mutex::new(Arc::new(template)),
                     market,
