@@ -29,7 +29,7 @@ use std::{
 };
 use view::Stamp;
 use view::{
-    liquidity::{reserved_uses, LiquidityInventory, NativeRouteKey},
+    liquidity::{reserved_uses, LiquidityInventory, NativeRouteKey, OrderReach},
     scoped_key, Folded, Key, LifecycleKind, TermRole, View,
 };
 
@@ -365,6 +365,32 @@ fn delivery_reach(
     let headroom = pool.available_cash.sub(&pool.maintenance_floor);
     let count = proposer::qmath::q_div(&headroom, &debit).map_err(|e| e.to_string())?;
     Ok(lot_mul(&book.lot, &Rounding::Down.apply(&PosQ::one(), &count)))
+}
+
+/// The conversion search also reads the touch even when a lot cannot
+/// be funded. Keep it, and let the same reservation rows reject the lot.
+fn order_reach(book: &LiveBook, bankroll: &BankrollState) -> Option<OrderReach> {
+    if !matches!(&*book.venue, Venue::Delivery(..)) || bankroll.working_orders.iter().any(|w| {
+        w.origin == book.origin && w.listing == book.agreement
+    }) {
+        return None;
+    }
+    let reach = |side, levels: &[BookLevel], round: Rounding| {
+        let Some(first) = levels.first().filter(|_| book.admits(side)) else {
+            return Some(Q::zero());
+        };
+        let touch = round.apply(&book.tick, &first.price);
+        // Without a principal bound retain every level for the normal
+        // order validation, which reports the binding error.
+        match delivery_reach(book, bankroll, side, &touch) {
+            Ok(q) => Some(q.max(&first.qty)),
+            Err(_) => None,
+        }
+    };
+    Some(OrderReach {
+        buy: reach(Side::Buy, &book.asks, Rounding::Up)?,
+        sell: reach(Side::Sell, &book.bids, Rounding::Down)?,
+    })
 }
 
 /// Exact spot reservation debits quote for a purchase and base for a
@@ -1052,10 +1078,12 @@ impl Scoped {
         }
         lap("books", &mut timing);
 
-        // for_orders adds every outstanding reservation, including alias
-        // routes, even when that book is no longer eligible for a new order.
-        let roster = markets.iter().filter(|m| m.immediate).map(|m| (m.origin.clone(), m.agreement.clone()));
-        let inventory = Arc::new(LiquidityInventory::for_orders(view, &now, roster));
+        let roster = markets.iter().filter(|m| m.immediate).map(|m| {
+            (m.origin.clone(), m.agreement.clone(), order_reach(m, bankroll))
+        });
+        let inventory = Arc::new(LiquidityInventory::for_order_prefixes(
+            &view.view, &view.market, &now, roster,
+        ));
         let reserved = Arc::new(reserved_uses(view, &inventory).map_err(|e| format!("{e:?}"))?);
         lap("inventory", &mut timing);
         // Claim nodes: books first, then held claims and working orders with no book.
@@ -1890,6 +1918,48 @@ fn circuits(
 mod tests {
     use super::*;
     use crate::outcome::world::PoolAccount;
+
+    #[test]
+    fn recorded_exchange_prefixes_match_native_depth_through_the_exhausted_touch() {
+        let fold = crate::markout::tests::coinbase_book().0;
+        let origin = "coinbase";
+        let listing = fold.view().resolved_listing_by_code(origin, "BTC-USD").unwrap().agreement;
+        let book = fold.folded().market.book(origin, &listing).unwrap();
+        let at = fold.view().current_utc().unwrap();
+        let full = LiquidityInventory::for_orders(fold.folded(), &at, [(origin.into(), listing.clone())]);
+        for (side, levels) in [(Side::Buy, &book.asks), (Side::Sell, &book.bids)] {
+            let touch = levels.first().unwrap().qty;
+            for qty in [touch.clone(), touch.add(&touch)] {
+                let reach = match side {
+                    Side::Buy => OrderReach { buy: qty.clone(), sell: Q::zero() },
+                    Side::Sell => OrderReach { sell: qty.clone(), buy: Q::zero() },
+                };
+                let prefix = LiquidityInventory::for_order_prefixes(
+                    fold.view(), &fold.folded().market, &at,
+                    [(origin.into(), listing.clone(), Some(reach))],
+                );
+                let mut left = qty;
+                let mut count = 0;
+                for level in levels.iter() {
+                    if !left.is_positive() {
+                        break;
+                    }
+                    let key = NativeRouteKey {
+                        origin: origin.into(), listing: listing.clone(), side, price: level.price,
+                    };
+                    let a = full.route(&key).unwrap();
+                    let b = prefix.route(&key).unwrap();
+                    assert!(a.resource_key == b.resource_key && a.authoritative == b.authoritative);
+                    assert!(a.native_observation == b.native_observation && a.records == b.records);
+                    let capacity = &prefix.route_capacity(b.id).unwrap().capacity;
+                    assert!(capacity == &level.qty && *capacity == full.route_capacity(a.id).unwrap().capacity);
+                    left = left.sub(capacity);
+                    count += 1;
+                }
+                assert_eq!(prefix.routes.len(), count);
+            }
+        }
+    }
 
     #[test]
     fn recorded_delivery_reach_stops_at_the_last_fundable_lot_on_each_side() {

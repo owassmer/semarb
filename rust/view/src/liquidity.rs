@@ -393,7 +393,15 @@ impl Folded {
     }
 }
 
-type Scope = BTreeMap<String, BTreeMap<Key, Agreement>>;
+/// Maximum total native quantity that can take each side of a book.
+/// The boundary level is always retained at its full displayed size.
+#[derive(Clone)]
+pub struct OrderReach {
+    pub buy: Q,
+    pub sell: Q,
+}
+
+type Scope = BTreeMap<String, BTreeMap<Key, (Agreement, Option<OrderReach>)>>;
 
 impl LiquidityInventory {
     pub fn at(folded: &Folded, at: &UtcInstant) -> Self {
@@ -421,19 +429,39 @@ impl LiquidityInventory {
         at: &UtcInstant,
         orders: impl IntoIterator<Item = (String, Agreement)>,
     ) -> Self {
+        Self::for_order_prefixes(view, market, at, orders.into_iter().map(|(o, l)| (o, l, None)))
+    }
+
+    /// Project onto quantities reachable from the touch across all accounts.
+    /// An unrestricted order or reservation needs the entire native book.
+    /// Mirrored origins retain every authoritative level for alias matching.
+    pub fn for_order_prefixes(
+        view: &View,
+        market: &Market,
+        at: &UtcInstant,
+        orders: impl IntoIterator<Item = (String, Agreement, Option<OrderReach>)>,
+    ) -> Self {
         let mut scope = Scope::new();
-        for (origin, listing) in orders
-            .into_iter()
-            .chain(view.liquidity_reservations().values().flat_map(|r| {
-                r.uses
-                    .iter()
-                    .map(|u| (u.native.origin.clone(), u.native.listing.clone()))
-            }))
-        {
-            scope
-                .entry(origin)
-                .or_default()
-                .insert(scoped_key(listing.id()), listing);
+        let reserved = view.liquidity_reservations().values().flat_map(|r| {
+            r.uses.iter().map(|u| (u.native.origin.clone(), u.native.listing.clone(), None))
+        });
+        for (origin, listing, reach) in orders.into_iter().chain(reserved) {
+            scope.entry(origin).or_default().entry(scoped_key(listing.id()))
+                .and_modify(|(_, total)| match (total.as_mut(), &reach) {
+                    (Some(amount), Some(extra)) => {
+                        amount.buy = amount.buy.add(&extra.buy);
+                        amount.sell = amount.sell.add(&extra.sell);
+                    }
+                    _ => *total = None,
+                })
+                .or_insert((listing, reach));
+        }
+        for resting in view.resting_orders() {
+            if let Some((_, reach)) = scope.get_mut(&resting.key.0)
+                .and_then(|books| books.get_mut(&scoped_key(resting.listing.id())))
+            {
+                *reach = None;
+            }
         }
         Self::build(view, market, at, Some(&scope))
     }
@@ -449,7 +477,7 @@ impl LiquidityInventory {
             scope
                 .entry(origin)
                 .or_default()
-                .insert(scoped_key(listing.id()), listing);
+                .insert(scoped_key(listing.id()), (listing, None));
         }
         Self::build(&folded.view, &folded.market, at, Some(&scope))
     }
@@ -504,7 +532,7 @@ impl LiquidityInventory {
             }
             let has_mirrors = mirror_origins.contains(origin.as_str());
             let candidates: Box<dyn Iterator<Item = Listing> + '_> = if let Some(selected) = scope {
-                Box::new(selected[&origin].values().filter_map(|id| view.listing(id)))
+                Box::new(selected[&origin].values().filter_map(|(id, _)| view.listing(id)))
             } else if has_mirrors {
                 Box::new(view.resolved_listings())
             } else {
@@ -598,13 +626,26 @@ impl LiquidityInventory {
                     }
                     Arc::from(records)
                 };
+                let reach = scope.filter(|_| !has_mirrors).and_then(|selected| {
+                    selected[&origin].get(&scoped_key(listing.agreement.id()))?.1.as_ref()
+                });
                 for side in [Side::Buy, Side::Sell] {
                     let levels = if matches!(side, Side::Buy) {
                         authority.asks.iter()
                     } else {
                         authority.bids.iter()
                     };
+                    let mut remaining = reach.map(|r| match side {
+                        Side::Buy => r.buy.clone(),
+                        Side::Sell => r.sell.clone(),
+                    });
                     for level in levels {
+                        if let Some(left) = &mut remaining {
+                            if !left.is_positive() {
+                                break;
+                            }
+                            *left = left.sub(&level.qty);
+                        }
                         let price = level.price;
                         let qty = level.qty;
                         let canonical_key = NativeRouteKey {
@@ -1300,6 +1341,51 @@ mod tests {
             side,
             price: q(price),
         }
+    }
+
+    #[test]
+    fn reachable_depth_keeps_the_boundary_and_rebinds_exhausted_and_mirrored_levels() {
+        let mut folded = setup(false);
+        let at = crate::terms::utc_from_wall_ns(stamp(100).wall_ns);
+        let prefix = |f: &crate::Folded, code: &str, buys: &[&str]| {
+            LiquidityInventory::for_order_prefixes(
+                &f.view, &f.market, &at,
+                buys.iter().map(|qty| ("venue".into(), agreement(code), Some(OrderReach {
+                    buy: q(qty), sell: Q::zero(),
+                }))),
+            )
+        };
+        folded.apply(21, stamp(21), &Event::BookSnapshot {
+            origin: "venue".into(),
+            stream_id: 7,
+            listing: agreement("X_YES"),
+            extent: BookExtent::Full,
+            bids: vec![BookLevel { price: q("0.6"), qty: q("3") }],
+            asks: ["0.7", "0.8", "0.9"].into_iter()
+                .map(|p| BookLevel { price: q(p), qty: q("2") }).collect(),
+            sequence: Some(21),
+        });
+        let full = inventory(&folded);
+        let first = prefix(&folded, "X_YES", &["2"]);
+        assert_eq!(first.routes.len(), 1);
+        let both = prefix(&folded, "X_YES", &["2", "1"]);
+        assert_eq!(both.routes.len(), 2);
+        for r in &both.route_bindings {
+            let expected = full.route(&r.key).unwrap();
+            assert!(r.resource_key == expected.resource_key && r.authoritative == expected.authoritative);
+            assert!(both.route_capacity(r.id).unwrap().capacity == q("2"));
+        }
+        rest(&mut folded, "mine", crate::OrderIntent::BuyLong, "0.6", 25);
+        let own = prefix(&folded, "X_YES", &["1"]);
+        assert!(own.route(&key("X_YES", Side::Sell, "0.6")).is_some());
+        let mut mirrored = setup(true);
+        let original = inventory(&mirrored);
+        reserve(&mut mirrored, &original);
+        let bound = prefix(&mirrored, "X_YES", &["0"]);
+        assert_eq!(bound.routes.len(), 4);
+        let uses = reserved_uses(&mirrored, &bound).unwrap();
+        assert_eq!(uses.len(), 1);
+        assert!(uses[0].quantity == q("2"));
     }
 
     #[test]
