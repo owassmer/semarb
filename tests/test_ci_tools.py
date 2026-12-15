@@ -1726,3 +1726,54 @@ def test_verified_products_reject_a_different_revision_and_file(tmp_path):
     binary.write_bytes(b"altered")
     with pytest.raises(ValueError, match="changed"):
         runner.verify_products(manifest, sha, tmp_path, targets)
+
+
+def test_gate_clock_starts_at_source_publication_and_rejects_a_mismatched_ref(tmp_path, monkeypatch):
+    runner = _load("ci_runner")
+    for name in ("REPO_BARE", "QUEUE_DIR", "VERDICTS_DIR", "DROPPED_DIR", "IN_PROGRESS_DIR"):
+        monkeypatch.setattr(runner, name, tmp_path / name)
+    sha = "b" * 40
+    ref = f"refs/ci/commit-{sha[:12]}"
+    source = runner.REPO_BARE / ref
+    source.parent.mkdir(parents=True)
+    source.write_text(sha + "\n")
+    os.utime(source, (100, 100))
+    job = {"sha": sha, "mode": "release-gate", "ref": ref, "priority": -1, "merge": True}
+    runner.enqueue_job(job)
+    path, queued = runner._read_queue()[0]
+    assert queued["published_ns"] == 100_000_000_000 < queued["enqueued_ns"]
+    path.unlink()
+    source.write_text("a" * 40)
+    runner.enqueue_job(job)
+    assert "published_ns" not in runner._read_queue()[0][1]
+
+
+def test_runner_upgrade_requires_its_own_green_suite_and_leaves_application_tip_alone(tmp_path, monkeypatch):
+    world = _land_world(tmp_path, monkeypatch)
+    runner = world["runner"]
+    root = tmp_path / "scheduler"
+    root.mkdir()
+    monkeypatch.setattr(runner, "CI_ROOT", root)
+    monkeypatch.setattr(runner, "VENV_BIN", root)
+    dest = root / "ci_runner.py"
+    dest.write_text("old")
+    checkout = tmp_path / "candidate"
+    subprocess.run(["git", "clone", "-q", str(runner.REPO_BARE), str(checkout)], check=True)
+    candidate = checkout / ".agents/tools/ci_runner.py"
+    candidate.parent.mkdir(parents=True, exist_ok=True)
+    candidate.write_text("print('verified')\n")
+    _git(checkout, "add", ".")
+    _git(checkout, "-c", "user.email=test@local", "-c", "user.name=Test", "commit", "-qm", "runner")
+    sha = _git(checkout, "rev-parse", "HEAD")
+    _git(checkout, "push", "origin", "HEAD:refs/ci/runner")
+    tip = runner.integration_tip()
+    suite = root / "pytest"
+    suite.symlink_to("/usr/bin/false")
+    with pytest.raises(subprocess.CalledProcessError):
+        runner.install_runner(sha)
+    assert dest.read_text() == "old"
+    suite.unlink()
+    suite.symlink_to("/usr/bin/true")
+    runner.install_runner(sha)
+    assert dest.read_bytes() == candidate.read_bytes()
+    assert runner.integration_tip() == tip
