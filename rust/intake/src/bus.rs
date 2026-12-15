@@ -880,6 +880,9 @@ impl Publisher {
     pub fn pass(&mut self, through: u64) {
         if through > self.taken {
             self.taken = through;
+            if let Some(ring) = &mut self.ring {
+                ring.pass(through);
+            }
         }
     }
 
@@ -990,7 +993,7 @@ impl Publisher {
     /// from any snapshot or store of this one takes each later receipt as this one would.
     pub fn take(&mut self, env: &Envelope) -> io::Result<Option<Arc<Published>>> {
         if !self.fold.reads(env) {
-            self.taken = env.seq.0 + 1;
+            self.pass(env.seq.0 + 1);
             return Ok(None);
         }
         let receipt = Receipt::of(&env.record);
@@ -1133,6 +1136,13 @@ pub struct Publication {
 }
 
 impl Publication {
+    /// The fold passed these receipts after the steps already published.
+    pub fn pass(&mut self, through: u64) {
+        if let Some(ring) = &mut self.ring {
+            ring.pass(through);
+        }
+    }
+
     /// Publish the step a fold made of `receipt`.
     pub fn publish(&mut self, receipt: Receipt, outcome: FoldOutcome) -> io::Result<Arc<Published>> {
         publish_step(&mut self.chain, &mut self.bytes, &mut self.ring, &mut self.locals, receipt, outcome)
@@ -1169,8 +1179,8 @@ fn publish_step(
     step.encode(bytes);
     *chain = link(chain, bytes);
     if let Some(ring) = ring {
-        // From the ring's first step on, `publish` refuses any step but the next one.
-        if step.cut() >= ring.next_seq() {
+        // Only replay from before the ring started may bypass publication.
+        if step.cut() >= ring.first_seq() {
             bytes.extend_from_slice(&*chain);
             ring.publish(step.cut(), bytes)?;
         }
