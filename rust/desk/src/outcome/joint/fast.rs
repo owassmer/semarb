@@ -6,7 +6,7 @@ use crate::outcome::sleeve::{Sleeve, SleeveLedger};
 use exact::factored::contingent_surplus;
 use proposer::{
     factored::{
-        envelope::{allocate, strict_entries, Allocation, Goal},
+        envelope::{allocate, strict_entries, Allocation, Branches, Goal},
         with_deadline, WorstCase,
     },
     qmath::{verdict_to_result, ProposerError},
@@ -52,15 +52,15 @@ fn funded(
     terms: u64,
 ) -> Result<(WorstCase, Allocation), ProposerError> {
     use exact::num::{Cmp, Q};
-    let mut pending = vec![upper];
+    let mut branches = Branches::caps(upper);
     let mut best: Option<(WorstCase, Allocation)> = None;
     let mut ceiling = Q::zero();
     let mut root = None;
-    while let Some(caps) = pending.pop() {
+    while branches.advance() {
         let (held, mut solution) = allocate(
             &joint.problem,
             &joint.hold,
-            &caps,
+            branches.upper(),
             &joint.precision,
             terms,
             goal,
@@ -87,9 +87,7 @@ fn funded(
             }
         } else {
             for (column, bound) in conflict {
-                let mut next = caps.clone();
-                next[column] = bound;
-                pending.push(next);
+                branches.push_upper(column, bound);
             }
         }
     }

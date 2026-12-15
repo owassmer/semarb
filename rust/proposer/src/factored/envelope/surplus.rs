@@ -6,7 +6,7 @@
 use super::{
     absolute, check_deadline, check_sparse_primal, hold_point, invalid, q_dot, q_lt,
     verdict_to_result, wealth_range, Allocation, FactoredDomain, FactoredProblem, GrowingMaster,
-    Node, Result, Rows, WorstCase, Q,
+    Branches, Node, Result, Rows, WorstCase, Q,
 };
 use exact::factored::contingent_surplus;
 
@@ -91,13 +91,14 @@ pub(super) fn resolve(
             constraints.push((row, i, &e.value));
         }
 
-        let mut pending = vec![Node {
+        let mut branches = Branches::new(Node {
             lower: vec![Q::zero(); caps.len()],
             upper: caps,
-        }];
+        });
         let mut best = Q::zero();
         let cost: Vec<_> = gain.iter().map(Q::neg).collect();
-        while let Some(node) = pending.pop() {
+        while branches.advance() {
+            let node = &branches.node;
             check_deadline()?;
             let mut feasible = Rows {
                 rhs: limits.clone(),
@@ -134,12 +135,8 @@ pub(super) fn resolve(
                 }
             }
             if let Some(i) = whole.iter().zip(&units).position(|(a, b)| a != b) {
-                let mut below = node.clone();
-                below.upper[i] = whole[i].clone();
-                pending.push(below);
-                let mut above = node;
-                above.lower[i] = whole[i].add(&Q::one());
-                pending.push(above);
+                branches.push_upper(i, whole[i].clone());
+                branches.push_lower(i, whole[i].add(&Q::one()));
             }
         }
     }

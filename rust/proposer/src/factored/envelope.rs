@@ -24,6 +24,8 @@ use exact::{
     sparse::{check_sparse_primal, SparseCoefficient, SparseMatrix},
 };
 
+mod branches;
+pub use branches::Branches;
 mod chain;
 mod direction;
 mod eliminate;
@@ -49,7 +51,6 @@ pub struct Allocation {
     pub generated: usize,
 }
 
-#[derive(Clone)]
 struct Node {
     lower: Vec<Q>,
     upper: Vec<Q>,
@@ -622,21 +623,22 @@ impl Search<'_> {
     }
 
     fn solve(&mut self, root: Node, goal: Goal) -> Result<Allocation> {
-        let mut pending = vec![root];
+        let mut branches = Branches::new(root);
         // Until the first split, every relaxation covers all descendants.
         // A child bound cannot certify the siblings still on the stack.
         let mut root_upper = None;
         let mut best: Option<Allocation> = None;
         let mut ceiling: Option<Q> = None;
-        while let Some(node) = pending.pop() {
+        while branches.advance() {
+            let node = &branches.node;
             let mut basis = Basis::default();
             loop {
                 check_deadline()?;
                 self.rounds += 1;
-                let Some((lp, bound)) = self.master(&node, &mut basis)? else {
+                let Some((lp, bound)) = self.master(node, &mut basis)? else {
                     break;
                 };
-                if pending.is_empty() && root_upper.is_none() {
+                if branches.pending() == 0 && root_upper.is_none() {
                     root_upper = Some(bound.clone());
                 }
                 if best
@@ -671,7 +673,7 @@ impl Search<'_> {
                         self.cuts.len(),
                         self.terms,
                         lp.pivots,
-                        pending.len()
+                        branches.pending()
                     );
                 }
                 let before = self.solvency.len();
@@ -686,12 +688,8 @@ impl Search<'_> {
                     (f != *v).then_some((i, f))
                 }) {
                     // All executable alternatives are covered by exactly one child.
-                    let mut above = node.clone();
-                    above.lower[j] = lo.add(&Q::one());
-                    pending.push(above);
-                    let mut below = node.clone();
-                    below.upper[j] = lo;
-                    pending.push(below);
+                    branches.push_lower(j, lo.add(&Q::one()));
+                    branches.push_upper(j, lo);
                     break;
                 }
                 let p = self.problem;
@@ -716,7 +714,7 @@ impl Search<'_> {
                     rounds: self.rounds,
                     generated: self.cuts.len(),
                 };
-                if goal == Goal::Publish && candidate.gain.is_positive() && !pending.is_empty() {
+                if goal == Goal::Publish && candidate.gain.is_positive() && branches.pending() != 0 {
                     return Ok(Allocation {
                         upper: root_upper.ok_or_else(|| invalid("missing root relaxation"))?,
                         ..candidate
