@@ -67,8 +67,8 @@ fn issuer_citation(c: &view::TermCitation) -> bool {
 
 /// Whether a term's citations make it public: it cites something, and only documents of the
 /// issuers' archives ([`issuer_citation`]).
-fn public_provenance(provenance: &[view::TermCitation]) -> bool {
-    !provenance.is_empty() && provenance.iter().all(issuer_citation)
+fn public_provenance(term: &view::VenueTermRecord) -> bool {
+    !term.provenance.is_empty() && term.contract_citations().all(issuer_citation)
 }
 
 /// Whether a declaration is public, as the public bundle records one: every term it states is
@@ -78,7 +78,7 @@ pub(crate) fn public_declaration(events: &[Event]) -> bool {
         let Event::VenueTermDeclared(term) = event else {
             return false;
         };
-        if !public_provenance(&term.provenance) {
+        if !public_provenance(term) {
             return false;
         }
     }
@@ -93,7 +93,7 @@ pub(crate) fn archive_citations(events: &[Event]) -> std::collections::BTreeSet<
         let Event::VenueTermDeclared(term) = event else {
             continue;
         };
-        for citation in &term.provenance {
+        for citation in term.contract_citations() {
             if issuer_citation(citation) {
                 out.insert(citation.version.digest.bytes().to_vec());
             }
@@ -204,7 +204,7 @@ fn scoped_bundle(
                     let Event::VenueTermDeclared(t) = e else {
                         unreachable!("validated declarations")
                     };
-                    public_provenance(&t.provenance).then_some(t.id.as_str())
+                    public_provenance(t).then_some(t.id.as_str())
                 })
                 .collect::<std::collections::BTreeSet<_>>();
             if permitted.len() != events.len() {
@@ -293,7 +293,7 @@ mod tests {
             })
         };
         let cited: std::collections::BTreeSet<String> = terms()
-            .flat_map(|term| term.provenance.iter().map(|citation| citation.file.clone()))
+            .flat_map(|term| term.contract_citations().map(|citation| citation.file.clone()))
             .collect();
         // The first citation read is the first one a loader can find wanting.
         let (term, one) = terms()
@@ -347,6 +347,12 @@ mod tests {
         let dir = crate::terms::locate_sources_dir().unwrap();
         let public = load_scoped_bundle(&dir, |_| false).unwrap();
         let private = load_source_bundle(&dir).unwrap();
+        for source in ["bls_ces0000000001", "bls_empsit_summary_table_b"] {
+            let documents: Vec<_> = public.frames.iter()
+                .filter(|f| f.origin == DOCUMENT_ORIGIN && f.channel == source)
+                .collect();
+            assert_eq!(documents.len(), 1, "nested observation citation {source}");
+        }
         let fixture = include_bytes!(
             "../../../rows/evidence/fixtures/coinbase/account/usd_order_settlement.json"
         );
