@@ -1959,6 +1959,7 @@ fn prepare_request_bytes(
                 .ok_or_else(|| refused("missing_quote_protocol".into()))?;
             let post_only = terms.conditions.quote_post_only(form)
                 .map_err(|e| refused(e.to_owned()))?;
+            terms.require_fees(false, post_only).map_err(|e| refused(e.to_owned()))?;
             let subaccount = form.subaccount.as_ref()
                 .map(|_| codec::order_wire::quote_subaccount(&account))
                 .transpose().map_err(|reason| refused(reason.to_owned()))?;
