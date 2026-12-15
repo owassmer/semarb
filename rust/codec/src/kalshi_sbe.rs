@@ -83,50 +83,6 @@ pub const KALSHI_SBE_SCHEMA_TABLE: &[(u16, usize)] = &[
     (T_PYTH_VALUE, 57),
 ];
 
-/// 1-nanosecond zero-allocation storage-class classifier for Kalshi Predictions SBE v1 frames.
-///
-/// Inspects only the 8-byte little-endian SBE header (`blockLength`, `templateId`, `schemaId`,
-/// `version`), returning `Some(true)` strictly for transient market-data/public-RFQ templates,
-/// `Some(false)` for private/account/executed-RFQ/benchmark templates, and `None` otherwise.
-pub fn is_rolling_sbe_frame(payload: &[u8]) -> Option<bool> {
-    if payload.len() < 8 {
-        return None;
-    }
-    let template_id = u16::from_le_bytes([payload[2], payload[3]]);
-    let schema_id = u16::from_le_bytes([payload[4], payload[5]]);
-    let version = u16::from_le_bytes([payload[6], payload[7]]);
-    if schema_id != SBE_SCHEMA_ID || version != SBE_VERSION {
-        return Some(false);
-    }
-    match template_id {
-        T_ORDERBOOK_SNAPSHOT
-        | T_ORDERBOOK_DELTA
-        | T_OWNER_ORDERBOOK_DELTA
-        | T_TRADE
-        | T_TICKER
-        | T_RFQ_CREATED
-        | T_RFQ_DELETED
-        | T_QUOTE_CREATED
-        | T_RFQ_BATCH_CREATED
-        | T_RFQ_BATCH_DELETED
-        | T_BATCH_QUOTE_CREATED
-        | T_RFQ_BATCH_BEST_QUOTES => Some(true),
-        T_FILL
-        | T_USER_ORDER
-        | T_MARKET_POSITION
-        | T_ORDER_GROUP_UPDATES
-        | T_QUOTE_ACCEPTED
-        | T_QUOTE_EXECUTED
-        | T_BATCH_QUOTE_ACCEPTED
-        | T_RFQ_BATCH_EXECUTED
-        | T_BATCH_QUOTE_EXECUTED
-        | T_CFBENCHMARKS_VALUE
-        | T_CFBENCHMARKS_VALUE_5HZ
-        | T_PYTH_VALUE => Some(false),
-        _ => Some(false),
-    }
-}
-
 fn listing(ticker: &str) -> Agreement {
     Agreement::of(Scoped::of(b"kalshi market", ticker.as_bytes()))
 }
@@ -1831,7 +1787,6 @@ mod tests {
         trade.push(0); // not block
         trade.extend_from_slice(&[0x12u8; 16]);
         push_utf8(&mut trade, "KXBTC-26DEC-T100K");
-        assert_eq!(is_rolling_sbe_frame(&trade), Some(true));
         let evs = decode_sbe("ws/v2", "k", 9, &trade).expect("trade");
         assert!(matches!(
             evs.as_slice(),
@@ -1879,7 +1834,6 @@ mod tests {
         delta.push(2); // NO
         delta.extend_from_slice(&1_796_957_000_000i64.to_le_bytes());
         push_utf8(&mut delta, "KXBTC-26DEC-T100K");
-        assert_eq!(is_rolling_sbe_frame(&delta), Some(true));
         let devs = decode_sbe("ws/v2", "k", 9, &delta).expect("delta");
         assert!(matches!(
             devs.as_slice(),
@@ -1900,7 +1854,6 @@ mod tests {
         cfb.extend_from_slice(&262_530_000i64.to_le_bytes()); // 2.62530000
         push_utf8(&mut cfb, "NEARUSD_RTI");
         push_utf8(&mut cfb, "{}");
-        assert_eq!(is_rolling_sbe_frame(&cfb), Some(false));
         let cevs = decode_sbe("ws/v2", "k", 9, &cfb).expect("cfb5hz");
         assert!(matches!(
             cevs.as_slice(),

@@ -1312,12 +1312,11 @@ fn permanent_history_survives_rolling_pruning_restart_and_torn_tails_on_real_fou
             Record::Frame {
                 origin,
                 channel,
-                account,
                 direction: Direction::In,
                 kind,
                 payload,
                 ..
-            } if frame_is_rolling_market_data(&codec::declared().expect("checked-in declarations"), origin, channel, account, *kind, payload) => {
+            } if frame_is_rolling_market_data(&codec::declared().expect("checked-in declarations"), origin, channel, *kind, payload) => {
                 StorageClass::Rolling
             }
             Record::Began { .. }

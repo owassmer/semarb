@@ -157,26 +157,6 @@ fn format_uuid(raw: &[u8; 16]) -> String {
     out
 }
 
-/// Zero-allocation rolling-storage classifier for `kalshi.margin.sbe.v1` binary frames (`schemaId = 2`).
-pub fn is_rolling_margin_sbe_frame(payload: &[u8]) -> Option<bool> {
-    if payload.len() < 8 {
-        return Some(false);
-    }
-    let tid = u16::from_le_bytes([payload[2], payload[3]]);
-    let schema = u16::from_le_bytes([payload[4], payload[5]]);
-    let version = u16::from_le_bytes([payload[6], payload[7]]);
-    if schema != MARGIN_SBE_SCHEMA_ID || version != MARGIN_SBE_VERSION {
-        return None;
-    }
-    match tid {
-        T_OB_SNAPSHOT | T_OB_DELTA | T_OWNER_OB_DELTA | T_TRADE => Some(true),
-        // MarginTicker carries settlement/reference/liquidation marks and funding-rate StreamTicks
-        // (`is_permanent() == true`), so it MUST stay on the permanent ledger.
-        T_TICKER | T_FILL | T_USER_ORDER | T_ORDER_GROUP_UPDATES => Some(false),
-        _ => Some(false),
-    }
-}
-
 struct SbeCursor<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -807,7 +787,6 @@ mod tests {
         snap.extend_from_slice(&u32::try_from(ticker.len()).expect("len").to_le_bytes());
         snap.extend_from_slice(ticker);
 
-        assert_eq!(is_rolling_margin_sbe_frame(&snap), Some(true));
         let evs = decode_sbe("ws/margin", "acct", 9, &snap).expect("decode snapshot");
         assert_eq!(evs.len(), 1);
         let Event::BookSnapshot {
@@ -865,7 +844,6 @@ mod tests {
         tk.extend_from_slice(&u32::try_from(vn.len()).expect("len").to_le_bytes());
         tk.extend_from_slice(vn);
 
-        assert_eq!(is_rolling_margin_sbe_frame(&tk), Some(false));
         let tevs = decode_sbe("ws/margin", "acct", 9, &tk).expect("decode margin ticker");
         assert!(tevs.iter().any(|e| e.is_permanent()));
         assert_eq!(tevs.len(), 3); // Top snapshot + reference_mark + funding_rate

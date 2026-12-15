@@ -243,7 +243,6 @@ mod tests {
                     &codec::declared().unwrap(),
                     "ibkr-public",
                     &route,
-                    "",
                     200,
                     body
                 ));

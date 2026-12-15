@@ -207,14 +207,6 @@ impl Reader {
             Self::Declared(m) => m.name().to_owned(),
         }
     }
-
-    /// Quote polls of non-executable global price discovery.
-    pub fn is_discovery_quote(self) -> bool {
-        matches!(
-            self,
-            Self::DeribitQuotes | Self::OkxTickers | Self::OkxMarkPrice | Self::KrakenTicker
-        )
-    }
 }
 
 /// One token of a channel, at its byte offset.
@@ -1445,10 +1437,6 @@ mod tests {
                 let wire = (canonical + ibkr::PROTOBUF_MSG_ID_OFFSET).to_be_bytes();
                 let placed = declared.plane("ibkr", channel, &wire);
                 assert_eq!(placed.is_ok(), ibkr::is_documented_canonical_id(canonical), "{channel} {canonical}");
-                // What the tape keeps as rolling market data is the market's.
-                if ibkr::is_rolling_v228_frame(&wire) {
-                    assert!(matches!(placed, Ok(place) if place == Place::one(Plane::Market)), "{channel} {canonical}");
-                }
             }
         }
         let custody = [ibkr::MSG_ORDER_STATUS, ibkr::MSG_EXECUTION_DATA, ibkr::MSG_COMMISSION_REPORT, ibkr::MSG_POSITION];

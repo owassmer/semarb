@@ -3656,28 +3656,6 @@ fn is_ibkr_unset_sentinel(s: &str) -> bool {
     bytes.len() >= 12 && &bytes[..8] == b"1.797693" && bytes.iter().any(|&b| b == b'e' || b == b'E')
 }
 
-/// Returns `true` when an inbound IBKR TWS v228 frame is strictly transient market data
-/// (`MarketDepth`, `TickPrice`, `TickSize`, `TickString`, `TickGeneric`, `TickSnapshotEnd`)
-/// eligible for rolling retention, keeping account summaries, positions, executions, commissions,
-/// contract declarations, open/completed orders, clocks, errors, and all outbound requests
-/// strictly permanent.
-pub fn is_rolling_v228_frame(payload: &[u8]) -> bool {
-    if payload.len() < 4 {
-        return false;
-    }
-    let wire_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    matches!(
-        wire_id,
-        MSG_TICK_PRICE
-            | MSG_TICK_SIZE
-            | MSG_MARKET_DEPTH
-            | MSG_MARKET_DEPTH_L2
-            | MSG_TICK_GENERIC
-            | MSG_TICK_STRING
-            | MSG_TICK_SNAPSHOT_END
-    )
-}
-
 #[derive(Clone)]
 struct DepthSubState {
     listing_code: String,

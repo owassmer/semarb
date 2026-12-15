@@ -38,10 +38,14 @@
       "rest/positions": "custody",
       "rest/rfqs": "market",
       "rest/incentives": "catalog",
-      "rest/incentive_earnings": "custody",
-      "ws/markets": "market"
+      "rest/incentive_earnings": "custody"
     },
     "envelopes": {
+      "ws/markets": [
+        {"place": "market", "json": {"tag": "marketData.state", "values": ["MARKET_STATE_OPEN", "INSTRUMENT_STATE_OPEN"]}},
+        {"place": ["market", "catalog"], "json": {"tag": "marketData.state", "values": ["MARKET_STATE_PREOPEN", "MARKET_STATE_SUSPENDED", "MARKET_STATE_HALTED", "MARKET_STATE_EXPIRED", "MARKET_STATE_TERMINATED", "MARKET_STATE_MATCH_AND_CLOSE_AUCTION", "INSTRUMENT_STATE_SUSPENDED", "INSTRUMENT_STATE_HALTED", "INSTRUMENT_STATE_CLOSED", "INSTRUMENT_STATE_PENDING", "INSTRUMENT_STATE_PREOPEN", "INSTRUMENT_STATE_MATCH_AND_CLOSE_AUCTION", "INSTRUMENT_STATE_EXPIRED", "INSTRUMENT_STATE_TERMINATED"]}},
+        {"place": "market", "bodies": ["trade"]}
+      ],
       "ws/private": [
         {"place": "custody", "bodies": ["accountBalancesSnapshot", "accountBalancesUpdate", "orderSubscriptionSnapshot", "orderSubscriptionUpdate", "positionSubscription"]},
         {"place": "market", "bodies": ["rfqEvent"]},

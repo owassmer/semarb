@@ -24,7 +24,6 @@
   "planes": {
     "frames": {
       "ws/market": "market",
-      "ws/advanced": "market",
       "rest/accounts": "custody",
       "rest/products": "catalog",
       "rest/product": "catalog",
@@ -41,6 +40,13 @@
       "rest/cfm_margin_window": "custody",
       "rest/cfm_sweeps": "custody",
       "ws/user": "custody"
+    },
+    "envelopes": {
+      "ws/advanced": [
+        {"place": "market", "json": {"tag": "channel", "values": ["l2_data", "ticker", "market_trades", "heartbeats"]}},
+        {"place": ["market", "catalog"], "json": {"tag": "channel", "values": ["status"]}},
+        {"place": ["custody", "market", "catalog"], "json": {"tag": "channel", "values": ["subscriptions", "error"]}}
+      ]
     }
   },
   "public": {

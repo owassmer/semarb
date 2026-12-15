@@ -148,7 +148,7 @@ pub(crate) struct Planes {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Placed {
     pub(crate) place: Place,
-    /// A JSON object whose member `tag` holds one of `values`.
+    /// A JSON object whose member at `tag` holds one of `values`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) json: Option<Tagged>,
     /// An SBE message of one schema version whose template is one of `templates`.
@@ -162,7 +162,8 @@ pub(crate) struct Placed {
     pub(crate) bodies: Option<BTreeSet<String>>,
 }
 
-/// A JSON object by the value of one of its members.
+/// A JSON object by the value of one of its members: a member of the object, or one within a
+/// member, its names joined by `.` (PMUS's `marketData.state`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Tagged {
@@ -359,9 +360,13 @@ fn is(envelope: &Placed, scanned: &Result<Doc<'_>, Refusal>, payload: &[u8]) -> 
         let Ok(doc) = scanned else {
             return false;
         };
-        let Some(value) = doc.root().member(&tagged.tag) else {
-            return false;
-        };
+        let mut value = doc.root();
+        for name in tagged.tag.split('.') {
+            let Some(member) = value.member(name) else {
+                return false;
+            };
+            value = member;
+        }
         return value
             .text()
             .is_some_and(|text| tagged.values.contains(text.as_ref()));

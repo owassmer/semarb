@@ -478,12 +478,11 @@ fn append_arrived(
         Record::Frame {
             origin,
             channel,
-            account,
             direction: Direction::In,
             kind,
             payload,
             ..
-        } if codec::frame_is_rolling_market_data(sink.codecs(), origin, channel, account, *kind, payload) => {
+        } if codec::frame_is_rolling_market_data(sink.codecs(), origin, channel, *kind, payload) => {
             StorageClass::Rolling
         }
         Record::Began { .. }
@@ -2142,14 +2141,7 @@ fn process_ws_payload(
     // serial `tape-writer` thread never blocks compressing `30k+/s` bursts on JSON parsing, while
     // deferring governing URL / lifecycle symbol scans until strictly AFTER `sink.enqueue`!
     let is_rolling = !first_frame
-        && codec::frame_is_rolling_market_data(
-            sink.codecs(),
-            origin,
-            &spec.channel,
-            account,
-            frame_kind,
-            &payload,
-        );
+        && codec::frame_is_rolling_market_data(sink.codecs(), origin, &spec.channel, frame_kind, &payload);
     let post_enqueue_scan = if !is_rolling && frame_kind == 1 {
         Some(payload.clone())
     } else {
