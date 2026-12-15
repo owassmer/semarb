@@ -949,20 +949,21 @@ impl Store {
                 format!("step {cut} is before the store's end {}", self.next),
             ));
         }
-        let mut ledger_ops = Vec::new();
-        let mut places = Vec::new();
+        // Move each owned op into its stream. Cloning the step after partitioning
+        // would copy all declarations, parameters and legs a second time.
+        let mut step = published.step.clone();
+        let ops = std::mem::take(&mut step.transition.ops);
+        let mut places = Vec::with_capacity(ops.len());
         let mut market_ops = Vec::new();
-        for (place, op) in published.step.transition.ops.iter().enumerate() {
+        for (place, op) in ops.into_iter().enumerate() {
             let place = u32::try_from(place).map_err(|_| invalid("a receipt with more than u32 ops".into()))?;
             if op.is_market() {
-                market_ops.push((place, op.clone()));
+                market_ops.push((place, op));
             } else {
-                ledger_ops.push(op.clone());
+                step.transition.ops.push(op);
                 places.push(place);
             }
         }
-        let mut step = published.step.clone();
-        step.transition.ops = ledger_ops;
         let entry = Entry {
             count,
             step,
