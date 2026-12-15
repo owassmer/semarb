@@ -212,7 +212,8 @@ impl Compiler {
                 return Err("competing, absent-body or superseded settlement source".into());
             }
             let prior = self.prior.as_ref().ok_or("absent settlement source")?;
-            prior.check(c, view.last_stamp().ok_or("missing cut clock")?.wall_ns)?;
+            let at_ns = view.last_stamp().ok_or("missing cut clock")?.wall_ns;
+            prior.check(c, at_ns, || retry(&c.version))?;
             editions.push((None, Provenance::Archived(prior.pin().clone())));
         }
         {
@@ -236,7 +237,8 @@ impl Compiler {
                 self.prior
                     .as_ref()
                     .ok_or("no historical witness")?
-                    .document(c, view.last_stamp().ok_or("missing cut clock")?.wall_ns)?
+                    .document(c, view.last_stamp().ok_or("missing cut clock")?.wall_ns)
+                    .inspect_err(|_| retry(&c.version))?
             };
             let layer = SourceText::read(&doc).map_err(|e| e.to_string())?;
             proofs.push(Witness {
@@ -267,7 +269,9 @@ impl Compiler {
         self.compile_tracking(view, listing, &mut |_| {})
     }
 
-    /// A retained body can become readable again without a change of edition.
+    /// Report the edition whose body could become readable without a new declaration.
+    /// This includes a pinned archive member before the recording boundary. A rival
+    /// publication or an uncited edition requires a change in governing evidence.
     pub fn compile_tracking(
         &mut self,
         view: &View,

@@ -83,6 +83,45 @@ fn offline_pinned_possession_is_neither_a_delivery_nor_an_override() -> Result<(
         .witnesses
         .iter()
         .all(|w| matches!(&w.provenance,Provenance::Archived(pin) if pin==prior.pin())));
+    let mut retry = Vec::new();
+    // The wall clock is monotone inside one view. Reuse the warm compiler on
+    // the earlier snapshot to check the boundary even after a successful read.
+    let boundary = view.last_stamp().ok_or("missing clock")?.wall_ns + 1;
+    let mut clocked = Compiler::historical(Arc::new(Prior::open(&dir, boundary)?));
+    let mut at_start = view.clone();
+    let seq = at_start.cut_u64();
+    at_start.view.advance(seq, Stamp { wall_ns: boundary, monotonic_ns: seq });
+    let current = at_start.listing(&listing.agreement).ok_or("missing strike")?;
+    let warm = clocked.compile_tracking(&at_start, &current, &mut |v| retry.push(v.clone()))?;
+    assert!(retry.is_empty());
+    assert!(clocked.compile_tracking(&view, &listing, &mut |v| retry.push(v.clone())).is_err());
+    assert!(retry.as_slice() == [c.version.clone()]);
+    retry.clear();
+    let again = clocked.compile_tracking(&at_start, &current, &mut |v| retry.push(v.clone()))?;
+    assert!(Arc::ptr_eq(&warm.witnesses, &again.witnesses));
+    assert!(retry.is_empty());
+
+    // Keep the real pin and manifest intact while withholding only the archived bodies.
+    let isolated = std::env::temp_dir().join(format!("semarb-prior-{}", std::process::id()));
+    std::fs::create_dir(&isolated).unwrap();
+    for name in ["pin.json", "manifest.json"] {
+        std::fs::copy(dir.join(name), isolated.join(name)).unwrap();
+    }
+    let mut restoring = Compiler::historical(Arc::new(Prior::open(&isolated, before)?));
+    assert!(restoring.compile_tracking(&view, &listing, &mut |v| retry.push(v.clone())).is_err());
+    assert!(retry.as_slice() == [c.version.clone()]);
+    retry.clear();
+    let manifest: Value = serde_json::from_slice(&std::fs::read(isolated.join("manifest.json")).unwrap()).unwrap();
+    for item in manifest["documents"].as_array().unwrap() {
+        let name = item["file"].as_str().unwrap();
+        if law.witnesses.iter().any(|w| w.version.digest.lower_hex() == item["sha256"].as_str().unwrap().as_bytes()) {
+            std::fs::copy(dir.join(name), isolated.join(name)).unwrap();
+        }
+    }
+    let restored = restoring.compile_tracking(&view, &listing, &mut |v| retry.push(v.clone()))?;
+    assert!(retry.is_empty());
+    assert!(restored.law == law.law && restored.passages() == law.passages());
+    std::fs::remove_dir_all(isolated).unwrap();
     assert!(view.term_publication(&c).is_none());
     assert!(Compiler::default().compile(&view, &listing).is_err());
     let replace = |v: &mut view::Folded, raw: Vec<u8>| {
@@ -100,8 +139,9 @@ fn offline_pinned_possession_is_neither_a_delivery_nor_an_override() -> Result<(
     let mut rival = view.clone();
     replace(&mut rival, b"a different version".to_vec());
     assert!(compiler
-        .compile(&rival, &rival.listing(&listing.agreement).unwrap())
+        .compile_tracking(&rival, &rival.listing(&listing.agreement).unwrap(), &mut |v| retry.push(v.clone()))
         .is_err());
+    assert!(retry.is_empty());
     let mut worker = compiler.fork();
     let archived = view.clone();
     let seq = view.cut_u64();
