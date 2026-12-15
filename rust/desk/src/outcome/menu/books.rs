@@ -253,6 +253,7 @@ pub struct MenuState {
 /// overlays were drained or the custody cut did not advance.
 #[derive(Default)]
 pub struct MenuDelta {
+    issued: Option<view::Stamp>,
     pub parent: Option<u64>,
     pub cut: u64,
     pub revision: u64,
@@ -264,6 +265,11 @@ pub struct MenuDelta {
 }
 
 impl MenuDelta {
+    /// The publisher checked every menu against this cut and both clocks.
+    pub fn valid_at(&self, issued: view::Stamp) -> bool {
+        self.issued == Some(issued)
+    }
+
     /// Current coordinates of revised claims. Removed claims have no coordinates.
     pub fn positions(&self, claim: &Name) -> &[(usize, usize)] {
         match self.positions.get(claim) {
@@ -431,7 +437,8 @@ impl MenuState {
         &self.delta
     }
 
-    pub(super) fn publish(&mut self, menus: &[super::Menu]) -> Result<(), String> {
+    pub(super) fn publish(&mut self, menus: &[super::Menu], issued: view::Stamp) -> Result<(), String> {
+        let now = view::terms::utc_from_wall_ns(issued.wall_ns);
         let revision = self
             .delta
             .revision
@@ -449,6 +456,10 @@ impl MenuState {
         };
         let mut positions = BTreeMap::<Name, Vec<(usize, usize)>>::new();
         for (scope, menu) in menus.iter().enumerate() {
+            if menu.cut != self.cut || menu.at != issued || menu.now != now {
+                self.lost_parent = true;
+                return Err("menu publication has inconsistent cut or clock".into());
+            }
             let domain = &menu.domain;
             let Some(first) = domain.claims.first() else {
                 continue;
@@ -480,6 +491,7 @@ impl MenuState {
         }
         self.prior = next;
         self.delta = MenuDelta {
+            issued: Some(issued),
             parent: (self.delta.revision != 0 && !self.lost_parent).then_some(self.delta.cut),
             changed_series: std::mem::take(&mut self.pending_series),
             changed_listings: std::mem::take(&mut self.pending_listings),
