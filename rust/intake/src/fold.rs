@@ -930,13 +930,15 @@ fn source_header(read: &Event) -> Event {
 
 /// Apply one op of a transition as the fold that recorded it did, reading from `store` the
 /// body of a source the transition carries as a header.
+/// Return the hydrated event for the outcome consumer. Ordinary ops return
+/// only the empty pointer, so advancing a replica never copies a market event.
 pub(crate) fn apply_recorded(
     folded: &mut Folded,
     cut: u64,
     stamp: Stamp,
     op: &Op,
     store: Option<&BlobStore>,
-) -> Result<(), String> {
+) -> Result<Option<Box<Event>>, String> {
     if let Op::Apply {
         event,
         sequenced,
@@ -952,19 +954,19 @@ pub(crate) fn apply_recorded(
                 ..
             }
         ) {
-            let mut whole = event.clone();
+            let mut whole = Box::new(event.clone());
             hydrate_source(&mut whole, store)?;
             folded.apply_delivery(cut, stamp, &whole, *sequenced, *sending_wall_ns);
-            return Ok(());
+            return Ok(Some(whole));
         }
     }
     folded.apply_op(cut, stamp, op);
-    Ok(())
+    Ok(None)
 }
 
 /// Compact headers promise a body of a particular length. Keep the observed revision even
 /// when that body cannot be obtained, but never let a storage assertion stand in for its bytes.
-pub(crate) fn hydrate_source(event: &mut Event, store: Option<&BlobStore>) -> Result<(), String> {
+fn hydrate_source(event: &mut Event, store: Option<&BlobStore>) -> Result<(), String> {
     let Event::SourceServed {
         digest,
         body,
