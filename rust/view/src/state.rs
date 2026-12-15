@@ -1591,6 +1591,79 @@ fn push_unique_record(records: &mut Vec<Mag>, rec: Mag) {
     }
 }
 
+/// Records merged in order, each once, as [`View::inherit`] gathers them from an agreement and its
+/// parents: whether a record is held already is decided by a set, where a scan of the list made a
+/// merge quadratic in the records of a listing's series and event. A record is a receipt's cut,
+/// below 2^64 and so always [`Mag::Small`] (a [`Mag::Wide`] is only ever a number at or above
+/// it), and the set holds those; a wide one is checked against the list.
+struct MergedRecords {
+    list: Vec<Mag>,
+    cuts: BTreeSet<u64>,
+}
+
+impl MergedRecords {
+    fn of(list: Vec<Mag>) -> MergedRecords {
+        let cuts = list
+            .iter()
+            .filter_map(|record| match record {
+                Mag::Small { value } => Some(*value),
+                Mag::Wide { .. } => None,
+            })
+            .collect();
+        MergedRecords { list, cuts }
+    }
+
+    /// Add `record` after the others unless one equal to it is held.
+    fn push(&mut self, record: &Mag) {
+        let new = match record {
+            Mag::Small { value } => self.cuts.insert(*value),
+            Mag::Wide { .. } => !self.list.iter().any(|held| held == record),
+        };
+        if new {
+            self.list.push(record.clone());
+        }
+    }
+}
+
+/// Params merged in order, as [`View::inherit`] gathers them, with the positions of each
+/// quantity's params indexed: a merge's test looks at the params of the quantity it adds alone,
+/// where a scan of the list made it quadratic in a listing's params.
+struct MergedParams {
+    list: Vec<stored::StoredParam>,
+    at: BTreeMap<stored::Name, Vec<usize>>,
+}
+
+impl MergedParams {
+    fn of(list: Vec<stored::StoredParam>) -> MergedParams {
+        let mut at: BTreeMap<stored::Name, Vec<usize>> = BTreeMap::new();
+        for (position, param) in list.iter().enumerate() {
+            at.entry(param.quantity).or_default().push(position);
+        }
+        MergedParams { list, at }
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, stored::StoredParam> {
+        self.list.iter()
+    }
+
+    /// Whether a param equal to `param` is held: the same quantity and the same value.
+    fn holds(&self, param: &stored::StoredParam) -> bool {
+        self.at
+            .get(&param.quantity)
+            .is_some_and(|positions| positions.iter().any(|position| self.list.get(*position) == Some(param)))
+    }
+
+    /// Whether any param of `quantity` is held.
+    fn holds_quantity(&self, quantity: stored::Name) -> bool {
+        self.at.contains_key(&quantity)
+    }
+
+    fn push(&mut self, param: stored::StoredParam) {
+        self.at.entry(param.quantity).or_default().push(self.list.len());
+        self.list.push(param);
+    }
+}
+
 fn valid_probabilities(probs: &[Q]) -> bool {
     if probs.is_empty() {
         return false;
@@ -3073,22 +3146,24 @@ impl View {
     fn inherit(
         &self,
         native_key: Key,
-        mut params: Vec<stored::StoredParam>,
-        mut records: Vec<Mag>,
+        params: Vec<stored::StoredParam>,
+        records: Vec<Mag>,
     ) -> (Vec<stored::StoredParam>, Vec<Mag>, Vec<ObligationKind>) {
+        let mut params = MergedParams::of(params);
+        let mut records = MergedRecords::of(records);
         let mut obligations: Vec<ObligationKind> = Vec::new();
         let mut queue: VecDeque<stored::Name> = VecDeque::new();
         if let Some(entry) = self.agreements.get(&native_key) {
             for record in &entry.records {
-                push_unique_record(&mut records, record.clone());
+                records.push(record);
             }
             for parameter in &entry.params {
-                if !params.contains(parameter) {
+                if !params.holds(parameter) {
                     params.push(parameter.clone());
                 }
             }
         }
-        for p in &params {
+        for p in params.iter() {
             if let stored::Value::Agreement(agreement) = &p.value {
                 queue.push_back(*agreement);
             }
@@ -3103,28 +3178,32 @@ impl View {
             visited.push(pk.clone());
             if let Some(entry) = self.agreements.get(&pk) {
                 for r in &entry.records {
-                    push_unique_record(&mut records, r.clone());
+                    records.push(r);
                 }
                 for p in &entry.params {
                     if let stored::Value::Agreement(agreement) = &p.value {
                         queue.push_back(*agreement);
                     }
-                    if !params.iter().any(|old| {
-                        old.quantity == p.quantity
-                            && (Some(p.quantity.code) != close_time || old.value == p.value)
-                    }) {
+                    // A parent's term gives way to any nearer one of its quantity, except a close
+                    // time, of which every distinct one is kept.
+                    let held = if Some(p.quantity.code) == close_time {
+                        params.holds(p)
+                    } else {
+                        params.holds_quantity(p.quantity)
+                    };
+                    if !held {
                         params.push(p.clone());
                     }
                 }
             } else if let Some(parent_listing) = self.listings.get(&pk) {
                 for r in &parent_listing.records {
-                    push_unique_record(&mut records, r.clone());
+                    records.push(r);
                 }
                 for p in &parent_listing.params {
                     if let stored::Value::Agreement(agreement) = &p.value {
                         queue.push_back(*agreement);
                     }
-                    if !params.iter().any(|old| old.quantity == p.quantity) {
+                    if !params.holds_quantity(p.quantity) {
                         params.push(p.clone());
                     }
                 }
@@ -3137,7 +3216,7 @@ impl View {
                 }
             }
         }
-        (params, records, obligations)
+        (params.list, records.list, obligations)
     }
 
     /// Every agreement key visited by [`Self::inherit`] starting from `agreement`: the agreement
@@ -3331,6 +3410,12 @@ impl View {
         self.listings
             .get(&scoped_key(agreement.id()))
             .map(|l| self.resolved_listing(l))
+    }
+
+    /// Whether the view holds `agreement` as a listing: [`Self::listing`] is `Some` exactly then,
+    /// but this builds nothing, where a listing resolved for the asking merges its whole lineage.
+    pub fn holds_listing(&self, agreement: &Agreement) -> bool {
+        self.listings.contains_key(&scoped_key(agreement.id()))
     }
 
     /// Canonical public scheduled trading close instant for `agreement` (`term:close time` on the
@@ -9319,6 +9404,184 @@ mod tests {
             ),
             "nonzero charge on $0 maker fill must be refuted"
         );
+    }
+
+    /// [`View::inherit`] as it was before its merges were indexed: every record and param tested
+    /// against the whole list. The oracle the indexed merge must equal, output order included.
+    fn inherit_by_scan(
+        view: &View,
+        native_key: Key,
+        mut params: Vec<stored::StoredParam>,
+        mut records: Vec<Mag>,
+    ) -> (Vec<stored::StoredParam>, Vec<Mag>, Vec<ObligationKind>) {
+        let mut obligations: Vec<ObligationKind> = Vec::new();
+        let mut queue: VecDeque<stored::Name> = VecDeque::new();
+        if let Some(entry) = view.agreements.get(&native_key) {
+            for record in &entry.records {
+                push_unique_record(&mut records, record.clone());
+            }
+            for parameter in &entry.params {
+                if !params.contains(parameter) {
+                    params.push(parameter.clone());
+                }
+            }
+        }
+        for p in &params {
+            if let stored::Value::Agreement(agreement) = &p.value {
+                queue.push_back(*agreement);
+            }
+        }
+        let close_time = view.names.find(b"close time");
+        let mut visited: Vec<Key> = vec![native_key];
+        while let Some(parent) = queue.pop_front() {
+            let pk = view.names.key(parent);
+            if visited.iter().any(|k| k == &pk) {
+                continue;
+            }
+            visited.push(pk.clone());
+            if let Some(entry) = view.agreements.get(&pk) {
+                for r in &entry.records {
+                    push_unique_record(&mut records, r.clone());
+                }
+                for p in &entry.params {
+                    if let stored::Value::Agreement(agreement) = &p.value {
+                        queue.push_back(*agreement);
+                    }
+                    if !params.iter().any(|old| {
+                        old.quantity == p.quantity && (Some(p.quantity.code) != close_time || old.value == p.value)
+                    }) {
+                        params.push(p.clone());
+                    }
+                }
+            } else if let Some(parent_listing) = view.listings.get(&pk) {
+                for r in &parent_listing.records {
+                    push_unique_record(&mut records, r.clone());
+                }
+                for p in &parent_listing.params {
+                    if let stored::Value::Agreement(agreement) = &p.value {
+                        queue.push_back(*agreement);
+                    }
+                    if !params.iter().any(|old| old.quantity == p.quantity) {
+                        params.push(p.clone());
+                    }
+                }
+            } else {
+                let ob = ObligationKind::ParentAgreementMissing {
+                    agreement: Agreement::of(view.names.scoped(parent)),
+                };
+                if !obligations.contains(&ob) {
+                    obligations.push(ob);
+                }
+            }
+        }
+        (params, records, obligations)
+    }
+
+    /// The indexed merge resolves every listing and every agreement exactly as the scanning merge
+    /// did, order included, on a state that takes each of its branches: a series restated with
+    /// changed terms (records to merge), an event below it overriding a term and stating a close
+    /// time of its own (a parent's term gives way, every distinct close time stays), terms
+    /// restated unchanged on the agreement itself (equal params once), a listing whose parent is a
+    /// listing, and a parent the view does not hold (one obligation however often it is named).
+    #[test]
+    fn inherit_indexed_resolves_every_listing_and_agreement_as_the_scan_did() {
+        let mut folded = crate::Folded::default();
+        let term = |code: &str| Quantity::of(Scoped::of(b"term", code.as_bytes()));
+        let flag = |quantity: Quantity, value: bool| Param { quantity, value: ParamValue::Flag { value } };
+        let parent = |code: &str, agreement: &Agreement| Param {
+            quantity: term(code),
+            value: ParamValue::Agreement { agreement: agreement.clone() },
+        };
+        let series = Agreement::of(Scoped::of(b"kalshi series", b"KXHIGHNY"));
+        let event = Agreement::of(Scoped::of(b"kalshi event", b"KXHIGHNY-26DEC01"));
+        let missing = Agreement::of(Scoped::of(b"kalshi event", b"KXHIGHNY-NEVER"));
+        let mut cut = 0;
+        let mut apply = |folded: &mut crate::Folded, event: Event| {
+            cut += 1;
+            folded.apply(cut, stamp(cut), &event);
+        };
+        // The series, restated with a changed term each time: a record each.
+        for round in 0..6u64 {
+            apply(
+                &mut folded,
+                Event::AgreementTerms {
+                    agreement: series.clone(),
+                    params: vec![
+                        flag(term("rule"), false),
+                        flag(term("close time"), round % 2 == 0),
+                        flag(term(&format!("round {round}")), true),
+                    ],
+                },
+            );
+        }
+        // The event: below the series, its own rule and its own close time, stated twice alike.
+        for _ in 0..2 {
+            apply(
+                &mut folded,
+                Event::AgreementTerms {
+                    agreement: event.clone(),
+                    params: vec![parent("series", &series), flag(term("rule"), true), flag(term("close time"), true)],
+                },
+            );
+        }
+        let source = Source::of(Scoped::of(b"kalshi source", b"rb"));
+        let declare = |folded: &mut crate::Folded, apply: &mut dyn FnMut(&mut crate::Folded, Event), code: &str, params: Vec<Param>| {
+            apply(
+                folded,
+                Event::ListingDeclared { listing: mkt(code), constituting_source: source.clone(), params, legs: vec![] },
+            );
+        };
+        // Listings below the event, each restated with a changed term, one also naming a parent
+        // the view does not hold, twice.
+        for (index, code) in ["T70", "T72", "T74", "T76"].iter().enumerate() {
+            for round in 0..3 {
+                let mut params = vec![parent("event", &event), flag(term(&format!("strike {round}")), index % 2 == 0)];
+                if index == 3 {
+                    params.push(parent("other event", &missing));
+                    params.push(parent("again", &missing));
+                }
+                declare(&mut folded, &mut apply, code, params);
+            }
+        }
+        // A listing whose parent is a listing.
+        declare(&mut folded, &mut apply, "T78", vec![parent("market", &mkt("T70")), flag(term("rule"), false)]);
+
+        let view = &folded.view;
+        let mut resolved = 0;
+        for raw in view.listings.values() {
+            let key = view.names.key(raw.agreement);
+            let indexed = view.inherit(key.clone(), raw.params.clone(), raw.records.clone());
+            let scanned = inherit_by_scan(view, key, raw.params.clone(), raw.records.clone());
+            assert!(indexed == scanned, "a listing resolved otherwise than by the scan");
+            resolved += 1;
+        }
+        for key in view.agreements.keys() {
+            let indexed = view.inherit(key.clone(), Vec::new(), Vec::new());
+            let scanned = inherit_by_scan(view, key.clone(), Vec::new(), Vec::new());
+            assert!(indexed == scanned, "an agreement resolved otherwise than by the scan");
+            resolved += 1;
+        }
+        assert_eq!(resolved, 7, "the listings and agreements resolved");
+
+        // The state takes every branch, so the equality above is not vacuous.
+        let below_event = view.listing(&mkt("T70")).expect("a listing below the event");
+        let rule = term("rule");
+        let close = term("close time");
+        let rules: Vec<&Param> = below_event.params.iter().filter(|p| p.quantity == rule).collect();
+        assert_eq!(rules.len(), 1, "the series' rule gives way to the event's");
+        assert!(rules[0].value == ParamValue::Flag { value: true }, "the event's rule is the nearer");
+        let closes = below_event.params.iter().filter(|p| p.quantity == close).count();
+        assert_eq!(closes, 2, "the event's close time and the series' other one are both kept");
+        assert!(below_event.records.len() > 9, "the series' and event's records are merged: {}", below_event.records.len());
+        let orphan = view.listing(&mkt("T76")).expect("a listing naming a parent the view lacks");
+        let missing_parent = ObligationKind::ParentAgreementMissing { agreement: missing.clone() };
+        assert_eq!(orphan.obligations.iter().filter(|ob| **ob == missing_parent).count(), 1, "one obligation for the missing parent");
+        let below_listing = view.listing(&mkt("T78")).expect("a listing below a listing");
+        assert!(
+            below_listing.params.iter().any(|p| p.quantity == term("strike 0")),
+            "a listing's parent listing's terms are inherited"
+        );
+        assert!(view.holds_listing(&mkt("T78")) && !view.holds_listing(&event), "holds_listing is listing() being Some");
     }
 }
 
