@@ -731,6 +731,7 @@ fn prepare_at(
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let issued_at = issued.monotonic_ns;
+    let observation_digest = evidence.obs.digest();
     let mut times = InputTimes::from_clocks(Arc::clone(&books.clocks));
     let refresh = match &reaction {
         Some((_, elapsed)) => *elapsed,
@@ -949,7 +950,10 @@ fn prepare_at(
                 }
                 record["authorizations"] = Value::Array(authorizations);
                 if !sleeve_orders.is_empty() {
-                    record["order_attribution"] = json!(sleeve_orders);
+                    let attribution = forecast_orders(
+                        sleeve_orders, &requests, active, &record, observation_digest, issued,
+                    )?;
+                    record["order_attribution"] = json!(attribution);
                 }
                 record["system_one"] = system_one;
                 if decision.timed_out {
@@ -1340,6 +1344,105 @@ fn requests_with_sleeves(
         });
     }
     Ok((out, sleeve_orders))
+}
+
+/// The selected branch record already contains the certified comparison
+/// after resizing. Only the active prefix uses the active portfolio result.
+fn forecast_orders(
+    legs: Vec<SleeveOrderRecord>,
+    requests: &[OrderRequest],
+    active: usize,
+    record: &Value,
+    digest: [u8; 32],
+    issued: view::Stamp,
+) -> Result<Vec<desk::outcome::sleeve::AttributedOrder>, String> {
+    use desk::outcome::sleeve::{AttributedOrder, ForecastAttribution};
+    // A cold replay may have skipped arbitrary earlier forecast calls.
+    // Bind this revision to the published inputs instead of a local counter.
+    let cut = record["cut"].as_u64().ok_or("missing decision cut")?;
+    let revision = hex(&Sha256::new()
+        .chain_update(digest)
+        .chain_update(cut.to_le_bytes())
+        .chain_update(record["chain"].as_str().ok_or("missing chain")?)
+        .chain_update(record["menu"].as_str().ok_or("missing menu")?)
+        .chain_update(issued.wall_ns.to_le_bytes())
+        .chain_update(issued.monotonic_ns.to_le_bytes())
+        .finalize());
+    let mut by_client = BTreeMap::new();
+    let mut comparisons = BTreeMap::new();
+    let (current, mut pending) = requests
+        .split_at_checked(active)
+        .ok_or("active order count")?;
+    let mut bind =
+        |branch: Option<usize>, orders: &[OrderRequest], priced: &Value| -> Result<(), String> {
+            let label = match branch {
+                Some(index) => index.to_string(),
+                None => "active".into(),
+            };
+            let forecast = ForecastAttribution {
+                cut,
+                digest: hex(&digest),
+                revision: revision.clone(),
+                comparison_id: format!("{revision}/{label}"),
+                issued_monotonic_ns: issued.monotonic_ns,
+                valid_until_ns: orders.iter().map(|order| order.deadline_monotonic_ns).min(),
+                branch,
+                same_law_log_growth_lower: priced["same_law_lower"].as_str().map(str::to_owned),
+                modeled_discounted_net_lower_usd: priced["economics"]
+                    ["modeled_discounted_net_lower_usd"]
+                    .as_str()
+                    .map(str::to_owned),
+            };
+            for order in orders {
+                if by_client
+                    .insert(order.client_order_id.clone(), branch)
+                    .is_some()
+                {
+                    return Err("order belongs to multiple portfolio comparisons".into());
+                }
+            }
+            comparisons.insert(branch, forecast);
+            Ok(())
+        };
+    if active > 0 {
+        bind(None, current, record)?;
+    }
+    for (index, branch) in record["branches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let Some(ids) = branch["orders"].as_array() else {
+            continue;
+        };
+        let (orders, rest) = pending
+            .split_at_checked(ids.len())
+            .ok_or("branch order count")?;
+        if !orders
+            .iter()
+            .zip(ids)
+            .all(|(order, id)| id.as_str() == Some(&order.client_order_id))
+        {
+            return Err("orders differ from selected branch".into());
+        }
+        bind(Some(index), orders, branch)?;
+        pending = rest;
+    }
+    if !pending.is_empty() {
+        return Err("missing selected branch comparison".into());
+    }
+    legs.into_iter()
+        .map(|leg| {
+            let index = by_client
+                .get(&leg.client_order_id)
+                .ok_or("leg outside selected portfolio")?;
+            Ok(AttributedOrder {
+                leg,
+                forecast: Some(comparisons[index].clone()),
+            })
+        })
+        .collect()
 }
 
 /// Lower estimates under the same family used to certify this decision.
@@ -4379,6 +4482,16 @@ mod tests {
         assert!(armed.requests[0].guards == contingent[0].guards);
         assert_eq!(armed.requests[0].deadline_monotonic_ns, contingent[0].valid_until_ns);
         assert_eq!(armed.branches[1]["refusal"], "shared exposure or depth");
+        let record = json!({"cut": 1, "menu": "menu", "chain": "chain",
+            "same_law_lower": "displaced", "branches": armed.branches});
+        let issued = view::Stamp { wall_ns: 1, monotonic_ns: 1 };
+        let attributed = forecast_orders(armed.sleeve_orders.clone(), &armed.requests, armed.active, &record, [0; 32], issued).unwrap();
+        let forecast = attributed[0].forecast.as_ref().unwrap();
+        assert_eq!(forecast.branch, Some(0));
+        assert_eq!(forecast.valid_until_ns, Some(armed.requests[0].deadline_monotonic_ns));
+        assert_eq!(forecast.same_law_log_growth_lower.as_deref(), armed.branches[0]["same_law_lower"].as_str());
+        assert_eq!(forecast.modeled_discounted_net_lower_usd.as_deref(), armed.branches[0]["economics"]["modeled_discounted_net_lower_usd"].as_str());
+        assert!(forecast.modeled_discounted_net_lower_usd.is_some());
         // Same funding and rank. Reuse admission but bind new guard evidence.
         let renewed = [branch(q(57, 100)), branch(q(58, 100))];
         let fresh = price(vec![], false, &times, &scoped, &prior, &renewed);

@@ -120,7 +120,8 @@ impl SleeveOrderRecord {
 pub struct ForecastAttribution {
     pub cut: u64,
     pub digest: String,
-    pub revision: u64,
+    pub revision: String,
+    pub comparison_id: String,
     pub issued_monotonic_ns: u64,
     pub valid_until_ns: Option<u64>,
     pub branch: Option<usize>,
@@ -593,10 +594,15 @@ impl SleeveLedger {
         view.release_changes_from(first).map(|release| {
             let (origin, account, asset) = release.pool();
             let recovered = self.release_wall_ns.get(&release.at).copied();
+            let mut comparisons = BTreeMap::new();
             let clients = release.clients.iter().map(|key| {
                 let sent = view.submission_cut(key);
                 let commitment = self.commitments.get(key)
                     .filter(|c| Some(c.cut) == sent && !view.held_order(key));
+                let forecast = commitment.and_then(|c| c.forecast.as_ref());
+                if let Some(f) = forecast {
+                    comparisons.insert(&f.comparison_id, f);
+                }
                 let started = commitment.map(|c| c.wall_ns);
                 let duration = recovered.zip(started)
                     .filter(|_| release.retracted_at.is_none())
@@ -607,7 +613,7 @@ impl SleeveLedger {
                     "commitment_cut": sent,
                     "commitment_wall_ns": started,
                     "tau_wall_ns": duration,
-                    "forecast": commitment.and_then(|c| c.forecast.as_ref()),
+                    "forecast_comparison": forecast.map(|f| &f.comparison_id),
                     "sleeves": commitment.map(|c| c.sleeves.iter().map(|s| s.name()).collect::<Vec<_>>()),
                 })
             }).collect::<Vec<_>>();
@@ -617,6 +623,7 @@ impl SleeveLedger {
                     .map(|b| format!("{b:02x}")).collect::<String>(),
                 "asset": asset,
                 "listing": release.listing(), "clients": clients,
+                "forecast_comparisons": comparisons,
                 "release_cut": release.at, "release_wall_ns": recovered,
                 "inventory_cut": release.inventory, "available_cut": release.available,
                 "retracted_at": release.retracted_at,
@@ -1172,7 +1179,7 @@ mod tests {
         opening.extend(statement());
         apply(&mut ledger, &mut folded, make_step(0, opening));
         let attribution = ForecastAttribution {
-            cut: 0, digest: "recorded-control".into(), revision: 1,
+            cut: 0, digest: "recorded-control".into(), revision: "v".into(), comparison_id: "v/0".into(),
             issued_monotonic_ns: 1, valid_until_ns: Some(2_000_000_000),
             branch: Some(0), same_law_log_growth_lower: Some("1/100".into()),
             modeled_discounted_net_lower_usd: None,
@@ -1207,7 +1214,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["clients"][0]["tau_wall_ns"], 3_000_000_000_u64);
         assert_eq!(rows[0]["clients"][0]["sleeves"][0], "mve_rfq");
-        assert_eq!(rows[0]["clients"][0]["forecast"], serde_json::json!(attribution));
+        assert_eq!(rows[0]["forecast_comparisons"]["v/0"], serde_json::json!(attribution));
         assert_eq!(rows[0]["net_native"], intake::order_wire::format_ratio(&Q::zero()));
         folded.view.record_decision_receipt(5, 5);
         assert!(ledger.realized_cash(&folded.view).is_empty());
@@ -1216,7 +1223,7 @@ mod tests {
         assert_eq!(corrected[0]["retracted_at"], 5);
         assert!(corrected[0]["net_native"].is_null());
         assert!(corrected[0]["clients"][0]["tau_wall_ns"].is_null());
-        assert_eq!(corrected[0]["clients"][0]["forecast"], serde_json::json!(attribution));
+        assert_eq!(corrected[0]["forecast_comparisons"]["v/0"], serde_json::json!(attribution));
     }
 
     #[test]
