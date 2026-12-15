@@ -43,6 +43,7 @@
     "rest/account_limits": "kalshi.account_limits",
     "rest/order_groups": "kalshi.order_groups",
     "rest/markets": "kalshi.markets_or_events",
+    "rest/account_markets": "kalshi.markets_or_events",
     "rest/historical_markets": "kalshi.markets_or_events",
     "rest/historical_markets_archive": "kalshi.markets_or_events",
     "rest/events": "kalshi.markets_or_events",
@@ -96,6 +97,7 @@
       "rest/account_limits": "custody",
       "rest/order_groups": "custody",
       "rest/markets": "catalog",
+      "rest/account_markets": "catalog",
       "rest/historical_markets": "catalog",
       "rest/historical_markets_archive": "catalog",
       "rest/events": "catalog",
@@ -134,6 +136,7 @@
       "rest/events_open",
       "rest/events_settled",
       "rest/events_unopened",
+      "rest/account_markets",
       "rest/historical_markets",
       "rest/historical_markets_archive",
       "rest/incentive_schedules",
@@ -2092,6 +2095,29 @@
             "phase_offset": 0
           },
           {
+            "channel": "rest/account_markets",
+            "path": "/trade-api/v2/markets",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "key_query": {
+              "parameter": "tickers",
+              "batch_size": 50,
+              "inputs": [
+                { "channel": "rest/positions", "array": "market_positions", "fields": ["ticker", "market_ticker"] },
+                { "channel": "rest/orders", "array": "orders", "fields": ["ticker", "market_ticker"] },
+                { "channel": "rest/orders_open", "array": "orders", "fields": ["ticker", "market_ticker"] },
+                { "channel": "rest/fills", "array": "fills", "fields": ["market_ticker", "ticker"] },
+                { "channel": "rest/settlements", "array": "settlements", "fields": ["ticker", "market_ticker"] }
+              ]
+            },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_complete": false },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          },
+          {
             "channel": "rest/historical_markets",
             "path": "/trade-api/v2/historical/markets",
             "host_kind": "primary",
@@ -2103,6 +2129,7 @@
               "batch_size": 50,
               "inputs": [
                 { "channel": "rest/historical_fills", "array": "fills", "fields": ["market_ticker", "ticker"] },
+                { "channel": "rest/historical_orders", "array": "orders", "fields": ["ticker", "market_ticker"] },
                 { "channel": "rest/historical_positions", "array": "market_positions", "fields": ["ticker", "market_ticker"] }
               ]
             },

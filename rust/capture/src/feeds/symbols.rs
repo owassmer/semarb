@@ -99,6 +99,9 @@ pub struct SymbolBus {
     projections: BTreeMap<usize, Arc<SymbolBus>>,
     catalog: RwLock<Catalog>,
     lookups: BTreeMap<String, view::terms::LifecycleQuery>,
+    linked: Vec<view::RestEndpointSpec>,
+    pages: Mutex<super::PageKeys>,
+    page_ready: std::sync::Condvar,
     nominations: Mutex<BTreeMap<String, LifecycleTarget>>,
     nominated: std::sync::Condvar,
     // REST walks compare only with their own source. Never hold the catalog
@@ -130,8 +133,38 @@ impl SymbolBus {
         Self {
             projections,
             lookups,
+            linked: manifest.rest_endpoints.iter().filter(|ep| super::linked(ep)).cloned().collect(),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn linked_endpoints(&self) -> &[view::RestEndpointSpec] {
+        &self.linked
+    }
+
+    /// A parent page can arrive on any REST lane. Extract its keys outside
+    /// the lock and union them with requests received during the last fetch.
+    pub(super) fn observe_page(&self, channel: &str, page: &serde_json::Value, cycle: u64) {
+        let mut batch = super::PageKeys::default();
+        batch.observe(&self.linked, channel, page, cycle);
+        if batch.0.is_empty() {
+            return;
+        }
+        let mut pending = self.pages.lock().expect("linked requests");
+        for (index, mut keys) in batch.0 {
+            pending.0.entry(index).or_default().append(&mut keys);
+        }
+        self.page_ready.notify_one();
+    }
+
+    pub(super) fn take_pages(&self, stop: &crate::StopSignal) -> super::PageKeys {
+        let mut pending = self.pages.lock().expect("linked requests");
+        while pending.0.is_empty() && !stop.is_stopped() {
+            (pending, _) = self.page_ready
+                .wait_timeout(pending, crate::StopSignal::POLL_INTERVAL)
+                .expect("linked request wait");
+        }
+        std::mem::take(&mut *pending)
     }
 
     pub(crate) fn for_stream(self: &Arc<Self>, index: usize) -> Arc<Self> {
@@ -251,7 +284,7 @@ impl SymbolBus {
             };
             (queue, _) = self
                 .nominated
-                .wait_timeout(queue, left.min(std::time::Duration::from_millis(50)))
+                .wait_timeout(queue, left.min(crate::StopSignal::POLL_INTERVAL))
                 .expect("lifecycle wait");
         }
     }

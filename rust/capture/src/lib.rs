@@ -94,6 +94,9 @@ impl Drop for WakeGuard {
 }
 
 impl StopSignal {
+    // classified(estimated_band): bound shutdown latency on waits outside registered sockets.
+    const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
     pub fn new() -> Self {
         Self {
             inner: Arc::new(StopInner {
@@ -192,7 +195,7 @@ impl StopSignal {
                 break;
             }
             let step = match deadline.checked_duration_since(now) {
-                Some(rem) => rem.min(Duration::from_millis(50)),
+                Some(rem) => rem.min(Self::POLL_INTERVAL),
                 None => break,
             };
             thread::sleep(step);
@@ -1027,12 +1030,13 @@ fn run_with(
 
     // Plan every enabled origin declaratively from its loaded `FeedManifestSpec` (ZERO venue-named
     // spawn blocks!) so `runtime/streams` is recorded durably BEFORE any worker connects.
-    for (origin, manifest) in manifests {
+    for (origin, mut manifest) in manifests {
         if !enabled(&origin, manifest.brokerage_session.is_some()) {
             continue;
         }
-        let symbol_bus = Arc::new(feeds::SymbolBus::for_manifest(&manifest));
         let has_creds = config.credentials.get(&origin).is_some();
+        manifest.rest_endpoints.retain(|ep| has_creds || !ep.auth_only);
+        let symbol_bus = Arc::new(feeds::SymbolBus::for_manifest(&manifest));
 
         // 1. Plan declared WebSocket streams (fixed or dynamically capacity-scaled pools).
         for (ws_idx, ws_spec) in manifest.ws_streams.iter().enumerate() {
@@ -1127,7 +1131,7 @@ fn run_with(
         let mut live_eps = Vec::new();
         let mut backfill_eps = Vec::new();
         for ep in &manifest.rest_endpoints {
-            if ep.auth_only && !has_creds {
+            if feeds::linked(ep) {
                 continue;
             }
             if let Some(i)=cycle.and_then(|v|v.iter().position(|ch|ch==&ep.channel)) {
@@ -1145,7 +1149,13 @@ fn run_with(
         }
         keeper_eps.sort_by_key(|(i,_)|*i);
         let ordered=keeper_eps.into_iter().map(|(_,ep)|ep).collect();
-        for (lane_name, lane_eps) in [("live", live_eps), ("backfill", backfill_eps), ("keeper", ordered), ("lifecycle", lifecycle_eps)] {
+        for (lane_name, lane_eps) in [
+            ("live", live_eps),
+            ("backfill", backfill_eps),
+            ("keeper", ordered),
+            ("lifecycle", lifecycle_eps),
+            ("linked", symbol_bus.linked_endpoints().to_vec()),
+        ] {
             if lane_eps.is_empty() {
                 continue;
             }

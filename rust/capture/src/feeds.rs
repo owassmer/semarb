@@ -778,15 +778,22 @@ fn enqueue_governing_from_frame(
 // Engine 1: Generic Declarative REST Manifest Poller (Persistent Keep-Alive, ZERO venue names!)
 // ================================================================================================
 
-/// Linked lookups use only keys observed in the current cycle. The poller
+pub(crate) fn linked(endpoint: &view::RestEndpointSpec) -> bool {
+    endpoint.key_query.as_ref().is_some_and(|query| !query.inputs.is_empty())
+}
+
+/// Linked lookups drain the keys nominated since the previous drain. The poller
 /// refreshes them on the next parent walk, including after a failed request,
 /// a partial response or a correction to an already archived result.
 #[derive(Default)]
 struct PageKeys(BTreeMap<usize, BTreeSet<String>>);
 
 impl PageKeys {
-    fn observe(&mut self, endpoints: &[view::RestEndpointSpec], channel: &str, page: &Value) {
+    fn observe(&mut self, endpoints: &[view::RestEndpointSpec], channel: &str, page: &Value, cycle: u64) {
         for (index, endpoint) in endpoints.iter().enumerate() {
+            if cycle % u64::from(endpoint.every_n_cycles.max(1)) != u64::from(endpoint.phase_offset) {
+                continue;
+            }
             let Some(query) = &endpoint.key_query else { continue };
             for input in query.inputs.iter().filter(|input| input.channel == channel) {
                 let Some(rows) = page.get(&input.array).and_then(Value::as_array) else {
@@ -936,6 +943,7 @@ pub(crate) fn run_rest_manifest_poller(
         }
     }
     let mut walked_whole: Vec<bool> = vec![false; manifest.rest_endpoints.len()];
+    let linked_lane = manifest.rest_endpoints.iter().all(linked);
     let mut live_keys = LifecycleKeys::default();
     let listens = manifest.rest_endpoints.iter().any(|ep| {
         ep.key_query.as_ref().is_some_and(|q| q.lifecycle.is_some())
@@ -947,7 +955,13 @@ pub(crate) fn run_rest_manifest_poller(
     while !stop.is_stopped() {
         // A roster belongs to this cycle only; no page can nominate
         // wallets before the complete parent list has closed.
-        let mut page_keys = PageKeys::default();
+        // The parent lane determines cadence. Only this consumer waits for
+        // network replies, so a market lookup cannot stall cash or order polls.
+        let mut page_keys = if linked_lane {
+            symbol_bus.take_pages(&stop)
+        } else {
+            PageKeys::default()
+        };
         let mut roster:Option<(String,intake::wallets::Roster)>=None;
         for (ep_idx, ep) in manifest.rest_endpoints.iter().enumerate() {
             if stop.is_stopped() {
@@ -960,7 +974,7 @@ pub(crate) fn run_rest_manifest_poller(
             let phase = u64::from(ep.phase_offset);
             let mut walks = symbol_bus.walks(&manifest, ep);
             let force_initial_symbols = walks.iter().any(|walk| walk.bus.is_empty());
-            if !force_initial_symbols && cycle % n != phase % n {
+            if !linked_lane && !force_initial_symbols && cycle % n != phase % n {
                 continue;
             }
 
@@ -1005,7 +1019,7 @@ pub(crate) fn run_rest_manifest_poller(
                         live_keys.delivered(&symbol_bus, &ep.channel, &events);
                     }
                 }
-                page_keys.observe(&manifest.rest_endpoints, &ep.channel, val);
+                symbol_bus.observe_page(&ep.channel, val, cycle);
                 if let Some(ref rl_path) = ep.live_rate_limit_path {
                     if let Some(rl) = extract_nested_u64(val, rl_path) {
                         let div = u64::from(ep.live_rate_limit_divisor.max(1));
@@ -1506,7 +1520,7 @@ pub(crate) fn run_rest_manifest_poller(
             cycle = 1;
         }
         let interval = Duration::from_secs(manifest.poll_interval_secs.max(1));
-        if std::mem::take(&mut live_keys.advanced) {
+        if linked_lane || std::mem::take(&mut live_keys.advanced) {
             continue;
         }
         if !listens {
@@ -4318,6 +4332,54 @@ mod tests {
     }
 
     #[test]
+    fn every_native_open_order_nominates_its_market_even_before_the_event_walk() {
+        let declarations = codec::terms::decode_venue_terms(include_bytes!(
+            "../../../rows/sources/polymarket-us.json"
+        )).expect("retained source");
+        let manifest = declarations.iter().find_map(|event| {
+            if let view::Event::VenueTermDeclared(term) = event {
+                if let view::VenueTermRule::FeedManifest(manifest) = &term.rule {
+                    return Some(manifest);
+                }
+            }
+            None
+        }).expect("manifest");
+        let bus = super::SymbolBus::for_manifest(manifest);
+        let endpoints = bus.linked_endpoints();
+        let (index, market) = endpoints.iter().enumerate()
+            .find(|(_, ep)| ep.channel == "rest/markets").expect("market by slug");
+        let bytes = evidence::read("tape-20261214T2137Z-pmus-open/records.bin");
+        let mut remaining = bytes.as_slice();
+        let page = loop {
+            let (size, rest) = remaining.split_at(4);
+            let length = u32::from_le_bytes(size.try_into().unwrap());
+            let (body, tail) = rest.split_at(usize::try_from(length).unwrap());
+            remaining = tail;
+            if let tape::record::Record::Frame { channel, payload, .. } =
+                tape::record::decode_body(body).unwrap().record
+            {
+                if channel == "rest/orders" {
+                    break serde_json::from_slice::<serde_json::Value>(&payload).unwrap();
+                }
+            }
+        };
+        let orders = page["orders"].as_array().unwrap();
+        assert_eq!(orders.len(), 30);
+        let expected: std::collections::BTreeSet<_> = orders.iter()
+            .map(|order| format!("/v1/market/slug/{}", order["marketSlug"].as_str().unwrap()))
+            .collect();
+        let stop = crate::StopSignal::new();
+        stop.trigger("drain without waiting for missing keys");
+        for cycle in 0..2 {
+            bus.observe_page("rest/orders", &page, cycle);
+            bus.observe_page("rest/orders", &page, cycle);
+            let mut keys = bus.take_pages(&stop);
+            assert_eq!(keys.paths(index, market), expected.iter().cloned().collect::<Vec<_>>());
+            assert!(keys.paths(index, market).is_empty());
+        }
+    }
+
+    #[test]
     fn archive_market_batches_refresh_from_the_native_walk() {
         let declarations = codec::terms::decode_venue_terms(include_bytes!(
             "../../../rows/sources/kalshi.json"
@@ -4330,9 +4392,12 @@ mod tests {
             }
             None
         }).expect("manifest");
-        let endpoints = &manifest.rest_endpoints;
-        let (i, endpoint) = endpoints.iter().enumerate()
-            .find(|(_, ep)| ep.channel == "rest/historical_markets").expect("archive");
+        let bus = super::SymbolBus::for_manifest(manifest);
+        let endpoints = bus.linked_endpoints();
+        let lookup = |channel| endpoints.iter().enumerate()
+            .find(|(_, ep)| ep.channel == channel).expect("linked market query");
+        let (archive, historical) = lookup("rest/historical_markets");
+        let (current, live) = lookup("rest/account_markets");
         let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../../rows/evidence/fixtures/kalshi/account/rest_portfolio_fills.json"
         )).expect("portfolio fills");
@@ -4340,14 +4405,22 @@ mod tests {
         let keys: std::collections::BTreeSet<_> = page["fills"].as_array().unwrap()
             .iter().map(|f| f["market_ticker"].as_str().unwrap()).collect();
         assert!(!keys.is_empty());
-        let mut observed = super::PageKeys::default();
-        observed.observe(endpoints, "rest/fills", page);
-        assert!(observed.paths(i, endpoint).is_empty());
-        for _ in 0..2 {
-            observed.observe(endpoints, "rest/historical_fills", page);
-            observed.observe(endpoints, "rest/historical_fills", page);
-            let expected = keys.iter().copied().collect::<Vec<_>>().join("%2C");
-            assert_eq!(observed.paths(i, endpoint), [format!("{}?tickers={expected}", endpoint.path)]);
+        let expected = keys.iter().copied().collect::<Vec<_>>().join("%2C");
+        let stop = crate::StopSignal::new();
+        stop.trigger("drain without waiting for missing keys");
+        // The snapshot keeper and the archive worker both nominate keys.
+        // Only the consuming lane holds these two query endpoints.
+        bus.observe_page("rest/fills", page, 1);
+        bus.observe_page("rest/historical_fills", page, 1);
+        let mut first = bus.take_pages(&stop);
+        assert!(first.paths(archive, historical).is_empty());
+        assert_eq!(first.paths(current, live), [format!("{}?tickers={expected}", live.path)]);
+        for cycle in [0, 20] {
+            bus.observe_page("rest/historical_fills", page, cycle);
+            bus.observe_page("rest/historical_fills", page, cycle);
+            let mut observed = bus.take_pages(&stop);
+            assert!(observed.paths(current, live).is_empty());
+            assert_eq!(observed.paths(archive, historical), [format!("{}?tickers={expected}", historical.path)]);
         }
     }
 
