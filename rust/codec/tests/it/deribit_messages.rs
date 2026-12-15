@@ -326,3 +326,34 @@ fn the_tick_reader_holds_a_percent_as_its_fraction() {
     assert!(mark_iv.valid_ns.is_some());
     assert!(ticks.len() == 5);
 }
+
+/// First observed combination of combo state and IV presence in each case on
+/// 20261215T0501Z seg_00000000. Combo state is distinct from book state.
+/// Implied quotes carry no executable size and are separate from bid/ask IV.
+#[test]
+fn combo_ticker_metadata_preserves_the_instruments_ticks_without_creating_depth() {
+    let rows = include_str!("../fixtures/deribit_combo_tickers.jsonl");
+    let codecs = codec::declared().expect("declarations");
+    let mut reader = codecs.tick_reader("deribit", "ws/api/v2", "", 1).expect("ticker");
+    assert_eq!(rows.lines().count(), 5);
+    for row in rows.lines() {
+        let mut frame: Value = serde_json::from_str(row).expect("recorded ticker");
+        let data = frame["params"]["data"].as_object_mut().expect("data");
+        let events = codecs.decode("deribit", "ws/api/v2", "", 1, row.as_bytes()).expect("ticker");
+        let ticks = reader.read(row.as_bytes()).expect("socket ticks");
+        assert_eq!(events.len(), if data.contains_key("mark_iv") { 5 } else { 1 });
+        assert_eq!(events.len(), ticks.len());
+        for (event, tick) in events.iter().zip(ticks) {
+            let Event::StreamTick { quantity, value, unit, .. } = event else { panic!("only ticks") };
+            assert!(*quantity == tick.quantity);
+            assert!(tick.value.is_some() && tick.value == view::Decimal64::of(&unit.quantity(value)));
+        }
+        data.remove("combo_state");
+        data.remove("implied_bid").expect("implied bid");
+        data.remove("implied_ask").expect("implied ask");
+        let bare = serde_json::to_vec(&frame).expect("plain ticker");
+        assert!(events == codecs.decode("deribit", "ws/api/v2", "", 1, &bare).expect("plain ticks"));
+        frame["params"]["data"]["implied_extra"] = serde_json::json!(1);
+        assert!(reader.read(&serde_json::to_vec(&frame).expect("unknown member")).is_err());
+    }
+}

@@ -749,6 +749,9 @@
       "fields": [],
       "withheld": [
         "$.state",
+        "$.combo_state",
+        "$.implied_ask",
+        "$.implied_bid",
         "$.stats",
         "$.greeks",
         "$.index_price",
@@ -820,6 +823,9 @@
       "fields": [],
       "withheld": [
         "$.state",
+        "$.combo_state",
+        "$.implied_ask",
+        "$.implied_bid",
         "$.stats",
         "$.greeks",
         "$.index_price",
@@ -891,6 +897,9 @@
       "fields": [],
       "withheld": [
         "$.state",
+        "$.combo_state",
+        "$.implied_ask",
+        "$.implied_bid",
         "$.stats",
         "$.greeks",
         "$.index_price",
@@ -962,6 +971,9 @@
       "fields": [],
       "withheld": [
         "$.state",
+        "$.combo_state",
+        "$.implied_ask",
+        "$.implied_bid",
         "$.stats",
         "$.greeks",
         "$.index_price",
@@ -1032,6 +1044,9 @@
       "fields": [],
       "withheld": [
         "$.state",
+        "$.combo_state",
+        "$.implied_ask",
+        "$.implied_bid",
         "$.stats",
         "$.greeks",
         "$.index_price",
