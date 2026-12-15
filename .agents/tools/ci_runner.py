@@ -2220,7 +2220,9 @@ def prewarm_candidates(tip: str) -> list[dict[str, Any]]:
                 continue
     rows: list[tuple[tuple[int, int, str, str], dict[str, Any]]] = []
     for path, data in _read_queue():
-        if data.get("mode") not in (LAND_MODE, "release-gate", *PER_COMMIT_MODES):
+        # Direct releases run their own formal lane on the submitted tree. Starting
+        # it here can strand that lane behind a low-priority holder of the Lake lock.
+        if data.get("mode") not in (LAND_MODE, *PER_COMMIT_MODES):
             continue
         sha = str(data.get("sha", ""))
         if not sha or sha in active or held_by(data) is not None:
@@ -2258,14 +2260,9 @@ def prewarm_one(job: dict[str, Any], tip: str) -> dict[str, Any]:
         record.update(prewarmed=False, reason="leaves the extraction's inputs and the extracted model as the tip has them")
         atomic_write_json(record_path, record)
         return record
-    if job.get("mode") == "release-gate":
-        # A release gate checks the commit itself, not the commit replayed onto the tip.
-        why = _land_worktree(sha, PREWARM_WT)
-        tree = sha
-    else:
-        replay = replay_onto_tip(sha, tip, PREWARM_WT, keep_ref=False)
-        why = "" if replay.get("ok") else "does not replay onto the tip"
-        tree = str(replay.get("candidate", ""))
+    replay = replay_onto_tip(sha, tip, PREWARM_WT, keep_ref=False)
+    why = "" if replay.get("ok") else "does not replay onto the tip"
+    tree = str(replay.get("candidate", ""))
     if why:
         record.update(prewarmed=False, reason=why)
         atomic_write_json(record_path, record)

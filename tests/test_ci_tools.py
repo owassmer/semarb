@@ -1254,6 +1254,17 @@ def test_prewarm_takes_queued_changes_in_queue_order_and_skips_the_running_held_
     assert "7" in [j["sha"][0] for j in runner.prewarm_candidates("f" * 40)]
 
 
+def test_direct_release_owns_its_formal_build_even_before_dequeue(tmp_path: Path, monkeypatch) -> None:
+    w = _formal_world(tmp_path, monkeypatch)
+    runner = w["runner"]
+    queued = tmp_path / "queue" / "direct.json"
+    job = {"sha": w["second"], "mode": "release-gate", "merge": True, "priority": -1}
+    runner.atomic_write_json(queued, job)
+    assert runner.prewarm_candidates(w["tip"]) == []
+    runner.atomic_write_json(queued, dict(job, mode="land"))
+    assert runner.prewarm_candidates(w["tip"]) == [dict(job, mode="land")]
+
+
 def test_prewarm_runs_the_formal_step_on_the_change_as_it_would_land_and_only_when_it_touches_it(
     tmp_path: Path, monkeypatch
 ) -> None:
