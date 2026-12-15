@@ -3331,6 +3331,7 @@ impl View {
                         self.adoption.remove(origin, &old.listing);
                     }
                 }
+                self.funding_index.live_orders_changed(ledger);
                 if identified {
                     self.order_id_to_client.bind(
                         (origin.clone(), account.clone(), order_id.clone()), resolved_cid.clone(),
@@ -4692,6 +4693,7 @@ impl View {
                     }
                     order.status = "canceled".to_owned();
                 }
+                self.funding_index.live_orders_changed(ledger);
                 if let Some(client) = resolved_client {
                     let key = (origin.to_owned(), account.to_owned(), client);
                     if let Some(reserve) = self.open_reserves.get_mut(&key) {
@@ -9230,15 +9232,30 @@ mod tests {
             qty: Q::from_u64(count), filled: Some(Q::one()), terminal: false,
             status: "resting".to_owned(),
         };
+        assert_eq!(state.view.unreserved_orders().count(), 0);
         state.apply(3, stamp, &ack(2));
         let ledger = state.view.account(&key.0, &key.1, &usd()).expect("ledger");
         let order = &ledger.orders["ex-1"];
         assert!(order.listing == mkt("KX-PART") && order.intent == OrderIntent::BuyShort);
         assert!(order.side == Side::Sell && order.limit == limit);
         assert!(state.view.orders_without_reserve(ledger).next().is_none());
+        assert_eq!(state.view.unreserved_orders().count(), 0);
         state.apply(4, stamp, &ack(5));
         let ledger = state.view.account(&key.0, &key.1, &usd()).expect("ledger");
         assert_eq!(state.view.orders_without_reserve(ledger).count(), 1);
+        let mut bytes = Vec::new();
+        crate::encoding::Encoded::encode(&state.view, &mut bytes);
+        let restored: View = crate::encoding::decode_all(&bytes).expect("restore amended order");
+        for view in [&state.view, &restored] {
+            let ids: Vec<_> = view.unreserved_orders().map(|(_, row)| row.order_id.as_str()).collect();
+            assert_eq!(ids, ["ex-1"]);
+        }
+        let mut closed = ack(5);
+        if let Event::OrderState { terminal, .. } = &mut closed {
+            *terminal = true;
+        }
+        state.apply(5, stamp, &closed);
+        assert_eq!(state.view.unreserved_orders().count(), 0);
     }
 
     #[test]

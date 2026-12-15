@@ -39,6 +39,31 @@ impl View {
         rows
     }
 
+    /// The catalog can price only live tickets without matching custody.
+    /// Preserve ledger and native order priority across restore and amendment.
+    pub fn unreserved_orders(&self) -> impl Iterator<Item = (&AccountLedger, &OrderRecord)> {
+        let index = &self.funding_index;
+        let orders = index.unreserved.get_or_init(|| {
+            let wallets = index.live_wallets.get_or_init(|| {
+                self.accounts.iter()
+                    .filter(|(_, ledger)| !ledger.live_orders.is_empty())
+                    .map(|(key, _)| key.clone())
+                    .collect()
+            });
+            let mut missing = Vec::new();
+            for key in wallets {
+                for order in self.orders_without_reserve(&self.accounts[key]) {
+                    missing.push((key.clone(), order.order_id.clone()));
+                }
+            }
+            missing
+        });
+        orders.iter().map(|(key, id)| {
+            let ledger = &self.accounts[key];
+            (ledger, &ledger.orders[id])
+        })
+    }
+
     /// Orders with remaining execution rights whose account has no
     /// matching reservation. The exchange can report them before the
     /// listing or its terms. That affects this clearing component only.
@@ -126,6 +151,8 @@ impl View {
 // hydration starts cold and derives it from the restored keeper evidence.
 #[derive(Default, Clone)]
 pub(super) struct FundingIndex {
+    live_wallets: std::sync::OnceLock<BTreeSet<AccountKey>>,
+    unreserved: std::sync::OnceLock<Vec<(AccountKey, String)>>,
     exposure: std::sync::OnceLock<Exposure>,
     shards: std::sync::OnceLock<Shards>,
     pools: std::sync::OnceLock<FundingPools>,
@@ -157,6 +184,8 @@ impl FundingBasis {
 struct FundingPools {
     owners: BTreeMap<Owner, usize>,
     groups: Vec<FundingGraph>,
+    // A burst of evidence between two funding reads clears the cells once.
+    populated: std::sync::OnceLock<()>,
 }
 
 #[derive(Default, Clone)]
@@ -262,8 +291,25 @@ impl FundingGraph {
 }
 
 impl FundingIndex {
+    pub(super) fn order_coverage_changed(&mut self) {
+        self.unreserved.take();
+    }
+
+    pub(super) fn live_orders_changed(&mut self, ledger: &AccountLedger) {
+        self.order_coverage_changed();
+        if let Some(wallets) = self.live_wallets.get_mut() {
+            let key = (ledger.origin.clone(), ledger.account.clone(), scoped_key(ledger.asset.id()));
+            if ledger.live_orders.is_empty() {
+                wallets.remove(&key);
+            } else {
+                wallets.insert(key);
+            }
+        }
+    }
+
     pub(super) fn clear(&mut self) {
-        if let Some(pools) = self.pools.get_mut() {
+        if let Some(pools) = self.pools.get_mut().filter(|pools| pools.populated.get().is_some()) {
+            pools.populated.take();
             for graph in &mut pools.groups {
                 graph.invalidate();
             }
@@ -390,7 +436,10 @@ impl View {
     ) -> Result<&FundingBasis, FundingInvalid> {
         let graph = self.funding_graph(origin, account).map_err(|_| FundingInvalid::ConservationRefused)?;
         let index = graph.index(origin, account, asset).map_err(|_| FundingInvalid::ConservationRefused)?;
-        graph.cells[index].get_or_init(|| self.derive_basis(origin, account, asset, graph))
+        graph.cells[index].get_or_init(|| {
+            self.funding_pools().populated.get_or_init(|| ());
+            self.derive_basis(origin, account, asset, graph)
+        })
             .as_ref()
             .map_err(|reason| *reason)
     }
@@ -594,6 +643,7 @@ impl View {
     }
 
     fn update_exposure(&mut self, reserve: &Reserve, adding: bool) {
+        self.funding_index.order_coverage_changed();
         if let Some(listing) = &reserve.listing {
             if adding {
                 self.adoption.add(&self.pinned, &reserve.origin, listing);

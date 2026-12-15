@@ -747,14 +747,12 @@ fn advance(view: &mut View, ops: &mut Vec<Op>, cut: u64, stamp: Stamp) {
 fn held_orders(folded: &Folded, stamp: Stamp) -> Result<Vec<Event>, DecodeError> {
     let view = &folded.view;
     let mut held = Vec::new();
-    for ledger in view.accounts().values() {
+    for (ledger, order) in view.unreserved_orders() {
         if view.custody_start(&ledger.origin).is_none() {
             continue;
         }
-        for order in view.orders_without_reserve(ledger) {
-            if let Some(event) = price_held_order(folded, ledger, order, stamp)? {
-                held.push(event);
-            }
+        if let Some(event) = price_held_order(folded, ledger, order, stamp)? {
+            held.push(event);
         }
     }
     Ok(held)

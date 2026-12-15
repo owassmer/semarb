@@ -753,6 +753,7 @@ impl View {
         {
             return Err("duplicate or unbound native order limit");
         }
+        self.funding_index.order_coverage_changed();
         self.recoveries.limits.insert(key, (qty, price));
         Ok(())
     }
@@ -1014,6 +1015,7 @@ impl View {
             self.apply_exercise(&native, cut);
             return Ok(());
         }
+        self.funding_index.order_coverage_changed();
         self.order_id_to_client.bind(native.clone(), key.2.clone());
         self.recoveries
             .entries
@@ -1094,6 +1096,7 @@ impl View {
             submitted.order_intent = Some(intent);
         }
         self.recoveries.limits.insert(key.clone(), (quantity.clone(), limit));
+        self.funding_index.order_coverage_changed();
         self.order_id_to_client.bind(native.clone(), key.2.clone());
         self.recoveries.entries.insert(native, (key.clone(), sources));
         self.refresh_recovery(&key.0, &key.1, cut);
