@@ -67,6 +67,7 @@ use crate::governor::{Priority, RateGovernor};
 use crate::{HandleGuard, StopSignal, TwsConfig};
 
 mod connections;
+pub(crate) use connections::Warmup;
 use connections::{Pool as OrderHttpPool, Purpose};
 
 /// Parsed operator authorization word (`--word PATH`).
@@ -676,6 +677,7 @@ fn extract_reply_order_id(body: &[u8], path: &[String]) -> Option<String> {
 /// admitting orders strictly on Plane 1 Custody (`Ledger::as_custody`).
 #[derive(Clone, Default)]
 pub struct PlaneBoundaryConfig {
+    pub(crate) warmup: Arc<Warmup>,
     pub(crate) grants: crate::decisions::grants::Shared,
     /// Mode-`0600` Plane 3 `catalog` Unix socket path (`<tape_dir>/catalog`) for preparation and
     /// account adoption (`CatalogRequest::Pin` -> `capture:custody/pin-listing`).
@@ -1101,6 +1103,7 @@ pub fn serve_order_boundary_with_planes(
     let broker_wake = wake.clone();
     let mut http_pool = match OrderHttpPool::open(
         &acting,
+        planes.warmup,
         &host_overrides,
         &creds,
         trust.clone(),
@@ -1351,13 +1354,24 @@ pub struct Local {
     pub wall_ns: u64,
     pub monotonic_ns: u64,
     /// The operator's pinned host for this origin, when the deployment names one.
-    pub host: Option<String>,
+    pub host: Option<Arc<str>>,
     /// The account this process holds a credential for at this origin; empty when it holds none.
-    pub credential_account: String,
+    pub credential_account: Arc<str>,
     /// Whether this process holds a credential for this origin.
     pub credentialed: bool,
     /// Open broker sessions by host: the managed account and client id each one authenticated as.
     pub sessions: Arc<BTreeMap<String, (String, u32)>>,
+}
+
+impl Local {
+    fn deployment(origin: &str, hosts: &BTreeMap<String, String>, creds: &Credentials) -> Self {
+        Self {
+            host: hosts.get(origin).map(|host| Arc::from(host.as_str())),
+            credential_account: Arc::from(creds.account_id(origin)),
+            credentialed: creds.get(origin).is_some(),
+            ..Self::default()
+        }
+    }
 }
 
 /// An order the world state admits, with what the dispatch needs from that reading.
@@ -1464,7 +1478,7 @@ fn destination(
 ) -> Result<(Option<OrderEndpointConfig>, String, String), Refusal> {
     let endpoint = view.order_endpoint_config(origin, at).cloned();
     let host = match &local.host {
-        Some(h) => h.clone(),
+        Some(h) => h.to_string(),
         None => match &endpoint {
             Some(c) => c.default_host.clone(),
             None => String::new(),
@@ -1498,13 +1512,13 @@ fn destination(
         Some(OrderTransport::Http1Tls) | None => match named {
             Some(sub)
                 if !sub.is_empty()
-                    && sub != local.credential_account
+                    && sub != local.credential_account.as_ref()
                     && !local.credential_account.is_empty()
                     && view.has_recourse_link(origin, &local.credential_account, sub) =>
             {
                 sub.to_owned()
             }
-            _ => local.credential_account.clone(),
+            _ => local.credential_account.to_string(),
         },
     };
     Ok((endpoint, host, account))
@@ -1845,7 +1859,7 @@ fn prepare_request_bytes(
         return Err(Refusal::reply("account_mismatch"));
     }
     let refused = |reason: String| Refusal::recorded(&account, reason);
-    let explicit_account = (!account.is_empty() && account != local.credential_account)
+    let explicit_account = (!account.is_empty() && account != local.credential_account.as_ref())
         .then(|| account.clone());
     let prepare = |method: String, target: String, asset_code: String,
                    balance_grid: exact::num::PosQ, body_bytes: Vec<u8>| {
@@ -2490,7 +2504,7 @@ pub fn wire_request(folded: &view::Folded, request: &OrderRequest, local: &Local
             .map_err(refused)?
         }
     };
-    if !account.is_empty() && account != local.credential_account {
+    if !account.is_empty() && account != local.credential_account.as_ref() {
         wire["account"] = json!(account);
     }
     if let Some(decision) = &request.decision {
@@ -2982,16 +2996,16 @@ fn handle_order(
     // this moment, decides the order. It runs on the fold's thread between two receipts; nothing
     // here re-reads the tape, and nothing here waits for market data still to be folded.
     let asked_at = (clock::now(), Instant::now());
-    let local = Local {
-        wall_ns: asked_at.0.wall_ns,
-        monotonic_ns: asked_at.0.monotonic_ns,
-        host: host_overrides.get(origin).cloned(),
-        credential_account: creds.account_id(origin).to_owned(),
-        credentialed: creds.get(origin).is_some(),
-        sessions: Arc::clone(&inbox.broker.sessions),
+    let mut local = match &prepared {
+        Some(slot) => slot.local.clone(),
+        None => Local::deployment(origin, host_overrides, creds),
     };
+    local.wall_ns = asked_at.0.wall_ns;
+    local.monotonic_ns = asked_at.0.monotonic_ns;
+    local.sessions = Arc::clone(&inbox.broker.sessions);
     // Only evidence already adopted by custody can enter admission.
     let enter_info = match &asked {
+        Asked::Request(_) if prepared.is_some() => None,
         Asked::Request(exercise) => match &exercise.request.act {
             Act::Enter {
                 listing, post_only, ..
@@ -3020,13 +3034,13 @@ fn handle_order(
         }
     };
     let pin_required = enter_info.as_ref().map(|(listing, _)| {
-        (origin.to_owned(), listing.clone())
+        (origin.to_owned(), view::scoped_key(listing.id()))
     });
 
     // Plane 2 SHM book cell read (lock-free seqlock copy, ~100 ns) performed strictly on the
     // boundary thread before reading `as_custody`. Passive `post_only` orders and cancels skip it.
     let shm_cell = match (&enter_info, &prepared, &asked) {
-        (Some((_, false)), Some(slot), Asked::Request(order)) => {
+        (_, Some(slot), Asked::Request(order)) if matches!(order.request.act, Act::Enter { post_only: false, .. }) => {
             match slot.market.target(order) {
                 Ok(cell) => cell,
                 Err(reason) => {
@@ -3043,7 +3057,6 @@ fn handle_order(
 
     // Admission reads the actual custody cut and its outstanding local intents.
     let admission = {
-        let local = local.clone();
         // The boundary is the only writer and waits for this custody read.
         // Move its exact overlay to the fold and back without copying entries.
         let overlay = std::mem::take(&mut inbox.pending_intents);
@@ -3057,12 +3070,15 @@ fn handle_order(
                 live.iter().map(|(key, order)| (key, order.enter_intent_seq)),
             );
             let state = (overlay, cursor, live);
-            if let Some((origin, listing)) = pin_required {
-                let key = view::scoped_key(listing.id());
+            let pin = match &bound {
+                Some(slot) => slot.pin.as_ref(),
+                None => pin_required.as_ref(),
+            };
+            if let Some((origin, key)) = pin {
                 if folded.view.is_custody_only()
-                    && folded.view.held_pin(&key).is_none_or(|pin| pin.origin != origin)
+                    && folded.view.held_pin(key).is_none_or(|pin| pin.origin != *origin)
                 {
-                    return (cut, closed, state, Err(listing));
+                    return (cut, closed, state, Err(()));
                 }
             }
             let cell_ref = if folded.market.is_apart() {
@@ -3430,7 +3446,7 @@ fn handle_order(
     }
 
     // 1. Write-ahead F_FULLFSYNC durable typed intent (plus evidence pins) BEFORE touching wire!
-    let broker_client = local.sessions.get(&resolved_host).map(|(_, client)| *client);
+    let broker_client = inbox.broker.sessions.get(&resolved_host).map(|(_, client)| *client);
     let cancel_target_client = if is_cancel {
         match &handled {
             HandledSubmission::Prepared(prep) => prep.cancel_client_order_id.clone(),
@@ -3476,8 +3492,8 @@ fn handle_order(
             is_cancel,
             liquidity.as_ref(),
             admitted_cut,
-            local.wall_ns,
-            local.monotonic_ns,
+            asked_at.0.wall_ns,
+            asked_at.0.monotonic_ns,
             &resolved_host,
             broker_client,
             cell_witness,
@@ -3549,8 +3565,8 @@ fn handle_order(
             }
             intent_meta["admitted"] = json!(audit::Reading {
                 cut: admitted_cut,
-                wall_ns: local.wall_ns,
-                monotonic_ns: local.monotonic_ns,
+                wall_ns: asked_at.0.wall_ns,
+                monotonic_ns: asked_at.0.monotonic_ns,
                 host: resolved_host.clone(),
                 broker_client,
                 cell_witness,
@@ -5139,7 +5155,7 @@ mod tests {
             wall_ns: st.wall_ns,
             monotonic_ns: st.monotonic_ns,
             host: None,
-            credential_account: "primary".to_owned(),
+            credential_account: "primary".into(),
             credentialed: true,
             sessions: Default::default(),
         };

@@ -11,11 +11,12 @@ use super::{
     OrderTransport, ShutdownHandle, StopSignal, TrustStore,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io,
     sync::{
         mpsc::{self, Receiver, SyncSender, TryRecvError},
-        Arc,
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -38,6 +39,71 @@ const PURPOSES: [Purpose; 2] = [Purpose::Order, Purpose::Cancel];
 // classified(measured_machine): 50 us SO_BUSY_POLL spin budget on dedicated order-boundary core
 pub(super) const ORDER_BUSY_POLL_US: u32 = 50;
 
+/// Only the latest decision can exercise. Publish its per-origin demand before
+/// pin adoption, so TLS setup overlaps custody preparation. The order owner
+/// never waits for the producer or borrows a socket across origins.
+#[derive(Default)]
+pub(crate) struct Warmup {
+    wake: OnceLock<WakeHandle>,
+    pending: Mutex<Option<BTreeMap<String, Demand>>>,
+    changed: AtomicBool,
+}
+
+#[derive(Default)]
+struct Demand {
+    orders: usize,
+    cancels: usize,
+    until: u64,
+}
+
+impl Demand {
+    fn count(&self) -> usize {
+        self.orders.max(1) + self.cancels.max(1)
+    }
+}
+
+impl Warmup {
+    pub(super) fn request(&self, templates: &[view::Exercise], expires: &[u64]) -> Result<(), String> {
+        let mut next = BTreeMap::<String, Demand>::new();
+        let now = tape::clock::now().monotonic_ns;
+        for (template, &deadline) in templates.iter().zip(expires) {
+            if deadline <= now {
+                continue;
+            }
+            let request = &template.request;
+            let demand = next.entry(request.origin.clone()).or_default();
+            demand.until = demand.until.max(deadline);
+            if matches!(request.act, view::Act::Cancel { .. }) {
+                demand.cancels += 1;
+            } else {
+                demand.orders += 1;
+            }
+        }
+        *self.pending.lock().map_err(|_| "order_warmup_lost")? = Some(next);
+        self.changed.store(true, Ordering::Release);
+        if let Some(wake) = self.wake.get() {
+            wake.wake().map_err(|_| "order_warmup_disconnected")?;
+        }
+        Ok(())
+    }
+
+    fn take(&self) -> Option<BTreeMap<String, Demand>> {
+        if !self.changed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = match self.pending.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        };
+        self.changed.store(false, Ordering::Release);
+        guard.take()
+    }
+}
+
+// classified(measured_machine): proactive idle keep-alive socket refresh before venue 60s FIN
+const LIFE: Duration = Duration::from_secs(45);
+
 struct Connector {
     host: String,
     port: u16,
@@ -46,7 +112,9 @@ struct Connector {
     worker: Option<JoinHandle<()>>,
     /// Handshakes asked of the worker and not yet collected.
     connecting: usize,
-    idle: Vec<(Connection, Instant)>,
+    idle: VecDeque<(Connection, Instant)>,
+    demand: Demand,
+    inspect: usize,
     failure: Option<io::Error>,
 }
 
@@ -99,7 +167,9 @@ impl Connector {
             start: Some(start),
             done,
             worker: Some(worker),
-            idle: Vec::new(),
+            idle: VecDeque::new(),
+            demand: Demand::default(),
+            inspect: 0,
             failure: None,
             connecting: 0,
         };
@@ -127,7 +197,7 @@ impl Connector {
                 Ok(Ok(conn)) => {
                     // A new connection goes under the ones in use: requests reuse the socket
                     // last returned, and the freshest handshakes are the ones held back.
-                    self.idle.insert(0, (conn, Instant::now()));
+                    self.idle.push_front((conn, Instant::now()));
                     self.failure = None;
                 }
                 Ok(Err(e)) => self.failure = Some(e),
@@ -141,13 +211,19 @@ impl Connector {
             self.connecting -= 1;
         }
     }
-    /// How many ready connections `purpose` may take: all of them for a cancel, all but the
-    /// cancel's for an order.
-    fn ready(&self, purpose: Purpose) -> usize {
+    // Bound outstanding handshakes by channel capacity. Each completion wakes
+    // the owner to fill the next part of a larger burst.
+    fn refill(&mut self) -> io::Result<()> {
+        while self.connecting < PURPOSES.len() && self.idle.len() + self.connecting < self.demand.count() {
+            self.connect()?;
+        }
+        Ok(())
+    }
+
+    fn ready(&self, purpose: Purpose) -> bool {
         match purpose {
-            Purpose::Cancel => self.idle.len(),
-            // The bottom of the stack is the cancel's.
-            Purpose::Order => self.idle.iter().skip(1).count(),
+            Purpose::Cancel => !self.idle.is_empty(),
+            Purpose::Order => self.idle.len() > 1,
         }
     }
 }
@@ -160,11 +236,12 @@ impl Drop for Connector {
     }
 }
 
-pub(super) struct Pool(BTreeMap<String, Connector>);
+pub(super) struct Pool(BTreeMap<String, Connector>, Arc<Warmup>);
 impl Pool {
     /// One connector per acting origin whose venue declares an HTTP order endpoint.
     pub fn open(
         acting: &[(String, Option<OrderEndpointConfig>)],
+        warmup: Arc<Warmup>,
         overrides: &BTreeMap<String, String>,
         creds: &Credentials,
         trust: Arc<TrustStore>,
@@ -195,18 +272,47 @@ impl Pool {
                 Connector::new(host.into(), port, trust.clone(), stop.clone(), wake.clone())?,
             );
         }
-        Ok(Self(pool))
+        warmup.wake.set(wake).map_err(|_| io::Error::other("duplicate order owner"))?;
+        Ok(Self(pool, warmup))
     }
     pub fn collect(&mut self) {
-        for c in self.0.values_mut() {
+        let mut demand = self.1.take();
+        for (origin, c) in &mut self.0 {
             c.collect();
+            if let Some(next) = &mut demand {
+                if let Some(requested) = next.remove(origin) {
+                    c.demand = requested;
+                    c.inspect = c.idle.len();
+                } else {
+                    c.demand = Demand::default();
+                    c.inspect = 0;
+                }
+            }
+            // Visit one idle socket per owner turn so preparing a new cohort
+            // cannot block an unrelated trigger or emergency cancellation.
+            c.inspect = c.inspect.min(c.idle.len());
+            if c.inspect > 0 {
+                c.inspect -= 1;
+                let ((conn, _), last) = &mut c.idle[c.inspect];
+                if last.elapsed() >= LIFE || !conn.check_idle_alive() {
+                    c.idle.swap_remove_back(c.inspect);
+                }
+            }
+            if c.demand.until != 0 && tape::clock::now().monotonic_ns >= c.demand.until {
+                c.demand = Demand::default();
+            }
+            if (demand.is_some() || c.failure.is_none()) && c.idle.len() + c.connecting < c.demand.count() {
+                if let Err(err) = c.refill() {
+                    c.failure = Some(err);
+                }
+            }
         }
     }
     /// Whether a request of `purpose` still has a handshake to wait for.
     pub fn waiting(&self, origin: &str, purpose: Purpose) -> bool {
         self.0
             .get(origin)
-            .is_some_and(|c| c.connecting > 0 && c.ready(purpose) == 0)
+            .is_some_and(|c| c.connecting > 0 && !c.ready(purpose))
     }
     /// A ready connection for `purpose`, most recently returned first; none while its handshake
     /// is on the way. A connection idle past its life, or closed by the venue, is dropped unused.
@@ -222,33 +328,32 @@ impl Pool {
             .get_mut(origin)
             .filter(|c| c.host == host && c.port == port)
             .ok_or_else(|| io::Error::other("order connector identity changed"))?;
-        // classified(measured_machine): proactive idle keep-alive socket refresh before venue 60s FIN
-        let life = Duration::from_secs(45);
         let mut taken = None;
-        while c.ready(purpose) > 0 {
-            let Some(((mut conn, guard), last)) = c.idle.pop() else {
+        while c.ready(purpose) {
+            let Some(((mut conn, guard), last)) = c.idle.pop_back() else {
                 break;
             };
-            if last.elapsed() < life && conn.check_idle_alive() {
+            if last.elapsed() < LIFE && conn.check_idle_alive() {
                 taken = Some((conn, guard));
                 break;
             }
         }
-        // What stays behind is checked too: a connection gone stale is replaced now, not when a
-        // cancel finds it dead.
-        c.idle
-            .retain_mut(|((conn, _), last)| last.elapsed() < life && conn.check_idle_alive());
-        // Every take leaves a connection ready for each purpose again, counting the handshakes
-        // already on the way: the next order finds one ready while this one is in flight, and
-        // the cancel's is never the one an order waits on. Connections in use come back on top
-        // of these and go stale unused.
-        let mut refilled = Ok(());
-        while c.idle.len() + c.connecting < PURPOSES.len() {
-            if let Err(error) = c.connect() {
-                refilled = Err(error);
-                break;
+        // Probe only the protected cancel socket in addition to the one taken.
+        if purpose == Purpose::Order && c.idle.front_mut().is_some_and(|((conn, _), last)| {
+            last.elapsed() >= LIFE || !conn.check_idle_alive()
+        }) {
+            c.idle.pop_front();
+        }
+        if taken.is_some() {
+            let outstanding = match purpose {
+                Purpose::Cancel => &mut c.demand.cancels,
+                Purpose::Order => &mut c.demand.orders,
+            };
+            if *outstanding > 0 {
+                *outstanding -= 1;
             }
         }
+        let refilled = c.refill();
         if taken.is_some() {
             return Ok(taken);
         }
@@ -272,7 +377,7 @@ impl Pool {
             .filter(|c| c.host == host && c.port == port)
         {
             if conn.is_reusable() {
-                c.idle.push(((conn, guard), Instant::now()));
+                c.idle.push_back(((conn, guard), Instant::now()));
             }
         }
     }

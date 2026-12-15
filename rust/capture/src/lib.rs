@@ -831,7 +831,20 @@ fn run_with(
         };
     let publication = decisions::grants::Publication::new(config.bus.as_ref().map(|bus| (bus.ring.clone(), run_id)));
     let grants = Arc::clone(&publication.grants);
+    let mut order_hosts = config.host_overrides.clone();
+    if let Some(ref tws) = config.tws {
+        for (origin, mf) in &manifests {
+            if mf.brokerage_session.is_some() {
+                order_hosts
+                    .entry(origin.clone())
+                    .or_insert_with(|| tws.addr.clone());
+            }
+        }
+    }
+    let warmup = Arc::new(orders::Warmup::default());
     let preparation = custody.as_ref().map(|(_, ledger)| orders::prepare::Context {
+        warmup: warmup.clone(),
+        hosts: order_hosts.clone(),
         sources: orders::exercise::Sources::new(applier::cells_path(&config.directory, config.bus.as_ref()), run_id),
         ledger: ledger.clone(),
         credentials: Arc::clone(&config.credentials),
@@ -951,20 +964,12 @@ fn run_with(
         let c = Arc::clone(&config.credentials);
         let t = Arc::clone(&config.trust);
         let s = stop.clone();
-        let mut host_overrides = config.host_overrides.clone();
-        if let Some(ref tws) = config.tws {
-            for (origin, mf) in &manifests {
-                if mf.brokerage_session.is_some() {
-                    host_overrides
-                        .entry(origin.clone())
-                        .or_insert_with(|| tws.addr.clone());
-                }
-            }
-        }
+        let host_overrides = order_hosts;
         let tws_cfg = config.tws.clone();
         let gov = Arc::clone(&rate_governor);
         let order_codecs = Arc::clone(tape_sink.codecs());
         let planes = orders::PlaneBoundaryConfig {
+            warmup,
             grants,
             catalog_socket: Some(config.directory.join("catalog")),
             cells_path: Some(applier::cells_path(&config.directory, config.bus.as_ref())),
