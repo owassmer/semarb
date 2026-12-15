@@ -648,6 +648,7 @@ pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
             displaced = Some(json!({
                 "economics":bid.economics,
                 "same_law_lower":super::ratio(&bid.gain),
+                "alternatives":bid.orders.iter().filter(|order| !matches!(order.act,Act::Cancel{..})).filter_map(|order| order.decision.as_ref().map(|d| d.alternative)).collect::<BTreeSet<_>>(),
                 "orders":bid.orders.iter().map(|order| &order.client_order_id).collect::<Vec<_>>()
             }));
         }
@@ -860,6 +861,7 @@ pub(super) fn prepare(
     snapshot: &mut reaction::Snapshot,
 ) -> Result<(), String> {
     let orders: Vec<_> = entries(made).cloned().collect();
+    snapshot.register(&orders,&made.record);
     if orders.is_empty() {
         return Ok(());
     }

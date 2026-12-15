@@ -23,6 +23,9 @@ use tape::{
 };
 use view::{encoding::Encoded, Exercise, MarketRead, OrderRequest};
 
+#[path = "reaction/wire.rs"]
+mod wire;
+
 #[path = "reaction/replay.rs"]
 pub(super) mod replay;
 
@@ -369,6 +372,7 @@ impl Batch {
         orders: &Submitter,
         current: &AtomicU64,
         replies: &Sender<(String, Timing, PendingReply)>,
+        tracker: &wire::Tracker,
     ) -> Result<(), &'static str> {
         for (packet, attempt) in self.packets {
             let request = packet.exercise.request;
@@ -390,6 +394,7 @@ impl Batch {
                 }
             };
             let sent = start.and_then(|frame| frame.finish(valid));
+            tracker.trigger(&request, &timing);
             let id = request.client_order_id;
             match sent {
                 Ok(reply) => {
@@ -416,6 +421,8 @@ pub(super) struct Handle {
     feed: ChangesReader,
     prepare: Sender<Registration>,
     threads: Vec<JoinHandle<()>>,
+    tracker: wire::Tracker,
+    audit: Option<JoinHandle<()>>,
 }
 
 impl Handle {
@@ -455,20 +462,24 @@ impl Handle {
         let (prepare, plans) = channel();
         let (dispatch, batches) = channel::<Batch>();
         let (replies, pending) = channel::<(String, Timing, PendingReply)>();
+        let (tracker, audit) = wire::Tracker::start(feed.run(), tape)?;
+        let transport = tracker.clone();
         let feedback = thread::Builder::new()
             .name("reaction-reply".into())
             .spawn(move || {
                 for (id, timing, reply) in pending {
                     report(&id, &timing, reply.finish().map_err(|e| e.to_string()));
+                    transport.read();
                 }
             })
             .map_err(|e| e.to_string())?;
         let generation = current.clone();
+        let attempts = tracker.clone();
         let submitter = thread::Builder::new()
             .name("reaction-submit".into())
             .spawn(move || {
                 for batch in batches {
-                    if let Err(reason) = batch.submit(&orders, &generation, &replies) {
+                    if let Err(reason) = batch.submit(&orders, &generation, &replies, &attempts) {
                         eprintln!("decide reaction: {reason}");
                         return;
                     }
@@ -496,11 +507,13 @@ impl Handle {
             feed,
             prepare,
             threads: vec![consumer, warmer, submitter, feedback],
+            tracker,
+            audit: Some(audit),
         })
     }
 
     pub(super) fn snapshot(&self, ring: &Path) -> Result<Snapshot, String> {
-        let snapshot = Snapshot::open(ring, self.prepare.clone())?;
+        let snapshot = Snapshot::open(ring, self.prepare.clone(), self.tracker.clone())?;
         if snapshot.run != self.feed.run() {
             return Err("snapshot and reaction feed from different runs".into());
         }
@@ -532,6 +545,14 @@ impl Drop for Handle {
             if worker.join().is_err() {
                 eprintln!("decide reaction thread panicked");
             }
+        }
+        self.tracker.stop();
+        if self
+            .audit
+            .take()
+            .is_some_and(|worker| worker.join().is_err())
+        {
+            eprintln!("order transport worker panicked");
         }
     }
 }

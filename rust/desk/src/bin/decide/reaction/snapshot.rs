@@ -3,7 +3,10 @@
 //! exercise of a grant, never the publications used to price it.
 use desk::{
     hot_path::market::{Dependency, Input, Publication},
-    outcome::{menu::{book_liveness_map, Scoped}, observation::Fixings},
+    outcome::{
+        menu::{book_liveness_map, Scoped},
+        observation::Fixings,
+    },
 };
 use exact::name::{Agreement, Party, Quantity, Scoped as Name};
 use intake::markets::Markets;
@@ -41,6 +44,7 @@ struct Priced {
 }
 
 pub(crate) struct Snapshot {
+    pub(super) tracker: super::wire::Tracker,
     pub(super) run: u64,
     pub(super) chain: Option<[u8; 32]>,
     pub(super) feed: PathBuf,
@@ -50,10 +54,15 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) fn open(ring: &Path, prepare: Sender<super::Registration>) -> Result<Self, String> {
+    pub(super) fn open(
+        ring: &Path,
+        prepare: Sender<super::Registration>,
+        tracker: super::wire::Tracker,
+    ) -> Result<Self, String> {
         Ok(Self {
             feed: ring.with_extension("changes"),
             prepare,
+            tracker,
             chain: None,
             run: CellsReader::open(&ring.with_extension("cells"))
                 .map_err(|e| e.to_string())?
@@ -61,6 +70,10 @@ impl Snapshot {
             prices: BTreeMap::new(),
             liveness: BTreeMap::new(),
         })
+    }
+
+    pub(crate) fn register(&self, orders: &[view::OrderRequest], record: &serde_json::Value) {
+        self.tracker.register(orders, record);
     }
 
     pub(crate) fn freeze<'a>(
@@ -142,8 +155,14 @@ pub(crate) fn measurement<'a>(
     party: &Party,
     quantity: &Quantity,
 ) -> Result<&'a view::StreamTickState, &'static str> {
-    let first = (scoped_key(party.id()), scoped_key(quantity.id()), String::new());
-    let mut ticks = market.stream_ticks().range(first..)
+    let first = (
+        scoped_key(party.id()),
+        scoped_key(quantity.id()),
+        String::new(),
+    );
+    let mut ticks = market
+        .stream_ticks()
+        .range(first..)
         .map(|(_, tick)| tick)
         .take_while(|tick| tick.party == *party && tick.quantity == *quantity);
     let tick = ticks.next().ok_or("missing priced measurement")?;
