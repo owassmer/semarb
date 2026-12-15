@@ -77,7 +77,7 @@ use std::thread;
 
 use tape::blob::BlobStore;
 use tape::record::MAX_ENVELOPE_BYTES;
-use tape::segment::{sync_parent_dir, SegmentReader, SegmentWriter};
+use tape::segment::{sync_parent_dir, SegmentReader, SegmentWriter, ZSTD_LEVEL_ROLLING};
 use tape::sha256::Sha256;
 use tape::store::{DEFAULT_ROLLING_SEGMENT_BYTES, DEFAULT_SEGMENT_BYTES};
 use view::encoding::{decode_all, Encoded, Forms, Input, Malformed};
@@ -382,14 +382,50 @@ fn market_cut(bytes: &[u8]) -> Result<u64, Malformed> {
     u64::decode(&mut Input::new(bytes))
 }
 
+/// Frame the record `body` and then `chain` in frames of at most `chunk` bytes, each after a byte
+/// that says whether another follows, handing each to `emit`: framed from the two parts as they
+/// are, in the buffer `frame`, with no copy of the record whole. `chunk` is at least 1.
+fn frame_record(
+    body: &[u8],
+    chain: &[u8; 32],
+    chunk: usize,
+    frame: &mut Vec<u8>,
+    emit: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let total = body.len() + chain.len();
+    let mut start = 0;
+    loop {
+        let end = (start + chunk).min(total);
+        frame.clear();
+        frame.push(u8::from(end < total));
+        if start < body.len() {
+            frame.extend_from_slice(&body[start..end.min(body.len())]);
+        }
+        if end > body.len() {
+            frame.extend_from_slice(&chain[start.max(body.len()) - body.len()..end - body.len()]);
+        }
+        emit(frame)?;
+        if end == total {
+            return Ok(());
+        }
+        start = end;
+    }
+}
+
 /// One chained stream of records in segments `<name>_<first cut>.zst`, rolled as the tape's own
-/// are: the ledger stream at the tape's segment size, the market stream at its rolling one.
+/// are: the ledger stream at the tape's segment size, the market stream at its rolling one. Both
+/// are compressed at the level of the tape's rolling segments ([`ZSTD_LEVEL_ROLLING`]): the store
+/// is a cache of what the tape holds, written on one thread beside the fold, and a store that
+/// falls behind the fold stops (capture's applier), so its write is held to the cheapest
+/// compression the tape uses.
 struct Stream {
     dir: PathBuf,
     name: &'static str,
     roll_bytes: u64,
     writer: Option<SegmentWriter>,
     chain: [u8; 32],
+    /// One frame of a record as it is written: its continuation byte and its chunk.
+    frame: Vec<u8>,
 }
 
 impl Stream {
@@ -420,20 +456,11 @@ impl Stream {
         }
         if self.writer.is_none() {
             let path = self.dir.join(format!("{}_{cut:020}.zst", self.name));
-            self.writer = Some(SegmentWriter::create(&path)?);
+            self.writer = Some(SegmentWriter::create_with_level(&path, ZSTD_LEVEL_ROLLING)?);
         }
         let chain = link(&self.chain, body);
-        let mut record = Vec::with_capacity(body.len() + 32);
-        record.extend_from_slice(body);
-        record.extend_from_slice(&chain);
         let writer = self.writer.as_mut().ok_or_else(|| invalid("no open segment".into()))?;
-        let mut chunks = record.chunks(CHUNK_BYTES).peekable();
-        while let Some(chunk) = chunks.next() {
-            let mut framed = Vec::with_capacity(chunk.len() + 1);
-            framed.push(u8::from(chunks.peek().is_some()));
-            framed.extend_from_slice(chunk);
-            writer.append_raw(&framed)?;
-        }
+        frame_record(body, &chain, CHUNK_BYTES, &mut self.frame, &mut |framed| writer.append_raw(framed).map(drop))?;
         self.chain = chain;
         Ok(())
     }
@@ -856,13 +883,21 @@ impl Store {
             None => [0; 32],
         };
         Ok(Store {
-            ledger: Stream { dir: dir.clone(), name: "ledger", roll_bytes: DEFAULT_SEGMENT_BYTES, writer: None, chain: chain_of(ledger) },
+            ledger: Stream {
+                dir: dir.clone(),
+                name: "ledger",
+                roll_bytes: DEFAULT_SEGMENT_BYTES,
+                writer: None,
+                chain: chain_of(ledger),
+                frame: Vec::new(),
+            },
             market: Stream {
                 dir: dir.clone(),
                 name: "market",
                 roll_bytes: DEFAULT_ROLLING_SEGMENT_BYTES,
                 writer: None,
                 chain: chain_of(market_kept),
+                frame: Vec::new(),
             },
             dir,
             next,
@@ -2238,4 +2273,39 @@ fn merge(places: &[u32], ledger: Vec<Op>, market: Option<Vec<(u32, Op)>>) -> Res
         .enumerate()
         .map(|(place, op)| op.ok_or_else(|| format!("no op at place {place}")))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record is framed from its body and chain as they are, frame for frame as framing a copy
+    /// of the whole record framed it, wherever a frame's end falls: inside the body, at its end,
+    /// inside the chain, or at the record's end.
+    #[test]
+    fn a_record_is_framed_as_a_copy_of_it_whole_was() {
+        let chain: [u8; 32] = core::array::from_fn(|i| u8::try_from(i).expect("a byte") ^ 0xa5);
+        let mut frame = Vec::new();
+        for chunk in [1usize, 2, 7, 31, 32, 33, 40, 64, 100] {
+            for len in [0usize, 1, 5, 6, 7, 30, 31, 32, 33, 64, 95, 99, 100, 101] {
+                let body: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).expect("a byte")).collect();
+                let mut record = body.clone();
+                record.extend_from_slice(&chain);
+                let mut copied: Vec<Vec<u8>> = Vec::new();
+                let mut chunks = record.chunks(chunk).peekable();
+                while let Some(part) = chunks.next() {
+                    let mut framed = vec![u8::from(chunks.peek().is_some())];
+                    framed.extend_from_slice(part);
+                    copied.push(framed);
+                }
+                let mut framed: Vec<Vec<u8>> = Vec::new();
+                frame_record(&body, &chain, chunk, &mut frame, &mut |part| {
+                    framed.push(part.to_vec());
+                    Ok(())
+                })
+                .expect("the record is framed");
+                assert_eq!(framed, copied, "{len} bytes in frames of {chunk}");
+            }
+        }
+    }
 }
