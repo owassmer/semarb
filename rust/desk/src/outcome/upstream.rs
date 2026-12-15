@@ -7,7 +7,7 @@ pub use lognormal::Lognormal;
 
 use super::{
     credal::{At, Law},
-    observation::{up, Calibrated, ClaimRegions, Program, Refusal, Series},
+    observation::{up, Calibrated, ClaimRegions, Program, Refusal, Series, StatisticKey},
     Resolution,
 };
 use exact::num::{Cmp, Q};
@@ -120,7 +120,7 @@ struct Group {
     schedules:BTreeMap<(String,Vec<u8>),Q>,
 }
 
-type GroupKey = (Series, Program, (u64,Option<bool>));
+type GroupKey = (Series, Program, StatisticKey);
 
 #[derive(Default)]
 pub(super) struct Joint(BTreeMap<GroupKey, Group>);

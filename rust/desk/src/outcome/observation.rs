@@ -60,6 +60,7 @@ mod pricing;
 mod regions;
 mod drivers;
 mod statistic;
+pub(super) type StatisticKey = (u64, Option<(bool, i64)>);
 pub use regions::{FixingRegion, Fixings, Forecast, CELL_PLACES};
 
 /// A published series: its publisher, by its key in the registry of publishers, and the
@@ -383,7 +384,7 @@ pub fn up(p: f64) -> Q {
 /// cached float and O(1) prefix-sum statistics for `count_in` and multi-octave `variance_band`.
 #[derive(Clone)]
 struct Point {
-    value: Q,
+    value: std::sync::Arc<Q>,
     f: f64,
     val_count: u64,
     sum_sq_ret: f64,
@@ -402,10 +403,12 @@ pub struct Path {
     /// Seconds stated twice with different values: kept as first stated, and counted.
     pub conflicts: u64,
     disputed: std::collections::BTreeSet<i64>,
+    extrema: statistic::History,
 }
 
 impl Path {
     fn rebuild_prefix(&mut self) {
+        self.extrema = statistic::History::default();
         let mut vc = 0u64;
         let mut sum_sq = 0.0;
         let mut rc = 0u64;
@@ -441,9 +444,10 @@ impl Path {
             return;
         }
         match self.values.get(&at_ms) {
-            Some(held) if held.value != *value => {
+            Some(held) if held.value.as_ref() != value => {
                 self.conflicts += 1;
                 self.disputed.insert(at_ms);
+                self.extrema = statistic::History::default();
             }
             Some(_) => {}
             None => {
@@ -458,7 +462,7 @@ impl Path {
                         self.values.insert(
                             at_ms,
                             Point {
-                                value: value.clone(),
+                                value: std::sync::Arc::new(value.clone()),
                                 f: f_val,
                                 val_count: 1,
                                 sum_sq_ret: 0.0,
@@ -477,7 +481,7 @@ impl Path {
                         self.values.insert(
                             at_ms,
                             Point {
-                                value: value.clone(),
+                                value: std::sync::Arc::new(value.clone()),
                                 f: f_val,
                                 val_count: vc + 1,
                                 sum_sq_ret: next_sq,
@@ -489,7 +493,7 @@ impl Path {
                         self.values.insert(
                             at_ms,
                             Point {
-                                value: value.clone(),
+                                value: std::sync::Arc::new(value.clone()),
                                 f: f_val,
                                 val_count: 0,
                                 sum_sq_ret: 0.0,
@@ -520,7 +524,7 @@ impl Path {
     }
 
     pub fn value(&self, at_ms: i64) -> Option<&Q> {
-        self.values.get(&at_ms).map(|p| &p.value)
+        self.values.get(&at_ms).map(|p| p.value.as_ref())
     }
 
     /// The last value stated at or before `at_ms`.
@@ -528,7 +532,7 @@ impl Path {
         self.values
             .range(..=at_ms)
             .next_back()
-            .map(|(t, p)| (*t, &p.value))
+            .map(|(t, p)| (*t, p.value.as_ref()))
     }
 
     fn point_at_or_before(&self, at_ms: i64) -> Option<(i64, &Point)> {
@@ -1768,7 +1772,7 @@ impl Calibrated {
     pub(super) fn schedule_risk(&self) -> Option<(&(String,Vec<u8>),Q)> {
         self.inferred_schedule.as_ref().map(|key|(key,up(drivers::CONTAMINATION)))
     }
-    pub(super) fn statistic_key(&self) -> (u64,Option<bool>) {
+    pub(super) fn statistic_key(&self) -> StatisticKey {
         self.statistic.key()
     }
     fn log_inv(&self, first: u64) -> f64 {
@@ -1798,6 +1802,11 @@ impl Calibrated {
     /// the publisher and settlement disagree. Every endpoint shares that event.
     pub(super) fn recorded_below(&self, k: &Q, strict: bool) -> Result<(Q, Q), Refusal> {
         let c = self.law.boundary(k, strict)?;
+        let exclude_tie = self.law.program.places.is_none().then_some(strict);
+        if let Some(below) = self.statistic.crossed(&c, exclude_tie) {
+            let probability = if below { Q::one() } else { Q::zero() };
+            return Ok((probability.clone(), probability));
+        }
         let (lo, hi) = if let Some(mean) = self.statistic.exact(&self.law)? {
             // Every second published: the mean is exact, and so is which side of `c` it is.
             match mean.compare(&c) {

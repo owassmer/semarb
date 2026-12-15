@@ -453,6 +453,90 @@ fn four_publications_before_the_first_whole_second_price_without_settling() {
 }
 
 #[test]
+fn touch_rules_read_the_side_of_the_issuer_threshold() {
+    // Public markets extracted from 0043Z receipt 2187, rest/events_open.
+    let markets:serde_json::Value = serde_json::from_str(include_str!("tests/one_touch.json")).unwrap();
+    let payload = serde_json::json!({"events":[{"markets":markets}]});
+    let events = intake::declared_codecs().unwrap().decode(
+        "polymarket-us", "rest/events", "", 1, &serde_json::to_vec(&payload).unwrap(),
+    ).unwrap();
+    let mut folded = view::Folded::default();
+    for event in &events {
+        folded.apply(1, view::Stamp { wall_ns:1, monotonic_ns:1 }, event);
+    }
+    let file = rows();
+    let head = fed(&file[..100], None, None);
+    let listings = folded.resolved_listings();
+    assert_eq!(listings.len(), 4);
+    for listing in listings {
+        let rule = drivers::hypothesis::read(&listing, &head.paths, Some(&Q::one())).unwrap();
+        let (up, start) = rule.running_maximum.unwrap();
+        assert!(start < file[0].ms);
+        let regions = rule.regions.unwrap();
+        assert_eq!(regions.knots.len(), 1);
+        let strike = &regions.knots[0];
+        let pays = |i:usize| regions.cells[i] == vec![Some(Resolution::Determined(Q::one()))];
+        assert_eq!(up, *strike != Q::from_u64(40_000));
+        assert_eq!((pays(0),pays(1),pays(2)), (!up,*strike == Q::from_u64(150_000),up));
+        let mut altered = listing.clone();
+        altered.params.retain(|p| p.quantity.id().code() != b"window_start");
+        assert!(drivers::hypothesis::read(&altered, &head.paths, Some(&Q::one())).is_none());
+    }
+}
+
+#[test]
+fn recorded_excursions_survive_reversals_only_inside_complete_eligible_windows() {
+    let file = rows();
+    let mut head = fed(&file[..574], None, None);
+    let first = file[0].ms;
+    let at = file[573].ms;
+    let horizon = fixing(at + 60_000);
+    let mut forecast = head.law(&horizon, &instant(at)).unwrap();
+    let path = &head.paths[&brti()];
+    let high = Q::from_u64(47_257);
+    let low = Q::from_u64(47_156);
+    // Independently sorted middle 36 average 47257.03638... at [168,228),
+    // 47155.22611... at [374,434), and 47179.76305... at [514,574).
+    for (up, strike, expected) in [(true, &high, Q::zero()), (false, &low, Q::one())] {
+        forecast.statistic = statistic::Statistic::at(path, &forecast.law, at, 12, Some((up,first))).unwrap();
+        let (lo,hi) = forecast.recorded_below(strike,true).unwrap();
+        assert!(lo==expected && hi==expected);
+        let late = statistic::Statistic::at(path, &forecast.law, at, 12, Some((up,file[514].ms))).unwrap();
+        assert!(late.crossed(strike,None).is_none());
+        let early = statistic::Statistic::at(path, &forecast.law, file[100].ms, 12, Some((up,first))).unwrap();
+        assert!(early.crossed(strike,None).is_none());
+    }
+    let end = Program::of(&fixing(at+1000)).unwrap();
+    let completed = Law::at(&end,path,at).unwrap();
+    let full = statistic::Statistic::at(path, &completed, at, 12, Some((true,first))).unwrap();
+    let maximum = full.exact(&completed).unwrap().unwrap();
+    assert!(maximum.mul(&Q::from_u64(3600))==Q::from_u64(170_125_331));
+    assert_eq!(full.crossed(&maximum, Some(true)), Some(false));
+    assert_eq!(full.crossed(&maximum, Some(false)), None);
+    assert_eq!(full.crossed(&maximum, None), None);
+    let mut gap = fed(&file[168..228],Some(file[190].ms),None);
+    let path = gap.paths.get_mut(&brti()).unwrap();
+    let absent = statistic::Statistic::at(path, &forecast.law, at, 12, Some((true,first))).unwrap();
+    assert!(absent.crossed(&high,None).is_none());
+    path.note(file[190].ms, &file[190].value);
+    let repaired = statistic::Statistic::at(path, &forecast.law, at, 12, Some((true,first))).unwrap();
+    assert_eq!(repaired.crossed(&high,None),Some(false));
+
+    // Same publication times, different suffixes from a shared decision snapshot.
+    let original = fed(&file[..100],None,None);
+    let mut fork = original.snapshot();
+    let mut original = original;
+    for row in &file[100..228] {
+        original.observe(&spot(row.ms,&row.value)).unwrap();
+        fork.observe(&spot(row.ms,&file[0].value)).unwrap();
+    }
+    for (branch, hit) in [(&original,Some(false)), (&fork,None), (&original,Some(false))] {
+        let stat = statistic::Statistic::at(&branch.paths[&brti()], &forecast.law, at, 12, Some((true,first))).unwrap();
+        assert_eq!(stat.crossed(&high,None),hit);
+    }
+}
+
+#[test]
 fn recorded_range_terms_use_trimmed_terminal_values_and_the_native_scale() {
     let fixture:serde_json::Value=serde_json::from_slice(include_bytes!(
         "../../../../../rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json"

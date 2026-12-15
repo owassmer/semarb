@@ -30,7 +30,7 @@ fn number(word: &str) -> Option<u64> {
 pub(in crate::outcome::observation) struct Prediction {
     pub fixing: Fixing,
     pub tail: u64,
-    pub running_maximum: Option<bool>,
+    pub running_maximum: Option<(bool, i64)>,
     pub regions: Option<ClaimRegions>,
 }
 
@@ -57,7 +57,7 @@ fn scalar(listing: &Listing, parameter: &[u8]) -> Option<Q> {
     Some(value.clone())
 }
 
-fn binary(full: &Q, lower: Option<Q>, upper: Option<Q>) -> Option<ClaimRegions> {
+fn binary(full: &Q, lower: Option<Q>, upper: Option<Q>, inclusive: bool) -> Option<ClaimRegions> {
     if !full.is_positive() {
         return None;
     }
@@ -66,8 +66,8 @@ fn binary(full: &Q, lower: Option<Q>, upper: Option<Q>) -> Option<ClaimRegions> 
             (vec![a, b], vec![false, true, true, true, false])
         }
         (Some(a), Some(b)) if a == b => (vec![a], vec![false, true, false]),
-        (Some(a), None) => (vec![a], vec![false, true, true]),
-        (None, Some(b)) => (vec![b], vec![true, true, false]),
+        (Some(a), None) => (vec![a], vec![false, inclusive, true]),
+        (None, Some(b)) => (vec![b], vec![true, inclusive, false]),
         _ => return None,
     };
     let cells = inside
@@ -78,6 +78,44 @@ fn binary(full: &Q, lower: Option<Q>, upper: Option<Q>) -> Option<ClaimRegions> 
         })
         .collect();
     Some(ClaimRegions { knots, cells })
+}
+
+/// The issuer can describe a grid point either by the point itself or by
+/// the strict comparator at its neighbor. Preserve the side of the tie.
+fn includes_strike(listing: &Listing, up: bool, strike: &Q, places: u64) -> Option<bool> {
+    let ParamValue::Inline { text, .. } = field(listing, b"description")? else {
+        return None;
+    };
+    let Ok(body) = std::str::from_utf8(text.bytes()) else {
+        return None;
+    };
+    let direction = if up { " is above " } else { " is below " };
+    let (_, predicate) = body.split_once(direction)?;
+    let (price, _) = predicate.split_once(" at any point")?;
+    if price == "the price specified in the title" {
+        return Some(false);
+    }
+    let ("", digits) = price.split_once('$')? else {
+        return None;
+    };
+    let Ok(amount) = intake::forecast::number(&digits.replace(',', "")) else {
+        return None;
+    };
+    if amount == *strike {
+        return Some(false);
+    }
+    let Ok(precision) = u32::try_from(places) else {
+        return None;
+    };
+    let Ok(scale) = crate::outcome::observation::ten_pow(precision) else {
+        return None;
+    };
+    let difference = if up {
+        strike.sub(&amount)
+    } else {
+        amount.sub(strike)
+    };
+    (difference.mul(&scale.to_q()) == Q::one()).then_some(true)
 }
 
 pub(in crate::outcome::observation) fn read(
@@ -260,6 +298,7 @@ pub(in crate::outcome::observation) fn read(
         ],
     };
     let mut running_maximum = None;
+    let mut inclusive = true;
     let mut regions = None;
     if let Some(scale) = full {
         let exposure = super::exposures().get(series)?;
@@ -301,14 +340,30 @@ pub(in crate::outcome::observation) fn read(
                 (Some(k), None)
             }
             (b"ASSET_PRICE_MARKET_TYPE_ONE_TOUCH", None, None, Some(k))
-                if has("crosses") && has("any") && trimmed =>
+                if (has("crosses") || has("exceeds")) && has("any") && trimmed =>
             {
                 let upward = match named(listing, b"direction")? {
                     b"ASSET_PRICE_DIRECTION_UP" if has("above") && !has("below") => true,
                     b"ASSET_PRICE_DIRECTION_DOWN" if has("below") && !has("above") => false,
                     _ => return None,
                 };
-                running_maximum = Some(upward);
+                let ParamValue::Instant { value } = field(listing, b"window_start")? else {
+                    return None;
+                };
+                let Ok(start) = super::instant_ns(value) else {
+                    return None;
+                };
+                let Ok(end) = super::instant_ns(end) else {
+                    return None;
+                };
+                if start >= end || start.rem_euclid(1_000_000) != 0 {
+                    return None;
+                }
+                let Ok(start_ms) = i64::try_from(start.div_euclid(1_000_000)) else {
+                    return None;
+                };
+                inclusive = includes_strike(listing, upward, &k, places)?;
+                running_maximum = Some((upward, start_ms));
                 if upward {
                     (Some(k), None)
                 } else {
@@ -317,7 +372,7 @@ pub(in crate::outcome::observation) fn read(
             }
             _ => return None,
         };
-        regions = Some(binary(scale, lo, hi)?);
+        regions = Some(binary(scale, lo, hi, inclusive)?);
     } else if has("crosses") || has("any") && trimmed {
         return None;
     }

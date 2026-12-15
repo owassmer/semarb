@@ -1,0 +1,454 @@
+[
+  {
+    "active": true,
+    "archived": false,
+    "assetPriceTerms": {
+      "asset": {
+        "assetClass": "ASSET_CLASS_CRYPTO",
+        "symbol": "btc"
+      },
+      "assetName": "",
+      "chart": null,
+      "contractMonth": "",
+      "direction": "ASSET_PRICE_DIRECTION_UP",
+      "horizon": "yearly",
+      "indexSymbol": "BRTI",
+      "marketType": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH",
+      "nextWindowStart": "2027-01-01T05:00:00Z",
+      "pendingPriceToBeat": null,
+      "priceDecimals": 2,
+      "priceToBeat": null,
+      "priceUnit": "",
+      "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+      "rangeLower": null,
+      "rangeUpper": null,
+      "settlementPrice": null,
+      "strike": {
+        "currency": "USD",
+        "value": "150000"
+      },
+      "windowEnd": "2027-01-01T05:00:00Z",
+      "windowStart": "2026-07-08T19:45:00Z"
+    },
+    "bestAskQuote": {
+      "currency": "USD",
+      "value": "0.0100"
+    },
+    "category": "crypto",
+    "closed": false,
+    "comboEnabled": false,
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPC.pdf",
+    "createdAt": "2026-07-10T15:56:07Z",
+    "description": "This market will settle to Yes if the price of Bitcoin is above $149,999.99 at any point before 12:00 AM ET on January 1, 2027.\n\nOutcome sourced from CF Benchmarks' Bitcoin Real-Time Index.\n\nThe market settles based on the CF Bitcoin Real-Time Index (BRTI) using a trimmed mean calculation over any sixty second period, excluding the top 20% and bottom 20% of values. If this trimmed mean crosses the threshold at any point, the market settles to Yes. Otherwise, the market settles to No.",
+    "endDate": "2027-01-15T04:00:00Z",
+    "ep3Status": "OPEN",
+    "ep3SyncedAt": "2026-10-29T12:04:56Z",
+    "eventSubcategory": "COIN",
+    "feeCoefficient": 0.11,
+    "gameStartTime": "2026-07-08T19:45:00Z",
+    "hidden": false,
+    "id": "208964",
+    "manualActivation": false,
+    "marketSides": [
+      {
+        "createdAt": "2026-07-10T15:56:07Z",
+        "description": "Yes",
+        "id": "417562",
+        "identifier": "cpc-btc-150k-12-31-2026",
+        "long": true,
+        "marketId": 208964,
+        "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+        "price": "0.0100",
+        "quote": {
+          "currency": "USD",
+          "value": "0.0100"
+        },
+        "tradable": true,
+        "updatedAt": "2026-07-10T15:56:07Z"
+      },
+      {
+        "createdAt": "2026-07-10T15:56:07Z",
+        "description": "No",
+        "id": "417563",
+        "identifier": "cpc-btc-150k-12-31-2026",
+        "long": false,
+        "marketId": 208964,
+        "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+        "tradable": true,
+        "updatedAt": "2026-07-10T15:56:07Z"
+      }
+    ],
+    "marketType": "futures",
+    "minimumTradeQty": 0.01,
+    "orderPriceMinTickSize": 0.01,
+    "outcomePrices": "[\"0.0100\"]",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "politics": null,
+    "protectedMarketAvailable": false,
+    "question": "When will Bitcoin hit $150k?",
+    "singlesRfqConfig": {
+      "enabled": true,
+      "maxQuoteAgeSeconds": 30,
+      "midpointDeviation": 0.2,
+      "minOrderValueUsd": 500,
+      "quoteWindows": [
+        {
+          "windowMs": "400"
+        }
+      ],
+      "ruleName": "singles-rfq-half-markets",
+      "version": "singles-half-markets-v3"
+    },
+    "slug": "cpc-btc-150k-12-31-2026",
+    "sportsMarketType": "futures",
+    "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_FUTURE",
+    "startDate": "2026-07-10T15:56:07Z",
+    "status": "MARKET_STATUS_OPEN",
+    "tags": [],
+    "title": "Before January 2027",
+    "titleShort": "Before January 2027",
+    "updatedAt": "2026-12-15T00:10:29Z"
+  },
+  {
+    "active": true,
+    "archived": false,
+    "assetPriceTerms": {
+      "asset": {
+        "assetClass": "ASSET_CLASS_CRYPTO",
+        "symbol": "btc"
+      },
+      "assetName": "",
+      "chart": null,
+      "contractMonth": "",
+      "direction": "ASSET_PRICE_DIRECTION_DOWN",
+      "horizon": "yearly",
+      "indexSymbol": "BRTI",
+      "marketType": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH",
+      "nextWindowStart": "2027-01-01T05:00:00Z",
+      "pendingPriceToBeat": null,
+      "priceDecimals": 2,
+      "priceToBeat": null,
+      "priceUnit": "",
+      "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+      "rangeLower": null,
+      "rangeUpper": null,
+      "settlementPrice": null,
+      "strike": {
+        "currency": "USD",
+        "value": "40000"
+      },
+      "windowEnd": "2027-01-01T05:00:00Z",
+      "windowStart": "2026-07-10T15:53:00Z"
+    },
+    "bestAskQuote": {
+      "currency": "USD",
+      "value": "0.3800"
+    },
+    "bestBidQuote": {
+      "currency": "USD",
+      "value": "0.3700"
+    },
+    "category": "crypto",
+    "closed": false,
+    "comboEnabled": false,
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPC.pdf",
+    "createdAt": "2026-07-21T15:49:06Z",
+    "description": "This market will settle to Yes if the price of Bitcoin is below $40,000.00 at any point from the creation of this market until 12:00 AM ET on January 1, 2027.\n\nOutcome sourced from CF Benchmarks' Bitcoin Real-Time Index.\n\nThe market settles based on the CF Bitcoin Real-Time Index (BRTI) using a trimmed mean calculation over any sixty second period, excluding the top 20% and bottom 20% of values. If this trimmed mean crosses the threshold at any point, the market settles to Yes. Otherwise, the market settles to No.",
+    "endDate": "2027-01-15T04:00:00Z",
+    "ep3Status": "OPEN",
+    "ep3SyncedAt": "2026-10-29T12:04:56Z",
+    "eventSubcategory": "COIN",
+    "feeCoefficient": 0.11,
+    "gameStartTime": "2026-07-10T15:53:00Z",
+    "hidden": false,
+    "id": "268679",
+    "manualActivation": false,
+    "marketSides": [
+      {
+        "createdAt": "2026-07-21T15:49:06Z",
+        "description": "Yes",
+        "id": "536922",
+        "identifier": "cpc-btc-hitprice-low-yr-12-31-2026-40k",
+        "long": true,
+        "marketId": 268679,
+        "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+        "price": "0.3700",
+        "quote": {
+          "currency": "USD",
+          "value": "0.3800"
+        },
+        "tradable": true,
+        "updatedAt": "2026-07-21T15:49:06Z"
+      },
+      {
+        "createdAt": "2026-07-21T15:49:06Z",
+        "description": "No",
+        "id": "536923",
+        "identifier": "cpc-btc-hitprice-low-yr-12-31-2026-40k",
+        "long": false,
+        "marketId": 268679,
+        "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+        "price": "0.3800",
+        "quote": {
+          "currency": "USD",
+          "value": "0.63"
+        },
+        "tradable": true,
+        "updatedAt": "2026-07-21T15:49:06Z"
+      }
+    ],
+    "marketType": "futures",
+    "minimumTradeQty": 0.01,
+    "orderPriceMinTickSize": 0.01,
+    "outcomePrices": "[\"0.3700\",\"0.3800\"]",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "politics": null,
+    "protectedMarketAvailable": false,
+    "question": "How low will Bitcoin get this year?",
+    "singlesRfqConfig": {
+      "enabled": true,
+      "maxQuoteAgeSeconds": 30,
+      "midpointDeviation": 0.2,
+      "minOrderValueUsd": 500,
+      "quoteWindows": [
+        {
+          "windowMs": "400"
+        }
+      ],
+      "ruleName": "singles-rfq-half-markets",
+      "version": "singles-half-markets-v3"
+    },
+    "slug": "cpc-btc-hitprice-low-yr-12-31-2026-40k",
+    "sortOrder": 4,
+    "sportsMarketType": "futures",
+    "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_FUTURE",
+    "startDate": "2026-07-21T15:49:06Z",
+    "status": "MARKET_STATUS_OPEN",
+    "tags": [],
+    "title": "Below $40,000.00",
+    "titleShort": "Below $40,000.00",
+    "updatedAt": "2026-12-15T00:40:50Z"
+  },
+  {
+    "active": true,
+    "archived": false,
+    "assetPriceTerms": {
+      "asset": {
+        "assetClass": "ASSET_CLASS_CRYPTO",
+        "symbol": "btc"
+      },
+      "assetName": "",
+      "chart": null,
+      "contractMonth": "",
+      "direction": "ASSET_PRICE_DIRECTION_UP",
+      "horizon": "yearly",
+      "indexSymbol": "BRTI",
+      "marketType": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH",
+      "nextWindowStart": "2027-01-01T05:00:00Z",
+      "pendingPriceToBeat": null,
+      "priceDecimals": 2,
+      "priceToBeat": null,
+      "priceUnit": "",
+      "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+      "rangeLower": null,
+      "rangeUpper": null,
+      "settlementPrice": null,
+      "strike": {
+        "currency": "USD",
+        "value": "100000"
+      },
+      "windowEnd": "2027-01-01T05:00:00Z",
+      "windowStart": "2026-07-13T19:40:00Z"
+    },
+    "bestAskQuote": {
+      "currency": "USD",
+      "value": "0.0100"
+    },
+    "category": "crypto",
+    "closed": false,
+    "comboEnabled": false,
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPC.pdf",
+    "createdAt": "2026-07-21T16:17:21Z",
+    "description": "This market will settle to Yes if the price of Bitcoin is above $100,000.00 at any point after the creation of this market and before 12:00 AM ET on January 1, 2027.\n\nOutcome sourced from CF Benchmarks' Bitcoin Real-Time Index.\n\nThe market settles based on the CF Bitcoin Real-Time Index (BRTI) using a trimmed mean calculation over any sixty second period, excluding the top 20% and bottom 20% of values. If this trimmed mean crosses the threshold at any point, the market settles to Yes. Otherwise, the market settles to No.",
+    "endDate": "2027-01-15T04:00:00Z",
+    "ep3Status": "OPEN",
+    "ep3SyncedAt": "2026-10-29T12:04:56Z",
+    "eventSubcategory": "COIN",
+    "feeCoefficient": 0.11,
+    "gameStartTime": "2026-07-13T19:40:00Z",
+    "hidden": false,
+    "id": "268831",
+    "manualActivation": false,
+    "marketSides": [
+      {
+        "createdAt": "2026-07-21T16:17:21Z",
+        "description": "Yes",
+        "id": "537226",
+        "identifier": "cpc-btc-100k-12-31-2026",
+        "long": true,
+        "marketId": 268831,
+        "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+        "price": "0.0100",
+        "quote": {
+          "currency": "USD",
+          "value": "0.0100"
+        },
+        "tradable": true,
+        "updatedAt": "2026-07-21T16:17:21Z"
+      },
+      {
+        "createdAt": "2026-07-21T16:17:21Z",
+        "description": "No",
+        "id": "537227",
+        "identifier": "cpc-btc-100k-12-31-2026",
+        "long": false,
+        "marketId": 268831,
+        "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+        "tradable": true,
+        "updatedAt": "2026-07-21T16:17:21Z"
+      }
+    ],
+    "marketType": "futures",
+    "minimumTradeQty": 0.01,
+    "orderPriceMinTickSize": 0.01,
+    "outcomePrices": "[\"0.0100\"]",
+    "outcomes": "[\"No\",\"Yes\"]",
+    "politics": null,
+    "protectedMarketAvailable": false,
+    "question": "When will Bitcoin cross $100k again?",
+    "singlesRfqConfig": {
+      "enabled": true,
+      "maxQuoteAgeSeconds": 30,
+      "midpointDeviation": 0.2,
+      "minOrderValueUsd": 500,
+      "quoteWindows": [
+        {
+          "windowMs": "400"
+        }
+      ],
+      "ruleName": "singles-rfq-half-markets",
+      "version": "singles-half-markets-v3"
+    },
+    "slug": "cpc-btc-100k-12-31-2026",
+    "sortOrder": 4,
+    "sportsMarketType": "futures",
+    "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_FUTURE",
+    "startDate": "2026-07-21T16:17:21Z",
+    "status": "MARKET_STATUS_OPEN",
+    "tags": [],
+    "title": "Before January 2027",
+    "titleShort": "Before January 2027",
+    "updatedAt": "2026-12-14T22:11:30Z"
+  },
+  {
+    "active": true,
+    "archived": false,
+    "assetPriceTerms": {
+      "asset": {
+        "assetClass": "ASSET_CLASS_CRYPTO",
+        "symbol": "btc"
+      },
+      "assetName": "",
+      "chart": null,
+      "contractMonth": "",
+      "direction": "ASSET_PRICE_DIRECTION_UP",
+      "horizon": "yearly",
+      "indexSymbol": "BRTI",
+      "marketType": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH",
+      "nextWindowStart": "2027-01-01T05:00:00Z",
+      "pendingPriceToBeat": null,
+      "priceDecimals": 2,
+      "priceToBeat": null,
+      "priceUnit": "",
+      "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+      "rangeLower": null,
+      "rangeUpper": null,
+      "settlementPrice": null,
+      "strike": {
+        "currency": "USD",
+        "value": "200000"
+      },
+      "windowEnd": "2027-01-01T05:00:00Z",
+      "windowStart": "2026-07-21T16:56:00Z"
+    },
+    "bestAskQuote": {
+      "currency": "USD",
+      "value": "0.0100"
+    },
+    "category": "crypto",
+    "closed": false,
+    "comboEnabled": false,
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPC.pdf",
+    "createdAt": "2026-07-21T17:34:15Z",
+    "description": "This market will settle to Yes if the price of Bitcoin is above the price specified in the title at any point after the creation of this market and before 12:00 AM ET on January 1, 2027. Otherwise, this market will settle to No.\n\nOutcome sourced from CF Benchmarks' Bitcoin Real-Time Index.\n\nThe market settles based on the CF Bitcoin Real-Time Index (BRTI) using a trimmed mean calculation over any sixty second period, excluding the top 20% and bottom 20% of values. If this trimmed mean exceeds the price specified in the title at any point during the measurement period, the market settles to Yes.",
+    "endDate": "2027-01-15T04:00:00Z",
+    "ep3Status": "OPEN",
+    "ep3SyncedAt": "2026-10-29T12:04:56Z",
+    "eventSubcategory": "COIN",
+    "feeCoefficient": 0.11,
+    "gameStartTime": "2026-07-21T16:56:00Z",
+    "hidden": false,
+    "id": "269271",
+    "manualActivation": false,
+    "marketSides": [
+      {
+        "createdAt": "2026-07-21T17:34:15Z",
+        "description": "Yes",
+        "id": "538106",
+        "identifier": "cpc-btc-above-yr-12-31-2026-200k",
+        "long": true,
+        "marketId": 269271,
+        "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+        "price": "0.0100",
+        "quote": {
+          "currency": "USD",
+          "value": "0.0100"
+        },
+        "tradable": true,
+        "updatedAt": "2026-07-21T17:34:15Z"
+      },
+      {
+        "createdAt": "2026-07-21T17:34:15Z",
+        "description": "No",
+        "id": "538107",
+        "identifier": "cpc-btc-above-yr-12-31-2026-200k",
+        "long": false,
+        "marketId": 269271,
+        "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+        "tradable": true,
+        "updatedAt": "2026-07-21T17:34:15Z"
+      }
+    ],
+    "marketType": "futures",
+    "minimumTradeQty": 0.01,
+    "orderPriceMinTickSize": 0.01,
+    "outcomePrices": "[\"0.0100\"]",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "politics": null,
+    "protectedMarketAvailable": false,
+    "question": "Will Bitcoin be above ___ in 2026?",
+    "singlesRfqConfig": {
+      "enabled": true,
+      "maxQuoteAgeSeconds": 30,
+      "midpointDeviation": 0.2,
+      "minOrderValueUsd": 500,
+      "quoteWindows": [
+        {
+          "windowMs": "400"
+        }
+      ],
+      "ruleName": "singles-rfq-half-markets",
+      "version": "singles-half-markets-v3"
+    },
+    "slug": "cpc-btc-above-yr-12-31-2026-200k",
+    "sortOrder": 1,
+    "sportsMarketType": "futures",
+    "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_FUTURE",
+    "startDate": "2026-07-21T17:34:15Z",
+    "status": "MARKET_STATUS_OPEN",
+    "tags": [],
+    "title": "$200,000",
+    "titleShort": "$200,000",
+    "updatedAt": "2026-12-15T00:40:50Z"
+  }
+]
