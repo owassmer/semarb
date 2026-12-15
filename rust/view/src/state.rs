@@ -1755,6 +1755,7 @@ pub struct View {
     history_revisions: BTreeMap<(String, String, String), BTreeMap<String, Vec<SourceVersion>>>,
     /// The cut at which a record last added to or changed each account ([`Self::account_changed_at`]).
     account_changes: BTreeMap<(String, String), u64>,
+    term_changes: std::sync::OnceLock<BTreeMap<(String, String), u64>>,
     /// Ended listings leave the state, except those our records name ([`retire`]).
     retirement: retire::Retirement,
     /// What custody holds of each pinned listing: the newest pin of it on the tape, by the catalog
@@ -2656,14 +2657,22 @@ impl View {
             } => {
                 let key = (origin.clone(), account.clone(), scoped_key(scope.id()));
                 let entry = self.account_terms.entry(key).or_default();
-                let changed = (*replace_scope && entry.params.len() != params.len())
-                    || params.iter().any(|p| !entry.params.contains(p));
-                if *replace_scope {
-                    entry.params.clear();
-                }
-                upsert_params(&mut entry.params, params);
+                let changed = if *replace_scope {
+                    // Match the fold's last value per quantity, even if a
+                    // replacement repeats a key while withdrawing another.
+                    let mut next = Vec::with_capacity(params.len());
+                    upsert_params(&mut next, params);
+                    let changed = entry.params != next;
+                    entry.params = next;
+                    changed
+                } else {
+                    let changed = params.iter().any(|param| !entry.params.contains(param));
+                    upsert_params(&mut entry.params, params);
+                    changed
+                };
                 if changed || entry.records.is_empty() {
                     push_unique_record(&mut entry.records, rec_mag);
+                    self.note_private_terms(origin, account, cut);
                 }
             }
             Event::AccountLifecycle {
@@ -2687,6 +2696,7 @@ impl View {
                         stamp,
                         cut,
                     });
+                self.note_private_terms(origin, account, cut);
             }
             Event::VenueTermDeclared(record) => {
                 let key = (record.origin.clone(), record.id.clone());
@@ -6991,11 +7001,37 @@ impl View {
         self.account_terms.len()
     }
 
-    /// First observations, amendments and lifecycle changes invalidate the
-    /// current charge or margin binding. Equal redelivery adds no term record.
-    pub fn account_terms_changed_since(&self,origin:&str,account:&str,cut:u64)->bool{
-        self.account_terms.iter().any(|((o,a,_),v)|o==origin && a==account && v.records.iter().any(|n|!matches!(n,Mag::Small{value} if *value<cut)))
-        || self.account_lifecycles.iter().any(|((o,a,_),v)|o==origin && a==account && v.iter().any(|l|l.cut>=cut))
+    fn note_private_terms(&mut self, origin: &str, account: &str, cut: u64) {
+        self.bindings.account_changed(origin, account);
+        if let Some(index) = self.term_changes.get_mut() {
+            let last = index.entry((origin.to_owned(), account.to_owned())).or_default();
+            *last = (*last).max(cut);
+        }
+    }
+
+    /// Rebuild once on first use after restore. Menu cuts and prepared grants
+    /// follow the same private term revisions, including scope withdrawals.
+    pub fn account_terms_changed_since(&self, origin: &str, account: &str, cut: u64) -> bool {
+        let changes = self.term_changes.get_or_init(|| {
+            let mut changes = BTreeMap::new();
+            for ((venue, owner, _), entry) in &self.account_terms {
+                let last = changes.entry((venue.clone(), owner.clone())).or_insert(0_u64);
+                for record in &entry.records {
+                    *last = (*last).max(match record {
+                        Mag::Small { value } => *value,
+                        Mag::Wide { .. } => u64::MAX,
+                    });
+                }
+            }
+            for ((venue, owner, _), history) in &self.account_lifecycles {
+                let last = changes.entry((venue.clone(), owner.clone())).or_default();
+                for record in history {
+                    *last = (*last).max(record.cut);
+                }
+            }
+            changes
+        });
+        changes.get(&(origin.to_owned(), account.to_owned())).is_some_and(|last| *last >= cut)
     }
 
     /// Return all account-private lifecycle histories keyed strictly by `(origin, account, target_key)`.
@@ -9592,16 +9628,27 @@ mod tests {
             origin: origin.into(), account: "primary".into(), scope: Agreement::of(Scoped::of(b"account", b"fee_tiers")),
             replace_scope: true, params,
         };
-        fold.apply(1, stamp(1), &statement(vec![Param {
+        let tier = statement(vec![Param {
             quantity: Quantity::of(Scoped::of(b"term", b"maker_rate.KXBTCPERP")),
             value: ParamValue::Scalar { value: ratio(2, 10000) },
-        }]));
+        }]);
+        fold.apply(1, stamp(1), &tier);
+        let binding = fold.view.bind_custody(origin, "primary", std::slice::from_ref(&btc), None);
+        let grant = CustodyBinding::subscribe(std::iter::once(&binding));
+        assert!(fold.view.account_terms_changed_since(origin, "primary", 1));
+        fold.apply(2, stamp(2), &tier);
+        assert!(grant.current());
+        assert!(!fold.view.account_terms_changed_since(origin, "primary", 2));
         assert!(fold.view.resolve_rate(origin, "primary", &btc, &rate, |_| None) == Ok(ratio(2, 10000)));
         assert!(fold.view.resolve_rate(origin, "other", &btc, &rate, |_| None).is_err());
         assert!(fold.view.resolve_rate(origin, "primary", &eth, &rate, |_| None).is_err());
         assert!(fold.view.resolve_rate(origin, "primary", &btc,
             &RateSource::AccountParam("maker_rate".into()), |_| None).is_err());
-        fold.apply(2, stamp(2), &statement(Vec::new()));
+        fold.apply(3, stamp(3), &statement(Vec::new()));
+        assert!(!grant.current());
+        assert!(fold.view.account_terms_changed_since(origin, "primary", 3));
+        assert!(!fold.view.account_terms_changed_since(origin, "other", 3));
+        assert!(!fold.view.account_terms_changed_since(origin, "primary", 4));
         assert!(fold.view.resolve_rate(origin, "primary", &btc, &rate, |_| None).is_err());
     }
 
@@ -9678,6 +9725,9 @@ mod tests {
                 }],
             },
         );
+        assert!(!view.account_terms_changed_since("kalshi", "acct-a", 4));
+        let binding = view.bind_custody("kalshi", "acct-a", &[], None);
+        let grant = CustodyBinding::subscribe(std::iter::once(&binding));
         let og_target = Agreement::of(Scoped::of(b"kalshi order_group", b"og-1"));
         view.apply(
             4,
@@ -9691,6 +9741,16 @@ mod tests {
                 effective_at: None,
             },
         );
+
+        assert!(!grant.current());
+        let mut bytes = Vec::new();
+        crate::encoding::Encoded::encode(&view.view, &mut bytes);
+        let restored: View = crate::encoding::decode_all(&bytes).expect("restore private terms");
+        for ledger in [&view.view, &restored] {
+            assert!(ledger.account_terms_changed_since("kalshi", "acct-a", 4));
+            assert!(!ledger.account_terms_changed_since("kalshi", "acct-a", 5));
+            assert!(!ledger.account_terms_changed_since("kalshi", "acct-b", 0));
+        }
 
         let resolved = view.listing(&market_ag).expect("public listing");
         assert!(
@@ -11060,5 +11120,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index, depth_events, deliveries, bindings, adoption, reservation_index, reserve_notices });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived term_changes, funding_index, depth_events, deliveries, bindings, adoption, reservation_index, reserve_notices });
 crate::encoding::record!(OpenSet { members, completed, closed });
