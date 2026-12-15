@@ -1,6 +1,9 @@
 {
   "schema_version": 1,
   "origin": "kalshi-margin",
+  "sbe_schemas": [
+    {"package": "kalshi.margin.sbe", "doc_key": "kalshi_margin_sbe_xml", "sha256": "938985b8bee22c3a11a67f95eda90184ef5664fc95292ab75320fa2aa1bb6d6c", "file": "sources/938985b8bee22c3a11a67f95eda90184ef5664fc95292ab75320fa2aa1bb6d6c.xml"}
+  ],
   "readers": {
     "ws/margin": "kalshi-margin.ws",
     "rest/margin_markets": "kalshi-margin.markets",

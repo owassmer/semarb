@@ -556,7 +556,7 @@ impl Codecs {
     /// are that plane's: an account's or a catalog's poll states none), for one the declaration
     /// binds to a declared message that states no book, and for one it binds to nothing.
     pub fn book_reader(self: &Arc<Self>, origin: &str, channel: &str, account: &str, stream_id: u64) -> Option<crate::message::books::BookReader> {
-        use crate::message::books::BookReader;
+        use crate::message::books::{Binary, BookReader};
         let market = match self.binding(origin, channel) {
             Ok((grammar, _)) => {
                 matches!(self.with_planes(origin, channel, |planes| Ok(planes.of_channel(grammar))), Ok(Some(place)) if place.has(crate::Plane::Market))
@@ -568,7 +568,13 @@ impl Codecs {
         }
         match self.reader(origin, channel) {
             Ok((Reader::Declared(message), _)) => BookReader::declared(message, origin, channel),
-            Ok(_) => Some(BookReader::decoded(Arc::clone(self), origin, channel, account, stream_id)),
+            Ok((Reader::Kalshi(kalshi::Reader::Ws), _)) => {
+                Some(BookReader::decoded(Arc::clone(self), origin, channel, account, stream_id, Some(Binary::KalshiPredictions)))
+            }
+            Ok((Reader::KalshiMargin(kalshi::MarginReader::Ws), _)) => {
+                Some(BookReader::decoded(Arc::clone(self), origin, channel, account, stream_id, Some(Binary::KalshiMargin)))
+            }
+            Ok(_) => Some(BookReader::decoded(Arc::clone(self), origin, channel, account, stream_id, None)),
             Err(_) => None,
         }
     }

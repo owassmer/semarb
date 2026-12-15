@@ -110,6 +110,19 @@ pub struct Decimal64 {
 }
 
 impl Figure {
+    /// A figure a binary venue writes as a whole number of 10^-`scale` (a price of 10,000 units per
+    /// dollar is `units` at scale 4), as [`Figure::of`] gives the same value: its decimal in the
+    /// fewest places that state it, and its sign.
+    pub fn from_units(units: i64, scale: u8) -> Self {
+        let ten = POW10[1].unsigned_abs();
+        let (mut mantissa, mut trailing) = (u128::from(units.unsigned_abs()), 0usize);
+        while mantissa != 0 && mantissa % u128::from(ten) == 0 {
+            mantissa /= u128::from(ten);
+            trailing += 1;
+        }
+        Self { decimal: Decimal64::from_digits(units < 0, mantissa, trailing, usize::from(scale)), sign: units.cmp(&0) }
+    }
+
     /// An exact figure, as its integer form and its sign.
     pub fn of(q: &Q) -> Self {
         let sign = match q {

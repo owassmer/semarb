@@ -19,6 +19,9 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
+#[path = "build_sbe.rs"]
+mod sbe;
+
 /// One step of a path into a record: `.name`, `[*]`, or `[n]`, the element at position `n` of
 /// an array the venue writes as a tuple (a book level's `[action, price, amount]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2354,5 +2357,14 @@ fn main() -> Result<(), String> {
     }
     embedded.push_str("];\n");
     let out = out_dir.join("sources.rs");
-    std::fs::write(&out, embedded).map_err(|e| format!("{}: {e}", out.display()))
+    std::fs::write(&out, embedded).map_err(|e| format!("{}: {e}", out.display()))?;
+    // The decoders of the binary schemas the declarations state, from the archived schemas.
+    println!("cargo:rerun-if-changed=build_sbe.rs");
+    let evidence = dir.join("../evidence");
+    let (decoders, schemas) = sbe::generate(&sources, &evidence)?;
+    for schema in schemas {
+        println!("cargo:rerun-if-changed={}", schema.display());
+    }
+    let out = out_dir.join("sbe.rs");
+    std::fs::write(&out, decoders).map_err(|e| format!("{}: {e}", out.display()))
 }

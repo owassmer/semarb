@@ -23,6 +23,7 @@ pub mod pmus;
 pub mod provenance;
 pub mod relay;
 pub mod release;
+pub mod sbe;
 pub mod sources;
 pub mod superseded;
 pub mod terms;

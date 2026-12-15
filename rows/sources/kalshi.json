@@ -1,6 +1,9 @@
 {
   "schema_version": 1,
   "origin": "kalshi",
+  "sbe_schemas": [
+    {"package": "kalshi.predictions.sbe", "doc_key": "kalshi_predictions_sbe_xml", "sha256": "bc790e3162b8c29ab730aa688764f49991d0e0bdefc707d7adaf42b2e81e4a16", "file": "sources/bc790e3162b8c29ab730aa688764f49991d0e0bdefc707d7adaf42b2e81e4a16.xml"}
+  ],
   "readers": {
     "ws/v2": "kalshi.ws",
     "rest/balance": "kalshi.balance",

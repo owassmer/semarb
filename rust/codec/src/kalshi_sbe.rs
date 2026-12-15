@@ -1,87 +1,36 @@
-//! Native zero-JSON, zero-`f64` decoder for Kalshi Predictions SBE v1
-//! (`Sec-WebSocket-Protocol: kalshi.predictions.sbe.v1`).
+//! Kalshi Predictions SBE v1 (`Sec-WebSocket-Protocol: kalshi.predictions.sbe.v1`): what each
+//! message of the schema states, as the desk's events.
 //!
-//! Realizes every message template (`1..=9`, `16..=27`, `32..=34`) directly from the archived
-//! little-endian SBE XML schema
-//! (`rows/evidence/sources/bc790e3162b8c29ab730aa688764f49991d0e0bdefc707d7adaf42b2e81e4a16.xml`),
-//! preserving exact fixed-point integer ratios (`exact::num::Q`), forward-compatible SBE
-//! `blockLength` advancement, and strict `DecodeError` rejection on truncated frames, wrong
-//! schema/version headers, or unrecognized template IDs.
+//! A frame is read by the decoder `build.rs` writes from the archived schema itself
+//! (`crate::sbe::kalshi_predictions_sbe`, from
+//! `rows/evidence/sources/bc790e3162b8c29ab730aa688764f49991d0e0bdefc707d7adaf42b2e81e4a16.xml`,
+//! which `kalshi.json` states as its `sbe_schemas`): the header names the schema and its version,
+//! every block is at least the length the schema lays out (a later version's longer block is passed
+//! over), every group and piece of data is read whole, and nothing follows the message. Here is
+//! only what the fields mean: prices of 10,000 units per dollar and counts of 100 per contract as
+//! exact rationals, NO levels in YES price space unless the session asked for YES prices, and each
+//! message as the events it states.
 
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Scoped};
 use exact::num::{PosMag, Sign, Q};
 use exact::schema::{BookExtent, BookLevel, Side};
 use view::{
-    Event, LevelOp, LevelUpdate, LifecycleKind, OrderIntent, RfqAction, RfqDetails, RfqLegSelection,
+    Event, Figure, LevelOp, LevelUpdate, LifecycleKind, OrderIntent, RfqAction, RfqDetails, RfqLegSelection,
 };
 
+use crate::message::books::{BinaryBook, BinaryStated};
 use crate::num::{unix_millis_instant, usd_asset};
+use crate::sbe::kalshi_predictions_sbe as schema;
+use crate::sbe::Refusal;
 use crate::DecodeError;
 
 const ORIGIN: &str = "kalshi";
-const SBE_SCHEMA_ID: u16 = 1;
-const SBE_VERSION: u16 = 1;
-
-// Template IDs from `kalshi.predictions.sbe` schema v1.
-const T_ORDERBOOK_SNAPSHOT: u16 = 1;
-const T_ORDERBOOK_DELTA: u16 = 2;
-const T_OWNER_ORDERBOOK_DELTA: u16 = 3;
-const T_TRADE: u16 = 4;
-const T_TICKER: u16 = 5;
-const T_FILL: u16 = 6;
-const T_USER_ORDER: u16 = 7;
-const T_MARKET_POSITION: u16 = 8;
-const T_ORDER_GROUP_UPDATES: u16 = 9;
-const T_RFQ_CREATED: u16 = 16;
-const T_RFQ_DELETED: u16 = 17;
-const T_QUOTE_CREATED: u16 = 18;
-const T_QUOTE_ACCEPTED: u16 = 19;
-const T_QUOTE_EXECUTED: u16 = 20;
-const T_RFQ_BATCH_CREATED: u16 = 21;
-const T_RFQ_BATCH_DELETED: u16 = 22;
-const T_BATCH_QUOTE_CREATED: u16 = 23;
-const T_RFQ_BATCH_BEST_QUOTES: u16 = 24;
-const T_BATCH_QUOTE_ACCEPTED: u16 = 25;
-const T_RFQ_BATCH_EXECUTED: u16 = 26;
-const T_BATCH_QUOTE_EXECUTED: u16 = 27;
-const T_CFBENCHMARKS_VALUE: u16 = 32;
 /// The channels Kalshi relays a publisher's series on, by Kalshi's own names for them; which
 /// publisher each carries is kalshi.json's `relays`.
 const CFB_VALUE: &str = "cfbenchmarks_value";
 const CFB_VALUE_5HZ: &str = "cfbenchmarks_value_5hz";
 const PYTH_VALUE: &str = "pyth_value";
-const T_CFBENCHMARKS_VALUE_5HZ: u16 = 33;
-const T_PYTH_VALUE: u16 = 34;
-
-/// Authoritative `(template_id, min_block_length)` schema table for Kalshi Predictions SBE v1,
-/// verified automatically against the archived SBE XML schema (`bc790e31...xml`) in `cargo test`.
-pub const KALSHI_SBE_SCHEMA_TABLE: &[(u16, usize)] = &[
-    (T_ORDERBOOK_SNAPSHOT, 57),
-    (T_ORDERBOOK_DELTA, 75),
-    (T_OWNER_ORDERBOOK_DELTA, 83),
-    (T_TRADE, 68),
-    (T_TICKER, 118),
-    (T_FILL, 121),
-    (T_USER_ORDER, 173),
-    (T_MARKET_POSITION, 105),
-    (T_ORDER_GROUP_UPDATES, 50),
-    (T_RFQ_CREATED, 95),
-    (T_RFQ_DELETED, 94),
-    (T_QUOTE_CREATED, 160),
-    (T_QUOTE_ACCEPTED, 158),
-    (T_QUOTE_EXECUTED, 117),
-    (T_RFQ_BATCH_CREATED, 77),
-    (T_RFQ_BATCH_DELETED, 76),
-    (T_BATCH_QUOTE_CREATED, 85),
-    (T_RFQ_BATCH_BEST_QUOTES, 63),
-    (T_BATCH_QUOTE_ACCEPTED, 118),
-    (T_RFQ_BATCH_EXECUTED, 85),
-    (T_BATCH_QUOTE_EXECUTED, 85),
-    (T_CFBENCHMARKS_VALUE, 78),
-    (T_CFBENCHMARKS_VALUE_5HZ, 57),
-    (T_PYTH_VALUE, 57),
-];
 
 fn listing(ticker: &str) -> Agreement {
     Agreement::of(Scoped::of(b"kalshi market", ticker.as_bytes()))
@@ -166,173 +115,92 @@ fn q_from_ieee754_bits(bits: u64, channel: &str) -> Result<Q, DecodeError> {
     Ok(val.mul(&factor))
 }
 
-fn decode_index_number8(kind: u8, mantissa_or_bits: i64, channel: &str) -> Result<Q, DecodeError> {
-    match kind {
-        0 => Ok(q_scaled_i64(mantissa_or_bits, 100_000_000)),
-        1 => Ok(Q::zero()),
-        2 => q_from_ieee754_bits(u64::from_le_bytes(mantissa_or_bits.to_le_bytes()), channel),
-        other => Err(DecodeError::new(
+/// An `indexNumber8`: Decimal8 the value times 100,000,000, NegativeZero zero, ExtendedFloat the
+/// IEEE-754 bits of a value outside the fixed-point range.
+fn index_number(value: schema::IndexNumber8<'_>, channel: &str) -> Result<Q, DecodeError> {
+    let raw = value.mantissa_or_bits();
+    match schema::IndexNumberKind::of(value.kind()) {
+        Some(schema::IndexNumberKind::Decimal8) => Ok(q_scaled_i64(raw, 100_000_000)),
+        Some(schema::IndexNumberKind::NegativeZero) => Ok(Q::zero()),
+        Some(schema::IndexNumberKind::ExtendedFloat) => {
+            q_from_ieee754_bits(u64::from_le_bytes(raw.to_le_bytes()), channel)
+        }
+        None => Err(DecodeError::new(
             ORIGIN,
             channel,
-            format!("sbe unknown indexNumber8 kind {other}"),
+            format!("sbe unknown indexNumber8 kind {}", value.kind()),
         )),
     }
 }
 
-struct SbeCursor<'a> {
-    buf: &'a [u8],
-    pos: usize,
-    channel: &'a str,
+/// A frame the schema's decoder refuses, as the refusal of this channel's frame.
+fn refused(channel: &str, refusal: Refusal) -> DecodeError {
+    let why = match refusal {
+        Refusal::Schema { schema, version } => {
+            format!("unsupported Kalshi SBE header schemaId={schema} version={version}")
+        }
+        Refusal::Template(template) => format!("unhandled Kalshi SBE templateId {template}"),
+        Refusal::Layout(why) => format!("sbe {why}"),
+    };
+    DecodeError::new(ORIGIN, channel, why)
 }
 
-impl<'a> SbeCursor<'a> {
-    fn new(buf: &'a [u8], channel: &'a str) -> Self {
-        Self {
-            buf,
-            pos: 0,
-            channel,
-        }
-    }
-
-    fn err(&self, detail: impl Into<String>) -> DecodeError {
-        DecodeError::new(ORIGIN, self.channel, detail)
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| self.err("sbe offset overflow"))?;
-        let slice = self
-            .buf
-            .get(self.pos..end)
-            .ok_or_else(|| self.err(format!("sbe truncated at {} (need {n} bytes)", self.pos)))?;
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn skip(&mut self, n: usize) -> Result<(), DecodeError> {
-        let _ = self.take(n)?;
-        Ok(())
-    }
-
-    fn u8(&mut self) -> Result<u8, DecodeError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, DecodeError> {
-        let b = self.take(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn u32(&mut self) -> Result<u32, DecodeError> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn i32(&mut self) -> Result<i32, DecodeError> {
-        let b = self.take(4)?;
-        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn u64(&mut self) -> Result<u64, DecodeError> {
-        let b = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn i64(&mut self) -> Result<i64, DecodeError> {
-        let b = self.take(8)?;
-        Ok(i64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn uuid(&mut self) -> Result<[u8; 16], DecodeError> {
-        let b = self.take(16)?;
-        let mut out = [0u8; 16];
-        out.copy_from_slice(b);
-        Ok(out)
-    }
-
-    fn utf8_data(&mut self) -> Result<&'a str, DecodeError> {
-        let len = usize::try_from(self.u32()?).map_err(|_| self.err("sbe utf8 length overflow"))?;
-        let raw = self.take(len)?;
-        std::str::from_utf8(raw).map_err(|err| self.err(format!("sbe invalid utf8: {err}")))
-    }
-
-    fn group_header(&mut self) -> Result<(usize, usize), DecodeError> {
-        let block_len = usize::from(self.u16()?);
-        let count =
-            usize::try_from(self.u32()?).map_err(|_| self.err("sbe group count overflow"))?;
-        Ok((block_len, count))
-    }
-
-    fn opt_scaled(&mut self, scale: u64) -> Result<Option<Q>, DecodeError> {
-        let present = self.u8()?;
-        let val = self.i64()?;
-        match present {
-            0 => Ok(None),
-            1 => Ok(Some(q_scaled_i64(val, scale))),
-            other => Err(self.err(format!("sbe invalid booleanValue {other}"))),
-        }
-    }
-
-    fn opt_i64(&mut self) -> Result<Option<i64>, DecodeError> {
-        let present = self.u8()?;
-        let val = self.i64()?;
-        match present {
-            0 => Ok(None),
-            1 => Ok(Some(val)),
-            other => Err(self.err(format!("sbe invalid booleanValue {other}"))),
-        }
-    }
-
-    fn index_number8(&mut self) -> Result<Q, DecodeError> {
-        let kind = self.u8()?;
-        let raw = self.i64()?;
-        decode_index_number8(kind, raw, self.channel)
-    }
-
-    fn rfq_timestamp(&mut self) -> Result<Option<UtcInstant>, DecodeError> {
-        let secs = self.i64()?;
-        let nanos = self.u32()?;
-        // Zero timestamp of a required source field is `0001-01-01T00:00:00Z` (negative Unix secs).
-        if secs <= 0 || nanos >= 1_000_000_000 {
-            return Ok(None);
-        }
-        let secs_u = u64::try_from(secs).map_err(|_| self.err("negative rfqTimestamp seconds"))?;
-        let total_ns = secs_u
-            .checked_mul(1_000_000_000)
-            .and_then(|v| v.checked_add(u64::from(nanos)))
-            .ok_or_else(|| self.err("rfqTimestamp nanosecond overflow"))?;
-        Ok(Some(view::terms::utc_from_wall_ns(total_ns)))
-    }
-
-    fn skip_hash32(&mut self) -> Result<(), DecodeError> {
-        self.skip(32)
-    }
-
-    fn expect_eof(&self) -> Result<(), DecodeError> {
-        if self.pos != self.buf.len() {
-            return Err(self.err(format!(
-                "sbe trailing unconsumed bytes: consumed {} of {}",
-                self.pos,
-                self.buf.len()
-            )));
-        }
-        Ok(())
+/// Whether a presence flag (`booleanValue`) states its value: a flag that is neither is no
+/// booleanValue, and the frame is refused.
+fn presence(channel: &str, flag: u8) -> Result<bool, DecodeError> {
+    match schema::BooleanValue::of(flag) {
+        Some(schema::BooleanValue::True) => Ok(true),
+        Some(schema::BooleanValue::False) => Ok(false),
+        None => Err(DecodeError::new(ORIGIN, channel, format!("sbe invalid booleanValue {flag}"))),
     }
 }
 
-fn read_delivery_header(cur: &mut SbeCursor<'_>) -> Result<(u64, Option<u64>, i64), DecodeError> {
-    let sid = cur.u64()?;
-    let seq_raw = cur.u64()?;
-    let sending_ts_ms = cur.i64()?;
-    let _request_id = cur.u64()?;
-    let seq = if seq_raw == 0 { None } else { Some(seq_raw) };
-    Ok((sid, seq, sending_ts_ms))
+fn optional_integer(channel: &str, value: schema::OptionalInteger<'_>) -> Result<Option<i64>, DecodeError> {
+    Ok(presence(channel, value.present())?.then_some(value.value()))
+}
+
+/// A mantissa at the schema's constant decimal exponent, exactly.
+fn at_exponent(channel: &str, mantissa: i64, exponent: i8) -> Result<Q, DecodeError> {
+    let places = u32::try_from(-i32::from(exponent))
+        .map_err(|_| DecodeError::new(ORIGIN, channel, format!("sbe positive decimal exponent {exponent}")))?;
+    let scale = 10u64
+        .checked_pow(places)
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("sbe decimal exponent {exponent}")))?;
+    Ok(q_scaled_i64(mantissa, scale))
+}
+
+fn contracts(channel: &str, value: schema::RfqOptionalContracts<'_>) -> Result<Option<Q>, DecodeError> {
+    if !presence(channel, value.present())? {
+        return Ok(None);
+    }
+    at_exponent(channel, value.mantissa(), value.exponent()).map(Some)
+}
+
+fn dollars(channel: &str, value: schema::RfqOptionalDollars<'_>) -> Result<Option<Q>, DecodeError> {
+    if !presence(channel, value.present())? {
+        return Ok(None);
+    }
+    at_exponent(channel, value.mantissa(), value.exponent()).map(Some)
+}
+
+fn price(channel: &str, value: schema::RfqPrice<'_>) -> Result<Q, DecodeError> {
+    at_exponent(channel, value.mantissa(), value.exponent())
+}
+
+/// An `rfqTimestamp`: none for the zero timestamp a required source field states
+/// (`0001-01-01T00:00:00Z`, negative Unix seconds) and for nanoseconds past the second.
+fn native_ts(channel: &str, ts: schema::RfqTimestamp<'_>) -> Result<Option<UtcInstant>, DecodeError> {
+    let (secs, nanos) = (ts.seconds(), ts.nanoseconds());
+    if secs <= 0 || nanos >= 1_000_000_000 {
+        return Ok(None);
+    }
+    let secs_u = u64::try_from(secs)
+        .map_err(|_| DecodeError::new(ORIGIN, channel, "negative rfqTimestamp seconds"))?;
+    let total_ns = secs_u
+        .checked_mul(1_000_000_000)
+        .and_then(|v| v.checked_add(u64::from(nanos)))
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "rfqTimestamp nanosecond overflow"))?;
+    Ok(Some(view::terms::utc_from_wall_ns(total_ns)))
 }
 
 fn non_empty_str(s: &str) -> Option<String> {
@@ -351,60 +219,54 @@ fn sending_ts_opt(sending_ts_ms: i64) -> Option<UtcInstant> {
     }
 }
 
-fn decode_optional_leg_misses(raw: u8) -> Option<u8> {
-    if raw == 255 {
-        None
-    } else {
-        Some(raw)
+/// One selected leg of a combination: its side (none where the venue writes none), its stated
+/// YES settlement, its event and its market.
+fn leg(
+    channel: &str,
+    side: u8,
+    settlement: schema::RfqOptionalDollars<'_>,
+    event_ticker: &str,
+    market_ticker: &str,
+) -> Result<RfqLegSelection, DecodeError> {
+    let side = match side {
+        0 | 255 => None,
+        1 => Some(Side::Buy),
+        2 => Some(Side::Sell),
+        other => {
+            return Err(DecodeError::new(ORIGIN, channel, format!("sbe mveSelectedLegs unknown side {other}")))
+        }
+    };
+    Ok(RfqLegSelection {
+        event_id: non_empty_str(event_ticker),
+        market_id: market_ticker.to_owned(),
+        listing: Some(listing(market_ticker)),
+        side,
+        yes_settlement_value: dollars(channel, settlement)?,
+    })
+}
+
+/// The batch a batch message's children belong to, stated on each of them; a batch with no
+/// children is stated as the batch itself.
+fn batched(events: &mut Vec<Event>, batch_id: Option<String>, lone: impl FnOnce(Option<String>) -> Event) {
+    if events.is_empty() {
+        events.push(lone(batch_id));
+    } else if let Some(bid) = batch_id {
+        for ev in events.iter_mut() {
+            if let Event::RfqSignal { details: Some(ref mut d), .. } = ev {
+                d.batch_id = Some(bid.clone());
+            }
+        }
     }
 }
 
-fn read_mve_selected_legs(cur: &mut SbeCursor<'_>) -> Result<Vec<RfqLegSelection>, DecodeError> {
-    let (leg_bl, leg_n) = cur.group_header()?;
-    let mut legs = Vec::with_capacity(leg_n);
-    for _ in 0..leg_n {
-        let gstart = cur.pos;
-        let side_code = cur.u8()?;
-        let side = match side_code {
-            0 | 255 => None,
-            1 => Some(Side::Buy),
-            2 => Some(Side::Sell),
-            other => return Err(cur.err(format!("sbe mveSelectedLegs unknown side {other}"))),
-        };
-        let yes_settlement_value = cur.opt_scaled(10_000)?;
-        advance_block_tail(cur, gstart, leg_bl, 10)?;
-        let ev_t = cur.utf8_data()?;
-        let mk_t = cur.utf8_data()?;
-        legs.push(RfqLegSelection {
-            event_id: non_empty_str(ev_t),
-            market_id: mk_t.to_owned(),
-            listing: Some(listing(mk_t)),
-            side,
-            yes_settlement_value,
-        });
+/// A level's price on its side: a YES price as it is; a NO price in YES price space (one dollar
+/// less it), unless the session asked for YES prices, where the venue writes it so already.
+fn side_price(raw: u16, side: Side, use_yes_price: bool) -> Q {
+    let stated = q_centicents_u16(raw);
+    match (side, use_yes_price) {
+        (Side::Buy, _) | (Side::Sell, true) => stated,
+        (Side::Sell, false) => Q::one().sub(&stated),
     }
-    Ok(legs)
-}
-
-fn advance_block_tail(
-    cur: &mut SbeCursor<'_>,
-    block_start: usize,
-    block_len: usize,
-    min_len: usize,
-) -> Result<(), DecodeError> {
-    if block_len < min_len {
-        return Err(cur.err(format!("sbe blockLength {block_len} < minimum {min_len}")));
-    }
-    let target = block_start
-        .checked_add(block_len)
-        .ok_or_else(|| cur.err("sbe block end overflow"))?;
-    if target < cur.pos {
-        return Err(cur.err("sbe reader exceeded blockLength"));
-    }
-    if target > cur.pos {
-        cur.skip(target - cur.pos)?;
-    }
-    Ok(())
 }
 
 /// Decode one Kalshi Predictions SBE v1 binary frame into canonical [`view::Event`]s using the
@@ -428,14 +290,41 @@ pub fn decode_sbe_with_price_mode(
     payload: &[u8],
     use_yes_price: bool,
 ) -> Result<Vec<Event>, DecodeError> {
-    decode_delivery(
-        channel,
-        account,
+    decode_delivery(channel, account, stream_id, payload, use_yes_price, &mut None)
+}
+
+/// One change to a book's level: the side the venue names (YES a bid, NO an ask), the price on it
+/// and the signed change in contracts.
+#[allow(clippy::too_many_arguments)]
+fn delta(
+    channel: &str,
+    stream_id: u64,
+    sequence: Option<u64>,
+    raw_price: u16,
+    change: i64,
+    side: u8,
+    ticker: &str,
+    use_yes_price: bool,
+) -> Result<Vec<Event>, DecodeError> {
+    let side = match schema::MarketSide::of(side) {
+        Some(schema::MarketSide::Yes) => Side::Buy,
+        Some(schema::MarketSide::No) => Side::Sell,
+        None => {
+            return Err(DecodeError::new(ORIGIN, channel, format!("sbe orderbook delta unknown marketSide {side}")))
+        }
+    };
+    Ok(vec![Event::BookUpdates {
+        origin: ORIGIN.to_owned(),
         stream_id,
-        payload,
-        use_yes_price,
-        &mut None,
-    )
+        listing: listing(ticker),
+        updates: vec![LevelUpdate {
+            side,
+            price: side_price(raw_price, side, use_yes_price),
+            qty: q_scaled_i64(change, 100),
+            op: LevelOp::AddDelta,
+        }],
+        sequence,
+    }])
 }
 
 pub(crate) fn decode_delivery(
@@ -446,256 +335,144 @@ pub(crate) fn decode_delivery(
     use_yes_price: bool,
     trade: &mut Option<crate::delivery::TradeDelivery>,
 ) -> Result<Vec<Event>, DecodeError> {
-    let mut cur = SbeCursor::new(payload, channel);
-    let block_len = usize::from(cur.u16()?);
-    let template_id = cur.u16()?;
-    let schema_id = cur.u16()?;
-    let version = cur.u16()?;
-    if schema_id != SBE_SCHEMA_ID || version != SBE_VERSION {
-        return Err(DecodeError::new(
-            ORIGIN,
-            channel,
-            format!("unsupported Kalshi SBE header schemaId={schema_id} version={version}"),
-        ));
-    }
-    let block_start = cur.pos;
-
-    let events = match template_id {
-        T_ORDERBOOK_SNAPSHOT => {
-            let (sid, seq_opt, _) = read_delivery_header(&mut cur)?;
-            let _clock = cur.u64()?;
-            let market_id_present = cur.u8()?;
-            if market_id_present > 1 {
-                return Err(cur.err(format!(
-                    "sbe orderbook snapshot invalid marketIdPresent {market_id_present}"
+    let err = |why: String| DecodeError::new(ORIGIN, channel, why);
+    let message = schema::decode(payload).map_err(|refusal| refused(channel, refusal))?;
+    match message {
+        schema::Message::OrderbookSnapshot(m) => {
+            if presence(channel, m.market_id_present()).is_err() {
+                return Err(err(format!(
+                    "sbe orderbook snapshot invalid marketIdPresent {}",
+                    m.market_id_present()
                 )));
             }
-            let _market_id = cur.uuid()?;
-            advance_block_tail(&mut cur, block_start, block_len, 57)?;
-
-            let (yes_bl, yes_n) = cur.group_header()?;
-            if yes_n > 0 && yes_bl < 10 {
-                return Err(cur.err(format!(
-                    "sbe yesLevels blockLength {yes_bl} < 10 for {yes_n} entries"
-                )));
-            }
-            let mut bids = Vec::with_capacity(yes_n);
-            for _ in 0..yes_n {
-                let gstart = cur.pos;
-                let px_raw = cur.u16()?;
+            let mut bids = Vec::with_capacity(m.yes_levels_count());
+            for level in m.yes_levels() {
+                let px_raw = level.price_centicents();
                 if px_raw > 10_000 {
-                    return Err(cur.err(format!("sbe yesLevels priceCenticents {px_raw} > 10000")));
+                    return Err(err(format!("sbe yesLevels priceCenticents {px_raw} > 10000")));
                 }
-                let px = q_centicents_u16(px_raw);
-                let qty = q_scaled_i64(cur.i64()?, 100);
-                advance_block_tail(&mut cur, gstart, yes_bl, 10)?;
+                let qty = q_scaled_i64(level.quantity_centicontracts(), 100);
                 if qty.is_positive() {
-                    bids.push(BookLevel { price: px, qty });
+                    bids.push(BookLevel { price: side_price(px_raw, Side::Buy, use_yes_price), qty });
                 }
             }
-            let (no_bl, no_n) = cur.group_header()?;
-            if no_n > 0 && no_bl < 10 {
-                return Err(cur.err(format!(
-                    "sbe noLevels blockLength {no_bl} < 10 for {no_n} entries"
-                )));
-            }
-            let mut asks = Vec::with_capacity(no_n);
-            for _ in 0..no_n {
-                let gstart = cur.pos;
-                let no_px_raw = cur.u16()?;
+            let mut asks = Vec::with_capacity(m.no_levels_count());
+            for level in m.no_levels() {
+                let no_px_raw = level.price_centicents();
                 if no_px_raw > 10_000 {
-                    return Err(
-                        cur.err(format!("sbe noLevels priceCenticents {no_px_raw} > 10000"))
-                    );
+                    return Err(err(format!("sbe noLevels priceCenticents {no_px_raw} > 10000")));
                 }
-                let no_px = q_centicents_u16(no_px_raw);
-                let qty = q_scaled_i64(cur.i64()?, 100);
-                advance_block_tail(&mut cur, gstart, no_bl, 10)?;
+                let qty = q_scaled_i64(level.quantity_centicontracts(), 100);
                 if qty.is_positive() {
-                    let ask_px = if use_yes_price {
-                        no_px
-                    } else {
-                        Q::one().sub(&no_px)
-                    };
-                    asks.push(BookLevel {
-                        price: ask_px,
-                        qty,
-                    });
+                    asks.push(BookLevel { price: side_price(no_px_raw, Side::Sell, use_yes_price), qty });
                 }
             }
-            let ticker = cur.utf8_data()?;
-            let _ = sid;
             Ok(vec![Event::BookSnapshot {
                 origin: ORIGIN.to_owned(),
                 stream_id,
-                listing: listing(ticker),
+                listing: listing(m.market_ticker()),
                 extent: BookExtent::Full,
                 bids,
                 asks,
-                sequence: seq_opt,
+                sequence: m.seq(),
             }])
         }
-        T_ORDERBOOK_DELTA | T_OWNER_ORDERBOOK_DELTA => {
-            let min_bl = if template_id == T_OWNER_ORDERBOOK_DELTA {
-                83
-            } else {
-                75
-            };
-            let (_sid, seq_opt, _) = read_delivery_header(&mut cur)?;
-            let _clock = cur.u64()?;
-            let _market_id = cur.uuid()?;
-            let raw_px = q_centicents_u16(cur.u16()?);
-            let delta_qty = q_scaled_i64(cur.i64()?, 100);
-            let side_code = cur.u8()?;
-            let _updated_ts_ms = cur.i64()?;
-            if template_id == T_OWNER_ORDERBOOK_DELTA {
-                let _subaccount = cur.i64()?;
-            }
-            advance_block_tail(&mut cur, block_start, block_len, min_bl)?;
-            let ticker = cur.utf8_data()?;
-            if template_id == T_OWNER_ORDERBOOK_DELTA {
-                let _client_order_id = cur.utf8_data()?;
-            }
-            let (side, price) = match side_code {
-                1 => (Side::Buy, raw_px),
-                2 => (
-                    Side::Sell,
-                    if use_yes_price {
-                        raw_px
-                    } else {
-                        Q::one().sub(&raw_px)
-                    },
-                ),
-                other => {
-                    return Err(cur.err(format!("sbe orderbook delta unknown marketSide {other}")))
-                }
-            };
-            Ok(vec![Event::BookUpdates {
-                origin: ORIGIN.to_owned(),
-                stream_id,
-                listing: listing(ticker),
-                updates: vec![LevelUpdate {
-                    side,
-                    price,
-                    qty: delta_qty,
-                    op: LevelOp::AddDelta,
-                }],
-                sequence: seq_opt,
-            }])
-        }
-        T_TRADE => {
-            let (sid, seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
-            let qty = q_scaled_i64(cur.i64()?, 100);
-            let event_ts_ms = cur.i64()?;
-            let cents = cur.u16()?;
+        schema::Message::OrderbookDelta(m) => delta(
+            channel,
+            stream_id,
+            m.seq(),
+            m.price_centicents(),
+            m.delta_centicontracts(),
+            m.side(),
+            m.market_ticker(),
+            use_yes_price,
+        ),
+        schema::Message::OwnerOrderbookDelta(m) => delta(
+            channel,
+            stream_id,
+            m.seq(),
+            m.price_centicents(),
+            m.delta_centicontracts(),
+            m.side(),
+            m.market_ticker(),
+            use_yes_price,
+        ),
+        schema::Message::Trade(m) => {
+            let qty = q_scaled_i64(m.count_centicount(), 100);
+            let cents = m.yes_price_centicents();
             if cents > 10_000 || !qty.is_positive() {
-                return Err(cur.err("invalid trade price or quantity"));
+                return Err(err("invalid trade price or quantity".into()));
             }
-            let price = q_centicents_u16(cents);
-            let taker_side_code = cur.u8()?;
-            let is_block = match cur.u8()? {
-                0 => false,
-                1 => true,
-                _ => return Err(cur.err("invalid block-trade flag")),
+            let is_block = match schema::BooleanValue::of(m.is_block_trade()) {
+                Some(schema::BooleanValue::False) => false,
+                Some(schema::BooleanValue::True) => true,
+                None => return Err(err("invalid block-trade flag".into())),
             };
-            let trade_uuid = cur.uuid()?;
-            advance_block_tail(&mut cur, block_start, block_len, 68)?;
-            let ticker = cur.utf8_data()?;
+            let trade_uuid = m.trade_id();
+            let ticker = m.market_ticker();
             if !is_block && trade_uuid != [0; 16] && !ticker.is_empty() {
                 *trade = crate::delivery::TradeDelivery::from_millis(
                     stream_id,
-                    sid,
-                    seq,
-                    event_ts_ms,
-                    sending_ts_ms,
+                    m.sid(),
+                    m.seq(),
+                    m.event_ts_ms(),
+                    m.sending_ts_ms(),
                 );
             }
-            let side = match taker_side_code {
-                1 => Some(Side::Buy),
-                2 => Some(Side::Sell),
-                other => return Err(cur.err(format!("sbe trade unknown takerOutcomeSide {other}"))),
+            let side = match schema::MarketSide::of(m.taker_outcome_side()) {
+                Some(schema::MarketSide::Yes) => Some(Side::Buy),
+                Some(schema::MarketSide::No) => Some(Side::Sell),
+                None => {
+                    return Err(err(format!("sbe trade unknown takerOutcomeSide {}", m.taker_outcome_side())))
+                }
             };
             Ok(vec![Event::TradePrint {
                 origin: ORIGIN.to_owned(),
                 listing: listing(ticker),
                 side,
-                price,
+                price: q_centicents_u16(cents),
                 qty,
                 trade_id: format_uuid(&trade_uuid),
-                event_ts: sending_ts_opt(event_ts_ms),
-                sending_ts: sending_ts_opt(sending_ts_ms),
+                event_ts: sending_ts_opt(m.event_ts_ms()),
+                sending_ts: sending_ts_opt(m.sending_ts_ms()),
             }])
         }
-        T_TICKER => {
-            let (_sid, seq_opt, _) = read_delivery_header(&mut cur)?;
-            let _market_id = cur.uuid()?;
-            let _vol = cur.i64()?;
-            let _oi = cur.i64()?;
-            let _dvol = cur.i64()?;
-            let _doi = cur.i64()?;
-            let bid_sz = q_scaled_i64(cur.i64()?, 100);
-            let ask_sz = q_scaled_i64(cur.i64()?, 100);
-            let _last_sz = cur.i64()?;
-            let _event_ts_ms = cur.i64()?;
-            let _last_px = cur.u16()?;
-            let bid_px = q_centicents_u16(cur.u16()?);
-            let ask_px = q_centicents_u16(cur.u16()?);
-            advance_block_tail(&mut cur, block_start, block_len, 118)?;
-            let ticker = cur.utf8_data()?;
+        schema::Message::Ticker(m) => {
+            let bid_sz = q_scaled_i64(m.yes_bid_size_centicount(), 100);
+            let ask_sz = q_scaled_i64(m.yes_ask_size_centicount(), 100);
             let mut bids = Vec::new();
             let mut asks = Vec::new();
             if bid_sz.is_positive() {
-                bids.push(BookLevel {
-                    price: bid_px,
-                    qty: bid_sz,
-                });
+                bids.push(BookLevel { price: q_centicents_u16(m.yes_bid_centicents()), qty: bid_sz });
             }
             if ask_sz.is_positive() {
-                asks.push(BookLevel {
-                    price: ask_px,
-                    qty: ask_sz,
-                });
+                asks.push(BookLevel { price: q_centicents_u16(m.yes_ask_centicents()), qty: ask_sz });
             }
             Ok(vec![Event::BookSnapshot {
                 origin: ORIGIN.to_owned(),
                 stream_id,
-                listing: listing(ticker),
+                listing: listing(m.market_ticker()),
                 extent: BookExtent::Top,
                 bids,
                 asks,
-                sequence: seq_opt,
+                sequence: m.seq(),
             }])
         }
-        T_FILL => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
-            let _exch_idx = cur.i32()?;
-            let event_ts_ms = cur.i64()?;
-            let yes_price_cc = cur.i64()?;
-            let count_cc = cur.i64()?;
-            let fee_micro = cur.i64()?;
-            let _post_pos = cur.i64()?;
-            let is_taker = cur.u8()?;
-            let _legacy_side = cur.u8()?;
-            let purchased_side = cur.u8()?;
-            let _action = cur.u8()?;
-            let subaccount = cur.opt_i64()?;
+        schema::Message::Fill(m) => {
+            let subaccount = presence(channel, m.subaccount_present())?.then_some(m.subaccount());
             let account = crate::kalshi::subaccount_identity(channel, account, subaccount)?;
-            let trade_uuid = cur.uuid()?;
-            let order_uuid = cur.uuid()?;
-            advance_block_tail(&mut cur, block_start, block_len, 121)?;
-            let ticker = cur.utf8_data()?;
-            let _client_order_id = cur.utf8_data()?;
-
-            let yes_price = q_scaled_i64(yes_price_cc, 10_000);
-            let (side, order_intent, price) = match purchased_side {
-                1 => (Side::Buy, OrderIntent::BuyLong, yes_price.clone()),
-                2 => (Side::Sell, OrderIntent::BuyShort, Q::one().sub(&yes_price)),
-                other => return Err(cur.err(format!("sbe fill unknown purchasedSide {other}"))),
+            let ticker = m.market_ticker();
+            let event_ts_ms = m.event_ts_ms();
+            let yes_price = q_scaled_i64(m.yes_price_centicents(), 10_000);
+            let (side, order_intent, price) = match schema::MarketSide::of(m.purchased_side()) {
+                Some(schema::MarketSide::Yes) => (Side::Buy, OrderIntent::BuyLong, yes_price.clone()),
+                Some(schema::MarketSide::No) => (Side::Sell, OrderIntent::BuyShort, Q::one().sub(&yes_price)),
+                None => return Err(err(format!("sbe fill unknown purchasedSide {}", m.purchased_side()))),
             };
-            let qty = q_scaled_i64(count_cc, 100);
-            let fee = q_scaled_i64(fee_micro, 1_000_000);
-            let trade_id = format_uuid(&trade_uuid);
-            let order_id = format_uuid(&order_uuid);
+            let qty = q_scaled_i64(m.count_centicontracts(), 100);
+            let fee = q_scaled_i64(m.fee_cost_microdollars(), 1_000_000);
+            let trade_id = format_uuid(&m.trade_id());
+            let order_id = format_uuid(&m.order_id());
             let effective_at = if event_ts_ms > 0 {
                 Some(unix_millis_instant("kalshi", event_ts_ms))
             } else {
@@ -704,10 +481,10 @@ pub(crate) fn decode_delivery(
             // What the fee is a function of, for the declared Kalshi fee formula and fold: the
             // order, whether the fill took liquidity (isTaker), the count, the yes price, and the
             // price of the purchased side (the fill's price, the outlay the accumulator rounds).
-            let role = match is_taker {
-                0 => view::TermRole::Maker,
-                1 => view::TermRole::Taker,
-                other => return Err(cur.err(format!("sbe fill isTaker is {other}"))),
+            let role = match schema::BooleanValue::of(m.is_taker()) {
+                Some(schema::BooleanValue::False) => view::TermRole::Maker,
+                Some(schema::BooleanValue::True) => view::TermRole::Taker,
+                None => return Err(err(format!("sbe fill isTaker is {}", m.is_taker()))),
             };
             let inputs = Event::AccountEvidence {
                 origin: ORIGIN.to_owned(),
@@ -766,101 +543,66 @@ pub(crate) fn decode_delivery(
                 },
             ])
         }
-        T_USER_ORDER => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
-            let order_uuid = cur.uuid()?;
-            let _user_uuid = cur.uuid()?;
-            let _exch_idx = cur.i32()?;
-            let status_code = cur.u8()?;
-            let _legacy_side = cur.u8()?;
-            let outcome_side = cur.u8()?;
-            let yes_price = q_scaled_i64(cur.i64()?, 10_000);
-            let fill_cnt = q_scaled_u64(cur.u64()?, 100);
-            let _rem_cnt = cur.u64()?;
-            let init_cnt = q_scaled_u64(cur.u64()?, 100);
-            let _t_cost = cur.i64()?;
-            let _m_cost = cur.i64()?;
-            let _t_fee = cur.i64()?;
-            let _m_fee = cur.i64()?;
-            let _stp = cur.u8()?;
-            let _reason = cur.u8()?;
-            let _created = cur.opt_i64()?;
-            let _updated = cur.opt_i64()?;
-            let _exp = cur.opt_i64()?;
-            let subaccount = cur.opt_i64()?;
+        schema::Message::UserOrder(m) => {
+            for stamp in [m.created_ts_ms(), m.last_updated_ts_ms(), m.expiration_ts_ms()] {
+                optional_integer(channel, stamp)?;
+            }
+            let subaccount = optional_integer(channel, m.subaccount_number())?;
             let account = crate::kalshi::subaccount_identity(channel, account, subaccount)?;
-            advance_block_tail(&mut cur, block_start, block_len, 173)?;
-            let ticker = cur.utf8_data()?;
-            let client_order_id = cur.utf8_data()?;
-            let _order_group_id = cur.utf8_data()?;
-
-            let (side, order_intent, limit) = match outcome_side {
-                1 => (Side::Buy, OrderIntent::BuyLong, yes_price),
-                2 => (Side::Sell, OrderIntent::BuyShort, Q::one().sub(&yes_price)),
-                other => return Err(cur.err(format!("sbe user_order unknown outcomeSide {other}"))),
+            let yes_price = q_scaled_i64(m.yes_price_centicents(), 10_000);
+            let (side, order_intent, limit) = match schema::MarketSide::of(m.outcome_side()) {
+                Some(schema::MarketSide::Yes) => (Side::Buy, OrderIntent::BuyLong, yes_price),
+                Some(schema::MarketSide::No) => (Side::Sell, OrderIntent::BuyShort, Q::one().sub(&yes_price)),
+                None => return Err(err(format!("sbe user_order unknown outcomeSide {}", m.outcome_side()))),
             };
-            let (status, terminal) = match status_code {
-                1 => ("resting", false),
-                2 => ("canceled", true),
-                3 => ("executed", true),
-                0 => ("unknown", false),
-                other => return Err(cur.err(format!("sbe user_order unknown status {other}"))),
+            let (status, terminal) = match schema::UserOrderStatus::of(m.status()) {
+                Some(schema::UserOrderStatus::Resting) => ("resting", false),
+                Some(schema::UserOrderStatus::Canceled) => ("canceled", true),
+                Some(schema::UserOrderStatus::Executed) => ("executed", true),
+                Some(schema::UserOrderStatus::Unknown) => ("unknown", false),
+                None => return Err(err(format!("sbe user_order unknown status {}", m.status()))),
             };
             Ok(vec![Event::OrderState {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
                 asset: usd_asset(),
-                listing: listing(ticker),
-                order_id: format_uuid(&order_uuid),
-                client_order_id: client_order_id.to_owned(),
+                listing: listing(m.ticker()),
+                order_id: format_uuid(&m.order_id()),
+                client_order_id: m.client_order_id().to_owned(),
                 side,
                 intent: order_intent,
                 limit,
-                qty: init_cnt,
-                filled: Some(fill_cnt),
+                qty: q_scaled_u64(m.initial_count_centi(), 100),
+                filled: Some(q_scaled_u64(m.fill_count_centi(), 100)),
                 terminal,
                 status: status.to_owned(),
             }])
         }
-        T_MARKET_POSITION => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
-            let _user_uuid = cur.uuid()?;
-            let qty = q_scaled_i64(cur.i64()?, 100);
-            let cost_basis = Some(q_scaled_i64(cur.i64()?, 1_000_000));
-            let realized_pnl = Some(q_scaled_i64(cur.i64()?, 1_000_000));
-            let _fees_paid = cur.i64()?;
-            let _pos_fee_cost = cur.i64()?;
-            let _vol = cur.i64()?;
-            let subaccount = cur.opt_i64()?;
+        schema::Message::MarketPosition(m) => {
+            let subaccount = optional_integer(channel, m.subaccount())?;
             let account = crate::kalshi::subaccount_identity(channel, account, subaccount)?;
-            advance_block_tail(&mut cur, block_start, block_len, 105)?;
-            let ticker = cur.utf8_data()?;
             Ok(vec![Event::PositionAttested {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
-                listing: listing(ticker),
+                listing: listing(m.market_ticker()),
                 asset: Some(usd_asset()),
-                qty,
-                cost_basis,
-                realized_pnl,
+                qty: q_scaled_i64(m.position_centicount(), 100),
+                cost_basis: Some(q_scaled_i64(m.position_cost_microdollars(), 1_000_000)),
+                realized_pnl: Some(q_scaled_i64(m.realized_pnl_microdollars(), 1_000_000)),
                 unrealized_pnl: None,
             }])
         }
-        T_ORDER_GROUP_UPDATES => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
-            let ev_type = cur.u8()?;
-            let _limit = cur.opt_i64()?;
-            let ts_ms = cur.i64()?;
-            advance_block_tail(&mut cur, block_start, block_len, 50)?;
-            let gid = cur.utf8_data()?;
-            let (kind, detail) = match ev_type {
-                1 => (LifecycleKind::Activated, "created"),
-                2 => (LifecycleKind::Halted, "triggered"),
-                3 => (LifecycleKind::Resumed, "reset"),
-                4 => (LifecycleKind::Halted, "deleted"),
-                5 => (LifecycleKind::Activated, "limit_updated"),
-                other => return Err(cur.err(format!("sbe order_group unknown eventType {other}"))),
+        schema::Message::OrderGroupUpdates(m) => {
+            optional_integer(channel, m.contracts_limit_centicount())?;
+            let (kind, detail) = match schema::GroupUpdateKind::of(m.event_type()) {
+                Some(schema::GroupUpdateKind::Created) => (LifecycleKind::Activated, "created"),
+                Some(schema::GroupUpdateKind::Triggered) => (LifecycleKind::Halted, "triggered"),
+                Some(schema::GroupUpdateKind::Reset) => (LifecycleKind::Resumed, "reset"),
+                Some(schema::GroupUpdateKind::Deleted) => (LifecycleKind::Halted, "deleted"),
+                Some(schema::GroupUpdateKind::LimitUpdated) => (LifecycleKind::Activated, "limit_updated"),
+                None => return Err(err(format!("sbe order_group unknown eventType {}", m.event_type()))),
             };
+            let ts_ms = m.ts_ms();
             let effective_at = if ts_ms > 0 {
                 Some(unix_millis_instant("kalshi", ts_ms))
             } else {
@@ -869,107 +611,81 @@ pub(crate) fn decode_delivery(
             Ok(vec![Event::AccountLifecycle {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
-                target: Agreement::of(Scoped::of(b"kalshi order_group", gid.as_bytes())),
+                target: Agreement::of(Scoped::of(b"kalshi order_group", m.order_group_id().as_bytes())),
                 kind,
                 detail: detail.to_owned(),
                 effective_at,
             }])
         }
-        T_RFQ_CREATED => {
-            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
-            cur.skip_hash32()?;
-            let native_ts = cur.rfq_timestamp()?;
-            let qty = cur.opt_scaled(100)?;
-            let target_cost = cur.opt_scaled(10_000)?;
-            let allowed_leg_misses = decode_optional_leg_misses(cur.u8()?);
-            advance_block_tail(&mut cur, block_start, block_len, 95)?;
-            let legs = read_mve_selected_legs(&mut cur)?;
-            let rfq_id = cur.utf8_data()?;
-            let market_ticker = cur.utf8_data()?;
-            let event_ticker = cur.utf8_data()?;
-            let mve_coll = cur.utf8_data()?;
-            let rfq_batch = cur.utf8_data()?;
-            let ticker = if market_ticker.is_empty() {
-                event_ticker
-            } else {
-                market_ticker
-            };
+        schema::Message::RfqCreated(m) => {
+            let native_ts = native_ts(channel, m.created_ts())?;
+            let qty = contracts(channel, m.contracts_fp())?;
+            let target_cost = dollars(channel, m.target_cost_dollars())?;
+            let mut legs = Vec::with_capacity(m.mve_selected_legs_count());
+            for entry in m.mve_selected_legs() {
+                let entry = entry.map_err(|refusal| refused(channel, refusal))?;
+                legs.push(leg(
+                    channel,
+                    entry.side(),
+                    entry.yes_settlement_value_dollars(),
+                    entry.event_ticker(),
+                    entry.market_ticker(),
+                )?);
+            }
+            let ticker = if m.market_ticker().is_empty() { m.event_ticker() } else { m.market_ticker() };
             Ok(vec![Event::RfqSignal {
                 origin: ORIGIN.to_owned(),
                 listing: listing(ticker),
-                rfq_id: rfq_id.to_owned(),
+                rfq_id: m.id().to_owned(),
                 action: RfqAction::Created,
                 side: None,
                 qty,
                 // `targetCostDollars` is a spend budget, NEVER a unit bid/ask price.
                 price: None,
                 details: Some(Box::new(RfqDetails {
-                    batch_id: non_empty_str(rfq_batch),
-                    collection_id: non_empty_str(mve_coll),
-                    allowed_leg_misses,
+                    batch_id: non_empty_str(m.rfq_batch_id()),
+                    collection_id: non_empty_str(m.mve_collection_ticker()),
+                    allowed_leg_misses: m.allowed_leg_misses(),
                     legs,
                     target_cost,
                     native_ts,
-                    sending_ts: sending_ts_opt(sending_ts_ms),
+                    sending_ts: sending_ts_opt(m.sending_ts_ms()),
                     ..RfqDetails::default()
                 })),
             }])
         }
-        T_RFQ_DELETED => {
-            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
-            cur.skip_hash32()?;
-            let native_ts = cur.rfq_timestamp()?;
-            let qty = cur.opt_scaled(100)?;
-            let target_cost = cur.opt_scaled(10_000)?;
-            advance_block_tail(&mut cur, block_start, block_len, 94)?;
-            let rfq_id = cur.utf8_data()?;
-            let market_ticker = cur.utf8_data()?;
-            let event_ticker = cur.utf8_data()?;
-            let rfq_batch = cur.utf8_data()?;
-            let ticker = if market_ticker.is_empty() {
-                event_ticker
-            } else {
-                market_ticker
-            };
+        schema::Message::RfqDeleted(m) => {
+            let native_ts = native_ts(channel, m.deleted_ts())?;
+            let qty = contracts(channel, m.contracts_fp())?;
+            let target_cost = dollars(channel, m.target_cost_dollars())?;
+            let ticker = if m.market_ticker().is_empty() { m.event_ticker() } else { m.market_ticker() };
             Ok(vec![Event::RfqSignal {
                 origin: ORIGIN.to_owned(),
                 listing: listing(ticker),
-                rfq_id: rfq_id.to_owned(),
+                rfq_id: m.id().to_owned(),
                 action: RfqAction::Deleted,
                 side: None,
                 qty,
                 price: None,
                 details: Some(Box::new(RfqDetails {
-                    batch_id: non_empty_str(rfq_batch),
+                    batch_id: non_empty_str(m.rfq_batch_id()),
                     target_cost,
                     native_ts,
-                    sending_ts: sending_ts_opt(sending_ts_ms),
+                    sending_ts: sending_ts_opt(m.sending_ts_ms()),
                     ..RfqDetails::default()
                 })),
             }])
         }
-        T_QUOTE_CREATED => {
-            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
-            cur.skip_hash32()?;
-            cur.skip_hash32()?;
-            let native_ts = cur.rfq_timestamp()?;
-            let yes_bid = q_scaled_i64(cur.i64()?, 10_000);
-            let no_bid = q_scaled_i64(cur.i64()?, 10_000);
-            let yes_qty = cur.opt_scaled(100)?;
-            let no_qty = cur.opt_scaled(100)?;
-            let target_cost = cur.opt_scaled(10_000)?;
-            let subaccount = cur.opt_i64()?;
-            advance_block_tail(&mut cur, block_start, block_len, 160)?;
-            let quote_id = cur.utf8_data()?;
-            let rfq_id = cur.utf8_data()?;
-            let market_ticker = cur.utf8_data()?;
-            let event_ticker = cur.utf8_data()?;
-            let ticker = if market_ticker.is_empty() {
-                event_ticker
-            } else {
-                market_ticker
-            };
-            let id = if rfq_id.is_empty() { quote_id } else { rfq_id };
+        schema::Message::QuoteCreated(m) => {
+            let native_ts = native_ts(channel, m.created_ts())?;
+            let yes_bid = price(channel, m.yes_bid_dollars())?;
+            let no_bid = price(channel, m.no_bid_dollars())?;
+            let yes_qty = contracts(channel, m.yes_contracts_offered_fp())?;
+            let no_qty = contracts(channel, m.no_contracts_offered_fp())?;
+            let target_cost = dollars(channel, m.rfq_target_cost_dollars())?;
+            let subaccount = optional_integer(channel, m.subaccount())?;
+            let ticker = if m.market_ticker().is_empty() { m.event_ticker() } else { m.market_ticker() };
+            let id = if m.rfq_id().is_empty() { m.quote_id() } else { m.rfq_id() };
             Ok(vec![Event::RfqSignal {
                 origin: ORIGIN.to_owned(),
                 listing: listing(ticker),
@@ -979,48 +695,35 @@ pub(crate) fn decode_delivery(
                 qty: yes_qty.clone(),
                 price: Some(yes_bid.clone()),
                 details: Some(Box::new(RfqDetails {
-                    quote_id: non_empty_str(quote_id),
+                    quote_id: non_empty_str(m.quote_id()),
                     target_cost,
                     yes_bid: Some(yes_bid),
                     yes_qty,
                     no_bid: Some(no_bid),
                     no_qty,
                     native_ts,
-                    sending_ts: sending_ts_opt(sending_ts_ms),
+                    sending_ts: sending_ts_opt(m.sending_ts_ms()),
                     subaccount,
                     ..RfqDetails::default()
                 })),
             }])
         }
-        T_QUOTE_ACCEPTED => {
-            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
-            cur.skip_hash32()?;
-            cur.skip_hash32()?;
-            let side_code = cur.u8()?;
-            let qty = cur.opt_scaled(100)?;
-            let yes_bid = q_scaled_i64(cur.i64()?, 10_000);
-            let no_bid = q_scaled_i64(cur.i64()?, 10_000);
-            let yes_qty = cur.opt_scaled(100)?;
-            let no_qty = cur.opt_scaled(100)?;
-            let target_cost = cur.opt_scaled(10_000)?;
-            let subaccount = cur.opt_i64()?;
-            advance_block_tail(&mut cur, block_start, block_len, 158)?;
-            let quote_id = cur.utf8_data()?;
-            let rfq_id = cur.utf8_data()?;
-            let market_ticker = cur.utf8_data()?;
-            let event_ticker = cur.utf8_data()?;
-            let side = match side_code {
+        schema::Message::QuoteAccepted(m) => {
+            let qty = contracts(channel, m.contracts_accepted_fp())?;
+            let yes_bid = price(channel, m.yes_bid_dollars())?;
+            let no_bid = price(channel, m.no_bid_dollars())?;
+            let yes_qty = contracts(channel, m.yes_contracts_offered_fp())?;
+            let no_qty = contracts(channel, m.no_contracts_offered_fp())?;
+            let target_cost = dollars(channel, m.rfq_target_cost_dollars())?;
+            let subaccount = optional_integer(channel, m.subaccount())?;
+            let side = match m.accepted_side() {
                 0 | 255 => None,
                 1 => Some(Side::Buy),
                 2 => Some(Side::Sell),
-                other => return Err(cur.err(format!("sbe quote_accepted unknown side {other}"))),
+                other => return Err(err(format!("sbe quote_accepted unknown side {other}"))),
             };
-            let ticker = if market_ticker.is_empty() {
-                event_ticker
-            } else {
-                market_ticker
-            };
-            let id = if rfq_id.is_empty() { quote_id } else { rfq_id };
+            let ticker = if m.market_ticker().is_empty() { m.event_ticker() } else { m.market_ticker() };
+            let id = if m.rfq_id().is_empty() { m.quote_id() } else { m.rfq_id() };
             Ok(vec![Event::RfqSignal {
                 origin: ORIGIN.to_owned(),
                 listing: listing(ticker),
@@ -1030,162 +733,130 @@ pub(crate) fn decode_delivery(
                 qty,
                 price: Some(yes_bid.clone()),
                 details: Some(Box::new(RfqDetails {
-                    quote_id: non_empty_str(quote_id),
+                    quote_id: non_empty_str(m.quote_id()),
                     target_cost,
                     yes_bid: Some(yes_bid),
                     yes_qty,
                     no_bid: Some(no_bid),
                     no_qty,
-                    sending_ts: sending_ts_opt(sending_ts_ms),
+                    sending_ts: sending_ts_opt(m.sending_ts_ms()),
                     subaccount,
                     ..RfqDetails::default()
                 })),
             }])
         }
-        T_QUOTE_EXECUTED => {
-            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
-            cur.skip_hash32()?;
-            cur.skip_hash32()?;
-            let native_ts = cur.rfq_timestamp()?;
-            let subaccount = cur.opt_i64()?;
-            advance_block_tail(&mut cur, block_start, block_len, 117)?;
-            let quote_id = cur.utf8_data()?;
-            let rfq_id = cur.utf8_data()?;
-            let order_id = cur.utf8_data()?;
-            let client_order_id = cur.utf8_data()?;
-            let market_ticker = cur.utf8_data()?;
-            let rfq_batch = cur.utf8_data()?;
-            let id = if rfq_id.is_empty() { quote_id } else { rfq_id };
+        schema::Message::QuoteExecuted(m) => {
+            let native_ts = native_ts(channel, m.executed_ts())?;
+            let subaccount = optional_integer(channel, m.subaccount())?;
+            let id = if m.rfq_id().is_empty() { m.quote_id() } else { m.rfq_id() };
             Ok(vec![Event::RfqSignal {
                 origin: ORIGIN.to_owned(),
-                listing: listing(market_ticker),
+                listing: listing(m.market_ticker()),
                 rfq_id: id.to_owned(),
                 action: RfqAction::QuoteExecuted,
                 side: None,
                 qty: None,
                 price: None,
                 details: Some(Box::new(RfqDetails {
-                    quote_id: non_empty_str(quote_id),
-                    batch_id: non_empty_str(rfq_batch),
-                    order_id: non_empty_str(order_id),
-                    client_order_id: non_empty_str(client_order_id),
+                    quote_id: non_empty_str(m.quote_id()),
+                    batch_id: non_empty_str(m.rfq_batch_id()),
+                    order_id: non_empty_str(m.order_id()),
+                    client_order_id: non_empty_str(m.client_order_id()),
                     native_ts,
-                    sending_ts: sending_ts_opt(sending_ts_ms),
+                    sending_ts: sending_ts_opt(m.sending_ts_ms()),
                     subaccount,
                     ..RfqDetails::default()
                 })),
             }])
         }
-        T_RFQ_BATCH_CREATED => {
-            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
-            cur.skip_hash32()?;
-            let native_ts = cur.rfq_timestamp()?;
-            let allowed_leg_misses = decode_optional_leg_misses(cur.u8()?);
-            advance_block_tail(&mut cur, block_start, block_len, 77)?;
-            let shared_legs = read_mve_selected_legs(&mut cur)?;
-            let (rfq_bl, rfq_n) = cur.group_header()?;
-            let mut events = Vec::with_capacity(rfq_n.max(1));
-            for child_idx in 0..rfq_n {
-                let gstart = cur.pos;
-                let qty = cur.opt_scaled(100)?;
-                let target_cost = cur.opt_scaled(10_000)?;
-                advance_block_tail(&mut cur, gstart, rfq_bl, 18)?;
-                let (idx_bl, idx_n) = cur.group_header()?;
-                let mut child_legs = Vec::with_capacity(idx_n);
-                for _ in 0..idx_n {
-                    let istart = cur.pos;
-                    let raw_idx = cur.i64()?;
-                    advance_block_tail(&mut cur, istart, idx_bl, 8)?;
-                    let leg_pos = usize::try_from(raw_idx).map_err(|_| {
-                        cur.err(format!("sbe rfq_batch_created negative leg index {raw_idx}"))
-                    })?;
+        schema::Message::RfqBatchCreated(m) => {
+            let native_ts = native_ts(channel, m.created_ts())?;
+            let allowed_leg_misses = m.allowed_leg_misses();
+            let sending_ts = sending_ts_opt(m.sending_ts_ms());
+            let mut shared_legs = Vec::with_capacity(m.legs_count());
+            for entry in m.legs() {
+                let entry = entry.map_err(|refusal| refused(channel, refusal))?;
+                shared_legs.push(leg(
+                    channel,
+                    entry.side(),
+                    entry.yes_settlement_value_dollars(),
+                    entry.event_ticker(),
+                    entry.market_ticker(),
+                )?);
+            }
+            let mut events = Vec::with_capacity(m.rfqs_count().max(1));
+            for (child_idx, entry) in m.rfqs().enumerate() {
+                let entry = entry.map_err(|refusal| refused(channel, refusal))?;
+                let qty = contracts(channel, entry.contracts_fp())?;
+                let target_cost = dollars(channel, entry.target_cost_dollars())?;
+                let mut child_legs = Vec::with_capacity(entry.leg_indices_count());
+                for index in entry.leg_indices() {
+                    let raw_idx = index.index();
+                    let leg_pos = usize::try_from(raw_idx)
+                        .map_err(|_| err(format!("sbe rfq_batch_created negative leg index {raw_idx}")))?;
                     let leg = shared_legs.get(leg_pos).ok_or_else(|| {
-                        cur.err(format!(
+                        err(format!(
                             "sbe rfq_batch_created leg index {leg_pos} >= shared_legs {}",
                             shared_legs.len()
                         ))
                     })?;
                     child_legs.push(leg.clone());
                 }
-                let id = cur.utf8_data()?;
-                let mk = cur.utf8_data()?;
-                let ev = cur.utf8_data()?;
-                let coll = cur.utf8_data()?;
-                let ticker = if mk.is_empty() { ev } else { mk };
-                let child_u32 = u32::try_from(child_idx).map_err(|_| {
-                    cur.err("sbe rfq_batch_created child index overflow")
-                })?;
+                let ticker = if entry.market_ticker().is_empty() { entry.event_ticker() } else { entry.market_ticker() };
+                let child_u32 = u32::try_from(child_idx)
+                    .map_err(|_| err("sbe rfq_batch_created child index overflow".into()))?;
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(ticker),
-                    rfq_id: id.to_owned(),
+                    rfq_id: entry.id().to_owned(),
                     action: RfqAction::Created,
                     side: None,
                     qty,
                     price: None,
                     details: Some(Box::new(RfqDetails {
                         batch_child_index: Some(child_u32),
-                        collection_id: non_empty_str(coll),
+                        collection_id: non_empty_str(entry.mve_collection_ticker()),
                         allowed_leg_misses,
                         legs: child_legs,
                         target_cost,
                         native_ts: native_ts.clone(),
-                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        sending_ts: sending_ts.clone(),
                         ..RfqDetails::default()
                     })),
                 });
             }
-            let batch_id = cur.utf8_data()?;
-            let batch_opt = non_empty_str(batch_id);
-            if events.is_empty() {
-                events.push(Event::RfqSignal {
-                    origin: ORIGIN.to_owned(),
-                    listing: listing(""),
-                    rfq_id: batch_id.to_owned(),
-                    action: RfqAction::Created,
-                    side: None,
-                    qty: None,
-                    price: None,
-                    details: Some(Box::new(RfqDetails {
-                        batch_id: batch_opt,
-                        allowed_leg_misses,
-                        legs: shared_legs,
-                        native_ts,
-                        sending_ts: sending_ts_opt(sending_ts_ms),
-                        ..RfqDetails::default()
-                    })),
-                });
-            } else if let Some(bid) = batch_opt {
-                for ev in &mut events {
-                    if let Event::RfqSignal {
-                        details: Some(ref mut d),
-                        ..
-                    } = ev
-                    {
-                        d.batch_id = Some(bid.clone());
-                    }
-                }
-            }
+            let batch_id = m.id();
+            batched(&mut events, non_empty_str(batch_id), |batch_opt| Event::RfqSignal {
+                origin: ORIGIN.to_owned(),
+                listing: listing(""),
+                rfq_id: batch_id.to_owned(),
+                action: RfqAction::Created,
+                side: None,
+                qty: None,
+                price: None,
+                details: Some(Box::new(RfqDetails {
+                    batch_id: batch_opt,
+                    allowed_leg_misses,
+                    legs: shared_legs,
+                    native_ts,
+                    sending_ts,
+                    ..RfqDetails::default()
+                })),
+            });
             Ok(events)
         }
-        T_RFQ_BATCH_DELETED => {
-            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
-            cur.skip_hash32()?;
-            let native_ts = cur.rfq_timestamp()?;
-            advance_block_tail(&mut cur, block_start, block_len, 76)?;
-            let (g_bl, g_n) = cur.group_header()?;
-            let mut events = Vec::with_capacity(g_n.max(1));
-            for child_idx in 0..g_n {
-                let gstart = cur.pos;
-                advance_block_tail(&mut cur, gstart, g_bl, 0)?;
-                let rfq_id = cur.utf8_data()?;
-                let child_u32 = u32::try_from(child_idx).map_err(|_| {
-                    cur.err("sbe rfq_batch_deleted child index overflow")
-                })?;
+        schema::Message::RfqBatchDeleted(m) => {
+            let native_ts = native_ts(channel, m.deleted_ts())?;
+            let sending_ts = sending_ts_opt(m.sending_ts_ms());
+            let mut events = Vec::with_capacity(m.rfq_ids_count().max(1));
+            for (child_idx, entry) in m.rfq_ids().enumerate() {
+                let entry = entry.map_err(|refusal| refused(channel, refusal))?;
+                let child_u32 = u32::try_from(child_idx)
+                    .map_err(|_| err("sbe rfq_batch_deleted child index overflow".into()))?;
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(""),
-                    rfq_id: rfq_id.to_owned(),
+                    rfq_id: entry.rfq_id().to_owned(),
                     action: RfqAction::Deleted,
                     side: None,
                     qty: None,
@@ -1193,67 +864,45 @@ pub(crate) fn decode_delivery(
                     details: Some(Box::new(RfqDetails {
                         batch_child_index: Some(child_u32),
                         native_ts: native_ts.clone(),
-                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        sending_ts: sending_ts.clone(),
                         ..RfqDetails::default()
                     })),
                 });
             }
-            let batch_id = cur.utf8_data()?;
-            let batch_opt = non_empty_str(batch_id);
-            if events.is_empty() {
-                events.push(Event::RfqSignal {
-                    origin: ORIGIN.to_owned(),
-                    listing: listing(""),
-                    rfq_id: batch_id.to_owned(),
-                    action: RfqAction::Deleted,
-                    side: None,
-                    qty: None,
-                    price: None,
-                    details: Some(Box::new(RfqDetails {
-                        batch_id: batch_opt,
-                        native_ts,
-                        sending_ts: sending_ts_opt(sending_ts_ms),
-                        ..RfqDetails::default()
-                    })),
-                });
-            } else if let Some(bid) = batch_opt {
-                for ev in &mut events {
-                    if let Event::RfqSignal {
-                        details: Some(ref mut d),
-                        ..
-                    } = ev
-                    {
-                        d.batch_id = Some(bid.clone());
-                    }
-                }
-            }
+            let batch_id = m.id();
+            batched(&mut events, non_empty_str(batch_id), |batch_opt| Event::RfqSignal {
+                origin: ORIGIN.to_owned(),
+                listing: listing(""),
+                rfq_id: batch_id.to_owned(),
+                action: RfqAction::Deleted,
+                side: None,
+                qty: None,
+                price: None,
+                details: Some(Box::new(RfqDetails {
+                    batch_id: batch_opt,
+                    native_ts,
+                    sending_ts,
+                    ..RfqDetails::default()
+                })),
+            });
             Ok(events)
         }
-        T_BATCH_QUOTE_CREATED => {
-            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
-            cur.skip_hash32()?;
-            let native_ts = cur.rfq_timestamp()?;
-            let subaccount = cur.opt_i64()?;
-            advance_block_tail(&mut cur, block_start, block_len, 85)?;
-            let (g_bl, g_n) = cur.group_header()?;
-            let mut events = Vec::with_capacity(g_n.max(1));
-            for child_idx in 0..g_n {
-                let gstart = cur.pos;
-                let yes_bid = q_scaled_i64(cur.i64()?, 10_000);
-                let no_bid = q_scaled_i64(cur.i64()?, 10_000);
-                let yes_qty = cur.opt_scaled(100)?;
-                let no_qty = cur.opt_scaled(100)?;
-                let target_cost = cur.opt_scaled(10_000)?;
-                advance_block_tail(&mut cur, gstart, g_bl, 43)?;
-                let qid = cur.utf8_data()?;
-                let rid = cur.utf8_data()?;
-                let mk = cur.utf8_data()?;
-                let ev = cur.utf8_data()?;
-                let ticker = if mk.is_empty() { ev } else { mk };
-                let id = if rid.is_empty() { qid } else { rid };
-                let child_u32 = u32::try_from(child_idx).map_err(|_| {
-                    cur.err("sbe batch_quote_created child index overflow")
-                })?;
+        schema::Message::BatchQuoteCreated(m) => {
+            let native_ts = native_ts(channel, m.created_ts())?;
+            let subaccount = optional_integer(channel, m.subaccount())?;
+            let sending_ts = sending_ts_opt(m.sending_ts_ms());
+            let mut events = Vec::with_capacity(m.quotes_count().max(1));
+            for (child_idx, entry) in m.quotes().enumerate() {
+                let entry = entry.map_err(|refusal| refused(channel, refusal))?;
+                let yes_bid = price(channel, entry.yes_bid_dollars())?;
+                let no_bid = price(channel, entry.no_bid_dollars())?;
+                let yes_qty = contracts(channel, entry.yes_contracts_offered_fp())?;
+                let no_qty = contracts(channel, entry.no_contracts_offered_fp())?;
+                let target_cost = dollars(channel, entry.rfq_target_cost_dollars())?;
+                let ticker = if entry.market_ticker().is_empty() { entry.event_ticker() } else { entry.market_ticker() };
+                let id = if entry.rfq_id().is_empty() { entry.quote_id() } else { entry.rfq_id() };
+                let child_u32 = u32::try_from(child_idx)
+                    .map_err(|_| err("sbe batch_quote_created child index overflow".into()))?;
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(ticker),
@@ -1263,7 +912,7 @@ pub(crate) fn decode_delivery(
                     qty: yes_qty.clone(),
                     price: Some(yes_bid.clone()),
                     details: Some(Box::new(RfqDetails {
-                        quote_id: non_empty_str(qid),
+                        quote_id: non_empty_str(entry.quote_id()),
                         batch_child_index: Some(child_u32),
                         target_cost,
                         yes_bid: Some(yes_bid),
@@ -1271,76 +920,53 @@ pub(crate) fn decode_delivery(
                         no_bid: Some(no_bid),
                         no_qty,
                         native_ts: native_ts.clone(),
-                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        sending_ts: sending_ts.clone(),
                         subaccount,
                         ..RfqDetails::default()
                     })),
                 });
             }
-            let batch_qid = cur.utf8_data()?;
-            let rfq_batch = cur.utf8_data()?;
-            let batch_opt = non_empty_str(rfq_batch).or_else(|| non_empty_str(batch_qid));
-            if events.is_empty() {
-                events.push(Event::RfqSignal {
-                    origin: ORIGIN.to_owned(),
-                    listing: listing(""),
-                    rfq_id: batch_qid.to_owned(),
-                    action: RfqAction::QuoteCreated,
-                    side: None,
-                    qty: None,
-                    price: None,
-                    details: Some(Box::new(RfqDetails {
-                        quote_id: non_empty_str(batch_qid),
-                        batch_id: batch_opt,
-                        native_ts,
-                        sending_ts: sending_ts_opt(sending_ts_ms),
-                        subaccount,
-                        ..RfqDetails::default()
-                    })),
-                });
-            } else if let Some(bid) = batch_opt {
-                for ev in &mut events {
-                    if let Event::RfqSignal {
-                        details: Some(ref mut d),
-                        ..
-                    } = ev
-                    {
-                        d.batch_id = Some(bid.clone());
-                    }
-                }
-            }
+            let batch_qid = m.batch_quote_id();
+            let batch_opt = non_empty_str(m.rfq_batch_id()).or_else(|| non_empty_str(batch_qid));
+            batched(&mut events, batch_opt, |batch_opt| Event::RfqSignal {
+                origin: ORIGIN.to_owned(),
+                listing: listing(""),
+                rfq_id: batch_qid.to_owned(),
+                action: RfqAction::QuoteCreated,
+                side: None,
+                qty: None,
+                price: None,
+                details: Some(Box::new(RfqDetails {
+                    quote_id: non_empty_str(batch_qid),
+                    batch_id: batch_opt,
+                    native_ts,
+                    sending_ts,
+                    subaccount,
+                    ..RfqDetails::default()
+                })),
+            });
             Ok(events)
         }
-        T_RFQ_BATCH_BEST_QUOTES => {
-            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
-            let _ver = cur.u64()?;
-            let native_ts = cur.rfq_timestamp()?;
-            let _yes_c = cur.u8()?;
-            let _no_c = cur.u8()?;
-            let subaccount = cur.opt_i64()?;
-            advance_block_tail(&mut cur, block_start, block_len, 63)?;
-            let (g_bl, g_n) = cur.group_header()?;
-            let mut events = Vec::with_capacity(g_n.max(1));
-            for child_idx in 0..g_n {
-                let gstart = cur.pos;
-                let yes_bid = cur.opt_scaled(10_000)?;
-                let no_bid = cur.opt_scaled(10_000)?;
-                let qty = cur.opt_scaled(100)?;
-                let yes_qty = cur.opt_scaled(100)?;
-                let no_qty = cur.opt_scaled(100)?;
-                let target_cost = cur.opt_scaled(10_000)?;
-                advance_block_tail(&mut cur, gstart, g_bl, 54)?;
-                let rid = cur.utf8_data()?;
-                let mk = cur.utf8_data()?;
-                let ev = cur.utf8_data()?;
-                let ticker = if mk.is_empty() { ev } else { mk };
-                let child_u32 = u32::try_from(child_idx).map_err(|_| {
-                    cur.err("sbe rfq_batch_best_quotes child index overflow")
-                })?;
+        schema::Message::RfqBatchBestQuotes(m) => {
+            let native_ts = native_ts(channel, m.updated_ts())?;
+            let subaccount = optional_integer(channel, m.subaccount())?;
+            let sending_ts = sending_ts_opt(m.sending_ts_ms());
+            let mut events = Vec::with_capacity(m.rfqs_count().max(1));
+            for (child_idx, entry) in m.rfqs().enumerate() {
+                let entry = entry.map_err(|refusal| refused(channel, refusal))?;
+                let yes_bid = dollars(channel, entry.yes_bid_dollars())?;
+                let no_bid = dollars(channel, entry.no_bid_dollars())?;
+                let qty = contracts(channel, entry.contracts_fp())?;
+                let yes_qty = contracts(channel, entry.yes_contracts_offered_fp())?;
+                let no_qty = contracts(channel, entry.no_contracts_offered_fp())?;
+                let target_cost = dollars(channel, entry.rfq_target_cost_dollars())?;
+                let ticker = if entry.market_ticker().is_empty() { entry.event_ticker() } else { entry.market_ticker() };
+                let child_u32 = u32::try_from(child_idx)
+                    .map_err(|_| err("sbe rfq_batch_best_quotes child index overflow".into()))?;
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(ticker),
-                    rfq_id: rid.to_owned(),
+                    rfq_id: entry.rfq_id().to_owned(),
                     action: RfqAction::QuoteCreated,
                     side: None,
                     qty,
@@ -1353,78 +979,53 @@ pub(crate) fn decode_delivery(
                         no_bid,
                         no_qty,
                         native_ts: native_ts.clone(),
-                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        sending_ts: sending_ts.clone(),
                         subaccount,
                         ..RfqDetails::default()
                     })),
                 });
             }
-            let batch_id = cur.utf8_data()?;
-            let _client_batch = cur.utf8_data()?;
-            let batch_opt = non_empty_str(batch_id);
-            if events.is_empty() {
-                events.push(Event::RfqSignal {
-                    origin: ORIGIN.to_owned(),
-                    listing: listing(""),
-                    rfq_id: batch_id.to_owned(),
-                    action: RfqAction::QuoteCreated,
-                    side: None,
-                    qty: None,
-                    price: None,
-                    details: Some(Box::new(RfqDetails {
-                        batch_id: batch_opt,
-                        native_ts,
-                        sending_ts: sending_ts_opt(sending_ts_ms),
-                        subaccount,
-                        ..RfqDetails::default()
-                    })),
-                });
-            } else if let Some(bid) = batch_opt {
-                for ev in &mut events {
-                    if let Event::RfqSignal {
-                        details: Some(ref mut d),
-                        ..
-                    } = ev
-                    {
-                        d.batch_id = Some(bid.clone());
-                    }
-                }
-            }
+            let batch_id = m.rfq_batch_id();
+            batched(&mut events, non_empty_str(batch_id), |batch_opt| Event::RfqSignal {
+                origin: ORIGIN.to_owned(),
+                listing: listing(""),
+                rfq_id: batch_id.to_owned(),
+                action: RfqAction::QuoteCreated,
+                side: None,
+                qty: None,
+                price: None,
+                details: Some(Box::new(RfqDetails {
+                    batch_id: batch_opt,
+                    native_ts,
+                    sending_ts,
+                    subaccount,
+                    ..RfqDetails::default()
+                })),
+            });
             Ok(events)
         }
-        T_BATCH_QUOTE_ACCEPTED => {
-            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
-            cur.skip_hash32()?;
-            cur.skip_hash32()?;
-            let side_code = cur.u8()?;
-            let native_ts = cur.rfq_timestamp()?;
-            let subaccount = cur.opt_i64()?;
-            advance_block_tail(&mut cur, block_start, block_len, 118)?;
-            let side = match side_code {
-                1 => Some(Side::Buy),
-                2 => Some(Side::Sell),
-                other => return Err(cur.err(format!("sbe batch_quote_accepted side {other}"))),
+        schema::Message::BatchQuoteAccepted(m) => {
+            let native_ts = native_ts(channel, m.accepted_ts())?;
+            let subaccount = optional_integer(channel, m.subaccount())?;
+            let sending_ts = sending_ts_opt(m.sending_ts_ms());
+            let side = match schema::MarketSide::of(m.accepted_side()) {
+                Some(schema::MarketSide::Yes) => Some(Side::Buy),
+                Some(schema::MarketSide::No) => Some(Side::Sell),
+                None => return Err(err(format!("sbe batch_quote_accepted side {}", m.accepted_side()))),
             };
-            let (g_bl, g_n) = cur.group_header()?;
-            let mut events = Vec::with_capacity(g_n.max(1));
-            for child_idx in 0..g_n {
-                let gstart = cur.pos;
-                let qty = cur.opt_scaled(100)?;
-                let yes_bid = q_scaled_i64(cur.i64()?, 10_000);
-                let no_bid = q_scaled_i64(cur.i64()?, 10_000);
-                let yes_qty = cur.opt_scaled(100)?;
-                let no_qty = cur.opt_scaled(100)?;
-                let target_cost = cur.opt_scaled(10_000)?;
-                advance_block_tail(&mut cur, gstart, g_bl, 52)?;
-                let qid = cur.utf8_data()?;
-                let rid = cur.utf8_data()?;
-                let mk = cur.utf8_data()?;
-                let ev = cur.utf8_data()?;
-                let ticker = if mk.is_empty() { ev } else { mk };
-                let id = if rid.is_empty() { qid } else { rid };
-                let child_u32 = u32::try_from(child_idx).map_err(|_| {
-                    cur.err("sbe batch_quote_accepted child index overflow")
-                })?;
+            let mut events = Vec::with_capacity(m.quotes_count().max(1));
+            for (child_idx, entry) in m.quotes().enumerate() {
+                let entry = entry.map_err(|refusal| refused(channel, refusal))?;
+                let qty = contracts(channel, entry.contracts_accepted_fp())?;
+                let yes_bid = price(channel, entry.yes_bid_dollars())?;
+                let no_bid = price(channel, entry.no_bid_dollars())?;
+                let yes_qty = contracts(channel, entry.yes_contracts_offered_fp())?;
+                let no_qty = contracts(channel, entry.no_contracts_offered_fp())?;
+                let target_cost = dollars(channel, entry.rfq_target_cost_dollars())?;
+                let ticker = if entry.market_ticker().is_empty() { entry.event_ticker() } else { entry.market_ticker() };
+                let id = if entry.rfq_id().is_empty() { entry.quote_id() } else { entry.rfq_id() };
+                let child_u32 = u32::try_from(child_idx)
+                    .map_err(|_| err("sbe batch_quote_accepted child index overflow".into()))?;
                 events.push(Event::RfqSignal {
                     origin: ORIGIN.to_owned(),
                     listing: listing(ticker),
@@ -1434,7 +1035,7 @@ pub(crate) fn decode_delivery(
                     qty,
                     price: Some(yes_bid.clone()),
                     details: Some(Box::new(RfqDetails {
-                        quote_id: non_empty_str(qid),
+                        quote_id: non_empty_str(entry.quote_id()),
                         batch_child_index: Some(child_u32),
                         target_cost,
                         yes_bid: Some(yes_bid),
@@ -1442,142 +1043,68 @@ pub(crate) fn decode_delivery(
                         no_bid: Some(no_bid),
                         no_qty,
                         native_ts: native_ts.clone(),
-                        sending_ts: sending_ts_opt(sending_ts_ms),
+                        sending_ts: sending_ts.clone(),
                         subaccount,
                         ..RfqDetails::default()
                     })),
                 });
             }
-            let batch_qid = cur.utf8_data()?;
-            let rfq_batch = cur.utf8_data()?;
-            let batch_opt = non_empty_str(rfq_batch).or_else(|| non_empty_str(batch_qid));
-            if events.is_empty() {
-                events.push(Event::RfqSignal {
-                    origin: ORIGIN.to_owned(),
-                    listing: listing(""),
-                    rfq_id: batch_qid.to_owned(),
-                    action: RfqAction::QuoteAccepted,
-                    side,
-                    qty: None,
-                    price: None,
-                    details: Some(Box::new(RfqDetails {
-                        quote_id: non_empty_str(batch_qid),
-                        batch_id: batch_opt,
-                        native_ts,
-                        sending_ts: sending_ts_opt(sending_ts_ms),
-                        subaccount,
-                        ..RfqDetails::default()
-                    })),
-                });
-            } else if let Some(bid) = batch_opt {
-                for ev in &mut events {
-                    if let Event::RfqSignal {
-                        details: Some(ref mut d),
-                        ..
-                    } = ev
-                    {
-                        d.batch_id = Some(bid.clone());
-                    }
-                }
-            }
+            let batch_qid = m.batch_quote_id();
+            let batch_opt = non_empty_str(m.rfq_batch_id()).or_else(|| non_empty_str(batch_qid));
+            batched(&mut events, batch_opt, |batch_opt| Event::RfqSignal {
+                origin: ORIGIN.to_owned(),
+                listing: listing(""),
+                rfq_id: batch_qid.to_owned(),
+                action: RfqAction::QuoteAccepted,
+                side,
+                qty: None,
+                price: None,
+                details: Some(Box::new(RfqDetails {
+                    quote_id: non_empty_str(batch_qid),
+                    batch_id: batch_opt,
+                    native_ts,
+                    sending_ts,
+                    subaccount,
+                    ..RfqDetails::default()
+                })),
+            });
             Ok(events)
         }
-        T_RFQ_BATCH_EXECUTED | T_BATCH_QUOTE_EXECUTED => {
-            let (_sid, _seq, sending_ts_ms) = read_delivery_header(&mut cur)?;
-            cur.skip_hash32()?;
-            let native_ts = cur.rfq_timestamp()?;
-            let subaccount = cur.opt_i64()?;
-            advance_block_tail(&mut cur, block_start, block_len, 85)?;
-            let (ex_bl, ex_n) = cur.group_header()?;
-            let mut events = Vec::with_capacity(ex_n.max(1));
-            for child_idx in 0..ex_n {
-                let gstart = cur.pos;
-                advance_block_tail(&mut cur, gstart, ex_bl, 0)?;
-                let rid = cur.utf8_data()?;
-                let child_u32 = u32::try_from(child_idx).map_err(|_| {
-                    cur.err("sbe rfq_batch_executed child index overflow")
-                })?;
-                events.push(Event::RfqSignal {
-                    origin: ORIGIN.to_owned(),
-                    listing: listing(""),
-                    rfq_id: rid.to_owned(),
-                    action: RfqAction::QuoteExecuted,
-                    side: None,
-                    qty: None,
-                    price: None,
-                    details: Some(Box::new(RfqDetails {
-                        batch_child_index: Some(child_u32),
-                        native_ts: native_ts.clone(),
-                        sending_ts: sending_ts_opt(sending_ts_ms),
-                        subaccount,
-                        ..RfqDetails::default()
-                    })),
-                });
-            }
-            let (fl_bl, fl_n) = cur.group_header()?;
-            for _ in 0..fl_n {
-                let gstart = cur.pos;
-                advance_block_tail(&mut cur, gstart, fl_bl, 0)?;
-                let _failed = cur.utf8_data()?;
-            }
-            let primary_id = cur.utf8_data()?;
-            let secondary = cur.utf8_data()?;
-            let _reason = cur.utf8_data()?;
-            let batch_opt = non_empty_str(primary_id).or_else(|| non_empty_str(secondary));
-            if events.is_empty() {
-                events.push(Event::RfqSignal {
-                    origin: ORIGIN.to_owned(),
-                    listing: listing(""),
-                    rfq_id: primary_id.to_owned(),
-                    action: RfqAction::QuoteExecuted,
-                    side: None,
-                    qty: None,
-                    price: None,
-                    details: Some(Box::new(RfqDetails {
-                        batch_id: batch_opt,
-                        native_ts,
-                        sending_ts: sending_ts_opt(sending_ts_ms),
-                        subaccount,
-                        ..RfqDetails::default()
-                    })),
-                });
-            } else if let Some(bid) = batch_opt {
-                for ev in &mut events {
-                    if let Event::RfqSignal {
-                        details: Some(ref mut d),
-                        ..
-                    } = ev
-                    {
-                        d.batch_id = Some(bid.clone());
-                    }
-                }
-            }
-            Ok(events)
+        schema::Message::RfqBatchExecuted(m) => {
+            let native_ts = native_ts(channel, m.executed_ts())?;
+            let subaccount = optional_integer(channel, m.subaccount())?;
+            let executed: Vec<&str> = m
+                .executed_rfq_ids()
+                .map(|entry| entry.map(|entry| entry.rfq_id()))
+                .collect::<Result<_, _>>()
+                .map_err(|refusal| refused(channel, refusal))?;
+            executed_batch(channel, &executed, native_ts, m.sending_ts_ms(), subaccount, m.rfq_batch_id(), m.client_batch_id())
         }
-        T_CFBENCHMARKS_VALUE => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
-            let received_at_ms = cur.i64()?;
-            let value = cur.index_number8()?;
-            let avg_val = cur.index_number8()?;
-            let avg_win_size = cur.u32()?;
-            let _avg_win_start = cur.i64()?;
-            let avg_win_end = cur.i64()?;
-            advance_block_tail(&mut cur, block_start, block_len, 78)?;
+        schema::Message::BatchQuoteExecuted(m) => {
+            let native_ts = native_ts(channel, m.executed_ts())?;
+            let subaccount = optional_integer(channel, m.subaccount())?;
+            let executed: Vec<&str> = m
+                .executed_rfq_ids()
+                .map(|entry| entry.map(|entry| entry.rfq_id()))
+                .collect::<Result<_, _>>()
+                .map_err(|refusal| refused(channel, refusal))?;
+            executed_batch(channel, &executed, native_ts, m.sending_ts_ms(), subaccount, m.batch_quote_id(), m.rfq_batch_id())
+        }
+        schema::Message::CfBenchmarksValue(m) => {
+            let received_at_ms = m.received_at_ms();
+            let value = index_number(m.value_usd(), channel)?;
+            let trailing = m.avg60s_data();
+            let avg_val = index_number(trailing.value(), channel)?;
+            let avg_win_size = trailing.window_size();
+            let avg_win_end = trailing.window_end_ts_exclusive();
             // The quarter-hour final-minute average, present only in the minute before a
             // quarter-hour close: (close - 60 s, close].
-            let (g_bl, g_n) = cur.group_header()?;
             let mut quarter = Vec::new();
-            for _ in 0..g_n {
-                let gstart = cur.pos;
-                let average = cur.index_number8()?;
-                let _size = cur.u32()?;
-                let _start = cur.i64()?;
-                let end = cur.i64()?;
-                advance_block_tail(&mut cur, gstart, g_bl, 29)?;
-                quarter.push((average, end));
+            for entry in m.last60s_windowed_average15min() {
+                let window = entry.window();
+                quarter.push((index_number(window.value(), channel)?, window.window_end_ts_exclusive()));
             }
-            let index = cur.utf8_data()?;
-            let _raw_data = cur.utf8_data()?;
+            let index = m.index_id();
             // The value's own instant is the end of its trailing window (the schema's valueUsd).
             let valid_at = if avg_win_end > 0 {
                 Some(unix_millis_instant("cfbenchmarks", avg_win_end))
@@ -1611,14 +1138,9 @@ pub(crate) fn decode_delivery(
             }
             Ok(events)
         }
-        T_CFBENCHMARKS_VALUE_5HZ => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
-            let source_ts_ms = cur.i64()?;
-            let received_at_ms = cur.i64()?;
-            let value = cur.index_number8()?;
-            advance_block_tail(&mut cur, block_start, block_len, 57)?;
-            let index = cur.utf8_data()?;
-            let _raw_data = cur.utf8_data()?;
+        schema::Message::CfBenchmarksValue5Hz(m) => {
+            let value = index_number(m.value_usd(), channel)?;
+            let (source_ts_ms, received_at_ms) = (m.source_ts_ms(), m.received_at_ms());
             let valid_at = if source_ts_ms > 0 {
                 Some(unix_millis_instant("cfbenchmarks", source_ts_ms))
             } else if received_at_ms > 0 {
@@ -1626,15 +1148,11 @@ pub(crate) fn decode_delivery(
             } else {
                 None
             };
-            Ok(vec![crate::relay::spot(CFB_VALUE_5HZ, index, value, valid_at)])
+            Ok(vec![crate::relay::spot(CFB_VALUE_5HZ, m.index_id(), value, valid_at)])
         }
-        T_PYTH_VALUE => {
-            let (_sid, _seq, _) = read_delivery_header(&mut cur)?;
-            let source_ts_ms = cur.i64()?;
-            let received_at_ms = cur.i64()?;
-            let value = cur.index_number8()?;
-            advance_block_tail(&mut cur, block_start, block_len, 57)?;
-            let underlying = cur.utf8_data()?;
+        schema::Message::PythValue(m) => {
+            let value = index_number(m.value_usd(), channel)?;
+            let (source_ts_ms, received_at_ms) = (m.source_ts_ms(), m.received_at_ms());
             let valid_at = if source_ts_ms > 0 {
                 Some(unix_millis_instant("pyth", source_ts_ms))
             } else if received_at_ms > 0 {
@@ -1642,17 +1160,181 @@ pub(crate) fn decode_delivery(
             } else {
                 None
             };
-            Ok(vec![crate::relay::spot(PYTH_VALUE, underlying, value, valid_at)])
+            Ok(vec![crate::relay::spot(PYTH_VALUE, m.underlying_ticker(), value, valid_at)])
         }
-        other => {
-            return Err(DecodeError::new(
-                ORIGIN,
-                channel,
-                format!("unhandled Kalshi SBE templateId {other}"),
-            ))
+    }
+}
+
+/// A level's price on its side in units of 10,000 per dollar: as written for a YES level, and
+/// for a NO level its YES-space complement, unless the session asked for YES prices.
+fn side_units(raw: u16, side: Side, use_yes_price: bool) -> i64 {
+    let stated = i64::from(raw);
+    match (side, use_yes_price) {
+        (Side::Buy, _) | (Side::Sell, true) => stated,
+        (Side::Sell, false) => 10_000 - stated,
+    }
+}
+
+/// One change to a book's level, into `out`, as [`delta`] states it.
+#[allow(clippy::too_many_arguments)]
+fn delta_book(
+    channel: &str,
+    raw_price: u16,
+    change: i64,
+    side: u8,
+    ticker: &str,
+    sequence: Option<u64>,
+    use_yes_price: bool,
+    out: &mut BinaryBook,
+) -> Result<(), DecodeError> {
+    let side = match schema::MarketSide::of(side) {
+        Some(schema::MarketSide::Yes) => Side::Buy,
+        Some(schema::MarketSide::No) => Side::Sell,
+        None => {
+            return Err(DecodeError::new(ORIGIN, channel, format!("sbe orderbook delta unknown marketSide {side}")))
         }
-    }?;
-    cur.expect_eof()?;
+    };
+    out.states(BinaryStated::Update, "kalshi market", ticker, sequence);
+    out.updates.push((
+        side,
+        LevelOp::AddDelta,
+        Figure::from_units(side_units(raw_price, side, use_yes_price), 4),
+        Figure::from_units(change, 2),
+    ));
+    Ok(())
+}
+
+/// The book one frame states, read from the schema's integers straight to figures into `out`: a
+/// snapshot's levels, or a delta's change, each price 10,000 units per dollar and each size 100 per
+/// contract; nothing for any other message. It refuses a frame wherever [`decode_delivery`]
+/// refuses its book; a frame of another message it reads for its layout alone.
+pub(crate) fn read_books(channel: &str, payload: &[u8], use_yes_price: bool, out: &mut BinaryBook) -> Result<(), DecodeError> {
+    let err = |why: String| DecodeError::new(ORIGIN, channel, why);
+    match schema::decode(payload).map_err(|refusal| refused(channel, refusal))? {
+        schema::Message::OrderbookSnapshot(m) => {
+            if presence(channel, m.market_id_present()).is_err() {
+                return Err(err(format!(
+                    "sbe orderbook snapshot invalid marketIdPresent {}",
+                    m.market_id_present()
+                )));
+            }
+            out.states(BinaryStated::Snapshot, "kalshi market", m.market_ticker(), m.seq());
+            for level in m.yes_levels() {
+                let px_raw = level.price_centicents();
+                if px_raw > 10_000 {
+                    return Err(err(format!("sbe yesLevels priceCenticents {px_raw} > 10000")));
+                }
+                out.bids.push((
+                    Figure::from_units(side_units(px_raw, Side::Buy, use_yes_price), 4),
+                    Figure::from_units(level.quantity_centicontracts(), 2),
+                ));
+            }
+            for level in m.no_levels() {
+                let no_px_raw = level.price_centicents();
+                if no_px_raw > 10_000 {
+                    return Err(err(format!("sbe noLevels priceCenticents {no_px_raw} > 10000")));
+                }
+                out.asks.push((
+                    Figure::from_units(side_units(no_px_raw, Side::Sell, use_yes_price), 4),
+                    Figure::from_units(level.quantity_centicontracts(), 2),
+                ));
+            }
+            Ok(())
+        }
+        schema::Message::OrderbookDelta(m) => delta_book(
+            channel,
+            m.price_centicents(),
+            m.delta_centicontracts(),
+            m.side(),
+            m.market_ticker(),
+            m.seq(),
+            use_yes_price,
+            out,
+        ),
+        schema::Message::OwnerOrderbookDelta(m) => delta_book(
+            channel,
+            m.price_centicents(),
+            m.delta_centicontracts(),
+            m.side(),
+            m.market_ticker(),
+            m.seq(),
+            use_yes_price,
+            out,
+        ),
+        schema::Message::Trade(_)
+        | schema::Message::Ticker(_)
+        | schema::Message::Fill(_)
+        | schema::Message::UserOrder(_)
+        | schema::Message::MarketPosition(_)
+        | schema::Message::OrderGroupUpdates(_)
+        | schema::Message::RfqCreated(_)
+        | schema::Message::RfqDeleted(_)
+        | schema::Message::QuoteCreated(_)
+        | schema::Message::QuoteAccepted(_)
+        | schema::Message::QuoteExecuted(_)
+        | schema::Message::RfqBatchCreated(_)
+        | schema::Message::RfqBatchDeleted(_)
+        | schema::Message::BatchQuoteCreated(_)
+        | schema::Message::RfqBatchBestQuotes(_)
+        | schema::Message::BatchQuoteAccepted(_)
+        | schema::Message::RfqBatchExecuted(_)
+        | schema::Message::BatchQuoteExecuted(_)
+        | schema::Message::CfBenchmarksValue(_)
+        | schema::Message::CfBenchmarksValue5Hz(_)
+        | schema::Message::PythValue(_) => Ok(()),
+    }
+}
+
+/// An executed batch: each executed RFQ, and the batch it belongs to (`primary`, else
+/// `secondary`); a batch that executed none is stated as the batch itself.
+fn executed_batch(
+    channel: &str,
+    executed: &[&str],
+    native_ts: Option<UtcInstant>,
+    sending_ts_ms: i64,
+    subaccount: Option<i64>,
+    primary: &str,
+    secondary: &str,
+) -> Result<Vec<Event>, DecodeError> {
+    let sending_ts = sending_ts_opt(sending_ts_ms);
+    let mut events = Vec::with_capacity(executed.len().max(1));
+    for (child_idx, rfq_id) in executed.iter().enumerate() {
+        let child_u32 = u32::try_from(child_idx)
+            .map_err(|_| DecodeError::new(ORIGIN, channel, "sbe rfq_batch_executed child index overflow"))?;
+        events.push(Event::RfqSignal {
+            origin: ORIGIN.to_owned(),
+            listing: listing(""),
+            rfq_id: (*rfq_id).to_owned(),
+            action: RfqAction::QuoteExecuted,
+            side: None,
+            qty: None,
+            price: None,
+            details: Some(Box::new(RfqDetails {
+                batch_child_index: Some(child_u32),
+                native_ts: native_ts.clone(),
+                sending_ts: sending_ts.clone(),
+                subaccount,
+                ..RfqDetails::default()
+            })),
+        });
+    }
+    let batch_opt = non_empty_str(primary).or_else(|| non_empty_str(secondary));
+    batched(&mut events, batch_opt, |batch_opt| Event::RfqSignal {
+        origin: ORIGIN.to_owned(),
+        listing: listing(""),
+        rfq_id: primary.to_owned(),
+        action: RfqAction::QuoteExecuted,
+        side: None,
+        qty: None,
+        price: None,
+        details: Some(Box::new(RfqDetails {
+            batch_id: batch_opt,
+            native_ts,
+            sending_ts,
+            subaccount,
+            ..RfqDetails::default()
+        })),
+    });
     Ok(events)
 }
 
@@ -1668,8 +1350,8 @@ mod tests {
     fn push_header(out: &mut Vec<u8>, block_len: u16, template_id: u16) {
         out.extend_from_slice(&block_len.to_le_bytes());
         out.extend_from_slice(&template_id.to_le_bytes());
-        out.extend_from_slice(&SBE_SCHEMA_ID.to_le_bytes());
-        out.extend_from_slice(&SBE_VERSION.to_le_bytes());
+        out.extend_from_slice(&schema::SCHEMA_ID.to_le_bytes());
+        out.extend_from_slice(&schema::VERSION.to_le_bytes());
     }
 
     fn push_delivery(out: &mut Vec<u8>, sid: u64, seq: u64, ts_ms: i64, req_id: u64) {
@@ -1699,7 +1381,7 @@ mod tests {
     fn private_sbe_records_preserve_subaccounts_across_cash_orders_and_positions() {
         for subaccount in [None, Some(0), Some(7), Some(-1)] {
             let mut fill = Vec::new();
-            push_header(&mut fill, 121, T_FILL);
+            push_header(&mut fill, 121, schema::Fill::TEMPLATE);
             push_delivery(&mut fill, 1, 1, 1_796_957_000_000, 0);
             fill.extend_from_slice(&0i32.to_le_bytes());
             for value in [1_796_957_000_000i64, 4000, 200, 0, 200] {
@@ -1713,7 +1395,7 @@ mod tests {
             push_utf8(&mut fill, "control-order");
 
             let mut order = Vec::new();
-            push_header(&mut order, 173, T_USER_ORDER);
+            push_header(&mut order, 173, schema::UserOrder::TEMPLATE);
             push_delivery(&mut order, 1, 2, 1_796_957_000_000, 0);
             order.extend_from_slice(&[0x22; 16]);
             order.extend_from_slice(&[0x33; 16]);
@@ -1736,7 +1418,7 @@ mod tests {
             push_utf8(&mut order, "");
 
             let mut position = Vec::new();
-            push_header(&mut position, 105, T_MARKET_POSITION);
+            push_header(&mut position, 105, schema::MarketPosition::TEMPLATE);
             push_delivery(&mut position, 1, 3, 1_796_957_000_000, 0);
             position.extend_from_slice(&[0x33; 16]);
             for value in [200i64, 800_000, 0, 0, 0, 200] {
@@ -1778,7 +1460,7 @@ mod tests {
     fn decodes_sbe_trade_orderbook_delta_and_cfbenchmarks_5hz_exactly() {
         // Template 4: Trade (blockLength = 68) with distinct native eventTsMs vs sendingTsMs
         let mut trade = Vec::new();
-        push_header(&mut trade, 68, T_TRADE);
+        push_header(&mut trade, 68, schema::Trade::TEMPLATE);
         push_delivery(&mut trade, 2, 77, 1_796_957_000_050, 0);
         trade.extend_from_slice(&250i64.to_le_bytes()); // 2.50 contracts
         trade.extend_from_slice(&1_796_957_000_000i64.to_le_bytes());
@@ -1806,7 +1488,7 @@ mod tests {
         // Template 2: OrderbookDelta (default NO-price mode inverts $0.38 -> $0.62;
         // `use_yes_price=true` keeps $0.38 directly in YES-price space).
         let mut delta = Vec::new();
-        push_header(&mut delta, 75, T_ORDERBOOK_DELTA);
+        push_header(&mut delta, 75, schema::OrderbookDelta::TEMPLATE);
         push_delivery(&mut delta, 1, 99, 1_796_957_000_000, 0);
         delta.extend_from_slice(&1u64.to_le_bytes()); // clock
         delta.extend_from_slice(&[0u8; 16]); // market_id
@@ -1825,7 +1507,7 @@ mod tests {
                 && updates[0].price == q("0.38")
         ));
         delta.clear();
-        push_header(&mut delta, 75, T_ORDERBOOK_DELTA);
+        push_header(&mut delta, 75, schema::OrderbookDelta::TEMPLATE);
         push_delivery(&mut delta, 1, 99, 1_796_957_000_000, 0);
         delta.extend_from_slice(&1u64.to_le_bytes()); // clock
         delta.extend_from_slice(&[0u8; 16]); // market_id
@@ -1846,7 +1528,7 @@ mod tests {
 
         // Template 33: CfBenchmarksValue5Hz (blockLength = 57)
         let mut cfb = Vec::new();
-        push_header(&mut cfb, 57, T_CFBENCHMARKS_VALUE_5HZ);
+        push_header(&mut cfb, 57, schema::CfBenchmarksValue5Hz::TEMPLATE);
         push_delivery(&mut cfb, 2, 1, 1_796_957_000_000, 0);
         cfb.extend_from_slice(&1_796_956_999_800i64.to_le_bytes()); // sourceTsMs
         cfb.extend_from_slice(&1_796_956_999_900i64.to_le_bytes()); // receivedAtMs
@@ -1872,47 +1554,82 @@ mod tests {
         assert!(decode_sbe("ws/v2", "k", 9, &trailing).is_err());
     }
 
+    /// The socket's books read straight from the schema's integers state the figures the events
+    /// state as rationals, level for level, in both price modes (a level of no size the event
+    /// leaves out, and the ladder drops it from the integers too).
     #[test]
-    fn sbe_schema_table_matches_archived_kalshi_xml_bijectively() {
-        let xml_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("rows/evidence/sources/bc790e3162b8c29ab730aa688764f49991d0e0bdefc707d7adaf42b2e81e4a16.xml");
-        let xml = std::fs::read_to_string(&xml_path).expect("read archived Kalshi SBE XML schema");
-        let mut xml_entries: Vec<(u16, usize)> = Vec::new();
-        for line in xml.lines() {
-            let trimmed = line.trim();
-            let mut toks = trimmed.split_whitespace();
-            if toks.next() != Some("<sbe:message") {
-                continue;
-            }
-            let mut tid: Option<u16> = None;
-            let mut bl: Option<usize> = None;
-            for tok in toks {
-                if let Some((k, rest)) = tok.split_once('=') {
-                    if let Some(val) = rest.split('"').nth(1) {
-                        if k == "id" {
-                            tid = Some(val.parse().expect("xml message id"));
-                        } else if k == "blockLength" {
-                            bl = Some(val.parse().expect("xml blockLength"));
-                        }
-                    }
-                }
-            }
-            xml_entries.push((
-                tid.expect("sbe:message id"),
-                bl.expect("sbe:message blockLength"),
-            ));
+    fn books_from_the_schema_integers_equal_the_events_figures() {
+        let mut snapshot = Vec::new();
+        push_header(&mut snapshot, 57, schema::OrderbookSnapshot::TEMPLATE);
+        push_delivery(&mut snapshot, 3, 41, 1_796_957_000_000, 0);
+        snapshot.extend_from_slice(&9u64.to_le_bytes()); // clock
+        snapshot.push(1); // marketIdPresent
+        snapshot.extend_from_slice(&[0x5a; 16]);
+        snapshot.extend_from_slice(&10u16.to_le_bytes());
+        snapshot.extend_from_slice(&3u32.to_le_bytes());
+        for (price, qty) in [(4_300u16, 1_250i64), (4_200, 0), (100, 7)] {
+            snapshot.extend_from_slice(&price.to_le_bytes());
+            snapshot.extend_from_slice(&qty.to_le_bytes());
         }
-        assert_eq!(
-            xml_entries, KALSHI_SBE_SCHEMA_TABLE,
-            "KALSHI_SBE_SCHEMA_TABLE must match archived kalshi-predictions-sbe-v1.xml 100% bijectively"
-        );
+        snapshot.extend_from_slice(&10u16.to_le_bytes());
+        snapshot.extend_from_slice(&2u32.to_le_bytes());
+        for (price, qty) in [(5_500u16, 300i64), (10_000, 200)] {
+            snapshot.extend_from_slice(&price.to_le_bytes());
+            snapshot.extend_from_slice(&qty.to_le_bytes());
+        }
+        push_utf8(&mut snapshot, "KXBOOK-26DEC-T1");
+        let mut change = Vec::new();
+        push_header(&mut change, 75, schema::OrderbookDelta::TEMPLATE);
+        push_delivery(&mut change, 3, 42, 1_796_957_000_000, 0);
+        change.extend_from_slice(&10u64.to_le_bytes());
+        change.extend_from_slice(&[0x5a; 16]);
+        change.extend_from_slice(&3_800u16.to_le_bytes());
+        change.extend_from_slice(&(-150i64).to_le_bytes());
+        change.push(2);
+        change.extend_from_slice(&1_796_957_000_000i64.to_le_bytes());
+        push_utf8(&mut change, "KXBOOK-26DEC-T1");
+        let positive = |levels: &[(Figure, Figure)]| -> Vec<(Figure, Figure)> {
+            levels.iter().copied().filter(|(_, qty)| qty.sign == std::cmp::Ordering::Greater).collect()
+        };
+        for use_yes_price in [false, true] {
+            let mut book = BinaryBook::default();
+            read_books("ws/v2", &snapshot, use_yes_price, &mut book).expect("snapshot book");
+            let events = decode_sbe_with_price_mode("ws/v2", "k", 9, &snapshot, use_yes_price).expect("snapshot");
+            let [Event::BookSnapshot { listing: stated, bids, asks, sequence, .. }] = events.as_slice() else {
+                panic!("one snapshot");
+            };
+            let figures = |levels: &[BookLevel]| -> Vec<(Figure, Figure)> {
+                levels.iter().map(|level| (Figure::of(&level.price), Figure::of(&level.qty))).collect()
+            };
+            assert_eq!(book.stated, Some(BinaryStated::Snapshot));
+            assert_eq!((book.registry.as_bytes(), book.code.as_bytes()), (stated.id().registry(), stated.id().code()));
+            assert_eq!(book.sequence, *sequence);
+            assert_eq!(positive(&book.bids), figures(bids));
+            assert_eq!(positive(&book.asks), figures(asks));
+
+            let mut book = BinaryBook::default();
+            read_books("ws/v2", &change, use_yes_price, &mut book).expect("delta book");
+            let events = decode_sbe_with_price_mode("ws/v2", "k", 9, &change, use_yes_price).expect("delta");
+            let [Event::BookUpdates { updates, sequence, .. }] = events.as_slice() else {
+                panic!("one batch");
+            };
+            assert_eq!(book.stated, Some(BinaryStated::Update));
+            assert_eq!(book.sequence, *sequence);
+            let stated: Vec<_> = updates.iter().map(|u| (u.side, u.op, Figure::of(&u.price), Figure::of(&u.qty))).collect();
+            assert!(book.updates == stated);
+        }
+        // A price past a dollar is refused by both readings.
+        let mut bad = snapshot.clone();
+        let at = 8 + 57 + 6;
+        bad[at..at + 2].copy_from_slice(&10_001u16.to_le_bytes());
+        assert!(decode_sbe("ws/v2", "k", 9, &bad).is_err());
+        assert!(read_books("ws/v2", &bad, false, &mut BinaryBook::default()).is_err());
     }
 
     #[test]
     fn sbe_rfq_and_quote_preserve_combo_legs_misses_budget_and_both_sides() {
         let mut rfq = Vec::new();
-        push_header(&mut rfq, 95, T_RFQ_CREATED);
+        push_header(&mut rfq, 95, schema::RfqCreated::TEMPLATE);
         push_delivery(&mut rfq, 5, 11, 1_797_057_000_123, 0);
         rfq.extend_from_slice(&[0xAAu8; 32]); // creatorId
         rfq.extend_from_slice(&1_797_057_000i64.to_le_bytes()); // createdTs.seconds
@@ -1979,7 +1696,7 @@ mod tests {
 
         // Template 21: RfqBatchCreated with allowedLegMisses = 255 (absent != 0) + child legIndices
         let mut batch = Vec::new();
-        push_header(&mut batch, 77, T_RFQ_BATCH_CREATED);
+        push_header(&mut batch, 77, schema::RfqBatchCreated::TEMPLATE);
         push_delivery(&mut batch, 5, 12, 1_797_057_001_000, 0);
         batch.extend_from_slice(&[0xBBu8; 32]);
         batch.extend_from_slice(&1_797_057_001i64.to_le_bytes());
@@ -2039,7 +1756,7 @@ mod tests {
 
         // Template 18: QuoteCreated preserves distinct quote_id + rfq_id + yes_bid + no_bid + both qtys
         let mut qm = Vec::new();
-        push_header(&mut qm, 160, T_QUOTE_CREATED);
+        push_header(&mut qm, 160, schema::QuoteCreated::TEMPLATE);
         push_delivery(&mut qm, 5, 13, 1_797_057_002_000, 0);
         qm.extend_from_slice(&[0xCCu8; 32]);
         qm.extend_from_slice(&[0xDDu8; 32]);

@@ -447,6 +447,55 @@ struct Declared {
     buffers: Buffers,
 }
 
+/// The binary schema a socket's binary frames are written in, where the channel's reader reads
+/// one: their books are read from the schema's integers straight to figures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Binary {
+    /// Kalshi Predictions SBE (`kalshi.predictions.sbe`).
+    KalshiPredictions,
+    /// Kalshi Margin SBE (`kalshi.margin.sbe`).
+    KalshiMargin,
+}
+
+/// Whether one binary frame states a listing's whole book or a change to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BinaryStated {
+    Snapshot,
+    Update,
+}
+
+/// What one binary frame states of its listing's book, as figures read from the schema's integers:
+/// buffers kept from frame to frame.
+#[derive(Default)]
+pub struct BinaryBook {
+    pub(crate) stated: Option<BinaryStated>,
+    pub(crate) registry: &'static str,
+    pub(crate) code: String,
+    pub(crate) sequence: Option<u64>,
+    pub(crate) bids: Vec<(Figure, Figure)>,
+    pub(crate) asks: Vec<(Figure, Figure)>,
+    pub(crate) updates: Vec<(Side, LevelOp, Figure, Figure)>,
+}
+
+impl BinaryBook {
+    fn clear(&mut self) {
+        self.stated = None;
+        self.code.clear();
+        self.sequence = None;
+        self.bids.clear();
+        self.asks.clear();
+        self.updates.clear();
+    }
+
+    /// The frame states `code`'s book in `registry`, numbered `sequence`.
+    pub(crate) fn states(&mut self, stated: BinaryStated, registry: &'static str, code: &str, sequence: Option<u64>) {
+        self.stated = Some(stated);
+        self.registry = registry;
+        self.code.push_str(code);
+        self.sequence = sequence;
+    }
+}
+
 /// Where a socket's books are read from.
 enum Source {
     /// The channel's declared message, read for its books alone, straight to integers.
@@ -459,6 +508,9 @@ enum Source {
         stream_id: u64,
         pairs: Vec<(Figure, Figure)>,
         updates: Vec<(Side, LevelOp, Figure, Figure)>,
+        /// The binary schema the channel's binary frames are written in, where it has one, and
+        /// what the last of them stated.
+        binary: Option<Box<(Binary, BinaryBook)>>,
     },
 }
 
@@ -516,8 +568,15 @@ impl BookReader {
 
     /// A reader of the books the reader `codecs` binds to `channel` states, for the socket
     /// `stream_id` of `origin`, signed in as `account` (empty for a public one).
-    pub(crate) fn decoded(codecs: Arc<Codecs>, origin: &str, channel: &str, account: &str, stream_id: u64) -> Self {
-        let source = Source::Decoded { codecs, account: account.to_owned(), stream_id, pairs: Vec::new(), updates: Vec::new() };
+    pub(crate) fn decoded(codecs: Arc<Codecs>, origin: &str, channel: &str, account: &str, stream_id: u64, binary: Option<Binary>) -> Self {
+        let source = Source::Decoded {
+            codecs,
+            account: account.to_owned(),
+            stream_id,
+            pairs: Vec::new(),
+            updates: Vec::new(),
+            binary: binary.map(|binary| Box::new((binary, BinaryBook::default()))),
+        };
         Self::with(origin, channel, source)
     }
 
@@ -581,7 +640,41 @@ impl BookReader {
                     }
                 }
             }
-            Source::Decoded { codecs, account, stream_id, pairs, updates } => {
+            Source::Decoded { codecs, account, stream_id, pairs, updates, binary } => {
+                // A binary frame of a channel whose reader reads a binary schema: its book straight
+                // from the schema's integers, as the reader reads the same frame.
+                let binary_frame = payload.first().is_some_and(|byte| *byte != b'{');
+                if let Some((schema, book)) = binary.as_deref_mut().filter(|_| binary_frame) {
+                    book.clear();
+                    match schema {
+                        Binary::KalshiPredictions => crate::kalshi_sbe::read_books(channel, payload, false, book)?,
+                        Binary::KalshiMargin => crate::kalshi_margin_sbe::read_books(channel, payload, book)?,
+                    }
+                    let (registry, code) = (book.registry.as_bytes(), book.code.as_bytes());
+                    let taken = match book.stated {
+                        None => None,
+                        Some(BinaryStated::Snapshot) => {
+                            let at_book = books.enter(registry, code);
+                            note(stated, names, registry, code);
+                            books
+                                .book_mut(at_book)
+                                .is_some_and(|held| held.snapshot(&book.bids, &book.asks, book.sequence, at))
+                                .then_some(at_book)
+                        }
+                        Some(BinaryStated::Update) => {
+                            note(stated, names, registry, code);
+                            books.find(registry, code).filter(|at_book| {
+                                books
+                                    .book_mut(*at_book)
+                                    .is_some_and(|held| held.updates(book.updates.iter().copied(), book.sequence, at))
+                            })
+                        }
+                    };
+                    if let Some(at_book) = taken {
+                        changed_book(changed, at_book);
+                    }
+                    return Ok(changed);
+                }
                 let events = codecs.decode(origin, channel, account, *stream_id, payload)?;
                 for event in &events {
                     let taken = if let Event::BookSnapshot { listing, extent: BookExtent::Full, bids, asks, sequence, .. } = event {
