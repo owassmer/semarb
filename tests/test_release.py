@@ -1,6 +1,7 @@
 """The release tool's manifest is the one the launcher holds a release to."""
 import importlib.util
 import inspect
+import json
 from pathlib import Path
 
 import pytest
@@ -233,3 +234,48 @@ def test_the_desk_waits_for_the_ring_instead_of_failing_on_it():
     unit = (repo / "deploy/systemd/semarb-desk.service").read_text()
     assert "ExecStartPre=/bin/sh -c 'while [ ! -e \"$$SEMARB_RING\" ]; do sleep 1; done'" in unit
     assert "TimeoutStartSec=infinity" in unit
+
+def test_stage_requires_gate_digests_without_building_again(monkeypatch):
+    host = json.loads((ROOT / "deploy/hosts/ashburn.json").read_text())
+    sha = "a" * 40
+    published = {}
+    calls = []
+
+    def status(*args):
+        calls.append(args)
+        return json.dumps({"state": "done", "verdict": {"exit_code": 0, "published_bins": published}})
+
+    monkeypatch.setattr(release, "ci", status)
+    for binary in host["binaries"]:
+        name = binary["name"]
+        published[name] = {"sha256": release.hashlib.sha256(name.encode()).hexdigest()}
+    example = published.pop("quotes")
+    with pytest.raises(SystemExit, match="did not publish quotes"):
+        release.stage(host, sha)
+    published["quotes"] = example
+
+    def assemble(host, script, profile, commit, digests):
+        assert commit == sha
+        assert json.loads(digests) == {k: v["sha256"] for k, v in published.items()}
+        return json.dumps({"manifest": "b" * 64})
+
+    monkeypatch.setattr(release, "on_gate", assemble)
+    monkeypatch.setattr(release, "on_desk", lambda *args: "{}")
+    assert release.stage(host, sha)["sha"] == sha
+    assert calls == [("--release-gate", "--status", sha, "--json")] * 2
+
+
+def test_tape_switch_retires_timer_and_its_running_job_before_changing_environment(tmp_path):
+    units = ROOT / "deploy/systemd"
+    calls = []
+    namespace = dict(Path=Path, units=units, desk={"current": str(units.parent)},
+                     sh=lambda *args: calls.append(args), former_tape=tmp_path)
+    block = release.START[release.START.index("if former_tape is not None:"):release.START.index("tape.mkdir()")]
+    exec(block, namespace)
+    expected = {name for timer in units.glob("*.timer")
+                for name in (timer.name, timer.with_suffix(".service").name)}
+    assert len(calls) == 1 and calls[0][:2] == ("systemctl", "stop")
+    assert set(calls[0][2:]) == expected
+    namespace["former_tape"] = None
+    exec(block, namespace)
+    assert len(calls) == 1

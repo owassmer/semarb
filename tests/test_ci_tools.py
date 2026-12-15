@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 import time
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / ".agents" / "tools"
@@ -227,7 +229,7 @@ def test_publish_release_gate_binaries_discovers_executables_and_seeds_verdicts(
     runner = _load("ci_runner")
     rel_target = tmp_path / "ci-release"
     rel_dir = rel_target / "release"
-    rel_dir.mkdir(parents=True)
+    (rel_dir / "examples").mkdir(parents=True)
     bins_dir = tmp_path / "bins"
     verdicts_dir = tmp_path / "verdicts"
     monkeypatch.setattr(runner, "BINS_DIR", bins_dir)
@@ -236,6 +238,7 @@ def test_publish_release_gate_binaries_discovers_executables_and_seeds_verdicts(
     for name, body, mode in (
         ("capture", b"elf-capture", 0o755),
         ("desk", b"elf-desk", 0o755),
+        ("examples/quotes", b"elf-quotes", 0o755),
         ("stale_deleted_bin", b"elf-old", 0o755),
         ("xtask", b"elf-xtask", 0o755),
         ("notes", b"non-exec", 0o644),
@@ -248,12 +251,16 @@ def test_publish_release_gate_binaries_discovers_executables_and_seeds_verdicts(
     published = runner.publish_release_gate_binaries(
         sha,
         rel_target,
-        ["capture", "desk", "xtask", "notes"],
+        {"capture": "bin", "desk": "bin", "quotes": "example"},
         "mold",
         tmp_path / "logs",
         "2026-12-13T23:00:00Z",
     )
-    assert sorted(published.keys()) == ["capture", "desk"]
+    assert sorted(published) == ["capture", "desk", "quotes"]
+    assert (bins_dir / sha[:12] / "quotes").read_bytes() == b"elf-quotes"
+    assert (verdicts_dir / "build-example-quotes" / f"{sha}.json").is_file()
+    with pytest.raises(ValueError, match="missing release executable"):
+        runner.publish_release_gate_binaries(sha, rel_target, {"notes": "bin"}, "mold", tmp_path, "")
     assert not (bins_dir / sha[:12] / "stale_deleted_bin").exists()
     assert (bins_dir / sha[:12] / "capture").read_bytes() == b"elf-capture"
     assert (bins_dir / sha[:12] / "desk.sha256").is_file()
@@ -1443,7 +1450,7 @@ def _gate_world(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(runner, "run_step", fake_step)
     monkeypatch.setattr(runner, "run_python_suite", lambda *a, **k: {"exit_code": 0, "elapsed_ms": 1})
     monkeypatch.setattr(runner, "cargo_build_timings", lambda *a, **k: {})
-    monkeypatch.setattr(runner, "workspace_bin_names", lambda work_dir, env: ["desk"])
+    monkeypatch.setattr(runner, "release_targets", lambda work_dir, env: {"desk": "bin", "quotes": "example"})
     published: list[str] = []
     monkeypatch.setattr(runner, "publish_release_gate_binaries", lambda sha, *a, **k: published.append(sha) or {"desk": {}})
     return runner, fast, steps, published
@@ -1485,6 +1492,7 @@ def test_a_release_gate_keeps_the_shipping_target_and_publishes_what_it_tested(t
     assert env["SEMARB_XTASK_CLIPPY_DIR"] == str(fast / "ci-clippy")
     assert env["CARGO_INCREMENTAL"] == "0"
     assert published == [sha]
+    assert steps[1]["argv"][-2:] == ["--example", "quotes"]
     assert (tmp_path / "verdicts" / "release-gate" / f"{sha}.json").is_file()
     # A release gate never makes the land targets.
     assert not (fast / "ci-land").exists()
@@ -1556,3 +1564,27 @@ def test_a_run_that_took_binaries_from_the_record_leaves_the_priorities_as_the_l
     runner._fake_gate_log = CACHED_RUN_LOG.replace('"cached": 2', '"cached": 0')
     runner.run_ci_job({"sha": "d" * 40, "mode": runner.LAND_GATE_MODE})
     assert "filter = 'test(=ops::captures_fold_restarts)'" in priorities.read_text(encoding="utf-8")
+
+def test_release_targets_match_host_and_cargo():
+    runner = _load("ci_runner")
+    targets = runner.release_targets(ROOT, os.environ)
+    host = json.loads((ROOT / "deploy/hosts/ashburn.json").read_text())
+    for binary in host["binaries"]:
+        assert targets[binary["name"]] == ("example" if binary.get("example") else "bin")
+    assert "xtask" not in targets
+
+
+def test_failed_example_blocks_publication(tmp_path, monkeypatch):
+    runner, _, _, published = _gate_world(tmp_path, monkeypatch)
+    run_step = runner.run_step
+
+    def fail_example(argv, **kwargs):
+        if "--example" in argv:
+            return {"exit_code": 1}
+        return run_step(argv, **kwargs)
+
+    monkeypatch.setattr(runner, "run_step", fail_example)
+    verdict = runner.run_ci_job({"sha": "e" * 40, "mode": "release-gate"})
+    assert verdict["red_lanes"] == ["examples"]
+    assert verdict["status"] == "FAIL"
+    assert published == []

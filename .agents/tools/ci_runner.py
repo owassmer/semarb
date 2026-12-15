@@ -941,58 +941,47 @@ def has_profile(work_dir: Path, name: str) -> bool:
     return f"[profile.{name}]" in toml.read_text(encoding="utf-8", errors="replace")
 
 
-def workspace_bin_names(work_dir: Path, env: dict[str, str]) -> list[str]:
-    """Query Cargo metadata for every non-xtask binary target declared by this commit's workspace."""
-    res = subprocess.run(
-        ["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"],
-        cwd=work_dir / "rust",
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+def release_targets(work_dir: Path, env: dict[str, str]) -> dict[str, str]:
+    """Publish workspace binaries and exactly the examples shipped by this commit's hosts."""
+    metadata = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--locked", "--offline", "--format-version", "1"],
+        cwd=work_dir / "rust", env=env, capture_output=True, text=True, check=True,
     )
-    if res.returncode != 0:
-        return []
-    try:
-        meta = json.loads(res.stdout)
-    except json.JSONDecodeError:
-        return []
-    names: list[str] = []
-    for pkg in meta.get("packages", []):
-        if pkg.get("name") == "xtask":
-            continue
-        for target in pkg.get("targets", []):
-            kinds = target.get("kind") or []
-            name = target.get("name")
-            if "bin" in kinds and isinstance(name, str) and name:
-                names.append(name)
-    return sorted(set(names))
+    declared = {
+        (pkg["name"], kind, target["name"])
+        for pkg in json.loads(metadata.stdout)["packages"] if pkg["name"] != "xtask"
+        for target in pkg["targets"] for kind in target["kind"]
+    }
+    targets = {name: kind for _, kind, name in declared if kind == "bin"}
+    for host in sorted((work_dir / "deploy/hosts").glob("*.json")):
+        for binary in json.loads(host.read_text())["binaries"]:
+            name = binary["name"]
+            kind = "example" if binary.get("example") else "bin"
+            if (binary["package"], kind, name) not in declared:
+                raise ValueError(f"{host}: undeclared Cargo target {binary}")
+            if targets.setdefault(name, kind) != kind:
+                raise ValueError(f"{host}: conflicting release name {name}")
+    return targets
 
 
 def publish_release_gate_binaries(
     sha: str,
     rel_target: Path,
-    bin_names: list[str],
+    targets: dict[str, str],
     linker_name: str,
     log_dir: Path,
     started_utc: str,
 ) -> dict[str, Any]:
-    """Publish every workspace binary declared by this commit and built by `xtask gate` into
-    `/work/ci/bins/<sha12>/` and seed cached `build-bin-<name>` verdicts (zero closed list and
-    immune to stale deleted binaries left in `<rel_target>/release/`)."""
+    """Publish the gate's executables and seed each target's kind-specific build verdict."""
     release_dir = rel_target / "release"
-    if not release_dir.is_dir():
-        return {}
     dest_dir = BINS_DIR / sha[:12]
     dest_dir.mkdir(parents=True, exist_ok=True)
     published: dict[str, Any] = {}
     finished_utc = utc_now()
-    for name in sorted(set(bin_names)):
-        if not name or name == "xtask":
-            continue
-        entry = release_dir / name
+    for name, kind in sorted(targets.items()):
+        entry = release_dir / ("examples" if kind == "example" else "") / name
         if not entry.is_file() or entry.is_symlink() or not os.access(entry, os.X_OK):
-            continue
+            raise ValueError(f"missing release executable: {entry}")
         dest = dest_dir / name
         tmp_bin = dest.with_name(f".{name}.{os.getpid()}.tmp")
         shutil.copy2(entry, tmp_bin)
@@ -1006,7 +995,7 @@ def publish_release_gate_binaries(
             "features": "",
         }
         published[name] = artifact
-        mode_key = f"build-bin-{name}"
+        mode_key = verdict_mode_key({"mode": "build-bin", "bin_kind": kind, "bin_name": name})
         atomic_write_json(
             VERDICTS_DIR / mode_key / f"{sha}.json",
             {
@@ -1097,20 +1086,26 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             if gate_step.get("exit_code") == 0 and not gate_step["tests"].get("cache", {}).get("cached"):
                 gate_step["tests"]["priorities_written"] = write_test_priorities(gate_step["tests"])
             gate_lanes = {"xtask_gate": gate_step, "python": py_step, "shm": shm_guard(shm_before)}
+            published_bins = {}
+            if mode == "release-gate" and all(lane["exit_code"] == 0 for lane in gate_lanes.values()):
+                try:
+                    targets = release_targets(WORK_DIR, env)
+                    examples = sorted(name for name, kind in targets.items() if kind == "example")
+                    if examples:
+                        cmd = ["cargo", "build", "--release", "--locked", "--offline", "--workspace", "--exclude", "xtask"]
+                        for name in examples:
+                            cmd.extend(["--example", name])
+                        gate_lanes["examples"] = run_step(
+                            cmd, cwd=rust_dir, env=env, log_path=log_dir / "examples.log", stop=stop,
+                        )
+                    if not examples or gate_lanes["examples"]["exit_code"] == 0:
+                        published_bins = publish_release_gate_binaries(
+                            sha, rel_target, targets, linker_name, log_dir, started_utc,
+                        )
+                except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+                    gate_lanes["artifacts"] = {"exit_code": 1, "error": str(exc)}
             outcome = lane_outcome(gate_lanes, stop)
             exit_code = outcome["exit_code"]
-            published_bins = (
-                publish_release_gate_binaries(
-                    sha,
-                    rel_target,
-                    workspace_bin_names(WORK_DIR, env),
-                    linker_name,
-                    log_dir,
-                    started_utc,
-                )
-                if exit_code == 0 and mode == "release-gate"
-                else {}
-            )
             verdict = {
                 "sha": sha,
                 "mode": mode,

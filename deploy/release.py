@@ -10,8 +10,8 @@
 HOST is a file under deploy/hosts: where the gate builds, where the desk runs, the bucket
 between them, and what a release contains. Nothing about a host is stated in this file.
 
-stage changes no running process. It requires the commit's release-gate verdict, has the
-runner build each binary once, lays the release out on the gate from the runner's own mirror
+stage changes no running process. It requires the commit's release-gate verdict, checks the
+binaries against its published digests, lays the release out on the gate from the runner's own mirror
 (binaries, launcher, recorder, source declarations, units), writes the manifest every file
 is pinned by, and unpacks it on the desk under its commit, checking every file against the
 manifest there.
@@ -85,7 +85,7 @@ def ci(*args: str) -> str:
 ASSEMBLE = r'''
 import hashlib, json, os, shutil, subprocess, sys, tarfile, io
 from pathlib import Path
-host, sha = json.loads(sys.argv[1]), sys.argv[2]
+host, sha, digests = json.loads(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3])
 gate = host['gate']
 out = Path(gate['staging']) / sha
 shutil.rmtree(out, ignore_errors=True)
@@ -108,9 +108,9 @@ for name, path in host['trees'].items():
 for binary in host['binaries']:
     built = Path(gate['bins']) / sha[:12] / binary['name']
     data = built.read_bytes()
-    stated = Path(str(built) + '.sha256').read_text().split()[0]
+    stated = digests[binary['name']]
     if hashlib.sha256(data).hexdigest() != stated:
-        raise SystemExit(f'{built} is not the file its receipt names')
+        raise SystemExit(f'{built} is not the file the release gate published')
     files[binary['name']] = data
 lines = manifest(files)
 executable = {b['name'] for b in host['binaries']} | set(host['executable'])
@@ -203,6 +203,8 @@ if sha256(release / 'binaries.sha256') != digest:
 if active('semarb-capture') == 'active':
     raise SystemExit('semarb-capture is already running; retire it or stop it first')
 tape = root / f'tape-{genesis}'
+if tape.exists():
+    raise SystemExit(f'tape already exists: {tape}')
 # The tape capture recorded until now, as its environment names it. Once this tape's capture is
 # up, the former tape's ops store goes: a closed tape never restarts, and the tape itself is
 # archived whole, so its store is a cache that only takes room (15-36 GB a tape on this box).
@@ -212,6 +214,15 @@ if (config / 'capture.env').exists():
         key, _, value = line.partition('=')
         former_env[key] = value
 former_tape = Path(former_env['SEMARB_TAPE']) if former_env.get('SEMARB_TAPE') else None
+# Restarting a timer leaves its running service on the previous tape. Retire both
+# before replacing capture.env or reclaiming that tape's ops store.
+if former_tape is not None:
+    previous = Path(desk['current']) / 'systemd'
+    timed_units = [name for timer in sorted(previous.glob('*.timer'))
+                   for name in (timer.name, timer.with_suffix('.service').name)
+                   if (units / name).exists()]
+    if timed_units:
+        sh('systemctl', 'stop', *timed_units)
 tape.mkdir()
 ring = f"/dev/shm/semarb-{tape.name}.ring"
 bus = f"{ring}={host['bus']['bytes']}"
@@ -621,18 +632,16 @@ def stage(host, sha: str) -> dict:
         verdict = json.loads(ci('--release-gate', '--status', sha, '--json'))
     if verdict.get('state') != 'done' or verdict['verdict'].get('exit_code') != 0:
         raise SystemExit(f'no passing release-gate verdict for {sha}')
-    # Every binary is queued before any is waited for, so the runner builds them one after
-    # another instead of taking other work between them.
-    def build(binary):
-        return ['build', binary['name'], sha, '-p', binary['package'], '--priority', '0',
-                *(['--example'] if binary.get('example') else [])]
+    published = verdict['verdict']['published_bins']
+    digests = {}
     for binary in host['binaries']:
-        ci(*build(binary), '--detach')
-    for binary in host['binaries']:
-        ci(*build(binary))
+        name = binary['name']
+        if name not in published:
+            raise SystemExit(f'release gate for {sha} did not publish {name}')
+        digests[name] = published[name]['sha256']
     # The gate writes the manifest with this file's own definition of it.
     assemble = inspect.getsource(manifest) + ASSEMBLE
-    assembled = json.loads(on_gate(host, assemble, json.dumps(host), sha))
+    assembled = json.loads(on_gate(host, assemble, json.dumps(host), sha, json.dumps(digests)))
     unpacked = json.loads(on_desk(host, UNPACK, json.dumps(host), sha, assembled['manifest']))
     return {'sha': sha, **assembled, **unpacked}
 
