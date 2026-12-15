@@ -20,7 +20,7 @@ use exact::conservation::{
 use exact::num::Q;
 
 use super::{
-    place_bounded, AccountLedger, ClockBound, ClockBounds, Key, Placement, PoolCause, Stated,
+    place_bounded, AccountKey, AccountLedger, ClockBound, ClockBounds, Key, Placement, PoolCause, Stated,
     Unexplained, View,
 };
 
@@ -77,9 +77,60 @@ pub struct CheckedPosting {
     pub code: Option<Vec<u8>>,
 }
 
+/// Catalog coordinates read by post-opening charges. Listing resolution
+/// also reads by native code, including a code with no current listing.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Dependency {
+    Agreement(Key),
+    Code(Vec<u8>),
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Readers(BTreeMap<Dependency, BTreeSet<AccountKey>>);
+
+impl Readers {
+    pub(super) fn at(view: &View) -> Self {
+        let mut index = Self::default();
+        for (key, ledger) in &view.accounts {
+            for dependency in ledger.law.dependencies() {
+                index.0.entry(dependency).or_default().insert(key.clone());
+            }
+        }
+        index
+    }
+
+    pub(super) fn matching(&self, agreement: &Key, code: Option<&[u8]>) -> Vec<AccountKey> {
+        let by_key = self.0.get(&Dependency::Agreement(agreement.clone()));
+        let by_code = code.and_then(|c| self.0.get(&Dependency::Code(c.to_vec())));
+        match (by_key, by_code) {
+            (Some(a), Some(b)) => a.union(b).cloned().collect(),
+            (Some(accounts), None) | (None, Some(accounts)) => accounts.iter().cloned().collect(),
+            (None, None) => Vec::new(),
+        }
+    }
+
+    pub(super) fn update(&mut self, key: &AccountKey, law: &mut CashLaw) {
+        for dependency in std::mem::take(&mut law.changed) {
+            let reads = match &dependency {
+                Dependency::Agreement(id) => law.by_agreement.contains_key(id),
+                Dependency::Code(code) => law.by_code.contains_key(code),
+            };
+            if reads {
+                self.0.entry(dependency).or_default().insert(key.clone());
+            } else if let Some(accounts) = self.0.get_mut(&dependency) {
+                accounts.remove(key);
+                if accounts.is_empty() {
+                    self.0.remove(&dependency);
+                }
+            }
+        }
+    }
+}
+
 /// The law's state for one cash ledger.
 #[derive(Clone, Default)]
 pub struct CashLaw {
+    pub(super) changed: BTreeSet<Dependency>,
     pub(super) seen: Seen,
     /// A record the state read was restated or withdrawn: nothing below is read until derived.
     pub(super) stale: bool,
@@ -332,6 +383,17 @@ impl CashLaw {
         law
     }
 
+    fn dependencies(&self) -> impl Iterator<Item = Dependency> + '_ {
+        self.by_agreement.keys().cloned().map(Dependency::Agreement)
+            .chain(self.by_code.keys().cloned().map(Dependency::Code))
+    }
+
+    pub(super) fn replace(&mut self, mut next: Self) {
+        next.changed.append(&mut self.changed);
+        next.changed.extend(self.dependencies());
+        *self = next;
+    }
+
     fn uncheck_posting(&mut self, id: &str) {
         let Some(old) = self.checked.remove(id) else {
             return;
@@ -385,6 +447,7 @@ impl CashLaw {
                 set.remove(id);
                 if set.is_empty() {
                     self.by_agreement.remove(agreement);
+                    self.changed.insert(Dependency::Agreement(agreement.clone()));
                 }
             }
         }
@@ -393,6 +456,7 @@ impl CashLaw {
                 set.remove(id);
                 if set.is_empty() {
                     self.by_code.remove(code);
+                    self.changed.insert(Dependency::Code(code.clone()));
                 }
             }
         }
@@ -511,16 +575,18 @@ impl CashLaw {
                 .insert(id.to_owned());
         }
         for agreement in &agreements {
-            self.by_agreement
-                .entry(agreement.clone())
-                .or_default()
-                .insert(id.to_owned());
+            let postings = self.by_agreement.entry(agreement.clone()).or_default();
+            if postings.is_empty() {
+                self.changed.insert(Dependency::Agreement(agreement.clone()));
+            }
+            postings.insert(id.to_owned());
         }
         if let Some(c) = &code {
-            self.by_code
-                .entry(c.clone())
-                .or_default()
-                .insert(id.to_owned());
+            let postings = self.by_code.entry(c.clone()).or_default();
+            if postings.is_empty() {
+                self.changed.insert(Dependency::Code(c.clone()));
+            }
+            postings.insert(id.to_owned());
         }
         self.checked.insert(
             id.to_owned(),
@@ -646,6 +712,8 @@ impl CashLaw {
         self.by_trade.clear();
         self.by_occurrence.clear();
         self.by_term.clear();
+        self.changed.extend(self.by_agreement.keys().cloned().map(Dependency::Agreement));
+        self.changed.extend(self.by_code.keys().cloned().map(Dependency::Code));
         self.by_agreement.clear();
         self.by_code.clear();
         let ids: Vec<String> = self.after.iter().map(|(_, id)| id.clone()).collect();

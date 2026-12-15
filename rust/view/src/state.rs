@@ -1755,6 +1755,7 @@ pub struct View {
     history_revisions: BTreeMap<(String, String, String), BTreeMap<String, Vec<SourceVersion>>>,
     /// The cut at which a record last added to or changed each account ([`Self::account_changed_at`]).
     account_changes: BTreeMap<(String, String), u64>,
+    cash_readers: std::sync::OnceLock<law::Readers>,
     term_changes: std::sync::OnceLock<BTreeMap<(String, String), u64>>,
     /// Ended listings leave the state, except those our records name ([`retire`]).
     retirement: retire::Retirement,
@@ -6071,38 +6072,17 @@ impl View {
                 }
                 (matching, Brought::Terms)
             }
-            Event::ListingDeclared { listing, .. } => {
+            Event::ListingDeclared { listing, .. }
+            | Event::AgreementTerms { agreement: listing, .. } => {
                 let key = scoped_key(listing.id());
-                let code = listing.id().code();
-                let matching: Vec<AccountKey> = self
-                    .accounts
-                    .iter()
-                    .filter(|(_, ledger)| {
-                        !ledger.law.after.is_empty()
-                            && (ledger.law.by_agreement.contains_key(&key)
-                                || ledger.law.by_code.contains_key(code))
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                if matching.is_empty() {
-                    return;
-                }
-                (matching, Brought::Agreement { key, code: Some(code) })
-            }
-            Event::AgreementTerms { agreement, .. } => {
-                let key = scoped_key(agreement.id());
-                let matching: Vec<AccountKey> = self
-                    .accounts
-                    .iter()
-                    .filter(|(_, ledger)| {
-                        !ledger.law.after.is_empty() && ledger.law.by_agreement.contains_key(&key)
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                if matching.is_empty() {
-                    return;
-                }
-                (matching, Brought::Agreement { key, code: None })
+                let code = matches!(event, Event::ListingDeclared { .. }).then(|| listing.id().code());
+                let readers = self.cash_readers.get_or_init(|| law::Readers::at(self));
+                let matching = readers.matching(&key, code);
+                debug_assert_eq!(matching, self.accounts.iter().filter(|(_, ledger)| {
+                    !ledger.law.after.is_empty() && (ledger.law.by_agreement.contains_key(&key)
+                        || code.is_some_and(|c| ledger.law.by_code.contains_key(c)))
+                }).map(|(account, _)| account.clone()).collect::<Vec<_>>());
+                (matching, Brought::Agreement { key, code })
             }
             Event::PositionAttested {
                 origin, account, ..
@@ -6219,7 +6199,7 @@ impl View {
                 && law.current(ledger, custody, clock);
             if !stepped {
                 let derived = law.derived.checked_add(1);
-                law = CashLaw::derive(self, ledger);
+                law.replace(CashLaw::derive(self, ledger));
                 if let Some(derived) = derived {
                     law.derived = derived;
                 }
@@ -6228,6 +6208,11 @@ impl View {
                 law.same(&CashLaw::derive(self, ledger)),
                 "the law's stepped state is not the law over the ledger"
             );
+            if let Some(index) = self.cash_readers.get_mut() {
+                index.update(&key, &mut law);
+            } else {
+                law.changed.clear();
+            }
             if let Some(ledger) = self.accounts.get_mut(&key) {
                 ledger.law = law;
             }
@@ -10240,6 +10225,50 @@ mod tests {
         };
         let fee = ratio(5, 100);
 
+        // A fee reaches its agreement and an alias by native code, once
+        // even when both coincide. Rebuild from the encoded law on restore.
+        let mut indexed = crate::Folded::default();
+        let declare = |listing| Event::ListingDeclared {
+            listing,
+            constituting_source: Source::of(Scoped::of(b"kalshi", b"catalog")),
+            params: Vec::new(),
+            legs: Vec::new(),
+        };
+        indexed.apply(1, stamp(1), &declare(listing.clone()));
+        indexed.apply(2, stamp(2), &Event::WordStated { acting: vec!["kalshi".into()] });
+        indexed.apply(3, stamp(3), &Event::BalanceAttested {
+            origin: "kalshi".into(), account: "a".into(), asset: usd(),
+            total_cash: Some(Q::from_u64(10)), available: Some(Q::from_u64(10)),
+            hold: Some(Q::zero()), net_liquidation: None,
+            as_of: Some(crate::terms::utc_from_wall_ns(1_796_999_999_000_000_000)),
+            includes: None, params: Vec::new(),
+        });
+        indexed.apply(4, stamp(4), &fill("a", "o1", "t1", fee.clone()));
+        let mut booked = posting("a", "t1", fee.neg());
+        if let Event::CashPosting { effective_at, .. } = &mut booked {
+            *effective_at = Some(crate::terms::utc_from_wall_ns(1_797_000_000_000_000_000));
+        }
+        indexed.apply(5, stamp(5), &booked);
+        indexed.apply(6, stamp(6), &inputs("a", "o1", "t1"));
+        let mut bytes = Vec::new();
+        crate::encoding::Encoded::encode(&indexed, &mut bytes);
+        let restored: crate::Folded = crate::encoding::decode_all(&bytes).expect("restore fee");
+        for mut fold in [indexed, restored] {
+            fold.apply(7, stamp(7), &declare(listing.clone()));
+            let readers = fold.view.cash_readers.get().expect("catalog readers");
+            let key = scoped_key(listing.id());
+            let other = scoped_key(mkt("unrelated").id());
+            assert_eq!(readers.matching(&key, Some(&key.1)).len(), 1);
+            assert_eq!(readers.matching(&key, None).len(), 1);
+            assert_eq!(readers.matching(&other, Some(&key.1)).len(), 1);
+            assert!(readers.matching(&other, None).is_empty());
+            // An unplaced booking removes the opening and its posting dependencies.
+            fold.apply(8, stamp(8), &posting("a", "unplaced", fee.neg()));
+            fold.apply(9, stamp(9), &declare(listing.clone()));
+            let readers = fold.view.cash_readers.get().expect("catalog readers");
+            assert!(readers.matching(&key, Some(&key.1)).is_empty());
+        }
+
         // An order the desk did not send, and no fee schedule declared: stated, so established.
         apply(&mut view, fill("a", "o1", "t1", fee.clone()));
         apply(&mut view, posting("a", "t1", fee.neg()));
@@ -11127,7 +11156,7 @@ crate::encoding::record!(PositionLedger { listing, postings, received, attestati
 crate::encoding::record!(AccountPositions { positions, inventory, inventory_cut, snapshots, latest_posting_cut, last_quantity_change, execution_span, conflicts, posting_terms, occurrences, occurrence_sources, posting_inputs, evidence_cut, published_posting_terms, postings_held, attestations_held, law });
 crate::encoding::record!(PostingEvidence { occurrence_id, term_id, order_id });
 crate::encoding::record!(AccountLedger { origin, account, asset, postings, fills, orders, live_orders, order_cancellations, attested_total_cash, last_total_change, attested_available, attested_hold, attested_net_liquidation, attested_cut, attested_stamp, available_cut, available_stamp, hold_cut, hold_stamp, net_liquidation_cut, net_liquidation_stamp, attestation_sources, cash_attestations, conflicts, posting_terms, occurrences, occurrence_sources, posting_inputs, evidence_cut, published_posting_terms, settlement_claims, order_fee_inputs, execution_postings, separate_commissions, physical_fills, wallet_legs, recourse, law, claims });
-crate::encoding::record!(CashLaw { seen, stale, has_conflicts, custody, clock, clock_read, orders, own, received, first, opening, after, through, explained, stopped, last, figure, never, checked, key_counts, duplicate_keys, key_failures, term_failures, by_order, by_trade, by_occurrence, by_term, by_agreement, by_code, unapplied_claims, derived });
+crate::encoding::record!(CashLaw { seen, stale, has_conflicts, custody, clock, clock_read, orders, own, received, first, opening, after, through, explained, stopped, last, figure, never, checked, key_counts, duplicate_keys, key_failures, term_failures, by_order, by_trade, by_occurrence, by_term, by_agreement, by_code, unapplied_claims, derived; derived changed });
 crate::encoding::record!(ClockBound { custody_wall_ns, bound_ns });
 crate::encoding::record!(SourceRevision { version, version_tag, published_at, effective_at, observed_at, observed_cut, record, supersedes, content_type, body, body_len, body_stored });
 crate::encoding::record!(NormativeConflict { source, competing, detected_cut });
@@ -11137,5 +11166,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived term_changes, funding_index, depth_events, deliveries, bindings, adoption, reservation_index, reserve_notices });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived cash_readers, term_changes, funding_index, depth_events, deliveries, bindings, adoption, reservation_index, reserve_notices });
 crate::encoding::record!(OpenSet { members, completed, closed });
