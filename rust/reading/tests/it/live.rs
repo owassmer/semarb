@@ -1865,6 +1865,14 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
                 assert!(kept.delta().changed_claims.contains(&claim.claim));
             }
         }
+        let current = kept.snapshot();
+        let all = || current.factors.iter().chain(&current.credal_factors);
+        let participants: std::collections::BTreeSet<_> = all().flat_map(|f| &f.claims).collect();
+        for participant in participants {
+            let key = (participant.registry.as_bytes().to_vec(), participant.code.as_bytes().to_vec());
+            let expected = all().filter(|f| f.claims.contains(participant));
+            assert!(kept.delta().factors(&key).map(std::ptr::from_ref).eq(expected.map(std::ptr::from_ref)));
+        }
         let mut connected = scope.clone();
         one.expand_scope(&mut connected);
         same_relation(&kept.project(&connected), &one.lower_changed(&connected).expect("scope"))
@@ -2019,6 +2027,37 @@ fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart
             }
         }
     }
+}
+
+#[test]
+fn a_parent_can_supply_the_first_text_without_a_second_listing() -> Result<(), String> {
+    use exact::schema::ParamValue;
+    let (mut view, mut one) = folded_on(&[]);
+    let mut event = codec::declared_frame("kalshi", "rest/markets", "", 1, REPLY.as_bytes())
+        .expect("recorded markets").into_iter()
+        .find(|e| matches!(e, view::Event::ListingDeclared { .. })).ok_or("listing")?;
+    let view::Event::ListingDeclared { params, .. } = &mut event else { return Err("expected listing".into()) };
+    let agreement = params.iter().find_map(|p| {
+        if let ParamValue::Agreement { agreement } = &p.value {
+            return Some(agreement.clone());
+        }
+        None
+    }).ok_or("event parent")?;
+    let (texts, rest) = std::mem::take(params).into_iter()
+        .partition(|p| matches!(p.value, ParamValue::Inline { .. }));
+    *params = rest;
+    let mut apply = |one: &mut SystemOne, event| {
+        let seq = view.cut_u64();
+        view.apply(seq, Stamp { monotonic_ns: seq, wall_ns: 1_797_134_400_000_000_000 }, &event);
+        one.apply_transition(&view, std::slice::from_ref(&event))
+    };
+    apply(&mut one, event)?;
+    assert_eq!(one.decision_census().unread.get("NoText"), Some(&1));
+    apply(&mut one, view::Event::AgreementTerms { agreement, params: texts })?;
+    check_decision_counts(&mut one);
+    assert!(one.decision_census().unread.is_empty());
+    assert_eq!(one.decision_census().listings, 1);
+    Ok(())
 }
 
 #[test]
