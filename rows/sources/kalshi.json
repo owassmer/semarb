@@ -1507,6 +1507,13 @@
           "doc_key": "kalshi_openapi",
           "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
           "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "    CreateQuoteRequest:",
+          "through": "If true, the quote creator's resting order will be cancelled rather than crossed if it would take liquidity. Defaults to false."
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
           "from": "/portfolio/events/orders:",
           "through": "/portfolio/order_groups/{order_group_id}/limit:"
         },
@@ -1599,7 +1606,7 @@
               "solicitation": "rfq_id", "receipt": "id",
               "long_bid": "yes_bid", "short_bid": "no_bid",
               "short_as_ask": false, "cash_at_limit": false,
-              "rest": "rest_remainder", "post_only": "post_only",
+              "rest": "rest_remainder", "post_only": "post_only", "requires_post_only": false,
               "subaccount": "subaccount", "leg_misses": "allowed_leg_misses", "decimals": 4
             },
             "is_cancel": false,
