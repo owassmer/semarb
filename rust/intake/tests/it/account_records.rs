@@ -595,9 +595,13 @@ fn plane1_custody_mode_matches_full_fold_on_all_four_venues_while_dropping_unpin
                 custody.folded_mut().pin_listing(&ancestor);
             }
         }
+        // Start the live adoption index before the first native account row.
+        // The independently folded cold copy above reconstructs it afterward.
+        assert!(custody.view().unpinned_account_listings().is_empty());
         for envelope in &records {
             let _ = custody.take(envelope);
         }
+        assert!(custody.view().unpinned_account_listings() == cold_unpinned, "{name}: adoption drift");
         // A watch retains terms as they arrive. Only a recorded catalog answer
         // establishes what custody holds, at the cut the catalog actually saw.
         let stamp = records.last().expect("account records").stamp;

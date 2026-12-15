@@ -212,6 +212,52 @@ impl View {
     }
 }
 
+type Missing = BTreeMap<(String, Key), usize>;
+type Pins = BTreeMap<Key, crate::custody::Pinned>;
+
+/// Only missing coordinates occupy this index. The first query after
+/// restore reconstructs all references from the canonical account rows.
+#[derive(Default, Clone)]
+pub(super) struct Adoption(pub(super) std::sync::OnceLock<Missing>);
+
+impl Adoption {
+    pub(super) fn adopted(&mut self, pins: &Pins, key: &Key, origin: &str) {
+        if pins.get(key).is_some_and(|old| old.origin != origin) {
+            self.0.take();
+        } else if let Some(index) = self.0.get_mut() {
+            index.remove(&(origin.to_owned(), key.clone()));
+        }
+    }
+
+    pub(super) fn retain(index: &mut Missing, pins: &Pins, origin: &str, key: &Key) {
+        if !key.1.is_empty() && pins.get(key).is_none_or(|held| held.origin != origin) {
+            *index.entry((origin.to_owned(), key.clone())).or_default() += 1;
+        }
+    }
+
+    pub(super) fn release(index: &mut Missing, origin: &str, key: &Key) {
+        let coord = (origin.to_owned(), key.clone());
+        if let Some(count) = index.get_mut(&coord) {
+            *count -= 1;
+            if *count == 0 {
+                index.remove(&coord);
+            }
+        }
+    }
+
+    pub(super) fn add(&mut self, pins: &Pins, origin: &str, listing: &Agreement) {
+        if let Some(index) = self.0.get_mut() {
+            Self::retain(index, pins, origin, &scoped_key(listing.id()));
+        }
+    }
+
+    pub(super) fn remove(&mut self, origin: &str, listing: &Agreement) {
+        if let Some(index) = self.0.get_mut() {
+            Self::release(index, origin, &scoped_key(listing.id()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

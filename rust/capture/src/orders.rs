@@ -677,8 +677,8 @@ fn extract_reply_order_id(body: &[u8], path: &[String]) -> Option<String> {
 #[derive(Clone, Default)]
 pub struct PlaneBoundaryConfig {
     pub(crate) grants: crate::decisions::grants::Shared,
-    /// Mode-`0600` Plane 3 `catalog` Unix socket path (`<tape_dir>/catalog`) for on-demand and
-    /// reactive listing pinning (`CatalogRequest::Pin` -> `capture:custody/pin-listing`).
+    /// Mode-`0600` Plane 3 `catalog` Unix socket path (`<tape_dir>/catalog`) for preparation and
+    /// account adoption (`CatalogRequest::Pin` -> `capture:custody/pin-listing`).
     pub catalog_socket: Option<PathBuf>,
     /// Plane 2 shared-memory book cells file (`<ring>.cells`, `tape::shm::cells::CellsReader`)
     /// for taking-order displayed-liquidity verification when `folded.market.is_apart()`.
@@ -1024,8 +1024,8 @@ pub fn serve_order_boundary(
 }
 
 /// Plane 1 Custody order boundary: reads custody state strictly through `ledger.as_custody(...)`
-/// overlaid with `pending_intents`, pins unpinned listings on demand and
-/// before exercise over Plane 3's `catalog` Unix socket, and checks taking-
+/// overlaid with `pending_intents`. Preparation and account adoption establish
+/// the required catalog pins before exercise. Admission checks taking-
 /// order displayed liquidity directly against Plane 2's shared-memory book cells
 /// (`planes.cells_path`). Resting `post_only` orders need no book read and `GuardBreach` cancels
 /// fire directly from the boundary-local cache with zero fold read.

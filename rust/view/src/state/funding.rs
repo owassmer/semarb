@@ -594,6 +594,13 @@ impl View {
     }
 
     fn update_exposure(&mut self, reserve: &Reserve, adding: bool) {
+        if let Some(listing) = &reserve.listing {
+            if adding {
+                self.adoption.add(&self.pinned, &reserve.origin, listing);
+            } else {
+                self.adoption.remove(&reserve.origin, listing);
+            }
+        }
         if let Some(totals) = self.funding_index.exposure.get_mut() {
             totals.update(reserve, adding);
         }
