@@ -25,7 +25,10 @@ impl BookIndex {
     }
 
     fn build(market: &Market, clocks: Arc<view::market::MarketClocks>) -> Self {
-        let mut index = Self { books: BTreeMap::new(), clocks };
+        let mut index = Self {
+            books: BTreeMap::new(),
+            clocks,
+        };
         for (slot, cell) in market.cells().iter().enumerate() {
             index.update(slot, cell);
         }
@@ -38,11 +41,14 @@ impl BookIndex {
             self.books.remove(&name);
             return;
         }
-        self.books.insert(name, IndexedBook {
-            slot,
-            levels: OnceLock::new(),
-            touch: OnceLock::new(),
-        });
+        self.books.insert(
+            name,
+            IndexedBook {
+                slot,
+                levels: OnceLock::new(),
+                touch: OnceLock::new(),
+            },
+        );
     }
 
     pub(in crate::outcome) fn touch(
@@ -78,7 +84,13 @@ pub struct BookChanges {
 }
 
 impl BookChanges {
-    pub fn freeze(&mut self, market: &Market, menus: &mut MenuState, slots: &BTreeSet<usize>, clocks: Arc<view::market::MarketClocks>) -> Arc<BookIndex> {
+    pub fn freeze(
+        &mut self,
+        market: &Market,
+        menus: &mut MenuState,
+        slots: &BTreeSet<usize>,
+        clocks: Arc<view::market::MarketClocks>,
+    ) -> Arc<BookIndex> {
         if let Some(index) = self.index.as_mut().and_then(Arc::get_mut) {
             index.clocks = clocks;
             for &slot in slots {
@@ -111,71 +123,105 @@ pub(super) struct Course {
     pub admits_sell: bool,
 }
 
-struct Binding {
-    origin: String,
-    listing: Arc<Listing>,
-    accounts: BTreeMap<String, Course>,
-}
-
-impl Binding {
-    fn matches(&self, current: &Listing) -> bool {
-        let old = &self.listing;
-        old.agreement == current.agreement
-            && old.constituting_source == current.constituting_source
-            && old.params == current.params
-            && old.legs == current.legs
-            && old.records == current.records
-            && old.obligations == current.obligations
-    }
+pub(super) struct Binding {
+    pub listing: Arc<Listing>,
+    pub accounts: Vec<(String, Result<Course, String>)>,
+    pub settlement: Option<Arc<super::Settlement>>,
+    readers: Vec<Key>,
 }
 
 #[derive(Default)]
-pub(super) struct Courses(std::sync::Mutex<Option<Binding>>);
+pub(super) struct Courses(OnceLock<Binding>);
 
 impl Courses {
-    pub fn resolve(
+    pub fn compiled(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    /// Each cell has one worker. Invalidations run before workers start.
+    pub fn bind(
         &self,
         view: &View,
         origin: &str,
-        listing: &Arc<Listing>,
-        account: &str,
+        agreement: &super::Agreement,
+        bankroll: &super::BankrollState,
         at: &UtcInstant,
-    ) -> Result<Course, String> {
-        let mut prior = self.0.lock().map_err(|_| "book terms poisoned")?;
-        if prior
-            .as_ref()
-            .is_none_or(|old| old.origin != origin || !old.matches(listing))
-        {
-            *prior = Some(Binding {
-                origin: origin.to_owned(),
-                listing: listing.clone(),
-                accounts: BTreeMap::new(),
-            });
+        compiler: &mut super::Compiler,
+    ) -> Result<&Binding, String> {
+        if let Some(binding) = self.0.get() {
+            return Ok(binding);
         }
-        let binding = prior.as_mut().expect("bound listing");
-        if let Some(course) = binding.accounts.get(account) {
-            return Ok(course.clone());
-        }
-        let (venue, lot, tick, units, admits_sell) =
-            Fold::venue_for(view, origin, listing, Some(account), at)
-                .map_err(|e| format!("book: venue terms: {e}"))?;
-        let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
-        let course = Course {
-            venue: Arc::new(venue),
-            lot,
-            tick,
-            units,
-            admits_sell,
-            plans: Arc::default(),
+        let listing = Arc::new(
+            view.listing(agreement)
+                .ok_or("book: no listing declaration")?,
+        );
+        let eligible = bankroll
+            .pools
+            .iter()
+            .filter(|p| p.origin == origin)
+            .map(|p| p.account.as_str());
+        let accounts = intake::clearing::clearing_accounts(view, origin, &listing, at, eligible)
+            .map_err(|reason| format!("book: {reason}"))?;
+        let resolve = |account: &str| -> Result<Course, String> {
+            let (venue, lot, tick, units, admits_sell) =
+                Fold::venue_for(view, origin, &listing, Some(account), at)
+                    .map_err(|e| format!("book: venue terms: {e}"))?;
+            let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
+            Ok(Course {
+                venue: Arc::new(venue),
+                lot,
+                tick,
+                units,
+                admits_sell,
+                plans: Arc::default(),
+            })
         };
-        // A delivery also reads current source revisions in forecast::delivery.
-        // Recheck those proofs on every cut. Claim proofs are independently
-        // rebound by Compiler::compile, including on a terms hit.
-        if matches!(&*course.venue, Venue::Claim(_)) {
-            binding.accounts.insert(account.to_owned(), course.clone());
+        let mut accounts: Vec<_> = accounts
+            .into_iter()
+            .map(|a| (a.to_owned(), resolve(a)))
+            .collect();
+        let mut settlement = None;
+        let claim = |course: &Result<Course, String>| matches!(course, Ok(c) if matches!(&*c.venue, Venue::Claim(_)));
+        if accounts.iter().any(|(_, course)| claim(course)) {
+            match compiler.compile(view, &listing) {
+                Ok(s) => settlement = Some(Arc::new(s)),
+                Err(reason) => {
+                    for (_, course) in &mut accounts {
+                        if claim(course) {
+                            *course = Err(format!("book: settlement terms: {reason}"));
+                        }
+                    }
+                }
+            }
         }
-        Ok(course)
+        let mut readers: Vec<_> = view
+            .agreement_lineage(agreement)
+            .iter()
+            .map(|a| scoped_key(a.id()))
+            .collect();
+        readers.push(scoped_key(listing.constituting_source.id()));
+        for param in &listing.params {
+            if let super::ParamValue::Source { source } = &param.value {
+                readers.push(scoped_key(source.id()));
+            }
+        }
+        readers.sort();
+        readers.dedup();
+        Ok(self.0.get_or_init(|| Binding {
+            listing,
+            accounts,
+            settlement,
+            readers,
+        }))
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct ApplicableTerm {
+    term: view::VenueTermRecord,
+    records: Vec<exact::num::Mag>,
+    at_issue: bool,
+    at_ledger: bool,
 }
 
 #[derive(Default)]
@@ -188,8 +234,12 @@ pub struct MenuState {
     prior: BTreeMap<Name, super::WorldDomain>,
     delta: MenuDelta,
     pub(super) courses: Vec<Courses>,
+    readers: BTreeMap<Key, BTreeSet<usize>>,
+    by_origin: BTreeMap<String, BTreeSet<usize>>,
+    recourse: BTreeSet<(String, String, view::state::AccountKey)>,
+    retry: BTreeSet<usize>,
     pub(super) funding: Arc<[super::super::world::PoolAccount]>,
-    terms: Vec<(view::VenueTermRecord, bool, bool)>,
+    terms: BTreeMap<String, Vec<ApplicableTerm>>,
     cut: u64,
     accounts: BTreeSet<(String, String)>,
 }
@@ -394,6 +444,43 @@ impl MenuState {
         Ok(())
     }
 
+    pub(super) fn register(&mut self, market: &Market, slots: Vec<usize>) {
+        for slot in slots {
+            let Some(binding) = self.courses[slot].0.get() else {
+                continue;
+            };
+            if binding.accounts.iter().any(|(_, result)| result.is_err()) {
+                // A missing body can arrive outside the receipt stream.
+                self.retry.insert(slot);
+            }
+            for key in &binding.readers {
+                self.readers.entry(key.clone()).or_default().insert(slot);
+            }
+            let origin = &market.cells()[slot].origin;
+            self.by_origin
+                .entry(origin.clone())
+                .or_default()
+                .insert(slot);
+        }
+    }
+
+    fn retire(&mut self, market: &Market, slot: usize) {
+        let Some(binding) = self.courses[slot].0.take() else {
+            return;
+        };
+        for key in binding.readers {
+            if let Some(readers) = self.readers.get_mut(&key) {
+                readers.remove(&slot);
+                if readers.is_empty() {
+                    self.readers.remove(&key);
+                }
+            }
+        }
+        if let Some(slots) = self.by_origin.get_mut(&market.cells()[slot].origin) {
+            slots.remove(&slot);
+        }
+    }
+
     pub(super) fn advance(
         &mut self,
         view: &view::Folded,
@@ -403,29 +490,90 @@ impl MenuState {
         // Public payout selects schedules at the ledger clock. Execution
         // terms use the overlay clock. Either interval boundary matters.
         let ledger = view.current_utc().ok_or("market without a custody clock")?;
-        let terms: Vec<_> = view
-            .all_structural_venue_terms()
-            .map(|term| {
-                (
-                    term.clone(),
-                    view::terms::is_term_active_at(term, issued),
-                    view::terms::is_term_active_at(term, &ledger),
-                )
-            })
-            .collect();
+        let mut terms = BTreeMap::<String, Vec<ApplicableTerm>>::new();
+        for term in view.all_structural_venue_terms() {
+            terms
+                .entry(term.origin.clone())
+                .or_default()
+                .push(ApplicableTerm {
+                    term: term.clone(),
+                    records: view.venue_term_records(&term.origin, &term.id).to_vec(),
+                    at_issue: view::terms::is_term_active_at(term, issued),
+                    at_ledger: view::terms::is_term_active_at(term, &ledger),
+                });
+        }
         let accounts: BTreeSet<_> = bankroll
             .pools
             .iter()
             .map(|pool| (pool.origin.clone(), pool.account.clone()))
             .collect();
-        if self.cut > view.cut_u64()
-            || self.terms != terms
-            || self.accounts != accounts
-            || accounts
+        let recourse: BTreeSet<_> = view
+            .accounts()
+            .values()
+            .flat_map(|ledger| {
+                ledger
+                    .recourse
+                    .iter()
+                    .map(|key| (ledger.origin.clone(), ledger.account.clone(), key.clone()))
+            })
+            .collect();
+        let mut origins = BTreeSet::new();
+        for (origin, _) in accounts.symmetric_difference(&self.accounts) {
+            origins.insert(origin.clone());
+        }
+        for (origin, _, _) in recourse.symmetric_difference(&self.recourse) {
+            origins.insert(origin.clone());
+        }
+        self.recourse = recourse;
+        let mut invalid = std::mem::take(&mut self.retry);
+        if let Some(changes) = view.menu_changes_since(self.cut) {
+            for key in changes
+                .listings
                 .iter()
-                .any(|(o, a)| view.account_terms_changed_since(o, a, self.cut))
-        {
+                .chain(&changes.agreements)
+                .chain(&changes.sources)
+            {
+                if let Some(slots) = self.readers.get(key) {
+                    invalid.extend(slots);
+                }
+            }
+            for (origin, account) in &accounts {
+                if view.account_terms_changed_since(origin, account, self.cut) {
+                    origins.insert(origin.clone());
+                }
+            }
+            for origin in self.terms.keys().chain(terms.keys()) {
+                if self.terms.get(origin) != terms.get(origin) {
+                    origins.insert(origin.clone());
+                }
+            }
+            if !changes.sources.is_empty() {
+                for (origin, rules) in &terms {
+                    if rules
+                        .iter()
+                        .flat_map(|r| r.term.contract_citations())
+                        .any(|citation| {
+                            changes
+                                .sources
+                                .contains(&scoped_key(citation.version.source.id()))
+                        })
+                    {
+                        origins.insert(origin.clone());
+                    }
+                }
+            }
+            for origin in origins {
+                if let Some(slots) = self.by_origin.get(&origin) {
+                    invalid.extend(slots);
+                }
+            }
+            for slot in invalid {
+                self.retire(&view.market, slot);
+            }
+        } else {
             self.courses.clear();
+            self.readers.clear();
+            self.by_origin.clear();
         }
         if self.funding.as_ref() != bankroll.pools.as_slice() {
             self.funding = bankroll.pools.clone().into();
@@ -435,12 +583,123 @@ impl MenuState {
         self.cut = view.cut_u64();
         self.courses
             .resize_with(view.market.cells().len(), Courses::default);
-        for &slot in &self.pending {
-            let cell = &view.market.cells()[slot];
-            if cell.book.is_none() && cell.top.is_none() {
-                self.courses[slot] = Courses::default();
-            }
+        let removed: Vec<_> = self
+            .pending
+            .iter()
+            .copied()
+            .filter(|&slot| {
+                let cell = &view.market.cells()[slot];
+                cell.book.is_none() && cell.top.is_none()
+            })
+            .collect();
+        for slot in removed {
+            self.retire(&view.market, slot);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::{
+        name::{Agreement, Scoped},
+        schema::BookExtent,
+    };
+    use view::{market::MarketClockIndex, Event, OriginState, Stamp};
+
+    #[test]
+    fn recorded_books_keep_socket_continuity_only_until_retirement() {
+        let full: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
+        ))
+        .unwrap();
+        let other: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot.json"
+        ))
+        .unwrap();
+        let origin = full["origin"].as_str().unwrap();
+        let mut market = Market::default();
+        let mut changes = BookChanges::default();
+        let mut clocks = MarketClockIndex::default();
+        let mut menus = MenuState::default();
+        let mut freeze = |market: &mut Market, cut| {
+            let changed = market.take_changed_slots();
+            let clock = clocks.freeze(market, cut, &changed, &BTreeSet::new());
+            let frozen = changes.freeze(market, &mut menus, &changed, clock);
+            let cold = view::market::MarketClocks::at(market, cut);
+            for key in frozen.books.keys() {
+                assert_eq!(frozen.observed(key), cold.observed(key));
+            }
+            frozen
+        };
+        let state = |_: &str| OriginState {
+            epoch: 0,
+            in_maintenance: false,
+        };
+        let apply = |market: &mut Market, frame: &serde_json::Value, stream_id, ns| {
+            let msg = &frame["payload"]["msg"];
+            let listing = Agreement::of(Scoped::of(
+                origin.as_bytes(),
+                msg["market_ticker"].as_str().unwrap().as_bytes(),
+            ));
+            let levels = |name: &str| {
+                msg[name]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|pair| BookLevel {
+                        price: intake::forecast::number(pair[0].as_str().unwrap()).unwrap(),
+                        qty: intake::forecast::number(pair[1].as_str().unwrap()).unwrap(),
+                    })
+                    .collect()
+            };
+            let key = (origin.to_owned(), scoped_key(listing.id()));
+            let event = Event::BookSnapshot {
+                origin: origin.into(),
+                listing,
+                stream_id,
+                extent: BookExtent::Full,
+                bids: levels("yes_dollars_fp"),
+                asks: levels("no_dollars_fp"),
+                sequence: None,
+            };
+            market.apply_delivery(
+                ns,
+                Stamp {
+                    wall_ns: ns,
+                    monotonic_ns: ns,
+                },
+                &event,
+                false,
+                None,
+                state,
+            );
+            key
+        };
+        for stream in [0, 7] {
+            let key = apply(&mut market, &full, stream, 4_000_000_000);
+            let first = freeze(&mut market, 4_000_000_001);
+            assert!(first.touch(&market, &key).unwrap().0.is_some());
+            apply(&mut market, &other, 7, 10_000_000_000);
+            let next = freeze(&mut market, 10_000_000_001);
+            assert_eq!(first.observed(&key), Some(4_000_000_000));
+            let observed = next.observed(&key).unwrap();
+            assert_eq!(
+                super::super::current_at(observed, 10_500_000_000, true).is_ok(),
+                stream != 0
+            );
+            assert!(super::super::current_at(observed, 12_000_000_000, true).is_err());
+            assert!(next.observed(&("another".into(), key.1.clone())).is_none());
+            drop(next);
+            let stamp = Stamp {
+                wall_ns: 12_000_000_000,
+                monotonic_ns: 12_000_000_000,
+            };
+            market.apply_op(12_000_000_000, stamp, &view::Op::RetireSessionBooks, state);
+            let retired = freeze(&mut market, 12_000_000_001);
+            assert!(retired.observed(&key).is_none());
+            assert!(retired.touch(&market, &key).is_none());
+        }
     }
 }

@@ -7,13 +7,13 @@ use super::{
     SleeveLedger, SleeveOrderRecord, Q,
 };
 use desk::hot_path::market::{Bindings, Dependency, Input, Publication, Source};
-use desk::outcome::menu::{book_liveness_map, book_observed_ns};
 use desk::outcome::{credal::Law, joint::Joint, observation::ConditionalLaw};
 use exact::{certificate::Verdict, sparse::check_sparse_primal};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
+use view::market::MarketClocks;
 use view::{Act, DecisionRef, GuardSource, Market, OrderRequest};
 
 pub(super) struct Pricing<'a> {
@@ -698,7 +698,10 @@ pub(super) fn publish(
             .flat_map(|menu| &menu.alternatives)
             .flat_map(|a| &a.legs)
         {
-            listings.entry(&leg.listing).or_default().insert(&leg.origin);
+            listings
+                .entry(&leg.listing)
+                .or_default()
+                .insert(&leg.origin);
         }
         dependents(input.branch_base)
     };
@@ -1038,7 +1041,7 @@ fn entries(made: &Made) -> impl Iterator<Item = &OrderRequest> {
 
 fn dependencies(
     made: &Made,
-    liveness: &BTreeMap<(String, u64), u64>,
+    clocks: &MarketClocks,
     mut lookup: impl FnMut(&GuardSource, &DecisionRef, u64) -> Result<Dependency, String>,
 ) -> Result<Vec<Dependency>, String> {
     let mut inputs: Vec<Dependency> = Vec::new();
@@ -1046,6 +1049,9 @@ fn dependencies(
     let observed = made.record["evidence"]["market"]["monotonic_ns"].as_u64();
     for request in entries(made) {
         let decision = request.decision.as_ref().ok_or("entry missing decision")?;
+        if decision.cut != clocks.cut {
+            return Err("entry references a different market clock cut".into());
+        }
         let age = validity_ns(!matches!(
             request.act,
             Act::Enter {
@@ -1090,24 +1096,43 @@ fn dependencies(
     // Combine the base windows before translating from the stream clock to
     // the raw publication clock. A shared depth/guard must use the tighter one.
     for input in &mut inputs {
-        bind_freshness(input, liveness, observed)?;
+        bind_freshness(input, clocks, observed)?;
     }
     Ok(inputs)
 }
 
 fn bind_freshness(
     input: &mut Dependency,
-    liveness: &BTreeMap<(String, u64), u64>,
+    clocks: &MarketClocks,
     cut_ns: Option<u64>,
 ) -> Result<(), String> {
-    let GuardSource::Book { origin, .. } = &input.source else {
-        return Ok(());
-    };
-    let Some(stream) = input.publication.stream_id else {
-        return Ok(());
-    };
     let raw = input.publication.stamp.monotonic_ns;
-    let observed = book_observed_ns(liveness, origin, stream, raw);
+    let observed = match &input.source {
+        GuardSource::Book { origin, listing } => {
+            let stream = match input.publication.stream_id {
+                Some(0) => return Err("streamless book cited as a socket".into()),
+                Some(id) => id,
+                None => 0,
+            };
+            clocks
+                .publication(
+                    &(origin.clone(), view::scoped_key(listing.id())),
+                    stream,
+                    raw,
+                )
+                .ok_or("book revision differs from the selected market clock")?
+        }
+        GuardSource::Stream { party, quantity } => {
+            if clocks.stream(&(
+                view::scoped_key(party.id()),
+                view::scoped_key(quantity.id()),
+            )) != Some(raw)
+            {
+                return Err("measurement differs from the selected market clock".into());
+            }
+            return Ok(());
+        }
+    };
     if cut_ns.is_some_and(|cut| observed > cut) {
         return Err("book continuity observed after valuation".into());
     }
@@ -1151,7 +1176,7 @@ pub(super) fn prepare(
     if orders.is_empty() {
         return Ok(());
     }
-    let inputs = dependencies(made, &snapshot.clocks.liveness, |source, decision, age| {
+    let inputs = dependencies(made, &snapshot.clocks, |source, decision, age| {
         snapshot
             .priced(source, decision.cut, decision.menu, age)
             .map_err(str::to_owned)
@@ -1168,7 +1193,13 @@ pub(super) fn replay(made: &mut Made, market: &Market, cells: &Value) -> Result<
     let addresses: Vec<Address> =
         serde_json::from_value(cells.clone()).map_err(|e| e.to_string())?;
     let mut addresses = addresses.iter();
-    let inputs = dependencies(made, &book_liveness_map(market), |source, decision, age| {
+    let cut = entries(made)
+        .next()
+        .and_then(|request| request.decision.as_ref())
+        .ok_or("missing replay decision")?
+        .cut;
+    let clocks = MarketClocks::at(market, cut);
+    let inputs = dependencies(made, &clocks, |source, decision, age| {
         addresses
             .next()
             .ok_or("missing market citation")?

@@ -1755,6 +1755,83 @@ mod tests {
     }
 
     #[test]
+    fn one_frozen_clock_tracks_ties_promotions_rest_and_retirements() {
+        let mut f = Folded::default();
+        let mut clocks = MarketClockIndex::default();
+        let key = |code| ("feed".to_owned(), scoped_key(mkt(code).id()));
+        let publish = |f: &mut Folded, ns, code, stream_id, extent| {
+            f.apply(ns, stamp(ns), &Event::BookSnapshot {
+                origin: "feed".into(), stream_id, listing: mkt(code), extent,
+                bids: vec![lvl(42, 5)], asks: vec![], sequence: Some(ns),
+            });
+        };
+        let mut freeze = |f: &mut Folded| {
+            let changed = f.market.take_changed_slots();
+            let cut = f.cut_u64();
+            let snapshot = clocks.freeze(&f.market, cut, &changed, &BTreeSet::new());
+            let rebuilt = MarketClocks::at(&f.market, cut);
+            for code in ["A", "B", "C", "rest"] {
+                assert_eq!(snapshot.observed(&key(code)), rebuilt.observed(&key(code)));
+            }
+            snapshot
+        };
+        publish(&mut f, 1, "rest", 0, BookExtent::Full);
+        publish(&mut f, 2, "A", 7, BookExtent::Full);
+        publish(&mut f, 3, "B", 9, BookExtent::Full);
+        publish(&mut f, 4, "B", 7, BookExtent::Full);
+        publish(&mut f, 4, "C", 7, BookExtent::Top);
+        publish(&mut f, 5, "A", 8, BookExtent::Top);
+        let pricing = freeze(&mut f);
+        assert_eq!(pricing.observed(&key("rest")), Some(1));
+        assert_eq!(pricing.publication(&key("A"), 7, 2), Some(4));
+        assert_eq!(pricing.publication(&key("A"), 8, 5), None);
+        assert_eq!(pricing.publication(&key("A"), 7, 1), None);
+        f.market.retire_subscription("feed", 7, &mkt("B"), BookExtent::Full, 0);
+        let promoted = freeze(&mut f);
+        assert_eq!(pricing.cut, promoted.cut);
+        assert!(pricing.revision < promoted.revision);
+        assert_eq!(promoted.observed(&key("B")), Some(3));
+        assert_eq!(promoted.observed(&key("A")), Some(4));
+        f.market.retire_subscription("feed", 7, &mkt("C"), BookExtent::Top, 0);
+        let quiet = freeze(&mut f);
+        assert_eq!(quiet.observed(&key("A")), Some(2));
+        f.market.retire_stream_books("feed", 7, 0);
+        let top = freeze(&mut f);
+        assert_eq!(top.observed(&key("A")), Some(5));
+        assert_eq!(top.publication(&key("A"), 7, 2), None);
+        f.market.retire_all();
+        assert_eq!(freeze(&mut f).observed(&key("A")), None);
+        assert_eq!(pricing.observed(&key("A")), Some(4));
+    }
+
+    #[test]
+    fn ambiguous_publisher_cannot_refresh_a_guard_across_snapshots() {
+        use exact::name::{Asset, Party, Quantity};
+        use exact::num::PosQ;
+        use exact::unit::{Denominator, Dimension, UnitSpec};
+        let party = Party::of(Scoped::of(b"venue", b"publisher"));
+        let quantity = Quantity::of(Scoped::of(b"reference", b"spot"));
+        let key = (scoped_key(party.id()), scoped_key(quantity.id()));
+        let mut clocks = MarketClockIndex::default();
+        let mut f = Folded::default();
+        let mut publish = |ns, label: &str| {
+            f.apply(ns, stamp(ns), &Event::StreamTick {
+                party: party.clone(), quantity: quantity.clone(), stream_label: label.into(),
+                value: Q::one(), valid_at: None,
+                unit: UnitSpec::of(Dimension::Asset { asset: Asset::of(Scoped::of(b"iso", b"USD")) },
+                    Denominator::One, PosQ::one()),
+            });
+            clocks.freeze(&f.market, f.cut_u64(), &BTreeSet::new(), &BTreeSet::from([key.clone()]))
+        };
+        let one = publish(1, "a");
+        let updated = publish(2, "a");
+        let ambiguous = publish(3, "b");
+        assert_eq!(one.stream(&key), Some(1));
+        assert_eq!(updated.stream(&key), Some(2));
+        assert_eq!(ambiguous.stream(&key), None);
+    }
+
+    #[test]
     fn a_published_socket_moves_once_and_a_bad_batch_promotes_the_freshest_alternate() {
         let mut f = Folded::default();
         let m = mkt("X");

@@ -561,10 +561,7 @@ impl PortfolioInventory {
     }
 
     pub fn obligations(&self) -> impl Iterator<Item = &LiquidityObligation> {
-        self.segments
-            .0
-            .values()
-            .flat_map(|page| page.values())
+        self.segments.values()
             .flat_map(|s| &s.depth.obligations)
     }
 

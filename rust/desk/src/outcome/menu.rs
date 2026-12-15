@@ -330,74 +330,6 @@ pub fn validity_ns(immediate: bool) -> u64 {
     }
 }
 
-/// Latest verified monotonic arrival per `(origin, stream_id)` for live delta streams
-/// (`stream_id != 0`). On a contiguous WebSocket feed, a calm book whose own levels
-/// have not moved remains current through its socket's latest verified update; any
-/// disconnect or sequence gap retires the stream's books via `Op::RetireStreamBooks`.
-pub fn book_liveness_map(market: &view::Market) -> BTreeMap<(String, u64), u64> {
-    let mut latest = BTreeMap::new();
-    for cell in market.cells() {
-        let stream_stamp = cell
-            .book
-            .as_ref()
-            .map(|b| (b.stream_id, b.updated_at.monotonic_ns))
-            .or_else(|| cell.top.as_ref().map(|t| (t.stream_id, t.updated_at.monotonic_ns)));
-        if let Some((stream_id, ns)) = stream_stamp {
-            if stream_id != 0 {
-                latest
-                    .entry((cell.origin.clone(), stream_id))
-                    .and_modify(|cur: &mut u64| *cur = (*cur).max(ns))
-                    .or_insert(ns);
-            }
-        }
-    }
-    latest
-}
-
-/// Observed liveness timestamp of a book: its own update timestamp on non-streamed
-/// (`stream_id == 0`) books, or its contiguous WebSocket stream's latest verified
-/// arrival when `stream_id != 0`.
-pub fn book_observed_ns(
-    liveness: &BTreeMap<(String, u64), u64>,
-    origin: &str,
-    stream_id: u64,
-    updated_ns: u64,
-) -> u64 {
-    if stream_id != 0 {
-        match liveness.get(&(origin.to_owned(), stream_id)) {
-            Some(&ns) => ns.max(updated_ns),
-            None => updated_ns,
-        }
-    } else {
-        updated_ns
-    }
-}
-
-#[cfg(test)]
-mod liveness_tests {
-    use super::*;
-
-    #[test]
-    fn stream_liveness_preserves_quiet_books_on_live_ws_and_fails_closed_when_stalled_or_rest() {
-        let mut liveness = BTreeMap::new();
-        liveness.insert(("kalshi".to_owned(), 7), 10_000_000_000);
-        // Calm book on a live delta WS (last delta 6s ago, stream active now): current!
-        let calm = book_observed_ns(&liveness, "kalshi", 7, 4_000_000_000);
-        assert_eq!(calm, 10_000_000_000);
-        assert!(current_at(calm, 10_500_000_000, true).is_ok());
-        // Adversarial: stalled WS (stream latest 3s old) still fails closed on 2s IOC!
-        assert!(current_at(calm, 12_000_000_000, true).is_err());
-        // Adversarial: non-streamed REST book (stream_id == 0) never inherits WS liveness!
-        let rest = book_observed_ns(&liveness, "kalshi", 0, 4_000_000_000);
-        assert_eq!(rest, 4_000_000_000);
-        assert!(current_at(rest, 10_500_000_000, true).is_err());
-        // Adversarial: unrelated origin's live stream never refreshes another origin!
-        let other = book_observed_ns(&liveness, "polymarket-us", 7, 4_000_000_000);
-        assert_eq!(other, 4_000_000_000);
-        assert!(current_at(other, 10_500_000_000, true).is_err());
-    }
-}
-
 /// A market the desk can act on at this cut: its displayed book, the terms it
 /// trades under and, for a claim, the settlement terms it pays under.
 struct LiveBook {
@@ -548,14 +480,9 @@ fn live_books(
     if !listing_active(view, origin, agreement, at) {
         return Err("book: listing not open for trading".into());
     }
-    let listing = Arc::new(view.listing(agreement).ok_or("book: no listing declaration")?);
-    let eligible = bankroll.pools.iter().filter(|p| p.origin == origin).map(|p| p.account.as_str());
-    let accounts = intake::clearing::clearing_accounts(view, origin, &listing, at, eligible)
-        .map_err(|reason| format!("book: {reason}"))?;
-    let mut settlement_at_cut = None;
-    let for_account = |account: &str| {
-        let books::Course { venue, lot, tick, units, admits_sell, plans } =
-            courses.resolve(view, origin, &listing, account, at)?;
+    let binding = courses.bind(view, origin, agreement, bankroll, at, compiler)?;
+    let for_account = |(account, course): &(String, Result<books::Course, String>)| {
+        let books::Course { venue, lot, tick, units, admits_sell, plans } = course.clone()?;
         let (admits_buy, admits_sell) = match &*venue {
             Venue::Claim(_) => (true, admits_sell),
             Venue::Delivery(_, exchange) => {
@@ -567,13 +494,7 @@ fn live_books(
                 (buy, sell)
             }
         };
-        let settlement = match &*venue {
-            Venue::Claim(_) => Some(settlement_at_cut.get_or_insert_with(|| {
-                compiler.compile(view, &listing).map(Arc::new)
-                    .map_err(|e| format!("book: settlement terms: {e}"))
-            }).clone()?),
-            Venue::Delivery(..) => None,
-        };
+        let settlement = binding.settlement.clone();
         // Stale markets still contribute their settlement worlds and
         // coupling. Only executable orders need a materialized ladder.
         let (bids, asks) = if immediate || resting {
@@ -589,7 +510,7 @@ fn live_books(
             origin: origin.to_owned(),
             agreement: agreement.clone(),
             key: scoped_key(agreement.id()),
-            listing: listing.clone(),
+            listing: binding.listing.clone(),
             bids,
             asks,
             venue,
@@ -604,7 +525,7 @@ fn live_books(
             sell_routes: OnceLock::new(),
         })
     };
-    Ok(accounts.into_iter().map(for_account).collect())
+    Ok(binding.accounts.iter().map(for_account).collect())
 }
 
 /// One order bound to a live book: the leg, its least fill, and the displayed levels it takes.
@@ -974,7 +895,10 @@ fn working_leg(
 /// come any time up to it, so its release is counted from it. `None` where it declares neither,
 /// or more than one of either.
 pub(crate) fn declared_release(view: &View, agreement: &Agreement) -> Option<exact::instant::UtcInstant> {
-    let listing = view.listing(agreement)?;
+    release_of(&view.listing(agreement)?)
+}
+
+fn release_of(listing: &view::Listing) -> Option<exact::instant::UtcInstant> {
     let mut latest: Vec<exact::instant::UtcInstant> = Vec::new();
     for p in &listing.params {
         // classified(venue_cited): Kalshi's market declaration states latest_expiration_time, a term of the listing
@@ -994,7 +918,7 @@ pub(crate) fn declared_release(view: &View, agreement: &Agreement) -> Option<exa
         [] => {}
         _ => return None,
     }
-    match view.scheduled_trading_close(agreement) {
+    match listing.scheduled_trading_close() {
         view::state::ScheduledTradingClose::Declared(close) => Some(close),
         view::state::ScheduledTradingClose::Conflicting(_)
         | view::state::ScheduledTradingClose::Absent => None,
@@ -1179,6 +1103,7 @@ impl Scoped {
         let build_books = |chunk: &[(&(String, Key), &books::IndexedBook)], compiler: &mut Compiler| {
             let mut markets = Vec::new();
             let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
+            let mut fresh = Vec::new();
             for &(name, entry) in chunk {
                 let cell = &view.market.cells()[entry.slot];
                 let (bids, asks) = match (&cell.book, &cell.top) {
@@ -1208,6 +1133,9 @@ impl Scoped {
                     }
                 };
                 let modes = (eligible(true), eligible(false));
+                if !state.courses[entry.slot].compiled() {
+                    fresh.push(entry.slot);
+                }
                 let alternatives = match live_books(
                     view, bankroll, compiler, (&cell.origin, &cell.listing),
                     &state.courses[entry.slot], (bids, asks, &entry.levels), modes, &now,
@@ -1225,7 +1153,7 @@ impl Scoped {
                     }
                 }
             }
-            (markets, refusals)
+            (markets, refusals, fresh)
         };
         let threads = match std::thread::available_parallelism() {
             Ok(count) => count.get(),
@@ -1233,7 +1161,7 @@ impl Scoped {
         };
         // Workers see one immutable cut. Merge in listing order before binding
         // RFQs or assigning route and scope indices.
-        let (mut markets, mut refusals) = if threads == 1 || cells.len() < threads {
+        let (mut markets, mut refusals, fresh) = if threads == 1 || cells.len() < threads {
             build_books(&cells, compiler)
         } else {
             std::thread::scope(|scope| {
@@ -1242,23 +1170,26 @@ impl Scoped {
                     let mut local = compiler.fork();
                     let build = &build_books;
                     workers.push(scope.spawn(move || {
-                        let (books, rejected) = build(chunk, &mut local);
-                        (local, books, rejected)
+                        let (books, rejected, fresh) = build(chunk, &mut local);
+                        (local, books, rejected, fresh)
                     }));
                 }
                 let mut books = Vec::with_capacity(cells.len());
                 let mut rejected = BTreeMap::new();
+                let mut fresh = Vec::new();
                 for worker in workers {
-                    let (local, batch, counts) = worker.join().expect("book compiler panicked");
+                    let (local, batch, counts, slots) = worker.join().expect("book compiler panicked");
+                    fresh.extend(slots);
                     compiler.merge(local);
                     books.extend(batch);
                     for (reason, count) in counts {
                         *rejected.entry(reason).or_default() += count;
                     }
                 }
-                (books, rejected)
+                (books, rejected, fresh)
             })
         };
+        state.register(&view.market, fresh);
         // A bilateral solicitation has its own liquidity. Bind its listing
         // even when no public book exists, once per clearing account.
         let mut by_listing = BTreeMap::<_, Vec<usize>>::new();
@@ -1665,7 +1596,10 @@ impl Scoped {
         };
         for m in &books {
             if let Some(s) = &m.settlement {
-                add(&mut claims, claim_entry(view, &m.origin, &m.key, &m.venue, s));
+                add(&mut claims, ClaimEntry {
+                    origin: m.origin.clone(), listing: m.key.clone(), venue: m.venue.clone(),
+                    settlement: s.clone(), admits_void_refund: true, close: release_of(&m.listing),
+                });
             }
         }
         for &h in &holdings {
