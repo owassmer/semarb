@@ -598,6 +598,37 @@ fn a_stored_issuer_pdf_recovers_on_verified_redelivery_and_matches_inline_loweri
     let (_, inline) = ladder(&fixture);
     assert_eq!(recovered.governing_pages, inline.census().governing_pages);
     assert!(relation_bytes(&one.lowered()?) == relation_bytes(&inline.lowered()?));
+
+    // A further delivery of the verified edition must not retrain or lower the ladder.
+    let mut publication = reading::semantic::publication::Publication::start(&mut one)?;
+    let before = publication.delta().clone();
+    one.take_lessons();
+    publish(&mut view, &mut one)?;
+    frame(&mut view, &mut one, "issuer", "http/governing", &governing_record(url, body));
+    assert!(publication.update(&mut one)?.is_empty());
+    assert!(Arc::ptr_eq(&before, publication.delta()));
+    assert!(one.take_lessons().is_empty());
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+    // An equally ranked, different issuer document on the same address creates a dispute.
+    let rival = governing_record(url, GOVERNING[0].1);
+    frame(&mut view, &mut one, "issuer", "http/governing", &rival);
+    assert!(one.census().governing_pages < recovered.governing_pages);
+    publication.update(&mut one)?;
+    same_relation(publication.snapshot(), &one.lowered()?)?;
+
+    // The settlement specification itself loses authority when a cited edition conflicts.
+    let listing = view.resolved_listings().next().ok_or("missing strike")?;
+    let (term, _) = view.public_spec(&listing)?.ok_or("missing contract")?;
+    let source = term.provenance[0].version.source.clone();
+    let conflict = view::RetainedSourceDocument::from_bytes(source, GOVERNING[0].1.to_vec()).into_event();
+    let seq = view.cut_u64();
+    view.apply(seq, Stamp { monotonic_ns: seq, wall_ns: 1_797_134_400_000_000_000 }, &conflict);
+    one.apply_transition(&view, [&conflict])?;
+    assert_eq!(one.census().declared_readings, 0);
+    assert!(!publication.update(&mut one)?.is_empty());
+    assert_eq!(publication.delta().changed_claims.len(), markets(&fixture).len());
+    same_relation(publication.snapshot(), &one.lowered()?)?;
     Ok(())
 }
 
@@ -1439,6 +1470,41 @@ fn ladder_on_ticks(fixture: &Value, change: impl Fn(&str, u64, &str) -> String) 
     one.apply_transition(&view, &events).expect("the fold takes the ticks");
     frame(&mut view, &mut one, "kalshi", "rest/events_settled", &event);
     (view, one)
+}
+
+#[test]
+fn revised_awards_are_checked_against_existing_trials_without_retraining() -> Result<(), String> {
+    let fixture: Value = serde_json::from_str(LADDER).expect("recorded ladder");
+    let (mut view, mut one) = ladder_on_ticks(&fixture, |_, _, value| value.to_owned());
+    let listing = view.resolved_listings().next().ok_or("missing strike")?;
+    let original = view.public_spec(&listing)?.ok_or("missing contract")?.0.clone();
+    let mut reversed = original.clone();
+    let view::terms::VenueTermRule::ContractSpec(spec) = &mut reversed.rule else {
+        return Err("missing contract specification".into());
+    };
+    let shape = &mut spec.measured.as_mut().ok_or("missing award")?.shape;
+    std::mem::swap(&mut shape.above, &mut shape.below);
+    let initial = one.lowered()?;
+    let before = one.census();
+    assert_eq!(before.trials, 188);
+    one.take_lessons();
+    let mut publication = reading::semantic::publication::Publication::start(&mut one)?;
+    for (term, contradicted) in [(reversed, 188), (original, 0)] {
+        let seq = view.cut_u64();
+        let event = view::Event::VenueTermDeclared(term);
+        view.apply(seq, Stamp { monotonic_ns: seq, wall_ns: 1_797_134_400_000_000_000 }, &event);
+        one.apply_transition(&view, [&event])?;
+        let after = one.census();
+        assert_eq!(after.contradicted, contradicted);
+        assert_eq!(after.trials, before.trials);
+        assert_eq!(after.observed, before.observed);
+        assert!(one.take_lessons().is_empty());
+        assert!(!publication.update(&mut one)?.is_empty());
+        assert_eq!(publication.delta().changed_claims.len(), 188);
+        same_relation(publication.snapshot(), &one.lowered()?)?;
+        check_decision_counts(&mut one);
+    }
+    same_relation(publication.snapshot(), &initial)
 }
 
 /// The 188 markets of the real KXBTCD hour closing at 06:00Z each state the value they settled

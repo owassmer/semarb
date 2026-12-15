@@ -885,6 +885,12 @@ struct Listed {
     form: [u8; 32],
     /// Its determination: the record it came in, its trial, and the stated value's text.
     determined: Option<(Mag, Trial, String)>,
+    binding: Binding,
+}
+
+/// A changed governing edition can replace these without moving the listing's
+/// text coordinates, settlement history or observation group.
+struct Binding {
     /// The program its declared terms compile, with the term as its authority.
     declared: Option<(Program, WallAuthority)>,
     /// Every page of each governing document it names that the view holds: layer and text.
@@ -901,7 +907,7 @@ impl Listed {
     fn families(&self) -> Vec<TextFamily> {
         // A combination read by its legs' function reads no observation of its own texts, so it
         // is filed in no text family.
-        if self.combination.is_some() {
+        if self.binding.combination.is_some() {
             return Vec::new();
         }
         families_of(self.form, &self.read)
@@ -914,7 +920,7 @@ impl Listed {
     /// governing pages.
     fn layers(&self) -> Vec<(String, usize)> {
         let mut out = vec![(self.read.layer(), self.read.text.len())];
-        for (layer, text) in &self.governing {
+        for (layer, text) in &self.binding.governing {
             out.push((layer.clone(), text.len()));
         }
         out
@@ -924,7 +930,7 @@ impl Listed {
     fn bodies(&self) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         out.insert(self.read.layer(), self.read.text.clone());
-        for (layer, text) in &self.governing {
+        for (layer, text) in &self.binding.governing {
             out.insert(layer.clone(), text.to_string());
         }
         out
@@ -1337,6 +1343,14 @@ impl TermClock {
     }
 }
 
+/// The publication consumed by the current readers of one source. A failed blob
+/// read needs another attempt even if the publisher serves the same edition.
+struct Readers {
+    resolution: SourceResolution,
+    retry: bool,
+    claims: BTreeSet<Arc<ClaimKey>>,
+}
+
 /// System One's fold: the hypergraph of every listing's reading, kept current per receipt.
 pub struct SystemOne {
     version: String,
@@ -1417,7 +1431,7 @@ pub struct SystemOne {
     /// The tape's blob read, for the governing bodies the view retains by digest.
     bodies: Option<crate::corpus::Bodies>,
     /// The listings that name each governing document.
-    naming: BTreeMap<(String, String), BTreeSet<ClaimKey>>,
+    naming: BTreeMap<(String, String), Readers>,
     /// The programs each listing was read as at tick zero, among its issuer's, before anything
     /// settled it.
     at_tick_zero: BTreeMap<ClaimKey, Vec<Program>>,
@@ -1968,19 +1982,7 @@ impl SystemOne {
         }
         self.deferred = Some(BTreeSet::new());
         self.rebuilds = Some(BTreeSet::new());
-        let mut outcome = match view.last_stamp() {
-            Some(stamp) => {
-                let crossed = self.term_clock.advance(stamp.wall_ns);
-                self.refresh_scopes(view, &crossed)
-            }
-            None => Ok(()),
-        };
-        for event in events {
-            if outcome.is_err() {
-                break;
-            }
-            outcome = self.apply(view, event);
-        }
+        let outcome = self.fold_receipt(view, events);
         let mut touched = self.deferred.take().ok_or("a transition's clauses")?;
         let rebuilds = self.rebuilds.take().ok_or("a transition's constructions")?;
         outcome?;
@@ -1990,22 +1992,65 @@ impl SystemOne {
         self.restate(&touched)
     }
 
-    fn refresh_scopes(&mut self, view: &View, scopes: &[(String, view::TermScope)]) -> Result<(), String> {
-        if scopes.is_empty() || self.listings.is_empty() {
-            return Ok(());
-        }
+    /// Every event in a receipt sees the same final view. Resolve overlapping
+    /// document and term changes together before consuming dependent events.
+    fn fold_receipt<'a>(
+        &mut self,
+        view: &View,
+        events: impl IntoIterator<Item = &'a Event>,
+    ) -> Result<(), String> {
         let mut affected = BTreeSet::new();
-        for index in self.scope_index.values() {
-            let Some(listing) = index.members.iter().find_map(|key| {
-                self.agreement_of(view, key).and_then(|agreement| view.listing(&agreement))
-            }) else { continue };
-            for (origin, scope) in scopes {
-                if listing.belongs_to(origin) {
-                    index.matching(scope, &mut affected);
+        let mut scopes = match view.last_stamp() {
+            Some(stamp) => self.term_clock.advance(stamp.wall_ns),
+            None => Vec::new(),
+        };
+        for event in events {
+            if let Event::VenueTermDeclared(term) = event {
+                scopes.extend(self.term_clock.declare(term));
+            } else if let Event::SourceServed { source, digest, .. } = event {
+                let retry = self.unreadable_governing.remove(digest.bytes()).is_some();
+                self.source_changed(view, source, retry, &mut affected);
+            } else if let Event::SourceUnavailable { source, .. } = event {
+                self.source_changed(view, source, false, &mut affected);
+            } else {
+                if !scopes.is_empty() || !affected.is_empty() {
+                    self.refresh_readers(view, &scopes, &mut affected)?;
+                    scopes.clear();
                 }
+                self.apply_event(view, event)?;
             }
         }
-        for claim in affected {
+        self.refresh_readers(view, &scopes, &mut affected)
+    }
+
+    fn source_changed(
+        &mut self,
+        view: &View,
+        source: &exact::name::Source,
+        retry: bool,
+        affected: &mut BTreeSet<Arc<ClaimKey>>,
+    ) {
+        let Ok(key) = scoped(source.id()) else { return };
+        let Some(readers) = self.naming.get_mut(&key) else { return };
+        let resolution = view.source_resolution(source);
+        if readers.resolution == resolution && !retry && !readers.retry {
+            return;
+        }
+        readers.resolution = resolution;
+        readers.retry = false;
+        affected.extend(readers.claims.iter().cloned());
+    }
+
+    fn refresh_readers(
+        &mut self,
+        view: &View,
+        scopes: &[(String, view::TermScope)],
+        affected: &mut BTreeSet<Arc<ClaimKey>>,
+    ) -> Result<(), String> {
+        if !scopes.is_empty() {
+            self.match_scopes(view, scopes, affected);
+        }
+        for claim in std::mem::take(affected) {
             if let Some(agreement) = self.agreement_of(view, &claim) {
                 self.declared(view, &agreement, true)?;
             }
@@ -2013,12 +2058,30 @@ impl SystemOne {
         Ok(())
     }
 
+    fn match_scopes(
+        &self,
+        view: &View,
+        scopes: &[(String, view::TermScope)],
+        affected: &mut BTreeSet<Arc<ClaimKey>>,
+    ) {
+        for index in self.scope_index.values() {
+            let Some(listing) = index.members.iter().find_map(|key| {
+                self.agreement_of(view, key).and_then(|agreement| view.listing(&agreement))
+            }) else { continue };
+            for (origin, scope) in scopes {
+                if listing.belongs_to(origin) {
+                    index.matching(scope, affected);
+                }
+            }
+        }
+    }
+
     /// Fold one receipt's event, already applied to `view`.
     pub fn apply(&mut self, view: &View, event: &Event) -> Result<(), String> {
-        if let Event::VenueTermDeclared(term) = event {
-            let scopes = self.term_clock.declare(term);
-            return self.refresh_scopes(view, &scopes);
-        }
+        self.apply_transition(view, [event])
+    }
+
+    fn apply_event(&mut self, view: &View, event: &Event) -> Result<(), String> {
         if let Event::StreamTick { .. } = event {
             self.observed.tick(event);
             return Ok(());
@@ -2047,25 +2110,6 @@ impl SystemOne {
         }
         if let Event::Determination { listing, .. } | Event::SettlementFinalized { listing } = event {
             return self.determined(view, listing);
-        }
-        if let Event::SourceServed { digest, .. } = event {
-            self.unreadable_governing.remove(digest.bytes());
-        }
-        if let Event::SourceServed { source, .. } | Event::SourceUnavailable { source, .. } = event {
-            // A governing document's bytes arrived: every listing naming it is read again, with
-            // its pages, and compiled again, since a listing it completes may now bind its
-            // declared program.
-            let key = match scoped(source.id()) {
-                Ok(k) => k,
-                Err(_) => return Ok(()),
-            };
-            let naming: Vec<ClaimKey> = self.naming.get(&key).into_iter().flatten().cloned().collect();
-            for claim in naming {
-                let Some(agreement) = self.agreement_of(view, &claim) else {
-                    continue;
-                };
-                self.declared(view, &agreement, true)?;
-            }
         }
         Ok(())
     }
@@ -2368,7 +2412,7 @@ impl SystemOne {
         if let Some(previous) = self.listings.get(&claim) {
             if Some(&previous.read) == fresh.as_ref() {
                 if publication_changed {
-                    let same = Some((previous.read.clone(), previous.written.clone()));
+                    let same = fresh.map(|read| (read, previous.written.clone()));
                     return self.restate_listing(view, agreement, &claim, same, held);
                 }
                 return Ok(());
@@ -2406,11 +2450,8 @@ impl SystemOne {
             }
             None => None,
         };
-        let old = self
-            .listings
-            .get(&claim)
-            .map(|l| (l.read.clone(), l.written.clone()));
-        if old != fresh {
+        // An identical read already returned above.
+        if fresh.is_some() || self.listings.contains_key(&claim) {
             self.restate_listing(view, agreement, &claim, fresh, held)?;
         }
         if !inherited.is_empty() {
@@ -2446,6 +2487,77 @@ impl SystemOne {
         self.restate_listing(view, &agreement, claim, Some((read, written)), None)
     }
 
+    fn bind(&mut self, view: &View, listing: &Listing, read: &Read) -> Result<Binding, String> {
+        let claim = &read.claim;
+        let governing = self.governing_pages(view, read);
+        let mut evidence = listing.records.iter().max_by(|a, b| by_mag(a, b))
+            .ok_or("a listing the view holds by no record")?.clone();
+        let settlement = self.compiler.compile_tracking(view, listing, &mut |version| {
+            if let Ok(key) = scoped(version.source.id()) {
+                if let Some(readers) = self.naming.get_mut(&key) {
+                    readers.retry = true;
+                }
+            }
+        }).map_err(|why| format!("its terms do not compile: {why}"));
+        if let Ok(law) = &settlement {
+            for record in &law.records {
+                if by_mag(&evidence, record) == Ordering::Less {
+                    evidence = record.clone();
+                }
+            }
+        }
+        let compiled = match &settlement {
+            Ok(settled) => declared_program(settled)?,
+            Err(why) => Err(why.clone()),
+        };
+        let combination = match (&settlement, read.legs.is_empty()) {
+            (Ok(settled), false) => {
+                let misses = match read.scalars.iter().find(|(name, _)| name == ALLOWED_LEG_MISSES) {
+                    Some((_, m)) => m.clone(),
+                    None => Q::zero(),
+                };
+                match payout_key(&settled.asset) {
+                    Ok(key) if !settled.witnesses.is_empty() => Some(combination_program(
+                        &read.legs,
+                        &misses,
+                        key,
+                        settled.passages(),
+                    )?),
+                    Ok(_) | Err(_) => None,
+                }
+            }
+            (Ok(_), true) | (Err(_), true | false) => None,
+        };
+        let declared = match compiled {
+            Ok((program, authority)) => {
+                self.undeclared.remove(claim);
+                Some((self.programs.intern(program), authority))
+            }
+            Err(why) => {
+                self.undeclared.insert(claim.clone(), why);
+                None
+            }
+        };
+        let combination = combination.map(|g| self.programs.intern(g));
+        Ok(Binding { declared, combination, governing, evidence })
+    }
+
+    fn rebind(&mut self, claim: &ClaimKey, binding: Binding) -> Result<(), String> {
+        let listed = self.listings.get_mut(claim).ok_or("missing publication reader")?;
+        let previous = std::mem::replace(&mut listed.binding, binding);
+        let changed = previous.declared != listed.binding.declared;
+        if !changed && previous.combination == listed.binding.combination
+            && (self.reader.is_none() || previous.governing == listed.binding.governing)
+        {
+            return Ok(());
+        }
+        let mut touched = BTreeSet::from([listed.read.clause()?]);
+        if changed && listed.determined.is_some() {
+            self.validate_declaration(claim, &mut touched)?;
+        }
+        self.restate(&touched)
+    }
+
     /// Replace what the fold holds of one listing with `fresh` (or withdraw it), and restate it.
     /// `held` is the listing as the view holds it where the caller already made it; otherwise it is
     /// made here, once.
@@ -2457,6 +2569,50 @@ impl SystemOne {
         fresh: Option<(Read, Vec<Written>)>,
         held: Option<Listing>,
     ) -> Result<(), String> {
+        let shared = Arc::new(claim.clone());
+        let before = self.listings.get(claim).map(|listed| &listed.read.dependencies);
+        let after = fresh.as_ref().map(|(read, _)| &read.dependencies);
+        if before != after {
+            for source in before.into_iter().flatten() {
+                if let Some(readers) = self.naming.get_mut(source) {
+                    readers.claims.remove(claim);
+                    if readers.claims.is_empty() {
+                        self.naming.remove(source);
+                    }
+                }
+            }
+            for key in after.into_iter().flatten() {
+                let readers = self.naming.entry(key.clone()).or_insert_with(|| {
+                    let source = exact::name::Source::of(exact::name::Scoped::of(
+                        key.0.as_bytes(), key.1.as_bytes(),
+                    ));
+                    Readers {
+                        resolution: view.source_resolution(&source),
+                        retry: false,
+                        claims: BTreeSet::new(),
+                    }
+                });
+                readers.claims.insert(Arc::clone(&shared));
+            }
+        }
+        let fresh = match fresh {
+            Some((read, written)) => {
+                let listing = held.or_else(|| view.listing(agreement))
+                    .ok_or("a listing read that the view does not hold")?;
+                let binding = self.bind(view, &listing, &read)?;
+                if self.listings.get(claim).is_some_and(|old| {
+                    old.read == read && old.written == written
+                        && old.binding.combination.is_some() == binding.combination.is_some()
+                }) {
+                    return self.rebind(claim, binding);
+                }
+                Some((read, written, listing, binding))
+            }
+            None => {
+                self.undeclared.remove(claim);
+                None
+            }
+        };
         let mut touched: BTreeSet<ClauseId> = BTreeSet::new();
         let mut rebuild: BTreeSet<String> = BTreeSet::new();
         if let Some(previous) = self.listings.remove(claim) {
@@ -2506,11 +2662,6 @@ impl SystemOne {
                     }
                 }
             }
-            for source in &previous.read.dependencies {
-                if let Some(set) = self.naming.get_mut(source) {
-                    set.remove(claim);
-                }
-            }
             self.changing(&previous.construction);
             if let Some(c) = self.constructions.get_mut(&previous.construction) {
                 c.members.remove(claim);
@@ -2544,36 +2695,21 @@ impl SystemOne {
             self.without_candidates.remove(claim);
             self.at_tick_zero.remove(claim);
         }
-        if let Some((read, written)) = fresh {
+        if let Some((read, written, listing, binding)) = fresh {
             set_reason(&mut self.unread, &mut self.decision.unread, claim, None);
             let construction = read.construction(&written);
-            // The listing as the view holds it, made once for everything here that reads it.
-            let held = held.or_else(|| view.listing(agreement));
-            if let Some(listing) = &held {
-                self.observed.listed(
-                    claim,
-                    &read.pool,
-                    &construction,
-                    &read.text,
-                    &read.numerals,
-                    listing,
-                );
-            }
+            self.observed.listed(
+                claim,
+                &read.pool,
+                &construction,
+                &read.text,
+                &read.numerals,
+                &listing,
+            );
             self.pools
                 .entry(read.pool.clone())
                 .or_default()
                 .insert(construction.clone());
-            for source in &read.dependencies {
-                self.naming.entry(source.clone()).or_default().insert(claim.clone());
-            }
-            let governing = self.governing_pages(view, &read);
-            let mut evidence = match &held {
-                Some(listing) => match listing.records.iter().max_by(|a, b| by_mag(a, b)) {
-                    Some(r) => r.clone(),
-                    None => return Err("a listing the view holds by no record".into()),
-                },
-                None => return Err("a listing read that the view does not hold".into()),
-            };
             let clause = read.clause()?;
             self.by_clause.entry(clause.clone()).or_default().insert(claim.clone());
             for (leg, _) in &read.legs {
@@ -2615,72 +2751,19 @@ impl SystemOne {
                 .get_mut(&construction)
                 .ok_or("a construction just made")?;
             c.members.insert(claim.clone());
-            let shared = match &c.literals {
+            let shared_literals = match &c.literals {
                 Some(prev) => prev.intersection(&numerals).cloned().collect(),
                 None => numerals,
             };
-            if c.literals.as_ref() != Some(&shared) {
+            if c.literals.as_ref() != Some(&shared_literals) {
                 if c.space.is_some() {
                     rebuild.insert(construction.clone());
                 }
-                c.literals = Some(shared);
+                c.literals = Some(shared_literals);
             }
             let form = form_of(&construction, &read);
-            // Its terms compiled once: its declared program, and a combination's program over the
-            // legs it declares, both from the one settlement.
-            let settlement = match &held {
-                Some(listing) => self
-                    .compiler
-                    .compile(view, listing)
-                    .map_err(|why| format!("its terms do not compile: {why}")),
-                None => Err("retired".into()),
-            };
-            if let Ok(law) = &settlement {
-                for record in &law.records {
-                    if by_mag(&evidence, record) == Ordering::Less {
-                        evidence = record.clone();
-                    }
-                }
-            }
-            let compiled = match &settlement {
-                Ok(settled) => declared_program(settled)?,
-                Err(why) => Err(why.clone()),
-            };
-            let combination = match (&settlement, read.legs.is_empty()) {
-                (Ok(settled), false) => {
-                    let misses = match read.scalars.iter().find(|(name, _)| name == ALLOWED_LEG_MISSES) {
-                        Some((_, m)) => m.clone(),
-                        None => Q::zero(),
-                    };
-                    match payout_key(&settled.asset) {
-                        Ok(key) if !settled.witnesses.is_empty() => Some(combination_program(
-                            &read.legs,
-                            &misses,
-                            key,
-                            settled.passages(),
-                        )?),
-                        Ok(_) | Err(_) => None,
-                    }
-                }
-                (Ok(_), true) | (Err(_), true | false) => None,
-            };
-            let declared = match compiled {
-                Ok((program, authority)) => {
-                    self.undeclared.remove(claim);
-                    Some((self.programs.intern(program), authority))
-                }
-                Err(why) => {
-                    self.undeclared.insert(claim.clone(), why);
-                    None
-                }
-            };
-            if let Some(c) = self.constructions.get_mut(&construction) {
-                c.contradicted.remove(claim);
-            }
-            // A combination read by its legs' function names no observation in its own texts: it
-            // is filed in no text family, so no sibling's alignment ever restates it.
-            let combination = combination.map(|g| self.programs.intern(g));
-            let texts = if combination.is_some() { Vec::new() } else { families_of(form, &read) };
+            // A combination read by its legs' function names no observation in its own texts.
+            let texts = if binding.combination.is_some() { Vec::new() } else { families_of(form, &read) };
             let fields = read.fields.clone();
             self.listings.insert(
                 claim.clone(),
@@ -2690,14 +2773,10 @@ impl SystemOne {
                     construction,
                     form,
                     determined: None,
-                    declared,
-                    governing,
-                    evidence,
-                    combination,
+                    binding,
                 },
             );
             // One key for every family it is filed in.
-            let shared = Arc::new(claim.clone());
             for (key, text) in texts {
                 let delta = self.aligned.add(
                     key.clone(),
@@ -2734,6 +2813,34 @@ impl SystemOne {
         self.determined_then(view, agreement, BTreeSet::new(), BTreeSet::new())
     }
 
+    // A declared program must reproduce the actual award. Only a transition
+    // into or out of contradiction changes the authority of its siblings.
+    fn validate_declaration(
+        &mut self,
+        claim: &ClaimKey,
+        touched: &mut BTreeSet<ClauseId>,
+    ) -> Result<(), String> {
+        let listed = &self.listings[claim];
+        let (_, trial, _) = listed.determined.as_ref().ok_or("missing settlement trial")?;
+        let contradicts = match &listed.binding.declared {
+            Some((program, _)) => program.evaluate(&trial.history)? != trial.awards,
+            None => false,
+        };
+        let c = self.constructions.get_mut(&listed.construction).ok_or("a listing's construction not held")?;
+        let certified = c.contradicted.is_empty();
+        if contradicts {
+            c.contradicted.insert(claim.clone());
+        } else {
+            c.contradicted.remove(claim);
+        }
+        if certified != c.contradicted.is_empty() {
+            for member in &c.members {
+                touched.insert(self.listings[member].read.clause()?);
+            }
+        }
+        Ok(())
+    }
+
     /// Fold a listing's determination into its construction and its agreements' counts, then
     /// restate every clause that changed.
     fn determined_then(
@@ -2752,7 +2859,7 @@ impl SystemOne {
             return self.restate(&touched);
         };
         let listed = self.listings.get(&claim).ok_or("a determined listing not read")?;
-        if listed.combination.is_some() {
+        if listed.binding.combination.is_some() {
             // Read exactly by its legs' function: its determination tries no program over its
             // text and teaches no reading of it. Counted, by why.
             set_reason(&mut self.untried, &mut self.decision.untried, &claim, Some(Untried::Combination));
@@ -2824,32 +2931,8 @@ impl SystemOne {
                 }
             }
         }
-        // D4 on the declared path: the listing's declared program must pay what the venue paid.
-        // One that does not is contradicted, and its construction is read by no declared program
-        // until no listing of it is.
-        let declared_holds = match self.listings.get(&claim).and_then(|l| l.declared.as_ref()) {
-            Some((program, _)) => Some(program.evaluate(&new_trial.history)? == new_trial.awards),
-            None => None,
-        };
         self.changing(&construction);
-        if let Some(holds) = declared_holds {
-            let c = self
-                .constructions
-                .get_mut(&construction)
-                .ok_or("a listing's construction not held")?;
-            let changed = if holds {
-                c.contradicted.remove(&claim)
-            } else {
-                c.contradicted.insert(claim.clone())
-            };
-            if changed {
-                for member in c.members.clone() {
-                    if let Some(l) = self.listings.get(&member) {
-                        touched.insert(l.read.clause()?);
-                    }
-                }
-            }
-        }
+        self.validate_declaration(&claim, &mut touched)?;
         let c = self
             .constructions
             .get_mut(&construction)
@@ -3139,7 +3222,7 @@ impl SystemOne {
                 bodies: listed.bodies(),
                 construction: listed.construction.clone(),
             };
-            let evidence = listed.evidence.clone();
+            let evidence = listed.binding.evidence.clone();
             self.teach(evidence, record, choice, taught);
         }
         Ok(())
@@ -3173,7 +3256,7 @@ impl SystemOne {
             bodies: listed.bodies(),
             construction: listed.construction.clone(),
         };
-        let evidence = listed.evidence.clone();
+        let evidence = listed.binding.evidence.clone();
         self.teach(evidence, record, choice, taught);
         Ok(())
     }
@@ -3479,7 +3562,7 @@ impl SystemOne {
         // A combination: what it pays is a function of the legs it declares, by the venue's own
         // declaration. That function is its whole reading: it is read as no program over its
         // texts, at tick zero or after.
-        if let Some(program) = &listed.combination {
+        if let Some(program) = &listed.binding.combination {
             let mut claims: Vec<ClaimKey> = listed.read.legs.iter().map(|(leg, _)| leg.clone()).collect();
             claims.push(claim.clone());
             let distinct: BTreeSet<&ClaimKey> = claims.iter().collect();
@@ -3513,7 +3596,7 @@ impl SystemOne {
             Option<String>,
             Option<WallAuthority>,
             bool,
-        ) = match (&listed.declared, uncontradicted) {
+        ) = match (&listed.binding.declared, uncontradicted) {
             (Some((program, authority)), true) => {
                 (vec![program.clone()], None, Some(authority.clone()), false)
             }
@@ -3757,14 +3840,14 @@ impl SystemOne {
         c.determinations = self.untried.len();
         for l in self.listings.values() {
             let k = self.constructions.get(&l.construction);
-            if l.declared.is_some() && k.is_some_and(|k| k.contradicted.is_empty()) {
+            if l.binding.declared.is_some() && k.is_some_and(|k| k.contradicted.is_empty()) {
                 c.declared_readings += 1;
             }
-            c.governing_pages += l.governing.len();
+            c.governing_pages += l.binding.governing.len();
             if !l.read.legs.is_empty() {
                 c.combinations += 1;
             }
-            if l.combination.is_some() {
+            if l.binding.combination.is_some() {
                 c.combination_factors += 1;
             }
         }
