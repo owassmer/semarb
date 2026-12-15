@@ -300,7 +300,7 @@ def test_tape_switch_retires_timer_and_its_running_job_before_changing_environme
 def test_catalog_follows_capture_and_retires_only_removed_timer_jobs(tmp_path):
     systemd = ROOT / "deploy/systemd"
     catalog = (systemd / "semarb-catalog.service").read_text()
-    assert "--ring ${SEMARB_RING} --capture /opt/semarb/current/capture" in catalog
+    assert "--ring ${SEMARB_RING}" in catalog and "--capture" not in catalog
     assert "--carry-every" not in catalog
     current = tmp_path / "old"
     prior = current / "systemd"

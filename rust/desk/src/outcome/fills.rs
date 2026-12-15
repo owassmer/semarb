@@ -382,20 +382,26 @@ impl Fills {
                 cohort.local.entry(offered.clone()).or_default().observe(&side.quantity, filled);
             }
         }
-        let mut output = FillLaws::default();
-        let mut prior = std::mem::take(&mut index.segments);
+        let mut output = FillLaws::start(index);
+        // Toggle the visit mark once per complete pass. Unchanged segments
+        // stay in place, and only departures require a retirement sweep.
+        index.seen = !index.seen;
+        let mut unvisited = index.segments.len();
         let mut totals = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for menu in &scoped.menus {
             if menu.alternatives.len() <= 1 {
                 continue;
             }
-            let inputs = segments::Inputs::of(menu, &self.flow, view, books, &priced);
+            let inputs = segments::Inputs::of(menu, &self.flow, view, books, &priced, &index.segments);
             if let Some(key) = &inputs {
-                if let Some(reused) = prior.remove(&key.name) {
+                if let Some(reused) = index.segments.get_mut(&key.name) {
+                    if reused.seen != index.seen {
+                        reused.seen = index.seen;
+                        unvisited -= 1;
+                    }
                     if reused.matches(menu, key) {
                         output.push(&reused.segment, &mut totals);
-                        index.segments.insert(key.name.clone(), reused);
                         continue;
                     }
                 }
@@ -527,9 +533,13 @@ impl Fills {
             let segment = std::sync::Arc::new(segments::Segment { laws: super::joint::FillBlock::new(laws), refusals });
             output.push(&segment, &mut totals);
             if let Some(inputs) = inputs {
-                index.segments.insert(inputs.name.clone(), inputs.bind(menu, segment));
+                index.segments.insert(inputs.name.clone(), inputs.bind(menu, segment, index.seen));
             }
         }
+        if unvisited != 0 {
+            index.segments.retain(|_, cached| cached.seen == index.seen);
+        }
+        output.publish(index);
         index.bands = bands;
         Ok((output, totals))
     }
@@ -607,16 +617,18 @@ impl Context {
 /// each affected sum in original Kind order to preserve numerical identity.
 #[derive(Default)]
 pub struct FillIndex {
+    seen: bool,
+    directory: std::sync::Arc<segments::Directory>,
     segments: BTreeMap<(String, Key), segments::Cached>,
     bands: BTreeMap<BandInputs, (Q, Q, Q)>,
-    counts: BTreeMap<Kind, Count>,
+    counts: std::sync::Arc<BTreeMap<Kind, Count>>,
     contexts: BTreeMap<Context, DepthEvidence>,
     peers: BTreeMap<(String, bool), Trials>,
 }
 
 impl FillIndex {
-    fn update(&mut self, counts: &BTreeMap<Kind, Count>) -> Result<(), String> {
-        if &self.counts == counts {
+    fn update(&mut self, counts: &std::sync::Arc<BTreeMap<Kind, Count>>) -> Result<(), String> {
+        if std::sync::Arc::ptr_eq(&self.counts, counts) {
             return Ok(());
         }
         let mut contexts = BTreeSet::new();
@@ -631,7 +643,7 @@ impl FillIndex {
         }
         let mut revised = BTreeMap::<Context, DepthEvidence>::new();
         let mut totals = BTreeMap::<_, Trials>::new();
-        for (kind, count) in counts {
+        for (kind, count) in counts.iter() {
             let cohort = (kind.origin.clone(), kind.buy);
             if kind.immediate && peers.contains(&cohort) {
                 totals.entry(cohort).or_default().include(Trials::counts(count.labels, count.whole));
@@ -703,6 +715,16 @@ mod tests {
         assert!(cold.problem.domain == warm.problem.domain);
         let (withdrawn, _) = price(false);
         assert!(withdrawn.law_count() < second.law_count());
+        assert_eq!(cache.segments.len(), 1);
+        let mut empty = scoped;
+        let menus = std::mem::take(&mut empty.menus);
+        let (retired, _) = fills.price_orders(&view, &empty, &books, &mut cache, |_| true).unwrap();
+        assert_eq!(retired.law_count(), 0);
+        assert!(cache.segments.is_empty());
+        empty.menus = menus;
+        let (restored, _) = fills.price_orders(&view, &empty, &books, &mut cache, |_| true).unwrap();
+        assert_eq!(restored.law_count(), first.law_count());
+        assert!(!std::ptr::eq(first.iter().next().unwrap(), restored.iter().next().unwrap()));
     }
 
     #[test]

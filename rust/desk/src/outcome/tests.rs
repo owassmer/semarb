@@ -252,6 +252,14 @@ fn a_claim_pays_its_award_at_settlement_and_closing_it_returns_its_collateral() 
     let close_no = short.close_leg(&quantity, &ask, LimitMode::IOC).unwrap();
     let sale = close.clone().in_account("owner");
     let sale_read = credal::OrderRef::of(&sale);
+    let doubled = sale.with_quantity(quantity.add(&quantity)).unwrap();
+    let larger = credal::OrderRef::of(&doubled);
+    for reads in [[sale_read.clone(), larger.clone()], [larger, sale_read.clone()]] {
+        let covers = credal::OrderRef::coverage(&reads);
+        for leg in [&sale, &doubled, &short, &close, &sale.with_quantity(doubled.quantity.add(&quantity)).unwrap()] {
+            assert_eq!(covers(leg), reads.iter().any(|read| read.covers(leg)));
+        }
+    }
     assert!(sale_read.covers(&sale));
     assert!(!sale_read.covers(&short.clone().in_account("owner")));
     assert!(!sale_read.covers(&close.clone().in_account("other")));
@@ -436,6 +444,19 @@ pub(super) mod decision {
         CredalSet::from_reads(&[read], 1).unwrap()
     }
 
+    #[test]
+    fn passive_quote_coordinates_follow_the_admitted_batch() {
+        let (scoped, _, _) = one_quote(10);
+        let batch = &scoped.menus[0].alternatives;
+        assert_eq!(batch.passive_quotes(), &[1]);
+        let mut changed = batch.clone();
+        changed.insert(1, one_take(10).0.menus[0].alternatives[1].clone());
+        assert_eq!(changed.passive_quotes(), &[2]);
+        changed.pop();
+        assert!(changed.passive_quotes().is_empty());
+        assert_eq!(batch.passive_quotes(), &[1]);
+    }
+
     /// The market's menu with one more act: resting a bid of `lots` least fills at its yes bid.
     fn one_quote(lots: u64) -> (Scoped, BankrollState, Leg) {
         let (mut scoped, bankroll, take) = one_take(lots);
@@ -598,6 +619,48 @@ pub(super) mod decision {
         assert!(bound.rates.is_empty());
         let row = bound.joint.pool_rows[0].unwrap();
         assert!(bound.decision.prices[row].is_positive());
+
+        use crate::outcome::{
+            joint::{LawBook, PricingCut, SearchBudget},
+            sleeve::SleeveLedger,
+        };
+        use proposer::factored::envelope::Goal;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let evidence = edge(&leg);
+        let laws = LawBook::new(&evidence.laws, &[]);
+        let cut = PricingCut::for_family(&scoped, &short, &laws, &[]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut reports = Vec::new();
+        let live = cut.price_reporting(
+            &laws, &BTreeMap::new(), Goal::CloseGap, &SleeveLedger::new(), None,
+            SearchBudget { interrupt: Some(stop.clone()), ..Default::default() },
+            |answer| {
+                assert!(!answer.decision.timed_out);
+                assert!(answer.decision.tier == Some(Tier::CredalGrowth));
+                reports.push((answer.searches, answer.decision.units.clone()));
+                stop.store(true, Ordering::Release);
+            },
+        ).unwrap();
+        assert!(reports == [(1, bound.decision.units.clone())]);
+        assert_eq!(live.decision.interrupted_after, Some(1));
+        assert!(live.decision.units == reports[0].1);
+        for count in [0, 1] {
+            let replay = cut.price_reporting(
+                &laws, &BTreeMap::new(), Goal::CloseGap, &SleeveLedger::new(), None,
+                SearchBudget { replay_after: Some(count), ..Default::default() },
+                |answer| assert_eq!(answer.searches, count),
+            ).unwrap();
+            assert_eq!(replay.searches, count);
+            assert_eq!(replay.decision.timed_out, count == 0);
+            if count == 0 {
+                assert!(replay.joint.columns.is_empty());
+            } else {
+                assert!(replay.decision.units == live.decision.units);
+                assert!(replay.rates == live.rates);
+                assert_eq!(replay.decision.interrupted_after, live.decision.interrupted_after);
+            }
+        }
     }
 
     #[test]
@@ -610,7 +673,7 @@ pub(super) mod decision {
             let (mut input, _, _) = one_take(10);
             let mut menu = input.menus.remove(0);
             menu.alternatives.truncate(1);
-            let key = &mut menu.domain.claims[0].listing;
+            let key = &mut Arc::make_mut(&mut menu.domain).claims[0].listing;
             key.1.push(suffix);
             keys.push(key.clone());
             scoped.menus.push(menu);
@@ -638,6 +701,11 @@ pub(super) mod decision {
         let (mut scoped, funds, _) = one_take(10);
         for size in [9, 8] {
             scoped.menus.extend(one_take(size).0.menus);
+        }
+        for menu in &mut scoped.menus {
+            let alt = &mut menu.alternatives[1];
+            let leg = alt.legs[0].clone().in_account(&funds.pools[0].account);
+            *alt = Alternative::orders(alt.kind, vec![leg], alt.lots.clone(), Vec::new()).unwrap();
         }
         let state = FundingState::default();
         let evidence = CredalSet { laws: Vec::new() };
@@ -692,13 +760,37 @@ pub(super) mod decision {
         let second = solve(&rates);
         assert!(first.tier == Some(Tier::CredalGrowth));
         assert!(Arc::ptr_eq(first.chosen.as_ref().unwrap(), second.chosen.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&first.units, &second.units));
+        assert!(Arc::ptr_eq(&first.prices, &second.prices));
         let original = price(&scoped, &bankroll, &rates);
         let scarce = BTreeMap::from([(bankroll.pools[0].key(), Q::one())]);
+        {
+            use crate::outcome::sleeve::Sleeve;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let calls = AtomicUsize::new(0);
+            let classify = |_: &crate::outcome::joint::Column| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Sleeve::CryptoUpstream
+            };
+            let cut = PricingCut::for_family(&scoped, &bankroll, &laws, &[])
+                .maintain(&state).with_classifier(&classify);
+            let active = cut.assemble_bounded(&laws, &rates, None).unwrap().unwrap();
+            let next = cut.assemble_bounded(&laws, &scarce, None).unwrap().unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), active.columns.len());
+            assert!(Arc::ptr_eq(&active.classifications(), &next.classifications()));
+            let revised = PricingCut::for_family(&scoped, &bankroll, &laws, &[])
+                .maintain(&state).with_classifier(&|_| Sleeve::ZStarLatent)
+                .assemble_bounded(&laws, &rates, None).unwrap().unwrap();
+            assert!(active.shares_exposure(&revised));
+            assert!(active.classifications()[0] == Sleeve::CryptoUpstream);
+            assert!(revised.classifications()[0] == Sleeve::ZStarLatent);
+        }
         let repriced = price(&scoped, &bankroll, &scarce);
         let displaced = solve(&scarce);
         assert!(displaced.tier.is_none());
         assert!(!Arc::ptr_eq(first.chosen.as_ref().unwrap(), displaced.chosen.as_ref().unwrap()));
         assert!(original.shares_exposure(&repriced));
+        assert!(Arc::ptr_eq(&original.hold, &repriced.hold));
         let cold = assemble(&scoped, &bankroll, &evidence, &scarce).unwrap();
         assert!(repriced.problem.domain == cold.problem.domain);
         assert!(repriced.problem.portfolio_a == cold.problem.portfolio_a);
@@ -1737,6 +1829,20 @@ pub(super) mod decision {
         let (mut credal, _) =
             CredalSet::from_system_one(&lowered, &super::super::credal::source_risk(2), &mut kinds)
                 .expect("extract two 15-leg combination laws");
+        use super::super::credal::SystemLaws;
+        let mut relation = Arc::new(lowered);
+        let mut retained = SystemLaws::default();
+        let first = retained.at(&relation, &mut kinds).unwrap().credal.clone();
+        let steady = retained.at(&relation, &mut kinds).unwrap();
+        assert!(Arc::ptr_eq(&first, &steady.credal));
+        assert_eq!(first.laws.len(), credal.laws.len());
+        kinds.insert("updated authority order".into(), 0);
+        let reordered = retained.at(&relation, &mut kinds).unwrap();
+        assert!(!Arc::ptr_eq(&first, &reordered.credal));
+        Arc::make_mut(&mut relation).factors.remove(0);
+        let revised = retained.at(&relation, &mut kinds).unwrap();
+        assert_eq!(revised.credal.laws.len(), 1);
+        assert_eq!(first.laws.len(), 2);
         assert_eq!(credal.laws.len(), 2);
         // Shared leg L0 has P(L0 = Yes) <= 0.10, forcing P(COMBO-A = Yes) <= 0.10 and P(COMBO-B = Yes) <= 0.10.
         let ten_pct = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(10).unwrap());
@@ -1771,11 +1877,37 @@ pub(super) mod decision {
         };
         let started = std::time::Instant::now();
         let joint = assemble(&scoped, &bankroll, &credal, &BTreeMap::new()).expect("assemble");
+        // Of the traded outputs and their inputs only the two outputs and
+        // the shared observed leg carry independent economic information.
+        assert_eq!(joint.problem.domain.scopes.len(), 3);
         let decision = decide(&joint).expect("decide overlapping combos");
         assert!(started.elapsed().as_millis() < 2_000, "took {:?}", started.elapsed());
         assert_eq!(decision.tier, Some(Tier::CredalGrowth));
         assert!(decision.units[0].is_positive(), "COMBO-A sell should act");
         assert!(decision.units[1].is_positive(), "COMBO-B sell should act");
+
+        // A two-of-three threshold has a free third input. The two
+        // observed legs remain priced, with an exact half on each bound.
+        let mut threshold = CredalSet { laws: vec![Law::Combination {
+            output: make_key("COMBO-A"),
+            legs: vec![(make_key("LEG-0"), true), (make_key("LEG-1"), false), (make_key("LEG-2"), true)],
+            allowed_misses: 1,
+        }] };
+        let observe = |name| Law::World {
+            at: vec![("kalshi".into(), make_key(name), Resolution::Determined(Q::one()))],
+            lower: Q::zero(),
+            upper: q(1, 2),
+        };
+        threshold.laws.extend([observe("LEG-0"), observe("LEG-1")]);
+        let partial = assemble(&scoped, &bankroll, &threshold, &BTreeMap::new()).unwrap();
+        assert_eq!(partial.problem.domain.scopes.len(), 4);
+        assert!(partial.problem.domain.bounds[2] == q(1, 2));
+        assert!(partial.problem.domain.bounds[3] == q(1, 2).neg());
+        threshold.laws.push(observe("LEG-2"));
+        let complete = assemble(&scoped, &bankroll, &threshold, &BTreeMap::new()).unwrap();
+        assert_eq!(complete.problem.domain.scopes.len(), 5);
+        assert!(complete.problem.domain.bounds[3] == Q::one());
+        assert!(complete.problem.domain.bounds[4].is_zero());
 
         // Adversarial: asserting P(COMBO-A = Yes) >= 0.25 while P(LEG-0 = Yes) <= 0.10 MUST be refused as infeasible.
         let mut incompatible = credal.clone();
@@ -1979,4 +2111,29 @@ fn the_actual_wallet_and_futures_pool_cannot_fund_the_same_trade_twice() {
         total.add(&cash.mul(&p.numeraire_rate))
     });
     assert!(state.total_liquid_numeraire().expect("net owned cash").to_q() == counted);
+}
+
+
+#[test]
+fn recorded_maker_survives_a_missing_taker_rule_without_zero_pricing() {
+    use exact::schema::{BookLevel, Side};
+    use view::TermRole;
+    let (_, _, venue, _, lot, ask, _) = eth_market();
+    let mut terms = venue.terms().clone();
+    let fills = [BookLevel { price: ask, qty: lot.to_q() }];
+    let maker = venue.execution(Side::Buy, TermRole::Maker, &fills, false).unwrap();
+    assert!(terms.require_fees(true, false).is_ok());
+    terms.taker_fee = Err("missing taker schedule");
+    assert!(terms.role_schedules(Some(TermRole::Taker)).is_empty());
+    assert!(terms.fee_schedules(false, true).is_ok());
+    for immediate in [true, false] {
+        assert_eq!(terms.require_fees(immediate, false), Err("missing taker schedule"));
+        assert!(terms.reachable_term_ids(immediate, false).is_err());
+    }
+    let restricted = Venue::Claim(terms);
+    assert!(restricted.execution(Side::Buy, TermRole::Maker, &fills, false).unwrap() == maker);
+    assert!(matches!(
+        restricted.execution(Side::Buy, TermRole::Taker, &fills, false),
+        Err(reason) if reason == "missing taker schedule"
+    ));
 }

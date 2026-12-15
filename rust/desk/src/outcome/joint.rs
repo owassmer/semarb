@@ -27,6 +27,8 @@
 //! over the incumbent under the same joint law.
 
 mod adverse;
+mod incidence;
+pub(super) use adverse::Screening;
 mod laws;
 pub use laws::LawBook;
 pub(super) use laws::FillBlock;
@@ -88,13 +90,14 @@ pub struct Column {
 
 /// A decision problem assembled from a cut's scopes, ready for the factored search.
 pub struct Joint {
+    classifications: Arc<[Sleeve]>,
     exposure: Arc<ExposureIndex>,
     depth: Arc<depth::Depth>,
     projected: Arc<adverse::Projection>,
     pub problem: FactoredProblem,
     pub columns: Arc<Vec<Column>>,
     /// Holding: every column's units when nothing new is done.
-    pub hold: Vec<Q>,
+    pub hold: Arc<Vec<Q>>,
     /// The bankroll, in the numeraire, that wealth is counted in units of.
     pub bankroll: PosQ,
     /// Exact power-of-two numeraire unit dividing every cash flow inside `problem.domain`.
@@ -115,12 +118,17 @@ pub struct Joint {
 }
 
 impl Joint {
+    /// Same retained coordinates for all prices and residual resizes of this cut.
+    pub fn classifications(&self) -> Arc<[Sleeve]> {
+        self.classifications.clone()
+    }
+
     pub fn projected_columns(&self) -> usize {
-        self.projected.values().map(|proof| proof.columns).sum()
+        self.projected.columns()
     }
 
     pub fn adverse_world(&self, listing: &Key) -> Option<usize> {
-        self.projected.get(listing).map(|proof| proof.world)
+        self.projected.world(listing)
     }
 
     /// Exact native-depth conflict check against the assembled cut's inventory.
@@ -176,7 +184,7 @@ pub struct Decision {
     /// `None` where holding is kept.
     pub tier: Option<Tier>,
     /// Units of every column the decision takes (holding's where it holds).
-    pub units: Vec<Q>,
+    pub units: Arc<Vec<Q>>,
     /// Native coordinates differing from holding, in replay order.
     pub changed: Vec<usize>,
     /// The worst cases of what is taken and of holding; `None` where the cut offers no act at
@@ -194,7 +202,7 @@ pub struct Decision {
     pub refusals: BTreeMap<String, u64>,
     /// The shadow price of every portfolio row at the searched portfolio: the growth one more
     /// unit of the row's bound would add. Empty where nothing was searched.
-    pub prices: Vec<Q>,
+    pub prices: Arc<Vec<Q>>,
     /// True when a hard wall-clock search budget expired and the decision held cleanly so the
     /// decider could re-decide on fresh evidence instead of one solve owning the process.
     pub timed_out: bool,
@@ -683,7 +691,6 @@ fn bind_account(bankroll: &BankrollState, leg: &mut Leg) -> Result<(), String> {
 /// ordinal of a world, which can change when factors join or split.
 #[derive(Default)]
 pub(super) struct CompiledOrder {
-    projection: OnceLock<Box<adverse::Cached>>,
     unit: OnceLock<(Q, Option<Q>)>,
     cash: OnceLock<BTreeMap<Resolution, Q>>,
 }
@@ -950,6 +957,24 @@ fn constrain_exits(
     Ok(())
 }
 
+/// An unused leg with both definite truth values can realize any hit
+/// probability. A possible void is different: it enters every upper row.
+fn free_binary_leg(menu: &Menu, claim: usize) -> bool {
+    if !menu.holdings.is_empty() || !menu.working.is_empty() || menu.alternatives.len() != 1 {
+        return false;
+    }
+    let mut yes = false;
+    let mut no = false;
+    for world in &menu.domain.worlds {
+        let Resolution::Determined(award) = &world.resolutions[claim] else {
+            return false;
+        };
+        yes |= award.is_positive();
+        no |= !award.is_positive();
+    }
+    yes && no
+}
+
 /// The credal terms one scope carries, in world-then-row order, and their right-hand sides.
 struct Credal {
     bounds: Vec<Q>,
@@ -965,15 +990,15 @@ impl Credal {
 
 /// Bind `Law::World`, `Law::Rows` (single- or multi-scope), and certified `Law::Combination`
 /// Fréchet constraints once across scopes without materializing Cartesian world tables.
-fn world_events(
+fn world_events<'a>(
     scoped: &Scoped,
     laws: Vec<&Law>,
-    funding: &Funding<'_>,
+    funding: &'a Funding,
     rows: &mut Credal,
     budget: &Budget<'_>,
-) -> Result<(Vec<JointAtom>, BTreeSet<usize>), BuildError> {
-    let by_listing = &funding.claims;
-    let mut needed = funding.active.clone();
+) -> Result<(Vec<JointAtom>, incidence::Scopes<'a>), BuildError> {
+    let by_listing = &funding.claims.positions;
+    let mut needed = incidence::Scopes::new(&funding.native, &funding.held);
     let mut atoms = Vec::new();
     for &law in &laws {
         budget.check()?;
@@ -1157,6 +1182,7 @@ fn world_events(
     // emitting rows so the declaration order cannot hide a nested dependency.
     let mut combinations = Vec::new();
     let mut readers = BTreeMap::<usize, Vec<usize>>::new();
+    let mut uses = BTreeMap::<usize, usize>::new();
     for law in laws {
         budget.check()?;
         let Law::Combination {
@@ -1189,7 +1215,21 @@ fn world_events(
         for &(scope, _) in out_locs {
             readers.entry(scope).or_default().push(combinations.len());
         }
+        for &((scope, _), _) in &leg_locs {
+            *uses.entry(scope).or_default() += 1;
+        }
         combinations.push((out_locs, n, allowed_misses, leg_locs));
+    }
+    // Project only private leaves. An output, a repeated leg or a scope
+    // with any other law, action or exposure must preserve its joint incidence.
+    for (outputs, _, _, legs) in &mut combinations {
+        budget.check()?;
+        if outputs.len() == 1 {
+            legs.retain(|&((s, i), _)| {
+                needed.contains(&s) || readers.contains_key(&s) || uses[&s] != 1
+                    || !free_binary_leg(&scoped.menus[s], i)
+            });
+        }
     }
     let mut pending: Vec<_> = readers.keys().copied().filter(|s| needed.contains(s)).collect();
     while let Some(scope) = pending.pop() {
@@ -1237,38 +1277,49 @@ fn world_events(
                 }
                 leg_sets.push((s_leg, hit, miss, undet));
             }
-            // Exact Fréchet lower bound (pointwise >= 1 in every admissible world,
-            // including partial voids/pending):
-            //   1[out=Yes|Void] + sum_i (1/(k+1) * 1[leg_i=miss] + 1[leg_i=undet]) >= 1
-            let miss_weight = Q::one().over(
-                Sign::Pos,
-                &PosQ::whole(PosMag::from_u64(*allowed_misses + 1).ok_or("positive")?),
-            );
-            let lower_row = rows.row(Q::one());
-            for &w in out_yes.iter().chain(&out_void) {
-                rows.terms.entry(s_out).or_default().push(FactoredTerm {
-                    row: lower_row,
-                    world: w,
-                    legs: Vec::new(),
-                    coefficient: Q::one(),
-                });
-            }
-            for (s_leg, _, miss, undet) in &leg_sets {
-                for &w in miss {
-                    rows.terms.entry(*s_leg).or_default().push(FactoredTerm {
-                        row: lower_row,
-                        world: w,
-                        legs: Vec::new(),
-                        coefficient: miss_weight.clone(),
-                    });
-                }
-                for &w in undet {
-                    rows.terms.entry(*s_leg).or_default().push(FactoredTerm {
+            // Eliminate the sum z of the f private miss probabilities.
+            // Write y,v for output yes and void, H,M,U for retained hit,
+            // miss and undetermined sums (H+M+U=n-f), k for allowed misses.
+            // For k>0 the original rows give 0 <= z <= f and
+            //   L=(k+1)(1-y-v-U)-M <= z <= H+f-(n-k)(y-U)=R.
+            // R-L=(n-k-1)(1-y)+k*y+(k+1)v+nU >= 0, so L<=f and R>=0
+            // suffice. Any such z extends the law by independent mixtures
+            // of the two definite leaf worlds, without changing wealth.
+            // For k=0 let every private leg hit exactly on output yes.
+            // This satisfies its own upper row and, for f>0, the lower
+            // row. The retained individual upper rows are unchanged.
+            let free = n - u64::try_from(leg_locs.len()).map_err(|_| "combination incidence")?;
+            if free <= *allowed_misses {
+                let miss_weight = Q::one().over(
+                    Sign::Pos,
+                    &PosQ::whole(PosMag::from_u64(*allowed_misses + 1).ok_or("positive")?),
+                );
+                let lower_row = rows.row(Q::one().sub(&miss_weight.mul(&Q::from_u64(free))));
+                for &w in out_yes.iter().chain(&out_void) {
+                    rows.terms.entry(s_out).or_default().push(FactoredTerm {
                         row: lower_row,
                         world: w,
                         legs: Vec::new(),
                         coefficient: Q::one(),
                     });
+                }
+                for (s_leg, _, miss, undet) in &leg_sets {
+                    for &w in miss {
+                        rows.terms.entry(*s_leg).or_default().push(FactoredTerm {
+                            row: lower_row,
+                            world: w,
+                            legs: Vec::new(),
+                            coefficient: miss_weight.clone(),
+                        });
+                    }
+                    for &w in undet {
+                        rows.terms.entry(*s_leg).or_default().push(FactoredTerm {
+                            row: lower_row,
+                            world: w,
+                            legs: Vec::new(),
+                            coefficient: Q::one(),
+                        });
+                    }
                 }
             }
             // Exact Fréchet upper bound(s) (pointwise >= 0 in every admissible world):
@@ -1304,13 +1355,13 @@ fn world_events(
                         }
                     }
                 }
-            } else {
-                // sum_i (1/(n-k) * 1[leg_i=hit] + 1[leg_i=undet]) - 1[out=Yes] >= 0
+            } else if free < n - *allowed_misses {
+                // The eliminated hits can contribute up to f/(n-k).
                 let hit_weight = Q::one().over(
                     Sign::Pos,
                     &PosQ::whole(PosMag::from_u64(n - *allowed_misses).ok_or("positive")?),
                 );
-                let upper_row = rows.row(Q::zero());
+                let upper_row = rows.row(hit_weight.mul(&Q::from_u64(free)).neg());
                 for &w in &out_yes {
                     rows.terms.entry(s_out).or_default().push(FactoredTerm {
                         row: upper_row,
@@ -1401,15 +1452,19 @@ impl Budget<'_> {
 pub struct PricingCut<'a> {
     scoped: &'a Scoped,
     bankroll: &'a BankrollState,
-    funding: std::sync::Mutex<Option<Arc<Funding<'a>>>>,
+    funding: std::sync::Mutex<Option<Arc<Funding>>>,
     family: Option<adverse::Family<'a>>,
     state: Option<&'a FundingState>,
+    classifier: Option<&'a (dyn Fn(&Column) -> Sleeve + Sync)>,
 }
 
 /// A completed matrix may outlive its evidence cut. No predictive law,
 /// rate, authorization or decision is inherited with it.
 #[derive(Default)]
-pub struct FundingState(std::sync::Mutex<Option<Arc<Geometry>>>);
+pub struct FundingState {
+    geometry: std::sync::Mutex<Option<Arc<Geometry>>>,
+    incidence: incidence::Cache,
+}
 
 /// The geometry owns this answer, so any native funding, depth or
 /// column edit invalidates it before a new problem can consult it.
@@ -1421,11 +1476,21 @@ struct Comparison {
     decision: Decision,
 }
 
+struct NativeSpan {
+    range: std::ops::Range<usize>,
+    orders: super::menu::BatchId,
+    fixed_accounts: bool,
+}
+
 struct Geometry {
-    comparison: std::sync::Mutex<Option<Comparison>>,
+    comparison: std::sync::Mutex<Option<Arc<Comparison>>>,
+    hold: Arc<Vec<Q>>,
     capital: BankrollState,
-    identities: Vec<std::sync::Weak<super::menu::Orders>>,
-    spans: BTreeMap<usize, std::ops::Range<usize>>,
+    native: Vec<usize>,
+    spans: BTreeMap<usize, NativeSpan>,
+    // Each span keeps its allocation alive through a Weak. Addresses are
+    // lookup keys only, never coordinates, ordering or replay evidence.
+    by_batch: BTreeMap<usize, usize>,
     exposure: Arc<ExposureIndex>,
     columns: Arc<Vec<Column>>,
     reserved: Arc<Vec<Debits>>,
@@ -1440,28 +1505,34 @@ impl Geometry {
     /// Only claim orders with a fixed account can skip debit binding.
     /// Delivery marks, missing columns and live working orders require a
     /// fresh binding. Structural screening is handled before this lookup.
-    fn binds(&self, scope: usize, menu: &Menu) -> bool {
-        let Some(span) = self.spans.get(&scope) else { return false };
-        menu.working.is_empty() && menu.alternatives.len() == span.len() + 1
-            && span.clone().zip(&menu.alternatives[1..]).all(|(index, order)| {
-                order.compiled().is_some() && self.identities[index].ptr_eq(&order.identity())
-            })
+    fn prior_scope(&self, scope: usize, menu: &Menu) -> Option<usize> {
+        if !menu.working.is_empty() || menu.alternatives.len() <= 1 {
+            return None;
+        }
+        let orders = menu.alternatives.identity();
+        let prior = match self.spans.get(&scope) {
+            Some(span) if span.orders.ptr_eq(&orders) => scope,
+            _ => *self.by_batch.get(&orders.as_ptr().addr())?,
+        };
+        let span = &self.spans[&prior];
+        (span.fixed_accounts && span.orders.ptr_eq(&orders)
+            && menu.alternatives.len() == span.range.len() + 1).then_some(prior)
     }
 
     fn current(&self, scoped: &Scoped, bankroll: &BankrollState, columns: &[Column]) -> bool {
         if self.columns.len() != columns.len() || !self.capital.same_funding(bankroll) {
             return false;
         }
-        for (index, (prior, current)) in self.columns.iter().zip(columns).enumerate() {
+        for (prior, current) in self.columns.iter().zip(columns) {
             if prior.source != current.source {
                 return false;
             }
-            let Source::Menu { scope, alternative } = current.source else {
-                // A working order is rebound to the latest venue terms.
+            if matches!(current.source, Source::Working { .. }) {
                 return false;
-            };
-            let order = &scoped.menus[scope].alternatives[alternative];
-            if !self.identities[index].ptr_eq(&order.identity()) {
+            }
+        }
+        for (&scope, span) in &self.spans {
+            if !span.orders.ptr_eq(&scoped.menus[scope].alternatives.identity()) {
                 return false;
             }
         }
@@ -1469,11 +1540,12 @@ impl Geometry {
     }
 }
 
-struct Funding<'a> {
+struct Funding {
+    classifications: Arc<[Sleeve]>,
     // One incidence index per immutable menu cut. Every scenario binds
     // through the same native coordinates, including duplicate listings.
-    claims: BTreeMap<&'a Key, Vec<(usize, usize)>>,
-    active: BTreeSet<usize>,
+    claims: Arc<incidence::Index>,
+    held: BTreeSet<usize>,
     geometry: Arc<Geometry>,
     projected: Arc<adverse::Projection>,
     total: PosQ,
@@ -1482,7 +1554,7 @@ struct Funding<'a> {
     refusals: BTreeMap<String, u64>,
 }
 
-impl std::ops::Deref for Funding<'_> {
+impl std::ops::Deref for Funding {
     type Target = Geometry;
     fn deref(&self) -> &Geometry {
         &self.geometry
@@ -1491,7 +1563,7 @@ impl std::ops::Deref for Funding<'_> {
 
 impl<'a> PricingCut<'a> {
     pub fn new(scoped: &'a Scoped, bankroll: &'a BankrollState) -> Self {
-        Self { scoped, bankroll, funding: Default::default(), family: None, state: None }
+        Self { scoped, bankroll, funding: Default::default(), family: None, state: None, classifier: None }
     }
 
     pub fn for_family(
@@ -1504,6 +1576,14 @@ impl<'a> PricingCut<'a> {
             family: Some(adverse::Family { active, branches }),
             ..Self::new(scoped, bankroll)
         }
+    }
+
+    /// Classification reads this cut's prediction and incentive evidence.
+    /// It expires with the cut even when the underlying funding matrix survives.
+    pub fn with_classifier(mut self, classify: &'a (dyn Fn(&Column) -> Sleeve + Sync)) -> Self {
+        self.classifier = Some(classify);
+        self.funding = Default::default();
+        self
     }
 
     pub fn maintain(mut self, state: &'a FundingState) -> Self {
@@ -1527,25 +1607,36 @@ impl<'a> PricingCut<'a> {
         }
     }
 
-    fn funding(&self, budget: &Budget<'_>) -> Result<Arc<Funding<'a>>, BuildError> {
+    fn funding(&self, budget: &Budget<'_>) -> Result<Arc<Funding>, BuildError> {
         let mut cache = self.funding.lock().map_err(|_| "funding construction failed")?;
         budget.check()?;
         if let Some(funding) = &*cache {
             return Ok(funding.clone());
         }
-        let funding = Arc::new(build_funding(self.scoped, self.bankroll, self.family.as_ref(), self.state, budget)?);
+        let funding = Arc::new(build_funding(self, budget)?);
         *cache = Some(funding.clone());
         Ok(funding)
     }
 }
 
-fn build_funding<'a>(
-    scoped: &'a Scoped,
-    bankroll: &BankrollState,
-    family: Option<&adverse::Family<'_>>,
-    state: Option<&FundingState>,
+fn classify_columns(
+    columns: &[Column],
+    classify: &dyn Fn(&Column) -> Sleeve,
     budget: &Budget<'_>,
-) -> Result<Funding<'a>, BuildError> {
+) -> Result<Arc<[Sleeve]>, BuildError> {
+    let mut result = Vec::with_capacity(columns.len());
+    for column in columns {
+        budget.check()?;
+        result.push(classify(column));
+    }
+    Ok(result.into())
+}
+
+fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, BuildError> {
+    let scoped = cut.scoped;
+    let bankroll = cut.bankroll;
+    let family = cut.family.as_ref();
+    let state = cut.state;
     let total = bankroll.total_liquid_numeraire()?;
     let scale = power_of_two_scale(&total)?;
     let mut refusals: BTreeMap<String, u64> = scoped.refusals.clone();
@@ -1556,52 +1647,43 @@ fn build_funding<'a>(
     // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on small cuts
     let parallel_threshold = 64usize;
     let pools = Arc::from(bankroll.pools.as_slice());
-    let mut active = BTreeSet::new();
-    let mut claims = BTreeMap::<&Key, Vec<(usize, usize)>>::new();
-    let mut restrictions = family.map(|f| f.index(budget)).transpose()?;
-    for (s, menu) in scoped.menus.iter().enumerate() {
-        budget.check()?;
-        if !menu.holdings.is_empty() {
-            active.insert(s);
-        }
-        for (i, claim) in menu.domain.claims.iter().enumerate() {
-            let locations = claims.entry(&claim.listing).or_default();
-            if locations.len() == 1 {
-                if let Some(rows) = &mut restrictions {
-                    rows.entry(&claim.listing).or_default().coupled = true;
-                }
-            }
-            locations.push((s, i));
-        }
-    }
+    let (claims, held) = match state {
+        Some(history) => history.incidence.bind(&scoped.menus, budget)?,
+        None => incidence::Cache::default().bind(&scoped.menus, budget)?,
+    };
+    let restrictions = family.map(|f| f.index(&claims.coupled, budget)).transpose()?;
     let previous = match state {
-        Some(cache) => cache.0.lock().map_err(|_| "funding history poisoned")?.clone(),
+        Some(cache) => cache.geometry.lock().map_err(|_| "funding history poisoned")?.clone(),
         None => None,
     };
     let compatible = previous.as_ref().filter(|prior| prior.capital.same_funding(bankroll));
-    type ScopeBuiltCols = Result<(Vec<(usize, Column, Debits)>, BTreeSet<usize>, BTreeMap<String, u64>, adverse::Projection, Option<Q>), BuildError>;
+    type ScopeBuiltCols = Result<(Vec<(usize, Column, Debits)>, Vec<(usize, usize)>, BTreeMap<String, u64>, adverse::Witnesses, Option<Q>), BuildError>;
     let build_scope_cols = |range: std::ops::Range<usize>| -> ScopeBuiltCols {
         let mut local_cols = Vec::new();
-        let mut retained = BTreeSet::new();
-        let mut projected = adverse::Projection::new();
+        let mut retained = Vec::new();
+        let mut projected = adverse::Witnesses::default();
         let mut tick: Option<Q> = None;
         let mut local_refusals: BTreeMap<String, u64> = BTreeMap::new();
         for s in range {
             budget.check()?;
             let menu = &scoped.menus[s];
-            if let Some((proof, precision)) = restrictions.as_ref()
-                .and_then(|rules| adverse::reuse(menu, rules, bankroll, &scale))
-            {
+            let required = restrictions.as_ref()
+                .and_then(|rules| adverse::requirements(menu, rules));
+            let screen = required.and_then(|row| adverse::reuse(menu, row, bankroll, &scale));
+            if let Some(adverse::ResultKind::Project(proof, precision)) = screen {
                 if let Some(value) = precision {
                     tick = Some(match tick { Some(old) => old.min(&value), None => value });
                 }
-                projected.insert(menu.domain.claims[0].listing.clone(), proof);
+                projected.push(s, proof);
                 continue;
             }
-            if compatible.is_some_and(|prior| prior.binds(s, menu))
-                && restrictions.as_ref().is_none_or(|rules| adverse::requirements(menu, rules).is_none())
+            // A completed negative witness search keeps every native column.
+            // Reuse its debits only under the original full funding geometry.
+            if let Some(old) = compatible
+                .filter(|_| screen.is_some() || required.is_none())
+                .and_then(|prior| prior.prior_scope(s, menu))
             {
-                retained.insert(s);
+                retained.push((s, old));
                 continue;
             }
             let start = local_cols.len();
@@ -1632,18 +1714,22 @@ fn build_funding<'a>(
                     }
                 }
             }
-            if let Some(rules) = &restrictions {
+            if let Some(row) = required {
                 let added = &local_cols[start..];
-                if let Some(proof) = adverse::witness(menu, added, bankroll, rules, budget)? {
+                if let Some(proof) = adverse::witness(menu, added, bankroll, row, budget)? {
                     let precision = added.iter()
                         .filter_map(|(_, column, _)| tick_value(bankroll, &scale, &column.unit[0]))
                         .reduce(|a, b| a.min(&b));
-                    adverse::remember(menu, rules, &pools, &bankroll.numeraire, &scale, &proof, &precision);
+                    adverse::remember(menu, row, &pools, &bankroll.numeraire, &scale,
+                        adverse::ResultKind::Project(proof.clone(), precision.clone()));
                     if let Some(value) = precision {
                         tick = Some(match tick { Some(old) => old.min(&value), None => value });
                     }
-                    projected.insert(menu.domain.claims[0].listing.clone(), proof);
+                    projected.push(s, proof);
                     local_cols.truncate(start);
+                } else if !added.is_empty() && added.len() + 1 == menu.alternatives.len() {
+                    adverse::remember(menu, row, &pools, &bankroll.numeraire, &scale,
+                        adverse::ResultKind::Retain);
                 }
             }
             for working in &menu.working {
@@ -1669,8 +1755,8 @@ fn build_funding<'a>(
         Ok((local_cols, retained, local_refusals, projected, tick))
     };
     let mut fresh = Vec::new();
-    let mut retained = BTreeSet::new();
-    let mut projected = adverse::Projection::new();
+    let mut retained = Vec::new();
+    let mut projected = adverse::Witnesses::default();
     let mut precision: Option<Q> = None;
     let chunks = if threads > 1 && scoped.menus.len() >= parallel_threshold {
         let chunk_size = scoped.menus.len().div_ceil(threads);
@@ -1694,7 +1780,7 @@ fn build_funding<'a>(
     };
     for chunk in chunks {
         let (local_cols, unchanged, local_refusals, proofs, tick) = chunk?;
-        projected.extend(proofs);
+        projected.append(proofs);
         if let Some(value) = tick {
             precision = Some(match precision { Some(old) => old.min(&value), None => value });
         }
@@ -1711,18 +1797,20 @@ fn build_funding<'a>(
     // If all spans survived, reuse them in place. Otherwise weave only
     // retained spans and fresh native columns in canonical scope order.
     let unchanged = compatible.filter(|prior| fresh.is_empty()
-        && retained.len() == prior.spans.len() && prior.depth.current(scoped));
+        && retained.len() == prior.spans.len()
+        && retained.iter().all(|(scope, old)| scope == old)
+        && prior.depth.current(scoped));
     let geometry = if let Some(prior) = unchanged {
         prior.clone()
     } else {
-        let retained_count = retained.iter().map(|scope| {
-            compatible.expect("retained span has funding").spans[scope].len()
+        let retained_count = retained.iter().map(|(_, scope)| {
+            compatible.expect("retained span has funding").spans[scope].range.len()
         }).sum::<usize>();
         let count = retained_count + fresh.iter().map(Vec::len).sum::<usize>();
         let mut columns = Vec::with_capacity(count);
         let mut reserved = Vec::with_capacity(count);
         let mut fresh = fresh.into_iter().flatten().peekable();
-        for s in retained {
+        for (s, old) in retained {
             budget.check()?;
             while fresh.peek().is_some_and(|(scope, _, _)| *scope < s) {
                 budget.check()?;
@@ -1731,9 +1819,16 @@ fn build_funding<'a>(
                 reserved.push(debit);
             }
             let prior = compatible.expect("retained span has funding");
-            let span = prior.spans[&s].clone();
-            columns.extend_from_slice(&prior.columns[span.clone()]);
-            reserved.extend_from_slice(&prior.reserved[span]);
+            for index in prior.spans[&old].range.clone() {
+                budget.check()?;
+                let mut column = prior.columns[index].clone();
+                let Source::Menu { scope, .. } = &mut column.source else {
+                    return Err("working order in retained native batch".into());
+                };
+                *scope = s;
+                columns.push(column);
+                reserved.push(prior.reserved[index].clone());
+            }
         }
         for (_, column, debit) in fresh {
             budget.check()?;
@@ -1745,13 +1840,12 @@ fn build_funding<'a>(
             _ => {
                 let geometry = Arc::new(compile_geometry(scoped, bankroll, columns, reserved, &scale, budget)?);
                 if let Some(cache) = state {
-                    *cache.0.lock().map_err(|_| "funding history poisoned")? = Some(geometry.clone());
+                    *cache.geometry.lock().map_err(|_| "funding history poisoned")? = Some(geometry.clone());
                 }
                 geometry
             }
         }
     };
-    active.extend(geometry.spans.keys().copied());
     if let Some(value) = &geometry.tick {
         precision = Some(match precision { Some(old) => old.min(value), None => value.clone() });
     }
@@ -1759,11 +1853,16 @@ fn build_funding<'a>(
         Some(value) => value,
         None => Q::one(),
     };
+    let classifications = match cut.classifier {
+        Some(classify) => classify_columns(&geometry.columns, classify, budget)?,
+        None => Arc::default(),
+    };
     Ok(Funding {
+        classifications,
+        projected: Arc::new(projected.bind(&claims)),
         claims,
-        active,
+        held,
         geometry,
-        projected: Arc::new(projected),
         total,
         scale,
         precision,
@@ -1943,17 +2042,24 @@ fn compile_geometry(
     }
     let mut tick: Option<Q> = None;
     let mut spans = BTreeMap::new();
-    let mut identities = Vec::with_capacity(columns.len());
+    let mut hold = Vec::with_capacity(columns.len());
     for (index, column) in columns.iter().enumerate() {
+        hold.push(column.hold.clone());
         let scope = match column.source {
             Source::Menu { scope, .. } | Source::Working { scope, .. } => scope,
         };
-        spans.entry(scope).or_insert(index..index).end = index + 1;
-        budget.check()?;
-        identities.push(match column.source {
-            Source::Menu { scope, alternative } => scoped.menus[scope].alternatives[alternative].identity(),
-            Source::Working { .. } => std::sync::Weak::new(),
+        let alternatives = &scoped.menus[scope].alternatives;
+        let span = spans.entry(scope).or_insert_with(|| NativeSpan {
+            range: index..index,
+            orders: alternatives.identity(),
+            fixed_accounts: true,
         });
+        span.range.end = index + 1;
+        span.fixed_accounts &= match column.source {
+            Source::Menu { alternative, .. } => alternatives[alternative].compiled().is_some(),
+            Source::Working { .. } => false,
+        };
+        budget.check()?;
         for leg in &column.unit {
             if let Some(v) = tick_value(bankroll, scale, leg) {
                 tick = Some(match tick {
@@ -1991,8 +2097,10 @@ fn compile_geometry(
     );
     Ok(Geometry {
         comparison: Default::default(),
+        hold: Arc::new(hold),
         capital: bankroll.clone(),
-        identities,
+        native: spans.keys().copied().collect(),
+        by_batch: spans.iter().map(|(&scope, span)| (span.orders.as_ptr().addr(), scope)).collect(),
         spans,
         exposure: Arc::new(exposure),
         columns: Arc::new(columns),
@@ -2048,7 +2156,7 @@ fn assemble_until(
         terms: BTreeMap::new(),
     };
     let (mut atoms, needed) = world_events(scoped, settlement, &funding, &mut credal_rows, budget)?;
-    let kept: Vec<usize> = needed.into_iter().collect();
+    let kept = needed.ordered();
     struct LocalScopeBuilt {
         scope_idx: usize,
         scope: FactoredScope,
@@ -2075,7 +2183,7 @@ fn assemble_until(
         let mut orders: Vec<(usize, &Leg)> = Vec::new();
         let mut lot_sizes = Vec::new();
         let span = match funding.spans.get(&s) {
-            Some(range) => range.clone(),
+            Some(span) => span.range.clone(),
             None => 0..0, // settlement or held claim without native columns
         };
         let mut releases = Vec::with_capacity(span.len());
@@ -2351,7 +2459,7 @@ fn assemble_until(
             flat
         } else {
             let mut flat = Vec::with_capacity(kept.len());
-            for &s in &kept {
+            for &s in kept.iter() {
                 flat.push(build_one_scope(s)?);
             }
             flat
@@ -2399,8 +2507,8 @@ fn assemble_until(
         eprintln!("assemble: {native} cols, {} scopes, funding={:?} pricing={:?}",
                   scopes.len(), t_funded - t_start, t_funded.elapsed());
     }
-    let hold = columns.iter().map(|c| c.hold.clone()).collect();
     Ok(Joint {
+        classifications: funding.classifications.clone(),
         exposure: Arc::clone(&funding.exposure),
         depth: funding.depth.clone(),
         projected: funding.projected.clone(),
@@ -2416,7 +2524,7 @@ fn assemble_until(
             portfolio_b: funding.bounds.clone(),
         },
         columns: columns.clone(),
-        hold,
+        hold: funding.hold.clone(),
         bankroll: funding.total.clone(),
         wealth_scale: scale.clone(),
         precision: precision.clone(),
@@ -2563,13 +2671,22 @@ fn binding_rates(
     if upper.sub(gain).compare(&joint.precision) == Cmp::Greater {
         return Ok(out);
     }
-    let point = proposer::factored::hold_point(&joint.problem, &decision.units)
-        .map_err(|e| e.to_string())?;
+    // compile_geometry charges standing orders before creating each pool
+    // row. Only new positive quantities enter its left side. Cancellation
+    // cannot restore headroom. Read the exact same sparse rows as resize.
+    let mut added = BTreeMap::new();
+    for &column in &decision.changed {
+        let units = decision.units[column].sub(&joint.hold[column]);
+        if units.is_positive() {
+            added.insert(column, units);
+        }
+    }
+    let slack = joint.exposure.remaining(&added, &joint.problem.portfolio_b)?;
     for (k, pool) in bankroll.pools.iter().enumerate() {
         let Some(row) = joint.pool_rows[k] else {
             continue;
         };
-        if point[joint.columns.len() + row].is_positive() {
+        if !slack.get(&row).is_some_and(Q::is_zero) {
             continue;
         }
         let Some(price) = decision.prices.get(row).filter(|p| p.is_positive()) else {
@@ -2578,11 +2695,11 @@ fn binding_rates(
         let mut drawn = Q::zero();
         let mut drawn_seconds = Q::zero();
         let mut stated = true;
-        for (c, units) in decision.units.iter().enumerate() {
+        for (&c, units) in &added {
             let Some((_, debit)) = joint.reserved[c].iter().find(|(pool, _)| *pool == k) else {
                 continue;
             };
-            let taken = units.sub(&joint.hold[c]).mul(debit);
+            let taken = units.mul(debit);
             if !taken.is_positive() {
                 continue;
             }
@@ -2753,6 +2870,23 @@ impl PricingCut<'_> {
         sleeve_of: Option<&dyn Fn(&Column) -> Sleeve>,
         control: SearchBudget,
     ) -> Result<Priced, String> {
+        self.price_reporting(credal, base, goal, sleeves, sleeve_of, control, |_| {})
+    }
+
+    /// Report a completed comparison before continuing to reprice binding
+    /// capital. Stopping at this boundary returns that same funded portfolio
+    /// with its completed iteration count for replay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_reporting(
+        &self,
+        credal: &LawBook<'_>,
+        base: &BTreeMap<view::state::AccountKey, Q>,
+        goal: Goal,
+        sleeves: &SleeveLedger,
+        sleeve_of: Option<&dyn Fn(&Column) -> Sleeve>,
+        control: SearchBudget,
+        mut report: impl FnMut(&Priced),
+    ) -> Result<Priced, String> {
         let scoped = self.scoped;
         let bankroll = self.bankroll;
         let SearchBudget { duration: search_budget, interrupt, replay_after } = control;
@@ -2761,8 +2895,12 @@ impl PricingCut<'_> {
         let mut rates = base.clone();
         let mut searches = 0usize;
         let mut acted: Option<Priced> = None;
-        let mut taken: Vec<Vec<Q>> = Vec::new();
-        'pricing: loop {
+        let mut taken = Vec::new();
+        if self.classifier.is_some() && sleeve_of.is_some() {
+            return Err("pricing cut already binds its sleeve classifier".into());
+        }
+        let mut local_sleeves = None;
+        loop {
             let build = if replay_after == Some(searches) {
                 Err(BuildError::Interrupted)
             } else {
@@ -2773,16 +2911,17 @@ impl PricingCut<'_> {
                 Err(BuildError::Invalid(reason)) => return Err(reason),
                 Err(BuildError::Interrupted) => break,
             };
-            let mut col_sleeves = Vec::new();
-            if let Some(classify) = sleeve_of {
-                col_sleeves.reserve(joint.columns.len());
-                for column in joint.columns.iter() {
-                    if budget.check().is_err() {
-                        break 'pricing;
-                    }
-                    col_sleeves.push(classify(column));
-                }
+            if let Some(classify) = sleeve_of.filter(|_| searches == 0) {
+                local_sleeves = match classify_columns(&joint.columns, classify, &budget) {
+                    Ok(rows) => Some(rows),
+                    Err(BuildError::Interrupted) => break,
+                    Err(BuildError::Invalid(reason)) => return Err(reason),
+                };
             }
+            let col_sleeves = match &local_sleeves {
+                Some(rows) => rows.as_ref(),
+                None => joint.classifications.as_ref(),
+            };
             if budget.check().is_err() {
                 break;
             }
@@ -2791,7 +2930,7 @@ impl PricingCut<'_> {
             let reusable = searches == 0 && self.state.is_some() && !joint.columns.is_empty()
                 && self.family.as_ref().is_some_and(|family| std::ptr::eq(family.active, credal));
             let solve = || proposer::factored::with_interrupt(interrupt.clone(), || {
-                fast::decide_exact(&joint, sleeves, &col_sleeves, deadline, goal, None)
+                fast::decide_exact(&joint, sleeves, col_sleeves, deadline, goal, None)
             });
             let decision = if reusable {
                 let funding = match self.funding(&budget) {
@@ -2801,7 +2940,9 @@ impl PricingCut<'_> {
                 };
                 let eligible: Vec<_> = col_sleeves.iter().map(|&s| sleeves.is_active(s)).collect();
                 let slot = || funding.comparison.lock().map_err(|_| "comparison state poisoned");
-                let prior = slot()?.take();
+                // A competing or interrupted solve cannot withdraw a completed
+                // comparison. Replace it only after another solve finishes.
+                let prior = slot()?.clone();
                 let matched = prior.filter(|saved| {
                     saved.goal == goal && saved.precision == joint.precision
                         && saved.eligible == eligible && saved.domain == joint.problem.domain
@@ -2809,18 +2950,17 @@ impl PricingCut<'_> {
                 if let Some(saved) = matched {
                     let mut decision = saved.decision.clone();
                     decision.refusals.clone_from(&joint.refusals);
-                    *slot()? = Some(saved);
                     decision
                 } else {
                     let decision = solve()?;
                     if !decision.timed_out {
-                        *slot()? = Some(Comparison {
+                        *slot()? = Some(Arc::new(Comparison {
                             domain: joint.problem.domain.clone(),
                             precision: joint.precision.clone(),
                             eligible,
                             goal,
                             decision: decision.clone(),
-                        });
+                        }));
                     }
                     decision
                 }
@@ -2860,6 +3000,7 @@ impl PricingCut<'_> {
                 let slot = rates.entry(pool).or_insert_with(Q::zero);
                 *slot = slot.add(&more);
             }
+            report(&current);
             acted = Some(current);
         }
         if let Some(mut last) = acted {

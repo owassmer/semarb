@@ -21,6 +21,7 @@
 use super::{Leg, Resolution};
 use reading::semantic::egraph::{Allowed, LoweredJointRelation, WallAuthority};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
 use exact::{
     num::{Cmp, PosMag, Sign, Q},
     schema::Side,
@@ -160,6 +161,21 @@ impl OrderRef {
         }
     }
 
+    /// Existential coverage for attribution only. For identical order keys
+    /// the largest read covers the union of covered quantities. Each law
+    /// still contributes its own constraints at its own size.
+    pub fn coverage(orders: &[Self]) -> impl Fn(&Leg) -> bool + '_ {
+        let mut largest = BTreeMap::<_, &Q>::new();
+        for order in orders {
+            let size = largest.entry(order.key()).or_insert(&order.quantity);
+            if order.quantity.compare(size) == Cmp::Greater {
+                *size = &order.quantity;
+            }
+        }
+        move |leg| !largest.is_empty() && largest.get(&OrderKey::of(leg))
+            .is_some_and(|size| leg.quantity.compare(size) != Cmp::Greater)
+    }
+
     /// Whether `leg` is this order at no more than the quantity read.
     pub fn covers(&self, leg: &Leg) -> bool {
         self.key() == OrderKey::of(leg) && leg.quantity.compare(&self.quantity) != Cmp::Greater
@@ -238,6 +254,37 @@ pub struct JointRead {
 #[derive(Clone, Default)]
 pub struct CredalSet {
     pub laws: Vec<Law>,
+}
+
+/// A publication owns both the governing programs and their measured
+/// authority counts. Publication edits use Arc::make_mut, which detaches
+/// this weak handle even when the editor is the only remaining owner.
+#[derive(Default)]
+pub struct SystemLaws {
+    source: Weak<LoweredJointRelation>,
+    kinds: BTreeMap<String, u64>,
+    pub credal: Arc<CredalSet>,
+    pub refusals: BTreeMap<String, u64>,
+}
+
+impl SystemLaws {
+    pub fn at(
+        &mut self,
+        source: &Arc<LoweredJointRelation>,
+        kinds: &mut BTreeMap<String, u64>,
+    ) -> Result<&Self, String> {
+        let identity = Arc::downgrade(source);
+        if !self.source.ptr_eq(&identity) || self.kinds != *kinds {
+            let (credal, refusals) = CredalSet::from_system_one(source, &source_risk(2), kinds)?;
+            *self = Self {
+                source: identity,
+                kinds: kinds.clone(),
+                credal: Arc::new(credal),
+                refusals,
+            };
+        }
+        Ok(self)
+    }
 }
 
 impl CredalSet {

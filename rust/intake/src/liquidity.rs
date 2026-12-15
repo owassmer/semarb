@@ -165,9 +165,7 @@ fn bilateral(
         key.0 == origin && held.solicitation.as_ref() == Some(rfq_id)
     };
     if extra.iter().any(|(key, held)| claimed(key, held))
-        || view.liquidity_reservations().iter().any(|(key, held)| {
-            claimed(key, held) && !held.definitively_refused(view, key)
-        })
+        || view.solicitation_committed(origin, rfq_id)
     {
         return Err("rfq_already_committed".into());
     }

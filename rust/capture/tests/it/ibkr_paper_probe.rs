@@ -330,7 +330,7 @@ fn live_ibkr_paper_readonly_and_whatif_verification() {
                                 )
                                 .expect("resolve live IBKR terms");
                             let Opt::Some { value: model_fee } = exact::fees::fill_fee(
-                                &terms.taker_fee,
+                                terms.taker_fee.as_ref().expect("IBKR taker terms"),
                                 &parse_q("10"),
                                 &parse_q("0.50"),
                                 terms.full_payout.as_ref().expect("declared finite settlement"),

@@ -650,7 +650,7 @@ impl View {
             .insert(key.clone(), held.adopted_filled.clone());
         self.recoveries.submitted.insert(key.clone(), (cut, reserve.clone()));
         self.recoveries.held.insert(key.clone());
-        self.open_reserves.insert(key, reserve);
+        self.put_reserve(key, reserve);
     }
 
     pub fn check_own_fills(&self) -> Result<(), String> {
@@ -730,7 +730,8 @@ impl View {
             && !self.recoveries.active.contains_key(key)
         {
             self.recoveries.contradicted.insert(key.clone());
-            self.open_reserves.insert(key.clone(), r.clone());
+            let restored = r.clone();
+            self.put_reserve(key.clone(), restored);
         }
     }
     /// Only the decoded body of this exact WAL event can provide the limit.
@@ -752,6 +753,7 @@ impl View {
         {
             return Err("duplicate or unbound native order limit");
         }
+        self.funding_index.order_coverage_changed();
         self.recoveries.limits.insert(key, (qty, price));
         Ok(())
     }
@@ -1013,6 +1015,7 @@ impl View {
             self.apply_exercise(&native, cut);
             return Ok(());
         }
+        self.funding_index.order_coverage_changed();
         self.order_id_to_client.bind(native.clone(), key.2.clone());
         self.recoveries
             .entries
@@ -1093,6 +1096,7 @@ impl View {
             submitted.order_intent = Some(intent);
         }
         self.recoveries.limits.insert(key.clone(), (quantity.clone(), limit));
+        self.funding_index.order_coverage_changed();
         self.order_id_to_client.bind(native.clone(), key.2.clone());
         self.recoveries.entries.insert(native, (key.clone(), sources));
         self.refresh_recovery(&key.0, &key.1, cut);
@@ -1154,7 +1158,7 @@ impl View {
         }
         if let Some((_, reserve)) = self.recoveries.submitted.get(key) {
             self.released_zero_fill_reserves.remove(key);
-            self.open_reserves.insert(key.clone(), reserve.clone());
+            self.put_reserve(key.clone(), reserve.clone());
         }
     }
 
@@ -1640,8 +1644,12 @@ impl View {
                 }
             }
         }
-        for (key, reserve) in &mut self.open_reserves {
-            if key.0 != origin || key.1 != account || self.order_posting_closures.contains_key(key) {
+        let mut repriced = Vec::new();
+        let start = (origin.to_owned(), account.to_owned(), String::new());
+        for (key, reserve) in self.open_reserves.range(start..)
+            .take_while(|(key, _)| key.0 == origin && key.1 == account)
+        {
+            if self.order_posting_closures.contains_key(key) {
                 continue;
             }
             let due = match remaining.remove(key) {
@@ -1649,9 +1657,14 @@ impl View {
                 None => reserve.original_debit.clone(),
             };
             if reserve.worst_debit != due {
-                reserve.worst_debit = due;
-                self.recoveries.last_change = Some(cut);
+                let mut revised = reserve.clone();
+                revised.worst_debit = due;
+                repriced.push((key.clone(), revised));
             }
+        }
+        for (key, reserve) in repriced {
+            self.put_reserve(key, reserve);
+            self.recoveries.last_change = Some(cut);
         }
         if !new.is_empty() || !revoked.is_empty() {
             self.recoveries.last_change = Some(cut);
@@ -1667,20 +1680,22 @@ impl View {
                 self.recoveries.active.remove(&key);
                 // The original order was terminal. Reopening the claim is
                 // never a return to pre-send, even if the ACK was lost.
+                self.reserve_notices.changed(&key);
                 reserve.terminal_filled_cut = Some(r.at);
                 if let Some((_, submission)) = self.recoveries.submitted.get(&key) {
                     reserve.dispatch_status = submission.dispatch_status;
                 }
-                self.open_reserves.insert(key, reserve);
+                self.put_reserve(key, reserve);
             }
         }
         for r in new {
             for key in &r.clients {
-                self.open_reserves.remove(key);
+                self.remove_reserve(key);
                 self.committed_filled_loss.remove(key);
                 self.recoveries
                     .active
                     .insert(key.clone(), self.recoveries.history.len());
+                self.classify_reservation(key, Some((r.at, !r.cash.trades.is_empty())));
             }
             if let Some(changes) = self.recoveries.changed.get_mut() {
                 changes.insert((r.at, self.recoveries.history.len()));

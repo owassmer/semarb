@@ -15,6 +15,15 @@ enum Clock {
     Receipt(usize),
 }
 
+impl Clock {
+    fn selected(index: &BookIndex, key: &Name, slot: usize) -> Self {
+        match index.clocks.continuity(key) {
+            Some((stream, epoch)) => Self::Stream(key.0.clone(), stream, epoch),
+            None => Self::Receipt(slot),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Group {
     members: BTreeSet<usize>,
@@ -36,33 +45,35 @@ pub(super) struct Directory {
     deadlines: BTreeSet<(u64, Clock)>,
     lifecycle: BTreeSet<(u64, usize)>,
     scheduled: BTreeMap<usize, u64>,
-    by_key: BTreeMap<Key, BTreeSet<usize>>,
+    pub by_origin: BTreeMap<String, BTreeSet<usize>>,
     pub dirty: BTreeSet<usize>,
     admitted: BTreeMap<Name, Vec<Arc<LiveBook>>>,
     refusals: BTreeMap<Name, Refusals>,
     changed: BTreeSet<Name>,
+    refresh: BTreeSet<Name>,
+    ordered: Vec<Arc<LiveBook>>,
+    generation: Arc<()>,
     pub rebased: bool,
     totals: Refusals,
 }
 
 impl Directory {
-    pub fn invalidate(&mut self, key: &Key) {
-        if let Some(slots) = self.by_key.get(key) {
-            self.dirty.extend(slots);
-        }
-    }
-
     pub fn take_changes(&mut self) -> BTreeSet<Name> {
         std::mem::take(&mut self.changed)
     }
 
     pub fn active(&self, name: &Name) -> impl Iterator<Item = &Arc<LiveBook>> + Clone {
-        self.admitted.get(name).into_iter().flatten().filter(|m| m.immediate)
+        self.admitted
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|m| m.immediate)
     }
 
     fn remove(&mut self, name: &Name) {
         if self.admitted.remove(name).is_some() {
             self.changed.insert(name.clone());
+            self.refresh.insert(name.clone());
         }
         if let Some(refused) = self.refusals.remove(name) {
             for (reason, count) in refused {
@@ -85,30 +96,63 @@ impl Directory {
         }
         if !entry.books.is_empty() {
             self.changed.insert(name.clone());
+            self.refresh.insert(name.clone());
             self.admitted.insert(name, entry.books);
         }
     }
 
     pub fn clear_routes(&mut self, name: &Name) {
         if let Some(books) = self.admitted.get_mut(name) {
+            self.refresh.insert(name.clone());
             for book in books {
-                if book.buy_routes.get().is_some() || book.sell_routes.get().is_some() {
-                    let book = Arc::make_mut(book);
-                    book.buy_routes.take();
-                    book.sell_routes.take();
-                }
+                // An added route can make a previously refused column
+                // executable even when neither ladder was populated.
+                let book = Arc::make_mut(book);
+                book.plans.invalidate();
+                book.buy_routes.take();
+                book.sell_routes.take();
             }
         }
     }
 
-    pub fn materialize(&self) -> (Vec<Arc<LiveBook>>, Refusals) {
-        let books = self
-            .admitted
-            .values()
-            .flatten()
-            .cloned()
-            .collect();
-        (books, self.totals.clone())
+    pub fn materialize(&mut self) -> (Markets<'_>, Refusals) {
+        for name in std::mem::take(&mut self.refresh) {
+            let target = (&name.0, &name.1);
+            let first = self
+                .ordered
+                .partition_point(|m| (&m.origin, &m.key) < target);
+            let end = self
+                .ordered
+                .partition_point(|m| (&m.origin, &m.key) <= target);
+            let current: &[_] = match self.admitted.get(&name) {
+                Some(books) => books,
+                None => &[],
+            };
+            if end - first != current.len() {
+                // A membership edit shifts dense menu coordinates.
+                self.ordered = self.admitted.values().flatten().cloned().collect();
+                self.generation = Arc::default();
+                break;
+            }
+            for (old, new) in self.ordered[first..end].iter_mut().zip(current) {
+                if old.account != new.account
+                    || old.settlement.is_some() != new.settlement.is_some()
+                    || (!Arc::ptr_eq(&old.venue, &new.venue)
+                        && super::layout::delivery_assets(&old.venue)
+                            != super::layout::delivery_assets(&new.venue))
+                {
+                    self.generation = Arc::default();
+                }
+                *old = new.clone();
+            }
+        }
+        let markets = Markets {
+            public: self.ordered.len(),
+            rows: &mut self.ordered,
+            originals: BTreeMap::new(),
+            generation: Arc::downgrade(&self.generation),
+        };
+        (markets, self.totals.clone())
     }
 
     pub fn advance(
@@ -149,8 +193,25 @@ impl Directory {
             self.scheduled.remove(&slot);
             self.dirty.insert(slot);
         }
+        // A price publication on an existing connection can move the
+        // socket clock in either direction. Keep its membership and ledger
+        // deadline unless the selected source or a ledger dependency moved.
+        for &slot in pending {
+            if self.dirty.contains(&slot) {
+                continue;
+            }
+            let cell = &view.market.cells()[slot];
+            if cell.book.is_some() || cell.top.is_some() {
+                let key = name(slot);
+                let clock = Clock::selected(index, &key, slot);
+                if self.members.get(&slot) == Some(&clock) {
+                    changed.insert(clock);
+                    continue;
+                }
+            }
+            self.dirty.insert(slot);
+        }
         let mut dirty = std::mem::take(&mut self.dirty);
-        dirty.extend(pending);
         for &slot in &dirty {
             let key = name(slot);
             if let Some(time) = self.scheduled.remove(&slot) {
@@ -166,19 +227,16 @@ impl Directory {
             }
             if !index.books.contains_key(&key) {
                 self.remove(&key);
-                if let Some(slots) = self.by_key.get_mut(&key.1) {
+                if let Some(slots) = self.by_origin.get_mut(&key.0) {
                     slots.remove(&slot);
                     if slots.is_empty() {
-                        self.by_key.remove(&key.1);
+                        self.by_origin.remove(&key.0);
                     }
                 }
                 continue;
             }
-            self.by_key.entry(key.1.clone()).or_default().insert(slot);
-            let clock = match index.clocks.continuity(&key) {
-                Some((stream, epoch)) => Clock::Stream(key.0.clone(), stream, epoch),
-                None => Clock::Receipt(slot),
-            };
+            self.by_origin.entry(key.0.clone()).or_default().insert(slot);
+            let clock = Clock::selected(index, &key, slot);
             self.groups
                 .entry(clock.clone())
                 .or_default()
@@ -205,6 +263,8 @@ impl Directory {
                 }
             }
         }
+        // Every publication still rebinds economic depth and authority.
+        dirty.extend(pending);
         for clock in changed {
             let group = self.groups.get_mut(&clock).expect("known deadline");
             if let Some(next) = group.next.take() {
@@ -235,5 +295,45 @@ impl Directory {
             }
         }
         dirty
+    }
+}
+
+/// Only solicited public books are detached. Restore their public identities
+/// and retire bilateral-only rows even on refusal or early return.
+pub(super) struct Markets<'a> {
+    pub generation: std::sync::Weak<()>,
+    pub public: usize,
+    rows: &'a mut Vec<Arc<LiveBook>>,
+    originals: BTreeMap<usize, Arc<LiveBook>>,
+}
+
+impl std::ops::Deref for Markets<'_> {
+    type Target = [Arc<LiveBook>];
+    fn deref(&self) -> &Self::Target {
+        self.rows
+    }
+}
+
+impl Markets<'_> {
+    pub fn push(&mut self, book: Arc<LiveBook>) {
+        self.rows.push(book);
+    }
+
+    pub fn edit(&mut self, index: usize) -> &mut LiveBook {
+        if index < self.public {
+            self.originals
+                .entry(index)
+                .or_insert_with(|| self.rows[index].clone());
+        }
+        Arc::make_mut(&mut self.rows[index])
+    }
+}
+
+impl Drop for Markets<'_> {
+    fn drop(&mut self) {
+        self.rows.truncate(self.public);
+        for (index, original) in std::mem::take(&mut self.originals) {
+            self.rows[index] = original;
+        }
     }
 }

@@ -90,9 +90,10 @@ pub struct Bus {
 /// The ops store this capture keeps beside its tape ([`intake::ops`]).
 #[derive(Clone, Debug)]
 pub struct Ops {
-    /// The build whose store it is: the SHA-256 of capture's binary, as its `Began` records it.
-    /// A store's bytes are one build's form, and a restart folds as the build that stored it.
-    pub build: [u8; 32],
+    /// The store's name beside the tape: the SHA-256 of the forms of everything it holds
+    /// ([`intake::ops::identity`]). A release whose forms are the ones the store states restarts
+    /// from it, whichever binary wrote it; each run's `Began` says which binary folded that run.
+    pub forms: [u8; 32],
     /// A carried checkpoint is taken at the first receipt after this many since the last one,
     /// and at the run's `Stopped`, as whoever deploys capture states it. A restart after a crash
     /// decodes again at most this many receipts, and a full checkpoint is built at one of them.
@@ -623,8 +624,8 @@ fn restored(
 ) -> Result<(Publisher, Store, Option<Restart>), String> {
     let fresh = || plane.fresh(blobs.clone());
     let path = match plane {
-        Applier::Exact { .. } => ops::store_dir(dir, &ops.build),
-        Applier::Custody => ops::plane_dir(dir, &ops.build, codec::Plane::Custody),
+        Applier::Exact { .. } => ops::store_dir(dir, &ops.forms),
+        Applier::Custody => ops::plane_dir(dir, &ops.forms, codec::Plane::Custody),
     };
     println!(
         "capture: ops store {} in forms {}",
@@ -1647,7 +1648,12 @@ fn read_ahead(
                     } else {
                         passed = Some(env.seq.0 + 1);
                     }
-                } else {
+                } else if dry {
+                    // The archive has yet to write the next receipt. A turn that ended at its
+                    // bound of receipts, every one of them the market's alone, left the reader
+                    // with more to read, and reads on at once: a fold that waited here after
+                    // each such turn read a tape of market frames at the turn's bound a
+                    // millisecond and never came level with its sequencer.
                     thread::sleep(ARCHIVE_WAIT);
                 }
             }

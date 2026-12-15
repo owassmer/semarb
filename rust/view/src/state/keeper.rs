@@ -220,7 +220,7 @@ impl View {
     /// Publish only after the native events have been applied. No change to
     /// the meaning, sequence or coverage horizon of any of their values.
     pub fn record_keeper_delivery(&mut self, delivery: Delivery) {
-        self.funding_index.clear();
+        self.funding_index.account_changed(&delivery.origin, &delivery.account);
         let Delivery {
             origin,
             account,
@@ -374,7 +374,7 @@ impl View {
     /// This identifies the intended counterparty, not a balance or a grant.
     pub fn designate_account(&mut self, origin: &str, account: &str, seq: u64) {
         self.depth_events.account(seq, origin, account);
-        self.funding_index.clear();
+        self.funding_index.account_changed(origin, account);
         self.keeper_reports
             .designated
             .insert((origin.to_owned(), account.to_owned()), seq);

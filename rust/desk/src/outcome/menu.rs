@@ -33,11 +33,16 @@ use view::{
     scoped_key, Folded, Key, LifecycleKind, TermRole, View,
 };
 
+mod admission;
 mod books;
 mod directory;
 mod plan;
+mod scope;
+mod layout;
 pub use books::{BookChanges, BookIndex, MenuDelta, MenuState};
 
+// classified(wire_fact): replay version for the ordered alternative batch commitment
+pub const MENU_VERSION: u64 = 2;
 pub type MenuId = [u8; 32];
 pub type AlternativeId = [u8; 32];
 
@@ -216,10 +221,6 @@ impl Alternative {
         *self.0.id.get_or_init(|| self.compute_id())
     }
 
-    pub(super) fn identity(&self) -> std::sync::Weak<Orders> {
-        Arc::downgrade(&self.0)
-    }
-
     pub(super) fn compiled(&self) -> Option<&super::joint::CompiledOrder> {
         self.0.compiled.as_ref()
     }
@@ -256,6 +257,60 @@ impl Alternative {
     }
 }
 
+/// An immutable ordered batch carries a single identity through native
+/// planning, admission, fill pricing and projection. Any edit detaches
+/// weak references, even if the menu is the only remaining owner.
+#[derive(Clone)]
+pub struct Alternatives(Arc<Vec<Alternative>>, Arc<BatchMemo>);
+
+#[derive(Default)]
+struct BatchMemo {
+    screening: super::joint::Screening,
+    content: OnceLock<BatchContent>,
+    inputs: OnceLock<admission::InputGroups>,
+}
+
+struct BatchContent {
+    digest: [u8; 32],
+    passive: Vec<usize>,
+}
+
+pub(super) type BatchId = std::sync::Weak<Vec<Alternative>>;
+
+impl From<Vec<Alternative>> for Alternatives {
+    fn from(rows: Vec<Alternative>) -> Self {
+        Self(Arc::new(rows), Arc::default())
+    }
+}
+
+impl std::ops::Deref for Alternatives {
+    type Target = Vec<Alternative>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Alternatives {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if let Some(memo) = Arc::get_mut(&mut self.1) {
+            *memo = BatchMemo::default();
+        } else {
+            self.1 = Arc::default();
+        }
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl Alternatives {
+    pub(super) fn screening(&self) -> &super::joint::Screening {
+        &self.1.screening
+    }
+
+    pub(super) fn identity(&self) -> BatchId {
+        Arc::downgrade(&self.0)
+    }
+}
+
 /// Content-addressed menu of one scope's acts at a single decision cut, bound to the bus
 /// chain digest and the cut's deduplicated [`PortfolioInventory`].
 pub struct Menu {
@@ -264,11 +319,11 @@ pub struct Menu {
     pub at: Stamp,
     pub chain: [u8; 32],
     pub numeraire: Key,
-    pub domain: WorldDomain,
+    pub domain: Arc<WorldDomain>,
     pub inventory: Arc<PortfolioInventory>,
     pub reserved_uses: Arc<Vec<RouteUse>>,
     /// `alternatives[0]` is always [`Alternative::hold`].
-    pub alternatives: Vec<Alternative>,
+    pub alternatives: Alternatives,
     /// The bankroll's held claims in this scope (indices into its holdings), each in exactly
     /// one scope of the cut.
     pub holdings: Vec<usize>,
@@ -294,22 +349,45 @@ fn listing_active(view: &View, origin: &str, listing: &Agreement, now: &exact::i
     rec.effective_at.as_ref().is_some_and(|eff| eff.ticks_ns().compare(now.ticks_ns()) == Cmp::Greater)
 }
 
+impl Alternatives {
+    // This commitment survives only as long as the exact ordered batch.
+    // The cut and authority chain are always rebound by compute_menu_id.
+    fn content(&self) -> &BatchContent {
+        self.1.content.get_or_init(|| {
+            let mut h = Sha256::new();
+            h.update(b"semarb:ordered-alternatives:v1");
+            h.update(self.len().to_le_bytes());
+            let mut passive = Vec::new();
+            for (i, alternative) in self.iter().enumerate() {
+                h.update(alternative.id());
+                if alternative.kind == ActKind::PassiveQuote
+                    && matches!(alternative.legs.as_slice(), [leg] if !leg.mode.immediate())
+                {
+                    passive.push(i);
+                }
+            }
+            BatchContent { digest: h.finalize(), passive }
+        })
+    }
+
+    pub(super) fn passive_quotes(&self) -> &[usize] {
+        &self.content().passive
+    }
+}
+
 fn compute_menu_id(
     cut: u64,
     chain: &[u8; 32],
     numeraire: &Key,
-    alternatives: &[Alternative],
+    alternatives: &Alternatives,
 ) -> MenuId {
     let mut h = Sha256::new();
-    h.update(b"semarb:menu:v1");
+    h.update(b"semarb:menu:v2");
     h.update(cut.to_le_bytes());
     h.update(chain);
     field(&mut h, &numeraire.0);
     field(&mut h, &numeraire.1);
-    h.update(alternatives.len().to_le_bytes());
-    for alt in alternatives {
-        h.update(alt.id());
-    }
+    h.update(alternatives.content().digest);
     h.finalize()
 }
 
@@ -322,13 +400,14 @@ impl Menu {
         now: exact::instant::UtcInstant,
         chain: [u8; 32],
         numeraire: Key,
-        domain: WorldDomain,
+        domain: impl Into<Arc<WorldDomain>>,
         inventory: Arc<PortfolioInventory>,
         reserved_uses: Arc<Vec<RouteUse>>,
-        alternatives: Vec<Alternative>,
+        alternatives: impl Into<Alternatives>,
         holdings: Vec<usize>,
         working: Vec<Working>,
     ) -> Result<Self, String> {
+        let alternatives = alternatives.into();
         if alternatives.is_empty() || alternatives[0].kind != ActKind::Hold {
             return Err("menu must start with Alternative::hold() at index 0".into());
         }
@@ -340,7 +419,7 @@ impl Menu {
             now,
             chain,
             numeraire,
-            domain,
+            domain: domain.into(),
             inventory,
             reserved_uses,
             alternatives,
@@ -393,6 +472,7 @@ struct LiveBook {
     immediate: bool,
     resting: bool,
     plans: Arc<plan::Plans>,
+    compiled_scope: scope::Slot,
     buy_routes: OnceLock<RouteLadder>,
     sell_routes: OnceLock<RouteLadder>,
 }
@@ -563,11 +643,13 @@ fn live_books(
             admits_buy,
             admits_sell,
             plans,
+            compiled_scope: Default::default(),
             buy_routes: OnceLock::new(),
             sell_routes: OnceLock::new(),
         })
     };
-    Ok(binding.accounts.iter().map(for_account).collect())
+    let accounts = binding.accounts.as_ref().map_err(Clone::clone)?;
+    Ok(accounts.iter().map(for_account).collect())
 }
 
 /// One order bound to a live book: the leg, its least fill, and the displayed levels it takes.
@@ -669,9 +751,6 @@ fn bind_leg(
 
 /// A working order paired with its compiled settlement terms when it is a claim.
 type BoundWorking = (Working, Option<Arc<Settlement>>);
-/// One independent scope's inputs for parallel menu construction.
-type ScopeJob = (Vec<usize>, Vec<usize>, Vec<BoundWorking>);
-
 /// Disjoint sets over market indices.
 struct Components {
     parent: Vec<usize>,
@@ -728,7 +807,7 @@ fn fee_floor(m: &LiveBook, price: &Q) -> Result<Q, String> {
         exact::funding::AwardFunding::Complement { full } => full,
         exact::funding::AwardFunding::Premium { .. } => price.clone(),
     };
-    match exact::fees::fee_floor_per_unit(&terms.taker_fee, price, &full) {
+    match exact::fees::fee_floor_per_unit(terms.taker_fee.as_ref().map_err(|&reason| reason)?, price, &full) {
         Opt::Some { value } => Ok(value),
         Opt::None => Err("the taker schedule is malformed at the price".into()),
     }
@@ -889,14 +968,6 @@ fn surplus_basket(
     Alternative::orders(ActKind::CoupledBasket, legs, lots, uses).map(Some)
 }
 
-/// What a claim node of the cut is: a displayed book, a held claim with no book at the cut, or
-/// a working order with no book at the cut.
-enum Node {
-    Book(usize),
-    Held(usize),
-    Working(usize),
-}
-
 /// A working order of the bankroll as a leg under its listing's terms.
 fn working_leg(
     view: &View,
@@ -1003,57 +1074,42 @@ pub fn resolution_of(outcome: &NormativeOutcome) -> Option<Resolution> {
 /// System One's certified factors over a scope's claims, each restricted to the claims the scope
 /// holds: a factor's rows projected onto them (what they allow of those claims, whatever the
 /// claims the scope does not hold resolve to), and a combination kept where its legs and the
-/// combination are all held. Uses a pre-built `factors_by_claim` index so each scope visits only
-/// the factors touching its own claims in O(|scope|) rather than scanning all factors.
+/// combination are all held. Each claim visits its indexed factor positions.
 fn scope_factors(
     lowered: &LoweredJointRelation,
-    factors_by_claim: &BTreeMap<Key, Vec<usize>>,
+    factors_by_claim: &layout::Incidence,
     claims: &[ClaimEntry],
-    _refusals: &mut BTreeMap<String, u64>,
 ) -> Result<Vec<ScopeFactor>, String> {
-    let mut candidate_factors: BTreeSet<usize> = BTreeSet::new();
-    for c in claims {
-        if let Some(indices) = factors_by_claim.get(&c.listing) {
-            for &fi in indices {
-                candidate_factors.insert(fi);
+    // A combination spanning n singleton scopes used to search all n
+    // inputs in each scope. Join once per incident coordinate, retaining
+    // program order and the first local listing match at every position.
+    let mut local = BTreeMap::<usize, BTreeMap<usize, usize>>::new();
+    for (i, claim) in claims.iter().enumerate() {
+        if let Some(occurrences) = factors_by_claim.get(&claim.listing) {
+            for &(factor, position) in occurrences {
+                local.entry(factor).or_default().entry(position).or_insert(i);
             }
         }
     }
-    if candidate_factors.is_empty() {
-        return Ok(Vec::new());
-    }
-    let index = |claim: &ClaimKey| {
-        let key = claim_key(claim);
-        claims.iter().position(|c| c.listing == key)
-    };
-    let mut out = Vec::with_capacity(candidate_factors.len());
-    for fi in candidate_factors {
+    let mut out = Vec::new();
+    for (fi, held) in local {
         let factor = &lowered.factors[fi];
-        let held: Vec<(usize, usize)> = factor
-            .claims
-            .iter()
-            .enumerate()
-            .filter_map(|(k, c)| index(c).map(|i| (k, i)))
-            .collect();
-        if held.is_empty() {
-            continue;
-        }
         match &factor.allowed {
             Allowed::Rows(rows) => {
-                let mut projected: Vec<Vec<Option<Resolution>>> = Vec::new();
+                let mut distinct = BTreeMap::new();
                 for row in rows {
                     if row.len() != factor.claims.len() {
                         return Err("a System One factor's row does not state every claim".into());
                     }
-                    let p: Vec<Option<Resolution>> =
-                        held.iter().map(|&(k, _)| resolution_of(&row[k])).collect();
-                    if !projected.contains(&p) {
-                        projected.push(p);
-                    }
+                    let projected: Vec<_> = held.keys().map(|&k| resolution_of(&row[k])).collect();
+                    let next = distinct.len();
+                    distinct.entry(projected).or_insert(next);
                 }
+                let mut ordered: Vec<_> = distinct.into_iter().collect();
+                ordered.sort_unstable_by_key(|&(_, first)| first);
                 out.push(ScopeFactor::Rows {
-                    claims: held.iter().map(|&(_, i)| i).collect(),
-                    rows: projected,
+                    claims: held.into_values().collect(),
+                    rows: ordered.into_iter().map(|(row, _)| row).collect(),
                     observation: factor.observation.is_some(),
                 });
             }
@@ -1065,7 +1121,7 @@ fn scope_factors(
                     continue;
                 }
                 out.push(ScopeFactor::Function {
-                    claims: held.iter().map(|&(_, i)| i).collect(),
+                    claims: held.into_values().collect(),
                     program: program.graph().clone(),
                 });
             }
@@ -1078,6 +1134,8 @@ impl Scoped {
     /// Remove whole new actions when any required leg lacks authority.
     /// A stale book never removes its settlement worlds or existing exposure.
     /// Record each evidence slot once, only after an entire bundle passes.
+    /// Native freshness depends on listing, immediacy and maker side.
+    /// Price and size guards bind the selected orders after funding.
     pub fn require_inputs(
         &mut self,
         mut check: impl FnMut(&Leg) -> Result<usize, String>,
@@ -1087,7 +1145,7 @@ impl Scoped {
         let mut pending = Vec::new();
         for menu in &mut self.menus {
             let before = menu.alternatives.len();
-            menu.alternatives.retain(|alternative| {
+            menu.alternatives.admit(|alternative, count| {
                 pending.clear();
                 for (index, leg) in alternative.legs.iter().enumerate() {
                     match check(leg) {
@@ -1100,7 +1158,7 @@ impl Scoped {
                             }
                         }
                         Err(why) => {
-                            *self.refusals.entry(why).or_default() += 1;
+                            *self.refusals.entry(why).or_default() += count;
                             return false;
                         }
                     }
@@ -1135,8 +1193,8 @@ impl Scoped {
         reward_anchors: &Anchors,
         at: Stamp,
     ) -> Result<Self, String> {
-        Self::from_view_cached(
-            view, compiler, lowered, chain, bankroll, reward_anchors, at,
+        Self::construct(
+            view, compiler, lowered, None, chain, bankroll, reward_anchors, at,
             &mut MenuState::default(),
             &BookIndex::at(view),
         )
@@ -1146,7 +1204,23 @@ impl Scoped {
     pub fn from_view_cached(
         view: &Folded,
         compiler: &mut Compiler,
+        lowered: &Arc<LoweredJointRelation>,
+        chain: [u8; 32],
+        bankroll: &BankrollState,
+        reward_anchors: &Anchors,
+        at: Stamp,
+        state: &mut MenuState,
+        index: &BookIndex,
+    ) -> Result<Self, String> {
+        Self::construct(view, compiler, lowered, Some(lowered), chain, bankroll, reward_anchors, at, state, index)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn construct(
+        view: &Folded,
+        compiler: &mut Compiler,
         lowered: &LoweredJointRelation,
+        publication: Option<&Arc<LoweredJointRelation>>,
         chain: [u8; 32],
         bankroll: &BankrollState,
         reward_anchors: &Anchors,
@@ -1166,7 +1240,7 @@ impl Scoped {
         let acting: BTreeSet<&str> = bankroll.pools.iter().map(|p| p.origin.as_str()).collect();
         // A cell is unique by (origin, agreement). Preserve canonical ordering
         // and full-book precedence without decoding rejected or shadowed levels.
-        state.advance(view, bankroll, &now)?;
+        state.advance(view, bankroll, &now, index)?;
         let dirty = state.changed_books(view, index, at);
         let cells: Vec<_> = dirty.iter().filter_map(|&slot| {
             let cell = &view.market.cells()[slot];
@@ -1228,7 +1302,15 @@ impl Scoped {
                     };
                     for book in alternatives {
                         match book {
-                            Ok(m) => markets.push(Arc::new(m)),
+                            Ok(mut m) => {
+                                if m.immediate {
+                                    if let Err(reason) = m.venue.terms().require_fees(true, false) {
+                                        *refusals.entry(format!("book immediate: {reason}")).or_default() += 1;
+                                        m.immediate = false;
+                                    }
+                                }
+                                markets.push(Arc::new(m));
+                            }
                             Err(reason) => *refusals.entry(reason).or_default() += 1,
                         }
                     }
@@ -1307,7 +1389,7 @@ impl Scoped {
                     }
                 }
                 for &i in indices.iter() {
-                    let book = Arc::make_mut(&mut markets[i]);
+                    let book = markets.edit(i);
                     let settlement = book.settlement.as_ref().ok_or("missing combo settlement")?;
                     match super::rfq::bind(rfq, &book.account, &book.venue, settlement, form, plan.clone()) {
                         Ok(quote) => book.quotes.push(quote),
@@ -1321,23 +1403,7 @@ impl Scoped {
             }
         }
         lap("books", &mut timing);
-        // Claim nodes: books first, then held claims and working orders with no book.
-        let mut nodes: Vec<Node> = (0..markets.len()).map(Node::Book).collect();
-        let mut book_index: BTreeMap<view::state::AccountKey, usize> = BTreeMap::new();
-        for (i, m) in markets.iter().enumerate() {
-            book_index.insert((m.origin.clone(), m.account.clone(), m.key.clone()), i);
-        }
-        let mut holding_node = Vec::with_capacity(bankroll.holdings.len());
-        for (h, held) in bankroll.holdings.iter().enumerate() {
-            match book_index.get(&(held.origin.clone(), held.account.clone(), held.holding.listing.clone())) {
-                Some(&i) => holding_node.push(i),
-                None => {
-                    nodes.push(Node::Held(h));
-                    holding_node.push(nodes.len() - 1);
-                }
-            }
-        }
-        let mut working: Vec<(usize, Working, Option<Arc<Settlement>>)> = Vec::new();
+        let mut working = Vec::new();
         for (o, order) in bankroll.working_orders.iter().enumerate() {
             let (leg, settlement) = match working_leg(view, compiler, order, &now) {
                 Ok(bound) => bound,
@@ -1346,238 +1412,50 @@ impl Scoped {
                     continue;
                 }
             };
-            let node = match book_index.get(&(leg.origin.clone(), order.account.clone(), leg.listing.clone())) {
-                Some(&i) => i,
-                None => {
-                    nodes.push(Node::Working(o));
-                    nodes.len() - 1
-                }
-            };
-            working.push((node, Working { order: o, leg }, settlement));
+            working.push((Working { order: o, leg }, settlement));
         }
-
-        // What each node's coupling reads: whether it is a claim, and the assets a delivery
-        // exchanges.
-        let mut couple_settlement: Vec<Option<Arc<Settlement>>> = Vec::with_capacity(nodes.len());
-        let mut couple_assets: Vec<Vec<Key>> = Vec::with_capacity(nodes.len());
-        for node in &nodes {
-            match node {
-                Node::Book(i) => {
-                    let m = &markets[*i];
-                    couple_settlement.push(m.settlement.clone());
-                    couple_assets.push(match &*m.venue {
-                        Venue::Delivery(_, exch) => vec![scoped_key(exch.base.id()), scoped_key(exch.quote.id())]
-                            .into_iter()
-                            .filter(|a| *a != bankroll.numeraire)
-                            .collect(),
-                        Venue::Claim(_) => Vec::new(),
-                    });
-                }
-                Node::Held(h) => {
-                    let held = &bankroll.holdings[*h];
-                    couple_settlement.push(Some(held.settlement.clone()));
-                    couple_assets.push(Vec::new());
-                }
-                Node::Working(o) => {
-                    let (_, _, settlement) = working
-                        .iter()
-                        .find(|(_, w, _)| w.order == *o)
-                        .ok_or("a working node without its order")?;
-                    couple_settlement.push(settlement.clone());
-                    couple_assets.push(Vec::new());
-                }
-            }
-        }
-
-        // Join the nodes System One's factors couple, and the spot books sharing an asset.
-        let n = nodes.len();
-        let mut comps = Components::new(n);
-        let mut claim_nodes: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
-        for i in 0..n {
-            if couple_settlement[i].is_some() {
-                let key = match &nodes[i] {
-                    Node::Book(b) => markets[*b].key.clone(),
-                    Node::Held(h) => bankroll.holdings[*h].holding.listing.clone(),
-                    Node::Working(o) => scoped_key(bankroll.working_orders[*o].listing.id()),
-                };
-                let equivalent = claim_nodes.entry(key).or_default();
-                if let Some(&other) = equivalent.first() {
-                    comps.union(i, other);
-                }
-                equivalent.push(i);
-            }
-        }
-        // Only certified row-relations (`Allowed::Rows`) merge claims into a shared
-        // `WorldDomain`. Multi-leg combinations (`Allowed::Function`) and credal
-        // factors (`credal_factors`) stay factored across separate scopes and bind
-        // via linear Fréchet / `JointAtom` rows in `joint::assemble` (zero 3^N blowup).
-        for factor in &lowered.factors {
-            if !matches!(factor.allowed, Allowed::Rows(_)) {
-                continue;
-            }
-            let mut first: Option<usize> = None;
-            for claim in &factor.claims {
-                for &i in claim_nodes.get(&claim_key(claim)).into_iter().flatten() {
-                    match first {
-                        Some(j) => comps.union(i, j),
-                        None => first = Some(i),
-                    }
-                }
-            }
-        }
-        let mut by_asset: BTreeMap<Key, usize> = BTreeMap::new();
-        for (i, assets) in couple_assets.iter().enumerate() {
-            for asset in assets {
-                match by_asset.get(asset) {
-                    Some(&j) => comps.union(i, j),
-                    None => {
-                        by_asset.insert(asset.clone(), i);
-                    }
-                }
-            }
-        }
+        let layout = state.layout.bind(&markets, bankroll, &working, lowered, publication);
         lap("coupling", &mut timing);
-        let mut factors_by_claim: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
-        for (fi, factor) in lowered.factors.iter().enumerate() {
-            for claim in &factor.claims {
-                let list = factors_by_claim.entry(claim_key(claim)).or_default();
-                if list.last() != Some(&fi) {
-                    list.push(fi);
-                }
-            }
-        }
-        let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for i in 0..n {
-            let root = comps.find(i);
-            members.entry(root).or_default().push(i);
-        }
-        let mut holdings_by_root: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (h, &node) in holding_node.iter().enumerate() {
-            holdings_by_root.entry(comps.find(node)).or_default().push(h);
-        }
-        let mut working_by_root: BTreeMap<usize, Vec<BoundWorking>> = BTreeMap::new();
-        for (node, w, s) in working {
-            working_by_root
-                .entry(comps.find(node))
-                .or_default()
-                .push((w, s));
-        }
 
-        let scope_jobs: Vec<ScopeJob> = members
-                .into_iter()
-                .map(|(root, scope)| {
-                    let books: Vec<usize> = scope
-                        .iter()
-                        .filter_map(|&i| match nodes[i] {
-                            Node::Book(b) => Some(b),
-                            Node::Held(_) | Node::Working(_) => None,
-                        })
-                        .collect();
-                    let mut holdings = Vec::new();
-                    if let Some(v) = holdings_by_root.remove(&root) {
-                        holdings = v;
-                    }
-                    let mut scope_working = Vec::new();
-                    if let Some(v) = working_by_root.remove(&root) {
-                        scope_working = v;
-                    }
-                    (books, holdings, scope_working)
-                })
-                .collect();
-
-        // Build independent scopes in parallel when the universe has many scopes, merging menus
-        // and refusals back in exact deterministic scope order.
-        // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on tiny cuts
-        let parallel_threshold = 64usize;
-        let worlds = &state.worlds;
-        let funding = &state.funding;
-        let mut menus = Vec::with_capacity(scope_jobs.len());
-        if threads > 1 && scope_jobs.len() >= parallel_threshold {
-            let chunk_size = scope_jobs.len().div_ceil(threads);
-            let mut results: Vec<(Vec<Menu>, BTreeMap<String, u64>)> = std::thread::scope(|s| {
-                let mut handles = Vec::new();
-                for chunk in scope_jobs.chunks(chunk_size) {
-                    let view_ref = view;
-                    let lowered_ref = lowered;
-                    let factors_ref = &factors_by_claim;
-                    let markets_ref = &markets;
-                    let now_ref = &now;
-                    let at_ref = &at;
-                    let inventory_ref = &inventory;
-                    let reserved_ref = &reserved;
-                    handles.push(s.spawn(move || {
-                        let mut local_menus = Vec::with_capacity(chunk.len());
-                        let mut local_refusals: BTreeMap<String, u64> = BTreeMap::new();
-                        for (books, holdings, scope_working) in chunk {
-                            match Self::scope_menu(
-                                view_ref,
-                                bankroll,
-                                lowered_ref,
-                                factors_ref,
-                                markets_ref,
-                                books,
-                                holdings.clone(),
-                                scope_working.clone(),
-                                now_ref,
-                                cut,
-                                at_ref,
-                                chain,
-                                inventory_ref,
-                                reserved_ref,
-                                &mut local_refusals,
-                                reward_anchors,
-                                worlds,
-                                funding,
-                            ) {
-                                Ok(menu) => local_menus.push(menu),
-                                Err(reason) => {
-                                    *local_refusals
-                                        .entry(format!("scope: {reason}"))
-                                        .or_default() += 1
-                                }
-                            }
-                        }
-                        (local_menus, local_refusals)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("scope builder thread panicked"))
-                    .collect()
-            });
-            for (local_menus, local_refusals) in results.drain(..) {
-                menus.extend(local_menus);
-                for (reason, count) in local_refusals {
-                    *refusals.entry(reason).or_default() += count;
-                }
-            }
-        } else {
-            for (books, holdings, scope_working) in scope_jobs {
+        let build = |jobs: &[layout::Job]| {
+            let mut menus = Vec::with_capacity(jobs.len());
+            let mut refused = BTreeMap::new();
+            for job in jobs {
+                let orders = job.working.iter().map(|&i| working[i].clone()).collect();
                 match Self::scope_menu(
-                    view,
-                    bankroll,
-                    lowered,
-                    &factors_by_claim,
+                    view, bankroll, &layout::Projection { job, lowered, by_claim: &layout.factors },
                     &markets,
-                    &books,
-                    holdings,
-                    scope_working,
-                    &now,
-                    cut,
-                    &at,
-                    chain,
-                    &inventory,
-                    &reserved,
-                    &mut refusals,
-                    reward_anchors,
-                    worlds,
-                    funding,
+                    job.holdings.clone(), orders, &now, cut, &at, chain, &inventory,
+                    &reserved, &mut refused, reward_anchors, &state.worlds, &state.funding,
                 ) {
                     Ok(menu) => menus.push(menu),
-                    Err(reason) => *refusals.entry(format!("scope: {reason}")).or_default() += 1,
+                    Err(reason) => *refused.entry(format!("scope: {reason}")).or_default() += 1,
                 }
             }
+            (menus, refused)
+        };
+        // classified(measured_machine): avoid worker dispatch overhead on tiny cuts
+        let parallel_threshold = 64usize;
+        let mut menus = Vec::with_capacity(layout.jobs.len());
+        let mut merge = |(batch, counts): (Vec<Menu>, BTreeMap<String, u64>)| {
+            menus.extend(batch);
+            for (reason, count) in counts {
+                *refusals.entry(reason).or_default() += count;
+            }
+        };
+        if threads > 1 && layout.jobs.len() >= parallel_threshold {
+            let chunk_size = layout.jobs.len().div_ceil(threads);
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = layout.jobs.chunks(chunk_size)
+                    .map(|chunk| scope.spawn(|| build(chunk))).collect();
+                for worker in workers {
+                    merge(worker.join().expect("scope worker"));
+                }
+            });
+        } else {
+            merge(build(&layout.jobs));
         }
+        drop(markets);
         state.publish(&menus, at)?;
         state.worlds.retain_live()?;
         lap("scopes", &mut timing);
@@ -1655,10 +1533,8 @@ impl Scoped {
     fn scope_menu(
         view: &View,
         bankroll: &BankrollState,
-        lowered: &LoweredJointRelation,
-        factors_by_claim: &BTreeMap<Key, Vec<usize>>,
+        projection: &layout::Projection<'_>,
         markets: &[Arc<LiveBook>],
-        scope: &[usize],
         holdings: Vec<usize>,
         working: Vec<BoundWorking>,
         now: &exact::instant::UtcInstant,
@@ -1670,9 +1546,61 @@ impl Scoped {
         refusals: &mut BTreeMap<String, u64>,
         reward_anchors: &Anchors,
         worlds: &super::world::WorldCache,
-        funding: &Arc<[super::world::PoolAccount]>,
+        funding: &scope::Funding,
     ) -> Result<Menu, String> {
-        let books: Vec<&LiveBook> = scope.iter().map(|&i| markets[i].as_ref()).collect();
+        // Funding identity governs reuse. Bind current cut, route inventory
+        // and reservations on every hit.
+        let retained = scope::Inputs::new(
+            markets, &projection.job.books, bankroll, funding, reward_anchors,
+            holdings.is_empty() && working.is_empty(),
+        );
+        if let Some(inputs) = &retained {
+            if let Some(prior) = inputs.find(projection)? {
+                for (reason, n) in &prior.refusals {
+                    *refusals.entry(reason.clone()).or_default() += *n;
+                }
+                return Menu::build(
+                    cut, *at, now.clone(), chain, bankroll.numeraire.clone(),
+                    prior.domain.clone(), inventory.clone(), reserved.clone(),
+                    prior.alternatives.clone(), holdings, Vec::new(),
+                );
+            }
+        }
+        let mut local = BTreeMap::new();
+        let result = Self::compile_scope(
+            view, bankroll, projection, markets, holdings, working,
+            now, cut, at, chain, inventory, reserved, &mut local, reward_anchors, worlds, funding,
+        );
+        for (reason, count) in &local {
+            *refusals.entry(reason.clone()).or_default() += *count;
+        }
+        let (menu, factors) = result?;
+        if let Some(inputs) = retained {
+            inputs.publish(&menu, factors, local)?;
+        }
+        Ok(menu)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_scope(
+        view: &View,
+        bankroll: &BankrollState,
+        projection: &layout::Projection<'_>,
+        markets: &[Arc<LiveBook>],
+        holdings: Vec<usize>,
+        working: Vec<BoundWorking>,
+        now: &exact::instant::UtcInstant,
+        cut: u64,
+        at: &Stamp,
+        chain: [u8; 32],
+        inventory: &Arc<PortfolioInventory>,
+        reserved: &Arc<Vec<RouteUse>>,
+        refusals: &mut BTreeMap<String, u64>,
+        reward_anchors: &Anchors,
+        worlds: &super::world::WorldCache,
+        funding: &scope::Funding,
+    ) -> Result<(Menu, layout::Factors), String> {
+        let books: Vec<&LiveBook> = projection.job.books.iter().map(|&i| markets[i].as_ref()).collect();
         let mut claims: Vec<ClaimEntry> = Vec::new();
         let add = |claims: &mut Vec<ClaimEntry>, entry: ClaimEntry| {
             if !claims.iter().any(|c| c.origin == entry.origin && c.listing == entry.listing) {
@@ -1699,16 +1627,18 @@ impl Scoped {
                 add(&mut claims, claim_entry(view, &w.leg.origin, &w.leg.listing, venue, s));
             }
         }
-        let factors = scope_factors(lowered, factors_by_claim, &claims, refusals)?;
-        let mut alternatives = vec![Alternative::hold()];
+        let factors = projection.factors(&claims)?;
+        let mut alternatives = Alternatives::from(vec![Alternative::hold()]);
         for m in &books {
-            alternatives.extend_from_slice(&m.quotes);
+            if !m.quotes.is_empty() {
+                alternatives.extend_from_slice(&m.quotes);
+            }
             if !m.immediate && !m.resting {
                 continue;
             }
             let inputs = plan::Inputs {
                 book: m,
-                funding,
+                funding: &funding.pools,
                 exposed: !holdings.is_empty() || !working.is_empty(),
                 held: holdings.iter().map(|&i| &bankroll.holdings[i])
                     .filter(|h| h.origin == m.origin && h.account == m.account && h.holding.listing == m.key)
@@ -1874,6 +1804,10 @@ impl Scoped {
                 let Some(mode) = passive else {
                     continue;
                 };
+                if let Err(reason) = m.venue.terms().require_fees(false, mode.post_only) {
+                    refuse(format!("book resting: {reason}"));
+                    continue;
+                }
                 let (own, opp, round, inward) = if side == Side::Buy {
                     (&m.bids, &m.asks, Rounding::Down, m.tick.to_q())
                 } else {
@@ -1978,7 +1912,7 @@ impl Scoped {
                 }
             }
             if complete_routes {
-                inputs.remember(&alternatives[start..], reasons)?;
+                inputs.remember(&alternatives, start, reasons)?;
             }
         }
         // Conversion circuits across the scope's spot books.
@@ -1987,9 +1921,12 @@ impl Scoped {
             .copied()
             .filter(|m| m.immediate && matches!(&*m.venue, Venue::Delivery(..)))
             .collect();
-        alternatives.extend(circuits(&spot, bankroll, inventory, refusals));
+        let conversions = circuits(&spot, bankroll, inventory, refusals);
+        if !conversions.is_empty() {
+            alternatives.extend(conversions);
+        }
         let bounds = Self::asset_bounds(bankroll, &books, &claims, &working, &alternatives, reward_anchors);
-        let domain = worlds.compile(claims, &factors, &bounds)
+        let domain = worlds.compile(claims, factors.rows(), &bounds)
             .map_err(|e| format!("world domain: {e}"))?;
         // The scope's Tier-1 surplus, where its books admit one.
         let claim_books: Vec<&LiveBook> = books
@@ -2002,19 +1939,12 @@ impl Scoped {
             Ok(None) => {}
             Err(reason) => *refusals.entry(format!("surplus: {reason}")).or_default() += 1,
         }
-        Menu::build(
-            cut,
-            *at,
-            now.clone(),
-            chain,
-            bankroll.numeraire.clone(),
-            domain,
-            inventory.clone(),
-            reserved.clone(),
-            alternatives,
-            holdings,
+        let menu = Menu::build(
+            cut, *at, now.clone(), chain, bankroll.numeraire.clone(),
+            domain, inventory.clone(), reserved.clone(), alternatives, holdings,
             working.into_iter().map(|(w, _)| w).collect(),
-        )
+        )?;
+        Ok((menu, factors.clone()))
     }
 }
 
@@ -2211,6 +2141,32 @@ mod tests {
     use crate::outcome::world::PoolAccount;
 
     #[test]
+    fn recorded_menu_reuses_order_commitment_and_rebinds_each_evidence_cut() {
+        let (scoped, _, _) = crate::outcome::tests::decision::one_take(10);
+        let menu = &scoped.menus[0];
+        let batch = &menu.alternatives;
+        let mut shared = batch.clone();
+        let id = |rows: &Alternatives| compute_menu_id(menu.cut, &menu.chain, &menu.numeraire, rows);
+        assert_eq!(menu.id, id(&shared));
+        assert!(std::ptr::eq(batch.1.content.get().unwrap(), shared.1.content.get().unwrap()));
+        assert_ne!(id(batch), compute_menu_id(menu.cut + 1, &menu.chain, &menu.numeraire, batch));
+        assert_ne!(id(batch), compute_menu_id(menu.cut, &[1; 32], &menu.numeraire, batch));
+        let mut other = menu.numeraire.clone();
+        other.1.push(1);
+        assert_ne!(id(batch), compute_menu_id(menu.cut, &menu.chain, &other, batch));
+        shared[1].legs[0].quantity = shared[1].lots[0].to_q();
+        assert!(shared.1.content.get().is_none());
+        assert_ne!(id(batch), id(&shared));
+        assert_eq!(id(&shared), id(&Alternatives::from(shared.to_vec())));
+        let mut reversed = shared.clone();
+        reversed.swap(0, 1);
+        assert_ne!(id(&reversed), id(&shared));
+        shared.truncate(1);
+        assert_ne!(id(&shared), id(batch));
+        assert_eq!(menu.id, id(batch));
+    }
+
+    #[test]
     fn recorded_exchange_prefixes_match_native_depth_through_the_exhausted_touch() {
         let fold = crate::markout::tests::coinbase_book().0;
         let origin = "coinbase";
@@ -2252,8 +2208,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recorded_delivery_reach_stops_at_the_last_fundable_lot_on_each_side() {
+    fn recorded_delivery() -> (intake::Fold, LiveBook) {
         let (fold, _) = crate::markout::tests::coinbase_book();
         let origin = "coinbase";
         let agreement = fold.view().resolved_listing_by_code(origin, "BTC-USD").unwrap().agreement;
@@ -2279,9 +2234,181 @@ mod tests {
             immediate: true,
             resting: false,
             plans: Arc::default(),
+            compiled_scope: Default::default(),
             buy_routes: OnceLock::new(),
             sell_routes: OnceLock::new(),
         };
+        (fold, market)
+    }
+
+    #[test]
+    fn public_layout_survives_depth_and_bilateral_overlays_until_membership_changes() {
+        let (_, book) = recorded_delivery();
+        let name = (book.origin.clone(), book.key.clone());
+        let mut directory = directory::Directory::default();
+        let public = Arc::new(book);
+        directory.insert(name.clone(), directory::Entry {
+            books: vec![public.clone()], refused: BTreeMap::new(),
+        });
+        let generation = {
+            let (mut markets, _) = directory.materialize();
+            markets.push(public.clone());
+            markets.edit(0).immediate = false;
+            markets.edit(1).immediate = false;
+            markets.generation.clone()
+        };
+        {
+            let (markets, _) = directory.materialize();
+            assert_eq!(markets.len(), 1);
+            assert!(Arc::ptr_eq(&markets[0], &public));
+            assert!(markets[0].immediate);
+        }
+        directory.clear_routes(&name);
+        {
+            let (markets, _) = directory.materialize();
+            assert!(generation.ptr_eq(&markets.generation));
+            assert!(!Arc::ptr_eq(&markets[0], &public));
+        }
+        let Venue::Delivery(terms, exchange) = public.venue.as_ref() else {
+            panic!("recorded delivery");
+        };
+        let mut replacement = (*public).clone();
+        let mut pair = exchange.clone();
+        for same_assets in [true, false] {
+            if !same_assets {
+                std::mem::swap(&mut pair.base, &mut pair.quote);
+            }
+            replacement.venue = Arc::new(Venue::Delivery(terms.clone(), pair.clone()));
+            directory.insert(name.clone(), directory::Entry {
+                books: vec![Arc::new(replacement.clone())], refused: BTreeMap::new(),
+            });
+            let (markets, _) = directory.materialize();
+            assert!(Arc::ptr_eq(&markets[0].venue, &replacement.venue));
+            assert_eq!(generation.ptr_eq(&markets.generation), same_assets);
+        }
+        let generation = directory.materialize().0.generation.clone();
+        directory.insert(name.clone(), directory::Entry::default());
+        let (markets, _) = directory.materialize();
+        assert!(markets.is_empty());
+        assert!(!generation.ptr_eq(&markets.generation));
+    }
+
+    #[test]
+    fn account_edits_reprice_only_dependent_books_and_match_cold_menu() {
+        let (fold, book) = recorded_delivery();
+        let Venue::Delivery(_, exchange) = &*book.venue else { panic!("expected delivery") };
+        let asset = scoped_key(exchange.quote.id());
+        let account = PoolAccount {
+            origin: book.origin.clone(),
+            account: "account".into(),
+            asset: asset.clone(),
+            available_cash: book.asks[0].price.clone(),
+            maintenance_floor: Q::zero(),
+            numeraire_rate: Q::one(),
+        };
+        let mut outside = account.clone();
+        outside.origin.push_str("-independent");
+        let mut funds = BankrollState::new(asset, vec![account, outside], vec![], vec![]).unwrap();
+        let mut state = MenuState::default();
+        let books = BookIndex::at(fold.folded());
+        let stamp = fold.view().last_stamp().unwrap();
+        let lowered = Arc::new(LoweredJointRelation::default());
+        let build = |state: &mut MenuState, funds: &BankrollState| {
+            Scoped::from_view_cached(
+                fold.folded(), &mut Compiler::default(), &lowered, [0; 32],
+                funds, &Anchors::default(), stamp, state, &books,
+            ).unwrap()
+        };
+        let first = build(&mut state, &funds);
+        assert_eq!(first.menus.len(), 1, "{:?}", first.refusals);
+        assert!(first.menus[0].alternatives.len() > 1);
+        funds.pools[1].available_cash = Q::zero();
+        let unrelated = build(&mut state, &funds);
+        assert!(Arc::ptr_eq(&first.menus[0].domain, &unrelated.menus[0].domain));
+        assert!(first.menus[0].alternatives.identity().ptr_eq(&unrelated.menus[0].alternatives.identity()));
+        let opening = funds.pools[0].available_cash.clone();
+        for cash in [Q::zero(), opening] {
+            funds.pools[0].available_cash = cash;
+            let warm = build(&mut state, &funds);
+            let cold = build(&mut MenuState::default(), &funds);
+            assert_eq!(warm.refusals, cold.refusals);
+            assert_eq!(warm.menus.len(), cold.menus.len());
+            assert_eq!(warm.menus.is_empty(), funds.pools[0].available_cash.is_zero());
+            for (a, b) in warm.menus.iter().zip(&cold.menus) {
+                assert_eq!(a.id, b.id);
+                assert!(a.domain.worlds == b.domain.worlds);
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_scope_rebinds_cut_and_recompiles_on_depth_or_reward_changes() {
+        let (fold, book) = recorded_delivery();
+        let Venue::Delivery(_, exchange) = &*book.venue else { panic!("expected delivery") };
+        let asset = scoped_key(exchange.quote.id());
+        let funds = BankrollState::new(asset.clone(), vec![PoolAccount {
+            origin: book.origin.clone(),
+            account: book.account.clone(),
+            asset,
+            available_cash: book.asks[0].price.clone(),
+            maintenance_floor: Q::zero(),
+            numeraire_rate: Q::one(),
+        }], vec![], vec![]).unwrap();
+        let mut funding = scope::Funding::default();
+        funding.update(&funds.pools);
+        let name = (book.origin.clone(), book.key.clone());
+        let now = fold.view().current_utc().unwrap();
+        let stamp = fold.view().last_stamp().unwrap();
+        let mut directory = directory::Directory::default();
+        directory.insert(name.clone(), directory::Entry {
+            books: vec![Arc::new(book)], refused: BTreeMap::new(),
+        });
+        let mut job = layout::Job::default();
+        job.books.push(0);
+        let projection = layout::Projection {
+            job: &job, lowered: &LoweredJointRelation::default(), by_claim: &BTreeMap::new(),
+        };
+        let build = |directory: &mut directory::Directory, cut, rewards: &Anchors, funding: &scope::Funding| {
+            let (markets, mut refused) = directory.materialize();
+            let inventory = Arc::new(view::liquidity::LiquidityInventory::for_orders(
+                fold.folded(), &now, [(name.0.clone(), markets[0].agreement.clone())],
+            ).into());
+            let menu = Scoped::scope_menu(
+                fold.view(), &funds, &projection,
+                &markets, Vec::new(), Vec::new(), &now, cut, &stamp, [0; 32],
+                &inventory, &Arc::default(), &mut refused, rewards,
+                &super::super::world::WorldCache::default(), funding,
+            ).unwrap();
+            assert!(Arc::ptr_eq(&inventory, &menu.inventory));
+            (menu, refused)
+        };
+        let mut rewards = Anchors::default();
+        let (first, refused) = build(&mut directory, 1, &rewards, &funding);
+        assert!(first.alternatives.len() > 1);
+        let (next, repeated) = build(&mut directory, 2, &rewards, &funding);
+        assert_eq!(refused, repeated);
+        assert_ne!(first.id, next.id);
+        assert!(Arc::ptr_eq(&first.domain, &next.domain));
+        assert!(first.alternatives.identity().ptr_eq(&next.alternatives.identity()));
+        directory.clear_routes(&name);
+        let (rebound, _) = build(&mut directory, 2, &rewards, &funding);
+        assert!(!Arc::ptr_eq(&next.domain, &rebound.domain));
+        assert_eq!(next.id, rebound.id);
+        rewards.assets.insert(name.1.clone(), BTreeSet::from([funds.numeraire.clone()]));
+        let (changed, _) = build(&mut directory, 2, &rewards, &funding);
+        assert!(!Arc::ptr_eq(&rebound.domain, &changed.domain));
+        let mut other = scope::Funding::default();
+        other.update(&funds.pools);
+        let (fresh, _) = build(&mut directory, 2, &rewards, &other);
+        assert!(!Arc::ptr_eq(&fresh.domain, &changed.domain));
+        assert_eq!(fresh.id, changed.id);
+    }
+
+    #[test]
+    fn recorded_delivery_reach_stops_at_the_last_fundable_lot_on_each_side() {
+        let (_, market) = recorded_delivery();
+        let origin = market.origin.as_str();
+        let account = market.account.as_str();
         let Venue::Delivery(terms, exchange) = &*market.venue else { panic!("expected delivery") };
         let usd = scoped_key(exchange.quote.id());
         let qty = market.lot.to_q();

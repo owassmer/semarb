@@ -190,6 +190,11 @@ impl Live {
         Ok(())
     }
 
+    /// Disable an entire alternative before its first possible exercise.
+    pub fn withdraw_region(&mut self, index: usize) -> Result<(), &'static str> {
+        self.executor.reactor.withdraw_region(index)
+    }
+
     /// The commit acknowledgement authorizes only the most recent coherent
     /// state, never a crossing which reversed while the grant was pending.
     pub fn authorize(
@@ -211,7 +216,10 @@ impl Live {
         feed: &mut ChangesReader,
         mut emit: impl FnMut(Trigger<'_>, &[MarketRead]),
     ) -> Result<bool, VisitError<&'static str>> {
-        if feed.run() != self.run || feed.position() != self.next {
+        if self.executor.reactor.revoked()
+            || feed.run() != self.run
+            || feed.position() != self.next
+        {
             self.gap();
             return Err(VisitError::Rejected("market feed is discontinuous"));
         }

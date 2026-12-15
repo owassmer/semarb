@@ -256,6 +256,8 @@ fn check_compiled_take(
         })
         .unwrap();
     assert_eq!(executor.state(0), Some(State::Offered));
+    executor.gap();
+    assert_eq!(executor.state(0), Some(State::Offered));
     let mut duplicate = compile(false).unwrap();
     assert!(duplicate
         .apply(
@@ -798,4 +800,27 @@ fn retiring_one_dependency_preserves_independently_funded_regions() {
     reactor.authorize(11, |t| offered.push(t.region)).unwrap();
     assert_eq!(offered, vec![1]);
     assert_eq!(reactor.state(0), Some(State::Withdrawn));
+}
+
+#[test]
+fn a_gap_before_acknowledgement_revokes_pending_crossings_permanently() {
+    let mut reactor = Reactor::compile(vec![region()]).unwrap();
+    reactor.prepare();
+    let sample = Change {
+        key: 1,
+        generation: 7,
+        version: region().certificate,
+        cut: 1,
+        observed_ns: 10,
+        value: Some(1),
+    };
+    reactor
+        .apply(&[sample, Change { key: 2, ..sample }], 10, |_| panic!())
+        .unwrap();
+    reactor.withdraw();
+    reactor.prepare();
+    assert!(reactor.authorize(11, |_| panic!()).is_err());
+    assert!(!reactor.waiting());
+    assert_eq!(reactor.state(0), Some(State::Withdrawn));
+    assert_eq!(reactor.state(1), None);
 }

@@ -27,7 +27,6 @@ use tape::clock;
 use tape::record::{Record, Seq};
 use tape::retention::StorageClass;
 use tape::store::{TapeConfig, TapeReader, TapeWriter};
-use wire::sign::sha256;
 
 const PREFIX: &str = "operating-20261213T0105Z-prefix";
 /// The first run's receipts recorded before the second run's, and the second run's: the start of
@@ -80,9 +79,14 @@ fn seeded(dir: &Path) {
     writer.close("seeded").expect("close the seeded tape");
 }
 
+/// The forms this build's stores are named by, as capture names its own.
+fn forms() -> [u8; 32] {
+    intake::ops::identity()
+}
+
 fn ops() -> Ops {
     Ops {
-        build: BUILD,
+        forms: forms(),
         carry_every: NonZeroU64::new(100).expect("nonzero"),
     }
 }
@@ -91,7 +95,7 @@ fn ops() -> Ops {
 /// full checkpoint at the newest carried one, once that is `every` receipts past the newest full
 /// one.
 fn checkpointer(dir: &Path, every: NonZeroU64) -> Vec<Advanced> {
-    advance(&store_dir(dir, &BUILD), Some(BlobStore::for_tape_dir(dir)), every, Keep::Newest, &mut |_| {})
+    advance(&store_dir(dir, &forms()), Some(BlobStore::for_tape_dir(dir)), every, Keep::Newest, &mut |_| {})
         .expect("the checkpointer builds from the store")
 }
 
@@ -115,7 +119,9 @@ fn run(dir: &Path, run_id: u64, during: impl FnOnce(&applier::Ledger)) -> Option
         .append_durable(Record::Began {
             run_id,
             monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
-            binary_sha256: BUILD,
+            // Each run is another binary's: a store is continued by its forms, whichever binary
+            // wrote it, so every restart below is a restart from another binary's store.
+            binary_sha256: [u8::try_from(run_id).expect("a small run id"); 32],
         })
         .expect("began");
     ledger.now(|view| view.cut_u64()).expect("the fold holds the tape");
@@ -167,7 +173,7 @@ impl Cold {
 fn holds_the_cold_fold(dir: &Path, cold: &Cold, name: &str) {
     let chains = &cold.chains;
     let snapshot = cold.publisher.snapshot().expect("the fold holds its session");
-    let store = store_dir(dir, &BUILD);
+    let store = store_dir(dir, &forms());
     let mut ledger = LedgerReader::open(&store).expect("ledger");
     let mut stored = Vec::new();
     while let Some((entry, _)) = ledger.next_entry().expect("ledger record") {
@@ -205,7 +211,7 @@ fn last_receipt(dir: &Path) -> u64 {
 
 /// The receipts of the store's checkpoints.
 fn checkpoints(dir: &Path) -> Vec<u64> {
-    let mut found: Vec<u64> = fs::read_dir(store_dir(dir, &BUILD))
+    let mut found: Vec<u64> = fs::read_dir(store_dir(dir, &forms()))
         .expect("store dir")
         .filter_map(|entry| {
             let name = entry.expect("entry").file_name().into_string().expect("a name");
@@ -327,7 +333,7 @@ fn captures_fold_restarts_from_its_ops_store_after_a_stop_and_after_a_crash() {
     // reads the tape from after it: the store past it went aside.
     let crash_checkpoint = *checkpoints(&crashed).last().expect("the crash left a checkpoint");
     // The applier wrote carried checkpoints every 100 receipts, the newest kept.
-    let carried: Vec<String> = fs::read_dir(store_dir(&crashed, &BUILD))
+    let carried: Vec<String> = fs::read_dir(store_dir(&crashed, &forms()))
         .expect("the crashed store")
         .map(|entry| entry.expect("entry").file_name().into_string().expect("a name"))
         .filter(|name| name.split_once('_').is_some_and(|(kind, _)| kind == "carried"))
@@ -345,9 +351,50 @@ fn captures_fold_restarts_from_its_ops_store_after_a_stop_and_after_a_crash() {
     let _ = fs::remove_dir_all(&crashed);
 }
 
-/// `capture checkpoint --plane` builds the checkpoints of the store one plane's fold keeps, under
-/// the build of the binary that runs it, as the catalog service's timer runs it beside the
-/// service: the catalog plane's store, written under the capture binary's own SHA-256 with a
+/// `capture verify` holds a tape's store to this binary's own fold of the tape. A store capture's
+/// fold wrote and its checkpointer built from is that fold, chain and state. A store in the same
+/// forms written by another fold of the tape (here the custody plane's, where the whole fold's
+/// store goes: what a release that changed the fold and not its forms would find) is told apart
+/// by the chain the tape folds to.
+#[test]
+fn a_store_is_held_to_this_binarys_fold_of_the_tape_and_another_folds_is_told_apart() {
+    let tape = scratch("verified");
+    seeded(&tape);
+    assert_eq!(run(&tape, 1, |_| {}), None);
+    assert!(!checkpointer(&tape, NonZeroU64::MIN).is_empty(), "no checkpoint built after the stop");
+    let found = capture::verify_store(&tape, None, None).expect("verify the fold's own store");
+    assert!(found.holds() && found.through == last_receipt(&tape) + 1, "{found:?}");
+
+    let other = scratch("another-fold");
+    seeded(&other);
+    let mut store = Store::open_dir(&store_dir(&other, &forms()), u64::MAX).expect("the store");
+    let mut reader = TapeReader::open(&other).expect("open the tape");
+    let mut publisher =
+        Publisher::new(Fold::custody_with_blob_store(reader.blob_store()).for_plane(Plane::Custody));
+    let mut last = None;
+    while let Some(env) = reader.read_next().expect("read the tape") {
+        if let Some(published) = publisher.take(&env).expect("fold") {
+            let count = Counted::of(publisher.fold().count(), &published.step.receipt);
+            store.append(&published, count).expect("store the step");
+            last = Some(published.chain);
+        }
+    }
+    let chain = last.expect("the custody plane folds some of the recording");
+    store
+        .checkpoint(&chain, &publisher.snapshot().expect("the fold holds its session"))
+        .expect("a checkpoint");
+    store.flush().expect("flush");
+    drop(store);
+    let found = capture::verify_store(&other, None, None).expect("verify another fold's store");
+    assert!(!found.holds() && found.cold_chain != found.stored_chain, "{found:?}");
+
+    fs::remove_dir_all(tape).expect("cleanup");
+    fs::remove_dir_all(other).expect("cleanup");
+}
+
+/// `capture checkpoint --plane` builds the checkpoints of the store one plane's fold keeps, in
+/// the forms of the binary that runs it, as the catalog service's timer runs it beside the
+/// service: the catalog plane's store, written under those forms' identity with a
 /// carried checkpoint at the tape's last receipt, gets its checkpoint there, the publisher's own
 /// snapshot byte for byte, and the build's own store gets none. A plane with no store, and a name
 /// that is no plane, are refused by name.
@@ -356,7 +403,7 @@ fn the_checkpointer_builds_a_planes_checkpoints_under_its_own_build() {
     let tape = scratch("plane");
     seeded(&tape);
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_capture"));
-    let build = sha256(&fs::read(&binary).expect("the capture binary"));
+    let build = intake::ops::identity();
     let catalog = plane_dir(&tape, &build, Plane::Catalog);
     let mut store = Store::open_dir(&catalog, u64::MAX).expect("the catalog plane's store");
     let mut reader = TapeReader::open(&tape).expect("open the tape");

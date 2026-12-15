@@ -144,7 +144,7 @@ INTEGRATION_REF = "refs/heads/integration/one-state"
 def push_commit(repo: Path, sha: str, remote_ref: str) -> float:
     """Push the commit under its CI ref, and with it this repository's integration/one-state.
 
-    The runner updates itself from the mirror's integration/one-state and drops branch jobs whose
+    The runner drops branch jobs whose
     changes are already in it, so every submission carries the integration tip along. That ref
     moves fast-forward only: a clone whose integration is behind the mirror's cannot rewind it.
     """
@@ -268,15 +268,8 @@ def remote_run(command: str) -> subprocess.CompletedProcess[str]:
 
 
 def ensure_runner_alive() -> None:
-    """Start the serialized daemon from gate-1's canonical /work/ci/ci_runner.py if not running.
-
-    Never overwrites /work/ci/ci_runner.py from a caller's worktree; the runner refreshes itself
-    strictly from integration/one-state in /work/ci/repo.git between jobs.
-    """
+    """Start the independently installed scheduler when it is idle."""
     remote_run(
-        f"if [ ! -f {GATE_RUNNER} ]; then "
-        f"git --git-dir {GATE_REPO} show refs/heads/integration/one-state:.agents/tools/ci_runner.py > {GATE_RUNNER}.tmp "
-        f"&& chmod +x {GATE_RUNNER}.tmp && mv {GATE_RUNNER}.tmp {GATE_RUNNER}; fi; "
         f"if [ ! -f /work/ci/runner.pid ] || ! kill -0 $(cat /work/ci/runner.pid) 2>/dev/null; then "
         f"nohup python3 {GATE_RUNNER} daemon </dev/null >/work/data/ci/runner.log 2>&1 & fi"
     )

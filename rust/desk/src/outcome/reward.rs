@@ -42,7 +42,7 @@ use super::{
     credal::{Accrual, CredalSet, Law, OrderRef},
     observation::{down, q_f64, up},
     sleeve::u64_to_f64,
-    menu::{ActKind, Scoped},
+    menu::{BookIndex, Scoped},
 };
 use chrono::{DateTime, LocalResult, TimeZone};
 use exact::{
@@ -1546,7 +1546,7 @@ impl Rewards {
     /// by `(origin, market, buy)`. `Scoped::from_view` includes these beside `[touch, touch + 1 tick]`
     /// sized to the pool's concave efficiency knee `S / m` rather than saturating a thin pool with
     /// 100% of cash.
-    pub fn anchors(&self, view: &Folded, at: &UtcInstant, issued_ns: u64) -> Anchors {
+    pub fn anchors(&self, view: &Folded, books: &BookIndex, at: &UtcInstant, issued_ns: u64) -> Anchors {
         let now = &at.ticks_ns().to_q();
         let mut out = Anchors::default();
         if self.of_market.is_empty() {
@@ -1555,7 +1555,13 @@ impl Rewards {
         let Some(per_second) = PosMag::from_u64(NS_PER_SECOND).map(PosQ::whole) else {
             return out;
         };
-        for cell in view.market.cells() {
+        // Programs name listings, which can have several contributing
+        // origins. Preserve market-slot order among those publications.
+        let markets = self.of_market.iter().flat_map(|(market, ids)| {
+            books.slots(market).map(move |slot| (market, ids, slot))
+        });
+        for (market, ids, slot) in markets {
+            let cell = &view.market.cells()[slot];
             let Some(book) = &cell.book else {
                 continue;
             };
@@ -1564,10 +1570,6 @@ impl Rewards {
             if super::menu::current_at(book.updated_at.monotonic_ns, issued_ns, false).is_err() {
                 continue;
             }
-            let market = scoped_key(cell.listing.id());
-            let Some(ids) = self.of_market.get(&market) else {
-                continue;
-            };
             let mut active = ids.iter().filter_map(|id| {
                 let program = self.programs.get(id)?;
                 let (_, _, end) = program.window_at(now)?;
@@ -1693,13 +1695,8 @@ impl Rewards {
         let mut jobs: Vec<(usize, Vec<usize>)> = Vec::new();
         for (m_idx, menu) in scoped.menus.iter().enumerate() {
             let mut alts = Vec::new();
-            for (a_idx, alternative) in menu.alternatives.iter().enumerate() {
-                let [leg] = alternative.legs.as_slice() else {
-                    continue;
-                };
-                if alternative.kind != ActKind::PassiveQuote || leg.mode.immediate() {
-                    continue;
-                }
+            for &a_idx in menu.alternatives.passive_quotes() {
+                let leg = &menu.alternatives[a_idx].legs[0];
                 if !self.of_market.contains_key(&leg.listing) {
                     continue;
                 }

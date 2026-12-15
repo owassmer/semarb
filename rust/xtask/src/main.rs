@@ -149,15 +149,18 @@ pub(crate) struct Paths {
 
 impl Paths {
     fn discover() -> Result<Paths, String> {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let rust_dir = manifest_dir
-            .parent()
-            .ok_or_else(|| "cannot locate rust/ directory".to_owned())?
+        // A shared target directory can supply an executable built in another
+        // checkout. Resolve the invocation's workspace each time it runs.
+        let start = match env::var_os("CARGO_MANIFEST_DIR") {
+            Some(path) => PathBuf::from(path),
+            None => env::current_dir().map_err(|err| err.to_string())?,
+        };
+        let repo_root = start
+            .ancestors()
+            .find(|root| root.join("rust/xtask/Cargo.toml").is_file() && root.join("rust/Cargo.toml").is_file())
+            .ok_or_else(|| format!("no SemArb workspace above {}", start.display()))?
             .to_path_buf();
-        let repo_root = rust_dir
-            .parent()
-            .ok_or_else(|| "cannot locate repository root".to_owned())?
-            .to_path_buf();
+        let rust_dir = repo_root.join("rust");
         let lean_dir = repo_root.join("lean");
 
         let home = env::var("HOME").map_err(|_| "HOME environment variable is unset".to_owned())?;
@@ -2340,17 +2343,30 @@ fn run_test_lane(
     if let (Some(cache), Some(plan)) = (&cache, &plan) {
         let metadata = serde_json::from_str(&listed).map_err(|err| err.to_string())?;
         cache.revalidate(&paths.repo_root, &metadata, plan)?;
-        let recorded = match &run_out {
-            Ok(nx) => match run_checked(
-                Command::new("git").current_dir(&paths.repo_root).args(["rev-parse", "HEAD"]),
-                "git rev-parse HEAD",
-            )
-            .and_then(|head| cache.record(plan, nx, head.trim()))
-            {
-                Ok(recorded) => json!(recorded),
-                Err(why) => json!({ "not_recorded": why }),
-            },
-            Err(_) => json!(0),
+        let recorded = match run_checked(
+            Command::new("git").current_dir(&paths.repo_root).args(["rev-parse", "HEAD"]),
+            "git rev-parse HEAD",
+        )
+        .and_then(|head| match &run_out {
+            Ok(nx) => cache.record(plan, nx, head.trim()),
+            Err(failure) => {
+                let mut list = Command::new(&paths.cargo_bin);
+                list.current_dir(&paths.rust_dir)
+                    .env("PATH", &paths.path_env)
+                    .args(["nextest", "list", "--message-format", "json", "--binaries-metadata"])
+                    .arg(&run_metadata)
+                    .arg("--cargo-metadata")
+                    .arg(&cargo_metadata)
+                    .arg("--config-file")
+                    .arg(&nextest_config);
+                accel.apply(&mut list);
+                let listed = run_checked(&mut list, "workspace release test cases")?;
+                let suites = serde_json::from_str(&listed).map_err(|err| err.to_string())?;
+                cache.completed(plan, failure, &suites, head.trim())
+            }
+        }) {
+            Ok(recorded) => json!(recorded),
+            Err(why) => json!({ "not_recorded": why }),
         };
         let summary = json!({
             "binaries": plan.to_run.len() + plan.cached.len(),
@@ -2375,7 +2391,7 @@ fn run_test_lane(
             lane_ms: t0.elapsed().as_millis(),
         }),
         (nx, doc) => {
-            let mut failures: Vec<String> = Vec::new();
+            let mut failures = vec![reused];
             if let Err(err) = nx {
                 failures.push(err);
             }

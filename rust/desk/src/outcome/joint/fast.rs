@@ -6,7 +6,7 @@ use crate::outcome::sleeve::{Sleeve, SleeveLedger};
 use exact::factored::contingent_surplus;
 use proposer::{
     factored::{
-        envelope::{allocate, strict_entries, Allocation, Goal},
+        envelope::{allocate, strict_entries, Allocation, Branches, Goal},
         with_deadline, WorstCase,
     },
     qmath::{verdict_to_result, ProposerError},
@@ -35,7 +35,7 @@ fn unchanged(joint: &Joint) -> Decision {
         generated: 0,
         rounds: 0,
         refusals: joint.refusals.clone(),
-        prices: Vec::new(),
+        prices: Default::default(),
         timed_out: false,
         interrupted_after: None,
     }
@@ -52,15 +52,15 @@ fn funded(
     terms: u64,
 ) -> Result<(WorstCase, Allocation), ProposerError> {
     use exact::num::{Cmp, Q};
-    let mut pending = vec![upper];
+    let mut branches = Branches::caps(upper);
     let mut best: Option<(WorstCase, Allocation)> = None;
     let mut ceiling = Q::zero();
     let mut root = None;
-    while let Some(caps) = pending.pop() {
+    while branches.advance() {
         let (held, mut solution) = allocate(
             &joint.problem,
             &joint.hold,
-            &caps,
+            branches.upper(),
             &joint.precision,
             terms,
             goal,
@@ -79,17 +79,15 @@ fn funded(
             let improves = best.as_ref().is_none_or(|(_, prev)| {
                 solution.gain.compare(&prev.gain) == Cmp::Greater
                     || (solution.gain == prev.gain
-                        && prev.units == joint.hold
-                        && solution.units != joint.hold)
+                        && prev.units == *joint.hold
+                        && solution.units != *joint.hold)
             });
             if improves {
                 best = Some((held, solution));
             }
         } else {
             for (column, bound) in conflict {
-                let mut next = caps.clone();
-                next[column] = bound;
-                pending.push(next);
+                branches.push_upper(column, bound);
             }
         }
     }
@@ -180,7 +178,7 @@ pub(super) fn decide_exact(
     let acts = tier.is_some();
     let mut changed = Vec::new();
     if acts {
-        for (index, (take, hold)) in solution.units.iter().zip(&joint.hold).enumerate() {
+        for (index, (take, hold)) in solution.units.iter().zip(joint.hold.iter()).enumerate() {
             if take != hold {
                 changed.push(index);
             }
@@ -191,7 +189,7 @@ pub(super) fn decide_exact(
         tier,
         changed,
         units: if acts {
-            solution.units
+            std::sync::Arc::new(solution.units)
         } else {
             joint.hold.clone()
         },
@@ -206,7 +204,7 @@ pub(super) fn decide_exact(
         generated: solution.generated,
         rounds: solution.rounds,
         refusals: joint.refusals.clone(),
-        prices: solution.prices,
+        prices: std::sync::Arc::new(solution.prices),
         timed_out: false,
         interrupted_after: None,
     })

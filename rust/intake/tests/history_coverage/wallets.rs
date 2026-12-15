@@ -270,7 +270,10 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
         let terms = match desk.resolve_venue_terms("coinbase", "coverage-control", code, None, &inputs.context, at) {
             Ok(t) => format!(
                 "taker {} maker {:?} fold {}",
-                fmt(&t.taker_rate),
+                match t.taker_fee {
+                    Ok(_) => fmt(&t.taker_rate),
+                    Err(reason) => reason.to_owned(),
+                },
                 t.maker_rate.as_ref().map(fmt),
                 match t.order_fold {
                     view::OrderFeeFoldSpec::PerFill => "per fill",

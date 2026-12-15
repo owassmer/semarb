@@ -29,7 +29,7 @@
 //! constraints with checked prices can enter the opportunity cost of capital.
 
 use desk::markout::{latency::Routes, Fold as Markout};
-use desk::outcome::menu::{BookIndex, current_at, validity_ns};
+use desk::outcome::menu::{BookIndex, MENU_VERSION, current_at, validity_ns};
 use desk::outcome::{
     credal::{source_risk, CredalSet, JointRead},
     fills::Fills,
@@ -324,7 +324,7 @@ fn positive(q: &Q) -> Result<PosQ, String> {
 /// The digest of a cut's joint menu: every scope's menu, in order, at its chain and cut.
 fn menu_digest(scoped: &Scoped) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"semarb:joint-menu:v1");
+    h.update(b"semarb:joint-menu:v2");
     h.update(scoped.cut.to_le_bytes());
     h.update(scoped.chain);
     h.update(scoped.menus.len().to_le_bytes());
@@ -587,7 +587,7 @@ struct EvidenceRef<'a> {
     s1_deferred_mode: bool,
     s1_deferred: &'a [S1Batch],
     seed_digest: Option<[u8; 32]>,
-    lowered: &'a LoweredJointRelation,
+    lowered: &'a Arc<LoweredJointRelation>,
     semantic_delta: &'a Delta,
     census: Value,
     totals: Totals,
@@ -663,6 +663,7 @@ type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 
 #[derive(Default)]
 struct EconomicState {
+    system_laws: desk::outcome::credal::SystemLaws,
     funding: Arc<desk::outcome::joint::FundingState>,
     admissions: Arc<conditional::Selections>,
     menus: desk::outcome::menu::MenuState,
@@ -711,7 +712,7 @@ fn prepare_at(
     // Opportunity costs come from marginal constraints on today's actions.
     let rates = BTreeMap::new();
     let t0 = Instant::now();
-    let anchors = rewards.anchors(view, &now, issued.monotonic_ns);
+    let anchors = rewards.anchors(view, &books, &now, issued.monotonic_ns);
     let mut scoped = Scoped::from_view_cached(view, compiler, lowered, chain, &bankroll, &anchors, issued, &mut state.menus, &books)?;
     let t1 = Instant::now();
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
@@ -730,6 +731,7 @@ fn prepare_at(
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let issued_at = issued.monotonic_ns;
+    let observation_digest = evidence.obs.digest();
     let mut times = InputTimes::from_clocks(Arc::clone(&books.clocks));
     let refresh = match &reaction {
         Some((_, elapsed)) => *elapsed,
@@ -776,9 +778,10 @@ fn prepare_at(
         snapshot.freeze(&scoped, menu, Arc::clone(&books.clocks))?;
     }
     // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
-    let (credal, refused) = CredalSet::from_system_one(lowered, &source_risk(2), kinds)?;
-    for (reason, n) in refused {
-        *scoped.refusals.entry(reason).or_default() += n;
+    let system = state.system_laws.at(lowered, kinds)?;
+    let credal = system.credal.clone();
+    for (reason, n) in &system.refusals {
+        *scoped.refusals.entry(reason.clone()).or_default() += *n;
     }
     // Pricing and arrival share the same contingent settlement coordinates.
     let mut active_only = CredalSet::vacuous();
@@ -854,8 +857,9 @@ fn prepare_at(
     let funding = state.funding.clone();
     let concurrent = search_budget.is_some() && !conditional.is_empty();
     Ok(Some(conditional::valuation(concurrent, move |ready| {
+        let covered = desk::outcome::credal::OrderRef::coverage(&predicted_orders);
         let sleeve_of = |col: &Column| -> Sleeve {
-            if col.unit.iter().any(|leg| predicted_orders.iter().any(|order| order.covers(leg))) {
+            if col.unit.iter().any(&covered) {
                 return Sleeve::ZStarLatent;
             }
             match col.kind {
@@ -947,7 +951,10 @@ fn prepare_at(
                 }
                 record["authorizations"] = Value::Array(authorizations);
                 if !sleeve_orders.is_empty() {
-                    record["order_attribution"] = json!(sleeve_orders);
+                    let attribution = forecast_orders(
+                        sleeve_orders, &requests, active, &record, observation_digest, issued,
+                    )?;
+                    record["order_attribution"] = json!(attribution);
                 }
                 record["system_one"] = system_one;
                 if decision.timed_out {
@@ -1197,8 +1204,8 @@ fn decision_predicted_return(joint: &Joint, decision: &Decision) -> f64 {
     }
     let bankroll_usd = q_f64(&joint.bankroll.to_q());
     let mut new_risk_usd = 0.0;
-    for (c, u) in decision.units.iter().enumerate() {
-        let delta = u.sub(&joint.hold[c]);
+    for &c in &decision.changed {
+        let delta = decision.units[c].sub(&joint.hold[c]);
         if !delta.is_positive() {
             continue;
         }
@@ -1340,6 +1347,105 @@ fn requests_with_sleeves(
     Ok((out, sleeve_orders))
 }
 
+/// The selected branch record already contains the certified comparison
+/// after resizing. Only the active prefix uses the active portfolio result.
+fn forecast_orders(
+    legs: Vec<SleeveOrderRecord>,
+    requests: &[OrderRequest],
+    active: usize,
+    record: &Value,
+    digest: [u8; 32],
+    issued: view::Stamp,
+) -> Result<Vec<desk::outcome::sleeve::AttributedOrder>, String> {
+    use desk::outcome::sleeve::{AttributedOrder, ForecastAttribution};
+    // A cold replay may have skipped arbitrary earlier forecast calls.
+    // Bind this revision to the published inputs instead of a local counter.
+    let cut = record["cut"].as_u64().ok_or("missing decision cut")?;
+    let revision = hex(&Sha256::new()
+        .chain_update(digest)
+        .chain_update(cut.to_le_bytes())
+        .chain_update(record["chain"].as_str().ok_or("missing chain")?)
+        .chain_update(record["menu"].as_str().ok_or("missing menu")?)
+        .chain_update(issued.wall_ns.to_le_bytes())
+        .chain_update(issued.monotonic_ns.to_le_bytes())
+        .finalize());
+    let mut by_client = BTreeMap::new();
+    let mut comparisons = BTreeMap::new();
+    let (current, mut pending) = requests
+        .split_at_checked(active)
+        .ok_or("active order count")?;
+    let mut bind =
+        |branch: Option<usize>, orders: &[OrderRequest], priced: &Value| -> Result<(), String> {
+            let label = match branch {
+                Some(index) => index.to_string(),
+                None => "active".into(),
+            };
+            let forecast = ForecastAttribution {
+                cut,
+                digest: hex(&digest),
+                revision: revision.clone(),
+                comparison_id: format!("{revision}/{label}"),
+                issued_monotonic_ns: issued.monotonic_ns,
+                valid_until_ns: orders.iter().map(|order| order.deadline_monotonic_ns).min(),
+                branch,
+                same_law_log_growth_lower: priced["same_law_lower"].as_str().map(str::to_owned),
+                modeled_discounted_net_lower_usd: priced["economics"]
+                    ["modeled_discounted_net_lower_usd"]
+                    .as_str()
+                    .map(str::to_owned),
+            };
+            for order in orders {
+                if by_client
+                    .insert(order.client_order_id.clone(), branch)
+                    .is_some()
+                {
+                    return Err("order belongs to multiple portfolio comparisons".into());
+                }
+            }
+            comparisons.insert(branch, forecast);
+            Ok(())
+        };
+    if active > 0 {
+        bind(None, current, record)?;
+    }
+    for (index, branch) in record["branches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let Some(ids) = branch["orders"].as_array() else {
+            continue;
+        };
+        let (orders, rest) = pending
+            .split_at_checked(ids.len())
+            .ok_or("branch order count")?;
+        if !orders
+            .iter()
+            .zip(ids)
+            .all(|(order, id)| id.as_str() == Some(&order.client_order_id))
+        {
+            return Err("orders differ from selected branch".into());
+        }
+        bind(Some(index), orders, branch)?;
+        pending = rest;
+    }
+    if !pending.is_empty() {
+        return Err("missing selected branch comparison".into());
+    }
+    legs.into_iter()
+        .map(|leg| {
+            let index = by_client
+                .get(&leg.client_order_id)
+                .ok_or("leg outside selected portfolio")?;
+            Ok(AttributedOrder {
+                leg,
+                forecast: Some(comparisons[index].clone()),
+            })
+        })
+        .collect()
+}
+
 /// Lower estimates under the same family used to certify this decision.
 /// A horizon is the term of the quotation or the latest stated release
 /// of a take. Reconciliation supplies actual recovery times separately.
@@ -1459,6 +1565,7 @@ fn record(
         "cut": cut,
         "chain": hex(&chain),
         "menu": hex(&menu),
+        "menu_version": MENU_VERSION,
         "at_ns": ratio(at_ns),
         "cash": ratio(cash),
         "observed_equity_log_rate_per_second": rate.as_ref().map(ratio),
@@ -2044,7 +2151,7 @@ fn submitter_loop(
     tape: PathBuf,
     report: PathBuf,
     state_path: Option<PathBuf>,
-    mut reactor: reaction::Handle,
+    reactor: reaction::Handle,
     slot: Arc<(Mutex<SubmitterSlot>, Condvar)>,
 ) -> Result<(), String> {
     let decisions = Submitter::decisions(&tape);
@@ -2083,22 +2190,23 @@ fn submitter_loop(
                 let recording_finished = tape::clock::now().monotonic_ns;
                 let mut sent = Vec::new();
                 let mut published_ns = None;
-                if recorded.is_ok() {
-                    reactor.publish(job.cut, made.plan)?;
-                    published_ns = Some(tape::clock::now().monotonic_ns);
-                    for r in &made.requests {
-                        let mut bytes = Vec::new();
-                        r.encode(&mut bytes);
-                        let started = tape::clock::now().monotonic_ns;
-                        let reply = orders.send_within(&bytes, job.timeout).map_err(|e| e.to_string());
-                        let finished = tape::clock::now().monotonic_ns;
-                        sent.push(json!({
-                            "id": r.client_order_id,
-                            "deadline_ns": r.deadline_monotonic_ns,
-                            "submission_started_ns": started,
-                            "capture_reply_ns": finished,
-                            "reply": reply,
-                        }));
+                let mut preparation = None;
+                let mut unavailable = BTreeMap::new();
+                if let Ok(receipt) = &recorded {
+                    reactor.recorded(job.cut)?;
+                    if made.requests.is_empty() {
+                        published_ns = Some(tape::clock::now().monotonic_ns);
+                    } else {
+                        let ready = reactor.prepare_grant(
+                            receipt, &made.requests, made.plan.as_ref(), &decisions, &orders, job.timeout,
+                        );
+                        let ready = ready.map(|mut prepared| {
+                            published_ns = Some(tape::clock::now().monotonic_ns);
+                            sent = prepared.collect(&reactor, &made.requests);
+                            unavailable = prepared.unavailable;
+                            prepared.ack
+                        });
+                        preparation = Some(ready);
                     }
                     recorded_ledger = Some((made.equity, made.at_ns));
                 }
@@ -2108,6 +2216,8 @@ fn submitter_loop(
                     "recording_started_ns": recording_started,
                     "recording_finished_ns": recording_finished,
                     "published_ns": published_ns,
+                    "preparation": preparation,
+                    "unavailable_columns": unavailable,
                     "sent": sent,
                     "timing": made.timing,
                 });
@@ -2890,6 +3000,9 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     for (cut, bytes) in &recorded {
         let record: Value =
             serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
+        if record.get("menu_version").and_then(Value::as_u64) != Some(MENU_VERSION) {
+            return Err(format!("decision at {cut} needs its original menu protocol for replay"));
+        }
         let evidence = record
             .get("evidence")
             .ok_or_else(|| format!("the decision at {cut} cites no evidence"))?;
@@ -3086,13 +3199,15 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             if let Some(repriced) = recorded["evidence"].get("repriced_branches") {
                 priced_evidence.repriced_branches =
                     serde_json::from_value(repriced.clone()).map_err(|e| e.to_string())?;
-                if priced_evidence.repriced_branches.values().any(|n| *n == 0) {
-                    return Err("invalid completed contingent searches".into());
-                }
             }
             if let Some(interrupted) = recorded["evidence"].get("interrupted_branches") {
                 priced_evidence.interrupted_branches =
                     serde_json::from_value(interrupted.clone()).map_err(|e| e.to_string())?;
+                if priced_evidence.interrupted_branches.iter().any(|index| {
+                    priced_evidence.repriced_branches.contains_key(index)
+                }) {
+                    return Err("conflicting contingent interruption evidence".into());
+                }
             }
             priced_evidence.market = market.clone().map(serde_json::from_value)
                 .transpose().map_err(|e| format!("market evidence at {cut}: {e}"))?;
@@ -3948,7 +4063,7 @@ mod tests {
             price_tick: PosQ::of(PosMag::one(), PosMag::from_u64(100).unwrap()),
             price_bands: Vec::new(),
             balance_grid: PosQ::of(PosMag::one(), PosMag::from_u64(10_000).unwrap()),
-            taker_fee: exact::fees::FeeSchedule::Zero,
+            taker_fee: Ok(exact::fees::FeeSchedule::Zero),
             maker_fee: Some(exact::fees::FeeSchedule::Zero),
             maker_error: None,
             order_fold: view::terms::OrderFeeFoldSpec::PerFill,
@@ -4166,10 +4281,10 @@ mod tests {
             at: stamp,
             chain: [0u8; 32],
             numeraire: usd.clone(),
-            domain,
+            domain: domain.into(),
             inventory: Arc::new(view::liquidity::PortfolioInventory::default()),
             reserved_uses: Arc::new(Vec::new()),
-            alternatives: vec![Alternative::hold(), unwind_alt],
+            alternatives: vec![Alternative::hold(), unwind_alt].into(),
             holdings: vec![0],
             working: Vec::new(),
             now: now.clone(),
@@ -4325,7 +4440,7 @@ mod tests {
         assert_eq!(listings.len(), 1);
         let funding = desk::outcome::joint::FundingState::default();
         let admissions = conditional::Selections::default();
-        let price = |interrupted_branches: Vec<usize>, force_budget_hit: bool,
+        let price_with_replay = |interrupted_branches: Vec<usize>, repriced: BTreeMap<usize, usize>, force_budget_hit: bool,
                      times: &InputTimes,
                      scoped: &Scoped,
                      prior: &CredalSet,
@@ -4341,7 +4456,7 @@ mod tests {
                 contingent,
                 selection_limit: None,
                 interrupted_branches: interrupted_branches.clone(),
-                repriced_branches: BTreeMap::new(),
+                repriced_branches: repriced.clone(),
                 sleeves: &SleeveLedger::new(),
                 sleeve_of: &|_| Sleeve::CertifiedSurplus,
                 search_budget: None,
@@ -4360,7 +4475,12 @@ mod tests {
             assert!(warm.requests == cold.requests);
             assert_eq!(warm.branches, cold.branches);
             assert_eq!(warm.acts, cold.acts);
+            assert_eq!(warm.repriced, cold.repriced);
             warm
+        };
+        let price = |missing, timed_out, times: &InputTimes, scoped: &Scoped, prior: &CredalSet,
+                     contingent: &[desk::outcome::observation::ConditionalLaw]| {
+            price_with_replay(missing, BTreeMap::new(), timed_out, times, scoped, prior, contingent)
         };
         let armed = price(vec![], false, &times, &scoped, &prior, &contingent);
         assert_eq!(armed.active, 0);
@@ -4370,6 +4490,16 @@ mod tests {
         assert!(armed.requests[0].guards == contingent[0].guards);
         assert_eq!(armed.requests[0].deadline_monotonic_ns, contingent[0].valid_until_ns);
         assert_eq!(armed.branches[1]["refusal"], "shared exposure or depth");
+        let record = json!({"cut": 1, "menu": "menu", "chain": "chain",
+            "same_law_lower": "displaced", "branches": armed.branches});
+        let issued = view::Stamp { wall_ns: 1, monotonic_ns: 1 };
+        let attributed = forecast_orders(armed.sleeve_orders.clone(), &armed.requests, armed.active, &record, [0; 32], issued).unwrap();
+        let forecast = attributed[0].forecast.as_ref().unwrap();
+        assert_eq!(forecast.branch, Some(0));
+        assert_eq!(forecast.valid_until_ns, Some(armed.requests[0].deadline_monotonic_ns));
+        assert_eq!(forecast.same_law_log_growth_lower.as_deref(), armed.branches[0]["same_law_lower"].as_str());
+        assert_eq!(forecast.modeled_discounted_net_lower_usd.as_deref(), armed.branches[0]["economics"]["modeled_discounted_net_lower_usd"].as_str());
+        assert!(forecast.modeled_discounted_net_lower_usd.is_some());
         // Same funding and rank. Reuse admission but bind new guard evidence.
         let renewed = [branch(q(57, 100)), branch(q(58, 100))];
         let fresh = price(vec![], false, &times, &scoped, &prior, &renewed);
@@ -4377,6 +4507,13 @@ mod tests {
         assert_eq!(fresh.requests.len(), 1);
         assert!(renewed.iter().any(|law| fresh.requests[0].guards == law.guards));
         let survivor = price(vec![0], false, &times, &scoped, &prior, &contingent);
+        let stopped = price_with_replay(
+            vec![], BTreeMap::from([(0, 0)]), false, &times, &scoped, &prior, &contingent,
+        );
+        assert_eq!(stopped.repriced, BTreeMap::from([(0, 0)]));
+        assert!(stopped.interrupted.is_empty());
+        assert_eq!(stopped.branches[0]["search_budget_hit"], true);
+        assert!(stopped.requests == survivor.requests);
         assert_eq!(survivor.requests.len(), 1);
         assert!(survivor.requests[0].guards == contingent[1].guards);
         let timeout = price(vec![], true, &times, &scoped, &prior, &contingent);

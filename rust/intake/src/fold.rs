@@ -747,14 +747,12 @@ fn advance(view: &mut View, ops: &mut Vec<Op>, cut: u64, stamp: Stamp) {
 fn held_orders(folded: &Folded, stamp: Stamp) -> Result<Vec<Event>, DecodeError> {
     let view = &folded.view;
     let mut held = Vec::new();
-    for ledger in view.accounts().values() {
+    for (ledger, order) in view.unreserved_orders() {
         if view.custody_start(&ledger.origin).is_none() {
             continue;
         }
-        for order in view.orders_without_reserve(ledger) {
-            if let Some(event) = price_held_order(folded, ledger, order, stamp)? {
-                held.push(event);
-            }
+        if let Some(event) = price_held_order(folded, ledger, order, stamp)? {
+            held.push(event);
         }
     }
     Ok(held)
@@ -797,7 +795,10 @@ fn price_held_order(
         .map_err(|_| refuse("listing code is not UTF-8"))?;
     let at = utc_from_wall_ns(stamp.wall_ns);
     let tags = [("order_entry".to_owned(), "api".to_owned())];
-    if view.resolve_venue_terms(origin, account, listing_code, None, &tags, &at).is_err() {
+    if view.resolve_venue_terms(origin, account, listing_code, None, &tags, &at)
+        .and_then(|terms| terms.require_fees(false, false))
+        .is_err()
+    {
         return Ok(None);
     }
     let intent = codec::order_wire::OutboundOrderIntent {

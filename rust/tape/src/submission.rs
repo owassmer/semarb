@@ -31,24 +31,29 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Accepted submission awaiting validation, WAL commit, and explicit acknowledgement reply.
 pub struct PendingSubmission {
     pub payload: Vec<u8>,
+    reply_limit: usize,
     stream: UnixStream,
 }
 
 impl PendingSubmission {
     /// Reply to the submitting client with explicit status (`accepted`) and detail message.
     pub fn reply(mut self, accepted: bool, detail: &str) -> io::Result<()> {
-        let detail_bytes = detail.as_bytes();
-        let trimmed = if detail_bytes.len() > MAX_REPLY_BYTES {
-            &detail_bytes[..MAX_REPLY_BYTES]
+        let (accepted, bytes) = if detail.len() > self.reply_limit {
+            (false, "reply_exceeds_maximum_size".as_bytes())
         } else {
-            detail_bytes
+            (accepted, detail.as_bytes())
         };
-        let len = u32::try_from(trimmed.len())
+        if bytes.len() > MAX_REPLY_BYTES {
+            // Large decision replies are written by the preparation worker.
+            // Use the accepted socket's bounded write timeout for backpressure.
+            self.stream.set_nonblocking(false)?;
+        }
+        let len = u32::try_from(bytes.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "reply too long"))?;
-        let mut message = Vec::with_capacity(5 + trimmed.len());
+        let mut message = Vec::with_capacity(5 + bytes.len());
         message.push(u8::from(accepted));
         message.extend_from_slice(&len.to_le_bytes());
-        message.extend_from_slice(trimmed);
+        message.extend_from_slice(bytes);
         self.stream.write_all(&message)?;
         self.stream.flush()
     }
@@ -59,6 +64,7 @@ pub struct Submissions {
     path: PathBuf,
     listener: UnixListener,
     max_bytes: usize,
+    reply_limit: usize,
 }
 
 impl AsFd for Submissions {
@@ -105,6 +111,7 @@ impl Submissions {
             path,
             listener,
             max_bytes,
+            reply_limit: if name == DECISIONS_SOCKET_NAME { MAX_DECISION_BYTES } else { MAX_REPLY_BYTES },
         })
     }
 
@@ -118,6 +125,7 @@ impl Submissions {
                     stream,
                     expires: Instant::now() + IO_TIMEOUT,
                     max_bytes: self.max_bytes,
+                    reply_limit: self.reply_limit,
                     header: [0; 4],
                     used: 0,
                     payload: Vec::new(),
@@ -135,6 +143,7 @@ pub struct Incoming {
     stream: UnixStream,
     expires: Instant,
     max_bytes: usize,
+    reply_limit: usize,
     header: [u8; 4],
     used: usize,
     payload: Vec<u8>,
@@ -160,6 +169,7 @@ impl Incoming {
         let _ = PendingSubmission {
             payload: Vec::new(),
             stream: self.stream,
+            reply_limit: self.reply_limit,
         }
         .reply(false, reason);
     }
@@ -214,6 +224,7 @@ impl Incoming {
         Ok(Progress::Complete(PendingSubmission {
             payload: self.payload,
             stream: self.stream,
+            reply_limit: self.reply_limit,
         }))
     }
 }
@@ -228,6 +239,7 @@ impl Drop for Submissions {
 pub struct Submitter {
     path: PathBuf,
     max_bytes: usize,
+    reply_limit: usize,
 }
 
 impl Submitter {
@@ -235,6 +247,7 @@ impl Submitter {
         Self {
             path: tape_dir.join(SOCKET_NAME),
             max_bytes: MAX_SUBMISSION_BYTES,
+            reply_limit: MAX_REPLY_BYTES,
         }
     }
 
@@ -242,6 +255,7 @@ impl Submitter {
         Self {
             path: tape_dir.join(DECISIONS_SOCKET_NAME),
             max_bytes: MAX_DECISION_BYTES,
+            reply_limit: MAX_DECISION_BYTES,
         }
     }
 
@@ -250,6 +264,7 @@ impl Submitter {
         Self {
             path: tape_dir.join(PINS_SOCKET_NAME),
             max_bytes: MAX_DECISION_BYTES,
+            reply_limit: MAX_REPLY_BYTES,
         }
     }
 
@@ -295,7 +310,7 @@ impl Submitter {
         let expires = Instant::now() + IO_TIMEOUT;
         let stream = self.connect()?;
         stream.set_nonblocking(true)?;
-        Ok(PreparedSubmission { stream, expires, max_bytes: self.max_bytes })
+        Ok(PreparedSubmission { stream, expires, max_bytes: self.max_bytes, reply_limit: self.reply_limit })
     }
 
     /// Submit a complete frame without waiting for venue feedback.
@@ -311,7 +326,7 @@ impl Submitter {
                 Err(e) => return Err(e),
             }
         }
-        Ok(PendingReply { stream, status: None })
+        Ok(PendingReply { stream, status: None, reply_limit: self.reply_limit })
     }
 }
 
@@ -350,6 +365,7 @@ pub struct PreparedSubmission {
     stream: UnixStream,
     expires: Instant,
     max_bytes: usize,
+    reply_limit: usize,
 }
 
 impl PreparedSubmission {
@@ -379,7 +395,8 @@ impl Writing {
         self.written == self.header.len() + self.payload.len()
     }
 
-    fn advance(&mut self, authorized: impl FnOnce() -> bool) -> Result<(), WriteFailure> {
+    /// Attempt one nonblocking write on an incomplete frame at its current offset.
+    pub fn advance(&mut self, authorized: impl FnOnce() -> bool) -> Result<(), WriteFailure> {
         let failure = |e| if self.written > 0 { WriteFailure::Uncertain(e) } else { WriteFailure::Unsent(e) };
         if self.connection.expired() {
             return Err(failure(io::ErrorKind::TimedOut.into()));
@@ -401,13 +418,14 @@ impl Writing {
         while !self.complete() {
             self.advance(&mut authorized)?;
         }
-        Ok(PendingReply { stream: self.connection.stream, status: None })
+        Ok(PendingReply { stream: self.connection.stream, status: None, reply_limit: self.connection.reply_limit })
     }
 }
 
 pub struct PendingReply {
     stream: UnixStream,
     status: Option<u8>,
+    reply_limit: usize,
 }
 impl PendingReply {
     pub fn ready(&mut self) -> io::Result<bool> {
@@ -468,7 +486,7 @@ impl PendingReply {
                 "reply length overflow",
             ))
         })?;
-        if rlen > MAX_REPLY_BYTES {
+        if rlen > self.reply_limit {
             return Err(Unrecorded::Unanswered(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "reply exceeds maximum size",
@@ -506,6 +524,30 @@ mod tests {
     use crate::clock::now;
 
     #[test]
+    fn decision_replies_are_whole_and_other_lanes_refuse_oversize() {
+        let path = std::env::temp_dir().join(format!("reply-{}", std::process::id()));
+        for (listener, client, large) in [
+            (Submissions::bind_decisions(&path).unwrap(), Submitter::decisions(&path), true),
+            (Submissions::bind(&path).unwrap(), Submitter::new(&path), false),
+            (Submissions::bind_pins(&path).unwrap(), Submitter::pins(&path), false),
+        ] {
+            let reply = client.begin(b"request").unwrap();
+            let incoming = listener.try_begin().unwrap().unwrap();
+            let Progress::Complete(pending) = incoming.advance().unwrap() else { panic!("partial") };
+            let text = "x".repeat(MAX_REPLY_BYTES + 1);
+            let expected = text.clone();
+            let writer = std::thread::spawn(move || pending.reply(true, &text));
+            if large {
+                assert_eq!(reply.finish().unwrap(), expected);
+            } else {
+                assert_eq!(reply.finish().unwrap_err().to_string(), "submission refused: reply_exceeds_maximum_size");
+            }
+            writer.join().unwrap().unwrap();
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn revocation_prevents_the_first_byte_and_stops_a_partial_frame() {
         let (client, mut server) = UnixStream::pair().unwrap();
         client.set_nonblocking(true).unwrap();
@@ -513,6 +555,7 @@ mod tests {
             stream: client.try_clone().unwrap(),
             expires: Instant::now() + IO_TIMEOUT,
             max_bytes: MAX_SUBMISSION_BYTES,
+            reply_limit: MAX_REPLY_BYTES,
         };
         let bytes = vec![0x41; MAX_SUBMISSION_BYTES];
         let length = header(&bytes, MAX_SUBMISSION_BYTES).unwrap();
@@ -536,6 +579,7 @@ mod tests {
             stream: client,
             expires: Instant::now() + IO_TIMEOUT,
             max_bytes: MAX_SUBMISSION_BYTES,
+            reply_limit: MAX_REPLY_BYTES,
         };
         let bytes = vec![0x41; MAX_SUBMISSION_BYTES];
         let frame = connection.start(bytes.clone(), || true).unwrap();
@@ -560,6 +604,7 @@ mod tests {
             stream,
             expires,
             max_bytes: MAX_SUBMISSION_BYTES,
+            reply_limit: MAX_REPLY_BYTES,
             header: [0; 4],
             used: 0,
             payload: Vec::new(),

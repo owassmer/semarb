@@ -86,9 +86,8 @@ fn preview_fee(
         &[("order_entry".into(), "api".into())],
         &at,
     )?;
-    let Opt::Some { value } =
-        terms.fill_fee(&terms.taker_fee, &p.quantity, &p.limit)
-    else {
+    let schedule = terms.taker_fee.as_ref().map_err(|&reason| reason)?;
+    let Opt::Some { value } = terms.fill_fee(schedule, &p.quantity, &p.limit) else {
         return Err("no one-fill charge");
     };
     Ok(*fee == value)

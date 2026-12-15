@@ -1544,7 +1544,7 @@ def test_a_release_gate_keeps_the_shipping_target_and_publishes_what_it_tested(t
     monkeypatch.setenv("SEMARB_XTASK_GATE_LAND", "1")
     monkeypatch.setenv("SEMARB_XTASK_TEST_CACHE", "/fast/ci-test-results")
     sha = "b" * 40
-    verdict = runner.run_ci_job({"sha": sha, "mode": "release-gate"})
+    verdict = runner.run_ci_job({"sha": sha, "mode": "release-gate", "priority": 0, "land_candidate": True})
     assert verdict["status"] == "PASS"
     env = steps[0]["env"]
     assert "SEMARB_XTASK_GATE_LAND" not in env
@@ -1558,6 +1558,19 @@ def test_a_release_gate_keeps_the_shipping_target_and_publishes_what_it_tested(t
     assert (tmp_path / "verdicts" / "release-gate" / f"{sha}.json").is_file()
     # A release gate never makes the land targets.
     assert not (fast / "ci-land").exists()
+
+
+def test_a_historical_release_cannot_evict_shipping_units(tmp_path, monkeypatch):
+    runner, fast, steps, published = _gate_world(tmp_path, monkeypatch)
+    sha = "f" * 40
+    verdict = runner.run_ci_job({"sha": sha, "mode": "release-gate", "priority": 2})
+    assert verdict["status"] == "PASS" and published == [sha]
+    env = steps[0]["env"]
+    assert env["SEMARB_XTASK_CLIPPY_DIR"] == str(fast / "ci-clippy-branch")
+    assert env["CARGO_TARGET_DIR"] == str(fast / "ci-artifacts")
+    unit = Path("release/deps/libdep.rlib")
+    (fast / "ci-artifacts" / unit).write_bytes(b"old")
+    assert (fast / "ci-release" / unit).read_bytes() == b"dep\n"
 
 
 def test_a_seeded_target_is_copied_once_and_never_half(tmp_path: Path, monkeypatch) -> None:
@@ -1674,13 +1687,14 @@ def test_release_submissions_join_only_a_gate_covering_their_request(tmp_path, m
     assert runner.queue_rank(other) < runner.queue_rank(wip)
 
 
-def test_shipping_job_reclaims_the_slot_from_a_running_branch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["release", "release-gate"])
+def test_shipping_job_reclaims_the_slot_from_a_running_branch(tmp_path, monkeypatch, mode):
     runner = _load("ci_runner")
     monkeypatch.setattr(runner, "QUEUE_DIR", tmp_path)
     monkeypatch.setattr(runner, "HOLDS_DIR", tmp_path / "holds")
     release = {"sha": "b" * 40, "mode": "release-gate", "priority": -1, "merge": True}
     runner.atomic_write_json(tmp_path / "release.json", release)
-    branch = {"sha": "a" * 40, "mode": "release", "priority": 2}
+    branch = {"sha": "a" * 40, "mode": mode, "priority": 2}
     stop = runner.LaneStop(enabled=True)
     with ThreadPoolExecutor(max_workers=1) as pool:
         lane = pool.submit(runner.run_step, _sh("sleep 20"), cwd=tmp_path, env=os.environ.copy(),
@@ -1726,3 +1740,54 @@ def test_verified_products_reject_a_different_revision_and_file(tmp_path):
     binary.write_bytes(b"altered")
     with pytest.raises(ValueError, match="changed"):
         runner.verify_products(manifest, sha, tmp_path, targets)
+
+
+def test_gate_clock_starts_at_source_publication_and_rejects_a_mismatched_ref(tmp_path, monkeypatch):
+    runner = _load("ci_runner")
+    for name in ("REPO_BARE", "QUEUE_DIR", "VERDICTS_DIR", "DROPPED_DIR", "IN_PROGRESS_DIR"):
+        monkeypatch.setattr(runner, name, tmp_path / name)
+    sha = "b" * 40
+    ref = f"refs/ci/commit-{sha[:12]}"
+    source = runner.REPO_BARE / ref
+    source.parent.mkdir(parents=True)
+    source.write_text(sha + "\n")
+    os.utime(source, (100, 100))
+    job = {"sha": sha, "mode": "release-gate", "ref": ref, "priority": -1, "merge": True}
+    runner.enqueue_job(job)
+    path, queued = runner._read_queue()[0]
+    assert queued["published_ns"] == 100_000_000_000 < queued["enqueued_ns"]
+    path.unlink()
+    source.write_text("a" * 40)
+    runner.enqueue_job(job)
+    assert "published_ns" not in runner._read_queue()[0][1]
+
+
+def test_runner_upgrade_requires_its_own_green_suite_and_leaves_application_tip_alone(tmp_path, monkeypatch):
+    world = _land_world(tmp_path, monkeypatch)
+    runner = world["runner"]
+    root = tmp_path / "scheduler"
+    root.mkdir()
+    monkeypatch.setattr(runner, "CI_ROOT", root)
+    monkeypatch.setattr(runner, "VENV_BIN", root)
+    dest = root / "ci_runner.py"
+    dest.write_text("old")
+    checkout = tmp_path / "candidate"
+    subprocess.run(["git", "clone", "-q", str(runner.REPO_BARE), str(checkout)], check=True)
+    candidate = checkout / ".agents/tools/ci_runner.py"
+    candidate.parent.mkdir(parents=True, exist_ok=True)
+    candidate.write_text("print('verified')\n")
+    _git(checkout, "add", ".")
+    _git(checkout, "-c", "user.email=test@local", "-c", "user.name=Test", "commit", "-qm", "runner")
+    sha = _git(checkout, "rev-parse", "HEAD")
+    _git(checkout, "push", "origin", "HEAD:refs/ci/runner")
+    tip = runner.integration_tip()
+    suite = root / "pytest"
+    suite.symlink_to("/usr/bin/false")
+    with pytest.raises(subprocess.CalledProcessError):
+        runner.install_runner(sha)
+    assert dest.read_text() == "old"
+    suite.unlink()
+    suite.symlink_to("/usr/bin/true")
+    runner.install_runner(sha)
+    assert dest.read_bytes() == candidate.read_bytes()
+    assert runner.integration_tip() == tip

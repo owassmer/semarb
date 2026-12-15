@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use intake::guards::{book_breached, stream_breached};
 use intake::liquidity::{scaled_i64_to_q, CellWitness};
-use tape::shm::cells::{CellRead, CellsReader, SeriesValue, NO_SEQUENCE, NO_STREAM, NO_VALID_TIME};
+use tape::shm::cells::{CellRead, CellsReader, PreparedBook, PreparedSeries, SweepError, NO_SEQUENCE, NO_STREAM, NO_VALID_TIME};
 use view::encoding::{Encoded, Input};
 use view::{Act, Exercise, GuardSource, MarketRead, OrderRequest};
 
@@ -36,6 +36,11 @@ pub(super) fn decode(payload: &[u8]) -> Option<Exercise> {
 
 /// Common structural, order and clock checks for live admission and replay.
 pub(crate) fn check(exercise: &Exercise, now: u64) -> Result<(), &'static str> {
+    structure(exercise)?;
+    clocks(exercise, now)
+}
+
+fn structure(exercise: &Exercise) -> Result<(), &'static str> {
     let request = &exercise.request;
     if exercise.reads.is_empty() {
         if requires_quote_reads(request) {
@@ -58,16 +63,6 @@ pub(crate) fn check(exercise: &Exercise, now: u64) -> Result<(), &'static str> {
         if read.generation != decision.cut || read.version != decision.menu {
             return Err("market_decision_mismatch");
         }
-        if read.cut == 0 || read.cell_sequence == 0 || !read.cell_sequence.is_multiple_of(2) {
-            return Err("invalid_market_publication");
-        }
-        let valid_until = read.stamp.monotonic_ns.checked_add(read.max_age_ns)
-            .ok_or("market_age_overflow")?;
-        if now < read.stamp.monotonic_ns || now >= request.deadline_monotonic_ns
-            || request.deadline_monotonic_ns > valid_until
-        {
-            return Err("market_read_expired_or_extended");
-        }
         match request.guards.get(index) {
             Some(guard) if read.source == guard.source => {}
             Some(_) => return Err("wrong_guard_read"),
@@ -88,6 +83,23 @@ pub(crate) fn check(exercise: &Exercise, now: u64) -> Result<(), &'static str> {
                     return Err("invalid_series_identity");
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn clocks(exercise: &Exercise, now: u64) -> Result<(), &'static str> {
+    let request = &exercise.request;
+    for read in &exercise.reads {
+        if read.cut == 0 || read.cell_sequence == 0 || !read.cell_sequence.is_multiple_of(2) {
+            return Err("invalid_market_publication");
+        }
+        let valid_until = read.stamp.monotonic_ns.checked_add(read.max_age_ns)
+            .ok_or("market_age_overflow")?;
+        if now < read.stamp.monotonic_ns || now >= request.deadline_monotonic_ns
+            || request.deadline_monotonic_ns > valid_until
+        {
+            return Err("market_read_expired_or_extended");
         }
     }
     Ok(())
@@ -122,60 +134,184 @@ pub(super) fn check_book(guard: Option<&view::QuoteGuard>, book: &CellRead) -> R
     Ok(())
 }
 
-/// Check both the declared source coordinates and the live cell. A changed
-/// publication requires a new reaction even when it would still clear a guard.
-pub(super) fn validate(
-    exercise: &Exercise,
-    reader: &Reader,
+/// The preparation thread alone resolves names and maps files. Each grant
+/// owns the exact mappings it was issued against, including the origin mark.
+pub(crate) struct Sources {
+    path: std::path::PathBuf,
     run: u64,
-    now: u64,
-) -> Result<(), &'static str> {
-    check(exercise, now)?;
-    let mut cells = reader.try_lock().map_err(|_| "market_reader_busy")?;
-    let mut book = CellRead::default();
-    let mut tick = SeriesValue::default();
-    for (index, read) in exercise.reads.iter().enumerate() {
-        if read.run != run || cells.run() != run {
+    reader: Option<CellsReader>,
+}
+
+impl Sources {
+    pub(crate) fn new(path: std::path::PathBuf, run: u64) -> Self {
+        Self { path, run, reader: None }
+    }
+
+    pub(super) fn bind(&mut self, template: &Exercise, split: bool) -> Result<Market, &'static str> {
+        structure(template)?;
+        let request = &template.request;
+        let target = match &request.act {
+            Act::Enter { listing, post_only: false, .. } if split => Some(listing),
+            Act::Enter { .. } | Act::Cancel { .. } | Act::RfqQuote { .. } => None,
+        };
+        if template.reads.is_empty() && target.is_none() {
+            return Ok(Market { inputs: Vec::new(), target: None });
+        }
+        if self.reader.as_ref().is_none_or(|reader| !reader.current()) {
+            self.reader = Some(CellsReader::open(&self.path).map_err(|_| "missing_market_cells")?);
+        }
+        let reader = self.reader.as_mut().ok_or("missing_market_cells")?;
+        if reader.run() != self.run || !reader.current() {
             return Err("foreign_market_run");
         }
-        let guard = exercise.request.guards.get(index);
-        match &read.source {
-            GuardSource::Book { origin, listing } => {
-                let id = listing.id();
-                if cells.slot(origin, id.registry(), id.code()) != Some(read.slot)
-                    || !cells.read(read.slot, &mut book)
-                    || book.flags & !(NO_SEQUENCE | NO_STREAM) != 0
-                    || read.epoch != Some(book.epoch)
-                    || !same_read(read, book.seq, book.receipt, book.wall_ns, book.monotonic_ns,
-                        (book.flags & NO_STREAM == 0).then_some(book.stream_id))
-                {
-                    return Err("market_book_changed");
-                }
-                check_book(guard, &book)?;
+        let mut inputs: Vec<_> = template.reads.iter().map(|read| {
+            if read.run != self.run {
+                return Err("foreign_market_run");
             }
-            GuardSource::Stream { party, quantity } => {
-                let label = read.stream_label.as_ref().ok_or("missing_series_label")?;
-                if cells.series(
-                    (party.id().registry(), party.id().code()),
-                    (quantity.id().registry(), quantity.id().code()), label.as_bytes(),
-                ) != Some(read.slot)
-                    || !cells.read_series(read.slot, &mut tick)
-                    || tick.flags & !(tape::shm::cells::BINARY | NO_STREAM | NO_VALID_TIME) != 0
-                    || read.valid_ns != (tick.flags & NO_VALID_TIME == 0).then_some(tick.valid_ns)
-                    || !same_read(read, tick.seq, tick.receipt, tick.wall_ns, tick.monotonic_ns,
-                        (tick.flags & NO_STREAM == 0).then_some(tick.stream_id))
-                {
-                    return Err("market_series_changed");
+            match &read.source {
+                GuardSource::Book { origin, listing } => {
+                    let id = listing.id();
+                    if reader.slot(origin, id.registry(), id.code()) != Some(read.slot) {
+                        return Err("market_book_changed");
+                    }
+                    pin_book(reader, origin, read.slot, Some(read))
                 }
-                let value = intake::book_cells::series_quantity(tick.value, tick.scale, tick.flags)
-                    .ok_or("invalid_series_scale")?;
-                if stream_breached(guard.ok_or("missing_series_guard")?, &value) {
-                    return Err("series_guard_breached");
+                GuardSource::Stream { party, quantity } => {
+                    let label = read.stream_label.as_ref().ok_or("missing_series_label")?;
+                    if reader.series(
+                        (party.id().registry(), party.id().code()),
+                        (quantity.id().registry(), quantity.id().code()), label.as_bytes(),
+                    ) != Some(read.slot) {
+                        return Err("market_series_changed");
+                    }
+                    let series = reader.prepare_series(read.slot).ok_or("market_series_changed")?;
+                    Ok(Source::Series(series))
+                }
+            }
+        }).collect::<Result<_, _>>()?;
+        let target = if let Some(listing) = target {
+            let id = listing.id();
+            let slot = reader.slot(&request.origin, id.registry(), id.code()).ok_or("market_book_changed")?;
+            let index = match template.reads.iter().rposition(|read| matches!(
+                &read.source, GuardSource::Book { origin, listing: held }
+                    if origin == &request.origin && held == listing
+            )) {
+                Some(index) => index,
+                None => {
+                    let index = inputs.len();
+                    inputs.push(pin_book(reader, &request.origin, slot, None)?);
+                    index
+                }
+            };
+            Some((index, slot))
+        } else {
+            None
+        };
+        Ok(Market { inputs, target })
+    }
+}
+
+fn pin_book(reader: &mut CellsReader, origin: &str, slot: u32, read: Option<&MarketRead>) -> Result<Source, &'static str> {
+    let mut image = CellRead::default();
+    if !reader.read(slot, &mut image) || image.flags & !(NO_SEQUENCE | NO_STREAM) != 0
+        || read.is_some_and(|read| Some(image.epoch) != read.epoch
+            || (image.flags & NO_STREAM == 0).then_some(image.stream_id) != read.stream_id)
+    {
+        return Err("market_book_changed");
+    }
+    let owner = reader.slot(origin, b"", b"").ok_or("market_book_changed")?;
+    let book = reader.prepare_book(slot, owner, image.epoch, image.seq).ok_or("market_book_changed")?;
+    Ok(Source::Book(book, Mutex::new(image)))
+}
+
+fn book_error(error: SweepError) -> &'static str {
+    match error {
+        SweepError::Replaced | SweepError::Retired => "market_book_changed",
+        SweepError::Moved => "market_ladder_moved",
+    }
+}
+
+enum Source {
+    Book(PreparedBook, Mutex<CellRead>),
+    Series(PreparedSeries),
+}
+
+pub(super) struct Market {
+    inputs: Vec<Source>,
+    target: Option<(usize, u32)>,
+}
+
+impl Market {
+    /// Only the checked slot can supply the exercised target image.
+    pub(super) fn target(&self, exercise: &Exercise) -> Result<Option<(u32, CellRead)>, &'static str> {
+        let Some((index, slot)) = self.target else { return Ok(None) };
+        let Source::Book(book, image) = &self.inputs[index] else {
+            return Err("market_target_mismatch");
+        };
+        let mut image = image.try_lock().map_err(|_| "market_reader_busy")?;
+        let storage = std::mem::take(&mut *image);
+        let full = match exercise.reads.get(index) {
+            Some(read) => book.copy_at(read.cell_sequence, storage),
+            None => book.copy_current(storage),
+        }.map_err(book_error)?;
+        Ok(Some((slot, full)))
+    }
+
+    pub(super) fn verify_target(&self, sequence: Option<u64>) -> Result<(), &'static str> {
+        let Some((index, _)) = self.target else { return Ok(()) };
+        let Source::Book(book, _) = &self.inputs[index] else {
+            return Err("market_target_mismatch");
+        };
+        book.verify_at(sequence.ok_or("market_target_mismatch")?).map_err(book_error)
+    }
+
+    /// Both compact and complete requests have passed the immutable slot
+    /// commitment. Recheck only the actual publication and current clocks.
+    pub(super) fn validate(&self, exercise: &Exercise, run: u64, now: u64) -> Result<(), &'static str> {
+        clocks(exercise, now)?;
+        if self.inputs.len() < exercise.reads.len() {
+            return Err("incomplete_market_reads");
+        }
+        for (index, (source, read)) in self.inputs.iter().zip(&exercise.reads).enumerate() {
+            if read.run != run {
+                return Err("foreign_market_run");
+            }
+            let guard = exercise.request.guards.get(index);
+            match source {
+                Source::Book(book, image) => {
+                    if read.valid_ns.is_some() {
+                        return Err("invalid_book_identity");
+                    }
+                    let mut image = image.try_lock().map_err(|_| "market_reader_busy")?;
+                    *image = book.touch_at(read.cell_sequence, std::mem::take(&mut *image)).map_err(book_error)?;
+                    if image.flags & !(NO_SEQUENCE | NO_STREAM) != 0
+                        || read.epoch != Some(image.epoch)
+                        || !same_read(read, image.seq, image.receipt, image.wall_ns, image.monotonic_ns,
+                            (image.flags & NO_STREAM == 0).then_some(image.stream_id))
+                    {
+                        return Err("market_book_changed");
+                    }
+                    check_book(guard, &image)?;
+                }
+                Source::Series(series) => {
+                    let tick = series.read_at(read.cell_sequence).map_err(|_| "market_series_changed")?;
+                    if tick.flags & !(tape::shm::cells::BINARY | NO_STREAM | NO_VALID_TIME) != 0
+                        || read.valid_ns != (tick.flags & NO_VALID_TIME == 0).then_some(tick.valid_ns)
+                        || !same_read(read, tick.seq, tick.receipt, tick.wall_ns, tick.monotonic_ns,
+                            (tick.flags & NO_STREAM == 0).then_some(tick.stream_id))
+                    {
+                        return Err("market_series_changed");
+                    }
+                    let value = intake::book_cells::series_quantity(tick.value, tick.scale, tick.flags)
+                        .ok_or("invalid_series_scale")?;
+                    if stream_breached(guard.ok_or("missing_series_guard")?, &value) {
+                        return Err("series_guard_breached");
+                    }
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -183,7 +319,12 @@ mod tests {
     use super::*;
     use exact::name::{Agreement, Party, Quantity, Scoped};
     use exact::num::Q;
-    use tape::shm::cells::{CellBook, Cells};
+    use tape::shm::cells::{CellBook, Cells, SeriesValue};
+
+    fn validate(exercise: &Exercise, reader: &Mutex<Sources>, run: u64, now: u64) -> Result<(), &'static str> {
+        let market = reader.lock().unwrap().bind(exercise, true)?;
+        market.validate(exercise, run, now)
+    }
     use view::{DecisionRef, OrderIntent, QuoteGuard, Stamp};
 
     #[test]
@@ -217,7 +358,7 @@ mod tests {
             bid_scales: (2, 0), ask_scales: (2, 0), flags: 0, bids: &[(45, 10)], asks: &[(47, 5)],
         };
         cells.write(book, &snapshot).expect("publish");
-        let reader = Arc::new(Mutex::new(CellsReader::open(&path).expect("reader")));
+        let reader = Mutex::new(Sources::new(path.clone(), 13));
         let upstream = MarketRead {
             source: source.clone(), stream_label: Some("BRTI".into()), run: 13, slot, cell_sequence: 2,
             epoch: None, stream_id: Some(69), generation: 39, version: [7; 32], cut: 41,
@@ -244,7 +385,44 @@ mod tests {
         assert!(decode(&bytes).is_some_and(|decoded| decoded == good));
         bytes.pop();
         assert!(decode(&bytes).is_none());
-        assert_eq!(validate(&good, &reader, 13, 99), Ok(()));
+        // Exact cold encoding must survive varying LEB lengths and both
+        // validity tags, including repeated authorization on the same slot.
+        let mut template = good.clone();
+        view::encoding::GrantTrigger::reset(&mut template);
+        let wal = super::super::GrantBytes::prepare(&template);
+        for value in [0, 1, 127, 128, 16_384, u64::MAX] {
+            let mut exercise = good.clone();
+            exercise.request.deadline_monotonic_ns = value;
+            for read in &mut exercise.reads {
+                read.cell_sequence = value;
+                read.cut = value;
+                read.stamp = Stamp { wall_ns: value, monotonic_ns: value };
+            }
+            exercise.reads[0].valid_ns = (value != 0).then_some(value);
+            let mut written = Vec::new();
+            wal.write(&mut written, &exercise).unwrap();
+            let mut canonical = Vec::new();
+            exercise.encode(&mut canonical);
+            assert_eq!(written, serde_json::to_vec(&canonical).unwrap());
+        }
+        assert!(wal.write(&mut Vec::new(), &Exercise {
+            request: good.request.clone(), reads: Vec::new(),
+        }).is_err());
+        let pinned = reader.lock().unwrap().bind(&good, true).unwrap();
+        assert_eq!(pinned.validate(&good, 13, 99), Ok(()));
+        assert_eq!(pinned.target(&good).unwrap().unwrap().0, book);
+        let mut gtc = good.clone();
+        if let Act::Enter { immediate, .. } = &mut gtc.request.act {
+            *immediate = false;
+        }
+        gtc.reads.pop();
+        let resting = reader.lock().unwrap().bind(&gtc, true).unwrap();
+        let (target_slot, admitted) = resting.target(&gtc).unwrap().unwrap();
+        assert_eq!(target_slot, book);
+        assert_eq!(resting.verify_target(Some(admitted.seq)), Ok(()));
+        let mut forged = good.clone();
+        forged.reads[1].valid_ns = Some(0);
+        assert_eq!(pinned.validate(&forged, 13, 99), Err("invalid_book_identity"));
         let mut quote = good.clone();
         quote.request.act = Act::RfqQuote {
             listing: Agreement::of(Scoped::of(b"kalshi market", b"KXBTC")),
@@ -288,9 +466,11 @@ mod tests {
         // Same price and same timestamps, another publication. A pre-WAL
         // observation is no longer authority to write.
         cells.write(book, &snapshot).expect("republish");
-        assert_eq!(validate(&good, &reader, 13, 83), Err("market_book_changed"));
+        assert_eq!(pinned.validate(&good, 13, 83), Err("market_book_changed"));
+        assert_eq!(resting.verify_target(Some(admitted.seq)), Err("market_book_changed"));
+        assert_eq!(resting.target(&gtc).unwrap().unwrap().1.seq, admitted.seq + 2);
         cells.write_series(slot, &tick);
-        assert_eq!(validate(&good, &reader, 13, 83), Err("market_series_changed"));
+        assert_eq!(pinned.validate(&good, 13, 83), Err("market_series_changed"));
         std::fs::remove_dir_all(dir).expect("temporary cells");
     }
 
@@ -310,7 +490,7 @@ mod tests {
             bids: &[(45, 10)], asks: &[(47, 5)],
         };
         cells.write(slot, &snapshot).expect("publish calm book");
-        let reader = Arc::new(Mutex::new(CellsReader::open(&path).expect("reader")));
+        let reader = Mutex::new(Sources::new(path.clone(), 21));
         let target = MarketRead {
             source: GuardSource::Book { origin: "kalshi".into(), listing: listing.clone() },
             stream_label: None, run: 21, slot, cell_sequence: 2, epoch: Some(4),

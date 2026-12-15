@@ -7,10 +7,10 @@ use desk::hot_path::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError},
         Arc,
     },
@@ -19,9 +19,15 @@ use std::{
 use tape::{
     clock,
     shm::{cells::CellsReader, changes::ChangesReader},
-    submission::{PendingReply, PreparedSubmission, Submitter, WriteFailure, Writing},
+    submission::{PendingReply, PreparedSubmission, WriteFailure, Writing},
 };
-use view::{encoding::Encoded, Exercise, MarketRead, OrderRequest};
+use view::{
+    encoding::{Encoded, GrantTrigger},
+    Exercise, MarketRead, OrderRequest,
+};
+
+#[path = "reaction/custody.rs"]
+mod custody;
 
 #[path = "reaction/wire.rs"]
 mod wire;
@@ -52,65 +58,46 @@ struct Timing {
 
 struct Dispatch {
     timing: Timing,
-    exercise: Exercise,
+    request: OrderRequest,
+    slot: usize,
+    read_count: usize,
     bytes: Vec<u8>,
 }
 
 impl Dispatch {
-    fn prepare(request: OrderRequest, inputs: &[MarketRead]) -> Self {
-        let mut exercise = Exercise {
-            request,
-            reads: inputs.to_vec(),
-        };
-        // Reserve even for a series whose first observation carried no valid time.
-        for read in &mut exercise.reads {
-            read.valid_ns = Some(0);
-        }
-        let mut bytes = Vec::new();
-        exercise.encode(&mut bytes);
-        Self {
-            exercise,
-            bytes,
-            timing: Timing::default(),
-        }
-    }
-
-    fn write(&mut self, deadline: u64, inputs: &[MarketRead]) {
+    fn write(&mut self, seq: u64, deadline: u64, inputs: &[MarketRead]) {
         self.timing.triggered_ns = clock::now().monotonic_ns;
-        self.exercise.request.deadline_monotonic_ns = deadline;
-        for (read, latest) in self.exercise.reads.iter_mut().zip(inputs) {
-            self.timing.newest_input_ns =
-                self.timing.newest_input_ns.max(latest.stamp.monotonic_ns);
-            read.cut = latest.cut;
-            read.cell_sequence = latest.cell_sequence;
-            read.stamp = latest.stamp;
-            read.valid_ns = latest.valid_ns;
-        }
-        self.bytes.clear();
-        self.exercise.encode(&mut self.bytes);
+        self.request.deadline_monotonic_ns = deadline;
+        self.timing.newest_input_ns = GrantTrigger::bind(&mut self.bytes, seq, deadline, inputs);
         self.timing.encoded_ns = clock::now().monotonic_ns;
     }
 }
 
-/// One grant belongs to one WAL record. The reader may track a pending
-/// policy alongside the active one, but only this record's ACK can arm it.
-struct Grant {
-    cut: u64,
-    boundary: AtomicU64,
-    cancelled: AtomicBool,
+struct Activation {
+    seq: u64,
+    boundary: u64,
+    sockets: Vec<Option<PreparedSubmission>>,
+    remaining: usize,
+    withdrawn: Vec<usize>,
 }
 
 pub(super) struct Plan {
-    grant: Arc<Grant>,
+    cut: u64,
     grants: Vec<Value>,
+    templates: Vec<Vec<u8>>,
+    columns: Vec<u64>,
+    activate: SyncSender<Activation>,
 }
 
-impl Drop for Plan {
-    fn drop(&mut self) {
-        if self.grant.boundary.load(Ordering::Acquire) == u64::MAX {
-            self.grant.cancelled.store(true, Ordering::Release);
-        }
-    }
+fn template(request: &OrderRequest, reads: &[MarketRead]) -> Vec<u8> {
+    let mut exercise = Exercise {
+        request: request.clone(),
+        reads: reads.to_vec(),
+    };
+    GrantTrigger::reset(&mut exercise);
+    let mut bytes = Vec::new();
+    exercise.encode(&mut bytes);
+    bytes
 }
 
 impl Plan {
@@ -118,7 +105,7 @@ impl Plan {
     /// Replacements with overlapping resources require a new custody cut.
     pub(super) fn prepare(
         snapshot: &mut Snapshot,
-        requests: Vec<OrderRequest>,
+        requests: &[OrderRequest],
         inputs: &[Dependency],
         source: &mut intake::markets::Markets,
     ) -> Result<Self, String> {
@@ -132,13 +119,18 @@ impl Plan {
         let mut bindings = Bindings::new(inputs)?;
         // Each native alternative is one act. Its legs share a predicate
         // and expiry, while custody still receives a witness per order.
-        let remaining = requests.len();
+        let mut templates = Vec::with_capacity(requests.len());
+        let mut alternatives = Vec::new();
+        let remaining = requests
+            .iter()
+            .filter(|r| !matches!(r.act, view::Act::Cancel { .. }))
+            .count();
         let mut columns = BTreeMap::new();
         let mut regions = Vec::with_capacity(remaining);
         let mut grants = Vec::with_capacity(remaining);
         let mut dispatches = Vec::with_capacity(remaining);
         let mut last_expiry = 0;
-        for request in requests {
+        for (slot, request) in requests.iter().enumerate() {
             let reference = request.decision.as_ref().ok_or("missing order decision")?;
             if reference.menu != decision.menu
                 || reference.cut != decision.cut
@@ -146,11 +138,15 @@ impl Plan {
             {
                 return Err("conditional orders span different decisions".into());
             }
+            if matches!(request.act, view::Act::Cancel { .. }) {
+                templates.push(template(request, &[]));
+                continue;
+            }
             let expiry = request.deadline_monotonic_ns;
-            let conditions = bindings.bind(&request)?;
+            let conditions = bindings.bind(request)?;
             let (grant, reads) = bindings.authorization(&request.client_order_id)?;
             grants.push(grant);
-            let authorization = Authorization::new(&request, expiry)?;
+            let authorization = Authorization::new(request, expiry)?;
             let index = *columns.entry(reference.alternative).or_insert_with(|| {
                 let index = regions.len();
                 regions.push(Region {
@@ -159,12 +155,22 @@ impl Plan {
                     certificate: decision.menu,
                     valid_from_ns: 0,
                 });
+                alternatives.push(reference.alternative);
                 dispatches.push(Vec::new());
                 index
             });
-            dispatches[index].push(Some(Dispatch::prepare(request.clone(), reads)));
+            templates.push(template(request, reads));
+            let mut bytes = Vec::new();
+            GrantTrigger::prepare(&mut bytes, slot, reads.len());
+            dispatches[index].push(Some(Dispatch {
+                request: request.clone(),
+                slot,
+                read_count: reads.len(),
+                timing: Timing::default(),
+                bytes,
+            }));
             regions[index].conditions.extend(conditions);
-            regions[index].orders.push((request, authorization));
+            regions[index].orders.push((request.clone(), authorization));
             last_expiry = last_expiry.max(expiry);
         }
         let feed = ChangesReader::open(&snapshot.feed).map_err(|e| e.to_string())?;
@@ -174,34 +180,38 @@ impl Plan {
         let cells = source.cells();
         let mut live = bindings.compile(regions)?.attach(cells, feed.position())?;
         live.prime(cells)?;
-        let grant = Arc::new(Grant {
-            cut: decision.cut,
-            boundary: AtomicU64::new(u64::MAX),
-            cancelled: AtomicBool::new(false),
-        });
+        let (activate, activation) = sync_channel(1);
         let (tx, rx) = sync_channel(remaining);
-        // Each crossing takes the next socket, regardless of region order.
-        // A single tick can activate every funded entry before any reply.
-        let (connections, ready) = (0..remaining).map(|_| sync_channel(1)).unzip();
-        let work = Work {
-            grant: grant.clone(),
+        let (retire, retired) = sync_channel(1);
+        let work = Box::new(Work {
+            cut: decision.cut,
+            activation,
+            armed: None,
             last_expiry,
             feed,
             live,
             enabled: false,
             offers: Offers {
                 dispatches,
-                ready,
-                tx,
                 failed: false,
             },
+        });
+        let policy = Policy { work, tx, retire };
+        let batch = Batch {
+            packets: rx,
+            retired,
         };
-        let batch = Batch { packets: rx };
         snapshot
             .prepare
-            .send(Some((work, batch, connections)))
+            .send(Some((policy, batch)))
             .map_err(|_| "reaction reader stopped")?;
-        Ok(Self { grant, grants })
+        Ok(Self {
+            cut: decision.cut,
+            grants,
+            templates,
+            columns: alternatives,
+            activate,
+        })
     }
 
     pub(super) fn authorizations(&self) -> &[Value] {
@@ -213,16 +223,7 @@ impl Plan {
 /// Trigger.region indexes all legs of the same priced alternative.
 struct Offers {
     dispatches: Vec<Vec<Option<Dispatch>>>,
-    ready: Vec<Receiver<PreparedSubmission>>,
-    tx: SyncSender<(Dispatch, Attempt)>,
     failed: bool,
-}
-
-struct Attempt {
-    // Reclaim the preallocated mailbox off the reader thread, even when
-    // the first write consumed its socket.
-    connection: Receiver<PreparedSubmission>,
-    started: Option<Result<Writing, WriteFailure>>,
 }
 
 fn authorized(request: &OrderRequest, current: &AtomicU64) -> bool {
@@ -234,52 +235,45 @@ fn authorized(request: &OrderRequest, current: &AtomicU64) -> bool {
 }
 
 impl Offers {
-    fn send(&mut self, trigger: Trigger<'_>, mut reads: &[MarketRead], current: &AtomicU64) {
+    fn send(
+        &mut self,
+        trigger: Trigger<'_>,
+        mut reads: &[MarketRead],
+        current: &AtomicU64,
+        activation: &mut Activation,
+        tx: &SyncSender<Attempt>,
+    ) {
         let group = &mut self.dispatches[trigger.region];
         for slot in group {
-            let (Some(mut packet), Some(ready)) = (slot.take(), self.ready.pop()) else {
+            let Some(mut packet) = slot.take() else {
                 self.failed = true;
                 return;
             };
-            // Bindings::compile lays out the witnesses in region order,
-            // concatenating the exact dependencies of each order.
-            let (own, rest) = reads.split_at(packet.exercise.reads.len());
+            let Some(socket) = activation.sockets[packet.slot].take() else {
+                self.failed = true;
+                return;
+            };
+            activation.remaining -= 1;
+            let (own, rest) = reads.split_at(packet.read_count);
             reads = rest;
-            packet.write(trigger.deadline_monotonic_ns, own);
-            let attempt = packet.start(ready, current);
-            self.failed |= self.tx.try_send((packet, attempt)).is_err();
+            packet.write(activation.seq, trigger.deadline_monotonic_ns, own);
+            packet.timing.ipc_begin_ns = clock::now().monotonic_ns;
+            let started = socket.start(std::mem::take(&mut packet.bytes), || {
+                authorized(&packet.request, current)
+            });
+            if matches!(&started, Ok(frame) if frame.complete()) {
+                packet.timing.ipc_written_ns = Some(clock::now().monotonic_ns);
+            }
+            self.failed |= tx.try_send((packet, started)).is_err();
         }
         debug_assert!(reads.is_empty());
     }
 }
 
-impl Dispatch {
-    fn start(&mut self, ready: Receiver<PreparedSubmission>, current: &AtomicU64) -> Attempt {
-        let started = match ready.try_recv() {
-            Ok(socket) if !socket.expired() => {
-                self.timing.ipc_begin_ns = clock::now().monotonic_ns;
-                let result = socket
-                    .start(std::mem::take(&mut self.bytes), || {
-                        authorized(&self.exercise.request, current)
-                    })
-                    .inspect(|frame| {
-                        if frame.complete() {
-                            self.timing.ipc_written_ns = Some(clock::now().monotonic_ns);
-                        }
-                    });
-                Some(result)
-            }
-            _ => None,
-        };
-        Attempt {
-            connection: ready,
-            started,
-        }
-    }
-}
-
 struct Work {
-    grant: Arc<Grant>,
+    cut: u64,
+    activation: Receiver<Activation>,
+    armed: Option<Activation>,
     last_expiry: u64,
     feed: ChangesReader,
     live: Live,
@@ -288,23 +282,39 @@ struct Work {
 }
 
 impl Work {
-    /// At most one receipt per pass. A burst cannot keep a new authorization
-    /// or a revocation from taking effect on the other policy.
-    fn step(&mut self, generation: &AtomicU64) -> Result<bool, String> {
+    fn step(&mut self, generation: &AtomicU64, tx: &SyncSender<Attempt>) -> Result<bool, String> {
         let current = generation.load(Ordering::Acquire);
-        if self.grant.cancelled.load(Ordering::Acquire)
-            || self.grant.cut < current
-            || clock::now().monotonic_ns >= self.last_expiry
-        {
+        if self.cut < current || clock::now().monotonic_ns >= self.last_expiry {
             return Ok(false);
         }
+        if self.armed.is_none() {
+            match self.activation.try_recv() {
+                Ok(activation) => self.armed = Some(activation),
+                Err(TryRecvError::Disconnected) => return Ok(false),
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         let offers = &mut self.offers;
-        let mut emit =
-            |trigger: Trigger<'_>, reads: &[MarketRead]| offers.send(trigger, reads, generation);
-        if !self.enabled
-            && current == self.grant.cut
-            && self.feed.position() >= self.grant.boundary.load(Ordering::Acquire)
-        {
+        let activate = !self.enabled
+            && current == self.cut
+            && self
+                .armed
+                .as_ref()
+                .is_some_and(|grant| self.feed.position() >= grant.boundary);
+        if activate {
+            let grant = self.armed.as_ref().ok_or("missing custody readiness")?;
+            for &region in &grant.withdrawn {
+                self.live.withdraw_region(region)?;
+            }
+        }
+        let mut emit = |trigger: Trigger<'_>, reads: &[MarketRead]| {
+            if let Some(grant) = &mut self.armed {
+                offers.send(trigger, reads, generation, grant, tx);
+            } else {
+                offers.failed = true;
+            }
+        };
+        if activate {
             self.live.authorize(&mut emit)?;
             self.enabled = true;
         }
@@ -314,22 +324,26 @@ impl Work {
         if offers.failed {
             return Err("reaction dispatch lost its receiver or unique slot".into());
         }
-        Ok(!offers.ready.is_empty())
+        Ok(self.armed.as_ref().is_none_or(|grant| grant.remaining != 0))
     }
 }
 
-type Connections = Vec<SyncSender<PreparedSubmission>>;
-type Registration = Option<(Work, Batch, Connections)>;
+type Attempt = (Dispatch, Result<Writing, WriteFailure>);
 
-fn consume(
-    plans: Receiver<Registration>,
-    current: Arc<AtomicU64>,
-    dispatch: Sender<Batch>,
-    warm: Sender<Connections>,
-) {
+// The reader transfers the entire mapping, unused sockets and order storage
+// to the submitter in one preallocated slot. Dropping tx ends the packet loop.
+struct Policy {
+    work: Box<Work>,
+    tx: SyncSender<Attempt>,
+    retire: SyncSender<Box<Work>>,
+}
+
+type Registration = Option<(Policy, Batch)>;
+
+fn consume(plans: Receiver<Registration>, current: Arc<AtomicU64>, dispatch: Sender<Batch>) {
     // The caller serializes WAL commits. Its active and pending policies
     // share this thread, each on its own cursor of the same mapped feed.
-    let mut policies: Vec<Work> = Vec::with_capacity(2);
+    let mut policies: Vec<Policy> = Vec::with_capacity(2);
     loop {
         let next = if policies.is_empty() {
             match plans.recv() {
@@ -340,9 +354,9 @@ fn consume(
             plans.try_recv()
         };
         match next {
-            Ok(Some((work, batch, connections))) => {
+            Ok(Some((work, batch))) => {
                 policies.push(work);
-                if warm.send(connections).is_err() || dispatch.send(batch).is_err() {
+                if dispatch.send(batch).is_err() {
                     eprintln!("decide reaction submitter stopped");
                     return;
                 }
@@ -350,49 +364,92 @@ fn consume(
             Ok(None) | Err(TryRecvError::Disconnected) => return,
             Err(TryRecvError::Empty) => std::hint::spin_loop(),
         }
-        policies.retain_mut(|work| match work.step(&current) {
-            Ok(keep) => keep,
-            Err(reason) => {
-                eprintln!("decide reaction at {}: {reason}", work.grant.cut);
-                false
+        let mut index = 0;
+        while index < policies.len() {
+            let policy = &mut policies[index];
+            match policy.work.step(&current, &policy.tx) {
+                Ok(true) => {
+                    index += 1;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(reason) => eprintln!("decide reaction at {}: {reason}", policy.work.cut),
             }
-        });
+            let Policy { work, tx, retire } = policies.remove(index);
+            if retire.try_send(work).is_err() {
+                eprintln!("decide reaction retirement receiver stopped");
+                return;
+            }
+            drop(tx);
+        }
+    }
+}
+
+/// Give a started IPC frame one more nonblocking write. A completed frame
+/// still owns its reply when a newer decision has superseded its grant.
+fn advance_write(
+    attempt: &mut Result<Writing, WriteFailure>,
+    order: &OrderRequest,
+    current: &AtomicU64,
+) -> bool {
+    let Ok(frame) = attempt else { return true };
+    if frame.complete() {
+        return true;
+    }
+    match frame.advance(|| authorized(order, current)) {
+        Ok(()) => frame.complete(),
+        Err(error) => {
+            *attempt = Err(error);
+            true
+        }
+    }
+}
+
+/// Admit one new attempt each turn while rotating partial frames. Only sleep
+/// when no socket has outstanding bytes.
+fn next_write(
+    packets: &Receiver<Attempt>,
+    partial: &mut VecDeque<Attempt>,
+    current: &AtomicU64,
+) -> Option<Attempt> {
+    loop {
+        let (packet, mut write) = if partial.is_empty() {
+            let Ok(packet) = packets.recv() else {
+                return None;
+            };
+            packet
+        } else {
+            if let Ok(packet) = packets.try_recv() {
+                partial.push_back(packet);
+            }
+            partial.pop_front()?
+        };
+        if advance_write(&mut write, &packet.request, current) {
+            return Some((packet, write));
+        }
+        partial.push_back((packet, write));
     }
 }
 
 /// The socket worker sleeps between crossings. It can finish a partial
 /// frame but never starts a second frame for an order the reader attempted.
 struct Batch {
-    packets: Receiver<(Dispatch, Attempt)>,
+    packets: Receiver<Attempt>,
+    retired: Receiver<Box<Work>>,
 }
 
 impl Batch {
     fn submit(
         self,
-        orders: &Submitter,
         current: &AtomicU64,
         replies: &Sender<(String, Timing, PendingReply)>,
         tracker: &wire::Tracker,
     ) -> Result<(), &'static str> {
-        for (packet, attempt) in self.packets {
-            let request = packet.exercise.request;
+        let mut partial = VecDeque::new();
+        while let Some((packet, start)) = next_write(&self.packets, &mut partial, current) {
+            let request = packet.request;
             let mut timing = packet.timing;
             let valid = || authorized(&request, current);
-            let start = match attempt.started {
-                Some(result) => result,
-                None => {
-                    timing.ipc_begin_ns = clock::now().monotonic_ns;
-                    // Setup may have raced this tick. Only the worker can
-                    // wait for the slot, so no second connection overtakes it.
-                    let socket = match attempt.connection.recv() {
-                        Ok(socket) if !socket.expired() => Ok(socket),
-                        _ => orders.prepare(),
-                    };
-                    socket
-                        .map_err(WriteFailure::Unsent)
-                        .and_then(|socket| socket.start(packet.bytes, valid))
-                }
-            };
             let sent = start.and_then(|frame| frame.finish(valid));
             tracker.trigger(&request, &timing);
             let id = request.client_order_id;
@@ -410,6 +467,7 @@ impl Batch {
                 Err(reason) => report(&id, &timing, Err(format!("{reason:?}"))),
             }
         }
+        drop(self.retired.recv());
         Ok(())
     }
 }
@@ -437,27 +495,6 @@ impl Handle {
         // mask. The reader acknowledges its own mask before the first plan.
         #[cfg(target_os = "linux")]
         let reader = placement::reserve_reader()?;
-        // Waiting for a crossing on the active policy must never delay
-        // connection setup for a replacement pending WAL acknowledgement.
-        let (warm, pending_connections) = channel::<Connections>();
-        let connector = Submitter::new(tape);
-        let warmer = thread::Builder::new()
-            .name("reaction-connect".into())
-            .spawn(move || {
-                for connections in pending_connections {
-                    for ready in connections.into_iter().rev() {
-                        match connector.prepare() {
-                            Ok(socket) => {
-                                // The reader may already have handed off a cold write.
-                                drop(ready.try_send(socket));
-                            }
-                            Err(reason) => eprintln!("decide reaction IPC preparation: {reason}"),
-                        }
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        let orders = Submitter::new(tape);
         let current = Arc::new(AtomicU64::new(0));
         let (prepare, plans) = channel();
         let (dispatch, batches) = channel::<Batch>();
@@ -479,7 +516,7 @@ impl Handle {
             .name("reaction-submit".into())
             .spawn(move || {
                 for batch in batches {
-                    if let Err(reason) = batch.submit(&orders, &generation, &replies, &attempts) {
+                    if let Err(reason) = batch.submit(&generation, &replies, &attempts) {
                         eprintln!("decide reaction: {reason}");
                         return;
                     }
@@ -497,7 +534,7 @@ impl Handle {
                     return;
                 }
                 if started.send(Ok(())).is_ok() {
-                    consume(plans, generation, dispatch, warm);
+                    consume(plans, generation, dispatch);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -506,7 +543,7 @@ impl Handle {
             current,
             feed,
             prepare,
-            threads: vec![consumer, warmer, submitter, feedback],
+            threads: vec![consumer, submitter, feedback],
             tracker,
             audit: Some(audit),
         })
@@ -520,19 +557,14 @@ impl Handle {
         Ok(snapshot)
     }
 
-    /// Called after capture has acknowledged the decision WAL, including a hold.
-    pub(super) fn publish(&mut self, cut: u64, plan: Option<Plan>) -> Result<(), String> {
-        if cut <= self.current.load(Ordering::Acquire) {
-            return Err("conditional grant cut did not advance".into());
-        }
-        let boundary = self.feed.reserved();
-        self.current.store(cut, Ordering::Release);
-        if let Some(plan) = plan {
-            if plan.grant.cut != cut {
-                return Err("conditional grant refers to a different decision".into());
-            }
-            plan.grant.boundary.store(boundary, Ordering::Release);
-        }
+    /// Durable supersession revokes the previous grant even when preparing
+    /// the replacement fails or the winning decision is to hold.
+    pub(super) fn recorded(&self, cut: u64) -> Result<(), String> {
+        self.current
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
+                (cut > previous).then_some(cut)
+            })
+            .map_err(|_| "conditional grant cut did not advance")?;
         Ok(())
     }
 }

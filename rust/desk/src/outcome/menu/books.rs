@@ -14,6 +14,7 @@ pub(super) struct IndexedBook {
 
 #[derive(Default)]
 pub struct BookIndex {
+    by_key: BTreeMap<Key, BTreeSet<usize>>,
     pub(super) books: BTreeMap<Name, IndexedBook>,
     pub clocks: Arc<view::market::MarketClocks>,
 }
@@ -27,6 +28,7 @@ impl BookIndex {
     fn build(market: &Market, clocks: Arc<view::market::MarketClocks>) -> Self {
         let mut index = Self {
             books: BTreeMap::new(),
+            by_key: BTreeMap::new(),
             clocks,
         };
         for (slot, cell) in market.cells().iter().enumerate() {
@@ -39,8 +41,23 @@ impl BookIndex {
         let name = (cell.origin.clone(), scoped_key(cell.listing.id()));
         if cell.book.is_none() && cell.top.is_none() {
             self.books.remove(&name);
+            if let Some(slots) = self.by_key.get_mut(&name.1) {
+                slots.remove(&slot);
+                if slots.is_empty() {
+                    self.by_key.remove(&name.1);
+                }
+            }
             return;
         }
+        if let Some(current) = self.books.get_mut(&name) {
+            // Slot identity is stable within a market. A publication changes
+            // the levels and their touch, not the listing's reverse incidence.
+            debug_assert_eq!(current.slot, slot);
+            current.levels.take();
+            current.touch.take();
+            return;
+        }
+        self.by_key.entry(name.1.clone()).or_default().insert(slot);
         self.books.insert(
             name,
             IndexedBook {
@@ -49,6 +66,10 @@ impl BookIndex {
                 touch: OnceLock::new(),
             },
         );
+    }
+
+    pub(in crate::outcome) fn slots(&self, listing: &Key) -> impl Iterator<Item = usize> + '_ {
+        self.by_key.get(listing).into_iter().flatten().copied()
     }
 
     pub(in crate::outcome) fn touch(
@@ -124,9 +145,12 @@ pub(super) struct Course {
     pub admits_sell: bool,
 }
 
+type AccountCourses = Vec<(String, Result<Course, String>)>;
+
 pub(super) struct Binding {
     pub listing: Arc<Listing>,
-    pub accounts: Vec<(String, Result<Course, String>)>,
+    pub accounts: Result<AccountCourses, String>,
+    retry_body: bool,
     pub settlement: Option<Arc<super::Settlement>>,
     readers: Vec<Key>,
 }
@@ -162,7 +186,7 @@ impl Courses {
             .filter(|p| p.origin == origin)
             .map(|p| p.account.as_str());
         let accounts = intake::clearing::clearing_accounts(view, origin, &listing, at, eligible)
-            .map_err(|reason| format!("book: {reason}"))?;
+            .map_err(|reason| format!("book: {reason}"));
         let resolve = |account: &str| -> Result<Course, String> {
             let (venue, lot, tick, units, admits_sell) =
                 Fold::venue_for(view, origin, &listing, Some(account), at)
@@ -177,24 +201,31 @@ impl Courses {
                 plans: Arc::default(),
             })
         };
-        let mut accounts: Vec<_> = accounts
-            .into_iter()
-            .map(|a| (a.to_owned(), resolve(a)))
-            .collect();
         let mut settlement = None;
-        let claim = |course: &Result<Course, String>| matches!(course, Ok(c) if matches!(&*c.venue, Venue::Claim(_)));
-        if accounts.iter().any(|(_, course)| claim(course)) {
-            match compiler.compile(view, &listing) {
-                Ok(s) => settlement = Some(Arc::new(s)),
-                Err(reason) => {
-                    for (_, course) in &mut accounts {
-                        if claim(course) {
-                            *course = Err(format!("book: settlement terms: {reason}"));
+        let mut retry_body = false;
+        let accounts = accounts.map(|selected| {
+            let mut courses: AccountCourses = selected.into_iter()
+                .map(|a| (a.to_owned(), resolve(a)))
+                .collect();
+            let claim = |course: &Result<Course, String>| {
+                matches!(course, Ok(c) if matches!(&*c.venue, Venue::Claim(_)))
+            };
+            if courses.iter().any(|(_, course)| claim(course)) {
+                match compiler.compile_tracking(view, &listing, &mut |_| retry_body = true) {
+                    Ok(s) => settlement = Some(Arc::new(s)),
+                    Err(reason) => {
+                        for (_, course) in &mut courses {
+                            if claim(course) {
+                                *course = Err(format!("book: settlement terms: {reason}"));
+                            }
                         }
                     }
                 }
             }
-        }
+            courses
+        });
+        // Rejected routes read the same declarations and ancestors. Register
+        // them so a new account, term or previously absent parent wakes them.
         let mut readers: Vec<_> = view
             .agreement_lineage(agreement)
             .iter()
@@ -211,6 +242,7 @@ impl Courses {
         Ok(self.0.get_or_init(|| Binding {
             listing,
             accounts,
+            retry_body,
             settlement,
             readers,
         }))
@@ -227,6 +259,7 @@ struct ApplicableTerm {
 
 #[derive(Default)]
 pub struct MenuState {
+    pub(super) layout: super::layout::Cache,
     pub(super) directory: super::directory::Directory,
     pub(super) worlds: super::super::world::WorldCache,
     pub(super) depth: view::liquidity::DepthIndex,
@@ -237,14 +270,14 @@ pub struct MenuState {
     roster: BTreeMap<Name, Roster>,
     exposed: BTreeSet<Name>,
     depth_funding: Arc<[super::super::world::PoolAccount]>,
-    prior: BTreeMap<Name, super::WorldDomain>,
+    prior: Vec<Option<Arc<super::WorldDomain>>>,
     delta: MenuDelta,
     pub(super) courses: Vec<Courses>,
     readers: BTreeMap<Key, BTreeSet<usize>>,
-    by_origin: BTreeMap<String, BTreeSet<usize>>,
+    by_account: BTreeMap<(String, String), BTreeSet<usize>>,
     recourse: BTreeSet<(String, String, view::state::AccountKey)>,
     retry: BTreeSet<usize>,
-    pub(super) funding: Arc<[super::super::world::PoolAccount]>,
+    pub(super) funding: super::scope::Funding,
     terms: BTreeMap<String, Vec<ApplicableTerm>>,
     cut: u64,
     accounts: BTreeSet<(String, String)>,
@@ -280,14 +313,29 @@ impl MenuDelta {
     }
 }
 
+fn same_domain(old: &Arc<super::WorldDomain>, current: &Arc<super::WorldDomain>) -> bool {
+    if Arc::ptr_eq(old, current) {
+        return true;
+    }
+    old.same_grid(current)
+        && old.claims.len() == current.claims.len()
+        && old.claims.iter().zip(&current.claims).all(|(a, b)| same_claim(a, b))
+}
+
 fn same_claim(left: &super::ClaimEntry, right: &super::ClaimEntry) -> bool {
     let a = &left.settlement;
     let b = &right.settlement;
-    left.origin == right.origin
-        && left.listing == right.listing
-        && left.admits_void_refund == right.admits_void_refund
-        && left.close == right.close
-        && a.asset == b.asset
+    if left.origin != right.origin
+        || left.listing != right.listing
+        || left.admits_void_refund != right.admits_void_refund
+        || left.close != right.close
+    {
+        return false;
+    }
+    if Arc::ptr_eq(a, b) {
+        return true;
+    }
+    a.asset == b.asset
         && a.term_id == b.term_id
         && a.records == b.records
         && a.law == b.law
@@ -345,7 +393,7 @@ impl MenuState {
                     .map(|w| (w.origin.clone(), scoped_key(w.listing.id()))),
             )
             .collect();
-        let changed_funding = !Arc::ptr_eq(&self.depth_funding, &self.funding);
+        let changed_funding = !Arc::ptr_eq(&self.depth_funding, &self.funding.pools);
         let mut changes = Vec::new();
         let mut affected = self.directory.take_changes();
         if std::mem::take(&mut self.directory.rebased) {
@@ -408,17 +456,12 @@ impl MenuState {
                 },
             );
         }
-        self.depth_funding = self.funding.clone();
+        self.depth_funding = self.funding.pools.clone();
         let inventory = self.depth.snapshot(&view.view, &view.market, now, &self.pending, changes);
         // A mirror, standing reservation or authority change can replace a
         // native route even if this listing received no price update.
         for name in self.depth.changed_books() {
             self.directory.clear_routes(name);
-            if let Some(roster) = self.roster.get(name) {
-                for account in &roster.accounts {
-                    account.plans.invalidate();
-                }
-            }
         }
         inventory
     }
@@ -435,36 +478,43 @@ impl MenuState {
             .checked_add(1)
             .ok_or("menu revision overflow")?;
         let mut changed = BTreeSet::new();
-        let mut next = BTreeMap::new();
-        let mut mark = |domain: &super::WorldDomain| {
-            changed.extend(
-                domain
-                    .claims
-                    .iter()
-                    .map(|c| (c.origin.clone(), c.listing.clone())),
-            );
-        };
         let mut positions = BTreeMap::<Name, Vec<(usize, usize)>>::new();
+        // Stable coordinates need no key allocation or index mutation.
+        // On movement collect just the displaced domains, then match by
+        // claim identity before reporting a semantic edit to prediction.
+        let mut displaced = BTreeMap::new();
+        let mut incoming = Vec::new();
         for (scope, menu) in menus.iter().enumerate() {
             if menu.cut != self.cut || menu.at != issued || menu.now != now {
                 self.lost_parent = true;
                 return Err("menu publication has inconsistent cut or clock".into());
             }
             let domain = &menu.domain;
-            let Some(first) = domain.claims.first() else {
+            let prior = self.prior.get(scope).and_then(Option::as_ref);
+            if !self.lost_parent && prior.is_some_and(|old| same_domain(old, domain)) {
                 continue;
-            };
+            }
+            if prior.is_some() || !domain.claims.is_empty() {
+                incoming.push(scope);
+            }
+        }
+        for scope in incoming.iter().copied().chain(menus.len()..self.prior.len()) {
+            if let Some(old) = self.prior.get_mut(scope).and_then(Option::take) {
+                let first = &old.claims[0];
+                displaced.insert((first.origin.clone(), first.listing.clone()), old);
+            }
+        }
+        self.prior.resize_with(menus.len(), || None);
+        let mut mark = |domain: &super::WorldDomain| {
+            changed.extend(domain.claims.iter().map(|c| (c.origin.clone(), c.listing.clone())));
+        };
+        for scope in incoming {
+            let domain = &menus[scope].domain;
+            let Some(first) = domain.claims.first() else { continue };
             let key = (first.origin.clone(), first.listing.clone());
-            if let Some(old) = self.prior.remove(&key) {
-                if !self.lost_parent && old.same_grid(domain)
-                    && old.claims.len() == domain.claims.len()
-                    && old
-                        .claims
-                        .iter()
-                        .zip(&domain.claims)
-                        .all(|(a, b)| same_claim(a, b))
-                {
-                    next.insert(key, old);
+            if let Some(old) = displaced.remove(&key) {
+                if !self.lost_parent && same_domain(&old, domain) {
+                    self.prior[scope] = Some(old);
                     continue;
                 }
                 mark(&old);
@@ -474,12 +524,11 @@ impl MenuState {
                 positions.entry(name).or_default().push((scope, i));
             }
             mark(domain);
-            next.insert(key, domain.clone());
+            self.prior[scope] = Some(domain.clone());
         }
-        for removed in self.prior.values() {
+        for removed in displaced.values() {
             mark(removed);
         }
-        self.prior = next;
         self.delta = MenuDelta {
             issued: Some(issued),
             parent: (self.delta.revision != 0 && !self.lost_parent).then_some(self.delta.cut),
@@ -510,7 +559,7 @@ impl MenuState {
                 self.directory.dirty.insert(slot);
                 continue;
             };
-            if binding.accounts.iter().any(|(_, result)| result.is_err()) {
+            if binding.retry_body {
                 // A missing body can arrive outside the receipt stream.
                 self.retry.insert(slot);
             }
@@ -518,10 +567,12 @@ impl MenuState {
                 self.readers.entry(key.clone()).or_default().insert(slot);
             }
             let origin = &market.cells()[slot].origin;
-            self.by_origin
-                .entry(origin.clone())
-                .or_default()
-                .insert(slot);
+            if let Ok(courses) = &binding.accounts {
+                for (account, _) in courses {
+                    self.by_account.entry((origin.clone(), account.clone()))
+                        .or_default().insert(slot);
+                }
+            }
         }
     }
 
@@ -538,8 +589,16 @@ impl MenuState {
                 }
             }
         }
-        if let Some(slots) = self.by_origin.get_mut(&market.cells()[slot].origin) {
-            slots.remove(&slot);
+        if let Ok(courses) = binding.accounts {
+            for (account, _) in courses {
+                let key = (market.cells()[slot].origin.clone(), account);
+                if let Some(slots) = self.by_account.get_mut(&key) {
+                    slots.remove(&slot);
+                    if slots.is_empty() {
+                        self.by_account.remove(&key);
+                    }
+                }
+            }
         }
     }
 
@@ -548,6 +607,7 @@ impl MenuState {
         view: &view::Folded,
         bankroll: &super::BankrollState,
         issued: &UtcInstant,
+        index: &BookIndex,
     ) -> Result<(), String> {
         // Public payout selects schedules at the ledger clock. Execution
         // terms use the overlay clock. Either interval boundary matters.
@@ -591,7 +651,7 @@ impl MenuState {
         if let Some(changes) = view.menu_changes_since(self.cut) {
             self.pending_listings.extend(changes.listings.iter().cloned());
             for key in changes.lifecycle.iter().chain(&changes.listings) {
-                self.directory.invalidate(key);
+                self.directory.dirty.extend(index.slots(key));
             }
             for key in changes
                 .listings
@@ -629,7 +689,7 @@ impl MenuState {
                 }
             }
             for origin in origins {
-                if let Some(slots) = self.by_origin.get(&origin) {
+                if let Some(slots) = self.directory.by_origin.get(&origin) {
                     invalid.extend(slots);
                 }
             }
@@ -641,11 +701,15 @@ impl MenuState {
             self.lost_parent = true;
             self.courses.clear();
             self.readers.clear();
-            self.by_origin.clear();
+            self.by_account.clear();
         }
-        if self.funding.as_ref() != bankroll.pools.as_slice() {
-            self.directory = super::directory::Directory::default();
-            self.funding = bankroll.pools.clone().into();
+        // Account membership changes above re-resolve clearing even for
+        // previously unfunded books. A cash edit only changes the reachable
+        // levels and funded quantities of books mapped to that account.
+        for key in self.funding.update(&bankroll.pools) {
+            if let Some(slots) = self.by_account.get(&key) {
+                self.directory.dirty.extend(slots);
+            }
         }
         self.accounts = accounts;
         self.terms = terms;
@@ -678,6 +742,85 @@ mod tests {
     use view::{market::MarketClockIndex, Event, OriginState, Stamp};
 
     #[test]
+    fn refused_clearing_route_wakes_on_new_account_without_another_tick() {
+        use crate::outcome::world::{BankrollState, PoolAccount};
+        let (fold, _) = crate::markout::tests::coinbase_book();
+        let view = fold.folded();
+        let listing = fold.view().resolved_listing_by_code("coinbase", "BTC-USD").unwrap();
+        let key = scoped_key(listing.agreement.id());
+        let books = BookIndex::at(view);
+        let slot = books.books[&("coinbase".to_owned(), key.clone())].slot;
+        let now = fold.view().current_utc().unwrap();
+        let mut compiler = reading::outcome::Compiler::default();
+        let mut state = MenuState::default();
+        let delivery = intake::forecast::delivery(fold.view(), &listing).unwrap().unwrap();
+        let asset = scoped_key(delivery.exchange.quote.id());
+        let mut funds = BankrollState::new(asset.clone(), vec![], vec![], vec![]).unwrap();
+        state.advance(view, &funds, &now, &books).unwrap();
+        let dirty = state.changed_books(view, &books, fold.view().last_stamp().unwrap());
+        assert!(dirty.contains(&slot));
+        let binding = state.courses[slot].bind(
+            fold.view(), "coinbase", &listing.agreement, &funds, &now, &mut compiler,
+        ).unwrap();
+        assert!(matches!(&binding.accounts, Err(reason) if reason == "book: no eligible clearing account"));
+        state.register(&view.market, vec![slot]);
+        assert!(state.retry.is_empty());
+        assert!(state.readers[&key].contains(&slot));
+        state.advance(view, &funds, &now, &books).unwrap();
+        assert!(state.courses[slot].compiled());
+        funds.pools.push(PoolAccount {
+            origin: "coinbase".into(), account: "account".into(), asset,
+            available_cash: Q::one(), maintenance_floor: Q::zero(), numeraire_rate: Q::one(),
+        });
+        state.advance(view, &funds, &now, &books).unwrap();
+        assert!(!state.courses[slot].compiled());
+        let rebound = state.courses[slot].bind(
+            fold.view(), "coinbase", &listing.agreement, &funds, &now, &mut compiler,
+        ).unwrap();
+        let accounts = rebound.accounts.as_ref().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].0, "account");
+        assert!(accounts[0].1.is_ok());
+    }
+
+    #[test]
+    fn moved_claims_retain_evidence_until_revision_or_retirement() {
+        use crate::outcome::tests::decision::one_take;
+        let (mut scoped, _, _) = one_take(10);
+        scoped.menus.extend(one_take(5).0.menus);
+        let menus = &mut scoped.menus;
+        let stamp = menus[0].at;
+        for menu in menus.iter_mut() {
+            menu.at = stamp;
+            menu.now = view::terms::utc_from_wall_ns(stamp.wall_ns);
+        }
+        Arc::make_mut(&mut menus[1].domain).claims[0].listing.1.push(1);
+        let target = &menus[1].domain.claims[0];
+        let key = (target.origin.clone(), target.listing.clone());
+        let mut state = MenuState { cut: menus[0].cut, ..MenuState::default() };
+        state.publish(menus, stamp).unwrap();
+        assert_eq!(state.delta().positions(&key), &[(1, 0)]);
+        state.publish(menus, stamp).unwrap();
+        assert!(state.delta().changed_claims.is_empty());
+        menus.swap(0, 1);
+        state.publish(menus, stamp).unwrap();
+        assert!(state.delta().changed_claims.is_empty());
+        Arc::make_mut(&mut menus[0].domain).claims[0].admits_void_refund = false;
+        state.publish(menus, stamp).unwrap();
+        assert_eq!(state.delta().positions(&key), &[(0, 0)]);
+        menus.remove(0);
+        state.publish(menus, stamp).unwrap();
+        assert_eq!(state.delta().changed_claims, BTreeSet::from([key.clone()]));
+        assert!(state.delta().positions(&key).is_empty());
+        menus[0].cut += 1;
+        assert!(state.publish(menus, stamp).is_err());
+        menus[0].cut -= 1;
+        state.publish(menus, stamp).unwrap();
+        assert!(state.delta().parent.is_none());
+        assert_eq!(state.delta().changed_claims.len(), 1);
+    }
+
+    #[test]
     fn recorded_books_keep_socket_continuity_only_until_retirement() {
         let full: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
@@ -697,6 +840,8 @@ mod tests {
             let clock = clocks.freeze(market, cut, &changed);
             let frozen = changes.freeze(market, &mut menus, &changed, clock);
             let cold = view::market::MarketClocks::at(market, cut);
+            let rebuilt = BookIndex::build(market, frozen.clocks.clone());
+            assert_eq!(frozen.by_key, rebuilt.by_key);
             for key in frozen.books.keys() {
                 assert_eq!(frozen.observed(key), cold.observed(key));
             }
@@ -777,14 +922,37 @@ mod tests {
             assert!(super::super::current_at(observed, 12_000_000_000, true).is_err());
             assert!(next.observed(&("another".into(), key.1.clone())).is_none());
             drop(next);
+            // Reuse the frozen directory on the same socket, then move
+            // the listing and ensure the old socket no longer refreshes it.
+            apply(&mut market, &full, stream, 13_000_000_000);
+            let renewal = freeze(&mut market, 13_000_000_001);
+            let refreshed = advance(&market, &renewal, BTreeSet::from([slot]), 13_000_000_001);
+            assert!(refreshed.contains(&slot));
+            assert_eq!(refreshed.contains(&sibling_slot), stream == 7);
+            assert_eq!(renewal.observed(&key), Some(13_000_000_000));
+            assert!(renewal.touch(&market, &key).unwrap().0.is_some());
+            drop(renewal);
+            apply(&mut market, &full, 9, 14_000_000_000);
+            let replacement = freeze(&mut market, 14_000_000_001);
+            assert_eq!(replacement.clocks.continuity(&key), Some((9, 0)));
+            let moved = advance(&market, &replacement, BTreeSet::from([slot]), 14_000_000_001);
+            assert!(moved.contains(&slot));
+            assert_eq!(moved.contains(&sibling_slot), stream == 7);
+            drop(replacement);
+            apply(&mut market, &other, 7, 15_000_000_000);
+            let later = freeze(&mut market, 15_000_000_001);
+            assert_eq!(later.observed(&key), Some(14_000_000_000));
+            assert_eq!(later.observed(&sibling), Some(15_000_000_000));
+            advance(&market, &later, BTreeSet::from([sibling_slot]), 15_000_000_001);
+            drop(later);
             let stamp = Stamp {
-                wall_ns: 12_000_000_000,
-                monotonic_ns: 12_000_000_000,
+                wall_ns: 16_000_000_000,
+                monotonic_ns: 16_000_000_000,
             };
-            market.apply_op(12_000_000_000, stamp, &view::Op::RetireSessionBooks, state);
-            let retired = freeze(&mut market, 12_000_000_001);
+            market.apply_op(16_000_000_000, stamp, &view::Op::RetireSessionBooks, state);
+            let retired = freeze(&mut market, 16_000_000_001);
             let retired_slots = BTreeSet::from([slot, sibling_slot]);
-            advance(&market, &retired, retired_slots, 12_000_000_001);
+            advance(&market, &retired, retired_slots, 16_000_000_001);
             assert!(advance(&market, &retired, BTreeSet::new(), 18_000_000_000).is_empty());
             assert!(retired.observed(&key).is_none());
             assert!(retired.clocks.continuity(&key).is_none());

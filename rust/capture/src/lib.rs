@@ -263,9 +263,8 @@ pub fn available_bytes(dir: &Path) -> Result<u64, String> {
 /// Build the next full checkpoints of an ops store this build keeps beside the tape `tape`, from
 /// the store alone ([`intake::ops::advance`]), reading governing bodies from `blob_dir` or the
 /// tape's own blob store as capture does: the store of the whole fold, or with `plane` the store
-/// of that plane's fold ([`intake::ops::plane_dir`]). The store is this binary's ([`build`]),
-/// since a store is the build that wrote it: a plane's checkpoints are built by the binary that
-/// folds the plane.
+/// of that plane's fold ([`intake::ops::plane_dir`]). The store is the one in this build's forms
+/// ([`intake::ops::identity`]), which the capture of the same release writes.
 pub fn checkpoint(
     tape: &Path,
     plane: Option<codec::Plane>,
@@ -274,10 +273,10 @@ pub fn checkpoint(
     keep: intake::ops::Keep,
     each: &mut dyn FnMut(&intake::ops::Advanced),
 ) -> Result<Vec<intake::ops::Advanced>, String> {
-    let build = build()?;
+    let forms = intake::ops::identity();
     let dir = match plane {
-        Some(plane) => intake::ops::plane_dir(tape, &build, plane),
-        None => intake::ops::store_dir(tape, &build),
+        Some(plane) => intake::ops::plane_dir(tape, &forms, plane),
+        None => intake::ops::store_dir(tape, &forms),
     };
     let blobs = match blob_dir {
         Some(dir) => tape::blob::BlobStore::new(dir),
@@ -286,9 +285,80 @@ pub fn checkpoint(
     intake::ops::advance(&dir, Some(blobs), every, keep, each).map_err(|err| format!("{}: {err}", dir.display()))
 }
 
-/// This build: the SHA-256 of the running binary, which a run records in its `Began` and every
-/// ops store it writes, or builds checkpoints of, is keyed by. A binary that cannot read itself
-/// has no build to state, and does neither.
+/// What an independent fold of a tape found of the ops store beside it ([`verify_store`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verified {
+    /// One past the last receipt the store's restart stands at, and the cold fold was taken to.
+    pub through: u64,
+    /// The publisher's chain there as this binary folds the tape from its first record.
+    pub cold_chain: [u8; 32],
+    /// The publisher's chain there as a restart from the store holds it.
+    pub stored_chain: [u8; 32],
+    /// Whether the two publishers' snapshots are the same bytes.
+    pub same_state: bool,
+}
+
+impl Verified {
+    /// Whether this binary, restarted from the store, holds what it holds folding the tape.
+    pub fn holds(&self) -> bool {
+        self.cold_chain == self.stored_chain && self.same_state
+    }
+}
+
+/// Hold the ops store beside `tape` to this binary's own fold of the tape: restart a publisher
+/// from the store as capture's start does ([`intake::ops::restore_dir`]), fold the tape from its
+/// first record to the same receipt with nothing from the store, and compare the publishers'
+/// chains and snapshots. A store is continued by its forms, so the release before this one may
+/// have written it with another fold of the same forms: where that fold read the tape as this
+/// one does, the two agree, and a restart from the store is this binary's own state. Where they
+/// differ, this binary reads the recorded tape differently from the one that stored it, and the
+/// tape, not the store, is what it starts from. The whole fold's store, or with `plane` the
+/// custody plane's.
+pub fn verify_store(tape: &Path, plane: Option<codec::Plane>, blob_dir: Option<PathBuf>) -> Result<Verified, String> {
+    let forms = intake::ops::identity();
+    let blobs = match blob_dir {
+        Some(dir) => tape::blob::BlobStore::new(dir),
+        None => tape::blob::BlobStore::for_tape_dir(tape),
+    };
+    let (dir, fold) = match plane {
+        None => (intake::ops::store_dir(tape, &forms), intake::Fold::exact_with_blob_store(blobs.clone())),
+        Some(codec::Plane::Custody) => (
+            intake::ops::plane_dir(tape, &forms, codec::Plane::Custody),
+            intake::Fold::custody_with_blob_store(blobs.clone()).for_plane(codec::Plane::Custody),
+        ),
+        Some(other) => {
+            return Err(format!("capture folds no {} plane of its own", intake::ops::plane_name(other)));
+        }
+    };
+    let restored = intake::ops::restore_dir(&dir, Some(blobs), u64::MAX, |cut| intake::ops::begins_run(tape, cut))
+        .map_err(|err| format!("{}: {err}", dir.display()))?
+        .ok_or_else(|| format!("{} holds no checkpoint to restart from", dir.display()))?;
+    let through = restored.publisher.taken();
+    let mut cold = intake::bus::Publisher::new(fold);
+    let mut reader =
+        tape::store::TapeReader::open(tape).map_err(|err| format!("open the tape {}: {err}", tape.display()))?;
+    while reader.next_seq().0 < through {
+        let at = reader.next_seq();
+        let env = reader
+            .read_next()
+            .map_err(|err| format!("read the tape at {at:?}: {err}"))?
+            .ok_or_else(|| format!("the tape ends at {at:?}, before the store's {through}"))?;
+        cold.take(&env).map_err(|err| format!("fold the tape at {at:?}: {err}"))?;
+    }
+    let same_state = match (cold.snapshot(), restored.publisher.snapshot()) {
+        (Ok(folded), Ok(stored)) => folded == stored,
+        _ => return Err("a publisher's session is held elsewhere".to_owned()),
+    };
+    Ok(Verified {
+        through,
+        cold_chain: cold.chain(),
+        stored_chain: restored.publisher.chain(),
+        same_state,
+    })
+}
+
+/// This build: the SHA-256 of the running binary, which a run records in its `Began`. A binary
+/// that cannot read itself has no build to state, and records no run.
 pub fn build() -> Result<[u8; 32], String> {
     let exe = std::env::current_exe().map_err(|err| format!("this build's binary: {err}"))?;
     let bytes = fs::read(&exe).map_err(|err| format!("read this build's binary {}: {err}", exe.display()))?;
@@ -591,7 +661,7 @@ fn run_with(
             config.disk_floor_bytes
         ));
     }
-    // The build this run records in its `Began` and keys its ops store by.
+    // The build this run records in its `Began`.
     let build = build()?;
 
     let tape_cfg = TapeConfig {
@@ -610,7 +680,7 @@ fn run_with(
     );
 
     let run_id = clock::now().wall_ns;
-    let ops = config.ops.map(|carry_every| applier::Ops { build, carry_every });
+    let ops = config.ops.map(|carry_every| applier::Ops { forms: intake::ops::identity(), carry_every });
     let latency_registry = Arc::new(latency::LatencyRegistry::new());
     let started = applier::spawn_run(
         &writer, config.bus.as_ref(), ops.as_ref(), run_id, &latency_registry, &stop,
@@ -831,12 +901,32 @@ fn run_with(
         };
     let publication = decisions::grants::Publication::new(config.bus.as_ref().map(|bus| (bus.ring.clone(), run_id)));
     let grants = Arc::clone(&publication.grants);
+    let mut order_hosts = config.host_overrides.clone();
+    if let Some(ref tws) = config.tws {
+        for (origin, mf) in &manifests {
+            if mf.brokerage_session.is_some() {
+                order_hosts
+                    .entry(origin.clone())
+                    .or_insert_with(|| tws.addr.clone());
+            }
+        }
+    }
+    let warmup = Arc::new(orders::Warmup::default());
+    let preparation = custody.as_ref().map(|(_, ledger)| orders::prepare::Context {
+        warmup: warmup.clone(),
+        hosts: order_hosts.clone(),
+        sources: orders::exercise::Sources::new(applier::cells_path(&config.directory, config.bus.as_ref()), run_id),
+        ledger: ledger.clone(),
+        credentials: Arc::clone(&config.credentials),
+        catalog: orders::CatalogClient::new(config.directory.join("catalog"), stop.clone()),
+        stop: stop.clone(),
+    });
     let decision_writer = Arc::clone(&writer);
     let decision_stop = stop.clone();
     match thread::Builder::new()
         .name("decision-records".to_owned())
         .spawn(move || {
-            decisions::serve(decision_submissions, decision_writer, decision_stop, publication);
+            decisions::serve(decision_submissions, decision_writer, decision_stop, publication, preparation);
         }) {
         Ok(handle) => handles.push(handle),
         Err(error) => {
@@ -944,20 +1034,12 @@ fn run_with(
         let c = Arc::clone(&config.credentials);
         let t = Arc::clone(&config.trust);
         let s = stop.clone();
-        let mut host_overrides = config.host_overrides.clone();
-        if let Some(ref tws) = config.tws {
-            for (origin, mf) in &manifests {
-                if mf.brokerage_session.is_some() {
-                    host_overrides
-                        .entry(origin.clone())
-                        .or_insert_with(|| tws.addr.clone());
-                }
-            }
-        }
+        let host_overrides = order_hosts;
         let tws_cfg = config.tws.clone();
         let gov = Arc::clone(&rate_governor);
         let order_codecs = Arc::clone(tape_sink.codecs());
         let planes = orders::PlaneBoundaryConfig {
+            warmup,
             grants,
             catalog_socket: Some(config.directory.join("catalog")),
             cells_path: Some(applier::cells_path(&config.directory, config.bus.as_ref())),

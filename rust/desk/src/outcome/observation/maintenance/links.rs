@@ -3,8 +3,9 @@
 //! transported marginals, so these two layers are acyclic.
 use super::{block, laws, unlink, Cut, Market, Name, Publisher, Snapshot, Updates};
 use crate::outcome::{
+    credal::CredalSet,
     menu::claim_key,
-    observation::{delta::Block, ConditionalLaw, SegmentId},
+    observation::{delta::Block, SegmentId},
     upstream::cross,
     world::WorldDomain,
 };
@@ -20,7 +21,7 @@ pub(super) struct Links {
     factors: BTreeMap<Key, Vec<Arc<JointFactor>>>,
     by_source: BTreeMap<Key, BTreeSet<Key>>,
     by_label: BTreeMap<Vec<u8>, BTreeSet<Key>>,
-    domains: BTreeMap<Name, WorldDomain>,
+    domains: BTreeMap<Name, Arc<WorldDomain>>,
     incident: BTreeMap<Name, BTreeSet<Name>>,
     projected: BTreeMap<Name, BTreeMap<Name, Vec<Name>>>,
 }
@@ -98,7 +99,12 @@ impl Links {
         self.factors.entry(target.clone()).or_default().push(factor);
     }
 
-    fn refresh_domains(&mut self, cut: &Cut<'_>, reset: bool) -> BTreeSet<Name> {
+    fn refresh_domains(
+        &mut self,
+        cut: &Cut<'_>,
+        reset: bool,
+        changed: &mut BTreeSet<Name>,
+    ) -> BTreeSet<Name> {
         let mut dirty = BTreeSet::new();
         let names = cut.changes.map(|c| c.names);
         if !reset && names.is_none_or(BTreeSet::is_empty) {
@@ -113,8 +119,13 @@ impl Links {
         }
         for id in &dirty {
             if let Some(old) = self.domains.remove(id) {
-                for claim in old.claims {
-                    unlink(&mut self.incident, &(claim.origin, claim.listing), id);
+                for claim in &old.claims {
+                    changed.insert((claim.origin.clone(), claim.listing.clone()));
+                    unlink(
+                        &mut self.incident,
+                        &(claim.origin.clone(), claim.listing.clone()),
+                        id,
+                    );
                 }
             }
         }
@@ -166,11 +177,24 @@ impl Links {
         let (market_keys, labels) = inputs;
         let (prior, updates) = publication;
         let mut targets = self.refresh_factors(cut, reset, snapshot.listings.clone());
+        let mut changed = BTreeSet::new();
         let mut dirty = if snapshot.menu_changed {
-            self.refresh_domains(cut, reset)
+            self.refresh_domains(cut, reset, &mut changed)
         } else {
             BTreeSet::new()
         };
+        // A structural revision can alter a conditional projection even
+        // when the current marginal happens to be unchanged.
+        for id in &dirty {
+            if let Some(domain) = self.domains.get(id) {
+                changed.extend(
+                    domain
+                        .claims
+                        .iter()
+                        .map(|c| (c.origin.clone(), c.listing.clone())),
+                );
+            }
+        }
         for name in &snapshot.touched {
             if self.factors.contains_key(&name.1) {
                 targets.insert(name.1.clone());
@@ -213,7 +237,6 @@ impl Links {
                 dirty.extend(ids.iter().cloned());
             }
         }
-        let mut changed = BTreeSet::new();
         for id in dirty {
             let output_id = SegmentId::Projection(id.clone());
             let old = self.projected.remove(&id);
@@ -270,11 +293,18 @@ impl Links {
         changed
     }
 
-    pub(super) fn cover(&self, branch: &mut ConditionalLaw) {
+    pub(super) fn cover(
+        &self,
+        claims: &mut Vec<Name>,
+        credal: &mut CredalSet,
+        refusals: &mut BTreeMap<String, u64>,
+    ) {
+        let mut domains = BTreeSet::new();
         let mut covered = BTreeSet::new();
-        for claim in &branch.claims {
+        for claim in claims.iter() {
             covered.insert(claim.clone());
             for domain in self.incident.get(claim).into_iter().flatten() {
+                domains.insert(domain);
                 if let Some(targets) = self
                     .projected
                     .get(domain)
@@ -284,6 +314,93 @@ impl Links {
                 }
             }
         }
-        branch.claims = covered.into_iter().collect();
+        // Only the replacement draw is valid under this publication guard.
+        // Reproject it across every incident certified domain, including a
+        // consequence that had no informative bound at the original cut.
+        let mut projected = Vec::new();
+        for id in domains {
+            let (rows, links) = cross::project(
+                &self.domains[id],
+                credal.laws.iter(),
+                &BTreeMap::new(),
+                &mut BTreeMap::new(),
+                |why| *refusals.entry(why.to_owned()).or_default() += 1,
+            );
+            covered.extend(links.into_values().flatten());
+            projected.extend(rows);
+        }
+        credal.laws.extend(projected);
+        *claims = covered.into_iter().collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outcome::observation::ConditionalLaw;
+    use crate::outcome::{
+        credal::{CredalSet, Law},
+        world::{ClaimEntry, ScopeFactor},
+        Resolution,
+    };
+    use exact::num::Q;
+
+    #[test]
+    fn trigger_reprices_a_link_without_a_live_marginal_and_respects_independent_void() {
+        let (_, listing, venue, settlement, ..) = crate::outcome::tests::eth_market();
+        let claim = |origin: &str, void| ClaimEntry {
+            origin: origin.to_owned(),
+            listing: view::scoped_key(listing.id()),
+            venue: venue.clone(),
+            settlement: settlement.clone(),
+            admits_void_refund: void,
+            close: None,
+        };
+        let yes = Resolution::Determined(Q::one());
+        let no = Resolution::Determined(Q::zero());
+        let factor = ScopeFactor::Rows {
+            claims: vec![0, 1],
+            rows: vec![
+                vec![Some(yes.clone()), Some(no.clone())],
+                vec![Some(no.clone()), Some(yes.clone())],
+            ],
+            observation: true,
+        };
+        let source = (String::from("observed"), view::scoped_key(listing.id()));
+        let target = (String::from("linked"), source.1.clone());
+        let mut links = Links::default();
+        links
+            .incident
+            .entry(source.clone())
+            .or_default()
+            .insert(source.clone());
+        for void in [false, true] {
+            let domain = WorldDomain::compile(
+                vec![claim("observed", false), claim("linked", void)],
+                std::slice::from_ref(&factor),
+                &[],
+            )
+            .unwrap();
+            links.domains.insert(source.clone(), Arc::new(domain));
+            let mut branch = ConditionalLaw {
+                claims: vec![source.clone()],
+                guards: vec![],
+                valid_until_ns: 1,
+                credal: CredalSet {
+                    laws: vec![Law::World {
+                        at: vec![(source.0.clone(), source.1.clone(), yes.clone())],
+                        lower: Q::one(),
+                        upper: Q::one(),
+                    }],
+                },
+            };
+            let mut out = Block::default();
+            links.cover(&mut branch.claims, &mut branch.credal, &mut out.refusals);
+            assert!(out.refusals.is_empty());
+            assert!(branch.claims.contains(&target));
+            let forced=branch.credal.laws.iter().any(|law|matches!(law,Law::World{at,lower,..}
+                if matches!(at.as_slice(),[(o,k,r)] if o==&target.0 && k==&target.1 && r==&no) && lower==&Q::one()));
+            assert_eq!(forced, !void);
+        }
     }
 }

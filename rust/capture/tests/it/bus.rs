@@ -271,6 +271,107 @@ fn a_fold_that_falls_its_window_behind_reads_the_tape_and_publishes_every_step_o
     let _ = fs::remove_file(&ring);
 }
 
+/// A frame the declarations place on the market alone (Coinbase's market socket): its socket
+/// reads it, and the fold passes it unread.
+fn market(payload: Vec<u8>) -> Record {
+    Record::Frame {
+        stream_id: 1,
+        origin: "coinbase".to_owned(),
+        channel: "ws/market".to_owned(),
+        account: String::new(),
+        direction: Direction::In,
+        kind: 1,
+        payload,
+    }
+}
+
+/// A fold that has fallen its window behind reads the tape, and most of a tape is the market's
+/// alone. It passes those receipts as fast as the tape gives them: it waits only for a receipt
+/// the archive has yet to write. A fold that waited after every turn of market frames read the
+/// tape at one turn (the decoders' width in receipts) a millisecond, slower than its sequencer
+/// records, and never came level again (probe-2, 15 Dec: the fold 1,812 s behind on 170508Z).
+#[test]
+fn a_fold_behind_passes_a_tape_of_market_frames_without_waiting_between_turns() {
+    let dir = scratch("market-window");
+    let ring = scratch("market-window-ring");
+    let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
+    let tap = writer.tap(0).expect("tap");
+    let bus = Bus {
+        ring: ring.clone(),
+        bytes: 64 << 20,
+    };
+    let (fold, ledger) = applier::spawn(
+        Arc::clone(&writer),
+        tap,
+        Some(&bus),
+        None,
+        7,
+        Arc::new(LatencyRegistry::new()),
+        StopSignal::new(),
+    )
+    .expect("spawn");
+    writer
+        .append_durable(Record::Began {
+            run_id: 7,
+            monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
+            binary_sha256: [0; 32],
+        })
+        .expect("began");
+    for origin in ["capture", "coinbase"] {
+        writer.append_durable(intake::declarations::readers(origin)).expect("declaration");
+    }
+    // Hold the fold at cut 3 while the sequencer records market frames past the tap's window.
+    let (started, running) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let holding = ledger
+        .ask(Seq(3), move |view| {
+            started.send(()).expect("say the fold is held");
+            held.recv().expect("the fold's release");
+            view.cut_u64()
+        })
+        .expect("ask");
+    running.recv().expect("the fold is held");
+    // One turn reads at most the decoders' width in receipts. At a millisecond's wait a turn,
+    // these frames take the fold twenty seconds and more.
+    let width = u64::try_from(std::thread::available_parallelism().expect("the decoders' width").get())
+        .expect("a width");
+    let frames = 20_000 * width;
+    for _ in 0..frames {
+        writer
+            .ingest(clock::now(), market(br#"{"channel":"l2_data"}"#.to_vec()), StorageClass::Permanent)
+            .expect("ingest");
+    }
+    // The fold reads one more receipt of its own after them.
+    writer
+        .ingest(clock::now(), report(br#"{"schema":1,"series":[]}"#.to_vec()), StorageClass::Permanent)
+        .expect("ingest");
+    let released = std::time::Instant::now();
+    release.send(()).expect("release the fold");
+    assert_eq!(holding.wait(), Ok(3));
+    ledger.now(|view| view.cut_u64()).expect("the fold reaches the tape's head");
+    let took = released.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "the fold took {took:?} to pass {frames} market frames: it waits between turns"
+    );
+    let last = writer.close("sealed").expect("close");
+    fold.join().expect("the fold's thread");
+
+    // What it published is what a fold of the tape by the split's rule holds: a step for each
+    // receipt it reads and none for a market frame, and the same chain through the last.
+    let mut follower =
+        Follower::attach(&ring, Replica::new(Some(writer.blob_store()))).expect("attach");
+    let steps = drain(&mut follower);
+    let (cold, records) = decoded(&dir);
+    // The run's `Began`, the two declarations, the frames, the report and the `Stopped`.
+    assert_eq!(last.0 + 1, frames + 5);
+    assert_eq!(count(&steps), records);
+    assert_eq!(steps.last().map(|step| step.chain), Some(cold.chain()));
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_file(&ring);
+}
+
 #[test]
 fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before() {
     let dir = scratch("ledger");

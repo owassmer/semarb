@@ -1319,7 +1319,8 @@ pub struct ResolvedVenueTerms {
     /// states one step for every price.
     pub price_bands: Vec<PriceBand>,
     pub balance_grid: PosQ,
-    pub taker_fee: FeeSchedule,
+    /// A missing or invalid rule excludes any mode capable of taking.
+    pub taker_fee: Result<FeeSchedule, &'static str>,
     pub maker_fee: Option<FeeSchedule>,
     /// Failure of the active maker rule, relevant only to orders that can rest.
     pub maker_error: Option<&'static str>,
@@ -1351,15 +1352,16 @@ impl ResolvedVenueTerms {
         &self,
         role: Option<TermRole>,
     ) -> Vec<(&FeeSchedule, &Option<(Rounding, PosQ)>)> {
-        let taker = (&self.taker_fee, &self.taker_trade_rounding);
+        let taker = self.taker_fee.iter()
+            .map(|fee| (fee, &self.taker_trade_rounding));
         let maker = self
             .maker_fee
             .as_ref()
             .map(|fee| (fee, &self.maker_trade_rounding));
         match role {
-            Some(TermRole::Taker) => vec![taker],
+            Some(TermRole::Taker) => taker.collect(),
             Some(TermRole::Maker) => maker.into_iter().collect(),
-            None => std::iter::once(taker).chain(maker).collect(),
+            None => taker.chain(maker).collect(),
         }
     }
 
@@ -1398,7 +1400,11 @@ impl ResolvedVenueTerms {
         if immediate && post_only {
             return Err("incompatible_execution_mode");
         }
-        let taker = (!post_only).then_some((TermRole::Taker, &self.taker_fee));
+        let taker = if post_only {
+            None
+        } else {
+            Some((TermRole::Taker, self.taker_fee.as_ref().map_err(|&reason| reason)?))
+        };
         let maker = if immediate {
             None
         } else {
@@ -1409,6 +1415,10 @@ impl ResolvedVenueTerms {
             Some((TermRole::Maker, schedule))
         };
         Ok(taker.into_iter().chain(maker))
+    }
+
+    pub fn require_fees(&self, immediate: bool, post_only: bool) -> Result<(), &'static str> {
+        self.reachable_fees(immediate, post_only).map(|_| ())
     }
 
     pub fn fee_schedules(
