@@ -1866,18 +1866,18 @@ fn check_declared_strike(claim: &mut LoweredClaim) {
         names: if changed { &names } else { &empty },
         listings: std::collections::BTreeSet::from([key.clone()]),
     };
-    let input = |award| Some(Ok(plans::Input { origin: &origin, listing: &key, award: Some(award) }));
-    let original = cache.update(7, std::slice::from_ref(claim), input(&award), Some(change(1, 1, true))).unwrap();
-    let reused = cache.update(7, &[], std::iter::once_with(|| panic!("unchanged menu scanned")), Some(change(2, 1, false))).unwrap();
+    let input = |award| Some(Ok(plans::Input { exchange: false, origin: &origin, listing: &key, award: Some(award) }));
+    let original = cache.update(7, &view.market, std::slice::from_ref(claim), input(&award), Some(change(1, 1, true))).unwrap();
+    let reused = cache.update(7, &view.market, &[], std::iter::once_with(|| panic!("unchanged menu scanned")), Some(change(2, 1, false))).unwrap();
     assert!(std::sync::Arc::ptr_eq(&original.active, &reused.active));
-    let withdrawn = cache.update(7, &[], input(&award), Some(change(2, 2, false))).unwrap();
+    let withdrawn = cache.update(7, &view.market, &[], input(&award), Some(change(2, 2, false))).unwrap();
     assert!(withdrawn.active.is_empty());
     assert_eq!(withdrawn.refusals.values().sum::<u64>(), 1);
-    let removed = cache.update(7, &[], None, Some(change(3, 2, true))).unwrap();
+    let removed = cache.update(7, &view.market, &[], None, Some(change(3, 2, true))).unwrap();
     assert!(removed.active.is_empty() && removed.refusals.is_empty());
     let mut revised = award.clone();
     revised.determination = Some((Q::zero(), Q::one()));
-    let jumped = cache.update(7, std::slice::from_ref(claim), input(&revised), Some(change(5, 2, false))).unwrap();
+    let jumped = cache.update(7, &view.market, std::slice::from_ref(claim), input(&revised), Some(change(5, 2, false))).unwrap();
     assert!(lower(&original.active[&name].regions).is_positive());
     assert!(lower(&jumped.active[&name].regions).is_zero());
     award.determination = Some((Q::zero(), Q::one()));

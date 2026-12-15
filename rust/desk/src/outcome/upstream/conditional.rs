@@ -13,7 +13,9 @@ use view::{Key, QuoteGuard, Stamp};
 type Claim = (String, Key);
 
 fn deadline(next_ms: i64, issued: Stamp, uncertainty: u64) -> Option<u64> {
-    let Ok(next) = u64::try_from(next_ms) else { return None };
+    let Ok(next) = u64::try_from(next_ms) else {
+        return None;
+    };
     let next = next.checked_mul(1_000_000)?;
     let latest = issued.wall_ns.checked_add(uncertainty)?;
     let remaining = next.checked_sub(latest)?.checked_sub(1)?;
