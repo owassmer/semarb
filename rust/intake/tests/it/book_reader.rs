@@ -1,6 +1,7 @@
-//! A socket's books read from its frames straight to integers (`codec::message::books`) are the
-//! fold's books of that socket, on every book frame of the recorded excerpt of 14 Dec (Polymarket
-//! US's markets socket among them): after each frame, every listing it states a book of is held
+//! A socket's books read from its frames as integers (`codec::message::books`) are the fold's books
+//! of that socket, on every book frame of the recorded excerpt of 14 Dec, whose book sockets are
+//! Polymarket US's markets socket, Coinbase's market socket and Kalshi margin's binary socket (its
+//! Kalshi socket states no book): after each frame, every listing it states a book of is held
 //! by both or by neither, at the same sequence and epoch, with each side's units and levels equal.
 //! What the fold retires apart from a socket's frames (a subscription, the socket, the run,
 //! maintenance, an ended listing) is retired from the reader by the same op.
@@ -42,14 +43,19 @@ fn same(fold: Option<&SocketBook>, reader: Option<&StreamBook>) -> bool {
 /// The books compared per origin, and each one that differs or a frame one side alone refused.
 fn compare(records: &[Envelope]) -> (BTreeMap<String, usize>, Vec<String>) {
     let mut fold = Fold::declared().expect("checked-in declarations");
-    let mut readers: HashMap<(String, u64), Option<BookReader>> = HashMap::new();
+    // One reader per socket: a connection's frames on one channel (a stream can carry polls of
+    // other channels too, which state no socket's books).
+    let mut readers: HashMap<(String, u64, String), Option<BookReader>> = HashMap::new();
     let mut compared: BTreeMap<String, usize> = BTreeMap::new();
     let mut differ = Vec::new();
     for env in records {
         let outcome = fold.take(env);
         for op in &outcome.transition.ops {
             if let Op::RetireSubscription { origin, stream_id, listing, extent: BookExtent::Full } = op {
-                if let Some(Some(reader)) = readers.get_mut(&(origin.clone(), *stream_id)) {
+                for ((of, stream, _), reader) in &mut readers {
+                    let (true, Some(reader)) = (of == origin && stream == stream_id, reader) else {
+                        continue;
+                    };
                     let id = listing.id();
                     if let Some(book) = reader.books().find(id.registry(), id.code()).and_then(|at| reader.books_mut().book_mut(at)) {
                         book.retire();
@@ -57,7 +63,10 @@ fn compare(records: &[Envelope]) -> (BTreeMap<String, usize>, Vec<String>) {
                 }
             }
             if let Op::RetireStreamBooks { origin, stream_id } = op {
-                if let Some(Some(reader)) = readers.get_mut(&(origin.clone(), *stream_id)) {
+                for ((of, stream, _), reader) in &mut readers {
+                    let (true, Some(reader)) = (of == origin && stream == stream_id, reader) else {
+                        continue;
+                    };
                     reader.books_mut().retire_all();
                 }
             }
@@ -67,17 +76,20 @@ fn compare(records: &[Envelope]) -> (BTreeMap<String, usize>, Vec<String>) {
                 }
             }
             if let Op::Apply { event: Event::Maintenance { origin, active: true }, .. } = op {
-                for ((of, _), reader) in &mut readers {
+                for ((of, _, _), reader) in &mut readers {
                     if let (true, Some(reader)) = (of == origin, reader) {
                         reader.books_mut().retire_all();
                     }
                 }
             }
         }
-        let Record::Frame { stream_id, origin, channel, direction: Direction::In, payload, .. } = &env.record else {
+        let Record::Frame { stream_id, origin, channel, account, direction: Direction::In, payload, .. } = &env.record else {
             continue;
         };
-        let Some(reader) = readers.entry((origin.clone(), *stream_id)).or_insert_with(|| fold.codecs().book_reader(origin, channel)) else {
+        let Some(reader) = readers
+            .entry((origin.clone(), *stream_id, channel.clone()))
+            .or_insert_with(|| fold.codecs().book_reader(origin, channel, account, *stream_id))
+        else {
             continue;
         };
         let read = reader.read(payload, fold.folded().view.origin_state(origin));
@@ -120,5 +132,7 @@ fn compare(records: &[Envelope]) -> (BTreeMap<String, usize>, Vec<String>) {
 fn a_socket_s_integer_books_are_the_fold_s_books() {
     let (compared, differ) = compare(&common::excerpt());
     assert!(differ.is_empty(), "{} differ, the first {:?}", differ.len(), differ.iter().take(8).collect::<Vec<_>>());
-    assert!(compared.get("polymarket-us").is_some_and(|books| *books > 0), "{compared:?}");
+    for origin in ["polymarket-us", "kalshi-margin", "coinbase"] {
+        assert!(compared.get(origin).is_some_and(|books| *books > 0), "{origin}: {compared:?}");
+    }
 }

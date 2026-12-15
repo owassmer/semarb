@@ -25,13 +25,7 @@ const TEN: u128 = 10;
 /// whole by [`read_q`], whose bound on exponents is the source's.
 pub fn read_figure(bytes: &[u8]) -> Option<view::Figure> {
     if bytes.iter().any(|byte| matches!(*byte, b'e' | b'E')) {
-        let q = read_q(bytes)?;
-        let sign = match &q {
-            Q::Zero => std::cmp::Ordering::Equal,
-            Q::Of { sign: Sign::Pos, .. } => std::cmp::Ordering::Greater,
-            Q::Of { sign: Sign::Neg, .. } => std::cmp::Ordering::Less,
-        };
-        return Some(view::Figure { decimal: view::Decimal64::of(&q), sign });
+        return read_q(bytes).map(|q| view::Figure::of(&q));
     }
     let (negative, digits) = match bytes.split_first() {
         Some((&b'-', rest)) => (true, rest),

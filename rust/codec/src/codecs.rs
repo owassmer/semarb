@@ -550,12 +550,26 @@ impl Codecs {
             .map_err(|why| DecodeError::new(origin, channel, why))
     }
 
-    /// The reader of one socket's books on `channel`, where the declaration in force binds the
-    /// channel to a declared message that states books. `None` for every other channel.
-    pub fn book_reader(&self, origin: &str, channel: &str) -> Option<crate::message::books::BookReader> {
+    /// The reader of one socket's books on `channel`: straight to integers where the declaration in
+    /// force binds the channel to a declared message that states books, else through the reader
+    /// it binds. `None` for a channel none of whose frames go to the market plane (a socket's books
+    /// are that plane's: an account's or a catalog's poll states none), for one the declaration
+    /// binds to a declared message that states no book, and for one it binds to nothing.
+    pub fn book_reader(self: &Arc<Self>, origin: &str, channel: &str, account: &str, stream_id: u64) -> Option<crate::message::books::BookReader> {
+        use crate::message::books::BookReader;
+        let market = match self.binding(origin, channel) {
+            Ok((grammar, _)) => {
+                matches!(self.with_planes(origin, channel, |planes| Ok(planes.of_channel(grammar))), Ok(Some(place)) if place.has(crate::Plane::Market))
+            }
+            Err(_) => false,
+        };
+        if !market {
+            return None;
+        }
         match self.reader(origin, channel) {
-            Ok((Reader::Declared(message), _)) => crate::message::books::BookReader::new(message, origin, channel),
-            Ok(_) | Err(_) => None,
+            Ok((Reader::Declared(message), _)) => BookReader::declared(message, origin, channel),
+            Ok(_) => Some(BookReader::decoded(Arc::clone(self), origin, channel, account, stream_id)),
+            Err(_) => None,
         }
     }
 

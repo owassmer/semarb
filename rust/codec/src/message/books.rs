@@ -12,13 +12,15 @@
 
 use std::ops::Range;
 
-use exact::schema::Side;
-use view::{Figure, OriginState, StreamBooks};
+use std::sync::Arc;
+
+use exact::schema::{BookExtent, Side};
+use view::{Event, Figure, LevelOp, OriginState, StreamBooks};
 
 use super::scan::{Buffers, Doc, Kind, Value};
 use super::{generated, stated_text, Message};
 use crate::num;
-use crate::DecodeError;
+use crate::{Codecs, DecodeError};
 
 /// A name a record states: a constant or a word its declaration maps a token to, or a token's
 /// own text, kept in the statement's text buffer.
@@ -424,33 +426,99 @@ impl BookFrame {
     }
 }
 
-/// One socket's books, read from its frames by their declared message: what the fold holds of
-/// that socket's books, as integers alone, with no rational in between and nothing allocated per
-/// frame once its buffers and books have grown.
-pub struct BookReader {
+/// A channel's declared message, read for its books alone, straight to integers, with the
+/// buffers its reading keeps from frame to frame.
+struct Declared {
     message: Message,
     statement: BookStatement,
     frame: BookFrame,
     buffers: Buffers,
+}
+
+/// Where a socket's books are read from.
+enum Source {
+    /// The channel's declared message, read for its books alone, straight to integers.
+    Declared(Box<Declared>),
+    /// The reader the channel's declaration binds, whose book events are applied as integers: a
+    /// channel whose books no declared record states (Kalshi's SBE books among them).
+    Decoded {
+        codecs: Arc<Codecs>,
+        account: String,
+        stream_id: u64,
+        pairs: Vec<(Figure, Figure)>,
+        updates: Vec<(Side, LevelOp, Figure, Figure)>,
+    },
+}
+
+/// One socket's books, read from its frames: what the fold holds of that socket's books, as
+/// integers alone. A channel whose books are declared records reads them straight from the
+/// venue's digits, with nothing allocated per frame once its buffers and books have grown; any
+/// other channel's books come from the reader its declaration binds. Either way the books change
+/// by the rules the fold applies the frame by.
+pub struct BookReader {
+    origin: String,
+    channel: String,
+    source: Source,
     books: StreamBooks,
     changed: Vec<usize>,
+    /// The listings the last frame stated a full book of, or changes to: registry and code, in
+    /// `names`.
+    stated: Vec<(Range<usize>, Range<usize>)>,
+    names: String,
+}
+
+/// Note a listing the frame states a book of.
+fn note(stated: &mut Vec<(Range<usize>, Range<usize>)>, names: &mut String, registry: &[u8], code: &[u8]) {
+    let from = names.len();
+    names.push_str(&String::from_utf8_lossy(registry));
+    let middle = names.len();
+    names.push_str(&String::from_utf8_lossy(code));
+    stated.push((from..middle, middle..names.len()));
+}
+
+/// Note a book the frame changed, once for a run of changes to it.
+fn changed_book(changed: &mut Vec<usize>, at_book: usize) {
+    if changed.last() != Some(&at_book) {
+        changed.push(at_book);
+    }
 }
 
 impl BookReader {
     /// A reader of the books `message` states, for one socket of `origin` on `channel`; none
     /// where the message states no book.
-    pub fn new(message: Message, origin: &str, channel: &str) -> Option<Self> {
+    pub(crate) fn declared(message: Message, origin: &str, channel: &str) -> Option<Self> {
         if !generated::states_books(message) {
             return None;
         }
-        Some(Self {
-            message,
-            statement: BookStatement::new(origin, channel),
-            frame: BookFrame::default(),
-            buffers: Buffers::default(),
+        Some(Self::with(
+            origin,
+            channel,
+            Source::Declared(Box::new(Declared {
+                message,
+                statement: BookStatement::new(origin, channel),
+                frame: BookFrame::default(),
+                buffers: Buffers::default(),
+            })),
+        ))
+    }
+
+    /// A reader of the books the reader `codecs` binds to `channel` states, for the socket
+    /// `stream_id` of `origin`, signed in as `account` (empty for a public one).
+    pub(crate) fn decoded(codecs: Arc<Codecs>, origin: &str, channel: &str, account: &str, stream_id: u64) -> Self {
+        let source = Source::Decoded { codecs, account: account.to_owned(), stream_id, pairs: Vec::new(), updates: Vec::new() };
+        Self::with(origin, channel, source)
+    }
+
+    fn with(origin: &str, channel: &str, source: Source) -> Self {
+        Self {
+            origin: origin.to_owned(),
+            channel: channel.to_owned(),
+            source,
             books: StreamBooks::default(),
             changed: Vec::new(),
-        })
+            stated: Vec::new(),
+            names: String::new(),
+        }
     }
 
     /// Read one frame of the socket and apply it to its books, `at` its origin's state as the
@@ -458,55 +526,87 @@ impl BookReader {
     /// refused frame changes none.
     pub fn read(&mut self, payload: &[u8], at: OriginState) -> Result<&[usize], DecodeError> {
         self.changed.clear();
-        if generated::literal(self.message, payload) {
-            return Ok(&self.changed);
-        }
-        let doc = match Doc::scan_in(payload, std::mem::take(&mut self.buffers)) {
-            Ok(doc) => doc,
-            Err((why, buffers)) => {
-                self.buffers = buffers;
-                return Err(DecodeError::new(&self.statement.origin, &self.statement.channel, format!("json: {why}")));
-            }
-        };
-        self.frame.clear();
-        let read = generated::read_books(self.message, doc.root(), &mut self.statement, &mut self.frame);
-        self.buffers = doc.into_buffers();
-        read?;
-        for record in &self.frame.records {
-            let code = self.frame.codes[record.code.clone()].as_bytes();
-            let registry = record.registry.as_bytes();
-            let changed = match &record.stated {
-                Stated::Top => None,
-                Stated::Snapshot { bids, asks } => {
-                    let at_book = self.books.enter(registry, code);
-                    self.books
-                        .book_mut(at_book)
-                        .is_some_and(|book| book.snapshot(&self.frame.pairs[bids.clone()], &self.frame.pairs[asks.clone()], record.sequence, at))
-                        .then_some(at_book)
+        self.stated.clear();
+        self.names.clear();
+        let Self { origin, channel, source, books, changed, stated, names } = self;
+        match source {
+            Source::Declared(declared) => {
+                let Declared { message, statement, frame, buffers } = &mut **declared;
+                if generated::literal(*message, payload) {
+                    return Ok(changed);
                 }
-                Stated::Update { levels } => self.books.find(registry, code).filter(|at_book| {
-                    self.books
-                        .book_mut(*at_book)
-                        .is_some_and(|book| book.updates(self.frame.sided[levels.clone()].iter().copied(), record.sequence, at))
-                }),
-            };
-            if let Some(at_book) = changed {
-                if self.changed.last() != Some(&at_book) {
-                    self.changed.push(at_book);
+                let doc = match Doc::scan_in(payload, std::mem::take(buffers)) {
+                    Ok(doc) => doc,
+                    Err((why, kept)) => {
+                        *buffers = kept;
+                        return Err(DecodeError::new(origin.as_str(), channel.as_str(), format!("json: {why}")));
+                    }
+                };
+                frame.clear();
+                let read = generated::read_books(*message, doc.root(), statement, frame);
+                *buffers = doc.into_buffers();
+                read?;
+                for record in &frame.records {
+                    let code = frame.codes[record.code.clone()].as_bytes();
+                    let registry = record.registry.as_bytes();
+                    let taken = match &record.stated {
+                        Stated::Top => continue,
+                        Stated::Snapshot { bids, asks } => {
+                            let at_book = books.enter(registry, code);
+                            books
+                                .book_mut(at_book)
+                                .is_some_and(|book| book.snapshot(&frame.pairs[bids.clone()], &frame.pairs[asks.clone()], record.sequence, at))
+                                .then_some(at_book)
+                        }
+                        Stated::Update { levels } => books.find(registry, code).filter(|at_book| {
+                            let levels = frame.sided[levels.clone()].iter().map(|(side, price, qty)| (*side, LevelOp::SetLevel, *price, *qty));
+                            books.book_mut(*at_book).is_some_and(|book| book.updates(levels, record.sequence, at))
+                        }),
+                    };
+                    note(stated, names, registry, code);
+                    if let Some(at_book) = taken {
+                        changed_book(changed, at_book);
+                    }
+                }
+            }
+            Source::Decoded { codecs, account, stream_id, pairs, updates } => {
+                let events = codecs.decode(origin, channel, account, *stream_id, payload)?;
+                for event in &events {
+                    let taken = if let Event::BookSnapshot { listing, extent: BookExtent::Full, bids, asks, sequence, .. } = event {
+                        pairs.clear();
+                        pairs.extend(bids.iter().chain(asks).map(|level| (Figure::of(&level.price), Figure::of(&level.qty))));
+                        let id = listing.id();
+                        let at_book = books.enter(id.registry(), id.code());
+                        note(stated, names, id.registry(), id.code());
+                        books
+                            .book_mut(at_book)
+                            .is_some_and(|book| book.snapshot(&pairs[..bids.len()], &pairs[bids.len()..], *sequence, at))
+                            .then_some(at_book)
+                    } else if let Event::BookUpdates { listing, updates: stated_updates, sequence, .. } = event {
+                        updates.clear();
+                        updates.extend(stated_updates.iter().map(|u| (u.side, u.op, Figure::of(&u.price), Figure::of(&u.qty))));
+                        let id = listing.id();
+                        note(stated, names, id.registry(), id.code());
+                        books.find(id.registry(), id.code()).filter(|at_book| {
+                            books.book_mut(*at_book).is_some_and(|book| book.updates(updates.iter().copied(), *sequence, at))
+                        })
+                    } else {
+                        // A top of book, or anything else the frame states: no socket's full book.
+                        None
+                    };
+                    if let Some(at_book) = taken {
+                        changed_book(changed, at_book);
+                    }
                 }
             }
         }
-        Ok(&self.changed)
+        Ok(changed)
     }
 
     /// The listings the last frame read stated a full book of, or changes to one, in order: each
     /// by its registry and code.
     pub fn stated(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
-        self.frame
-            .records
-            .iter()
-            .filter(|record| !matches!(record.stated, Stated::Top))
-            .map(|record| (record.registry, &self.frame.codes[record.code.clone()]))
+        self.stated.iter().map(|(registry, code)| (&self.names[registry.clone()], &self.names[code.clone()]))
     }
 
     pub fn books(&self) -> &StreamBooks {

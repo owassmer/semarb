@@ -164,13 +164,13 @@ fn main() -> ExitCode {
                 }
             }
         }
-        let Record::Frame { stream_id, origin, channel, direction: Direction::In, payload, .. } = &env.record else {
+        let Record::Frame { stream_id, origin, channel, account, direction: Direction::In, payload, .. } = &env.record else {
             continue;
         };
         if only.as_deref().is_some_and(|wanted| wanted != origin) {
             continue;
         }
-        let reader = readers.entry((origin.clone(), *stream_id)).or_insert_with(|| fold.codecs().book_reader(origin, channel));
+        let reader = readers.entry((origin.clone(), *stream_id)).or_insert_with(|| fold.codecs().book_reader(origin, channel, account, *stream_id));
         let Some(reader) = reader else {
             continue;
         };

@@ -109,6 +109,18 @@ pub struct Decimal64 {
     pub scale: u8,
 }
 
+impl Figure {
+    /// An exact figure, as its integer form and its sign.
+    pub fn of(q: &Q) -> Self {
+        let sign = match q {
+            Q::Zero => Ordering::Equal,
+            Q::Of { sign: Sign::Pos, .. } => Ordering::Greater,
+            Q::Of { sign: Sign::Neg, .. } => Ordering::Less,
+        };
+        Self { decimal: Decimal64::of(q), sign }
+    }
+}
+
 impl Decimal64 {
     /// `q` as such a decimal, where it is one that 64 bits hold in units no finer than 10^-18.
     pub fn of(q: &Q) -> Option<Self> {
@@ -536,19 +548,24 @@ impl UnitsLadder {
         }
     }
 
-    /// One update setting a level's resting size ([`LevelOp::SetLevel`]), as the ladder applies
-    /// it: `false` where the size is negative, which makes the batch bad.
-    pub fn set(&mut self, price: Figure, qty: Figure, descending: bool) -> bool {
+    /// One update to a level, as the ladder applies it: setting its resting size, or adding to
+    /// it. `false` where the size it leaves is negative, which makes the batch bad. A side that
+    /// holds no integers knows a set size's sign but not what an addition leaves, which only its
+    /// rationals state; the next snapshot states the side whole again.
+    pub fn update(&mut self, op: LevelOp, price: Figure, qty: Figure, descending: bool) -> bool {
         if !self.not_integer {
             if let (Some(p), Some(q)) = (price.decimal, qty.decimal) {
-                if let Some(applied) = update_decimal(&mut self.levels, &mut self.scales, p, q, LevelOp::SetLevel, descending) {
+                if let Some(applied) = update_decimal(&mut self.levels, &mut self.scales, p, q, op, descending) {
                     return applied;
                 }
             }
             self.not_integer = true;
             self.levels.clear();
         }
-        qty.sign != Ordering::Less
+        match op {
+            LevelOp::SetLevel => qty.sign != Ordering::Less,
+            LevelOp::AddDelta => true,
+        }
     }
 
     /// Every level as whole numbers of the side's units, best first, with the units' scales
@@ -604,14 +621,19 @@ impl StreamBook {
     /// One atomic batch of updates setting levels' sizes, as [`Market::updates`] applies it to
     /// this socket's book: a bad batch, or one from an earlier epoch, retires the book. Whether
     /// the book changed.
-    pub fn updates(&mut self, mut updates: impl Iterator<Item = (Side, Figure, Figure)>, sequence: Option<u64>, at: OriginState) -> bool {
+    pub fn updates(
+        &mut self,
+        mut updates: impl Iterator<Item = (Side, LevelOp, Figure, Figure)>,
+        sequence: Option<u64>,
+        at: OriginState,
+    ) -> bool {
         if at.in_maintenance || !self.held || passes_over(self.epoch, self.last_sequence, at, sequence) {
             return false;
         }
         let applied = self.epoch == at.epoch
-            && updates.all(|(side, price, qty)| match side {
-                Side::Buy => self.bids.set(price, qty, true),
-                Side::Sell => self.asks.set(price, qty, false),
+            && updates.all(|(side, op, price, qty)| match side {
+                Side::Buy => self.bids.update(op, price, qty, true),
+                Side::Sell => self.asks.update(op, price, qty, false),
             });
         if applied {
             self.last_sequence = sequence;
