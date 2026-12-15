@@ -731,6 +731,18 @@ impl PreparedBook {
         })
     }
 
+    /// Select the latest publication when the decision did not prescribe
+    /// one. A racing writer invalidates this attempt, including an odd seq.
+    pub fn copy_current(&self, image: CellRead) -> Result<CellRead, SweepError> {
+        let sequence = self.descriptor.0.atomic_u64(self.at + D_SEQ).load(Ordering::Acquire);
+        self.copy_at(sequence, image)
+    }
+
+    /// Recheck a previously admitted ladder immediately before emission.
+    pub fn verify_at(&self, sequence: u64) -> Result<(), SweepError> {
+        self.inspect(sequence, |_, _, _| Ok(()))
+    }
+
     /// Return an owned ladder only after the complete copy survives the
     /// sequence and lifetime checks. The caller lends preallocated storage.
     pub fn copy_at(&self, sequence: u64, image: CellRead) -> Result<CellRead, SweepError> {
@@ -1309,6 +1321,8 @@ mod tests {
         assert!(reader.prepare_book(slot, origin, image.epoch + 1, sequence).is_none());
         let bound = reader.prepare_book(slot, origin, image.epoch, sequence).unwrap();
         drop(reader);
+        assert_eq!(bound.copy_current(CellRead::default()), Ok(full.clone()));
+        assert_eq!(bound.verify_at(sequence), Ok(()));
         assert_eq!(bound.copy_at(sequence, CellRead::default()), Ok(full.clone()));
         let touch = bound.touch_at(sequence, CellRead::default()).unwrap();
         assert_eq!(touch.bids, full.bids[..1]);
@@ -1324,6 +1338,7 @@ mod tests {
         let result = bound.sweep(sequence, made, |_, _| cells.write(slot, &image).unwrap());
         assert_eq!(result, Err(SweepError::Replaced));
         assert_eq!(bound.copy_at(sequence, full), Err(SweepError::Replaced));
+        assert_eq!(bound.verify_at(sequence), Err(SweepError::Replaced));
         let new_seq = cells.write(slot, &image).unwrap();
         std::thread::scope(|scope| {
             let result = bound.inspect(new_seq, |_, _, _| {
