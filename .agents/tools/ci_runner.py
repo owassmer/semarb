@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serialized, git-backed CI runner for SemArb on gate-1.
+"""Content-addressed release verification runner for SemArb on gate-1.
 
 Owns one canonical warm checkout (/work/ci/work) fed by a bare git mirror
 (/work/ci/repo.git), lock-disjoint warm Cargo targets (/fast/ci-{clippy,test,release}),
@@ -24,6 +24,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -232,6 +233,7 @@ def base_env(
     # land after 15afe544 red on its own test).
     env.pop("SEMARB_XTASK_GATE_LAND", None)
     env.pop("SEMARB_XTASK_TEST_CACHE", None)
+    env.pop("SEMARB_VERIFIED_MANIFEST", None)
 
     # No compiler wrapper: a wrapper that returns rustc's output at the end of the compile (sccache)
     # hides each library's metadata from cargo until its codegen is done, so nothing pipelines.
@@ -1041,6 +1043,61 @@ def yield_branch_to_release(job, stop, lanes):
     return None
 
 
+def release_successor(job: dict[str, Any]) -> str | None:
+    """Only an eligible strict descendant covers the entire pending integration."""
+    if (job.get("mode") != "release-gate" or not job.get("merge")
+            or job.get("force") or job.get("all_lanes")):
+        return None
+    sha = job["sha"]
+    for _, candidate in _read_queue():
+        if (candidate.get("mode") != "release-gate" or not candidate.get("merge")
+                or candidate["sha"] == sha or held_by(candidate) is not None
+                or queue_rank(candidate) > queue_rank(job)):
+            continue
+        if _git_bare("merge-base", "--is-ancestor", sha, candidate["sha"]).returncode == 0:
+            return candidate["sha"]
+    return None
+
+
+def verify_products(manifest_path: Path, sha: str, release: Path, targets: dict[str, str]) -> dict:
+    """Bind the files copied for shipping to the exact products xtask verified."""
+    manifest = json.loads(manifest_path.read_bytes())
+    if manifest["git_head"] != sha:
+        raise ValueError("verification belongs to a different source revision")
+    verified = manifest["release_binaries"]
+    for name, kind in targets.items():
+        if kind == "bin":
+            digest = hashlib.sha256((release / name).read_bytes()).hexdigest()
+            if verified["executables"][name] != digest:
+                raise ValueError(f"{name} changed after verification")
+    return manifest
+
+
+def release_root(sha: str, manifest: dict, tests: dict, published: dict, logs: Path) -> str:
+    """Commit the dependency edges of the eligible release, independent of lane timings."""
+    products = {name: artifact["sha256"] for name, artifact in published.items()}
+    for name, digest in manifest["release_binaries"]["executables"].items():
+        if products.get(name) != digest:
+            raise ValueError(f"{name} changed during publication")
+    nodes = {
+        "source": sha,
+        "products": products,
+        "tests": tests.get("cache", {}).get("nodes", {}),
+        "pins": manifest["pins"],
+        "extraction": manifest["exact_model"]["input_sha256"],
+        "lean": manifest["lean_audit"],
+        "no_os": manifest["no_os_build"],
+        "controls": manifest["controls"],
+        "real_replay": manifest["live_vs_replay_equivalence"],
+        "crate_graph": manifest["crate_graph"],
+        "python": hashlib.sha256((logs / "pytest.log").read_bytes()).hexdigest(),
+        "gate": hashlib.sha256((logs / "xtask_gate.log").read_bytes()).hexdigest(),
+    }
+    address = hashlib.sha256(json.dumps(nodes, sort_keys=True).encode()).hexdigest()
+    atomic_write_json(FAST_ROOT / "verification" / "roots" / f"{address}.json", nodes)
+    return address
+
+
 def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
     sha = str(job["sha"])
     mode = str(job.get("mode", "fast"))
@@ -1076,12 +1133,35 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
     load_start = Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else ""
     stop = LaneStop(enabled=not bool(job.get("all_lanes", False)))
 
+    cold = None
+    lake_link = WORK_DIR / "lean/.lake/build"
+    previous_lake = None
     try:
         if mode in GATE_TARGETS:
             target_name, clippy_name = GATE_TARGETS[mode]
-            rel_target = seeded_target(target_name, "ci-release")
+            if mode == "release-gate" and job.get("force"):
+                cold = tempfile.TemporaryDirectory(dir=FAST_ROOT, prefix="cold-gate-")
+                rel_target = Path(cold.name) / "release"
+                if lake_link.is_symlink():
+                    previous_lake = lake_link.readlink()
+                    isolated = Path(cold.name) / "lake"
+                    isolated.mkdir()
+                    lake_link.unlink()
+                    lake_link.symlink_to(isolated)
+            else:
+                rel_target = seeded_target(target_name, "ci-release")
             env = base_env(WORK_DIR, rel_target, tmp_dir, rustflags, incremental=False)
-            env["SEMARB_XTASK_CLIPPY_DIR"] = str(seeded_target(clippy_name, "ci-clippy"))
+            manifest_path = tmp_dir / "verified.json"
+            gate_source = WORK_DIR / "rust/xtask/src/main.rs"
+            graph = (mode == "release-gate" and gate_source.is_file()
+                     and "SEMARB_VERIFIED_MANIFEST" in gate_source.read_text())
+            if cold:
+                env.pop("SEMARB_XTASK_RECEIPT_DIR", None)
+                env["SEMARB_XTASK_CLIPPY_DIR"] = str(Path(cold.name) / "clippy")
+            else:
+                env["SEMARB_XTASK_CLIPPY_DIR"] = str(seeded_target(clippy_name, "ci-clippy"))
+            if graph:
+                env["SEMARB_VERIFIED_MANIFEST"] = str(manifest_path)
             if mode == LAND_GATE_MODE:
                 env["SEMARB_XTASK_GATE_LAND"] = "1"
                 env["SEMARB_XTASK_TEST_CACHE"] = str(FAST_ROOT / TEST_CACHE_NAME)
@@ -1099,6 +1179,11 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     stop=stop,
                 )
                 f_py = pool.submit(run_python_suite, WORK_DIR, env, log_dir / "pytest.log", stop)
+                if mode == "release-gate" and job.get("merge"):
+                    while wait([f_gate, f_py], timeout=0.5).not_done and stop.reason is None:
+                        successor = release_successor(job)
+                        if successor and stop.stop(f"superseded by {successor}"):
+                            return drop_job(None, job, "superseded", {"by": successor})
                 gate_step = f_gate.result()
                 py_step = f_py.result()
             gate_step["build_timings"] = {
@@ -1112,7 +1197,11 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             if gate_step.get("exit_code") == 0 and not gate_step["tests"].get("cache", {}).get("cached"):
                 gate_step["tests"]["priorities_written"] = write_test_priorities(gate_step["tests"])
             gate_lanes = {"xtask_gate": gate_step, "python": py_step, "shm": shm_guard(shm_before)}
+            successor = release_successor(job)
+            if successor:
+                return drop_job(None, job, "superseded", {"by": successor})
             published_bins = {}
+            root = None
             if mode == "release-gate" and all(lane["exit_code"] == 0 for lane in gate_lanes.values()):
                 try:
                     targets = release_targets(WORK_DIR, env)
@@ -1125,9 +1214,13 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                             cmd, cwd=rust_dir, env=env, log_path=log_dir / "examples.log", stop=stop,
                         )
                     if not examples or gate_lanes["examples"]["exit_code"] == 0:
+                        if graph:
+                            verified = verify_products(manifest_path, sha, rel_target / "release", targets)
                         published_bins = publish_release_gate_binaries(
                             sha, rel_target, targets, linker_name, log_dir, started_utc,
                         )
+                        if graph:
+                            root = release_root(sha, verified, gate_step["tests"], published_bins, log_dir)
                 except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
                     gate_lanes["artifacts"] = {"exit_code": 1, "error": str(exc)}
             outcome = lane_outcome(gate_lanes, stop)
@@ -1148,10 +1241,22 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 "quarantine": quarantine(WORK_DIR),
                 "lake_build": checkout.get("lake_build", {}),
                 "published_bins": published_bins,
+                "verification_root": root,
+                "cold": cold is not None,
                 "lanes": gate_lanes,
                 **{k: v for k, v in outcome.items() if k != "exit_code"},
                 "log_dir": str(log_dir),
             }
+            if exit_code == 0 and mode == "release-gate":
+                successor = release_successor(job)
+                if successor:
+                    return drop_job(None, job, "superseded", {"by": successor})
+                if "published_ns" in job:
+                    verdict["published_ns"] = job["published_ns"]
+                    verdict["eligible_ns"] = time.time_ns()
+                    verdict["publication_to_eligible_ms"] = (
+                        verdict["eligible_ns"] - verdict["published_ns"]
+                    ) // 1_000_000
             if job.get("merge"):
                 verdict["integration"] = (
                     advance_integration(sha)
@@ -1463,6 +1568,11 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
         atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
         return verdict
     finally:
+        if previous_lake is not None:
+            lake_link.unlink(missing_ok=True)
+            lake_link.symlink_to(previous_lake)
+        if cold:
+            cold.cleanup()
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
@@ -1554,15 +1664,6 @@ def advance_integration(sha: str) -> dict[str, Any]:
     with INTEGRATION_LOG.open("a", encoding="utf-8") as log:
         log.write(json.dumps(record, sort_keys=True) + "\n")
     return record
-
-
-def merge_onto_cached_verdict(verdict_path: Path, sha: str) -> dict[str, Any]:
-    """A candidate whose release gate already passed merges now, without running the gate again."""
-    verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
-    if verdict.get("exit_code") == 0 and not (verdict.get("integration") or {}).get("advanced"):
-        verdict["integration"] = advance_integration(sha)
-        atomic_write_json(verdict_path, verdict)
-    return verdict
 
 
 def _land_git(*args: str, wt: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -1831,7 +1932,10 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
         # Positions whose changes rode in with the one before share its commit and its gate.
         commit = chain[k - 1][1]
         if commit not in gated:
-            gated[commit] = run_ci_job({"sha": commit, "mode": LAND_GATE_MODE, "merge": False, "all_lanes": all_lanes})
+            gated[commit] = run_ci_job({
+                "sha": commit, "mode": "release-gate", "merge": False,
+                "all_lanes": all_lanes, "published_ns": time.time_ns(),
+            })
         gates[k] = gated[commit]
         green_here = gates[k].get("exit_code") == 0
         # A green prefix lands at once, not after the bisection ends: every later candidate of
@@ -1891,7 +1995,7 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
                     "replayed": replayed,
                     "landed_as": chain[green - 1][1],
                     "integration": integ,
-                    "gate_verdict": str(VERDICTS_DIR / LAND_GATE_MODE / f"{chain[green - 1][1]}.json"),
+                    "gate_verdict": str(VERDICTS_DIR / "release-gate" / f"{chain[green - 1][1]}.json"),
                 },
             )
         elif position == red:
@@ -1907,7 +2011,7 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
                     "candidate": candidate,
                     "replayed": replayed,
                     "reason": f"the release gate is red with this change and green on {before}",
-                    "gate_verdict": str(VERDICTS_DIR / LAND_GATE_MODE / f"{candidate}.json"),
+                    "gate_verdict": str(VERDICTS_DIR / "release-gate" / f"{candidate}.json"),
                 },
             )
         else:
@@ -2083,6 +2187,7 @@ def prune_queue() -> list[dict[str, Any]]:
 
 
 def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
+    published_ns = time.time_ns()
     sha = str(job_payload["sha"])
     force = bool(job_payload.get("force", False))
     priority = int(job_payload.get("priority", 2))
@@ -2092,12 +2197,14 @@ def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
         # What landing a change does depends on the tip it meets, so a land job always runs, and
         # the verdict of an earlier submission of the same commit no longer answers for it.
         verdict_path.unlink(missing_ok=True)
+    elif mode_key == "release-gate":
+        # A source SHA is not the identity of its toolchain, evidence or
+        # installed products. A fresh publication resolves the graph again.
+        verdict_path.unlink(missing_ok=True)
     elif verdict_path.is_file() and not force:
         verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
         # A verdict that stopped lanes early does not answer a request for every lane.
         if not (job_payload.get("all_lanes") and verdict.get("stopped_lanes")):
-            if job_payload.get("merge") and mode_key == "release-gate":
-                verdict = merge_onto_cached_verdict(verdict_path, sha)
             return {"state": "cached", "verdict": verdict}
     if mode_key == "release-gate" and not force:
         # All clients read the verdict keyed by mode and SHA. A second submitter
@@ -2116,6 +2223,7 @@ def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
     dropped_record_path(mode_key, sha).unlink(missing_ok=True)
     payload = dict(job_payload)
     payload.setdefault("submitted_utc", utc_now())
+    payload.setdefault("published_ns", published_ns)
     QUEUE_DIR.mkdir(parents=True, exist_ok=True)
     superseded = supersede_queued_jobs(payload)
     if already_in_integration_candidate(payload):
@@ -2176,6 +2284,10 @@ def pick_next_job() -> tuple[Path, dict[str, Any]] | None:
     candidates: list[tuple[int, int, str, Path, dict[str, Any]]] = []
     for path, data in _read_queue():
         if held_by(data) is not None:
+            continue
+        successor = release_successor(data)
+        if successor:
+            drop_job(path, data, "superseded", {"by": successor})
             continue
         prio, mode_rank = queue_rank(data)
         submitted = str(data.get("submitted_utc", ""))
@@ -2445,13 +2557,14 @@ def daemon_loop(idle_exit_s: int) -> int:
                     continue
                 if odata.get("sha") == sha and verdict_mode_key(odata) == mode_key:
                     force = force or bool(odata.get("force", False))
+                    job["force"] = force
+                    if odata.get("all_lanes"):
+                        job["all_lanes"] = True
                     if odata.get("merge"):
                         job["merge"] = True
                     dup_paths.append(other)
 
-            if mode_key != LAND_MODE and verdict_path.is_file() and not force:
-                if job.get("merge") and mode_key == "release-gate":
-                    merge_onto_cached_verdict(verdict_path, sha)
+            if mode_key not in (LAND_MODE, "release-gate") and verdict_path.is_file() and not force:
                 for p in dup_paths:
                     p.unlink(missing_ok=True)
                 continue

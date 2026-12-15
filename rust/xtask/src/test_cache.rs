@@ -1,19 +1,6 @@
-//! A land gate's record of the test binaries that passed, so that a binary whose bytes and inputs
-//! a passing run already held is not run again.
-//!
-//! A test's outcome is a function of what it runs and what it reads. What it runs is its test
-//! binary, and the executables of its own package, which a test can start (`CARGO_BIN_EXE_*`)
-//! and which do not relink the test binary when they change. What it reads at runtime and no
-//! binary holds is the repository's tracked data (every tracked file but the workspace's Rust
-//! sources, which compile into the binaries), the private evidence directory, and the models the
-//! environment names. A binary whose key, a digest of all of those, is a key a passing run
-//! recorded within [`TTL`] is not run: its tests are reported as passed, under the commit whose
-//! gate ran them.
-//!
-//! Only a land gate keeps or reads the record (the runner sets `SEMARB_XTASK_TEST_CACHE` for a
-//! land gate alone). A release gate runs every test on the binaries it publishes. A binary is
-//! recorded only from a run in which every test passed, and a record lasts [`TTL`] at most, which
-//! bounds what an input outside the key (the clock, a network) can leave standing.
+//! Binary verification nodes. Edges bind the exact test executable, package programs,
+//! tracked runtime data, pinned models, private evidence and verifier. Shipping
+//! and incremental builds use disjoint stores. A normal standalone gate is cold.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -60,23 +47,25 @@ pub(crate) struct Plan {
     pub(crate) to_run: BTreeSet<String>,
     pub(crate) cached: Vec<CachedBinary>,
     pub(crate) unkeyed: BTreeMap<String, String>,
-    keys: BTreeMap<String, String>,
+    pub(crate) keys: BTreeMap<String, String>,
 }
 
 impl TestCache {
-    /// The record the runner names, with this tree's inputs; None for a release gate, or where
-    /// the runner names none.
     pub(crate) fn from_env(repo_root: &Path, land: bool) -> Result<Option<TestCache>, String> {
-        if !land {
-            return Ok(None);
-        }
-        let dir = match env::var_os("SEMARB_XTASK_TEST_CACHE") {
+        let root = if land {
+            env::var_os("SEMARB_XTASK_TEST_CACHE")
+        } else {
+            env::var_os("SEMARB_XTASK_RECEIPT_DIR")
+                .filter(|root| !root.is_empty())
+                .map(|root| PathBuf::from(root).join("release-tests").into_os_string())
+        };
+        let dir = match root {
             Some(raw) if !raw.is_empty() => PathBuf::from(raw),
             Some(_) | None => return Ok(None),
         };
         fs::create_dir_all(&dir)
             .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
-        let inputs = inputs_digest(repo_root)?;
+        let inputs = inputs_digest(repo_root, &dir)?;
         Ok(Some(TestCache {
             dir,
             inputs,
@@ -91,6 +80,13 @@ impl TestCache {
             inputs: inputs.to_owned(),
             ttl,
         }
+    }
+
+    pub(crate) fn revalidate(&self, repo_root: &Path, metadata: &Value, plan: &Plan) -> Result<(), String> {
+        if inputs_digest(repo_root, &self.dir)? != self.inputs || self.plan(metadata)?.keys != plan.keys {
+            return Err("verification inputs changed while testing".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn inputs(&self) -> &str {
@@ -109,7 +105,7 @@ impl TestCache {
         let mut executables: BTreeMap<PathBuf, String> = BTreeMap::new();
         let mut plan = Plan::default();
         for (binary_id, entry) in binaries {
-            let key = match self.key(metadata, target_dir, entry, &mut executables) {
+            let key = match self.key(metadata, target_dir, binary_id, entry, &mut executables) {
                 Ok(key) => key,
                 Err(why) => {
                     plan.to_run.insert(binary_id.clone());
@@ -142,12 +138,15 @@ impl TestCache {
         &self,
         metadata: &Value,
         target_dir: &str,
+        binary_id: &str,
         entry: &Value,
         executables: &mut BTreeMap<PathBuf, String>,
     ) -> Result<String, String> {
         let binary_path = entry["binary-path"].as_str().ok_or("no binary-path")?;
         let mut hasher = Sha256::new();
-        hasher.update(b"semarb test cache 1\n");
+        hasher.update(b"semarb binary verification v2\n");
+        hasher.update(binary_id.as_bytes());
+        hasher.update(entry.to_string().as_bytes());
         hasher.update(sha256_file(Path::new(binary_path))?.as_bytes());
         hasher.update(b"\n");
         let package = entry["package-id"].as_str().ok_or("no package-id")?;
@@ -187,9 +186,13 @@ impl TestCache {
             };
             let tests = match passed.get(binary_id) {
                 Some(tests) => tests.clone(),
-                None => Vec::new(),
+                None => continue,
             };
-            let record = json!({ "binary_id": binary_id, "tests": tests, "head": head });
+            let evidence = json!({ "key": key, "binary_id": binary_id, "tests": tests, "head": head });
+            let record = json!({
+                "sha256": sha256_bytes(evidence.to_string().as_bytes()),
+                "evidence": evidence,
+            });
             let path = self.dir.join(format!("{key}.json"));
             let staged = self.dir.join(format!(".{key}.{}.tmp", std::process::id()));
             fs::write(&staged, record.to_string())
@@ -210,6 +213,11 @@ impl TestCache {
             .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|err| format!("{} is no record: {err}", path.display()))?;
+        let evidence = &value["evidence"];
+        if evidence["key"] != key || value["sha256"] != sha256_bytes(evidence.to_string().as_bytes()) {
+            return Err(format!("{} has a different verification commitment", path.display()));
+        }
+        let value = evidence;
         let tests = value["tests"]
             .as_array()
             .ok_or_else(|| format!("{} lists no tests", path.display()))?
@@ -297,7 +305,7 @@ pub(crate) fn cached_lines(cached: &[CachedBinary]) -> String {
 }
 
 /// The digest of every input a test reads at runtime that no binary holds.
-fn inputs_digest(repo_root: &Path) -> Result<String, String> {
+fn inputs_digest(repo_root: &Path, nodes: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let listing = run_checked(
         Command::new("git")
@@ -309,19 +317,19 @@ fn inputs_digest(repo_root: &Path) -> Result<String, String> {
         hasher.update(entry);
         hasher.update(b"\0");
     }
+    let verifier = env::current_exe().map_err(|err| err.to_string())?;
+    hasher.update(sha256_file(&verifier)?);
+    let nextest = crate::find_executable(&env::var("PATH").map_err(|e| e.to_string())?, "cargo-nextest")
+        .ok_or("missing cargo-nextest")?;
+    hasher.update(sha256_file(Path::new(&nextest))?);
     for name in INPUT_ENV {
         hasher.update(name.as_bytes());
-        hasher.update(b"=");
         if let Some(value) = env::var_os(name) {
-            hasher.update(value.to_string_lossy().as_bytes());
+            let root = PathBuf::from(value);
+            hasher.update(root.as_os_str().as_encoded_bytes());
+            hasher.update(input_tree(&root, nodes)?);
         }
         hasher.update(b"\n");
-    }
-    if let Some(evidence) = env::var_os("SEMARB_PRIVATE_EVIDENCE") {
-        let evidence = PathBuf::from(evidence);
-        if evidence.is_dir() {
-            hasher.update(listing_digest(&evidence)?.as_bytes());
-        }
     }
     Ok(hex(hasher))
 }
@@ -356,41 +364,69 @@ pub(crate) fn tree_entries_outside_compiled_sources(listing: &[u8]) -> Vec<&[u8]
         .collect()
 }
 
-/// A directory's files by path, size and modification time: what the evidence is, without reading
-/// its gigabytes.
-fn listing_digest(dir: &Path) -> Result<String, String> {
-    let mut files: Vec<(PathBuf, u64, Duration)> = Vec::new();
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(next) = pending.pop() {
-        let entries = fs::read_dir(&next)
-            .map_err(|err| format!("failed to read {}: {err}", next.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|err| format!("dir entry error: {err}"))?;
-            let path = entry.path();
-            let meta = fs::metadata(&path)
-                .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-            if meta.is_dir() {
-                pending.push(path);
-            } else {
-                let modified = meta
-                    .modified()
-                    .map_err(|err| format!("no time for {}: {err}", path.display()))?
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map_err(|err| format!("{} predates the epoch: {err}", path.display()))?;
-                let rel = path
-                    .strip_prefix(dir)
-                    .map_err(|err| format!("{} is outside {}: {err}", path.display(), dir.display()))?
-                    .to_path_buf();
-                files.push((rel, meta.len(), modified));
+/// The content is the identity. On gate-1 an inode's change timestamp also
+/// changes on a same-length rewrite with a restored modification time.
+/// Only this local read accelerator uses inode metadata.
+fn input_tree(root: &Path, nodes: &Path) -> Result<String, String> {
+    let index = nodes.join("inputs");
+    fs::create_dir_all(&index).map_err(|err| err.to_string())?;
+    let mut files = BTreeMap::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        if meta.is_dir() {
+            for entry in fs::read_dir(&path).map_err(|err| err.to_string())? {
+                pending.push(entry.map_err(|err| err.to_string())?.path());
+            }
+        } else if meta.is_file() {
+            let name = path.to_str().ok_or("non-UTF8 verification input")?.to_owned();
+            files.insert(name, content(&path, &meta, &index)?);
+        } else {
+            return Err(format!("non-regular verification input {}", path.display()));
+        }
+    }
+    Ok(crate::combine_named_digests(&files))
+}
+
+#[cfg(unix)]
+fn content(path: &Path, meta: &fs::Metadata, index: &Path) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    let stamp = |m: &fs::Metadata| {
+        (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec())
+    };
+    let key = sha256_bytes(format!("{:?}:{:?}", path, stamp(meta)).as_bytes());
+    let node = index.join(&key);
+    if let Ok(record) = fs::read_to_string(&node) {
+        if let Some((digest, checksum)) = record.split_once(' ') {
+            if sha256_bytes(format!("{key}:{digest}").as_bytes()) == checksum {
+                return Ok(digest.to_owned());
             }
         }
     }
-    files.sort();
-    let mut text = String::new();
-    for (rel, len, modified) in files {
-        text.push_str(&format!("{}\t{len}\t{}\n", rel.display(), modified.as_nanos()));
+    let mut file = fs::File::open(path).map_err(|err| err.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 128 * 1024];
+    loop {
+        let size = std::io::Read::read(&mut file, &mut buffer).map_err(|err| err.to_string())?;
+        if size == 0 {
+            break;
+        }
+        hasher.update(&buffer[..size]);
     }
-    Ok(sha256_bytes(text.as_bytes()))
+    let digest = hex(hasher);
+    if stamp(&fs::metadata(path).map_err(|err| err.to_string())?) != stamp(meta) {
+        return Err(format!("verification input changed: {}", path.display()));
+    }
+    let checksum = sha256_bytes(format!("{key}:{digest}").as_bytes());
+    let staged = index.join(format!("{key}.{}.tmp", std::process::id()));
+    fs::write(&staged, format!("{digest} {checksum}")).map_err(|err| err.to_string())?;
+    fs::rename(staged, node).map_err(|err| err.to_string())?;
+    Ok(digest)
+}
+
+#[cfg(not(unix))]
+fn content(path: &Path, _: &fs::Metadata, _: &Path) -> Result<String, String> {
+    sha256_file(path)
 }
 
 #[cfg(test)]
@@ -476,6 +512,24 @@ mod tests {
         let other_inputs = TestCache::at(&root.join("record"), "inputs-2", TTL);
         assert_eq!(other_inputs.plan(&metadata).expect("a plan").to_run.len(), 2);
         fs::remove_dir_all(&root).expect("clean");
+    }
+
+    #[test]
+    fn identical_size_evidence_replacement_invalidates_the_result() {
+        let root = scratch("input-changes");
+        let data = root.join("evidence");
+        fs::create_dir_all(&data).unwrap();
+        let path = data.join("receipt");
+        fs::write(&path, b"old").unwrap();
+        let index = root.join("nodes");
+        let old = input_tree(&data, &index).unwrap();
+        let original = path.metadata().unwrap().modified().unwrap();
+        fs::write(&path, b"new").unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(original).unwrap();
+        assert_ne!(old, input_tree(&data, &index).unwrap());
+        fs::write(&path, b"old").unwrap();
+        assert_eq!(old, input_tree(&data, &index).unwrap());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
