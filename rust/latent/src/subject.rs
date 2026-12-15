@@ -155,7 +155,7 @@ mod tests {
                 asset,
                 listing: listing.clone(),
                 qty: Q::from_u64(5),
-                cost_basis: Some(Q::one()),
+                basis: view::PositionBasis { principal: Some(Q::one()), ..view::PositionBasis::default() },
                 realized_pnl: Some(Q::one()),
                 unrealized_pnl: Some(Q::one().neg()),
             };

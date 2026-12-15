@@ -758,6 +758,20 @@ fn private_entry_proves_the_same_fee_scope_to_the_pool_and_the_order() {
             }
             let out = fold.take(receipt);
             assert!(out.decode_error.is_none(), "receipt {} refused", receipt.seq.0);
+            if matches!(receipt.seq.0, 260 | 1_013_722) {
+                let positions = fold.view().account_positions(origin, account).expect("inventory");
+                let mark = positions.positions.values().filter_map(|p| p.attestation.as_ref())
+                    .find(|p| p.listing.id().code() == b"aachc-nfl-bestrecord-2027-01-10-sf")
+                    .expect("recorded unwind");
+                let (usd, principal) = mark.total_principal().expect("native position cost");
+                let (quantity, cost) = if receipt.seq.0 == 260 {
+                    (q(159, 100), q(13674, 10000))
+                } else {
+                    (q(142, 100), q(12212, 10000))
+                };
+                assert!(*usd == codec::num::usd_asset() && mark.qty == quantity && principal == &cost);
+                assert!(mark.realized_pnl.as_ref().is_some_and(Q::is_zero));
+            }
         }
         let view = fold.view();
         let usd = codec::num::usd_asset();

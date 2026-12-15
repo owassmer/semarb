@@ -16,6 +16,19 @@ pub struct Stamp {
     pub monotonic_ns: u64,
 }
 
+/// Figures stated for one position in its attested currency. An entry
+/// price per underlying unit, a broker average cost per contract, and the
+/// principal still attached to the whole position have different units.
+/// The remaining position fee and total fees paid are separate figures.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PositionBasis {
+    pub principal: Option<Q>,
+    pub average_cost: Option<Q>,
+    pub entry_price: Option<Q>,
+    pub position_fee_cost: Option<Q>,
+    pub fees_paid: Option<Q>,
+}
+
 /// Original four-way order intent distinguishing long-side vs. short-side open/close actions
 /// (`BUY_LONG`, `SELL_LONG`, `BUY_SHORT`, `SELL_SHORT`) rather than collapsing buying NO
 /// (`BuyShort`) and selling existing YES (`SellLong`) into two-way `Side::Sell`.
@@ -545,7 +558,7 @@ pub enum Event {
         asset: Option<Asset>,
         listing: Agreement,
         qty: Q,
-        cost_basis: Option<Q>,
+        basis: PositionBasis,
         realized_pnl: Option<Q>,
         unrealized_pnl: Option<Q>,
     },

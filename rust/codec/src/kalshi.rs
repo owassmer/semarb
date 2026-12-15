@@ -1034,6 +1034,24 @@ fn parse_kalshi_levels(
     Ok(out)
 }
 
+// Both readers state the remaining cost before fees: MarketPosition
+// market_exposure_dollars (OpenAPI c0d6c41f), position_cost_dollars
+// (AsyncAPI 0e23f347). The source field is specific to each message.
+fn position_basis(channel: &str, row: &Value, principal: &str) -> Result<view::PositionBasis, DecodeError> {
+    let amount = |field: &str| {
+        row.get(field)
+            .filter(|value| !value.is_null())
+            .map(|value| parse_q_value(ORIGIN, channel, field, value))
+            .transpose()
+    };
+    Ok(view::PositionBasis {
+        principal: amount(principal)?,
+        position_fee_cost: amount("position_fee_cost_dollars")?,
+        fees_paid: amount("fees_paid_dollars")?,
+        ..view::PositionBasis::default()
+    })
+}
+
 fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
     let mut events = Vec::new();
     let mut recognized = false;
@@ -1050,14 +1068,6 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
                 .or_else(|| p.get("position"))
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "position missing position_fp"))?;
             let qty = parse_q_value(ORIGIN, channel, "position_fp", qty_v)?;
-            let cost_basis = match p
-                .get("market_exposure_dollars")
-                .or_else(|| p.get("position_cost_dollars"))
-                .filter(|v| !v.is_null())
-            {
-                Some(v) => Some(parse_q_value(ORIGIN, channel, "position_cost_dollars", v)?),
-                None => None,
-            };
             let realized_pnl = match p.get("realized_pnl_dollars").filter(|v| !v.is_null()) {
                 Some(v) => Some(parse_q_value(ORIGIN, channel, "realized_pnl_dollars", v)?),
                 None => None,
@@ -1068,7 +1078,7 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
                 asset: Some(usd_asset()),
                 listing: listing(ticker),
                 qty,
-                cost_basis,
+                basis: position_basis(channel, p, "market_exposure_dollars")?,
                 realized_pnl,
                 unrealized_pnl: None,
             });
@@ -2229,10 +2239,6 @@ fn decode_ws(
                     DecodeError::new(ORIGIN, channel, "market_position missing position_fp")
                 })?;
             let qty = parse_q_value(ORIGIN, channel, "position_fp", qty_v)?;
-            let cost_basis = match m.get("position_cost_dollars").filter(|v| !v.is_null()) {
-                Some(v) => Some(parse_q_value(ORIGIN, channel, "position_cost_dollars", v)?),
-                None => None,
-            };
             let realized_pnl = match m.get("realized_pnl_dollars").filter(|v| !v.is_null()) {
                 Some(v) => Some(parse_q_value(ORIGIN, channel, "realized_pnl_dollars", v)?),
                 None => None,
@@ -2244,7 +2250,7 @@ fn decode_ws(
                 asset: Some(usd_asset()),
                 listing: listing(ticker),
                 qty,
-                cost_basis,
+                basis: position_basis(channel, m, "position_cost_dollars")?,
                 realized_pnl,
                 unrealized_pnl: None,
             }])

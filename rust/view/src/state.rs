@@ -40,7 +40,7 @@ use exact::unit::UnitSpec;
 
 use crate::event::{
     scoped_key, AccountFact, CustodyScope, DispatchOutcome, Event, LifecycleKind,
-    OrderIntent, PositionFact, RfqAction, RfqDetails, SettlementClaimInput,
+    OrderIntent, PositionBasis, PositionFact, RfqAction, RfqDetails, SettlementClaimInput,
     Stamp, StatedValue,
 };
 use crate::source::{OccurrenceSource, OrderFeeInputs, PostingInputs};
@@ -146,11 +146,19 @@ pub struct PositionRecord {
     pub asset: Option<Asset>,
     pub listing: Agreement,
     pub qty: Q,
-    pub cost_basis: Option<Q>,
+    pub basis: PositionBasis,
     pub realized_pnl: Option<Q>,
     pub unrealized_pnl: Option<Q>,
     pub cut: u64,
     pub stamp: Stamp,
+}
+
+impl PositionRecord {
+    /// The native total for the remaining position. Its refund or future
+    /// payout is a separate question governed by the listing's terms.
+    pub fn total_principal(&self) -> Option<(&Asset, &Q)> {
+        Some((self.asset.as_ref()?, self.basis.principal.as_ref()?))
+    }
 }
 
 /// Active request-for-quote (RFQ) record observed on live venue communications streams.
@@ -2647,7 +2655,7 @@ impl View {
                 asset,
                 listing,
                 qty,
-                cost_basis,
+                basis,
                 realized_pnl,
                 unrealized_pnl,
             } => {
@@ -2660,7 +2668,7 @@ impl View {
                         asset: asset.clone(),
                         listing: listing.clone(),
                         qty: qty.clone(),
-                        cost_basis: cost_basis.clone(),
+                        basis: basis.clone(),
                         realized_pnl: realized_pnl.clone(),
                         unrealized_pnl: unrealized_pnl.clone(),
                         cut,
@@ -4481,7 +4489,7 @@ impl View {
                         asset: None,
                         listing: listing.clone(),
                         qty: Q::zero(),
-                        cost_basis: None,
+                        basis: PositionBasis::default(),
                         realized_pnl: None,
                         unrealized_pnl: None,
                         cut: *source_cut,
@@ -4571,7 +4579,7 @@ impl View {
                     asset: None,
                     listing: listing.clone(),
                     qty: quantity.clone(),
-                    cost_basis: None,
+                    basis: PositionBasis::default(),
                     realized_pnl: None,
                     unrealized_pnl: None,
                     cut,
@@ -10199,7 +10207,7 @@ mod tests {
                 asset: None,
                 listing: m_unpinned.clone(),
                 qty: Q::from_u64(2),
-                cost_basis: None,
+                basis: PositionBasis::default(),
                 realized_pnl: None,
                 unrealized_pnl: None,
             },
@@ -10234,7 +10242,7 @@ mod tests {
 // ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
 // made of. Each statement is checked against its type: a field or variant added and not
 // stated here stops the build at the statement that lacks it.
-crate::encoding::record!(PositionRecord { origin, account, asset, listing, qty, cost_basis, realized_pnl, unrealized_pnl, cut, stamp });
+crate::encoding::record!(PositionRecord { origin, account, asset, listing, qty, basis, realized_pnl, unrealized_pnl, cut, stamp });
 crate::encoding::record!(RfqRecord { origin, listing, rfq_id, action, side, qty, price, details, cut, stamp });
 crate::encoding::record!(AgreementEntry { params, records });
 crate::encoding::record!(PayoutFix { listing, value, unit, basis, label, preliminary, disputed, stated_underlying, record, stamp });

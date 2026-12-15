@@ -889,7 +889,7 @@ fn decode_cfm_positions(
                 ))
             }
         };
-        let cost_basis = match pos
+        let entry_price = match pos
             .get("avg_entry_price")
             .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
         {
@@ -910,7 +910,7 @@ fn decode_cfm_positions(
             asset: Some(usd_asset()),
             listing: listing(pid),
             qty,
-            cost_basis,
+            basis: view::PositionBasis { entry_price, ..view::PositionBasis::default() },
             realized_pnl: None,
             unrealized_pnl,
         });
@@ -1287,7 +1287,7 @@ fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                                     ))
                                 }
                             };
-                            let cost_basis = match p.get("entry_vwap").filter(|v| {
+                            let entry_price = match p.get("entry_vwap").filter(|v| {
                                 !v.is_null() && !matches!(v, Value::String(s) if s.is_empty())
                             }) {
                                 Some(v) => Some(parse_q_value(ORIGIN, channel, "entry_vwap", v)?),
@@ -1307,7 +1307,7 @@ fn decode_ws_user(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
                                 asset: Some(usd_asset()),
                                 listing: listing(pid),
                                 qty,
-                                cost_basis,
+                                basis: view::PositionBasis { entry_price, ..view::PositionBasis::default() },
                                 realized_pnl: None,
                                 unrealized_pnl,
                             });

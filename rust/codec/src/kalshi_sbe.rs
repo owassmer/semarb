@@ -587,7 +587,12 @@ pub(crate) fn decode_delivery(
                 listing: listing(m.market_ticker()),
                 asset: Some(usd_asset()),
                 qty: q_scaled_i64(m.position_centicount(), 100),
-                cost_basis: Some(q_scaled_i64(m.position_cost_microdollars(), 1_000_000)),
+                basis: view::PositionBasis {
+                    principal: Some(q_scaled_i64(m.position_cost_microdollars(), 1_000_000)),
+                    position_fee_cost: Some(q_scaled_i64(m.position_fee_cost_microdollars(), 1_000_000)),
+                    fees_paid: Some(q_scaled_i64(m.fees_paid_microdollars(), 1_000_000)),
+                    ..view::PositionBasis::default()
+                },
                 realized_pnl: Some(q_scaled_i64(m.realized_pnl_microdollars(), 1_000_000)),
                 unrealized_pnl: None,
             }])

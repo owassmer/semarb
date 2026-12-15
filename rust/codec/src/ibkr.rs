@@ -3580,7 +3580,7 @@ fn decode_tws(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                     _ => account.to_owned(),
                 };
                 let qty = parse_q_str(ORIGIN, channel, "Position.position", pos_s)?;
-                let cost_basis = match avg_cost.as_deref() {
+                let average_cost = match avg_cost.as_deref() {
                     Some(c) if !c.is_empty() && !is_ibkr_unset_sentinel(c) => {
                         Some(parse_q_str(ORIGIN, channel, "Position.avgCost", c)?)
                     }
@@ -3596,7 +3596,7 @@ fn decode_tws(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                     asset: ccy,
                     listing: listing_agreement(&code),
                     qty,
-                    cost_basis,
+                    basis: view::PositionBasis { average_cost, ..view::PositionBasis::default() },
                     realized_pnl: None,
                     unrealized_pnl: None,
                 });

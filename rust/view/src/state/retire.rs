@@ -467,7 +467,7 @@ mod tests {
                 asset: None,
                 listing: held.clone(),
                 qty: Q::zero(),
-                cost_basis: None,
+                basis: crate::PositionBasis::default(),
                 realized_pnl: None,
                 unrealized_pnl: None,
             },

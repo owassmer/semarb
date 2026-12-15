@@ -939,3 +939,25 @@ fn a_pagination_member_its_kind_does_not_read_is_refused() {
         Err(why) => assert_eq!(why.detail, "cursor pagination states \"stamp_genesis\", which it does not read"),
     }
 }
+
+#[test]
+fn a_position_total_is_distinct_from_unit_price_and_fees() {
+    let payload = recorded_payload("kalshi/account/ws_market_position.json");
+    let events = codec::declared_frame("kalshi", "ws/v2", "acct", 1, &payload).expect("market position");
+    let q = |written: &str| codec::num::read_q(written.as_bytes()).expect("decimal");
+    let [Event::PositionAttested { qty, basis, realized_pnl, .. }] = events.as_slice() else {
+        panic!("one position");
+    };
+    assert!(*qty == q("100") && basis.principal == Some(q("50")));
+    assert!(basis.entry_price.is_none() && basis.average_cost.is_none());
+    assert!(basis.position_fee_cost == Some(q("0.5")) && basis.fees_paid == Some(q("1")));
+    assert!(*realized_pnl == Some(q("10")));
+
+    let rest = codec::declared_frame("kalshi", "rest/positions", "acct", 1, ARCHIVED_POSITIONS)
+        .expect("position exposure");
+    let basis = rest.iter().find_map(|event| {
+        if let Event::PositionAttested { basis, .. } = event { Some(basis) } else { None }
+    }).expect("REST position");
+    assert!(basis.principal == Some(q("0")) && basis.position_fee_cost.is_none());
+    assert!(basis.fees_paid == Some(q("0.17")));
+}

@@ -767,10 +767,10 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
 
 /// Money objects carry their denomination independently of their numeric value. A missing
 /// currency supplies no declaration; competing currencies in one native contract frame reject.
-fn quote_currency<'a>(
+fn denomination<'a>(
     channel: &str,
     quotes: impl Iterator<Item = &'a Value>,
-) -> Result<Option<Param>, DecodeError> {
+) -> Result<Option<Asset>, DecodeError> {
     let mut currency: Option<&str> = None;
     for quote in quotes {
         let Some(declared) = quote.get("currency").filter(|v| !v.is_null()) else {
@@ -789,11 +789,16 @@ fn quote_currency<'a>(
         }
         currency = Some(declared);
     }
-    Ok(currency.map(|currency| Param {
+    Ok(currency.map(crate::num::asset))
+}
+
+fn quote_currency<'a>(
+    channel: &str,
+    quotes: impl Iterator<Item = &'a Value>,
+) -> Result<Option<Param>, DecodeError> {
+    Ok(denomination(channel, quotes)?.map(|asset| Param {
         quantity: Quantity::of(Scoped::of(b"term", b"quote_currency")),
-        value: ParamValue::Asset {
-            asset: Asset::of(Scoped::of(b"asset", currency.as_bytes())),
-        },
+        value: ParamValue::Asset { asset },
     }))
 }
 
@@ -1562,6 +1567,36 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
 
 /// Per-position attestations are facts of each page. A terminal page alone is deliberately not
 /// promoted to a complete inventory: acquisition must establish the entire pagination scope.
+fn position_attestation(
+    channel: &str,
+    account: &str,
+    slug: &str,
+    position: &Value,
+    qty: Q,
+) -> Result<Event, DecodeError> {
+    let amount = |field: &str| {
+        position.get(field)
+            .and_then(|money| money.get("value"))
+            .filter(|value| !value.is_null())
+            .map(|value| parse_q_value(ORIGIN, channel, field, value))
+            .transpose()
+    };
+    let figures = ["cost", "realized", "unrealized"].into_iter().filter_map(|key| position.get(key));
+    Ok(Event::PositionAttested {
+        origin: ORIGIN.to_owned(),
+        account: account.to_owned(),
+        asset: denomination(channel, figures)?,
+        listing: listing(slug),
+        qty,
+        basis: view::PositionBasis {
+            principal: amount("cost")?,
+            ..view::PositionBasis::default()
+        },
+        realized_pnl: amount("realized")?,
+        unrealized_pnl: amount("unrealized")?,
+    })
+}
+
 fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
     let mut events = Vec::new();
     if let Some(pos_map) = val.get("positions").and_then(Value::as_object) {
@@ -1573,32 +1608,7 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
                     DecodeError::new(ORIGIN, channel, "position missing netPositionDecimal")
                 })?;
             let qty = parse_q_value(ORIGIN, channel, "netPositionDecimal", net_v)?;
-            let cost_basis = match pos
-                .get("cost")
-                .and_then(|c| c.get("value"))
-                .filter(|v| !v.is_null())
-            {
-                Some(v) => Some(parse_q_value(ORIGIN, channel, "cost.value", v)?),
-                None => None,
-            };
-            let realized_pnl = match pos
-                .get("realized")
-                .and_then(|c| c.get("value"))
-                .filter(|v| !v.is_null())
-            {
-                Some(v) => Some(parse_q_value(ORIGIN, channel, "realized.value", v)?),
-                None => None,
-            };
-            events.push(Event::PositionAttested {
-                origin: ORIGIN.to_owned(),
-                account: account.to_owned(),
-                asset: Some(usd_asset()),
-                listing: listing(slug),
-                qty,
-                cost_basis,
-                realized_pnl,
-                unrealized_pnl: None,
-            });
+            events.push(position_attestation(channel, account, slug, pos, qty)?);
         }
         return Ok(events);
     }
@@ -1615,24 +1625,7 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
                     DecodeError::new(ORIGIN, channel, "position missing netPositionDecimal")
                 })?;
             let qty = parse_q_value(ORIGIN, channel, "netPositionDecimal", net_v)?;
-            let cost_basis = match pos
-                .get("cost")
-                .and_then(|c| c.get("value"))
-                .filter(|v| !v.is_null())
-            {
-                Some(v) => Some(parse_q_value(ORIGIN, channel, "cost.value", v)?),
-                None => None,
-            };
-            events.push(Event::PositionAttested {
-                origin: ORIGIN.to_owned(),
-                account: account.to_owned(),
-                asset: Some(usd_asset()),
-                listing: listing(slug),
-                qty,
-                cost_basis,
-                realized_pnl: None,
-                unrealized_pnl: None,
-            });
+            events.push(position_attestation(channel, account, slug, pos, qty)?);
         }
         return Ok(events);
     }
@@ -1751,24 +1744,7 @@ fn decode_ws_private(
                     DecodeError::new(ORIGIN, channel, "positionSubscription missing netPosition")
                 })?;
             let qty = parse_q_value(ORIGIN, channel, "afterPosition.netPosition", net_v)?;
-            let cost_basis = match after
-                .get("cost")
-                .and_then(|c| c.get("value"))
-                .filter(|v| !v.is_null())
-            {
-                Some(v) => Some(parse_q_value(ORIGIN, channel, "afterPosition.cost", v)?),
-                None => None,
-            };
-            return Ok(vec![Event::PositionAttested {
-                origin: ORIGIN.to_owned(),
-                account: account.to_owned(),
-                asset: Some(usd_asset()),
-                listing: listing(slug),
-                qty,
-                cost_basis,
-                realized_pnl: None,
-                unrealized_pnl: None,
-            }]);
+            return Ok(vec![position_attestation(channel, account, slug, after, qty)?]);
         }
         return Ok(Vec::new());
     }

@@ -49,7 +49,7 @@ use crate::event::RfqDetails;
 use crate::event::RfqLegSelection;
 use crate::event::SettlementClaimInput;
 use crate::event::Stamp;
-use crate::event::StatedValue;
+use crate::event::{PositionBasis, StatedValue};
 use crate::event::WalletLeg;
 use crate::liquidity::BookObservation;
 use crate::liquidity::NativeRouteKey;
@@ -1461,7 +1461,7 @@ choice!(Event {
     13 => LifecycleSignal { origin, target, kind, detail, effective_at },
     14 => ClockReading { authority, server_utc, offset_ns, uncertainty_ns },
     15 => BalanceAttested { origin, account, asset, total_cash, available, hold, net_liquidation, as_of, includes, params },
-    16 => PositionAttested { origin, account, asset, listing, qty, cost_basis, realized_pnl, unrealized_pnl },
+    16 => PositionAttested { origin, account, asset, listing, qty, basis, realized_pnl, unrealized_pnl },
     17 => CashPosting { origin, account, asset, posting_id, amount, kind, effective_at, order },
     18 => AccountEvidence { origin, account, asset, fact },
     19 => PositionEvidence { origin, account, fact },
@@ -1524,6 +1524,7 @@ choice!(FixBasis {
     1 => Fallback,
     2 => Review,
 });
+record!(PositionBasis { principal, average_cost, entry_price, position_fee_cost, fees_paid });
 record!(StatedValue { text, value });
 choice!(AccountFact {
     0 => Recourse { origin, account, asset },
