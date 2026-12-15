@@ -13,6 +13,10 @@ pub const SOCKET_NAME: &str = "submissions";
 /// Independent derived-record lane. Persisting shadow decisions must never require order
 /// authorization or occupy the order admission queue.
 pub const DECISIONS_SOCKET_NAME: &str = "decisions";
+/// The catalog's lane: a fresh pin of a listing custody holds pinned, which capture records as
+/// `capture:custody/pin-listing`. A pin never occupies the order admission queue, and an order
+/// never waits behind a pin.
+pub const PINS_SOCKET_NAME: &str = "pins";
 
 /// Maximum size of one submission message (4 MiB).
 const MAX_SUBMISSION_BYTES: usize = 4 * 1024 * 1024;
@@ -65,26 +69,29 @@ impl AsFd for Submissions {
 
 impl Submissions {
     pub fn bind(tape_dir: &Path) -> io::Result<Self> {
-        Self::bind_at(tape_dir, SOCKET_NAME, MAX_SUBMISSION_BYTES)
+        Self::bind_at(tape_dir, SOCKET_NAME, ".orders", MAX_SUBMISSION_BYTES)
     }
 
     pub fn bind_decisions(tape_dir: &Path) -> io::Result<Self> {
-        Self::bind_at(tape_dir, DECISIONS_SOCKET_NAME, MAX_DECISION_BYTES)
+        Self::bind_at(tape_dir, DECISIONS_SOCKET_NAME, ".records", MAX_DECISION_BYTES)
     }
 
-    fn bind_at(tape_dir: &Path, name: &str, max_bytes: usize) -> io::Result<Self> {
+    /// The catalog's lane ([`PINS_SOCKET_NAME`]). A pin carries the governing documents its
+    /// listing cites and becomes one record, so it takes the tape's record bound.
+    pub fn bind_pins(tape_dir: &Path) -> io::Result<Self> {
+        Self::bind_at(tape_dir, PINS_SOCKET_NAME, ".pn", MAX_DECISION_BYTES)
+    }
+
+    fn bind_at(tape_dir: &Path, name: &str, staging: &str, max_bytes: usize) -> io::Result<Self> {
         fs::create_dir_all(tape_dir)?;
         fs::set_permissions(tape_dir, fs::Permissions::from_mode(0o700))?;
         let path = tape_dir.join(name);
         // bind(2) creates a name before listen(2). Publish only a ready
         // listener; retrying a submission is not a safe readiness protocol.
-        // The tape writer holds the exclusive directory lock. Keep staging
-        // names shorter than the public names for sockaddr_un path limits.
-        let staging = tape_dir.join(if name == SOCKET_NAME {
-            ".orders"
-        } else {
-            ".records"
-        });
+        // The tape writer holds the exclusive directory lock. Each lane stages
+        // under a name of its own, shorter than its public name for sockaddr_un
+        // path limits, so two lanes bound together never share one.
+        let staging = tape_dir.join(staging);
         match fs::remove_file(&staging) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -234,6 +241,14 @@ impl Submitter {
     pub fn decisions(tape_dir: &Path) -> Self {
         Self {
             path: tape_dir.join(DECISIONS_SOCKET_NAME),
+            max_bytes: MAX_DECISION_BYTES,
+        }
+    }
+
+    /// The catalog's lane ([`PINS_SOCKET_NAME`]).
+    pub fn pins(tape_dir: &Path) -> Self {
+        Self {
+            path: tape_dir.join(PINS_SOCKET_NAME),
             max_bytes: MAX_DECISION_BYTES,
         }
     }

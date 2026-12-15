@@ -30,6 +30,7 @@ pub mod latency;
 pub use intake::liquidity;
 pub mod orders;
 pub mod pinning;
+pub mod pins;
 pub mod pools;
 
 use std::collections::BTreeMap;
@@ -743,6 +744,41 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 sink_handle,
                 &writer,
                 format!("spawn decision recorder: {error}"),
+            ))
+        }
+    }
+
+    // The catalog's re-pins take a lane of their own: a pin never occupies order admission, and
+    // an order never waits behind a pin.
+    let pin_submissions = match tape::submission::Submissions::bind_pins(&config.directory) {
+        Ok(listener) => listener,
+        Err(error) => {
+            return Err(cleanup_on_startup_error(
+                handles,
+                &stop,
+                tape_sink,
+                sink_handle,
+                &writer,
+                format!("bind pin socket: {error}"),
+            ))
+        }
+    };
+    let pin_writer = Arc::clone(&writer);
+    let pin_stop = stop.clone();
+    match thread::Builder::new()
+        .name("pin-records".to_owned())
+        .spawn(move || {
+            pins::serve(pin_submissions, pin_writer, pin_stop);
+        }) {
+        Ok(handle) => handles.push(handle),
+        Err(error) => {
+            return Err(cleanup_on_startup_error(
+                handles,
+                &stop,
+                tape_sink,
+                sink_handle,
+                &writer,
+                format!("spawn pin recorder: {error}"),
             ))
         }
     }
