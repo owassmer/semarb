@@ -1255,24 +1255,65 @@ pub struct Replica {
     blobs: Option<BlobStore>,
     /// One past the last step applied: the replica holds every step before this one.
     next: u64,
+    /// The publisher's chain through the last step applied ([`Published::chain`]), where a chain
+    /// vouches for the history the replica holds: from the tape's first receipt, from a checkpoint
+    /// that names it, or step by step through a reader that linked each step to it. `None` for a
+    /// state built by other means ([`Self::of`]), whose history no chain states.
+    chain: Option<[u8; 32]>,
 }
 
 impl Replica {
-    /// An empty world state, as the publisher's fold began. `blobs` is the store the publisher
-    /// reads governing bodies from; a step carries such a body as its header and digest.
+    /// An empty world state, as the publisher's fold began, with the chain the tape starts at.
+    /// `blobs` is the store the publisher reads governing bodies from; a step carries such a body
+    /// as its header and digest.
     pub fn new(blobs: Option<BlobStore>) -> Replica {
-        Replica::of(Folded::default(), blobs, 0)
+        Replica {
+            folded: Folded::default(),
+            blobs,
+            next: 0,
+            chain: Some([0; 32]),
+        }
     }
 
     /// A world state someone else built that holds every step before `next`, to be continued by
-    /// the steps from `next` on.
+    /// the steps from `next` on. No chain states its history ([`Self::chain`]).
     pub fn of(folded: Folded, blobs: Option<BlobStore>, next: u64) -> Replica {
-        Replica { folded, blobs, next }
+        Replica {
+            folded,
+            blobs,
+            next,
+            chain: None,
+        }
+    }
+
+    /// The publisher's history through `next − 1`, whose chain there is `chain`: a checkpoint's
+    /// state, with the chain the checkpoint names. A reader continues it only with steps linked
+    /// to that chain.
+    pub fn at(folded: Folded, blobs: Option<BlobStore>, next: u64, chain: [u8; 32]) -> Replica {
+        Replica {
+            folded,
+            blobs,
+            next,
+            chain: Some(chain),
+        }
     }
 
     /// The first step this replica does not hold.
     pub fn next(&self) -> u64 {
         self.next
+    }
+
+    /// The publisher's chain through the last step this replica holds, where a chain states its
+    /// history: what a reader of the publisher's steps from elsewhere (the ops store, the ring)
+    /// must continue, and what a consumer records beside its own state to be paired with it.
+    pub fn chain(&self) -> Option<[u8; 32]> {
+        self.chain
+    }
+
+    /// The step just applied was read linked to this replica's chain, and the publisher's chain
+    /// through it is `chain`. Only a reader that checked the link says so.
+    pub(crate) fn linked(&mut self, chain: [u8; 32]) {
+        self.chain = Some(chain);
     }
 
     pub fn view(&self) -> &View {
@@ -1305,6 +1346,8 @@ impl Replica {
                 given: *cut,
             });
         }
+        // A step alone states no chain: the reader that linked it says what the chain is now.
+        self.chain = None;
         for op in ops {
             if let Err(reason) = apply_recorded(&mut self.folded, *cut, *stamp, op, self.blobs.as_ref()) {
                 return Err(Diverged::Source { cut: *cut, reason });
@@ -1331,6 +1374,8 @@ impl Replica {
                 given: *cut,
             });
         }
+        // A step alone states no chain: the reader that linked it says what the chain is now.
+        self.chain = None;
         let mut events = Vec::new();
         let mut observations = Vec::new();
         for op in ops {
@@ -1429,6 +1474,10 @@ pub enum Stopped {
     /// A gap was reported and the replica has not been rebuilt since: it is not the world state,
     /// so no further step is applied to it.
     Gapped { from: u64, to: u64 },
+    /// The ring's record at `cut` does not continue the history the replica holds: its chain
+    /// through the step before is not the replica's ([`Replica::chain`]), so the replica, built
+    /// from another source, is another history than the one this ring publishes.
+    Joined { cut: u64 },
 }
 
 /// A replica in another process, fed from the ring.
@@ -1445,7 +1494,9 @@ pub struct Follower {
 impl Follower {
     /// Attach to the ring at `path` and continue `replica` from it. The ring is read from the
     /// oldest step it still holds: steps the replica already has are passed over, and if the
-    /// ring no longer holds the step the replica needs next, that is a gap. A ring whose steps
+    /// ring no longer holds the step the replica needs next, that is a gap. Where a chain states
+    /// the replica's history ([`Replica::chain`]), the first step it takes must continue it
+    /// ([`Stopped::Joined`]). A ring whose steps
     /// are in forms this build does not read ([`forms`], [`Forms::reads`]) is refused, with the
     /// type whose form differs.
     pub fn attach(path: &Path, replica: Replica) -> io::Result<Follower> {
@@ -1494,12 +1545,23 @@ impl Follower {
     }
 
     /// Continue from a replica rebuilt after a gap. It must hold every step before the one the
-    /// ring delivers next ([`Follower::resumes_at`]), or that is a gap again.
+    /// ring delivers next ([`Follower::resumes_at`]), or that is a gap again; and where a chain
+    /// states its history ([`Replica::chain`]), the first step it takes from the ring must continue
+    /// that history, or following stops ([`Stopped::Joined`]).
     pub fn resume(&mut self, replica: Replica) {
         let held = replica.next();
         self.gap = (self.ring.cut() > held).then(|| (held, self.ring.cut()));
         self.reported = false;
         self.replica = replica;
+    }
+
+    /// The replica, taken out without a copy, for a reader that repairs it elsewhere (from the ops
+    /// store, [`crate::ops::Steps::open_from`]) and gives it back with [`Self::resume`]. Until then
+    /// the follower holds an empty state and takes no step: it stands as gapped.
+    pub fn take_replica(&mut self) -> Replica {
+        self.gap = Some((0, self.ring.cut()));
+        self.reported = true;
+        std::mem::replace(&mut self.replica, Replica::new(None))
     }
 
     /// The step the ring delivers next.
@@ -1547,7 +1609,8 @@ impl Follower {
                         });
                     };
                     let chain = *carried;
-                    if self.chain.is_some_and(|before| link(&before, bytes) != chain) {
+                    let before = self.chain;
+                    if before.is_some_and(|before| link(&before, bytes) != chain) {
                         return Err(Stopped::Chain { cut: seq });
                     }
                     self.chain = Some(chain);
@@ -1556,23 +1619,34 @@ impl Follower {
                     if seq < self.replica.next() {
                         continue;
                     }
+                    // The step continues the history the replica holds, where a chain states it:
+                    // the ring's chain through the step before is the replica's, or, where the
+                    // ring's record before it was not read, the step links from the replica's.
+                    let held = self.replica.chain();
+                    if let Some(held) = held {
+                        let continues = match before {
+                            Some(before) => before == held,
+                            None => link(&held, bytes) == chain,
+                        };
+                        if !continues {
+                            return Err(Stopped::Joined { cut: seq });
+                        }
+                    }
                     let step: Step = decode_all(bytes).map_err(|malformed| Stopped::Bytes {
                         cut: seq,
                         malformed,
                     })?;
                     let Step { receipt, .. } = &step;
                     let receipt = receipt.clone();
-                    return self
-                        .replica
-                        .apply(&step)
-                        .map(|outcome| {
-                            Followed::Step(Box::new(Applied {
-                                receipt,
-                                outcome,
-                                chain,
-                            }))
-                        })
-                        .map_err(Stopped::Diverged);
+                    let outcome = self.replica.apply(&step).map_err(Stopped::Diverged)?;
+                    if held.is_some() {
+                        self.replica.linked(chain);
+                    }
+                    return Ok(Followed::Step(Box::new(Applied {
+                        receipt,
+                        outcome,
+                        chain,
+                    })));
                 }
             }
         }

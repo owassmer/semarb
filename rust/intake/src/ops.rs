@@ -1166,7 +1166,7 @@ pub fn advance(
             let mut publisher = Publisher::resume(&file[at..], blobs.clone())?;
             drop(file);
             let folded = std::mem::take(publisher.fold_mut().folded_mut());
-            (Some(checkpoint.mark.clone()), Replica::of(folded, blobs, checkpoint.mark.cut + 1))
+            (Some(checkpoint.mark.clone()), Replica::at(folded, blobs, checkpoint.mark.cut + 1, checkpoint.mark.chain))
         }
         None => (None, Replica::new(blobs)),
     };
@@ -1479,6 +1479,68 @@ pub fn resume_at(dir: &Path, blobs: Option<BlobStore>, at: u64) -> Result<Option
     }))
 }
 
+/// The publisher's history through a receipt a consumer names, opened from a store: the replica,
+/// whose chain there is [`Replica::chain`], and the store's steps after it, to read on from.
+pub struct Opened {
+    pub replica: Replica,
+    /// The receipt of the checkpoint it was opened from: the store's newest at or before the one
+    /// named.
+    pub checkpoint: u64,
+    /// The store's steps after the receipt named, each linked to the replica's chain as it is read.
+    pub steps: Steps,
+}
+
+/// The publisher's history through receipt `at`, from the store `dir`: its newest checkpoint at or
+/// before `at`, whose fold reads governing bodies from `blobs`, carried through the store's steps
+/// to `at`, with the store's steps after it. A consumer that keeps a state of its own beside the
+/// publisher's (what it learned from the steps through `at`) names the publisher's chain it
+/// recorded there as `paired`, and the two are one history only where the store's chain through
+/// `at` is that chain: any other is refused by name, never opened. `None` where the store holds no
+/// checkpoint at or before `at`. The store must hold the step at `at` itself; a receipt past its
+/// end, where a store stopped behind leaves one, is refused, so the caller opens at an earlier
+/// receipt or elsewhere.
+pub fn open_at(dir: &Path, blobs: Option<BlobStore>, at: u64, paired: Option<&[u8; 32]>) -> Result<Option<Opened>, RestoreError> {
+    let Some(Resumed { publisher, cut: checkpoint, mut steps }) = resume_at(dir, blobs.clone(), at)? else {
+        return Ok(None);
+    };
+    let mut replica = Replica::at(publisher.into_folded(), blobs, checkpoint + 1, steps.chain());
+    while replica.next() <= at {
+        let wanted = replica.next();
+        let applied = match steps.next_applied(&mut replica) {
+            Ok(Some(applied)) => applied,
+            Ok(None) => {
+                let why = match steps.ended() {
+                    Some(why) => why.to_owned(),
+                    None => "its end".to_owned(),
+                };
+                return Err(RestoreError::Diverged(format!(
+                    "{} holds no step at receipt {wanted}, short of {at}: {why}",
+                    dir.display()
+                )));
+            }
+            Err(StepsError::Io(err)) => return Err(RestoreError::Io(err)),
+            Err(other) => return Err(RestoreError::Diverged(format!("{}: {other}", dir.display()))),
+        };
+        let cut = applied.outcome.cut;
+        if cut > at {
+            return Err(RestoreError::Diverged(format!(
+                "{} holds no step at receipt {at}: its steps go from {} to {cut}",
+                dir.display(),
+                wanted - 1
+            )));
+        }
+    }
+    if let Some(paired) = paired {
+        if replica.chain() != Some(*paired) {
+            return Err(RestoreError::Diverged(format!(
+                "{}'s chain through receipt {at} is not the one recorded there: the store and the consumer's state are two histories",
+                dir.display()
+            )));
+        }
+    }
+    Ok(Some(Opened { replica, checkpoint, steps }))
+}
+
 /// The receipt of the last whole record of the store `dir`'s ledger stream: one less than the
 /// receipts it holds. `None` for a store that holds none.
 fn stored_end(dir: &Path) -> io::Result<Option<u64>> {
@@ -1496,6 +1558,9 @@ pub enum StepsError {
     Io(io::Error),
     /// The replica could not apply the step at `cut`.
     Diverged { cut: u64, diverged: Diverged },
+    /// The store's step at `cut` is not linked to the history the replica holds: the store's chain
+    /// through the step before is not the replica's ([`Replica::chain`]).
+    Unlinked { cut: u64 },
 }
 
 impl std::fmt::Display for StepsError {
@@ -1503,6 +1568,9 @@ impl std::fmt::Display for StepsError {
         match self {
             StepsError::Io(err) => write!(f, "reading the store: {err}"),
             StepsError::Diverged { cut, diverged } => write!(f, "applying the step at {cut}: {diverged:?}"),
+            StepsError::Unlinked { cut } => {
+                write!(f, "the store's step at {cut} does not continue the replica's history: its chain before it is another")
+            }
         }
     }
 }
@@ -1764,6 +1832,13 @@ impl Steps {
         self.ended.as_deref()
     }
 
+    /// The publisher's chain through the last step read, or through the receipt the steps were
+    /// opened after where none has been read: what a replica holding the publisher's history to
+    /// here has as its chain ([`Replica::chain`]).
+    pub fn chain(&self) -> [u8; 32] {
+        self.chain
+    }
+
     /// The fold's count after the last step read, as the store holds it.
     pub fn count(&self) -> Option<&Counted> {
         self.count.as_ref()
@@ -1848,13 +1923,24 @@ impl Steps {
         Ok(Some(Published { step, chain }))
     }
 
-    /// The next published step applied to `replica`, as a follower of the ring applies it.
+    /// The next published step applied to `replica`, as a follower of the ring applies it. Where a
+    /// chain states the replica's history ([`Replica::chain`]), the step must be linked to it: the
+    /// store's chain through the step before is the replica's, and the replica's chain moves to
+    /// the step's.
     pub fn next_applied(&mut self, replica: &mut Replica) -> Result<Option<Applied>, StepsError> {
+        let before = self.chain;
         let Some(Published { step, chain }) = self.next_step()? else { return Ok(None) };
         let cut = step.cut();
+        let held = replica.chain();
+        if held.is_some_and(|held| held != before) {
+            return Err(StepsError::Unlinked { cut });
+        }
         let outcome = replica
             .apply(&step)
             .map_err(|diverged| StepsError::Diverged { cut, diverged })?;
+        if held.is_some() {
+            replica.linked(chain);
+        }
         Ok(Some(Applied { receipt: step.receipt, outcome, chain }))
     }
 }
@@ -2137,7 +2223,7 @@ pub fn restore_dir(
     let mut applied = 0u64;
     if through > from {
         let folded = std::mem::take(publisher.fold_mut().folded_mut());
-        let mut replica = Replica::of(folded, blobs, from + 1);
+        let mut replica = Replica::at(folded, blobs, from + 1, checkpoint.mark.chain);
         let mut steps = Steps::after(&dir, Some(&checkpoint.mark))?;
         let lane = Arc::new(MarketLane::new(replica.take_market(), replica.view(), replica.next()));
         let (to_lane, taken) = mpsc::sync_channel::<Arc<Step>>(LANE_QUEUE);

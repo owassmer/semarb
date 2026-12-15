@@ -22,8 +22,8 @@ use std::fs;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
-use intake::bus::{Publisher, Replica, Step};
-use intake::ops::{advance, begins_run, gaps, plane_dir, restore, restore_dir, resume_at, store_dir, Counted, Gap, Keep, LedgerReader, Steps, Store};
+use intake::bus::{Followed, Follower, Publisher, Replica, Step, Stopped};
+use intake::ops::{advance, begins_run, gaps, open_at, plane_dir, restore, restore_dir, resume_at, store_dir, Counted, Gap, Keep, LedgerReader, RestoreError, Steps, StepsError, Store};
 use codec::Plane;
 use intake::Fold;
 use tape::record::{Envelope, Record};
@@ -1006,4 +1006,133 @@ fn a_store_resumes_past_a_gap_and_a_restart_and_the_checkpointer_fold_the_tape_a
     assert!(file.len() > own.len() && file[file.len() - own.len()..] == own[..], "the checkpoint past the gap is not the publisher's snapshot");
     assert_eq!(gaps(&dir).expect("the gaps"), Vec::<Gap>::new(), "no gap is kept behind the newest checkpoint");
     let _ = fs::remove_dir_all(tape);
+}
+
+/// A consumer that keeps a state of its own beside the publisher's (decide's evidence, at a receipt,
+/// with the publisher's chain it recorded there) reopens the publisher's history at that receipt
+/// from the store, paired by that chain, reads on from the store, and joins the ring where the
+/// ring continues that history. Another history is refused by name at each of the three.
+#[test]
+fn a_consumer_opens_the_publishers_history_at_its_own_receipt_paired_by_chain() {
+    use view::encoding::Encoded;
+
+    let records = records();
+    let total = records.len();
+    let carries: Vec<usize> = (1..=6).map(|k| k * 300).collect();
+    let stops = [Stop { tape: scratch("open-at"), last: total - 1, checkpoints: vec![], carries: carries.clone(), from_store: false, keep: Keep::Every }];
+    let folded = straight(&records, &stops);
+    let dir = store_dir(&stops[0].tape, &BUILD);
+    let every = NonZeroU64::new(500).expect("nonzero");
+    let written = advance(&dir, None, every, Keep::Every, &mut |_| {}).expect("the checkpointer builds the store's checkpoints");
+    let due: Vec<usize> = written
+        .iter()
+        .map(|built| records.iter().position(|env| env.seq.0 == built.cut).expect("a checkpoint at a recorded receipt"))
+        .collect();
+    assert!(due.len() >= 3, "the control builds too few checkpoints to say much: {due:?}");
+
+    // Between two checkpoints: opened from the one before, carried to the receipt, with the
+    // publisher's chain there.
+    let middle = due[1];
+    let at = middle + 10;
+    let opened = open_at(&dir, None, records[at].seq.0, Some(&folded.chains[at]))
+        .expect("open the store")
+        .expect("a checkpoint at or before the receipt");
+    assert_eq!(opened.checkpoint, records[middle].seq.0, "opened from another checkpoint");
+    assert_eq!(opened.replica.next(), records[at].seq.0 + 1, "the replica stands at another receipt");
+    assert_eq!(opened.replica.chain(), Some(folded.chains[at]), "the replica's chain is not the publisher's there");
+
+    // Read on from the store, it is the straight fold's history to the end, step for step.
+    let mut replica = opened.replica;
+    let mut steps = opened.steps;
+    let mut position = at + 1;
+    while let Some(applied) = steps.next_applied(&mut replica).expect("a stored step") {
+        assert!(applied.chain == folded.chains[position], "the step at {position} is not the straight fold's");
+        position += 1;
+    }
+    assert!(position == total && steps.ended().is_none(), "read to {position} of {total}: {:?}", steps.ended());
+    assert_eq!(replica.chain(), Some(folded.chains[total - 1]), "the replica's chain at the end is not the publisher's");
+    let end = Publisher::resume(&folded.end, None).expect("the straight state reads back");
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    replica.view().encode(&mut ours);
+    replica.market().encode(&mut ours);
+    end.folded().view.encode(&mut theirs);
+    end.folded().market.encode(&mut theirs);
+    assert!(ours == theirs, "the opened history's state at the end is not the straight fold's");
+
+    // At a checkpoint's own receipt nothing is applied, and the chain is the checkpoint's.
+    let exact = open_at(&dir, None, records[middle].seq.0, Some(&folded.chains[middle]))
+        .expect("open at a checkpoint")
+        .expect("the checkpoint");
+    assert_eq!((exact.checkpoint, exact.replica.chain()), (records[middle].seq.0, Some(folded.chains[middle])));
+
+    // A consumer's state recorded on another history is never paired with the store's.
+    let Err(RestoreError::Diverged(why)) = open_at(&dir, None, records[at].seq.0, Some(&folded.chains[at - 1])) else {
+        panic!("a consumer's state of another history was paired with the store's");
+    };
+    assert_eq!(
+        why,
+        format!(
+            "{}'s chain through receipt {} is not the one recorded there: the store and the consumer's state are two histories",
+            dir.display(),
+            records[at].seq.0
+        )
+    );
+    // A receipt past the store's end is refused, and before its first checkpoint there is none.
+    let last = records[total - 1].seq.0;
+    let Err(RestoreError::Diverged(why)) = open_at(&dir, None, last + 5, None) else {
+        panic!("a receipt past the store's end was opened");
+    };
+    assert_eq!(why, format!("{} holds no step at receipt {}, short of {}: its end", dir.display(), last + 1, last + 5));
+    assert!(open_at(&dir, None, records[due[0]].seq.0 - 1, None).expect("open").is_none(), "opened before the first checkpoint");
+
+    // A replica whose chain names another history takes no step of the store's.
+    let stranger = || {
+        let state = Publisher::resume(&folded.at[&middle], None).expect("the state at the checkpoint").into_folded();
+        Replica::at(state, None, records[middle].seq.0 + 1, folded.chains[middle - 1])
+    };
+    let mut after = open_at(&dir, None, records[middle].seq.0, None).expect("open").expect("the checkpoint").steps;
+    let Err(StepsError::Unlinked { cut }) = after.next_applied(&mut stranger()) else {
+        panic!("a replica of another history took a stored step");
+    };
+    assert_eq!(cut, records[middle + 1].seq.0, "refused at another step");
+
+    // The ring the same publisher writes: a replica opened at `at` joins it where the ring's
+    // chain through `at` is the replica's, and follows it to the end.
+    let ring = stops[0].tape.join("bus.ring");
+    let mut publisher = Publisher::new(Fold::new());
+    publisher.ring(&ring, 64 << 20, 1, 0).expect("create the ring");
+    for env in &records {
+        publisher.take(env).expect("fold and publish");
+    }
+    let opened = open_at(&dir, None, records[at].seq.0, Some(&folded.chains[at])).expect("open").expect("the checkpoint");
+    let mut follower = Follower::attach(&ring, opened.replica).expect("attach to the ring");
+    let mut position = at + 1;
+    loop {
+        match follower.poll() {
+            Ok(Followed::Step(applied)) => {
+                assert!(applied.chain == folded.chains[position], "the ring's step at {position} is not the straight fold's");
+                position += 1;
+            }
+            Ok(Followed::Level) => break,
+            Ok(Followed::Gap { from, to }) => panic!("the ring no longer holds {from}..{to}"),
+            Err(stopped) => panic!("following stopped: {stopped:?}"),
+        }
+    }
+    assert_eq!(position, total, "followed to another step");
+    // A view's cut is one past the last receipt it took, as a replica's `next` is.
+    assert_eq!(follower.folded().view.cut_u64(), records[total - 1].seq.0 + 1, "the follower stands elsewhere");
+    // Taken out, the replica leaves the follower standing as gapped; given back, it follows on.
+    let held = follower.take_replica();
+    assert!(matches!(follower.poll(), Err(Stopped::Gapped { .. })), "a follower without its replica took a step");
+    follower.resume(held);
+    assert!(matches!(follower.poll(), Ok(Followed::Level)), "the follower did not follow on with its replica given back");
+    // A replica that names another history is stopped where it would join the ring.
+    let mut follower = Follower::attach(&ring, stranger()).expect("attach to the ring");
+    let Err(Stopped::Joined { cut }) = follower.poll() else {
+        panic!("a replica of another history joined the ring");
+    };
+    assert_eq!(cut, records[middle + 1].seq.0, "stopped at another step");
+    for stop in stops {
+        let _ = fs::remove_dir_all(stop.tape);
+    }
 }
