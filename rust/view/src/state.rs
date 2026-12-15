@@ -1924,6 +1924,7 @@ impl View {
             .or_default();
         for listing in stated {
             let key = scoped_key(listing.id());
+            self.depth_events.listing(cut, key.clone());
             set.closed.remove(&key);
             set.members.insert(key, (listing.clone(), cut));
         }
@@ -1932,6 +1933,7 @@ impl View {
                 std::mem::take(&mut set.members).into_iter().partition(|(_, (_, at))| *at >= began);
             set.members = kept;
             for (key, (listing, _)) in left {
+                self.depth_events.listing(cut, key.clone());
                 set.closed.insert(key, (listing, cut));
             }
             set.completed = Some((began, cut));
@@ -2409,6 +2411,7 @@ impl View {
     }
 
     fn advance_clock(&mut self, cut: u64, stamp: Stamp) {
+        self.depth_events.begin(self.cut);
         if cut >= self.cut {
             if let Some(next) = cut.checked_add(1) {
                 self.cut = next;
@@ -2436,13 +2439,7 @@ impl View {
             return;
         }
         self.funding_index.observe(event);
-        if let Event::LifecycleSignal { target, .. }
-            | Event::Determination { listing: target, .. }
-            | Event::SettlementFinalized { listing: target }
-            | Event::AgreementTerms { agreement: target, .. } = event
-        {
-            self.depth_events.record(cut, scoped_key(target.id()));
-        }
+        self.depth_events.observe(cut, event);
         self.retire_ended(cut);
         // Recorded for a retired listing too, so a crawl restating it is told apart from news.
         if let Some((entity, digest)) = event.declares() {
@@ -2480,10 +2477,12 @@ impl View {
                             existing.legs = stated_legs;
                         }
                         if changed {
+                            self.depth_events.listing(cut, key.clone());
                             push_unique_record(&mut existing.records, rec_mag);
                         }
                     }
                     None => {
+                        self.depth_events.listing(cut, key.clone());
                         let mut deduped = Vec::new();
                         stored::upsert(&mut deduped, stated);
                         let agreement = self.names.name(listing.id());
@@ -7003,6 +7002,7 @@ impl View {
     /// A run began or stopped: what the ledger held of the session goes. The market's half is
     /// [`crate::market::Market::retire_all`]; [`crate::Folded`] applies both.
     pub(crate) fn retire_session(&mut self, cut: u64) {
+        self.depth_events.funding(cut);
         self.funding_index.clear();
         self.rfqs.clear();
         // The previous ledger step can precede a run of market-only receipts.
@@ -7017,6 +7017,7 @@ impl View {
     /// A socket closed or overflowed: the keeper reports it carried end at this cut. The books it
     /// carried are the market's ([`crate::market::Market::retire_stream_books`]).
     pub(crate) fn retire_stream_keeper(&mut self, origin: &str, stream_id: u64, cut: u64) {
+        self.depth_events.funding(cut);
         self.funding_index.clear();
         self.keeper_reports.retire(origin, stream_id, cut);
     }

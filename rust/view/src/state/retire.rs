@@ -262,6 +262,7 @@ impl View {
             return;
         }
         if let Some(stored) = self.listings.remove(key) {
+            self.depth_events.listing(self.retirement.swept, key.clone());
             self.listing_codes.remove(&(stored.agreement.code, stored.agreement.registry));
         }
         self.retirement.retired_since_kept += 1;
