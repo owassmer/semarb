@@ -56,8 +56,8 @@ const D_BOOK_SEQUENCE: usize = 8;
 const D_RECEIPT: usize = 16;
 // classified(wire_fact): slot word offset of the book's epoch
 const D_EPOCH: usize = 24;
-// classified(wire_fact): slot word offset of the receipt's stamp in nanoseconds
-const D_STAMP: usize = 32;
+// classified(wire_fact): slot word offset of the receipt's wall-clock stamp in nanoseconds
+const D_WALL: usize = 32;
 // classified(wire_fact): slot word offset of the scales and flags
 const D_SCALES: usize = 40;
 // classified(wire_fact): slot word offset of the two sides' level counts
@@ -74,6 +74,8 @@ const D_ORIGIN: usize = 80;
 const D_NAME: usize = 88;
 // classified(wire_fact): slot word offset of the name's byte offset in its segment
 const D_NAME_OFFSET: usize = 96;
+// classified(wire_fact): slot word offset of the receipt's monotonic stamp in nanoseconds
+const D_MONOTONIC: usize = 104;
 // classified(wire_fact): bytes of one level, a price word and a quantity word
 const LEVEL: usize = 16;
 // classified(wire_fact): a name segment's length in bytes; a longer name has a segment of its own length
@@ -101,7 +103,10 @@ pub struct CellBook<'a> {
     pub book_sequence: u64,
     pub receipt: u64,
     pub epoch: u64,
-    pub stamp_ns: u64,
+    /// The wall-clock and monotonic stamps of the receipt that changed the book: wall time to
+    /// place it among the world's events, monotonic time for its age and any deadline.
+    pub wall_ns: u64,
+    pub monotonic_ns: u64,
     /// Each side's decimal units: a price is a whole number of 10^-scale.
     pub bid_scales: (u8, u8),
     pub ask_scales: (u8, u8),
@@ -119,7 +124,9 @@ pub struct CellRead {
     pub book_sequence: u64,
     pub receipt: u64,
     pub epoch: u64,
-    pub stamp_ns: u64,
+    /// The wall-clock and monotonic stamps of the receipt that changed the book.
+    pub wall_ns: u64,
+    pub monotonic_ns: u64,
     pub bid_scales: (u8, u8),
     pub ask_scales: (u8, u8),
     pub flags: u8,
@@ -370,7 +377,8 @@ impl Cells {
         word(D_BOOK_SEQUENCE).store(book.book_sequence, Ordering::Relaxed);
         word(D_RECEIPT).store(book.receipt, Ordering::Relaxed);
         word(D_EPOCH).store(book.epoch, Ordering::Relaxed);
-        word(D_STAMP).store(book.stamp_ns, Ordering::Relaxed);
+        word(D_WALL).store(book.wall_ns, Ordering::Relaxed);
+        word(D_MONOTONIC).store(book.monotonic_ns, Ordering::Relaxed);
         word(D_SCALES).store(scales_word(book.bid_scales, book.ask_scales, book.flags), Ordering::Relaxed);
         word(D_COUNTS).store(counts_word(book.bids.len(), book.asks.len()), Ordering::Relaxed);
         word(D_REGION).store(region, Ordering::Relaxed);
@@ -417,7 +425,7 @@ impl Cells {
             self.intern(&mut alloc, name_of(origin, b"", b""), None)?
         };
         let flags = if in_maintenance { NO_BOOK } else { 0 };
-        self.write(slot, &CellBook { book_sequence: 0, receipt: 0, epoch, stamp_ns: 0, bid_scales: (0, 0), ask_scales: (0, 0), flags, bids: &[], asks: &[] })
+        self.write(slot, &CellBook { book_sequence: 0, receipt: 0, epoch, wall_ns: 0, monotonic_ns: 0, bid_scales: (0, 0), ask_scales: (0, 0), flags, bids: &[], asks: &[] })
     }
 }
 
@@ -564,7 +572,8 @@ impl CellsReader {
             out.book_sequence = word(D_BOOK_SEQUENCE);
             out.receipt = word(D_RECEIPT);
             out.epoch = word(D_EPOCH);
-            out.stamp_ns = word(D_STAMP);
+            out.wall_ns = word(D_WALL);
+            out.monotonic_ns = word(D_MONOTONIC);
             out.bid_scales = (scales[0], scales[1]);
             out.ask_scales = (scales[2], scales[3]);
             out.flags = scales[4];
@@ -655,7 +664,8 @@ mod tests {
             book_sequence: receipt * 10,
             receipt,
             epoch: 3,
-            stamp_ns: receipt + 1_000,
+            wall_ns: receipt + 1_000,
+            monotonic_ns: receipt + 2_000,
             bid_scales: (2, 0),
             ask_scales: (2, 0),
             flags: 0,
@@ -681,7 +691,7 @@ mod tests {
         assert!(reader.read(slot, &mut out));
         assert_eq!(out.bids, vec![(280, 142), (270, 10)]);
         assert_eq!(out.asks, vec![(300, 5)]);
-        assert_eq!((out.receipt, out.book_sequence, out.epoch, out.stamp_ns), (9, 90, 3, 1_009));
+        assert_eq!((out.receipt, out.book_sequence, out.epoch, out.wall_ns, out.monotonic_ns), (9, 90, 3, 1_009, 2_009));
         assert_eq!((out.bid_scales, out.flags, out.seq), ((2, 0), 0, 2));
         assert!(reader.slot("kalshi", b"kalshi market", b"NONE").is_none());
     }
@@ -789,7 +799,7 @@ mod tests {
                         let n = i64::try_from(out.receipt).expect("receipt fits");
                         let width = usize::try_from(n % 97).expect("width");
                         assert_eq!(out.book_sequence, out.receipt * 10);
-                        assert_eq!(out.stamp_ns, out.receipt + 1_000);
+                        assert_eq!((out.wall_ns, out.monotonic_ns), (out.receipt + 1_000, out.receipt + 2_000));
                         assert_eq!((out.bids.len(), out.asks.len()), (width, width));
                         for (i, level) in out.bids.iter().chain(out.asks.iter()).enumerate() {
                             let i = i64::try_from(i).expect("index fits");
@@ -847,8 +857,10 @@ const V_SCALE: usize = 16;
 const V_VALID: usize = 24;
 // classified(wire_fact): slot word offset of the receipt that carried the value
 const V_RECEIPT: usize = 32;
-// classified(wire_fact): slot word offset of the receipt's stamp
-const V_STAMP: usize = 40;
+// classified(wire_fact): slot word offset of the receipt's wall-clock stamp
+const V_WALL: usize = 40;
+// classified(wire_fact): slot word offset of the receipt's monotonic stamp
+const V_MONOTONIC: usize = 48;
 // classified(wire_fact): a series slot's length in bytes
 const SERIES_SLOT: usize = 64;
 
@@ -864,7 +876,10 @@ pub struct SeriesValue {
     pub flags: u8,
     pub valid_ns: u64,
     pub receipt: u64,
-    pub stamp_ns: u64,
+    /// The wall-clock and monotonic stamps of the receipt that carried the value: wall time to
+    /// place it among the world's events, monotonic time for its age and any deadline.
+    pub wall_ns: u64,
+    pub monotonic_ns: u64,
     /// The slot's sequence when a reader copied it.
     pub seq: u64,
 }
@@ -951,7 +966,8 @@ impl SeriesWriter {
         word(V_SCALE, u64::from_le_bytes([value.scale, value.flags, 0, 0, 0, 0, 0, 0]));
         word(V_VALID, value.valid_ns);
         word(V_RECEIPT, value.receipt);
-        word(V_STAMP, value.stamp_ns);
+        word(V_WALL, value.wall_ns);
+        word(V_MONOTONIC, value.monotonic_ns);
         seq.store(at.wrapping_add(2), Ordering::Release);
     }
 }
@@ -1029,7 +1045,8 @@ impl SeriesReader {
             out.flags = scale[1];
             out.valid_ns = word(V_VALID);
             out.receipt = word(V_RECEIPT);
-            out.stamp_ns = word(V_STAMP);
+            out.wall_ns = word(V_WALL);
+            out.monotonic_ns = word(V_MONOTONIC);
             fence(Ordering::Acquire);
             if seq.load(Ordering::Relaxed) == before {
                 out.seq = before;
@@ -1055,7 +1072,7 @@ mod series_tests {
         let slot = reader.slot((b"party", b"cf benchmarks"), (b"quantity", b"BRTI")).expect("named");
         let mut out = SeriesValue::default();
         assert!(!reader.read(slot, &mut out), "an unpublished series reads as nothing");
-        let value = SeriesValue { value: 10_123_456, scale: 2, flags: 0, valid_ns: 7, receipt: 42, stamp_ns: 43, seq: 0 };
+        let value = SeriesValue { value: 10_123_456, scale: 2, flags: 0, valid_ns: 7, receipt: 42, wall_ns: 43, monotonic_ns: 44, seq: 0 };
         writer.write(brti, &value);
         assert!(reader.read(slot, &mut out));
         assert_eq!(out, SeriesValue { seq: 2, ..value });
