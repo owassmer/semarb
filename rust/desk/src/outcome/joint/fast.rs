@@ -26,6 +26,7 @@ fn unchanged(joint: &Joint) -> Decision {
     Decision {
         tier: None,
         units: joint.hold.clone(),
+        changed: Vec::new(),
         chosen: None,
         holding: None,
         same_law_lower: None,
@@ -111,7 +112,22 @@ pub(super) fn decide_exact(
     residual: Option<&Residual>,
 ) -> Result<Decision, String> {
     if joint.columns.is_empty() {
-        return Ok(unchanged(joint));
+        let mut decision = unchanged(joint);
+        let domain = &joint.problem.domain;
+        // Each eliminated scope admits a simultaneous adverse extension.
+        // With no remaining uncertainty and a solvent hold, its relative
+        // log gain of zero is also an attainable upper bound.
+        if !joint.projected.is_empty()
+            && domain.scopes.is_empty()
+            && domain.atoms.is_empty()
+            && domain.bounds.is_empty()
+            && domain.free_wealth.is_positive()
+            && joint.problem.portfolio_b.iter().all(|bound| !bound.is_negative())
+        {
+            decision.same_law_lower = Some(Q::zero());
+            decision.portfolio_upper = Some(Q::zero());
+        }
+        return Ok(decision);
     }
     if !column_sleeves.is_empty() && column_sleeves.len() != joint.columns.len() {
         return Err("one statistical attribution per portfolio column required".into());
@@ -160,8 +176,17 @@ pub(super) fn decide_exact(
         None
     };
     let acts = tier.is_some();
+    let mut changed = Vec::new();
+    if acts {
+        for (index, (take, hold)) in solution.units.iter().zip(&joint.hold).enumerate() {
+            if take != hold {
+                changed.push(index);
+            }
+        }
+    }
     Ok(Decision {
         tier,
+        changed,
         units: if acts {
             solution.units
         } else {

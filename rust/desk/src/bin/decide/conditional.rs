@@ -749,7 +749,7 @@ pub(super) fn publish(
         branches.push(status);
     }
     let auction = Auction {
-        cut: PricingCut::new(input.scoped, input.bankroll),
+        cut: PricingCut::for_family(input.scoped, input.bankroll, input.credal, input.contingent),
         stop: Arc::default(),
         funded: OnceLock::new(),
         sleeves: OnceLock::new(),
