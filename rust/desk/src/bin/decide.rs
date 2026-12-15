@@ -3957,7 +3957,7 @@ mod tests {
             price_tick: PosQ::of(PosMag::one(), PosMag::from_u64(100).unwrap()),
             price_bands: Vec::new(),
             balance_grid: PosQ::of(PosMag::one(), PosMag::from_u64(10_000).unwrap()),
-            taker_fee: exact::fees::FeeSchedule::Zero,
+            taker_fee: Ok(exact::fees::FeeSchedule::Zero),
             maker_fee: Some(exact::fees::FeeSchedule::Zero),
             maker_error: None,
             order_fold: view::terms::OrderFeeFoldSpec::PerFill,
