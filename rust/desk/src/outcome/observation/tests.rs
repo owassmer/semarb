@@ -1127,7 +1127,7 @@ fn declared_trim_is_applied_to_the_recorded_window() {
 }
 
 #[test]
-fn trimmed_publication_guard_tracks_the_native_scale_and_the_actual_clock() {
+fn publication_guard_tracks_the_cell_quantity_and_the_actual_clock() {
     let file = rows();
     let row = &file[80];
     let mut head = fed(&file[..=80], None, None);
@@ -1157,7 +1157,13 @@ fn trimmed_publication_guard_tracks_the_native_scale_and_the_actual_clock() {
         &tick,
     );
     let guard = regions::publication(&folded.market, &brti(), path, &law).unwrap();
-    assert!(guard.low == Some(cents) && guard.high == guard.low);
+    let Event::StreamTick { unit, valid_at, .. } = &tick else { panic!() };
+    let cell = intake::book_cells::series_value(
+        &cents, unit, valid_at.as_ref(), 1, view::Stamp { wall_ns: 1, monotonic_ns: 1 }, 1,
+    );
+    let normalized = intake::book_cells::series_quantity(cell.value, cell.scale, cell.flags);
+    assert!(guard.low == normalized && normalized.as_ref() == Some(&row.value));
+    assert!(guard.high == guard.low);
     folded.apply(
         2,
         view::Stamp {
@@ -1557,7 +1563,6 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         &calibrated.law,
         &range_regions,
         at_ms,
-        &PosQ::one(),
     )
     .unwrap();
     assert_eq!(branches.len(), 3);
@@ -1611,23 +1616,12 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         evaluate_claim_regions(&bin_claim).unwrap().unwrap(),
         0.0,
     );
-    let scale = PosQ::whole(PosMag::from_u64(100).unwrap());
-    let wire = regions::compile(
-        path,
-        &brti(),
-        &calibrated.law,
-        &range_regions,
-        at_ms,
-        &scale,
-    )
-    .unwrap();
     let issued = view::Stamp {
         wall_ns: u64::try_from(at_ms).unwrap() * 1_000_000,
         monotonic_ns: 1234,
     };
-    let scales = BTreeMap::from([(brti(), scale)]);
-    let fixings = Fixings::from([((origin.clone(), key.clone()), wire)]);
-    let issue = |bound| joint.conditional(&fixings, &scales, issued, bound, |_| {});
+    let fixings = Fixings::from([((origin.clone(), key.clone()), branches)]);
+    let issue = |bound| joint.conditional(&fixings, issued, bound, |_| {});
     assert!(issue(None).is_empty());
     assert!(issue(Some(1_000_000_000)).is_empty());
     let future = issue(Some(123));
@@ -1662,7 +1656,6 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         &unrounded,
         &range_regions,
         at_ms,
-        &PosQ::one(),
     )
     .unwrap();
     assert!(raw[1].contains(raw[1].guard.low.as_ref().unwrap()));
@@ -1696,25 +1689,31 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
     );
     // Same measured window through both compiled programs. Only a common draw can
     // satisfy both; drawing separately would manufacture the impossible (0,1) pair.
-    let mut joint = Joint::default();
     let binary = claim_key(&bin_claim.claim);
     let range = claim_key(&range_claim.claim);
-    joint.add(
-        brti(),
-        calibrated.clone(),
-        &["kalshi".into()],
-        binary.clone(),
-        bin_regions,
-        0.0,
-    );
-    joint.add(
-        brti(),
-        calibrated.clone(),
-        &["kalshi".into()],
-        range.clone(),
-        range_regions,
-        0.0,
-    );
+    let build = |error| {
+        let mut joint = Joint::default();
+        for (key, regions) in [(&binary, &bin_regions), (&range, &range_regions)] {
+            joint.add(
+                brti(),
+                calibrated.clone(),
+                &["kalshi".into()],
+                key.clone(),
+                regions.clone(),
+                error,
+            );
+        }
+        joint
+    };
+    let retained = super::super::upstream::Partitions::default();
+    let original = build(0.0);
+    original.prepare(&retained).unwrap();
+    let joint = build(0.0);
+    joint.prepare(&retained).unwrap();
+    assert!(original.shares_partition(&joint));
+    let revised = build(0.01);
+    revised.prepare(&retained).unwrap();
+    assert!(!original.shares_partition(&revised));
     let mut laws = Vec::new();
     joint.extend(&mut laws, |reason| panic!("{reason}"));
     let one = Resolution::Determined(Q::one());

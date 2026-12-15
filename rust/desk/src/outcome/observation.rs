@@ -1301,6 +1301,7 @@ fn statistic(label: &str) -> Option<Statistic> {
 /// The observation head.
 #[derive(Clone)]
 pub struct Head {
+    partitions: super::upstream::Partitions,
     public: drivers::Public,
     anchors: drivers::Anchors,
     pub paths: BTreeMap<Series, Path>,
@@ -1322,6 +1323,7 @@ impl Head {
     /// half for publication forecasts and half for adaptive relationship discovery.
     pub fn new(risk: &Q) -> Self {
         Self {
+            partitions: super::upstream::Partitions::default(),
             public: drivers::Public::new(q_f64(risk) / 2.0),
             anchors: drivers::Anchors::default(),
             paths: BTreeMap::new(),
@@ -1535,6 +1537,7 @@ impl Head {
     /// Snapshot of recorded paths and calibration state for passing off the tally thread.
     pub fn snapshot(&self) -> Self {
         Self {
+            partitions: self.partitions.clone(),
             public: self.public.clone(),
             anchors: self.anchors.clone(),
             paths: self.paths.clone(),
@@ -1611,7 +1614,6 @@ impl Head {
         }
         let mut seen = std::collections::BTreeSet::new();
         let mut fixings = Fixings::new();
-        let mut scales = BTreeMap::new();
         let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
             .map_err(|_| "observation: decision time out of range")?;
         let mut laws = Vec::new();
@@ -1711,27 +1713,20 @@ impl Head {
                 .any(|(_, (lo, hi))| lo.is_positive() || *hi != Q::one())
             {
                 if calibrated.law.n_observed < calibrated.law.n_window {
+                    let guard = match regions::publication(&view.market, &series, path, &calibrated.law) {
+                        Ok(guard) => guard,
+                        Err(why) => {
+                            refuse(why);
+                            continue;
+                        }
+                    };
                     let branches = if calibrated.statistic.arithmetic() {
-                        let (_, scale) = match regions::reference_tick(
-                            &view.market,
-                            &series,
-                            path,
-                            &calibrated.law,
-                        ) {
-                            Ok(reference) => reference,
-                            Err(why) => {
-                                refuse(why);
-                                continue;
-                            }
-                        };
-                        scales.insert(series.clone(), scale.clone());
                         match regions::compile(
                             path,
                             &series,
                             &calibrated.law,
                             &regions,
                             at_ms,
-                            &scale,
                         ) {
                             Ok(branches) => branches,
                             Err(why) => {
@@ -1743,13 +1738,7 @@ impl Head {
                         Vec::new()
                     };
                     if branches.is_empty() {
-                        match regions::publication(&view.market, &series, path, &calibrated.law) {
-                            Ok(guard) => guards.push(guard),
-                            Err(why) => {
-                                refuse(why);
-                                continue;
-                            }
-                        }
+                        guards.push(guard);
                     } else {
                         fixings.insert((claim.origin.clone(), listing_key.clone()), branches);
                     }
@@ -1782,9 +1771,9 @@ impl Head {
                 });
             }
         }
+        joint.prepare(&self.partitions)?;
         let mut conditional = joint.conditional(
             &fixings,
-            &scales,
             issued,
             view.clock_bound_ns(),
             &mut refuse,
@@ -1820,6 +1809,7 @@ impl Head {
 /// `knots` in strictly increasing order (`k_0 < ... < k_{m-1}`), and `2m + 1` elementary cells:
 /// even index `2j` = open interval `(k_{j-1}, k_j)`, odd index `2j + 1` = point `{k_j}`.
 /// Each cell lists the set of `Resolution`s admitted across `claim.programs` (`None` = open/review).
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct ClaimRegions {
     pub(super) knots: Vec<Q>,
     /// Per elementary cell (`2 * knots.len() + 1` entries): for each program, the resolution it

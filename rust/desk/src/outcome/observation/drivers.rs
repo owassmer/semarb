@@ -31,19 +31,6 @@ const JUMP_FLOOR: f64 = 0.005;
 const JUMP_CAP: f64 = 0.025;
 // classified(wire_fact): seconds in an hour.
 const HOUR_SECONDS: f64 = 3600.0;
-// classified(wire_fact): 5-second active book recency window bounding empirical candidate scans.
-const RECENT_BOOK_WINDOW_NS: u64 = 5_000_000_000;
-// classified(estimated_band): same-numeraire 1:1 linear scale band [0.90, 1.10] admitting spot/perps/futures carry while rejecting options/binaries.
-const SAME_QUOTE_LINEAR_LO: f64 = 0.90;
-// classified(estimated_band): same-numeraire 1:1 linear scale band [0.90, 1.10].
-const SAME_QUOTE_LINEAR_HI: f64 = 1.10;
-// classified(estimated_band): strict cross-quote parity band [0.98, 1.02] admitting USD<->USDT/USDC parity while rejecting FX/crypto cross-quotes.
-const CROSS_QUOTE_PARITY_LO: f64 = 0.98;
-// classified(estimated_band): strict cross-quote parity band [0.98, 1.02].
-const CROSS_QUOTE_PARITY_HI: f64 = 1.02;
-// classified(estimated_band): minimum relative precision (5% of best predictor) to include a secondary lead venue.
-const MIN_LEAD_RELATIVE_PRECISION: f64 = 0.05;
-
 /// Horizon-scaled jump/model-failure prior mass, shrinking cleanly as calibrated trials accumulate.
 pub(super) fn jump_mass(exposure_seconds: f64, trials: u64) -> f64 {
     let hours = (exposure_seconds.max(0.0) / HOUR_SECONDS).sqrt();
@@ -65,11 +52,11 @@ pub(super) fn measurement_error(misses: u64, n: u64) -> f64 {
     (p + z * (p * (1.0 - p) / (count + 1.0)).sqrt()).min(1.0)
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct BookMeta {
     base: Option<String>,
     quote: Option<String>,
-    contract_size: Option<f64>,
+    asset_pair: bool,
     direct_series: Option<Vec<u8>>,
     has_legs: bool,
 }
@@ -98,14 +85,6 @@ fn param_text(params: &[Param], label: &[u8]) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-fn param_scalar(params: &[Param], label: &[u8]) -> Option<f64> {
-    let ParamValue::Scalar { value } = param_value(params, label)? else {
-        return None;
-    };
-    let v = q_f64(value);
-    (v.is_finite() && v > 0.0).then_some(v)
-}
-
 fn extract_book_meta(params: &[Param], has_legs: bool) -> BookMeta {
     if has_legs {
         return BookMeta {
@@ -113,7 +92,9 @@ fn extract_book_meta(params: &[Param], has_legs: bool) -> BookMeta {
             ..BookMeta::default()
         };
     }
-    let contract_size = param_scalar(params, b"contract_size");
+    let asset_pair = [b"base_currency".as_slice(), b"quote_currency"]
+        .iter()
+        .all(|role| matches!(param_value(params, role), Some(ParamValue::Asset { .. })));
     let base = param_text(params, b"base_currency")
         .or_else(|| param_text(params, b"base currency"))
         .or_else(|| param_text(params, b"contract_root_unit"))
@@ -129,7 +110,7 @@ fn extract_book_meta(params: &[Param], has_legs: bool) -> BookMeta {
     BookMeta {
         base,
         quote,
-        contract_size,
+        asset_pair,
         direct_series,
         has_legs: false,
     }
@@ -237,8 +218,8 @@ impl Anchors {
     }
 
     pub(super) fn index(&self, public: &mut Public) {
-        for ((origin, key), mid) in &self.0 {
-            public.index_book(origin, key, mid.wall_ns);
+        for (origin, key) in self.0.keys() {
+            public.index_book(origin, key);
         }
     }
 
@@ -380,7 +361,6 @@ struct Catalog {
     series_aliases: BTreeMap<Vec<u8>, (String, String)>,
     origins_of_key: BTreeMap<Key, BTreeSet<String>>,
     price_books: BTreeSet<(String, Key)>,
-    opaque_books: BTreeSet<(String, Key)>,
     by_base: BTreeMap<String, BTreeSet<(String, Key)>>,
     by_direct_series: BTreeMap<Vec<u8>, BTreeSet<(String, Key)>>,
 }
@@ -391,10 +371,12 @@ pub(super) struct Public {
     risk: f64,
     nominations: u64,
     opaque_last: BTreeMap<(Series, String, Key), (i64, f64)>,
-    recent_opaque: BTreeMap<(String, Key), u64>,
+    updates: BTreeMap<u128, (String, Key)>,
+    latest: BTreeMap<(String, Key), u128>,
+    generation: u128,
     basis: BTreeMap<(Series, String, Key), Basis>,
     coherence: BTreeMap<(Series, String, Key), Coherence>,
-    last_discovery: BTreeMap<Series, (i64, f64)>,
+    last_discovery: BTreeMap<Series, (i64, f64, u128)>,
 }
 
 impl Default for Public {
@@ -410,67 +392,50 @@ impl Public {
             risk,
             nominations: 0,
             opaque_last: BTreeMap::new(),
-            recent_opaque: BTreeMap::new(),
+            updates: BTreeMap::new(),
+            latest: BTreeMap::new(),
+            generation: 0,
             basis: BTreeMap::new(),
             coherence: BTreeMap::new(),
             last_discovery: BTreeMap::new(),
         }
     }
 
-    pub(super) fn index_book(&mut self, origin: &str, key: &Key, wall_ns: u64) {
-        let entry = (origin.to_owned(), key.clone());
-        if self.catalog.price_books.contains(&entry) {
-            if self.catalog.opaque_books.contains(&entry) {
-                self.recent_opaque.insert(entry, wall_ns);
-            }
-            return;
-        }
+    pub(super) fn index_book(&mut self, origin: &str, key: &Key) {
         if self.catalog.book_meta.get(key).is_some_and(|m| m.has_legs) {
             return;
         }
-        let cat = Arc::make_mut(&mut self.catalog);
-        if let Some(meta) = cat.book_meta.get(key) {
-            if meta.has_legs {
-                return;
-            }
-            cat.price_books.insert(entry.clone());
-            cat.origins_of_key
-                .entry(key.clone())
-                .or_default()
-                .insert(origin.to_owned());
-            let mut linked = false;
-            if let Some(base) = &meta.base {
-                cat.by_base
-                    .entry(base.clone())
-                    .or_default()
-                    .insert(entry.clone());
-                linked = true;
-            }
-            if let Some(direct) = &meta.direct_series {
-                cat.by_direct_series
-                    .entry(direct.clone())
-                    .or_default()
-                    .insert(entry.clone());
-                linked = true;
-            }
-            if linked {
-                cat.opaque_books.remove(&entry);
-                self.recent_opaque.remove(&entry);
-            } else {
-                cat.opaque_books.insert(entry.clone());
-                self.recent_opaque.insert(entry, wall_ns);
-            }
+        let entry = (origin.to_owned(), key.clone());
+        // One live position per book. Each series reads just the changes
+        // since its previous publication, regardless of elapsed wall time.
+        self.generation += 1;
+        if let Some(old) = self.latest.insert(entry.clone(), self.generation) {
+            self.updates.remove(&old);
+        }
+        self.updates.insert(self.generation, entry.clone());
+        if self.catalog.price_books.contains(&entry) {
             return;
         }
-        // Unlisted / undeclared books never guess base/quote from ticker bytes:
-        // they enter Layer B for anytime-valid empirical e-process discovery.
+        let cat = Arc::make_mut(&mut self.catalog);
         cat.price_books.insert(entry.clone());
         cat.origins_of_key
             .entry(key.clone())
             .or_default()
             .insert(origin.to_owned());
-        cat.opaque_books.insert(entry.clone());
-        self.recent_opaque.insert(entry, wall_ns);
+        if let Some(meta) = cat.book_meta.get(key) {
+            if let Some(base) = &meta.base {
+                cat.by_base
+                    .entry(base.clone())
+                    .or_default()
+                    .insert(entry.clone());
+            }
+            if let Some(direct) = &meta.direct_series {
+                cat.by_direct_series
+                    .entry(direct.clone())
+                    .or_default()
+                    .insert(entry);
+            }
+        }
     }
 
     pub(super) fn declare_listing(
@@ -497,53 +462,36 @@ impl Public {
                 (sym.to_ascii_uppercase(), ccy),
             );
         }
-        cat.book_meta.insert(key.clone(), meta);
-        if has_legs {
-            if let Some(origins) = cat.origins_of_key.remove(&key) {
-                for o in origins {
-                    let pair = (o, key.clone());
-                    cat.price_books.remove(&pair);
-                    cat.opaque_books.remove(&pair);
-                    self.opaque_last
-                        .retain(|(_, who, k), _| (who, k) != (&pair.0, &pair.1));
-                    self.recent_opaque.remove(&pair);
+        if cat.book_meta.get(&key) == Some(&meta) {
+            return;
+        }
+        let previous = cat.book_meta.insert(key.clone(), meta);
+        let Some(origins) = cat.origins_of_key.remove(&key) else {
+            return;
+        };
+        for origin in origins {
+            let pair = (origin.clone(), key.clone());
+            let cat = Arc::make_mut(&mut self.catalog);
+            cat.price_books.remove(&pair);
+            if let Some(old) = &previous {
+                if let Some(set) = old.base.as_ref().and_then(|base| cat.by_base.get_mut(base)) {
+                    set.remove(&pair);
                 }
-                for books in cat.by_base.values_mut() {
-                    books.retain(|(_, k)| k != &key);
-                }
-                for books in cat.by_direct_series.values_mut() {
-                    books.retain(|(_, k)| k != &key);
-                }
-                self.basis.retain(|(_, _, k), _| k != &key);
-                self.coherence.retain(|(_, _, k), _| k != &key);
-            }
-        } else if let Some(origins) = cat.origins_of_key.get(&key).cloned() {
-            for o in origins {
-                let entry = (o, key.clone());
-                if let Some(m) = cat.book_meta.get(&key) {
-                    let mut linked = false;
-                    if let Some(base) = &m.base {
-                        cat.by_base
-                            .entry(base.clone())
-                            .or_default()
-                            .insert(entry.clone());
-                        linked = true;
-                    }
-                    if let Some(direct) = &m.direct_series {
-                        cat.by_direct_series
-                            .entry(direct.clone())
-                            .or_default()
-                            .insert(entry.clone());
-                        linked = true;
-                    }
-                    if linked {
-                        cat.opaque_books.remove(&entry);
-                        self.recent_opaque.remove(&entry);
-                    } else {
-                        cat.opaque_books.insert(entry);
-                    }
+                if let Some(set) = old
+                    .direct_series
+                    .as_ref()
+                    .and_then(|id| cat.by_direct_series.get_mut(id))
+                {
+                    set.remove(&pair);
                 }
             }
+            if let Some(generation) = self.latest.remove(&pair) {
+                self.updates.remove(&generation);
+            }
+            self.basis.retain(|(_, _, k), _| k != &key);
+            self.coherence.retain(|(_, _, k), _| k != &key);
+            self.opaque_last.retain(|(_, _, k), _| k != &key);
+            self.index_book(&origin, &key);
         }
     }
 
@@ -551,7 +499,8 @@ impl Public {
         self.basis.clear();
         self.coherence.clear();
         self.opaque_last.clear();
-        self.recent_opaque.clear();
+        self.latest.clear();
+        self.updates.clear();
         self.last_discovery.clear();
     }
 
@@ -570,11 +519,10 @@ impl Public {
         self.coherence.retain(|(_, who, key), _| !applies(who, key));
         self.opaque_last
             .retain(|(_, who, key), _| !applies(who, key));
-        self.recent_opaque
-            .retain(|(who, key), _| !applies(who, key));
+        self.latest.retain(|(who, key), _| !applies(who, key));
+        self.updates.retain(|_, (who, key)| !applies(who, key));
         let cat = Arc::make_mut(&mut self.catalog);
         cat.price_books.retain(|(who, key)| !applies(who, key));
-        cat.opaque_books.retain(|(who, key)| !applies(who, key));
         if let Some(id) = listing {
             let k = scoped_key(id.id());
             if let Some(origins) = cat.origins_of_key.get_mut(&k) {
@@ -662,51 +610,23 @@ impl Public {
         if let Some(direct) = self.catalog.by_direct_series.get(&id_lower) {
             out.extend(direct.iter().cloned());
         }
-        if let Some((base, _)) = series_coordinate(series, units, &self.catalog.series_aliases) {
+        if let Some((base, quote)) = series_coordinate(series, units, &self.catalog.series_aliases)
+        {
             if let Some(matched) = self.catalog.by_base.get(&base) {
-                out.extend(matched.iter().cloned());
+                out.extend(
+                    matched
+                        .iter()
+                        .filter(|(_, key)| {
+                            self.catalog
+                                .book_meta
+                                .get(key)
+                                .is_some_and(|m| m.asset_pair && m.quote.as_ref() == Some(&quote))
+                        })
+                        .cloned(),
+                );
             }
         }
         out.into_iter().collect()
-    }
-
-    fn quote_compatible(
-        &self,
-        series: &Series,
-        series_counter: Option<&str>,
-        key: &Key,
-        book_mid: f64,
-        spot: f64,
-    ) -> bool {
-        let Some(meta) = self.catalog.book_meta.get(key) else {
-            return false;
-        };
-        if meta.has_legs {
-            return false;
-        }
-        // Direct declared series link (e.g. venue declares exact underlying_ticker == series.id).
-        if meta
-            .direct_series
-            .as_deref()
-            .is_some_and(|d| d == series.id.to_ascii_lowercase().as_slice())
-        {
-            return true;
-        }
-        let ratio_unit = book_mid / spot;
-        let ratio_scaled = meta.contract_size.map(|cs| (book_mid / cs) / spot);
-        let in_band = |lo: f64, hi: f64| {
-            (lo..=hi).contains(&ratio_unit) || ratio_scaled.is_some_and(|r| (lo..=hi).contains(&r))
-        };
-        if let (Some(sc), Some(bq)) = (series_counter, meta.quote.as_deref()) {
-            if sc == bq {
-                // Same declared numeraire: enforce 1:1 economic scale (admits spot/perps/futures
-                // carry while rejecting options and binary claims purely by price physics).
-                return in_band(SAME_QUOTE_LINEAR_LO, SAME_QUOTE_LINEAR_HI);
-            }
-        }
-        // Cross-quote or unstated quote currency: require strict parity [0.98, 1.02]
-        // (admits USD<->USDT/USDC parity; rejects FX/crypto cross-quotes and options).
-        in_band(CROSS_QUOTE_PARITY_LO, CROSS_QUOTE_PARITY_HI)
     }
 
     /// Anchor declared and empirically coherent leading books at the instant a
@@ -735,7 +655,7 @@ impl Public {
             for cell in view.market.cells() {
                 let key = scoped_key(cell.listing.id());
                 if !self.catalog.book_meta.get(&key).is_some_and(|m| m.has_legs) {
-                    self.index_book(&cell.origin, &key, stamp.wall_ns);
+                    self.index_book(&cell.origin, &key);
                 }
             }
         }
@@ -757,7 +677,7 @@ impl Public {
             {
                 let key = scoped_key(listing.id());
                 if !self.catalog.book_meta.get(&key).is_some_and(|m| m.has_legs) {
-                    self.index_book(origin, &key, stamp.wall_ns);
+                    self.index_book(origin, &key);
                 }
             }
         }
@@ -838,7 +758,6 @@ impl Public {
                 continue;
             }
             // Layer A: Tick-0 declared metadata links with continuous prospective e-process accountability.
-            let series_counter = unit_counter(units, &series);
             let declared = self.declared_books_for(&series, units);
             let mut declared_set = BTreeSet::new();
             for (origin, key) in declared {
@@ -847,9 +766,6 @@ impl Public {
                     continue;
                 };
                 if t.cut >= cut || t.wall_ns > stamp.wall_ns || t.value <= 0.0 {
-                    continue;
-                }
-                if !self.quote_compatible(&series, series_counter.as_deref(), &key, t.value, spot) {
                     continue;
                 }
                 let basis = self.basis.entry((series.clone(), origin, key)).or_default();
@@ -872,19 +788,13 @@ impl Public {
                 basis.price = ratio;
                 basis.cut = t.cut;
             }
-            // Layer B: Open-universe anytime-valid Ville e-process discovery strictly over
-            // active opaque books lacking a declared base (CDE futures, OKX, Kraken, etc.).
-            // Nominating move `t_0` contributes zero wealth to `eproc` (zero selection bias).
+            // A nominating return contributes zero wealth. All later
+            // publications score an existing hypothesis, even on quiet books.
             let prev_disc = self.last_discovery.get(&series).copied();
-            if prev_disc.is_none_or(|(ms, _)| ms < at_ms) && !self.catalog.opaque_books.is_empty() {
-                self.last_discovery.insert(series.clone(), (at_ms, spot));
-                let cutoff_ns = stamp.wall_ns.checked_sub(RECENT_BOOK_WINDOW_NS);
-                if let Some(min_wall) = cutoff_ns {
-                    self.recent_opaque.retain(|_, &mut w| w >= min_wall);
-                }
-                let r_series = prev_disc
-                    .filter(|&(_, ps)| ps > 0.0)
-                    .map(|(_, ps)| (spot / ps).ln());
+            if prev_disc.is_none_or(|(ms, ..)| ms < at_ms) {
+                self.last_discovery
+                    .insert(series.clone(), (at_ms, spot, self.generation));
+                let r_series = prev_disc.map(|(_, ps, _)| (spot / ps).ln());
                 let mut candidates = BTreeSet::<(String, Key)>::new();
                 // Always advance existing non-refuted hypotheses for this series.
                 let start = (series.clone(), String::new(), (Vec::new(), Vec::new()));
@@ -897,8 +807,8 @@ impl Public {
                         candidates.insert((origin.clone(), key.clone()));
                     }
                 }
-                // Consider actively ticking opaque books for fresh nomination.
-                for pair in self.recent_opaque.keys() {
+                let first_change = prev_disc.map_or(0, |(_, _, last)| last + 1);
+                for (_, pair) in self.updates.range(first_change..) {
                     if !declared_set.contains(pair) {
                         candidates.insert(pair.clone());
                     }
@@ -927,10 +837,10 @@ impl Public {
                         }
                     } else {
                         let previous = self.opaque_last.insert(coh_key.clone(), (at_ms, t.value));
-                        let (Some(r), Some((ms, pb))) = (r_series, previous) else {
+                        let (Some(r), Some((_, pb))) = (r_series, previous) else {
                             continue;
                         };
-                        if prev_disc.is_none_or(|(last, _)| last != ms) || pb <= 0.0 {
+                        if pb <= 0.0 {
                             continue;
                         }
                         let error = (t.value / pb).ln() - r;
@@ -970,6 +880,7 @@ impl Public {
             public: self,
             units,
             surfaces: surface::Surfaces::read(view),
+            leads: std::cell::RefCell::default(),
         }
     }
 }
@@ -979,6 +890,14 @@ pub(super) struct Market<'a> {
     public: &'a Public,
     units: &'a BTreeMap<Series, UnitSpec>,
     surfaces: surface::Surfaces,
+    leads: std::cell::RefCell<BTreeMap<(Series, i64, u64), Lead>>,
+}
+
+#[derive(Default)]
+struct Lead {
+    mean: Option<(f64, f64)>,
+    engines: BTreeSet<String>,
+    guards: Vec<QuoteGuard>,
 }
 
 #[derive(Default)]
@@ -1121,18 +1040,29 @@ impl Market<'_> {
                 );
             }
         }
-        let series_counter = unit_counter(self.units, series);
-        // Collect all active Layer A (declared, non-refuted) + Layer B (Ville-promoted) predictors
-        // and combine them with inverse-variance (signal-to-noise) weighting so tight liquid
-        // books dominate without wide/stale books widening the band or churning guards.
-        struct LeadSignal {
-            prec: f64,
-            lo_delta: f64,
-            hi_delta: f64,
-            guard: QuoteGuard,
-            engine: String,
+        let key = (series.clone(), law.reference_ms, law.reference.to_bits());
+        let mut leads = self.leads.borrow_mut();
+        let lead = leads.entry(key).or_insert_with(|| self.lead(series, law));
+        out.engines.extend(lead.engines.iter().cloned());
+        out.guards.extend(lead.guards.iter().cloned());
+        if !out.engines.is_empty() {
+            let mean = lead.mean.unwrap_or((law.reference, law.reference));
+            let Ok(model) = Lognormal::new(mean, variance) else {
+                return Price::default();
+            };
+            out.model = Some(model);
         }
-        let mut signals: Vec<LeadSignal> = Vec::new();
+        out
+    }
+
+    // The immutable market cut, series and anchor determine all lead
+    // weights. Every strike and time horizon shares this book walk.
+    fn lead(&self, series: &Series, law: &Law) -> Lead {
+        let series_counter = unit_counter(self.units, series);
+        let mut out = Lead::default();
+        let mut lower = 0.0;
+        let mut upper = 0.0;
+        let mut weight = 0.0;
         let mut seen = BTreeSet::new();
         let mut collect_basis = |origin: &str, key: &Key, b: &Basis, label: &str| {
             if b.eproc.refuted || !seen.insert((origin.to_owned(), key.clone())) {
@@ -1165,13 +1095,12 @@ impl Market<'_> {
                 return;
             }
             let w = persistence / (persistence + risk);
-            signals.push(LeadSignal {
-                prec: 1.0 / var,
-                lo_delta: w * (t.bid / b.price * (-noise).exp() - law.reference),
-                hi_delta: w * (t.ask / b.price * noise.exp() - law.reference),
-                guard: t.guard,
-                engine: format!("{origin} {label}"),
-            });
+            let precision = 1.0 / var;
+            lower += precision * (w * (t.bid / b.price * (-noise).exp() - law.reference));
+            upper += precision * (w * (t.ask / b.price * noise.exp() - law.reference));
+            weight += precision;
+            out.guards.push(t.guard);
+            out.engines.insert(format!("{origin} {label}"));
         };
         let start = (series.clone(), String::new(), (Vec::new(), Vec::new()));
         for ((_, origin, key), b) in self
@@ -1193,36 +1122,11 @@ impl Market<'_> {
                 collect_basis(origin, key, &b, "empirical lead");
             }
         }
-        let best_prec = signals.iter().fold(0.0_f64, |acc, s| acc.max(s.prec));
-        let mut lower = 0.0;
-        let mut upper = 0.0;
-        let mut weight = 0.0;
-        if best_prec > 0.0 {
-            let floor_prec = best_prec * MIN_LEAD_RELATIVE_PRECISION;
-            for sig in signals {
-                if sig.prec < floor_prec {
-                    continue;
-                }
-                lower += sig.prec * sig.lo_delta;
-                upper += sig.prec * sig.hi_delta;
-                weight += sig.prec;
-                out.guards.push(sig.guard);
-                out.engines.insert(sig.engine);
-            }
-        }
-        if !out.engines.is_empty() {
-            let mean = if weight > 0.0 {
-                (
-                    law.reference + lower / weight,
-                    law.reference + upper / weight,
-                )
-            } else {
-                (law.reference, law.reference)
-            };
-            let Ok(model) = Lognormal::new(mean, variance) else {
-                return Price::default();
-            };
-            out.model = Some(model);
+        if weight > 0.0 {
+            out.mean = Some((
+                law.reference + lower / weight,
+                law.reference + upper / weight,
+            ));
         }
         out
     }

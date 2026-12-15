@@ -75,7 +75,7 @@ impl Head {
                         ..
                     } => {
                         anchors.book(origin, listing, *top, *made);
-                        self.public.index_book(origin, &view::scoped_key(listing.id()), made.wall_ns);
+                        self.public.index_book(origin, &view::scoped_key(listing.id()));
                     }
                     Observed::Series(tick) => batch.push(self.consume(tick.clone(), &anchors)),
                     Observed::Discontinuity { .. } => {

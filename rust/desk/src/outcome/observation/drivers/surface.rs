@@ -32,8 +32,8 @@ impl Reading {
                     party: tick.party.clone(),
                     quantity: tick.quantity.clone(),
                 },
-                low: Some(tick.value.clone()),
-                high: Some(tick.value.clone()),
+                low: Some(value.clone()),
+                high: Some(value),
             },
         })
     }

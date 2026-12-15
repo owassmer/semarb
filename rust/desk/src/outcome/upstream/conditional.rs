@@ -1,4 +1,4 @@
-//! Price one stream publication over its entire native guard interval.
+//! Price one stream publication over its entire normalized guard interval.
 //! The pre-armed model uses the fixing alone. It never inherits a spot or
 //! option observation that could move independently before exercise.
 use super::{marginal, Group, Joint, Law};
@@ -6,7 +6,7 @@ use crate::outcome::{
     credal::CredalSet,
     observation::{ConditionalLaw, Fixings, Refusal, Series},
 };
-use exact::num::{PosQ, Sign, Q};
+use exact::num::Q;
 use std::collections::{BTreeMap, BTreeSet};
 use view::{Key, QuoteGuard, Stamp};
 
@@ -34,7 +34,6 @@ impl Joint {
     pub(in crate::outcome) fn conditional(
         &self,
         fixings: &Fixings,
-        scales: &BTreeMap<Series, PosQ>,
         issued: Stamp,
         uncertainty: Option<u64>,
         mut refuse: impl FnMut(&str),
@@ -77,23 +76,18 @@ impl Joint {
             }
         }
         let mut result = Vec::new();
-        for (series, stream) in streams {
+        for stream in streams.into_values() {
             let Some(next) = stream.next else { continue };
             let Some(valid_until_ns) = deadline(next, issued, bound) else {
                 refuse("conditional fixing overlaps the next sample");
                 continue;
             };
-            let Some(scale) = scales.get(series) else {
-                refuse("conditional fixing lacks a publication unit");
-                continue;
-            };
             for guard in &stream.guards {
-                let native = |price: &Q| price.scaled(Sign::Pos, scale);
-                let low = guard.low.as_ref().map(native);
-                let high = guard.high.as_ref().map(native);
+                let low = guard.low.as_ref();
+                let high = guard.high.as_ref();
                 let mut laws = Vec::new();
                 for group in &stream.groups {
-                    if let Err(why) = group.reprice(low.as_ref(), high.as_ref(), &mut laws) {
+                    if let Err(why) = group.reprice(low, high, &mut laws) {
                         refuse(why);
                     }
                 }
