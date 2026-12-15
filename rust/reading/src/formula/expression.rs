@@ -18,7 +18,7 @@ pub enum Statement {
 }
 /// Rules may refer to declared variables more than once. Each occurrence
 /// reads the same binding. Reject free ports even in inactive branches.
-struct Environment<'a>(&'a Bindings);
+pub(super) struct Environment<'a>(pub(super) &'a Bindings);
 impl Inputs<String> for Environment<'_> {
     fn value(&self, key: &String) -> Q {
         self.0[key].clone()

@@ -2,9 +2,9 @@
 //! release certificate. A cash award of zero, inaction and delivery of a
 //! security occupy different cells. Do not sum competing interpretations.
 use super::{
-    expression::{le, truth},
+    expression::{le, truth, Environment},
     separate::witness,
-    Bindings, Statement, ValueExpr,
+    Bindings, ValueExpr,
 };
 use crate::{calendar::Day, source_text::PassageText};
 use exact::{amount::ScalarExpr as E, num::Q};
@@ -261,10 +261,8 @@ fn boolean(e: &ValueExpr) -> bool {
         | E::Round { .. } => false,
     }
 }
-fn enabled(guard: &ValueExpr, facts: &Bindings) -> Result<bool, String> {
-    let value = Statement::Predicate(guard.clone())
-        .evaluate(facts)?
-        .ok_or("missing guard")?;
+fn enabled(guard: &ValueExpr, env: &Environment<'_>) -> Result<bool, String> {
+    let value = guard.eval(env);
     if value != Q::one() && !value.is_zero() {
         return Err("non-boolean activation".into());
     }
@@ -322,13 +320,14 @@ impl Graph {
                 return Err(format!("unbound {port}"));
             }
         }
+        // Every port, including those in inactive branches, was checked above.
+        // Evaluate the borrowed expressions in that same environment.
+        let env = Environment(facts);
         let mut paid = Awards::new();
         let mut active = BTreeSet::new();
         for f in &self.flows {
-            if enabled(&f.when, facts)? {
-                let amount = Statement::Value(f.amount.clone())
-                    .evaluate(facts)?
-                    .ok_or("missing amount")?;
+            if enabled(&f.when, &env)? {
+                let amount = f.amount.eval(&env);
                 if paid
                     .insert(f.key.clone(), amount.clone())
                     .is_some_and(|old| old != amount)
@@ -339,7 +338,7 @@ impl Graph {
             }
         }
         for r in &self.requirements {
-            if active.contains(&r.obligation) != enabled(&r.when, facts)? {
+            if active.contains(&r.obligation) != enabled(&r.when, &env)? {
                 return Err(format!("activation mismatch: {}", r.obligation));
             }
         }

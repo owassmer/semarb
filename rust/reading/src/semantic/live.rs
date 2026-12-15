@@ -2010,7 +2010,9 @@ impl SystemOne {
                     }
                 }
                 let before = c.trials.len();
-                c.trials.retain(|(_, k), _| k != claim);
+                if let Some((record, _, _)) = previous.determined {
+                    c.trials.remove(&(Record(record), claim.clone()));
+                }
                 if c.members.is_empty() {
                     let gone: Vec<Program> = c.programs().to_vec();
                     self.constructions.remove(&previous.construction);
@@ -2246,12 +2248,12 @@ impl SystemOne {
             Ok(t) => t,
             Err(why) => {
                 self.untried.insert(claim.clone(), why);
-                if previous.is_some() {
+                if let Some((record, _, _)) = previous {
                     if let Some(l) = self.listings.get_mut(&claim) {
                         l.determined = None;
                     }
                     if let Some(c) = self.constructions.get_mut(&construction) {
-                        c.trials.retain(|(_, k), _| *k != claim);
+                        c.trials.remove(&(Record(record), claim.clone()));
                     }
                     rebuild.insert(construction);
                 }
@@ -2319,7 +2321,9 @@ impl SystemOne {
             .constructions
             .get_mut(&construction)
             .ok_or("a listing's construction not held")?;
-        c.trials.retain(|(_, k), _| *k != claim);
+        if let Some((record, _, _)) = &previous {
+            c.trials.remove(&(Record(record.clone()), claim.clone()));
+        }
         c.trials
             .insert((Record(fix.record.clone()), claim.clone()), new_trial.clone());
         let mut narrowed: Option<(Vec<Program>, Vec<bool>)> = None;
