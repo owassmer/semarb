@@ -3,6 +3,8 @@
 //! epoch, source, clock and dependency order come from the replayed market.
 use super::{reaction, validity_ns, Made};
 use desk::hot_path::market::{Bindings, Dependency, Input, Publication};
+use desk::outcome::menu::{book_liveness_map, book_observed_ns};
+use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use view::{Act, DecisionRef, GuardSource, Market, OrderRequest};
@@ -35,7 +37,7 @@ impl Address {
         let (receipt, stamp, input) = match source {
             GuardSource::Book { origin, listing } => {
                 let book = market.book(origin, listing).ok_or("missing cited depth")?;
-                if Some(book.stream_id) != self.stream {
+                if (book.stream_id != 0).then_some(book.stream_id) != self.stream {
                     return Err("cited book has a different stream".into());
                 }
                 (book.cut, book.updated_at, Input::Book { epoch: book.epoch })
@@ -77,6 +79,7 @@ fn entries(made: &Made) -> impl Iterator<Item = &OrderRequest> {
 
 fn dependencies(
     made: &Made,
+    liveness: &BTreeMap<(String, u64), u64>,
     mut lookup: impl FnMut(&GuardSource, &DecisionRef, u64) -> Result<Dependency, String>,
 ) -> Result<Vec<Dependency>, String> {
     let mut inputs: Vec<Dependency> = Vec::new();
@@ -115,7 +118,35 @@ fn dependencies(
             })?;
         }
     }
+    // Combine the base windows before translating from the stream clock to
+    // the raw publication clock. A shared depth/guard must use the tighter one.
+    for input in &mut inputs {
+        bind_freshness(input, liveness, observed)?;
+    }
     Ok(inputs)
+}
+
+fn bind_freshness(
+    input: &mut Dependency,
+    liveness: &BTreeMap<(String, u64), u64>,
+    cut_ns: Option<u64>,
+) -> Result<(), String> {
+    let GuardSource::Book { origin, .. } = &input.source else {
+        return Ok(());
+    };
+    let Some(stream) = input.publication.stream_id else {
+        return Ok(());
+    };
+    let raw = input.publication.stamp.monotonic_ns;
+    let observed = book_observed_ns(liveness, origin, stream, raw);
+    if cut_ns.is_some_and(|cut| observed > cut) {
+        return Err("book continuity observed after valuation".into());
+    }
+    // Keep the original stamp for the cell identity check at exercise.
+    // The request's absolute grant still caps every later publication.
+    let deadline = observed.checked_add(input.max_age_ns).ok_or("book deadline overflow")?;
+    input.max_age_ns = deadline.checked_sub(raw).ok_or("book clock regressed")?;
+    Ok(())
 }
 
 fn commit(made: &mut Made, inputs: &[Dependency], grants: &[Value]) -> Result<(), String> {
@@ -148,7 +179,7 @@ pub(super) fn prepare(
     if orders.is_empty() {
         return Ok(());
     }
-    let inputs = dependencies(made, |source, decision, age| {
+    let inputs = dependencies(made, &snapshot.liveness, |source, decision, age| {
         snapshot
             .priced(source, decision.cut, decision.menu, age)
             .map_err(str::to_owned)
@@ -165,7 +196,7 @@ pub(super) fn replay(made: &mut Made, market: &Market, cells: &Value) -> Result<
     let addresses: Vec<Address> =
         serde_json::from_value(cells.clone()).map_err(|e| e.to_string())?;
     let mut addresses = addresses.iter();
-    let inputs = dependencies(made, |source, decision, age| {
+    let inputs = dependencies(made, &book_liveness_map(market), |source, decision, age| {
         addresses
             .next()
             .ok_or("missing market citation")?

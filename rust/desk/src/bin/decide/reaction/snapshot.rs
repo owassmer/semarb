@@ -3,7 +3,7 @@
 //! exercise of a grant, never the publications used to price it.
 use desk::{
     hot_path::market::{Dependency, Input, Publication},
-    outcome::{menu::Scoped, observation::Fixings},
+    outcome::{menu::{book_liveness_map, Scoped}, observation::Fixings},
 };
 use exact::name::{Agreement, Party, Quantity, Scoped as Name};
 use intake::markets::Markets;
@@ -45,6 +45,7 @@ pub(crate) struct Snapshot {
     pub(super) chain: Option<[u8; 32]>,
     pub(super) feed: PathBuf,
     pub(super) prepare: Sender<super::Registration>,
+    pub(crate) liveness: BTreeMap<(String, u64), u64>,
     prices: BTreeMap<Source, Result<Priced, &'static str>>,
 }
 
@@ -58,6 +59,7 @@ impl Snapshot {
                 .map_err(|e| e.to_string())?
                 .run(),
             prices: BTreeMap::new(),
+            liveness: BTreeMap::new(),
         })
     }
 
@@ -75,6 +77,7 @@ impl Snapshot {
         if self.run != source.run() {
             return Err("valuation and reaction use different writers".into());
         }
+        self.liveness = book_liveness_map(market);
         let mut capture = |guard: &GuardSource| {
             self.prices
                 .entry(Source::of(guard))
