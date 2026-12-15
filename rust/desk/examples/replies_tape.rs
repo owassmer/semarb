@@ -1,5 +1,5 @@
-//! Write a tape from a venue's recorded replies: the venue's declarations as a recorder writes
-//! them at the head of a run, then, where a recorded tape is named, every frame that tape holds
+//! Write a tape from a venue's recorded replies: the declarations of every origin the tape carries
+//! (the replies' venue and each relayed channel's) as a recorder writes them at the head of a run, then, where a recorded tape is named, every frame that tape holds
 //! on the channels named (the series a venue relays, as recorded), then each reply
 //! file of a directory as one frame on its channel, in file-name order. For replaying a venue's
 //! own served history (its settled-market pages) through the desk's fold and Z*'s training step,
@@ -11,7 +11,7 @@
 //! frame that refers to a body in the recorded tape's blob store (a governing document) is
 //! copied as the reference it is: fold the written tape with that store.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use tape::clock::Stamp;
@@ -33,7 +33,16 @@ fn main() -> Result<(), String> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("rows/sources");
-    let bundle = intake::provenance::load_scoped_bundle(&dir, |o| o == origin)
+    // The declarations of every origin the tape carries: the replies' own, and each relayed
+    // channel's (`<origin>:<channel>`), so every frame written is one its fold can read.
+    let mut origins = BTreeSet::from([origin.clone()]);
+    for named in &relayed {
+        let (from, _) = named
+            .split_once(':')
+            .ok_or_else(|| format!("{named}: a relayed channel is named <origin>:<channel>"))?;
+        origins.insert(from.to_owned());
+    }
+    let bundle = intake::provenance::load_scoped_bundle(&dir, |o| origins.contains(o))
         .map_err(|e| format!("the declarations: {e}"))?;
     // classified(wire_fact): the frame kind a recorder writes an HTTP reply's body under
     const REPLY: u16 = 200;

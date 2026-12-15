@@ -24,6 +24,8 @@ pub mod determination;
 pub mod egraph;
 pub mod execution;
 pub mod family;
+#[cfg(feature = "encoder")]
+pub mod fitting;
 pub mod graph;
 pub mod index;
 pub mod intervention;

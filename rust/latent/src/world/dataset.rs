@@ -44,7 +44,7 @@ use std::{
 };
 use view::Stamp;
 
-const MAGIC: &[u8] = b"semarb examples 3\n";
+const MAGIC: &[u8] = b"semarb examples 4\n";
 const COMPLETE: &str = "complete";
 const SEALED: &str = "examples";
 const OPEN: &str = "partial";
@@ -329,6 +329,7 @@ fn put_lesson(out: &mut Vec<u8>, x: &Lesson) -> Result<(), String> {
         put_bytes(out, layer.as_bytes())?;
         put_bytes(out, body.as_bytes())?;
     }
+    put_bytes(out, x.construction.as_bytes())?;
     Ok(())
 }
 fn put_award(out: &mut Vec<u8>, x: &Award) -> Result<(), String> {
@@ -541,6 +542,7 @@ impl<'a> Cursor<'a> {
                 return Err("a lesson with one layer twice".into());
             }
         }
+        let construction = self.string()?;
         Ok(Lesson {
             evidence,
             record,
@@ -551,6 +553,7 @@ impl<'a> Cursor<'a> {
                 compatible,
             },
             bodies,
+            construction,
         })
     }
     fn award(&mut self) -> Result<Award, String> {
@@ -618,10 +621,29 @@ fn put_origin(out: &mut Vec<u8>, origin: &Origin, segment: u64) -> Result<(), St
     put_u64(out, segment);
     Ok(())
 }
-fn take_origin(c: &mut Cursor<'_>) -> Result<(Origin, u64), String> {
-    if c.take(MAGIC.len())? != MAGIC {
-        return Err("not a segment of examples".into());
+/// The format a segment or a set's statement is written in, from its first line (`semarb examples
+/// N`): one of another format is refused by its number, not misread.
+fn take_format(c: &mut Cursor<'_>, what: &str) -> Result<(), String> {
+    let head = c.take(MAGIC.len())?;
+    if head == MAGIC {
+        return Ok(());
     }
+    let format_of = |bytes: &[u8]| match std::str::from_utf8(bytes) {
+        Ok(line) => line
+            .split_once('\n')
+            .and_then(|(first, _)| first.rsplit_once(' '))
+            .map(|(name, n)| (name.to_owned(), n.to_owned())),
+        Err(_) => None,
+    };
+    match (format_of(head), format_of(MAGIC)) {
+        (Some((name, theirs)), Some((ours_name, ours))) if name == ours_name => Err(format!(
+            "{what} of format {theirs}, and this build reads format {ours}"
+        )),
+        _ => Err(format!("not {what}")),
+    }
+}
+fn take_origin(c: &mut Cursor<'_>) -> Result<(Origin, u64), String> {
+    take_format(c, "a segment of examples")?;
     for width in [F, TOUCH, NUMBER, CODE] {
         if c.usize()? != width {
             return Err("a segment written at other widths than this build's".into());
@@ -1240,9 +1262,7 @@ impl Reader {
                 return Err("a statement that is not what its seal says".into());
             }
             let mut c = Cursor { bytes: body };
-            if c.take(MAGIC.len())? != MAGIC {
-                return Err("not a statement of a set of examples".into());
-            }
+            take_format(&mut c, "a statement of a set of examples")?;
             let rows = c.u64()?;
             let through = c.u64()?;
             let segments = c.list(|c| {
@@ -1490,6 +1510,7 @@ mod tests {
                 compatible: vec![true, false],
             },
             bodies: BTreeMap::from([("rules".to_owned(), "Pays above the floor.".to_owned())]),
+            construction: "pays above the floor".into(),
         }
     }
     /// One example of every kind of target, over two observations that share a text.
@@ -1903,6 +1924,33 @@ mod tests {
 
     /// One key names one run of tokens: other tokens under a key the segment already holds are
     /// refused, never written over or silently taken as the first.
+    /// A segment of another format is refused by its number, sealed or not: a set written before
+    /// lessons stated their construction is never read as one of this build's.
+    #[test]
+    fn a_segment_of_another_format_is_refused_by_its_number() {
+        let bytes = sealed(&examples());
+        let (body, _) = bytes.split_last_chunk::<32>().expect("a seal");
+        let mut former = body.to_vec();
+        let at = MAGIC.len() - 2;
+        former[at] = b'3';
+        let digest: [u8; 32] = Sha256::digest(&former).into();
+        former.extend_from_slice(&digest);
+        let refused = match open_segment(&former) {
+            Err(why) => why,
+            Ok(_) => panic!("a segment of a former format was read"),
+        };
+        assert_eq!(refused, "a segment of examples of format 3, and this build reads format 4");
+        let mut other = body.to_vec();
+        other[0] = b'X';
+        let digest: [u8; 32] = Sha256::digest(&other).into();
+        other.extend_from_slice(&digest);
+        let refused = match open_segment(&other) {
+            Err(why) => why,
+            Ok(_) => panic!("a segment of no format was read"),
+        };
+        assert_eq!(refused, "not a segment of examples");
+    }
+
     #[test]
     fn a_second_text_under_one_key_is_refused() {
         let mut open = Open::new(&origin(), 0).expect("open");

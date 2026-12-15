@@ -44,6 +44,7 @@ fn folded(reply: &[u8]) -> (view::Folded, SystemOne) {
 fn folded_on(replies: &[(&str, &[u8])]) -> (view::Folded, SystemOne) {
     let mut view = view::Folded::default();
     let mut one = SystemOne::new("system-one test").expect("a version");
+    one.keep_lessons();
     let dir = codec::terms::locate_sources_dir().expect("rows/sources");
     for f in codec::provenance::load_scoped_bundle(&dir, |_| false)
         .expect("the declarations")
@@ -63,6 +64,7 @@ fn folded_on(replies: &[(&str, &[u8])]) -> (view::Folded, SystemOne) {
 fn folded_public(reply: &[u8]) -> (view::Folded, SystemOne) {
     let mut view = view::Folded::default();
     let mut one = SystemOne::new("system-one test").expect("a version");
+    one.keep_lessons();
     let dir = codec::terms::locate_sources_dir().expect("rows/sources");
     for f in codec::provenance::load_scoped_bundle(&dir, |_| false)
         .expect("the declarations")
@@ -829,6 +831,116 @@ fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> R
     // program held every lesson under 7.6e-4.
     let tight = spreads.iter().filter(|s| **s < 1e-3).count();
     assert!(tight * 10 <= spreads.len(), "{tight} of {} lessons held within 0.001 nats at init", spreads.len());
+    Ok(())
+}
+
+/// A frozen reader is the reader: every real KXHIGHNY lesson the fold drew, scored by the heads on
+/// states the reader gave once (each distinct text read once, four texts to a pass), carries the
+/// energies the same heads give it read by the reader itself. A text the frozen reader never read
+/// is refused, never read as another: one byte changed in a page is a miss. And heads trained on
+/// the frozen states alone fit the lessons, with the reader untouched.
+#[cfg(feature = "encoder")]
+#[test]
+fn a_frozen_reader_scores_every_lesson_as_the_reader_does() -> Result<(), String> {
+    use burn::prelude::*;
+    use reading::processor::Processor;
+    use reading::semantic::fitting::{fit, Case, Fit};
+    use reading::semantic::graph::GraphChoice;
+    use reading::semantic::model::{Bodies, Frozen, SemanticGraph, SemanticHeads};
+
+    let checkpoint = std::path::PathBuf::from(
+        std::env::var_os("SEMARB_TEST_READER")
+            .ok_or("SEMARB_TEST_READER names the verified GLiNER2.5 checkpoint directory")?,
+    );
+    let (_, mut one) = folded(REPLY.as_bytes());
+    let lessons = one.take_lessons();
+    assert!(!lessons.is_empty(), "the fold teaches lessons");
+    for lesson in &lessons {
+        assert!(!lesson.construction.is_empty(), "{} names its construction", lesson.choice.id);
+    }
+    let mut bodies = BTreeMap::<String, String>::new();
+    for lesson in &lessons {
+        for (layer, text) in &lesson.bodies {
+            bodies.insert(layer.clone(), text.clone());
+        }
+    }
+    let choices: Vec<GraphChoice> = lessons.iter().map(|l| l.choice.clone()).collect();
+    let device = Device::flex();
+    let processor = Processor::load(&checkpoint).map_err(|e| e.to_string())?;
+    let model = SemanticGraph::load(&checkpoint, device.clone())?;
+    let read = |t: Tensor<1>| -> Result<Vec<f32>, String> {
+        t.try_into_vec_as::<f32>().map_err(|e| format!("{e:?}"))
+    };
+    // classified(measured_machine): four texts to a frozen pass, unlike the whole batch the reader reads
+    let frozen = Frozen::read(
+        &model.reader,
+        &processor,
+        lessons
+            .iter()
+            .map(|l| -> (&dyn Bodies, &GraphChoice) { (&l.bodies, &l.choice) }),
+        4,
+    )?;
+    let distinct: BTreeSet<&str> = bodies.values().map(String::as_str).collect();
+    assert!(frozen.census.texts <= distinct.len() && frozen.census.texts > 0, "{:?}", frozen.census);
+    eprintln!("frozen: {:?}", frozen.census);
+
+    let direct = model.heads.choice_scores(&model.reader, &processor, &bodies, &choices)?;
+    let cached = model.heads.choice_scores(&frozen, &processor, &bodies, &choices)?;
+    assert_eq!(direct.len(), cached.len());
+    let mut worst = 0f32;
+    for ((d, c), choice) in direct.into_iter().zip(cached).zip(&choices) {
+        let (d, c) = (read(d.energies)?, read(c.energies)?);
+        assert_eq!(d.len(), c.len(), "{}", choice.id);
+        for (a, b) in d.iter().zip(&c) {
+            worst = worst.max((a - b).abs());
+        }
+    }
+    eprintln!("largest energy difference, frozen against direct: {worst}");
+    // classified(measured_machine): padded passes of other compositions agree to float rounding
+    assert!(worst <= 1e-3, "frozen energies differ from the reader's by {worst}");
+
+    // Adversarial: the same layer with one byte changed is a text the frozen reader never read.
+    let (layer, text) = bodies.iter().next().ok_or("a layer")?;
+    let mut altered = bodies.clone();
+    altered.insert(layer.clone(), format!("{text}."));
+    let refused = model.heads.choice_scores(&frozen, &processor, &altered, &choices);
+    assert!(refused.is_err(), "a changed text was read from the frozen states");
+
+    // Heads alone, trained on the frozen states, fit the lessons; the reader is not in the fit.
+    let cases: Vec<Case<'_>> = lessons
+        .iter()
+        .map(|l| Case {
+            bodies: &l.bodies,
+            choice: &l.choice,
+        })
+        .collect();
+    let heads = SemanticHeads::new(&device.clone().autodiff());
+    let mut nll = Vec::new();
+    fit(
+        heads,
+        &frozen,
+        &processor,
+        &cases,
+        &cases,
+        // classified(measured_machine): two passes of eight lessons at the heads' own rate
+        Fit {
+            epochs: 2,
+            batch: 8,
+            rate: 3e-4,
+            seed: 1,
+        },
+        |e| {
+            let total: f64 = e.train.values().map(|f| f.nll).sum();
+            eprintln!("pass {}: {} steps, train nll {total}", e.epoch, e.steps);
+            nll.push(total);
+            Ok(())
+        },
+    )?;
+    let (first, last) = (nll.first().copied(), nll.last().copied());
+    assert!(
+        matches!((first, last), (Some(a), Some(b)) if b < a),
+        "the heads did not fit the frozen states: {nll:?}"
+    );
     Ok(())
 }
 

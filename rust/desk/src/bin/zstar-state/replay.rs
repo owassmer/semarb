@@ -1413,12 +1413,14 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         history.audit_recall();
     }
     let one = if options.system_one {
-        // Its factors become joint labels as they change, from the first transition on.
+        // Its factors become joint labels as they change, and its lessons rows, from the first
+        // transition on.
         let mut one = SystemOne::new("system one fold")?.with_bodies(Arc::clone(&bodies));
         if let Some(p) = &one_prior {
             one = one.with_prior(Arc::clone(p));
         }
         one.track_changes();
+        one.keep_lessons();
         Some(one)
     } else {
         None

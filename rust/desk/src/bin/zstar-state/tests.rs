@@ -1209,6 +1209,7 @@ fn settlement_lessons_train_the_reader_in_the_one_step() -> Result<(), Box<dyn s
     let mut tape = TapeReader::open(&root.join("tape"))?;
     let mut fold = Intake::with_blob_store(tape.blob_store());
     let mut one = SystemOne::new("zstar-state test")?;
+    one.keep_lessons();
     while let Some(env) = tape.read_next()? {
         let out = fold.take(&env);
         one.apply_transition(fold.view(), out.transition.events())?;

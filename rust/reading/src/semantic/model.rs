@@ -407,20 +407,339 @@ impl Bodies for BTreeMap<String, String> {
 /// Encoded spans, by layer and bytes.
 type SpanCache = BTreeMap<(String, usize, usize), Tensor<2>>;
 
+/// Where a choice's reader states come from: the reader itself, on its graph, or the states a
+/// frozen reader gave once ([`Frozen`]). The heads read them alike, so a choice is scored by one
+/// computation whichever it is.
+pub trait States {
+    /// The token states of each byte span of each text, `[tokens, HIDDEN]` per span, in order: a
+    /// span's tokens are those its bytes overlap, read in the context of its whole text.
+    fn span_states(
+        &self,
+        processor: &Processor,
+        texts: &[(&str, Vec<Range<usize>>)],
+    ) -> Result<Vec<Vec<Tensor<2>>>, String>;
+    /// Each descriptor's token states, `[tokens, HIDDEN]`, in order.
+    fn descriptor_states(
+        &self,
+        processor: &Processor,
+        texts: &[&str],
+    ) -> Result<Vec<Tensor<2>>, String>;
+}
+
+impl States for Reader {
+    fn span_states(
+        &self,
+        processor: &Processor,
+        texts: &[(&str, Vec<Range<usize>>)],
+    ) -> Result<Vec<Vec<Tensor<2>>>, String> {
+        let mut tokens = Vec::with_capacity(texts.len());
+        let mut tokenized = Vec::with_capacity(texts.len());
+        for (text, _) in texts {
+            let (ids, offsets): (Vec<u32>, Vec<Range<usize>>) =
+                processor.aligned(text)?.into_iter().unzip();
+            tokens.push(ids);
+            tokenized.push(TokenizedBody { offsets });
+        }
+        let slices: Vec<&[u32]> = tokens.iter().map(Vec::as_slice).collect();
+        let encoded = self.states_batch(&slices)?;
+        if encoded.len() != texts.len() {
+            return Err("the reader stated another number of texts than it was given".into());
+        }
+        let mut out = Vec::with_capacity(texts.len());
+        for (((_, spans), tok), states) in texts.iter().zip(&tokenized).zip(encoded) {
+            let mut rows = Vec::with_capacity(spans.len());
+            for bytes in spans {
+                let range = tok.token_range(bytes)?;
+                rows.push(states.clone().narrow(0, range.start, range.len()));
+            }
+            out.push(rows);
+        }
+        Ok(out)
+    }
+
+    fn descriptor_states(
+        &self,
+        processor: &Processor,
+        texts: &[&str],
+    ) -> Result<Vec<Tensor<2>>, String> {
+        let ids = texts
+            .iter()
+            .map(|text| processor.raw_ids(text))
+            .collect::<Result<Vec<_>, _>>()?;
+        let slices: Vec<&[u32]> = ids.iter().map(Vec::as_slice).collect();
+        let states = self.states_batch(&slices)?;
+        if states.len() != texts.len() {
+            return Err("the reader stated another number of descriptors than it was given".into());
+        }
+        Ok(states)
+    }
+}
+
+/// The SHA-256 of a text: what a frozen reader's states of it are kept by, so two layers with
+/// one text are one read and two texts are never confused.
+fn content(text: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).into()
+}
+
+/// Every span `alternatives` cite, their sources' and their targets', by the layer it is read in.
+fn cited_spans<'a>(
+    alternatives: impl IntoIterator<Item = &'a Vec<TypedEdge>>,
+) -> BTreeMap<&'a str, BTreeSet<(usize, usize)>> {
+    let mut spans_by_layer = BTreeMap::<&str, BTreeSet<(usize, usize)>>::new();
+    for alt in alternatives {
+        for edge in alt {
+            spans_by_layer
+                .entry(edge.source_layer.as_str())
+                .or_default()
+                .insert((edge.source_bytes.start, edge.source_bytes.end));
+            let mut spans = Vec::new();
+            edge.target.spans(&mut spans);
+            for (layer, bytes) in spans {
+                spans_by_layer
+                    .entry(layer)
+                    .or_default()
+                    .insert((bytes.start, bytes.end));
+            }
+        }
+    }
+    spans_by_layer
+}
+
+/// Every descriptor `alternatives` name: relations, operators, roles and constants.
+fn descriptor_names<'a>(
+    alternatives: impl IntoIterator<Item = &'a Vec<TypedEdge>>,
+) -> BTreeSet<&'a str> {
+    fn names<'t>(target: &'t BindingTarget, out: &mut BTreeSet<&'t str>) {
+        match target {
+            BindingTarget::Descriptor(text) => {
+                out.insert(text.as_str());
+            }
+            BindingTarget::Composed { head, parts } => {
+                out.insert(head.as_str());
+                for (role, part) in parts {
+                    out.insert(role.as_str());
+                    names(part, out);
+                }
+            }
+            BindingTarget::Span { .. } | BindingTarget::Null => {}
+        }
+    }
+    let mut wanted = BTreeSet::<&str>::new();
+    for alt in alternatives {
+        for edge in alt {
+            wanted.insert(edge.relation.as_str());
+            names(&edge.target, &mut wanted);
+        }
+    }
+    wanted
+}
+
+/// What a frozen reader read: distinct texts and their bytes, the spans kept of them and their
+/// token rows, and the descriptors and theirs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrozenCensus {
+    pub texts: usize,
+    pub text_bytes: usize,
+    pub spans: usize,
+    pub span_rows: usize,
+    pub descriptors: usize,
+    pub descriptor_rows: usize,
+}
+
+/// A frozen reader's states, each read once: every span the choices cite, kept by its text's
+/// content and its bytes, and every descriptor, kept by its text. A lookup returns what the reader
+/// gives that content wherever a choice cites it, so scoring on them is scoring on the reader.
+/// They carry no graph: heads train on them as constants, and no gradient reaches the reader.
+/// Every span's rows lie end to end in one tensor (`rows`) and a lookup is a view of it: the
+/// device's memory pool searches its live allocations on every new one, and tens of thousands of
+/// small frozen states made each step's allocations wait on that search.
+pub struct Frozen {
+    rows: Option<Tensor<2>>,
+    spans: BTreeMap<([u8; 32], usize, usize), (usize, usize)>,
+    descriptors: BTreeMap<String, Tensor<2>>,
+    pub census: FrozenCensus,
+}
+
+impl Frozen {
+    /// Read every span and descriptor `choices` cite in their bodies, each distinct one once, with
+    /// `reader` (pass its `valid()`, so nothing is kept for a backward pass), `chunk` texts to a
+    /// pass. Each kept state is copied out of the pass's whole states, so a pass's memory goes
+    /// with it.
+    pub fn read<'a>(
+        reader: &Reader,
+        processor: &Processor,
+        choices: impl IntoIterator<Item = (&'a dyn Bodies, &'a GraphChoice)>,
+        chunk: usize,
+    ) -> Result<Self, String> {
+        if chunk == 0 {
+            return Err("a frozen read of no texts at a time".into());
+        }
+        let mut by_text = BTreeMap::<[u8; 32], (&'a str, BTreeSet<(usize, usize)>)>::new();
+        let mut names = BTreeSet::<&'a str>::new();
+        for (bodies, choice) in choices {
+            for (layer, spans) in cited_spans(&choice.alternatives) {
+                let text = bodies
+                    .text(layer)
+                    .ok_or_else(|| format!("missing verified body for layer `{layer}`"))?;
+                by_text
+                    .entry(content(text))
+                    .or_insert_with(|| (text, BTreeSet::new()))
+                    .1
+                    .extend(spans);
+            }
+            names.extend(descriptor_names(&choice.alternatives));
+        }
+        let mut census = FrozenCensus::default();
+        let mut spans = BTreeMap::new();
+        let mut host: Vec<f32> = Vec::new();
+        let mut device = None;
+        // Texts of like length read together, so a pass pads little.
+        let mut texts: Vec<Cited<'a>> = by_text
+            .into_iter()
+            .map(|(key, (text, cited))| Cited {
+                key,
+                text,
+                spans: cited.into_iter().map(|(s, e)| s..e).collect(),
+            })
+            .collect();
+        texts.sort_by_key(|c| c.text.len());
+        for pass in texts.chunks(chunk) {
+            let asked: Vec<(&str, Vec<Range<usize>>)> =
+                pass.iter().map(|c| (c.text, c.spans.clone())).collect();
+            let read = reader.span_states(processor, &asked)?;
+            if read.len() != pass.len() {
+                return Err("a frozen read stated another number of texts".into());
+            }
+            for (cited, rows) in pass.iter().zip(read) {
+                if rows.len() != cited.spans.len() {
+                    return Err("a frozen read stated another number of spans".into());
+                }
+                census.texts += 1;
+                census.text_bytes += cited.text.len();
+                for (bytes, row) in cited.spans.iter().zip(rows) {
+                    let [n, width] = row.dims();
+                    if width != HIDDEN {
+                        return Err("a frozen state of another width than the encoder's".into());
+                    }
+                    device.get_or_insert_with(|| row.device().inner());
+                    let values = row
+                        .without_autodiff()
+                        .try_into_vec_as::<f32>()
+                        .map_err(|e| format!("a frozen state's readback: {e:?}"))?;
+                    if values.len() != n * HIDDEN {
+                        return Err("a frozen state's readback of another size".into());
+                    }
+                    host.extend_from_slice(&values);
+                    spans.insert((cited.key, bytes.start, bytes.end), (census.span_rows, n));
+                    census.spans += 1;
+                    census.span_rows += n;
+                }
+            }
+        }
+        let mut descriptors = BTreeMap::new();
+        let names: Vec<&str> = names.into_iter().collect();
+        for pass in names.chunks(chunk) {
+            for text in pass {
+                if text.trim().is_empty() {
+                    return Err("empty descriptor text".into());
+                }
+            }
+            let read = reader.descriptor_states(processor, pass)?;
+            for (text, states) in pass.iter().zip(read) {
+                let kept = compact(states)?;
+                census.descriptors += 1;
+                census.descriptor_rows += kept.dims()[0];
+                descriptors.insert((*text).to_owned(), kept);
+            }
+        }
+        let total = census.span_rows;
+        let rows = device.map(|device| Tensor::from_data(TensorData::new(host, [total, HIDDEN]), &device));
+        Ok(Self {
+            rows,
+            spans,
+            descriptors,
+            census,
+        })
+    }
+}
+
+/// A distinct text a frozen read takes: its content's digest, the text, and the spans cited in it.
+struct Cited<'a> {
+    key: [u8; 32],
+    text: &'a str,
+    spans: Vec<Range<usize>>,
+}
+
+/// A state copied into storage of its own, off any graph: a slice of a pass's states otherwise
+/// keeps the whole pass's buffer alive.
+fn compact(states: Tensor<2>) -> Result<Tensor<2>, String> {
+    let device = states.device();
+    let data = states
+        .without_autodiff()
+        .try_into_data()
+        .map_err(|e| format!("a frozen state's readback: {e:?}"))?;
+    Ok(Tensor::from_data(data, &device.inner()))
+}
+
+impl States for Frozen {
+    fn span_states(
+        &self,
+        _processor: &Processor,
+        texts: &[(&str, Vec<Range<usize>>)],
+    ) -> Result<Vec<Vec<Tensor<2>>>, String> {
+        texts
+            .iter()
+            .map(|(text, cited)| {
+                let key = content(text);
+                cited
+                    .iter()
+                    .map(|bytes| {
+                        let (first, n) = self
+                            .spans
+                            .get(&(key, bytes.start, bytes.end))
+                            .ok_or("a span the frozen reader never read")?;
+                        let rows = self.rows.as_ref().ok_or("a frozen reader that read no span")?;
+                        Ok(rows.clone().narrow(0, *first, *n))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn descriptor_states(
+        &self,
+        _processor: &Processor,
+        texts: &[&str],
+    ) -> Result<Vec<Tensor<2>>, String> {
+        texts
+            .iter()
+            .map(|text| {
+                self.descriptors
+                    .get(*text)
+                    .cloned()
+                    .ok_or_else(|| format!("a descriptor the frozen reader never read: `{text}`"))
+            })
+            .collect()
+    }
+}
+
 impl SemanticHeads {
     /// Encode any open-vocabulary natural or scoped descriptor string into `[1, HIDDEN]`, read by
     /// `reader`.
     pub fn encode_descriptor(
         &self,
-        reader: &Reader,
+        reader: &dyn States,
         processor: &Processor,
         text: &str,
     ) -> Result<Tensor<2>, String> {
         if text.trim().is_empty() {
             return Err("empty descriptor text".into());
         }
-        let ids = processor.raw_ids(text)?;
-        let states = reader.states(&ids)?;
+        let states = reader
+            .descriptor_states(processor, &[text])?
+            .pop()
+            .ok_or("no states for a descriptor")?;
         let weights = softmax(self.desc_attn.forward(states.clone()), 0);
         let pooled = weights.transpose().matmul(states);
         Ok(self.desc_norm.forward(pooled))
@@ -428,7 +747,7 @@ impl SemanticHeads {
 
     fn cached_descriptor(
         &self,
-        reader: &Reader,
+        reader: &dyn States,
         cache: &mut BTreeMap<String, Tensor<2>>,
         processor: &Processor,
         text: &str,
@@ -447,7 +766,7 @@ impl SemanticHeads {
     /// target, so a subtree shared by many alternatives is composed once.
     fn target_vector(
         &self,
-        reader: &Reader,
+        reader: &dyn States,
         target: &BindingTarget,
         spans: &SpanCache,
         descriptors: &mut BTreeMap<String, Tensor<2>>,
@@ -486,47 +805,26 @@ impl SemanticHeads {
     /// into `cache`, all in one batched pass of `reader`, so scoring encodes none one at a time.
     fn prime_descriptors<'a>(
         &self,
-        reader: &Reader,
+        reader: &dyn States,
         processor: &Processor,
         alternatives: impl IntoIterator<Item = &'a Vec<TypedEdge>>,
         cache: &mut BTreeMap<String, Tensor<2>>,
     ) -> Result<(), String> {
-        fn names<'t>(target: &'t BindingTarget, out: &mut BTreeSet<&'t str>) {
-            match target {
-                BindingTarget::Descriptor(text) => {
-                    out.insert(text.as_str());
-                }
-                BindingTarget::Composed { head, parts } => {
-                    out.insert(head.as_str());
-                    for (role, part) in parts {
-                        out.insert(role.as_str());
-                        names(part, out);
-                    }
-                }
-                BindingTarget::Span { .. } | BindingTarget::Null => {}
-            }
-        }
-        let mut wanted = BTreeSet::<&str>::new();
-        for alt in alternatives {
-            for edge in alt {
-                wanted.insert(edge.relation.as_str());
-                names(&edge.target, &mut wanted);
-            }
-        }
         let mut texts = Vec::new();
-        let mut ids = Vec::new();
-        for text in wanted {
+        for text in descriptor_names(alternatives) {
             if cache.contains_key(text) {
                 continue;
             }
             if text.trim().is_empty() {
                 return Err("empty descriptor text".into());
             }
-            ids.push(processor.raw_ids(text)?);
             texts.push(text);
         }
-        let slices: Vec<&[u32]> = ids.iter().map(Vec::as_slice).collect();
-        for (text, states) in texts.into_iter().zip(reader.states_batch(&slices)?) {
+        let read = reader.descriptor_states(processor, &texts)?;
+        if read.len() != texts.len() {
+            return Err("another number of descriptor states than descriptors".into());
+        }
+        for (text, states) in texts.into_iter().zip(read) {
             let weights = softmax(self.desc_attn.forward(states.clone()), 0);
             let pooled = weights.transpose().matmul(states);
             cache.insert(text.to_owned(), self.desc_norm.forward(pooled));
@@ -538,46 +836,31 @@ impl SemanticHeads {
     /// the distinct layers in one batched pass of `reader`.
     fn span_vectors<'a>(
         &self,
-        reader: &Reader,
+        reader: &dyn States,
         processor: &Processor,
         bodies: &dyn Bodies,
         alternatives: impl IntoIterator<Item = &'a Vec<TypedEdge>>,
     ) -> Result<SpanCache, String> {
-        let mut spans_by_layer = BTreeMap::<&str, BTreeSet<(usize, usize)>>::new();
-        for alt in alternatives {
-            for edge in alt {
-                spans_by_layer
-                    .entry(edge.source_layer.as_str())
-                    .or_default()
-                    .insert((edge.source_bytes.start, edge.source_bytes.end));
-                let mut spans = Vec::new();
-                edge.target.spans(&mut spans);
-                for (layer, bytes) in spans {
-                    spans_by_layer
-                        .entry(layer)
-                        .or_default()
-                        .insert((bytes.start, bytes.end));
-                }
-            }
-        }
-        let mut cache = SpanCache::new();
-        let mut tokens = Vec::with_capacity(spans_by_layer.len());
-        let mut tokenized = Vec::with_capacity(spans_by_layer.len());
-        for layer in spans_by_layer.keys() {
+        let spans_by_layer = cited_spans(alternatives);
+        let mut texts = Vec::with_capacity(spans_by_layer.len());
+        for (layer, spans) in &spans_by_layer {
             let text = bodies
                 .text(layer)
                 .ok_or_else(|| format!("missing verified body for layer `{layer}`"))?;
-            let (ids, offsets): (Vec<u32>, Vec<Range<usize>>) =
-                processor.aligned(text)?.into_iter().unzip();
-            tokens.push(ids);
-            tokenized.push(TokenizedBody { offsets });
+            texts.push((text, spans.iter().map(|&(start, end)| start..end).collect()));
         }
-        let slices: Vec<&[u32]> = tokens.iter().map(Vec::as_slice).collect();
-        let encoded = reader.states_batch(&slices)?;
-        for (((layer, spans), tok), states) in spans_by_layer.into_iter().zip(tokenized).zip(encoded) {
-            for (start, end) in spans {
-                let range = tok.token_range(&(start..end))?;
-                let vec = self.span.encode(&states, range)?;
+        let read = reader.span_states(processor, &texts)?;
+        if read.len() != texts.len() {
+            return Err("another number of layers' states than layers".into());
+        }
+        let mut cache = SpanCache::new();
+        for ((layer, spans), rows) in spans_by_layer.into_iter().zip(read) {
+            if rows.len() != spans.len() {
+                return Err("another number of span states than spans".into());
+            }
+            for ((start, end), states) in spans.into_iter().zip(rows) {
+                let len = states.dims()[0];
+                let vec = self.span.encode(&states, 0..len)?;
                 cache.insert((layer.to_owned(), start, end), vec);
             }
         }
@@ -587,7 +870,7 @@ impl SemanticHeads {
     /// One energy per alternative: the sum of its edges' directional relation energies.
     fn alternative_scores(
         &self,
-        reader: &Reader,
+        reader: &dyn States,
         processor: &Processor,
         spans: &SpanCache,
         alternatives: &[Vec<TypedEdge>],
@@ -627,7 +910,7 @@ impl SemanticHeads {
     /// Pass the `valid()` reader and heads to read without a graph.
     pub fn weigh(
         &self,
-        reader: &Reader,
+        reader: &dyn States,
         processor: &Processor,
         bodies: &dyn Bodies,
         alternatives: &[Vec<TypedEdge>],
@@ -658,7 +941,7 @@ impl SemanticHeads {
     /// A choice whose every alternative is compatible teaches nothing and is not counted.
     pub fn choice_losses(
         &self,
-        reader: &Reader,
+        reader: &dyn States,
         processor: &Processor,
         bodies: &dyn Bodies,
         choices: &[GraphChoice],
@@ -693,7 +976,7 @@ impl SemanticHeads {
     /// losses by task, so a choice is scored and trained on by one computation.
     pub fn choice_scores(
         &self,
-        reader: &Reader,
+        reader: &dyn States,
         processor: &Processor,
         bodies: &dyn Bodies,
         choices: &[GraphChoice],

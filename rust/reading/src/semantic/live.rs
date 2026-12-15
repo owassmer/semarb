@@ -859,14 +859,16 @@ pub trait Weigh {
 
 /// What one settlement teaches the reader: a choice among readings of a listing's governing
 /// text, the record its texts were last declared at (`evidence`), the record of the
-/// determination that settled which readings hold (`record`), and every text layer the choice
-/// reads.
+/// determination that settled which readings hold (`record`), every text layer the choice
+/// reads, and the construction the listing is read under (`construction`): the sentence form
+/// whose lessons a reader that has never seen it is scored on.
 #[derive(Clone)]
 pub struct Lesson {
     pub evidence: Mag,
     pub record: Mag,
     pub choice: GraphChoice,
     pub bodies: BTreeMap<String, String>,
+    pub construction: String,
 }
 
 /// What the fold has read, by why: nothing is dropped silently.
@@ -1000,8 +1002,10 @@ pub struct SystemOne {
     reading_kind: BTreeMap<ClaimKey, (bool, Option<bool>)>,
     /// Listings read at tick zero none of whose issuer's programs reads their texts.
     without_candidates: BTreeSet<ClaimKey>,
-    /// Lessons not yet taken, how many each task has taught, and the determinations taught.
+    /// Lessons not yet taken, kept only for a consumer that takes them (`keeping`), how many
+    /// each task has taught, and the determinations taught.
     lessons: Vec<Lesson>,
+    keeping: bool,
     taught: BTreeMap<String, usize>,
     taught_records: BTreeSet<(ClaimKey, Record)>,
     /// While a transition's events fold together: the clauses to restate once at its end.
@@ -1117,6 +1121,7 @@ impl SystemOne {
             reading_kind: BTreeMap::new(),
             without_candidates: BTreeSet::new(),
             lessons: Vec::new(),
+            keeping: false,
             taught: BTreeMap::new(),
             taught_records: BTreeSet::new(),
             deferred: None,
@@ -1159,7 +1164,16 @@ impl SystemOne {
             .map(|(name, c)| (name.as_str(), c.members.len()))
     }
 
-    /// Every lesson taught since the last take, in the order the settlements came.
+    /// Keep every lesson taught from now on, for a consumer that takes them
+    /// ([`Self::take_lessons`]). A fold no consumer takes lessons from counts each one and keeps
+    /// none: a lesson holds every page its listing reads, by value, and a walk of a venue's
+    /// settled history teaches one for each market it settles.
+    pub fn keep_lessons(&mut self) {
+        self.keeping = true;
+    }
+
+    /// Every lesson taught since the last take (or since [`Self::keep_lessons`]), in the order
+    /// the settlements came.
     pub fn take_lessons(&mut self) -> Vec<Lesson> {
         std::mem::take(&mut self.lessons)
     }
@@ -1411,18 +1425,17 @@ impl SystemOne {
     }
 
     /// A construction's programs went from `before` to `after`: keep its issuer's distinct
-    /// programs, and say whether that set changed (a program no construction of it held, or one
-    /// none holds any more).
-    fn pool_shift(&mut self, pool: &str, before: &[Graph], after: &[Graph]) -> bool {
+    /// programs, and return those that entered or left that set (a program no construction of it
+    /// held, or one none holds any more).
+    fn pool_shift(&mut self, pool: &str, before: &[Graph], after: &[Graph]) -> Vec<Graph> {
         let held = self.pool_programs.entry(pool.to_owned()).or_default();
-        let mut changed = false;
+        let mut changed = Vec::new();
         for g in before {
             if let Some(i) = held.iter().position(|(h, _)| h == g) {
                 if held[i].1 > 1 {
                     held[i].1 -= 1;
                 } else {
-                    held.remove(i);
-                    changed = true;
+                    changed.push(held.remove(i).0);
                 }
             }
         }
@@ -1431,11 +1444,57 @@ impl SystemOne {
                 Some(i) => held[i].1 += 1,
                 None => {
                     held.push((g.clone(), 1));
-                    changed = true;
+                    changed.push(g.clone());
                 }
             }
         }
         changed
+    }
+
+    /// The clauses of the listings of an issuer read at tick zero that one of `changed` can read:
+    /// a listing's alternatives are its issuer's programs over its own slots, so a program it
+    /// cannot read (one reading a coordinate its slots do not fill) never was one of them and
+    /// does not become one, and its reading stands as it was. Every member of a construction
+    /// writes the coordinates the construction is named by, so each construction is asked once.
+    fn tick_zero_clauses_reading(
+        &self,
+        pool: &str,
+        changed: &[Graph],
+    ) -> Result<BTreeSet<ClauseId>, String> {
+        let mut out = BTreeSet::new();
+        if changed.is_empty() {
+            return Ok(out);
+        }
+        let needs: Vec<BTreeSet<&str>> = changed.iter().map(Graph::ports).collect();
+        for name in self.pools.get(pool).into_iter().flatten() {
+            let Some(c) = self.constructions.get(name) else {
+                continue;
+            };
+            if !c.programs().is_empty() {
+                continue;
+            }
+            let Some(slots) = c
+                .members
+                .iter()
+                .find_map(|m| self.listings.get(m))
+                .map(|l| l.written.len())
+            else {
+                continue;
+            };
+            let offered = ports(slots);
+            if !needs
+                .iter()
+                .any(|need| need.iter().all(|port| offered.contains_key(*port)))
+            {
+                continue;
+            }
+            for m in &c.members {
+                if let Some(l) = self.listings.get(m) {
+                    out.insert(l.read.clause()?);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The clauses of every listing of an issuer read at tick zero: those of its constructions
@@ -1712,9 +1771,8 @@ impl SystemOne {
                     if let Some(set) = self.pools.get_mut(&previous.read.pool) {
                         set.remove(&previous.construction);
                     }
-                    if self.pool_shift(&previous.read.pool, &gone, &[]) {
-                        touched.extend(self.tick_zero_clauses(&previous.read.pool)?);
-                    }
+                    let changed = self.pool_shift(&previous.read.pool, &gone, &[]);
+                    touched.extend(self.tick_zero_clauses_reading(&previous.read.pool, &changed)?);
                 } else if c.trials.len() != before {
                     rebuild.insert(previous.construction.clone());
                 }
@@ -2079,9 +2137,8 @@ impl SystemOne {
                     Some(c) => c.programs().to_vec(),
                     None => Vec::new(),
                 };
-                if self.pool_shift(&pool, &before, &now) {
-                    touched.extend(self.tick_zero_clauses(&pool)?);
-                }
+                let changed = self.pool_shift(&pool, &before, &now);
+                touched.extend(self.tick_zero_clauses_reading(&pool, &changed)?);
             }
         }
         // What the settlement teaches, once per determination: within its construction, the
@@ -2218,9 +2275,8 @@ impl SystemOne {
             Some(c) => c.programs().to_vec(),
             None => Vec::new(),
         };
-        if self.pool_shift(&pool, &before, &now) {
-            touched.extend(self.tick_zero_clauses(&pool)?);
-        }
+        let changed = self.pool_shift(&pool, &before, &now);
+        touched.extend(self.tick_zero_clauses_reading(&pool, &changed)?);
         Ok(touched)
     }
 
@@ -2267,7 +2323,8 @@ impl SystemOne {
         if let Some(choice) = supervision.choice {
             let bodies = listed.bodies();
             let evidence = listed.evidence.clone();
-            self.teach(evidence, record, choice, bodies);
+            let construction = listed.construction.clone();
+            self.teach(evidence, record, choice, bodies, construction);
         }
         Ok(())
     }
@@ -2305,7 +2362,8 @@ impl SystemOne {
         .distinguishing()?;
         let bodies = listed.bodies();
         let evidence = listed.evidence.clone();
-        self.teach(evidence, record, choice, bodies);
+        let construction = listed.construction.clone();
+        self.teach(evidence, record, choice, bodies, construction);
         Ok(())
     }
 
@@ -2315,13 +2373,18 @@ impl SystemOne {
         record: &Mag,
         choice: GraphChoice,
         bodies: BTreeMap<String, String>,
+        construction: String,
     ) {
         *self.taught.entry(choice.task.clone()).or_default() += 1;
+        if !self.keeping {
+            return;
+        }
         self.lessons.push(Lesson {
             evidence,
             record: record.clone(),
             choice,
             bodies,
+            construction,
         });
     }
 
