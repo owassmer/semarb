@@ -2061,8 +2061,8 @@ fn recorded_maker_survives_a_missing_taker_rule_without_zero_pricing() {
     }
     let restricted = Venue::Claim(terms);
     assert!(restricted.execution(Side::Buy, TermRole::Maker, &fills, false).unwrap() == maker);
-    assert_eq!(
-        restricted.execution(Side::Buy, TermRole::Taker, &fills, false).err().as_deref(),
-        Some("missing taker schedule"),
-    );
+    assert!(matches!(
+        restricted.execution(Side::Buy, TermRole::Taker, &fills, false),
+        Err(reason) if reason == "missing taker schedule"
+    ));
 }
