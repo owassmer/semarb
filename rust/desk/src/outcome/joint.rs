@@ -1401,6 +1401,22 @@ impl<'a> PricingCut<'a> {
         Self { scoped, bankroll, funding: Default::default() }
     }
 
+    /// Bind another law to this exact portfolio, including for resizes.
+    /// Interrupted assembly has no executable or comparable result.
+    pub fn assemble_bounded(
+        &self,
+        credal: &CredalSet,
+        rates: &BTreeMap<view::state::AccountKey, Q>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Joint>, String> {
+        let budget = Budget { deadline, interrupt: None };
+        match assemble_until(self, credal, rates, &budget) {
+            Ok(joint) => Ok(Some(joint)),
+            Err(BuildError::Interrupted) => Ok(None),
+            Err(BuildError::Invalid(reason)) => Err(reason),
+        }
+    }
+
     fn funding(&self, budget: &Budget<'_>) -> Result<Arc<Funding>, BuildError> {
         let mut cache = self.funding.lock().map_err(|_| "funding construction failed")?;
         budget.check()?;
@@ -2229,7 +2245,47 @@ pub fn decide_with_sleeves_bounded(
     column_sleeves: &[Sleeve],
     deadline: Option<Instant>,
 ) -> Result<Decision, String> {
-    fast::decide_exact(joint, sleeves, column_sleeves, deadline, Goal::CloseGap)
+    fast::decide_exact(joint, sleeves, column_sleeves, deadline, Goal::CloseGap, None)
+}
+
+/// Reserve the already selected exercises without crediting proceeds or
+/// moving any shared column. Native depth uses actual prefixes, while the
+/// sparse problem retains its necessary linear bounds. The caller still
+/// certifies the complete selection against the original portfolio.
+pub fn decide_remaining(
+    joint: &mut Joint,
+    reserved: &[Q],
+    sleeves: &SleeveLedger,
+    column_sleeves: &[Sleeve],
+    unavailable: &dyn Fn(&Column) -> bool,
+    deadline: Option<Instant>,
+) -> Result<Decision, String> {
+    if reserved.len() != joint.columns.len() {
+        return Err("one reservation per native column required".into());
+    }
+    let mut added = Vec::with_capacity(reserved.len());
+    let mut blocked = Vec::with_capacity(reserved.len());
+    for ((used, held), column) in reserved.iter().zip(&joint.hold).zip(joint.columns.iter()) {
+        let amount = used.sub(held);
+        if amount.is_negative() || used.compare(&column.units) == Cmp::Greater {
+            return Err("invalid armed reservation or unacknowledged release".into());
+        }
+        blocked.push(amount.is_positive() || unavailable(column));
+        added.push(amount);
+    }
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Ok(fast::timed_out_decision(joint));
+    }
+    let mut point = proposer::factored::hold_point(&joint.problem, &added)
+        .map_err(|error| error.to_string())?;
+    let residual = fast::Residual { blocked, reserved: joint.depth.with_armed(&added)? };
+    let remaining = point.split_off(joint.columns.len());
+    let bounds = std::mem::replace(&mut joint.problem.portfolio_b, remaining);
+    let decision = fast::decide_exact(
+        joint, sleeves, column_sleeves, deadline, Goal::CloseGap, Some(&residual),
+    );
+    joint.problem.portfolio_b = bounds;
+    decision
 }
 
 /// A decision under the rate each pool's capital earns, found with it.
@@ -2485,7 +2541,7 @@ impl PricingCut<'_> {
                 break;
             }
             let decision = proposer::factored::with_interrupt(interrupt.clone(), || {
-                fast::decide_exact(&joint, sleeves, &col_sleeves, deadline, goal)
+                fast::decide_exact(&joint, sleeves, &col_sleeves, deadline, goal, None)
             })?;
             if decision.timed_out {
                 break;

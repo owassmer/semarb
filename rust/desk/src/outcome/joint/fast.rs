@@ -44,6 +44,7 @@ fn unchanged(joint: &Joint) -> Decision {
 /// branches are open. A closed search takes the largest leaf bound.
 fn funded(
     joint: &Joint,
+    residual: Option<&Residual>,
     upper: Vec<exact::num::Q>,
     goal: Goal,
     terms: u64,
@@ -63,7 +64,10 @@ fn funded(
             goal,
         )?;
         let initial = root.get_or_insert_with(|| solution.upper.clone());
-        let conflict = joint.depth.conflict(&solution.units)?;
+        let conflict = match residual {
+            Some(plan) => joint.depth.conflict_against(&solution.units, &plan.reserved)?,
+            None => joint.depth.conflict(&solution.units)?,
+        };
         if conflict.is_empty() {
             if goal == Goal::Publish && solution.gain.is_positive() {
                 solution.upper = initial.clone();
@@ -93,12 +97,18 @@ fn funded(
     Ok((held, solution))
 }
 
-pub(crate) fn decide_exact(
+pub(super) struct Residual {
+    pub blocked: Vec<bool>,
+    pub reserved: Vec<exact::liquidity::RouteUse>,
+}
+
+pub(super) fn decide_exact(
     joint: &Joint,
     sleeves: &SleeveLedger,
     column_sleeves: &[Sleeve],
     deadline: Option<Instant>,
     goal: Goal,
+    residual: Option<&Residual>,
 ) -> Result<Decision, String> {
     if joint.columns.is_empty() {
         return Ok(unchanged(joint));
@@ -117,7 +127,7 @@ pub(crate) fn decide_exact(
         .iter()
         .enumerate()
         .map(|(j, col)| {
-            if column_sleeves
+            if residual.is_some_and(|plan| plan.blocked[j]) || column_sleeves
                 .get(j)
                 .is_some_and(|&s| !sleeves.is_active(s))
                 && !structural.as_ref().is_some_and(|entries| entries[j])
@@ -128,7 +138,7 @@ pub(crate) fn decide_exact(
             }
         })
         .collect();
-    let result = with_deadline(deadline, || funded(joint, upper, goal, terms));
+    let result = with_deadline(deadline, || funded(joint, residual, upper, goal, terms));
     let (holding, solution) = match result {
         Ok(value) => value,
         Err(ProposerError::BudgetExceeded) => return Ok(timed_out_decision(joint)),
