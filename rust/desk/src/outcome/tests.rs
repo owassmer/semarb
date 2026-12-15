@@ -72,6 +72,10 @@ fn an_exchange_posts_both_assets_at_execution_and_an_unfilled_order_posts_nothin
     assert!(quote.amount.add(&delivered.mul(&ask.price)).is_negative());
 
     let sell = Leg::delivery(order(Side::Sell, &bid.price, false), venue.clone()).unwrap();
+    assert_eq!(buy.order_intent().unwrap(), OrderIntent::BuyLong);
+    assert_eq!(sell.order_intent().unwrap(), OrderIntent::SellLong);
+    let reverse = buy.close_leg(&quantity, &bid.price, LimitMode::IOC).unwrap();
+    assert_eq!(reverse.order_intent().unwrap(), OrderIntent::SellLong);
     let at_bid = [level(&bid.price, &quantity)];
     let sold = sell.cash(&taken(&at_bid, None)).unwrap();
     let [proceeds, given] = sold.postings.as_slice() else {
@@ -245,6 +249,27 @@ fn a_claim_pays_its_award_at_settlement_and_closing_it_returns_its_collateral() 
     // its collateral with the execution and no award follows.
     let close = Leg::claim(order(Side::Sell, &bid, true), venue.clone(), settlement.clone())
         .unwrap();
+    let close_no = short.close_leg(&quantity, &ask, LimitMode::IOC).unwrap();
+    for (leg, expected, slices) in [
+        (&buy, OrderIntent::BuyLong, &at_ask),
+        (&short, OrderIntent::BuyShort, &at_bid),
+        (&close, OrderIntent::SellLong, &at_bid),
+        (&close_no, OrderIntent::SellShort, &at_ask),
+    ] {
+        let intent = leg.order_intent().unwrap();
+        assert_eq!(intent, expected);
+        assert!(intent.yes_side() == leg.side);
+        let result = leg.cash(&taken(slices, None)).unwrap();
+        assert_eq!(intent.is_buy(), result.postings[0].amount.is_negative());
+        let owned = match result.position {
+            Position::Opened(lot) if intent.is_buy() => lot,
+            Position::Closed(lot) if !intent.is_buy() => lot,
+            Position::Opened(_) | Position::Closed(_) | Position::Unchanged => {
+                panic!("intent does not produce the priced change of ownership")
+            }
+        };
+        assert_eq!(intent.is_short_leg(), owned.side == Side::Sell);
+    }
     let closed = close.cash(&taken(&at_bid, Some(&full))).unwrap();
     let [returned] = closed.postings.as_slice() else {
         panic!("a closing execution posts once")

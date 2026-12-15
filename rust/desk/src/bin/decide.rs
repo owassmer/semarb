@@ -41,7 +41,6 @@ use desk::outcome::{
     observation::Head as ObservationHead,
     reward::Rewards,
     world::BankrollState,
-    Leg,
 };
 use exact::{
     logarithm::log_interval,
@@ -78,7 +77,7 @@ use tape::{
     submission::Submitter,
 };
 use view::{
-    encoding::Encoded, scoped_key, Act, DecisionRef, Folded, GuardSource, Key, OrderIntent,
+    encoding::Encoded, scoped_key, Act, DecisionRef, Folded, GuardSource, Key,
     OrderRequest, QuoteGuard, View,
 };
 
@@ -233,16 +232,6 @@ fn positive(q: &Q) -> Result<PosQ, String> {
             size,
         } => Ok(size.clone()),
         Q::Zero | Q::Of { .. } => Err("a positive quantity was expected".into()),
-    }
-}
-
-/// The intent of an order by its side and whether it closes a held claim.
-fn intent(leg: &Leg) -> OrderIntent {
-    match (leg.side, leg.closing) {
-        (Side::Buy, false) => OrderIntent::BuyLong,
-        (Side::Sell, true) => OrderIntent::SellLong,
-        (Side::Sell, false) => OrderIntent::SellShort,
-        (Side::Buy, true) => OrderIntent::BuyShort,
     }
 }
 
@@ -870,7 +859,7 @@ fn requests(
             )?].account.clone()),
             act: Act::Enter {
                 listing: Agreement::of(Name::of(&leg.listing.0, &leg.listing.1)),
-                intent: intent(&leg),
+                intent: leg.order_intent()?,
                 quantity: leg.quantity.clone(),
                 limit: leg.limit.clone(),
                 immediate: leg.mode.immediate(),
@@ -2652,6 +2641,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use view::OrderIntent;
     use intake::bus::Publisher;
     use tape::{
         clock,

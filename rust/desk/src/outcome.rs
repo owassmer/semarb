@@ -29,7 +29,7 @@ use exact::{
 use intake::admission::LimitMode;
 use reading::outcome::{Schedule, Settlement};
 use std::sync::Arc;
-use view::{scoped_key, Key, ResolvedVenueTerms, TermRole};
+use view::{scoped_key, Key, OrderIntent, ResolvedVenueTerms, TermRole};
 
 /// When a posting becomes spendable.
 #[derive(Clone, PartialEq, Eq)]
@@ -395,6 +395,31 @@ impl Leg {
                 }
                 Ok(Some(principal_paid.clone()))
             }
+        }
+    }
+
+    /// Translate the priced listing-side direction into the native exposure being
+    /// acquired or disposed of. Selling the listing to open a complementary claim
+    /// buys NO, whereas selling a delivered asset gives up the base itself.
+    pub fn order_intent(&self) -> Result<OrderIntent, String> {
+        match &self.instrument {
+            Instrument::Claim(venue, _) => match venue.terms().award_funding()? {
+                AwardFunding::Complement { .. } => Ok(match (self.side, self.closing) {
+                    (Side::Buy, false) => OrderIntent::BuyLong,
+                    (Side::Sell, false) => OrderIntent::BuyShort,
+                    (Side::Sell, true) => OrderIntent::SellLong,
+                    (Side::Buy, true) => OrderIntent::SellShort,
+                }),
+                AwardFunding::Premium { .. } => match (self.side, self.closing) {
+                    (Side::Buy, false) => Ok(OrderIntent::BuyLong),
+                    (Side::Sell, true) => Ok(OrderIntent::SellLong),
+                    (Side::Sell, false) | (Side::Buy, true) => {
+                        Err("paid-premium claims open on buy and close on sell".into())
+                    }
+                },
+            },
+            Instrument::Delivery(_) => Ok(OrderIntent::from_two_way_side(self.side)),
+            Instrument::Transfer { .. } => Err("a treasury transfer is not a limit order".into()),
         }
     }
 
