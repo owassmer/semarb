@@ -183,6 +183,32 @@ pub fn decode_polymarket_intl(channel: &str, payload: &[u8]) -> Result<Vec<Event
             "polymarket-intl markets payload must be a JSON array",
         ));
     };
+    polymarket_intl_markets(channel, arr)
+}
+
+/// A page of Polymarket international's keyset walk of the Gamma API's markets
+/// (`KeysetMarketsResponse`): the markets under `markets`, each read as one of the offset walk's,
+/// and the cursor of the next page under `next_cursor`, which states nothing of a market.
+pub fn decode_polymarket_intl_keyset(channel: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+    const ORIGIN: &str = "polymarket-intl";
+    let val: Value = serde_json::from_slice(payload)
+        .map_err(|e| DecodeError::new(ORIGIN, channel, format!("invalid json: {e}")))?;
+    let Some(page) = val.as_object() else {
+        return Err(DecodeError::new(ORIGIN, channel, "a keyset page of markets is a JSON object"));
+    };
+    if let Some(member) = page.keys().find(|member| !matches!(member.as_str(), "markets" | "next_cursor")) {
+        return Err(DecodeError::new(ORIGIN, channel, format!("a keyset page states {member:?}, which its declaration does not name")));
+    }
+    let Some(arr) = page.get("markets").and_then(Value::as_array) else {
+        return Err(DecodeError::new(ORIGIN, channel, "a keyset page states no markets list"));
+    };
+    polymarket_intl_markets(channel, arr)
+}
+
+/// Polymarket international's markets as the Gamma API states them: each a listing, its quotes and
+/// its outcomes' prices.
+fn polymarket_intl_markets(channel: &str, arr: &[Value]) -> Result<Vec<Event>, DecodeError> {
+    const ORIGIN: &str = "polymarket-intl";
     let party = Party::of(Scoped::of(b"venue", b"polymarket-intl"));
     let mut events = Vec::with_capacity(arr.len() * 3);
     for item in arr {

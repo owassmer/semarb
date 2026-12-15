@@ -2,7 +2,7 @@
   "schema_version": 1,
   "origin": "polymarket-intl",
   "readers": {
-    "rest/markets_active": "polymarket-intl.markets",
+    "rest/markets_active": "polymarket-intl.markets_keyset",
     "rest/sampling_markets": "polymarket-intl.sampling_markets",
     "ws/market": "polymarket-intl.market_channel"
   },
@@ -56,9 +56,23 @@
           "file": "sources/5cd2c3891f321ab4e10faa0f233a073a2833eb97fd36fc3b3583d35ba44907d8.json",
           "from": "[{\"id\":\"559651\",\"question\":",
           "through": "\"tradingEligible\":true,\"version\":\"v1\"}]"
+        },
+        {
+          "doc_key": "polymarket_intl_gamma_openapi",
+          "sha256": "f3f1f5fbc2d1e1ca6ffa765d162c693841c439f24c13822ba481239e148a5e78",
+          "file": "sources/f3f1f5fbc2d1e1ca6ffa765d162c693841c439f24c13822ba481239e148a5e78.yaml",
+          "from": "  /markets/keyset:",
+          "through": "The `offset` parameter is explicitly rejected; use `after_cursor` instead."
+        },
+        {
+          "doc_key": "polymarket_intl_gamma_openapi",
+          "sha256": "f3f1f5fbc2d1e1ca6ffa765d162c693841c439f24c13822ba481239e148a5e78",
+          "file": "sources/f3f1f5fbc2d1e1ca6ffa765d162c693841c439f24c13822ba481239e148a5e78.yaml",
+          "from": "    KeysetMarketsResponse:",
+          "through": "number of returned markets equals the effective limit. Omitted on the last page."
         }
       ],
-      "why": "Unrestricted global prediction-market catalog and price-discovery feed on Polymarket International Gamma API (active open markets ordered by 24h volume with offset pagination to EOF on startup and incremental refreshes).",
+      "why": "Unrestricted global prediction-market catalog and price-discovery feed on Polymarket International Gamma API: every active open market, ordered by 24h volume, walked whole by its keyset cursor at startup (the offset walk ends at 2,100 markets, where the API refuses an offset with HTTP 422), then its first page as refreshes.",
       "scope": { "role": null, "when": [] },
       "rule": {
         "kind": "feed_manifest",
@@ -68,17 +82,12 @@
         "rest_endpoints": [
           {
             "channel": "rest/markets_active",
-            "path": "/markets?active=true&closed=false&order=volume24hr&ascending=false",
+            "path": "/markets/keyset?active=true&closed=false&order=volume24hr&ascending=false",
             "host_kind": "primary",
             "require_auth": false,
             "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": {
-              "kind": "offset",
-              "limit": 100,
-              "array_field": "",
-              "full_walk_once": true
-            },
+            "priority": "history_backfill",
+            "pagination": { "kind": "cursor", "cursor_param": "after_cursor", "cursor_field": "next_cursor", "limit": 100, "full_walk_once": true, "stamp_complete": false },
             "every_n_cycles": 2,
             "phase_offset": 0,
             "dedup_unchanged": true

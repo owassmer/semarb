@@ -112,7 +112,11 @@ pub enum Reader {
     Ibkr(ibkr::Reader),
     IbkrPublic(ibkr_public::Reader),
     DeribitQuotes,
+    /// Polymarket international's markets as a page of the Gamma API's offset walk: a list.
     PolymarketIntlMarkets,
+    /// The same markets as a page of its keyset walk: the list under `markets`, beside the
+    /// cursor of the next page.
+    PolymarketIntlMarketsKeyset,
     OkxTickers,
     OkxMarkPrice,
     KrakenTicker,
@@ -160,6 +164,7 @@ impl Reader {
             _ => match name {
                 "deribit.quotes" => Self::DeribitQuotes,
                 "polymarket-intl.markets" => Self::PolymarketIntlMarkets,
+                "polymarket-intl.markets_keyset" => Self::PolymarketIntlMarketsKeyset,
                 "okx.tickers" => Self::OkxTickers,
                 "okx.mark_price" => Self::OkxMarkPrice,
                 "kraken.ticker" => Self::KrakenTicker,
@@ -184,6 +189,7 @@ impl Reader {
             Self::IbkrPublic(r) => format!("ibkr-public.{}", r.name()),
             Self::DeribitQuotes => "deribit.quotes".into(),
             Self::PolymarketIntlMarkets => "polymarket-intl.markets".into(),
+            Self::PolymarketIntlMarketsKeyset => "polymarket-intl.markets_keyset".into(),
             Self::OkxTickers => "okx.tickers".into(),
             Self::OkxMarkPrice => "okx.mark_price".into(),
             Self::KrakenTicker => "kraken.ticker".into(),
@@ -923,6 +929,9 @@ impl Codecs {
             Reader::DeribitQuotes => global_discovery::decode_deribit(channel, payload),
             Reader::PolymarketIntlMarkets => {
                 global_discovery::decode_polymarket_intl(channel, payload)
+            }
+            Reader::PolymarketIntlMarketsKeyset => {
+                global_discovery::decode_polymarket_intl_keyset(channel, payload)
             }
             Reader::OkxTickers => global_discovery::decode_okx(false, channel, stream_id, payload),
             Reader::OkxMarkPrice => global_discovery::decode_okx(true, channel, stream_id, payload),

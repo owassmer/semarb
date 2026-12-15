@@ -146,3 +146,25 @@ fn each_outcome_token_is_a_listing_under_its_condition_with_the_question_and_tic
         assert!(matches!(param("tick size"), Some(exact::schema::ParamValue::Scalar { value }) if value == tick));
     }
 }
+
+/// A page of the Gamma API's keyset walk states its markets under `markets` as the offset walk
+/// states them in a list: the first page of the walk by 24h volume and the same two markets fetched
+/// by id at the same moment read to equal events. Its next page's cursor states nothing of a
+/// market, and a member the page's declaration does not name is refused.
+#[test]
+fn a_keyset_page_of_markets_reads_as_the_offset_walk_reads_them() {
+    let page = fixture("rest_markets_keyset");
+    let listed = fixture("rest_markets_ids");
+    assert!(page["next_cursor"].as_str().is_some_and(|cursor| !cursor.is_empty()), "a full page states the next one's cursor");
+    let markets = page["markets"].as_array().expect("markets").len();
+    assert!(markets > 1 && listed.as_array().map(Vec::len) == Some(markets));
+    let bytes = |value: &Value| serde_json::to_vec(value).expect("payload");
+    let keyset = codec::global_discovery::decode_polymarket_intl_keyset("rest/markets_active", &bytes(&page)).expect("a keyset page");
+    let offset = codec::global_discovery::decode_polymarket_intl("rest/markets_active", &bytes(&listed)).expect("a list");
+    assert!(!keyset.is_empty() && keyset == offset);
+    // The declaration in force reads the channel as a keyset page.
+    assert!(codec::declared_frame("polymarket-intl", "rest/markets_active", "", 1, &bytes(&page)).expect("bound") == keyset);
+    let mut added = page.clone();
+    added["total"] = Value::from(markets);
+    assert!(codec::global_discovery::decode_polymarket_intl_keyset("rest/markets_active", &bytes(&added)).is_err());
+}

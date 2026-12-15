@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 410,
-  "total_bytes": 34511888,
+  "document_count": 411,
+  "total_bytes": 34606467,
   "documents": [
     {
       "doc_key": "forecastex_cfbtc",
@@ -7667,6 +7667,18 @@
       "http_or_ftp_status": 200,
       "content_type": "application/json",
       "bytes": 1324
+    },
+    {
+      "doc_key": "polymarket_intl_gamma_openapi",
+      "sha256": "f3f1f5fbc2d1e1ca6ffa765d162c693841c439f24c13822ba481239e148a5e78",
+      "file": "f3f1f5fbc2d1e1ca6ffa765d162c693841c439f24c13822ba481239e148a5e78.yaml",
+      "origin": "polymarket-intl",
+      "issuer": "Polymarket (Gamma API)",
+      "url": "https://docs.polymarket.com/api-spec/gamma-openapi.yaml",
+      "fetched_utc": "2026-12-15T00:41:30+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/yaml",
+      "bytes": 94579
     }
   ]
 }
