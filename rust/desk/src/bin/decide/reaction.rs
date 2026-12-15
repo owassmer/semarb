@@ -31,7 +31,7 @@ pub(super) mod replay;
 
 #[path = "reaction/snapshot.rs"]
 mod snapshot;
-pub(super) use snapshot::{measurement, Snapshot};
+pub(super) use snapshot::{measurement, Clocks, Dirty, Snapshot};
 
 #[cfg(target_os = "linux")]
 #[path = "reaction/placement.rs"]
@@ -129,7 +129,7 @@ impl Plan {
         if snapshot.chain != Some(decision.chain) {
             return Err("conditional order cites another ledger chain".into());
         }
-        let mut bindings = Bindings::new();
+        let mut bindings = Bindings::new(inputs)?;
         // Each native alternative is one act. Its legs share a predicate
         // and expiry, while custody still receives a witness per order.
         let remaining = requests.len();
@@ -147,7 +147,7 @@ impl Plan {
                 return Err("conditional orders span different decisions".into());
             }
             let expiry = request.deadline_monotonic_ns;
-            let conditions = bindings.bind(&request, inputs)?;
+            let conditions = bindings.bind(&request)?;
             let (grant, reads) = bindings.authorization(&request.client_order_id)?;
             grants.push(grant);
             let authorization = Authorization::new(&request, expiry)?;

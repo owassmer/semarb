@@ -10,7 +10,7 @@ use tape::shm::{
     cells::{CellRead, PreparedBook, SeriesValue},
     changes::Made,
 };
-use view::{Act, Decimal64, GuardSource, MarketRead, OrderRequest, QuoteGuard};
+use view::{scoped_key, Act, Decimal64, GuardSource, Key, MarketRead, OrderRequest, QuoteGuard};
 
 mod live;
 pub use live::Live;
@@ -47,12 +47,32 @@ impl Input {
     }
 }
 
+#[derive(Clone)]
 pub struct Dependency {
     pub source: GuardSource,
     pub publication: Publication,
     pub sequence: u64,
     pub input: Input,
     pub max_age_ns: u64,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub enum Source {
+    Book(String, Key),
+    Series(Key, Key),
+}
+
+impl Source {
+    pub fn of(source: &GuardSource) -> Self {
+        match source {
+            GuardSource::Book { origin, listing } => {
+                Self::Book(origin.clone(), scoped_key(listing.id()))
+            }
+            GuardSource::Stream { party, quantity } => {
+                Self::Series(scoped_key(party.id()), scoped_key(quantity.id()))
+            }
+        }
+    }
 }
 
 pub enum Update<'a> {
@@ -219,16 +239,27 @@ impl Subscription {
 }
 
 #[derive(Default)]
-pub struct Bindings {
+pub struct Bindings<'a> {
+    dependencies: BTreeMap<Source, &'a Dependency>,
     subscriptions: Vec<Subscription>,
     reads: Vec<MarketRead>,
     by_slot: BTreeMap<Slot, Vec<usize>>,
     orders: BTreeMap<String, (Authorization, Vec<Condition>)>,
 }
 
-impl Bindings {
-    pub fn new() -> Self {
-        Self::default()
+impl<'a> Bindings<'a> {
+    pub fn new(inputs: &'a [Dependency]) -> Result<Self, &'static str> {
+        let mut bindings = Self::default();
+        for input in inputs {
+            if bindings
+                .dependencies
+                .insert(Source::of(&input.source), input)
+                .is_some()
+            {
+                return Err("ambiguous market dependency");
+            }
+        }
+        Ok(bindings)
     }
 
     /// A conditional grant binds the ordered sources in addition to the order bytes.
@@ -248,20 +279,17 @@ impl Bindings {
 
     /// Call once per order and concatenate the results in region order. Compilation
     /// rechecks membership so moving a guard to a different region cannot remove it.
-    pub fn bind(
-        &mut self,
-        request: &OrderRequest,
-        dependencies: &[Dependency],
-    ) -> Result<Vec<Condition>, &'static str> {
+    pub fn bind(&mut self, request: &OrderRequest) -> Result<Vec<Condition>, &'static str> {
         let binding = Authorization::new(request, request.deadline_monotonic_ns)?;
         if self.orders.contains_key(&request.client_order_id) {
             return Err("order already bound");
         }
         let find = |source: &GuardSource| {
-            let mut matches = dependencies.iter().filter(|d| d.source == *source);
-            let d = matches.next().ok_or("missing market dependency")?;
-            if matches.next().is_some()
-                || d.sequence == 0
+            let d = *self
+                .dependencies
+                .get(&Source::of(source))
+                .ok_or("missing market dependency")?;
+            if d.sequence == 0
                 || !d.sequence.is_multiple_of(2)
                 // The ledger cut and its chain bind the decision. Each
                 // independent market stream supplies its own receipt.
@@ -480,7 +508,11 @@ impl Executor {
             }
             duplicate |= self.stage(update);
         }
-        self.finish(now_ns, duplicate, emit)
+        self.finish(now_ns, emit)?;
+        if duplicate {
+            return Err("duplicate slot in market transition");
+        }
+        Ok(())
     }
 
     fn stage(&mut self, update: &Update<'_>) -> bool {
@@ -505,17 +537,12 @@ impl Executor {
     fn finish(
         &mut self,
         now_ns: u64,
-        duplicate: bool,
         emit: impl FnMut(Trigger<'_>, &[MarketRead]),
     ) -> Result<(), &'static str> {
         for change in &self.pending {
             self.seen[usize::try_from(change.key).expect("compiled subscription index")] = None;
         }
-        self.dispatch(now_ns, emit)?;
-        if duplicate {
-            return Err("duplicate slot in market transition");
-        }
-        Ok(())
+        self.dispatch(now_ns, emit)
     }
 
     fn dispatch(

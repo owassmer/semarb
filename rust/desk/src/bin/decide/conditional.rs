@@ -6,7 +6,7 @@ use super::{
     Column, CredalSet, Fixings, InputTimes, Key, Made, Priced, QuoteGuard, Scoped, Sleeve,
     SleeveLedger, SleeveOrderRecord, Q,
 };
-use desk::hot_path::market::{Bindings, Dependency, Input, Publication};
+use desk::hot_path::market::{Bindings, Dependency, Input, Publication, Source};
 use desk::outcome::menu::{book_liveness_map, book_observed_ns};
 use desk::outcome::{credal::Law, joint::Joint, observation::ConditionalLaw};
 use exact::{certificate::Verdict, sparse::check_sparse_primal};
@@ -687,20 +687,21 @@ pub(super) fn publish(
     finish: impl FnOnce(Bundle) -> Result<(), String>,
 ) -> Result<(), String> {
     let start = Instant::now();
-    let outputs = dependents(input.branch_base);
     let mut listings = BTreeMap::<_, BTreeSet<_>>::new();
-    for leg in input
-        .scoped
-        .menus
-        .iter()
-        .flat_map(|menu| &menu.alternatives)
-        .flat_map(|a| &a.legs)
-    {
-        listings
-            .entry(&leg.listing)
-            .or_default()
-            .insert(&leg.origin);
-    }
+    let outputs = if input.contingent.is_empty() {
+        BTreeMap::new()
+    } else {
+        for leg in input
+            .scoped
+            .menus
+            .iter()
+            .flat_map(|menu| &menu.alternatives)
+            .flat_map(|a| &a.legs)
+        {
+            listings.entry(&leg.listing).or_default().insert(&leg.origin);
+        }
+        dependents(input.branch_base)
+    };
     let mut branches = Vec::new();
     let mut work = Vec::new();
     for (index, law) in input.contingent.iter().enumerate() {
@@ -1041,6 +1042,7 @@ fn dependencies(
     mut lookup: impl FnMut(&GuardSource, &DecisionRef, u64) -> Result<Dependency, String>,
 ) -> Result<Vec<Dependency>, String> {
     let mut inputs: Vec<Dependency> = Vec::new();
+    let mut positions = BTreeMap::<Source, usize>::new();
     let observed = made.record["evidence"]["market"]["monotonic_ns"].as_u64();
     for request in entries(made) {
         let decision = request.decision.as_ref().ok_or("entry missing decision")?;
@@ -1052,7 +1054,9 @@ fn dependencies(
             }
         ));
         let mut require = |source: &GuardSource| -> Result<(), String> {
-            if let Some(d) = inputs.iter_mut().find(|d| d.source == *source) {
+            let name = Source::of(source);
+            if let Some(&index) = positions.get(&name) {
+                let d = &mut inputs[index];
                 d.max_age_ns = d.max_age_ns.min(age);
                 return Ok(());
             }
@@ -1064,6 +1068,7 @@ fn dependencies(
             {
                 return Err("entry trigger changed during valuation".into());
             }
+            positions.insert(name, inputs.len());
             inputs.push(input);
             Ok(())
         };
@@ -1146,7 +1151,7 @@ pub(super) fn prepare(
     if orders.is_empty() {
         return Ok(());
     }
-    let inputs = dependencies(made, &snapshot.liveness, |source, decision, age| {
+    let inputs = dependencies(made, &snapshot.clocks.liveness, |source, decision, age| {
         snapshot
             .priced(source, decision.cut, decision.menu, age)
             .map_err(str::to_owned)
@@ -1172,10 +1177,10 @@ pub(super) fn replay(made: &mut Made, market: &Market, cells: &Value) -> Result<
     if addresses.next().is_some() || inputs.is_empty() {
         return Err("unconsumed conditional citations".into());
     }
-    let mut bindings = Bindings::new();
+    let mut bindings = Bindings::new(&inputs)?;
     let mut grants = Vec::new();
     for order in entries(made) {
-        bindings.bind(order, &inputs)?;
+        bindings.bind(order)?;
         grants.push(bindings.authorization(&order.client_order_id)?.0);
     }
     commit(made, &inputs, &grants)

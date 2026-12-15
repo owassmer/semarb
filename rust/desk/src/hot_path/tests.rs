@@ -206,11 +206,10 @@ fn check_compiled_take(
         max_age_ns: 12,
     };
     let compile = |drop_depth| {
-        let mut bindings = Bindings::new();
-        assert!(bindings.bind(&order, &[]).is_err());
-        let mut conditions = bindings
-            .bind(&order, std::slice::from_ref(&dependency))
-            .unwrap();
+        assert!(Bindings::new(&[]).unwrap().bind(&order).is_err());
+        assert!(Bindings::new(&[dependency.clone(), dependency.clone()]).is_err());
+        let mut bindings = Bindings::new(std::slice::from_ref(&dependency)).unwrap();
+        let mut conditions = bindings.bind(&order).unwrap();
         assert_eq!(conditions.len(), 2);
         if drop_depth {
             conditions.pop();
@@ -512,7 +511,6 @@ fn compiled_reprice(
         low: Some(intake::forecast::number("14163001/300").unwrap()),
         high: None,
     });
-    let mut bindings = Bindings::new();
     let inputs = [Dependency {
         source,
         publication: p,
@@ -529,10 +527,11 @@ fn compiled_reprice(
     adverse.client_order_id.push_str("-adverse");
     adverse.guards[0].low = None;
     adverse.guards[0].high = Some(exact::num::Q::zero());
+    let mut bindings = Bindings::new(&inputs).unwrap();
     let regions = [order, adverse]
         .into_iter()
         .map(|order| {
-            let conditions = bindings.bind(&order, &inputs).unwrap();
+            let conditions = bindings.bind(&order).unwrap();
             let authorization = Authorization::new(&order, expiry).unwrap();
             Region {
                 conditions,
@@ -719,4 +718,84 @@ fn publication_binds_real_order_and_zero_column_but_deadline_can_tighten() {
     assert!(Authorization::new(&decoded, 100).expect("changed intent") != grant);
     decoded.decision = None;
     assert!(Authorization::new(&decoded, 100).is_err());
+}
+
+#[test]
+fn activation_tracks_reversals_and_clock_boundaries_without_a_new_tick() {
+    for reversed in [true, false] {
+        let mut policy = region();
+        policy.valid_from_ns = 15;
+        let first = Change {
+            key: 1,
+            generation: 7,
+            version: policy.certificate,
+            cut: 1,
+            observed_ns: 10,
+            value: Some(1),
+        };
+        let mut reactor = Reactor::compile(vec![policy]).unwrap();
+        reactor.prepare();
+        reactor
+            .apply(&[first, Change { key: 2, ..first }], 10, |_| panic!())
+            .unwrap();
+        if reversed {
+            reactor
+                .apply(
+                    &[Change {
+                        cut: 2,
+                        observed_ns: 11,
+                        value: Some(0),
+                        ..first
+                    }],
+                    11,
+                    |_| panic!(),
+                )
+                .unwrap();
+        }
+        reactor.authorize(12, |_| panic!()).unwrap();
+        reactor.apply(&[], 14, |_| panic!()).unwrap();
+        let mut offered = false;
+        reactor
+            .apply(&[], 15, |trigger| {
+                assert_eq!(trigger.deadline_monotonic_ns, 22);
+                offered = true;
+            })
+            .unwrap();
+        assert_eq!(offered, !reversed);
+        reactor.apply(&[], 16, |_| panic!()).unwrap();
+    }
+}
+
+#[test]
+fn retiring_one_dependency_preserves_independently_funded_regions() {
+    let mut sibling = region();
+    sibling.orders[0].0.client_order_id.push_str("-independent");
+    sibling.orders[0].1 = Authorization::new(&sibling.orders[0].0, 100).unwrap();
+    sibling.conditions[0].key = 3;
+    let sample = Change {
+        key: 2,
+        generation: 7,
+        version: sibling.certificate,
+        cut: 1,
+        observed_ns: 10,
+        value: Some(1),
+    };
+    let mut reactor = Reactor::compile(vec![region(), sibling]).unwrap();
+    reactor.prepare();
+    reactor
+        .apply(
+            &[
+                sample,
+                Change { key: 1, ..sample },
+                Change { key: 3, ..sample },
+            ],
+            10,
+            |_| panic!(),
+        )
+        .unwrap();
+    reactor.withdraw_key(1);
+    let mut offered = Vec::new();
+    reactor.authorize(11, |t| offered.push(t.region)).unwrap();
+    assert_eq!(offered, vec![1]);
+    assert_eq!(reactor.state(0), Some(State::Withdrawn));
 }

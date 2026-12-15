@@ -339,21 +339,12 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
         assert!(book_breached(&touch, None, Some(ask)));
         assert!(book_breached(&sell, Some(bid), None));
     }
-    let guards = std::collections::BTreeMap::from([(
-        (origin.to_owned(), view::scoped_key(listing.id())),
-        vec![measure.clone(), touch.clone()],
-    )]);
-    snapshot
-        .freeze(
-            &market,
-            &mut source,
-            &priced,
-            &Default::default(),
-            guards.values().flatten(),
-            version,
-        )
-        .unwrap();
-    assert_eq!(snapshot.liveness[&(origin.to_owned(), 7)], later.monotonic_ns);
+    let mut dirty = super::Dirty { reset: true, ..Default::default() };
+    let changed = market.take_changed_slots();
+    snapshot.refresh(&market, &mut source, &mut dirty, &changed).unwrap();
+    snapshot.freeze(&priced, version);
+    assert_eq!(snapshot.clocks.liveness[&(origin.to_owned(), 7)], later.monotonic_ns);
+    assert_eq!(*snapshot.clocks, super::Clocks::at(&market));
     let priced_market = market.clone();
     // A new benchmark update enters the strategic view during the solve.
     // The answer still binds the first tick and exercises on the third.
@@ -498,5 +489,27 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     drop(handle);
     assert!(socket.try_begin().unwrap().is_none());
     drop(socket);
+    let previous = std::sync::Arc::clone(&snapshot.clocks);
+    dirty.series.insert((view::scoped_key(party.id()), view::scoped_key(quantity.id())));
+    let changed = market.take_changed_slots();
+    snapshot.refresh(&market, &mut source, &mut dirty, &changed).unwrap();
+    snapshot.freeze(&priced, version);
+    assert!(snapshot.priced(&stream, 2, version, age).is_err());
+    assert_eq!(snapshot.priced(&depth, 2, version, age).unwrap().sequence, 2);
+    assert_eq!(*snapshot.clocks, super::Clocks::at(&market));
+    let Event::BookSnapshot { listing: sibling_id, .. } = &sibling else { panic!() };
+    market.retire_subscription(origin, 7, sibling_id, BookExtent::Full, 0);
+    let changed = market.take_changed_slots();
+    assert_eq!(changed.len(), 1);
+    snapshot.refresh(&market, &mut source, &mut dirty, &changed).unwrap();
+    assert_eq!(*snapshot.clocks, super::Clocks::at(&market));
+    assert_eq!(snapshot.clocks.liveness[&(origin.to_owned(), 7)], stamp.monotonic_ns);
+    market.retire_origin(origin);
+    let changed = market.take_changed_slots();
+    snapshot.refresh(&market, &mut source, &mut dirty, &changed).unwrap();
+    snapshot.freeze(&priced, version);
+    assert!(snapshot.priced(&depth, 2, version, age).is_err());
+    assert!(snapshot.clocks.liveness.is_empty());
+    assert_eq!(previous.liveness[&(origin.to_owned(), 7)], later.monotonic_ns);
     std::fs::remove_dir_all(dir).unwrap();
 }

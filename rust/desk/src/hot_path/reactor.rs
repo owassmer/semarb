@@ -48,7 +48,40 @@ pub struct Trigger<'a> {
     pub deadline_monotonic_ns: u64,
 }
 
+// Leaves are in publication order. A failed predicate contributes zero,
+// otherwise its own exclusive freshness deadline. Updating one leaf repairs
+// only its ancestors, including when the earliest deadline moves later.
+struct Minimum<T> {
+    nodes: Vec<T>,
+}
+
+impl<T: Copy + Ord> Minimum<T> {
+    fn new(count: usize, initial: T) -> Self {
+        Self {
+            nodes: vec![initial; 2 * count.max(1)],
+        }
+    }
+
+    fn set(&mut self, position: usize, value: T) {
+        let mut node = self.nodes.len() / 2 + position;
+        self.nodes[node] = value;
+        while node > 1 {
+            node /= 2;
+            let next = self.nodes[node * 2].min(self.nodes[node * 2 + 1]);
+            if self.nodes[node] == next {
+                break;
+            }
+            self.nodes[node] = next;
+        }
+    }
+
+    fn first(&self) -> T {
+        self.nodes[1]
+    }
+}
+
 struct Plan {
+    deadlines: Minimum<u64>,
     index: usize,
     region: Region,
     expiry: u64,
@@ -78,17 +111,7 @@ impl Plan {
         if now < self.region.valid_from_ns {
             return;
         }
-        let mut deadline = self.expiry;
-        for (condition, read) in self.region.conditions.iter().zip(&self.reads) {
-            let Some(value) = read.value else { return };
-            if read.cut < condition.min_cut || value < condition.low || value > condition.high {
-                return;
-            }
-            // If age expiry would overflow, the representable policy expiry is earlier.
-            if let Some(by) = read.observed_ns.checked_add(condition.max_age_ns) {
-                deadline = deadline.min(by);
-            }
-        }
+        let deadline = self.expiry.min(self.deadlines.first());
         // The valuation cut includes unrelated receipts. A still-current set
         // of older, individually bound prices needs no invented extra tick.
         if now >= deadline {
@@ -109,6 +132,9 @@ impl Plan {
 }
 
 pub struct Reactor {
+    // Only regions complete before acknowledgement or waiting for a clock
+    // boundary enter this index. Atomic market updates take precedence.
+    wake: Minimum<(u64, usize)>,
     enabled: bool,
     plans: Vec<Plan>,
     affected: BTreeMap<u64, Vec<(usize, usize)>>,
@@ -168,6 +194,7 @@ impl Reactor {
                 });
             }
             plans.push(Plan {
+                deadlines: Minimum::new(reads.len(), 0),
                 index: plans.len(),
                 region,
                 expiry,
@@ -178,6 +205,7 @@ impl Reactor {
             });
         }
         Ok(Self {
+            wake: Minimum::new(plans.len(), (u64::MAX, usize::MAX)),
             enabled: true,
             dirty: Vec::with_capacity(plans.len()),
             plans,
@@ -207,10 +235,35 @@ impl Reactor {
         }
         self.last_ns = Some(now);
         self.enabled = true;
-        for plan in &mut self.plans {
-            plan.evaluate(now, &mut emit);
-        }
+        self.activate(now, &mut emit);
         Ok(())
+    }
+
+    pub(super) fn waiting(&self) -> bool {
+        self.enabled && self.wake.first().1 != usize::MAX
+    }
+
+    fn activate(&mut self, now: u64, emit: &mut impl FnMut(Trigger<'_>)) {
+        while self.waiting() {
+            let (at, index) = self.wake.first();
+            if at > now {
+                break;
+            }
+            self.wake.set(index, (u64::MAX, usize::MAX));
+            self.plans[index].evaluate(now, emit);
+        }
+    }
+
+    pub(super) fn withdraw_key(&mut self, key: u64) {
+        if let Some(edges) = self.affected.get(&key) {
+            for &(index, _) in edges {
+                let plan = &mut self.plans[index];
+                if plan.state == State::Armed {
+                    plan.state = State::Withdrawn;
+                    self.wake.set(index, (u64::MAX, usize::MAX));
+                }
+            }
+        }
     }
 
     pub(super) fn withdraw(&mut self) {
@@ -251,6 +304,7 @@ impl Reactor {
                 // receipt may precede another's, but never its own previous read.
                 if mixed {
                     plan.state = State::Withdrawn;
+                    self.wake.set(idx, (u64::MAX, usize::MAX));
                     fault = Some("incoherent transition");
                     continue;
                 }
@@ -260,6 +314,7 @@ impl Reactor {
                     || change.value.is_none()
                 {
                     plan.state = State::Withdrawn;
+                    self.wake.set(idx, (u64::MAX, usize::MAX));
                     continue;
                 }
                 if old.value.is_some() && change == old {
@@ -271,11 +326,27 @@ impl Reactor {
                         && (change.cut <= old.cut || change.observed_ns < old.observed_ns))
                 {
                     plan.state = State::Withdrawn;
+                    self.wake.set(idx, (u64::MAX, usize::MAX));
                     fault = Some("inconsistent dependency chronology");
                     continue;
                 }
                 plan.last_cut = Some(change.cut);
                 *old = *change;
+                let predicate = &plan.region.conditions[pos];
+                let deadline = if change.cut >= predicate.min_cut
+                    && change
+                        .value
+                        .is_some_and(|v| v >= predicate.low && v <= predicate.high)
+                {
+                    match change.observed_ns.checked_add(predicate.max_age_ns) {
+                        Some(by) => by.min(plan.expiry),
+                        // Every representable grant expires before this read.
+                        None => plan.expiry,
+                    }
+                } else {
+                    0
+                };
+                plan.deadlines.set(pos, deadline);
                 if !plan.dirty {
                     plan.dirty = true;
                     self.dirty.push(idx);
@@ -285,10 +356,16 @@ impl Reactor {
         for idx in self.dirty.drain(..) {
             let plan = &mut self.plans[idx];
             plan.dirty = false;
-            if self.enabled {
+            let start = plan.region.valid_from_ns;
+            if self.enabled && now_ns >= start {
                 plan.evaluate(now_ns, &mut emit);
+            } else if plan.state == State::Armed && plan.deadlines.first() > start.max(now_ns) {
+                self.wake.set(idx, (start, idx));
+            } else {
+                self.wake.set(idx, (u64::MAX, usize::MAX));
             }
         }
+        self.activate(now_ns, &mut emit);
         if let Some(reason) = fault {
             return Err(reason);
         }

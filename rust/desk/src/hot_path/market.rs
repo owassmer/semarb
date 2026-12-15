@@ -12,7 +12,7 @@ use tape::shm::{
 use view::{Act, Decimal64, OrderRequest, Stamp};
 
 mod bindings;
-pub use bindings::{Bindings, Dependency, Executor, Input, Live, Update};
+pub use bindings::{Bindings, Dependency, Executor, Input, Live, Source, Update};
 
 #[derive(Clone, Copy)]
 pub struct Publication {

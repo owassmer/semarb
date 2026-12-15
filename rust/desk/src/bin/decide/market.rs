@@ -161,7 +161,13 @@ impl Feed {
                             made.monotonic_ns,
                         );
                     }
-                    Observed::Series(tick) => record(tick.made),
+                    Observed::Series(tick) => {
+                        tally
+                            .dirty
+                            .series
+                            .insert((tick.name.party.clone(), tick.name.quantity.clone()));
+                        record(tick.made);
+                    }
                     Observed::Origin { made, .. }
                     | Observed::Ended { made, .. }
                     | Observed::Lifecycle { made, .. } => record(made),
@@ -184,6 +190,7 @@ impl Feed {
         let end = self.source.position();
         let mut advanced = Vec::new();
         if overlaid.reread {
+            tally.dirty.reset = true;
             // A discontinuity cleared all trials. Only publications since
             // the first retained print can start one, even on a full reread.
             for cell in folded.market.cells() {

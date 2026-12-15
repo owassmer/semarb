@@ -29,7 +29,7 @@
 //! constraints with checked prices can enter the opportunity cost of capital.
 
 use desk::markout::{latency::Routes, Fold as Markout};
-use desk::outcome::menu::{book_liveness_map, book_observed_ns, current_at, validity_ns};
+use desk::outcome::menu::{current_at, validity_ns};
 use desk::outcome::{
     credal::{source_risk, CredalSet, JointRead},
     fills::Fills,
@@ -654,7 +654,7 @@ fn prepare_at(
     deadline_monotonic_ns: u64,
     search_budget: Option<Duration>,
     force_budget_hit: bool,
-    reaction: Option<(&mut reaction::Snapshot, &mut intake::markets::Markets)>,
+    reaction: Option<(&mut reaction::Snapshot, Duration)>,
 ) -> Result<Option<Valuation>, String> {
     let cut = view.cut_u64();
     if evidence.cut > cut {
@@ -701,22 +701,37 @@ fn prepare_at(
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let issued_at = issued.monotonic_ns;
-    let mut times = InputTimes::at(view);
+    let (mut times, refresh) = match &reaction {
+        Some((snapshot, elapsed)) => (InputTimes::from_clocks(Arc::clone(&snapshot.clocks)), *elapsed),
+        None => (InputTimes::at(view), Duration::ZERO),
+    };
     let mut replacements = BTreeMap::<_, Vec<_>>::new();
     for law in &conditional {
         for claim in &law.claims {
             replacements.entry(claim.clone()).or_default().push(law);
         }
     }
+    // Every price/size on a native ladder uses the same evidence clocks.
+    // Limit-dependent guard values are built from the actual selected leg.
+    // RFQs carry their own evidence even on the same agreement.
+    let mut checked = std::collections::HashMap::<_, Result<(), String>>::new();
     scoped.require_inputs(|leg| {
-        times.require_current(&view.market, leg, &fixings, &dependencies, issued, &replacements)
+        let mut check = || {
+            times.require_current(&view.market, leg, &fixings, &dependencies, issued, &replacements)
+        };
+        if leg.quote.is_some() {
+            return check();
+        }
+        let immediate = leg.mode.immediate();
+        let needs_bid = !immediate && leg.side == Side::Buy;
+        let key = (leg.origin.clone(), leg.listing.clone(), immediate, needs_bid);
+        checked.entry(key).or_insert_with(check).clone()
     });
+    drop(checked);
     let menu = menu_digest(&scoped);
     let obs_law_count = obs_laws.laws.len();
-    if let Some((snapshot, source)) = reaction {
-        let guards = dependencies.values().flatten()
-            .chain(conditional.iter().flat_map(|law| &law.guards));
-        snapshot.freeze(&view.market, source, &scoped, &fixings, guards, menu)?;
+    if let Some((snapshot, _)) = reaction {
+        snapshot.freeze(&scoped, menu);
     }
     // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
     let (credal, refused) = CredalSet::from_system_one(lowered, &source_risk(2), kinds)?;
@@ -785,7 +800,7 @@ fn prepare_at(
     if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
         eprintln!(
             "decision {cut} menu {:?} pricing {:?} fills {fill_law_count} rewards {reward_law_count} observations {obs_law_count} latent {zstar_law_count}",
-            t1 - t0, t1b - t1
+            t1 - t0, refresh + (t1b - t1)
         );
     }
     let concurrent = search_budget.is_some() && !conditional.is_empty();
@@ -837,7 +852,10 @@ fn prepare_at(
                 let t3 = t2;
                 let timing = json!({
                     "menus": (t1 - t0).as_secs_f64(),
-                    "credal": (t1b - t1).as_secs_f64(),
+                    // The live index freezes before borrowing the evidence.
+                    // Charge that work to the same stage as replay reconstruction.
+                    "credal": (refresh + (t1b - t1)).as_secs_f64(),
+                    "execution_index_refresh": refresh.as_secs_f64(),
                     "searches": (t2 - t1b).as_secs_f64(),
                     "decide": (t3 - t2).as_secs_f64(),
                     "columns": joint.columns.len(),
@@ -1570,6 +1588,7 @@ struct Checkpoint {
 /// head over published fixing series, the markout fold (at measured arrival delays only), the
 /// size-octave marginal + settlement-conditioned fill counts, and resting-quote reward counts.
 struct Tally {
+    dirty: reaction::Dirty,
     one: SystemOne,
     kept: Option<LoweredJointRelation>,
     obs: ObservationHead,
@@ -1650,6 +1669,7 @@ impl Tally {
 
     fn with_s1_mode(s1_deferred_mode: bool) -> Result<Self, String> {
         Ok(Self {
+            dirty: reaction::Dirty { reset: true, ..Default::default() },
             one: SystemOne::new(SYSTEM_ONE)?,
             kept: None,
             obs: ObservationHead::new(&source_risk(1)),
@@ -1703,6 +1723,7 @@ impl Tally {
                 }
             }
         }
+        self.dirty.step(&applied.outcome);
         self.step_live(&applied.receipt, view, &applied.outcome)?;
         if self.checkpoint.as_ref().is_some_and(|c| c.seed.source.cut <= self.cut) {
             let Checkpoint { seed, full_observations, .. } =
@@ -2141,6 +2162,7 @@ fn recover_live_gap(
     if repaired.chain() != Some(*chain) || repaired.next() > target {
         return Err("recovery did not join the publisher at the target".into());
     }
+    tally.dirty.reset = true;
     follower.resume(repaired);
     Ok(())
 }
@@ -2199,43 +2221,22 @@ struct InputTimes {
     // A fresh native order can still lack a current observation branch.
     // Only a replacement covering that claim may make it executable.
     conditional_only: std::collections::BTreeSet<(String, Key, bool)>,
-    books: BTreeMap<(String, Key), u64>,
+    clocks: Arc<reaction::Clocks>,
     makers: BTreeMap<(String, Key), MakerTouch>,
-    streams: BTreeMap<(Key, Key), Option<u64>>,
 }
 
 impl InputTimes {
     fn at(view: &Folded) -> Self {
-        let liveness = book_liveness_map(&view.market);
-        let mut books = BTreeMap::new();
-        for cell in view.market.cells() {
-            let stream_stamp = cell
-                .book
-                .as_ref()
-                .map(|b| (b.stream_id, b.updated_at.monotonic_ns))
-                .or_else(|| cell.top.as_ref().map(|b| (b.stream_id, b.updated_at.monotonic_ns)));
-            if let Some((stream_id, ns)) = stream_stamp {
-                let observed = book_observed_ns(&liveness, &cell.origin, stream_id, ns);
-                books.insert(
-                    (cell.origin.clone(), scoped_key(cell.listing.id())),
-                    observed,
-                );
-            }
-        }
-        let mut streams = BTreeMap::new();
-        for tick in view.market.stream_ticks().values() {
-            let key = (scoped_key(tick.party.id()), scoped_key(tick.quantity.id()));
-            streams
-                .entry(key)
-                .and_modify(|t| *t = None)
-                .or_insert(Some(tick.stamp.monotonic_ns));
-        }
-        Self { books, streams, makers: BTreeMap::new(), conditional_only: Default::default() }
+        Self::from_clocks(Arc::new(reaction::Clocks::at(&view.market)))
+    }
+
+    fn from_clocks(clocks: Arc<reaction::Clocks>) -> Self {
+        Self { clocks, makers: BTreeMap::new(), conditional_only: Default::default() }
     }
 
     fn book(&self, origin: &str, listing: &Agreement) -> Result<u64, String> {
-        self.books.get(&(origin.to_owned(), scoped_key(listing.id())))
-            .copied().ok_or_else(|| format!("no current book at {origin}"))
+        self.clocks.observed(&(origin.to_owned(), scoped_key(listing.id())))
+            .ok_or_else(|| format!("no current book at {origin}"))
     }
 
     fn oldest(&self, mut first: u64, guards: &[QuoteGuard], at: u64) -> Result<u64, String> {
@@ -2246,10 +2247,9 @@ impl InputTimes {
             let observed = match &guard.source {
                 GuardSource::Book { origin, listing } => self.book(origin, listing)?,
                 GuardSource::Stream { party, quantity } => self
-                    .streams
+                    .clocks.streams
                     .get(&(scoped_key(party.id()), scoped_key(quantity.id())))
                     .copied()
-                    .flatten()
                     .ok_or("guard lacks a unique publisher observation")?,
             };
             if observed > at {
@@ -2282,7 +2282,7 @@ impl InputTimes {
         let at = issued.monotonic_ns;
         let native = match &leg.quote {
             Some(quote) => self.oldest(quote.oldest_input_ns, &quote.guards, at)?,
-            None => *self.books.get(&key).ok_or("order lacks a book")?,
+            None => self.clocks.observed(&key).ok_or("order lacks a book")?,
         };
         let immediate = leg.quote.is_some() || leg.mode.immediate();
         current_at(native, at, immediate)?;
@@ -2575,6 +2575,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 None => &[],
             };
             let read = market.read(&mut follower, &mut tally)?;
+            let refreshing = Instant::now();
+            let changed = follower.market_mut().take_changed_slots();
+            snapshot.refresh(&follower.folded().market, &mut market.source, &mut tally.dirty, &changed)?;
+            let refresh = refreshing.elapsed();
             let prepared = tally.borrow_evidence(zstar_reads).and_then(|mut evidence| {
                 evidence.market = Some(read);
                 prepare_at(
@@ -2587,7 +2591,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     0,
                     budget,
                     false,
-                    Some((&mut snapshot, &mut market.source)),
+                    Some((&mut snapshot, refresh)),
                 )
             });
             match prepared {
