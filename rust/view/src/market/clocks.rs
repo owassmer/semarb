@@ -1,0 +1,182 @@
+//! One clock per currently selected market input. Continuity is local to
+//! an origin, connection and epoch. A top is selected only without a full
+//! book. A streamless observation stands on its own receipt.
+use super::{pages::Pages, Cell, Market};
+use crate::{scoped_key, Key};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+type BookKey = (String, Key);
+type Series = (Key, Key);
+type Socket = (String, u64, u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    stream: u64,
+    epoch: u64,
+    raw: u64,
+    receipt: u64,
+}
+
+impl Stamp {
+    fn selected(cell: &Cell) -> Option<Self> {
+        if let Some(book) = &cell.book {
+            return Some(Self {
+                stream: book.stream_id,
+                epoch: book.epoch,
+                raw: book.updated_at.monotonic_ns,
+                receipt: book.cut,
+            });
+        }
+        cell.top.as_ref().map(|top| Self {
+            stream: top.stream_id,
+            epoch: top.epoch,
+            raw: top.updated_at.monotonic_ns,
+            receipt: top.cut,
+        })
+    }
+
+    fn socket(&self, origin: &str) -> Option<Socket> {
+        (self.stream != 0).then(|| (origin.to_owned(), self.stream, self.epoch))
+    }
+}
+
+/// Immutable pricing, authorization and reaction evidence for one cut.
+/// Revision counts freezes within the writer, including repeated ledger
+/// cuts where the public market overlay has moved.
+#[derive(Clone, Debug, Default)]
+pub struct MarketClocks {
+    pub cut: u64,
+    pub revision: u64,
+    books: Pages<BookKey, Stamp>,
+    latest: Pages<Socket, u64>,
+    series: Pages<Series, u64>,
+}
+
+impl MarketClocks {
+    pub fn at(market: &Market, cut: u64) -> Self {
+        let mut index = MarketClockIndex::default();
+        index.bootstrap(market, cut);
+        Arc::unwrap_or_clone(index.current)
+    }
+
+    fn arrival(&self, origin: &str, stamp: Stamp) -> Option<u64> {
+        match stamp.socket(origin) {
+            Some(socket) => self.latest.get(&socket).copied(),
+            None => Some(stamp.raw),
+        }
+    }
+
+    pub fn observed(&self, key: &BookKey) -> Option<u64> {
+        self.arrival(&key.0, *self.books.get(key)?)
+    }
+
+    /// Only the selected publication may borrow its socket's continuity.
+    pub fn publication(&self, key: &BookKey, stream: u64, raw: u64) -> Option<u64> {
+        let stamp = *self.books.get(key)?;
+        if (stamp.stream, stamp.raw) != (stream, raw) {
+            return None;
+        }
+        self.arrival(&key.0, stamp)
+    }
+
+    pub fn stream(&self, key: &Series) -> Option<u64> {
+        self.series.get(key).copied()
+    }
+
+    fn update_series(&mut self, market: &Market, key: &Series) {
+        let (party, quantity) = key;
+        let mut rows = market
+            .stream_ticks()
+            .range((party.clone(), quantity.clone(), String::new())..)
+            .take_while(|((p, q, _), _)| p == party && q == quantity);
+        match (rows.next(), rows.next()) {
+            (Some((_, tick)), None) => self.series.insert(key.clone(), tick.stamp.monotonic_ns),
+            _ => self.series.remove(key),
+        }
+    }
+}
+
+/// The only mutable clock producer. Removing a selected book can move the
+/// socket clock backwards. Keep identical arrival stamps on distinct slots.
+#[derive(Default)]
+pub struct MarketClockIndex {
+    current: Arc<MarketClocks>,
+    members: BTreeMap<Socket, BTreeSet<(u64, usize)>>,
+}
+
+impl MarketClockIndex {
+    fn update(&mut self, slot: usize, cell: &Cell) {
+        let key = (cell.origin.clone(), scoped_key(cell.listing.id()));
+        let snapshot = Arc::make_mut(&mut self.current);
+        let next = Stamp::selected(cell);
+        let old = snapshot.books.get(&key).copied();
+        if old == next {
+            return;
+        }
+        if let Some(stamp) = old {
+            if let Some(socket) = stamp.socket(&cell.origin) {
+                let members = self.members.get_mut(&socket).expect("selected socket");
+                members.remove(&(stamp.raw, slot));
+                if let Some(&(last, _)) = members.last() {
+                    snapshot.latest.insert(socket, last);
+                } else {
+                    self.members.remove(&socket);
+                    snapshot.latest.remove(&socket);
+                }
+            }
+        }
+        if let Some(stamp) = next {
+            if let Some(socket) = stamp.socket(&cell.origin) {
+                let members = self.members.entry(socket.clone()).or_default();
+                members.insert((stamp.raw, slot));
+                snapshot
+                    .latest
+                    .insert(socket, members.last().expect("published book").0);
+            }
+            snapshot.books.insert(key, stamp);
+        } else {
+            snapshot.books.remove(&key);
+        }
+    }
+
+    fn bootstrap(&mut self, market: &Market, cut: u64) {
+        let clocks = Arc::make_mut(&mut self.current);
+        clocks.cut = cut;
+        clocks.revision = 1;
+        for (party, quantity, _) in market.stream_ticks().keys() {
+            clocks.update_series(market, &(party.clone(), quantity.clone()));
+        }
+        for (slot, cell) in market.cells().iter().enumerate() {
+            self.update(slot, cell);
+        }
+    }
+
+    /// Consume the same slot drain as the menu and the same changed series
+    /// as reaction. A new writer starts with a new index.
+    pub fn freeze(
+        &mut self,
+        market: &Market,
+        cut: u64,
+        changed: &BTreeSet<usize>,
+        series: &BTreeSet<Series>,
+    ) -> Arc<MarketClocks> {
+        if self.current.revision == 0 {
+            self.bootstrap(market, cut);
+        } else {
+            let clocks = Arc::make_mut(&mut self.current);
+            clocks.cut = cut;
+            clocks.revision = clocks
+                .revision
+                .checked_add(1)
+                .expect("clock revision exhausted");
+            for key in series {
+                clocks.update_series(market, key);
+            }
+            for &slot in changed {
+                self.update(slot, &market.cells()[slot]);
+            }
+        }
+        self.current.clone()
+    }
+}

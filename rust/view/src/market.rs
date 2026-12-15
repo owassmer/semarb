@@ -15,6 +15,10 @@
 //! What a book is evidence of is named by its observation (origin, stream, epoch, sequence and
 //! cut), which the tape re-derives exactly; the cell keeps no lineage of the deltas behind it.
 
+mod clocks;
+pub(crate) mod pages;
+pub use clocks::{MarketClockIndex, MarketClocks};
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
