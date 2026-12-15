@@ -216,7 +216,7 @@ impl Market<'_> {
                             party: b.party.clone(),
                             quantity: b.quantity.clone(),
                         },
-                        low: Some(b.value.clone()),
+                        low: Some(bid),
                         high: None,
                     },
                     QuoteGuard {
@@ -225,7 +225,7 @@ impl Market<'_> {
                             quantity: a.quantity.clone(),
                         },
                         low: None,
-                        high: Some(a.value.clone()),
+                        high: Some(ask),
                     },
                 ],
             });
