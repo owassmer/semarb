@@ -27,6 +27,7 @@ mod chain;
 mod direction;
 mod eliminate;
 mod separate;
+mod support;
 mod surplus;
 pub use surplus::strict_entries;
 #[cfg(test)]
@@ -58,6 +59,92 @@ struct Cut {
     activity: Vec<Q>,
     flow: Vec<Q>,
     height: Q,
+}
+
+/// Floor E_P[W(x) - W(h)] for the *same* P and world. Held wealth
+/// and continuation cancel pointwise. Prices from the log problem
+/// propose a nonnegative dual in wealth units. The exact minimum on the
+/// resulting cash flows checks it even if the proposal is suboptimal.
+pub fn cash_difference_floor(
+    d: &FactoredDomain,
+    units: &[Q],
+    hold: &[Q],
+    checked: &WorstCase,
+) -> Result<Q> {
+    use exact::factored::{secant_minimum, FactoredScope};
+    verdict_to_result(check_domain(d, units))?;
+    if hold.len() != d.columns || checked.dual.rows.len() != d.bounds.len() {
+        return Err(invalid("cash comparison dimensions"));
+    }
+    let delta: Vec<_> = units.iter().zip(hold).map(|(x, h)| x.sub(h)).collect();
+    let mut y = Vec::with_capacity(d.bounds.len());
+    for (price, bound) in checked.dual.rows.iter().zip(&d.bounds) {
+        if price.is_negative() {
+            return Err(invalid("negative evidence price"));
+        }
+        let scale = if bound.is_negative() {
+            &checked.lower.wealth_min
+        } else {
+            &checked.lower.wealth_max
+        };
+        if scale.is_negative() {
+            return Err(invalid("negative wealth scale"));
+        }
+        y.push(price.mul(scale));
+    }
+    let mut scopes = Vec::new();
+    let mut joint_scope = vec![false; d.scopes.len()];
+    let mut indices = vec![None; d.scopes.len()];
+    for atom in &d.atoms {
+        if !y[atom.row].is_zero() {
+            for test in &atom.tests {
+                joint_scope[test.scope] = true;
+            }
+        }
+    }
+    for (s, scope) in d.scopes.iter().enumerate() {
+        let terms: Vec<_> = scope
+            .terms
+            .iter()
+            .filter(|term| !y[term.row].is_zero())
+            .cloned()
+            .collect();
+        if !joint_scope[s]
+            && terms.is_empty()
+            && scope.legs.iter().all(|l| delta[l.column].is_zero())
+        {
+            continue;
+        }
+        indices[s] = Some(scopes.len());
+        scopes.push(FactoredScope {
+            worlds: scope.worlds,
+            base: vec![Q::zero(); scope.worlds],
+            continuation: vec![Q::zero(); scope.worlds],
+            legs: scope.legs.clone(),
+            terms,
+        });
+    }
+    let mut atoms: Vec<_> = d
+        .atoms
+        .iter()
+        .filter(|atom| !y[atom.row].is_zero())
+        .cloned()
+        .collect();
+    for atom in &mut atoms {
+        for test in &mut atom.tests {
+            test.scope =
+                indices[test.scope].ok_or_else(|| invalid("missing joint cash predicate"))?;
+        }
+    }
+    let change = FactoredDomain {
+        free_wealth: Q::zero(),
+        columns: d.columns,
+        bounds: d.bounds.clone(),
+        scopes,
+        atoms,
+    };
+    let credit = q_dot(&y, &d.bounds)?;
+    Ok(secant_minimum(&change, &credit, &Q::one(), &delta, &y))
 }
 
 fn cash(domain: &FactoredDomain, p: &FactoredPoint) -> Vec<Q> {
@@ -332,6 +419,7 @@ fn adverse_law(
 
 /// A feasible common law supplies both the non-vacuity witness and the
 /// tangent which bounds all portfolios, not just the proposed allocation.
+#[derive(Clone)]
 struct Support {
     points: Vec<FactoredPoint>,
     masses: Vec<Q>,
@@ -349,106 +437,6 @@ impl Support {
             }
         }
         Self { points, masses }
-    }
-}
-
-/// Minimize total row shortfall. Centering each column by its required
-/// expectation moves b into the matrix. A row already satisfied at every
-/// point in the current hull has optimal price zero; add it on violation.
-/// Separation always runs on the original joint domain.
-fn initial_support(
-    d: &FactoredDomain,
-    terms: u64,
-    hold: &[Q],
-    contact: FactoredPoint,
-) -> Result<(Vec<Cut>, Support)> {
-    let (held, _, activity) = evaluate(d, hold, &contact)?;
-    let mut cuts = vec![tangent(d, contact.clone(), &held, terms, hold)?];
-    if activity.iter().zip(&d.bounds).all(|(a, b)| !q_lt(a, b)) {
-        return Ok((
-            cuts,
-            Support {
-                points: vec![contact],
-                masses: vec![Q::one()],
-            },
-        ));
-    }
-    let mut flat = d.clone();
-    for s in &mut flat.scopes {
-        s.continuation.fill(Q::zero());
-    }
-    let zero = vec![Q::zero(); d.columns];
-    let mut active = Vec::new();
-    let mut included = vec![false; d.bounds.len()];
-    loop {
-        check_deadline()?;
-        let last = cuts.last().ok_or_else(|| invalid("empty phase one"))?;
-        for (r, (a, b)) in last.activity.iter().zip(&d.bounds).enumerate() {
-            if !included[r] && q_lt(a, b) {
-                active.push(r);
-                included[r] = true;
-            }
-        }
-        let mut rows = Rows::default();
-        let t = active.len();
-        for j in 0..t {
-            let i = rows.push(Q::one());
-            rows.add(i, j, Q::one());
-        }
-        for cut in &cuts {
-            let i = rows.push(Q::zero());
-            for (j, &r) in active.iter().enumerate() {
-                rows.add(i, j, cut.activity[r].sub(&d.bounds[r]));
-            }
-            rows.add(i, t, Q::one());
-            rows.add(i, t + 1, Q::one().neg());
-        }
-        let mut cost = vec![Q::zero(); t];
-        cost.extend([Q::one().neg(), Q::one()]);
-        let lp = rows.minimize(cost, &mut GrowingMaster::default())?;
-        let shortfall = lp.objective.neg();
-        if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
-            eprintln!(
-                "support: n={} active={t} rows={} pivots={} cuts={}",
-                d.columns,
-                d.bounds.len(),
-                lp.pivots,
-                cuts.len()
-            );
-        }
-        if shortfall.is_zero() {
-            let support = Support::from_master(&cuts, &lp);
-            return Ok((cuts, support));
-        }
-        let mut y = vec![Q::zero(); d.bounds.len()];
-        for (&r, price) in active.iter().zip(&lp.primal) {
-            y[r] = price.clone();
-        }
-        let (least, mut p) = price(&flat, &zero, &y, &Q::zero(), &Q::zero())?;
-        // At zero prices whole sets of simultaneous contacts tie. Retain
-        // the initial contacts on every bit absent from the separating
-        // objective. Otherwise a new settlement point gratuitously
-        // violates all unrelated execution floors.
-        for (s, scope) in d.scopes.iter().enumerate() {
-            let mut priced = vec![false; scope.legs.len()];
-            for term in &scope.terms {
-                if term.world == p.worlds[s] && !y[term.row].is_zero() {
-                    for &leg in &term.legs {
-                        priced[leg] = true;
-                    }
-                }
-            }
-            for (i, bound) in priced.into_iter().enumerate() {
-                if !bound {
-                    p.fills[s][i] = contact.fills[s][i];
-                }
-            }
-        }
-        if !q_lt(&least.add(&q_dot(&y, &d.bounds)?), &shortfall) {
-            return Err(invalid("no joint law satisfies the credal rows"));
-        }
-        let anchor = evaluate(d, hold, &p)?.0;
-        cuts.push(tangent(d, p, &anchor, terms, hold)?);
     }
 }
 
@@ -854,11 +842,16 @@ fn solve_master(
             }
         }
     }
-    let (cuts, support) = initial_support(d, terms, hold, direction::contact(d))?;
+    let support = support::feasible(d)?;
     if goal == Goal::Publish {
         if let Some(certified) = direction::incumbent(problem, hold, upper, terms, &support)? {
             return Ok(certified);
         }
+    }
+    let mut cuts = Vec::with_capacity(support.points.len());
+    for point in support.points {
+        let anchor = evaluate(d, hold, &point)?.0;
+        cuts.push(tangent(d, point, &anchor, terms, hold)?);
     }
     let mut search = Search {
         problem,

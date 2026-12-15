@@ -1,0 +1,504 @@
+//! Feasibility depends on evidence rows, not on the number of portfolios.
+//! Split the row/scope incidence graph including every joint predicate.
+//! One common uniform variate couples the resulting local witnesses without
+//! taking their Cartesian product. This produces a feasible starting law
+//! only. The optimizer and the checker retain the full joint ambiguity set.
+use super::*;
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+struct Component {
+    scopes: Vec<usize>,
+    rows: Vec<usize>,
+    atoms: Vec<usize>,
+}
+
+fn root(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+fn components(d: &FactoredDomain) -> Vec<Component> {
+    let n = d.scopes.len();
+    let mut parent: Vec<_> = (0..n + d.bounds.len()).collect();
+    let mut join = |scope, row| {
+        let s = root(&mut parent, scope);
+        let r = root(&mut parent, n + row);
+        parent[r] = s;
+    };
+    for (s, scope) in d.scopes.iter().enumerate() {
+        for term in &scope.terms {
+            join(s, term.row);
+        }
+    }
+    for atom in &d.atoms {
+        for test in &atom.tests {
+            join(test.scope, atom.row);
+        }
+    }
+    let mut groups = BTreeMap::<usize, Component>::new();
+    for r in 0..d.bounds.len() {
+        groups
+            .entry(root(&mut parent, n + r))
+            .or_default()
+            .rows
+            .push(r);
+    }
+    // Scopes absent from all evidence rows may retain the initial contact.
+    for s in 0..n {
+        if let Some(group) = groups.get_mut(&root(&mut parent, s)) {
+            group.scopes.push(s);
+        }
+    }
+    for (a, atom) in d.atoms.iter().enumerate() {
+        groups
+            .entry(root(&mut parent, n + atom.row))
+            .or_default()
+            .atoms
+            .push(a);
+    }
+    groups.into_values().collect()
+}
+
+impl Component {
+    fn domain(&self, d: &FactoredDomain) -> FactoredDomain {
+        let row = |r| {
+            self.rows
+                .binary_search(&r)
+                .expect("component contains the entire row")
+        };
+        let mut scopes = Vec::new();
+        for &s in &self.scopes {
+            let mut scope = d.scopes[s].clone();
+            // Phase one uses only the original worlds, bits and row coefficients.
+            scope.continuation.fill(Q::zero());
+            for leg in &mut scope.legs {
+                leg.column = 0;
+            }
+            for term in &mut scope.terms {
+                term.row = row(term.row);
+            }
+            scopes.push(scope);
+        }
+        let mut atoms = Vec::new();
+        for &i in &self.atoms {
+            let mut atom = d.atoms[i].clone();
+            atom.row = row(atom.row);
+            for test in &mut atom.tests {
+                test.scope = self
+                    .scopes
+                    .binary_search(&test.scope)
+                    .expect("joint predicate in component");
+            }
+            atoms.push(atom);
+        }
+        FactoredDomain {
+            free_wealth: Q::one(),
+            columns: 1,
+            scopes,
+            bounds: self.rows.iter().map(|&r| d.bounds[r].clone()).collect(),
+            atoms,
+        }
+    }
+}
+
+struct Marginal {
+    scopes: Vec<usize>,
+    support: Support,
+    cursor: usize,
+    end: Q,
+}
+
+/// The next interval ends at the first cumulative probability boundary
+/// in any marginal. Sorting locally is unnecessary: any order is valid.
+fn couple(mut point: FactoredPoint, mut parts: Vec<Marginal>) -> Result<Support> {
+    let mut start = Q::zero();
+    let mut points = Vec::new();
+    let mut masses = Vec::new();
+    while q_lt(&start, &Q::one()) {
+        check_deadline()?;
+        let mut end = Q::one();
+        for part in &mut parts {
+            if part.end == start {
+                let atom = part
+                    .support
+                    .points
+                    .get(part.cursor)
+                    .ok_or_else(|| invalid("short marginal mass"))?;
+                for (i, &s) in part.scopes.iter().enumerate() {
+                    point.worlds[s] = atom.worlds[i];
+                    point.fills[s].clone_from(&atom.fills[i]);
+                }
+                part.end = part.end.add(&part.support.masses[part.cursor]);
+                part.cursor += 1;
+            }
+            end = end.min(&part.end);
+        }
+        if !q_lt(&start, &end) {
+            return Err(invalid("nonpositive marginal mass"));
+        }
+        points.push(point.clone());
+        masses.push(end.sub(&start));
+        start = end;
+    }
+    if parts
+        .iter()
+        .any(|part| part.end != Q::one() || part.cursor != part.support.points.len())
+    {
+        return Err(invalid("excess marginal mass"));
+    }
+    Ok(Support { points, masses })
+}
+
+/// Find a feasible law with a supporting hyperplane at the incumbent.
+/// For H in [L,U], L U cash/H <= max(L cash,U cash). Encode the
+/// negative of the right side as a linear activity for each possible
+/// change of sign. Infeasibility here leaves the original problem open.
+/// The caller verifies the actual gradient over the funding polytope.
+pub(super) fn adverse(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<Option<Support>> {
+    use exact::factored::FactoredTerm;
+    let (low, high) = wealth_range(d, hold);
+    let mut model = d.clone();
+    let mut changes = vec![Vec::new(); d.columns];
+    for (j, rows) in changes.iter_mut().enumerate() {
+        if q_lt(&hold[j], &upper[j]) {
+            rows.push((model.bounds.len(), false));
+            model.bounds.push(Q::zero());
+        }
+        if hold[j].is_positive() {
+            rows.push((model.bounds.len(), true));
+            model.bounds.push(Q::zero());
+        }
+    }
+    for scope in &mut model.scopes {
+        check_deadline()?;
+        for (index, leg) in scope.legs.iter().enumerate() {
+            for &(row, retire) in &changes[leg.column] {
+                for (world, value) in leg.cash.iter().enumerate() {
+                    if value.is_zero() {
+                        continue;
+                    }
+                    let signed = if retire { value.clone() } else { value.neg() };
+                    let scale = if signed.is_negative() { &high } else { &low };
+                    scope.terms.push(FactoredTerm {
+                        row,
+                        world,
+                        legs: vec![index],
+                        coefficient: signed.mul(scale),
+                    });
+                }
+            }
+        }
+        scope.terms.sort_by_key(|t| (t.world, t.row));
+    }
+    solve(&model)
+}
+
+pub(super) fn feasible(d: &FactoredDomain) -> Result<Support> {
+    solve(d)?.ok_or_else(|| invalid("no joint law satisfies the credal rows"))
+}
+
+fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
+    let contact = direction::contact(d);
+    let zero = vec![Q::zero(); d.columns];
+    let activity = evaluate(d, &zero, &contact)?.2;
+    let mut parts = Vec::new();
+    for group in components(d) {
+        check_deadline()?;
+        if group
+            .rows
+            .iter()
+            .all(|&r| !q_lt(&activity[r], &d.bounds[r]))
+        {
+            continue;
+        }
+        if group.scopes.is_empty() {
+            return Ok(None);
+        }
+        let local = group.domain(d);
+        let Some(support) = phase_one(&local)? else {
+            return Ok(None);
+        };
+        parts.push(Marginal {
+            scopes: group.scopes,
+            support,
+            cursor: 0,
+            end: Q::zero(),
+        });
+    }
+    couple(contact, parts).map(Some)
+}
+
+/// When all positive conjunctions can share a common end of [0,p)
+/// and all negative pairs can take opposite ends, the projection onto
+/// world and execution masses is exact. In particular this captures
+/// payments conditional on a quote staying unfilled. Mixed-sign cycles
+/// and joint world predicates need the full separation problem.
+pub(super) fn orientations(d: &FactoredDomain) -> Option<Vec<Vec<bool>>> {
+    if !d.atoms.is_empty() {
+        return None;
+    }
+    let mut polarities = Vec::new();
+    for scope in &d.scopes {
+        let mut edges = vec![Vec::new(); scope.legs.len()];
+        for term in &scope.terms {
+            let Some((&first, rest)) = term.legs.split_first() else {
+                continue;
+            };
+            let opposite = term.coefficient.is_negative();
+            if opposite && rest.len() > 1 {
+                return None;
+            }
+            for &leg in rest {
+                edges[first].push((leg, opposite));
+                edges[leg].push((first, opposite));
+            }
+        }
+        let mut suffix = vec![false; edges.len()];
+        let mut seen = vec![false; edges.len()];
+        let mut stack = Vec::new();
+        for i in 0..edges.len() {
+            if seen[i] {
+                continue;
+            }
+            stack.push(i);
+            seen[i] = true;
+            while let Some(j) = stack.pop() {
+                for &(leg, opposite) in &edges[j] {
+                    let end = suffix[j] ^ opposite;
+                    if !seen[leg] {
+                        suffix[leg] = end;
+                        seen[leg] = true;
+                        stack.push(leg);
+                    } else if suffix[leg] != end {
+                        return None;
+                    }
+                }
+            }
+        }
+        polarities.push(suffix);
+    }
+    Some(polarities)
+}
+
+fn linear(d: &FactoredDomain, suffix: &[Vec<bool>]) -> Result<Option<Support>> {
+    // Bound each row price by one. The dual then pays unit cost for any
+    // violated mass, and a zero optimum is exact feasibility.
+    let mut matrix = Rows::default();
+    for r in 0..d.bounds.len() {
+        let i = matrix.push(Q::one());
+        matrix.add(i, r, Q::one());
+    }
+    let mut cost = Vec::new();
+    let events = direction::price_worlds(&mut matrix, &mut cost, d, None)?;
+    let lp = matrix.minimize(cost, &mut GrowingMaster::default())?;
+    if !lp.objective.is_zero() {
+        return Ok(None);
+    }
+    reconstruct(d, &events, &lp.dual, suffix).map(Some)
+}
+
+pub(super) fn reconstruct(
+    d: &FactoredDomain,
+    events: &[Vec<usize>],
+    prices: &[Q],
+    suffix: &[Vec<bool>],
+) -> Result<Support> {
+    let mut parts = Vec::new();
+    for (s, worlds) in events.iter().enumerate() {
+        check_deadline()?;
+        let mut points = Vec::new();
+        let mut masses = Vec::new();
+        let n = d.scopes[s].legs.len();
+        for (world, &event) in worlds.iter().enumerate() {
+            let mass = prices[event].neg();
+            if mass.is_zero() {
+                continue;
+            }
+            let splits: Vec<_> = prices[event + 1..event + 1 + n]
+                .iter()
+                .zip(&suffix[s])
+                .map(|(price, right)| if *right { mass.add(price) } else { price.neg() })
+                .collect();
+            let mut start = Q::zero();
+            while q_lt(&start, &mass) {
+                let mut end = mass.clone();
+                let mut bits = Vec::with_capacity(n);
+                for (split, right) in splits.iter().zip(&suffix[s]) {
+                    let before = q_lt(&start, split);
+                    if before {
+                        end = end.min(split);
+                    }
+                    bits.push(before ^ *right);
+                }
+                points.push(FactoredPoint {
+                    worlds: vec![world],
+                    fills: vec![bits],
+                });
+                masses.push(end.sub(&start));
+                start = end;
+            }
+        }
+        parts.push(Marginal {
+            scopes: vec![s],
+            support: Support { points, masses },
+            cursor: 0,
+            end: Q::zero(),
+        });
+    }
+    couple(seed(d), parts)
+}
+
+/// Try the common-uniform coupling of the local marginals before
+/// separating joint predicates. Relax entire rows touched by atoms,
+/// including any local terms in those rows. Only a witness satisfying
+/// every original row can leave this function.
+fn coupled_witness(d: &FactoredDomain) -> Result<Option<Support>> {
+    let mut joint = vec![false; d.bounds.len()];
+    let mut local = d.clone();
+    for atom in local.atoms.drain(..) {
+        joint[atom.row] = true;
+        local.bounds[atom.row] = Q::zero();
+    }
+    for scope in &mut local.scopes {
+        scope.terms.retain(|term| !joint[term.row]);
+    }
+    let Some(candidate) = solve(&local)? else {
+        return Ok(None);
+    };
+    let mut totals = vec![Q::zero(); d.bounds.len()];
+    let zero = vec![Q::zero(); d.columns];
+    for (point, mass) in candidate.points.iter().zip(&candidate.masses) {
+        check_deadline()?;
+        let activity = evaluate(d, &zero, point)?.2;
+        for (total, value) in totals.iter_mut().zip(activity) {
+            if !value.is_zero() {
+                *total = total.add(&mass.mul(&value));
+            }
+        }
+    }
+    if totals.iter().zip(&d.bounds).any(|(a, b)| q_lt(a, b)) {
+        return Ok(None);
+    }
+    Ok(Some(candidate))
+}
+
+/// Minimize total row shortfall. Centering each column by its required
+/// expectation moves b into the matrix. A row already satisfied at every
+/// point in the current hull has optimal price zero; add it on violation.
+/// Separation always runs on the original joint domain.
+fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
+    if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
+        eprintln!(
+            "law: rows={} scopes={} worlds={} legs={} atoms={} products={}",
+            d.bounds.len(),
+            d.scopes.len(),
+            d.scopes.iter().map(|s| s.worlds).sum::<usize>(),
+            d.scopes.iter().map(|s| s.legs.len()).sum::<usize>(),
+            d.atoms.len(),
+            d.scopes
+                .iter()
+                .flat_map(|s| &s.terms)
+                .filter(|t| t.legs.len() > 1)
+                .count()
+        );
+    }
+    if !d.atoms.is_empty() {
+        if let Some(witness) = coupled_witness(d)? {
+            return Ok(Some(witness));
+        }
+    }
+    if let Some(suffix) = orientations(d) {
+        return linear(d, &suffix);
+    }
+    let contact = direction::contact(d);
+    let zero = [Q::zero()];
+    let mut points = vec![contact.clone()];
+    let mut values = vec![evaluate(d, &zero, &contact)?.2];
+    let mut active = Vec::new();
+    let mut included = vec![false; d.bounds.len()];
+    let mut master = GrowingMaster::default();
+    loop {
+        check_deadline()?;
+        let last = values.last().ok_or_else(|| invalid("empty phase one"))?;
+        for (r, (a, b)) in last.iter().zip(&d.bounds).enumerate() {
+            if !included[r] && q_lt(a, b) {
+                master = GrowingMaster::default();
+                active.push(r);
+                included[r] = true;
+            }
+        }
+        let mut rows = Rows::default();
+        let t = active.len();
+        for j in 0..t {
+            let i = rows.push(Q::one());
+            rows.add(i, j, Q::one());
+        }
+        for activity in &values {
+            let i = rows.push(Q::zero());
+            for (j, &r) in active.iter().enumerate() {
+                rows.add(i, j, activity[r].sub(&d.bounds[r]));
+            }
+            rows.add(i, t, Q::one());
+            rows.add(i, t + 1, Q::one().neg());
+        }
+        let mut cost = vec![Q::zero(); t];
+        cost.extend([Q::one().neg(), Q::one()]);
+        let lp = rows.minimize(cost, &mut master)?;
+        let shortfall = lp.objective.neg();
+        if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
+            eprintln!(
+                "support: n={} active={t} rows={} pivots={} cuts={}",
+                d.columns,
+                d.bounds.len(),
+                lp.pivots,
+                values.len()
+            );
+        }
+        if shortfall.is_zero() {
+            let mut support = Support {
+                points: Vec::new(),
+                masses: Vec::new(),
+            };
+            for (point, price) in points.into_iter().zip(&lp.dual[t..]) {
+                if price.is_negative() {
+                    support.points.push(point);
+                    support.masses.push(price.neg());
+                }
+            }
+            return Ok(Some(support));
+        }
+        let mut y = vec![Q::zero(); d.bounds.len()];
+        for (&r, price) in active.iter().zip(&lp.primal) {
+            y[r] = price.clone();
+        }
+        let (least, mut p) = price(d, &zero, &y, &Q::zero(), &Q::zero())?;
+        // At zero prices whole sets of simultaneous contacts tie. Retain
+        // the initial contacts on every bit absent from the separating
+        // objective. Otherwise a new settlement point gratuitously
+        // violates all unrelated execution floors.
+        for (s, scope) in d.scopes.iter().enumerate() {
+            let mut priced = vec![false; scope.legs.len()];
+            for term in &scope.terms {
+                if term.world == p.worlds[s] && !y[term.row].is_zero() {
+                    for &leg in &term.legs {
+                        priced[leg] = true;
+                    }
+                }
+            }
+            for (i, bound) in priced.into_iter().enumerate() {
+                if !bound {
+                    p.fills[s][i] = contact.fills[s][i];
+                }
+            }
+        }
+        if !q_lt(&least.add(&q_dot(&y, &d.bounds)?), &shortfall) {
+            return Ok(None);
+        }
+        values.push(evaluate(d, &zero, &p)?.2);
+        points.push(p);
+    }
+}

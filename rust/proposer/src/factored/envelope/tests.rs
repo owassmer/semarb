@@ -100,6 +100,294 @@ fn an_adverse_contact_law_must_clear_every_marginal_and_joint_row() {
 }
 
 #[test]
+fn an_adverse_law_can_require_winning_fills_and_unequal_weights() {
+    let third = crate::qmath::q_ratio_u64(1, 3).unwrap();
+    let scope = FactoredScope {
+        worlds: 2,
+        base: vec![Q::zero(), Q::one()],
+        continuation: vec![Q::zero(); 2],
+        legs: vec![FactoredLeg {
+            column: 0,
+            cash: vec![Q::one(), Q::one().neg()],
+        }],
+        terms: vec![
+            FactoredTerm {
+                world: 0,
+                legs: vec![],
+                row: 0,
+                coefficient: Q::one(),
+            },
+            FactoredTerm {
+                world: 0,
+                legs: vec![],
+                row: 1,
+                coefficient: Q::one().neg(),
+            },
+            FactoredTerm {
+                world: 0,
+                legs: vec![0],
+                row: 2,
+                coefficient: Q::one(),
+            },
+            FactoredTerm {
+                world: 1,
+                legs: vec![0],
+                row: 2,
+                coefficient: Q::one(),
+            },
+        ],
+    };
+    let mut p = problem(vec![scope], vec![third.clone(), third.neg(), Q::one()], 1);
+    let hold = [Q::zero()];
+    let upper = [Q::one()];
+    let law = support::adverse(&p.domain, &hold, &upper).unwrap().unwrap();
+    assert_eq!(law.points.len(), 2);
+    assert!(law.points.iter().all(|point| point.fills[0][0]));
+    let held = direction::incumbent(&p, &hold, &upper, 8, &law)
+        .unwrap()
+        .unwrap()
+        .1;
+    assert!(held.upper.is_zero() && held.units == hold);
+    p.domain.scopes[0].legs[0].cash[0] = Q::from_u64(4);
+    assert!(support::adverse(&p.domain, &hold, &upper)
+        .unwrap()
+        .is_none());
+    let winning = direction::incumbent(&p, &hold, &upper, 8, &law)
+        .unwrap()
+        .unwrap()
+        .1;
+    assert!(winning.gain.is_positive() && winning.units == upper);
+    let dollars = cash_difference_floor(&p.domain, &upper, &hold, &winning.worst).unwrap();
+    let exact = crate::qmath::q_ratio_u64(2, 3).unwrap();
+    assert!(dollars.is_positive() && !q_lt(&exact, &dollars));
+    p.domain.scopes[0].base[1] = Q::from_u64(1000);
+    p.domain.scopes[0].continuation[0] = Q::one().neg();
+    assert!(cash_difference_floor(&p.domain, &upper, &hold, &winning.worst).unwrap() == dollars);
+    let mut forged = winning.worst;
+    forged.dual.rows[0] = Q::one().neg();
+    assert!(cash_difference_floor(&p.domain, &upper, &hold, &forged).is_err());
+}
+
+#[test]
+fn credited_unfilled_quotes_share_one_execution_law() {
+    // Payment requires no fill. A half chance of payment together with a
+    // half chance of execution force disjoint outcomes on this one order.
+    let term = |row, legs: &[usize], negative| FactoredTerm {
+        row,
+        world: 0,
+        legs: legs.to_vec(),
+        coefficient: if negative { Q::one().neg() } else { Q::one() },
+    };
+    let scope = FactoredScope {
+        worlds: 1,
+        base: vec![Q::zero()],
+        continuation: vec![Q::zero()],
+        legs: (0..3)
+            .map(|column| FactoredLeg {
+                column,
+                cash: vec![Q::one()],
+            })
+            .collect(),
+        terms: vec![
+            term(0, &[0], false),
+            term(1, &[1], false),
+            term(1, &[0, 1], true),
+            term(2, &[1, 2], false),
+        ],
+    };
+    let half = crate::qmath::q_ratio_u64(1, 2).unwrap();
+    let mut d = problem(vec![scope], vec![half; 3], 3).domain;
+    let law = support::feasible(&d).unwrap();
+    let hold = [Q::zero(), Q::zero(), Q::zero()];
+    verdict_to_result(check_factored_upper(&d, &hold, &law.points, &law.masses, 8)).unwrap();
+    d.bounds[0] = crate::qmath::q_ratio_u64(3, 4).unwrap();
+    assert!(support::feasible(&d).is_err());
+    // Closing a contradictory parity cycle sends the same constraints
+    // through joint separation, which must also reject it.
+    d.scopes[0].terms.push(term(3, &[0, 2], false));
+    d.bounds.push(Q::one());
+    assert!(support::orientations(&d).is_none());
+    assert!(support::feasible(&d).is_err());
+}
+
+#[test]
+fn joint_fill_masses_split_each_world_and_cannot_exceed_its_mass() {
+    let frac = |n| crate::qmath::q_ratio_u64(n, 8).unwrap();
+    let mut scope = FactoredScope {
+        worlds: 2,
+        base: vec![Q::zero(); 2],
+        continuation: vec![Q::zero(); 2],
+        legs: (0..3)
+            .map(|column| FactoredLeg {
+                column,
+                cash: vec![Q::one(), Q::one().neg()],
+            })
+            .collect(),
+        terms: Vec::new(),
+    };
+    let mut bounds = Vec::new();
+    for (world, legs, mass) in [
+        (0, vec![], 5),
+        (0, vec![0], 1),
+        (0, vec![1], 4),
+        (0, vec![2], 3),
+        (1, vec![1], 3),
+    ] {
+        for sign in [Q::one(), Q::one().neg()] {
+            scope.terms.push(FactoredTerm {
+                world,
+                legs: legs.clone(),
+                row: bounds.len(),
+                coefficient: sign.clone(),
+            });
+            bounds.push(sign.mul(&frac(mass)));
+        }
+    }
+    let mut d = problem(vec![scope], bounds, 3).domain;
+    let law = support::feasible(&d).unwrap();
+    assert_eq!(law.points.len(), 5);
+    verdict_to_result(check_factored_upper(
+        &d,
+        &[Q::zero(), Q::zero(), Q::zero()],
+        &law.points,
+        &law.masses,
+        8,
+    ))
+    .unwrap();
+    d.bounds[8] = frac(4);
+    d.bounds[9] = frac(4).neg();
+    assert!(support::feasible(&d).is_err());
+}
+
+#[test]
+fn phase_one_couples_disconnected_rows_without_imposing_independence() {
+    let mut scopes = Vec::new();
+    let mut bounds = Vec::new();
+    for denominator in [2, 3, 5] {
+        let mass = crate::qmath::q_ratio_u64(1, denominator).unwrap();
+        let row = bounds.len();
+        bounds.extend([mass.clone(), mass.neg()]);
+        scopes.push(FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(); 2],
+            continuation: vec![Q::zero(); 2],
+            legs: vec![FactoredLeg {
+                column: 0,
+                cash: vec![Q::one(), Q::one().neg()],
+            }],
+            terms: vec![
+                FactoredTerm {
+                    world: 0,
+                    legs: vec![],
+                    row,
+                    coefficient: Q::one(),
+                },
+                FactoredTerm {
+                    world: 0,
+                    legs: vec![],
+                    row: row + 1,
+                    coefficient: Q::one().neg(),
+                },
+            ],
+        });
+    }
+    let mut d = problem(scopes, bounds, 1).domain;
+    let law = support::feasible(&d).unwrap();
+    assert_eq!(law.points.len(), 4);
+    let check = |d: &FactoredDomain| {
+        verdict_to_result(check_factored_upper(
+            d,
+            &[Q::zero()],
+            &law.points,
+            &law.masses,
+            8,
+        ))
+    };
+    assert!(check(&d).is_ok());
+    d.bounds[0] = Q::one();
+    assert!(check(&d).is_err());
+    assert!(support::feasible(&d).is_err());
+}
+
+#[test]
+fn publishing_competes_with_joint_settlement_and_conditional_execution() {
+    use exact::factored::joint::{JointAtom, WorldTest};
+    let half = crate::qmath::q_ratio_u64(1, 2).unwrap();
+    let scope = |column, row| FactoredScope {
+        worlds: 2,
+        base: vec![Q::zero(); 2],
+        continuation: vec![Q::zero(); 2],
+        legs: vec![FactoredLeg {
+            column,
+            cash: vec![Q::from_u64(4), Q::one().neg()],
+        }],
+        terms: vec![
+            FactoredTerm {
+                world: 0,
+                legs: Vec::new(),
+                row,
+                coefficient: half.neg(),
+            },
+            FactoredTerm {
+                world: 0,
+                legs: vec![0],
+                row,
+                coefficient: Q::one(),
+            },
+        ],
+    };
+    let mut p = problem(
+        vec![scope(0, 0), scope(1, 1)],
+        vec![Q::zero(), Q::zero(), half.clone(), half.neg()],
+        2,
+    );
+    let tests = vec![
+        WorldTest {
+            scope: 0,
+            worlds: vec![0],
+        },
+        WorldTest {
+            scope: 1,
+            worlds: vec![0],
+        },
+    ];
+    p.domain.atoms = vec![
+        JointAtom {
+            row: 2,
+            tests: tests.clone(),
+            coefficient: Q::one(),
+        },
+        JointAtom {
+            row: 3,
+            tests,
+            coefficient: Q::one().neg(),
+        },
+    ];
+    let hold = vec![Q::zero(); 2];
+    let upper = vec![Q::one(); 2];
+    let tolerance = crate::qmath::q_ratio_u64(1, 1_000_000).unwrap();
+    let (_, best) = allocate(&p, &hold, &upper, &tolerance, 8, Goal::Publish).unwrap();
+    assert!(best.gain.is_positive());
+    assert!(!q_lt(&best.upper, &best.gain));
+    assert!(best.worst.support.len() > 1);
+    assert!(
+        verdict_to_result(same_law_lower(
+            &p.domain,
+            &best.units,
+            &hold,
+            &best.worst.dual
+        ))
+        .unwrap()
+            == best.gain
+    );
+    p.domain.bounds[2] = Q::one();
+    assert!(
+        matches!(allocate(&p,&hold,&upper,&tolerance,8,Goal::Publish),
+        Err(ProposerError::InvalidInput(message)) if message=="no joint law satisfies the credal rows")
+    );
+}
+
+#[test]
 fn a_joint_direction_wins_although_neither_coordinate_can() {
     let scope = FactoredScope {
         worlds: 2,

@@ -22,6 +22,112 @@ pub(super) fn contact(d: &FactoredDomain) -> FactoredPoint {
     point
 }
 
+/// Each event row is immediately followed by one row per execution bit.
+/// Their negative dual prices give P(world) and P(world and fill). Without
+/// portfolio variables the same matrix solves evidence feasibility.
+pub(super) fn price_worlds(
+    matrix: &mut Rows,
+    cost: &mut Vec<Q>,
+    d: &FactoredDomain,
+    retire: Option<&[bool]>,
+) -> Result<Vec<Vec<usize>>> {
+    let n = cost.len();
+    cost.extend(d.bounds.iter().map(Q::neg));
+    let mut world_rows = Vec::new();
+    for scope in &d.scopes {
+        check_deadline()?;
+        let offset = cost.len();
+        cost.extend([Q::one().neg(), Q::one()]);
+        let mut events = Vec::new();
+        let mut terms = scope.terms.iter().peekable();
+        for w in 0..scope.worlds {
+            let event = matrix.push(Q::zero());
+            events.push(event);
+            matrix.add(event, offset, Q::one());
+            matrix.add(event, offset + 1, Q::one().neg());
+            let mut fills = Vec::new();
+            for leg in &scope.legs {
+                let slack = cost.len();
+                cost.push(Q::zero());
+                matrix.add(event, slack, Q::one());
+                let row = matrix.push(Q::zero());
+                fills.push(row);
+                matrix.add(row, slack, Q::one().neg());
+                if let Some(retire) = retire {
+                    let flow = if retire[leg.column] {
+                        leg.cash[w].clone()
+                    } else {
+                        leg.cash[w].neg()
+                    };
+                    matrix.add(row, leg.column, flow);
+                }
+            }
+            while let Some(t) = terms.next_if(|t| t.world == w) {
+                let price = n + t.row;
+                match t.legs.as_slice() {
+                    [] => matrix.add(event, price, t.coefficient.clone()),
+                    [leg] => matrix.add(fills[*leg], price, t.coefficient.clone()),
+                    legs if t.coefficient.is_positive() => {
+                        // A conjunction can pay at most its least frequent leg.
+                        let bound = matrix.push(Q::zero());
+                        matrix.add(bound, price, t.coefficient.clone());
+                        for &leg in legs {
+                            let share = cost.len();
+                            cost.push(Q::zero());
+                            matrix.add(bound, share, Q::one().neg());
+                            matrix.add(fills[leg], share, Q::one());
+                        }
+                    }
+                    legs => {
+                        // -a * all <= v * (n - 1 - sum filled) for 0 <= v <= a.
+                        // v = 0 covers the region with no forced overlap.
+                        let bound = matrix.push(Q::zero());
+                        let overlap = cost.len();
+                        cost.push(Q::zero());
+                        matrix.add(bound, price, t.coefficient.clone());
+                        matrix.add(bound, overlap, Q::one());
+                        for (i, &leg) in legs.iter().enumerate() {
+                            if i != 0 {
+                                matrix.add(event, overlap, Q::one());
+                            }
+                            matrix.add(fills[leg], overlap, Q::one().neg());
+                        }
+                    }
+                }
+            }
+        }
+        world_rows.push(events);
+    }
+    // For each positive joint term distribute its price over its necessary
+    // predicates. For a negative term use 1[all] >= 1 - sum 1[failure].
+    // The latter has its constant charged once, even for many predicates.
+    for atom in &d.atoms {
+        let price = n + atom.row;
+        if atom.coefficient.is_positive() {
+            let balance = matrix.push(Q::zero());
+            matrix.add(balance, price, atom.coefficient.clone());
+            for test in &atom.tests {
+                let shadow = cost.len();
+                cost.push(Q::zero());
+                matrix.add(balance, shadow, Q::one().neg());
+                for &world in &test.worlds {
+                    matrix.add(world_rows[test.scope][world], shadow, Q::one());
+                }
+            }
+        } else {
+            cost[price] = cost[price].add(&atom.coefficient);
+            for test in &atom.tests {
+                for (world, &row) in world_rows[test.scope].iter().enumerate() {
+                    if test.worlds.binary_search(&world).is_err() {
+                        matrix.add(row, price, atom.coefficient.neg());
+                    }
+                }
+            }
+        }
+    }
+    Ok(world_rows)
+}
+
 struct Direction {
     units: Vec<Q>,
     multipliers: Vec<Q>,
@@ -31,9 +137,14 @@ struct Direction {
 /// Dualize the joint adversary at the incumbent. For a world w and a
 /// fill i, r_i >= sum A_ri(w) y_r - cash_i(w) dx and r_i >= 0.
 /// Then t_s + sum r_i + sum A_r(w)y_r <= 0 works for every fill subset.
-/// Positive products are bounded by their factors, negative products by
-/// zero. The kernel rechecks the proposed prices on the original products.
-fn direction(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Option<Direction>> {
+/// Product rows use joint lower and upper probability bounds. The kernel
+/// rechecks the proposed prices on the original products.
+enum Marginal {
+    Improve(Direction),
+    Stationary(Option<Support>),
+}
+
+fn direction(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Marginal> {
     let d = &p.domain;
     let n = d.columns;
     let at = hold_point(p, hold)?;
@@ -69,76 +180,7 @@ fn direction(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Option<Dire
         let i = matrix.push(cap);
         matrix.add(i, j, Q::one());
     }
-    cost.extend(d.bounds.iter().map(Q::neg));
-    let mut world_rows = Vec::new();
-    for scope in &d.scopes {
-        check_deadline()?;
-        let offset = cost.len();
-        cost.extend([Q::one().neg(), Q::one()]);
-        let mut events = Vec::new();
-        let mut terms = scope.terms.iter().peekable();
-        for w in 0..scope.worlds {
-            let event = matrix.push(Q::zero());
-            events.push(event);
-            matrix.add(event, offset, Q::one());
-            matrix.add(event, offset + 1, Q::one().neg());
-            let mut fills = Vec::new();
-            for leg in &scope.legs {
-                let slack = cost.len();
-                cost.push(Q::zero());
-                matrix.add(event, slack, Q::one());
-                let row = matrix.push(Q::zero());
-                fills.push(row);
-                matrix.add(row, slack, Q::one().neg());
-                matrix.add(
-                    row,
-                    leg.column,
-                    if retire[leg.column] {
-                        leg.cash[w].clone()
-                    } else {
-                        leg.cash[w].neg()
-                    },
-                );
-            }
-            while let Some(t) = terms.next_if(|t| t.world == w) {
-                let row = match t.legs.as_slice() {
-                    [] => event,
-                    [leg] => fills[*leg],
-                    [leg, ..] if t.coefficient.is_positive() => fills[*leg],
-                    _ => continue,
-                };
-                matrix.add(row, n + t.row, t.coefficient.clone());
-            }
-        }
-        world_rows.push(events);
-    }
-    // For each positive joint term distribute its price over its necessary
-    // predicates. For a negative term use 1[all] >= 1 - sum 1[failure].
-    // The latter has its constant charged once, even for many predicates.
-    for atom in &d.atoms {
-        let price = n + atom.row;
-        if atom.coefficient.is_positive() {
-            let balance = matrix.push(Q::zero());
-            matrix.add(balance, price, atom.coefficient.clone());
-            for test in &atom.tests {
-                let shadow = cost.len();
-                cost.push(Q::zero());
-                matrix.add(balance, shadow, Q::one().neg());
-                for &world in &test.worlds {
-                    matrix.add(world_rows[test.scope][world], shadow, Q::one());
-                }
-            }
-        } else {
-            cost[price] = cost[price].add(&atom.coefficient);
-            for test in &atom.tests {
-                for (world, &row) in world_rows[test.scope].iter().enumerate() {
-                    if test.worlds.binary_search(&world).is_err() {
-                        matrix.add(row, price, atom.coefficient.neg());
-                    }
-                }
-            }
-        }
-    }
+    let events = price_worlds(&mut matrix, &mut cost, d, Some(&retire))?;
     let solution = matrix.minimize(cost, &mut GrowingMaster::default())?;
     if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
         eprintln!(
@@ -149,7 +191,10 @@ fn direction(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Option<Dire
         );
     }
     if !solution.objective.is_negative() {
-        return Ok(None);
+        let law = support::orientations(d)
+            .map(|ends| support::reconstruct(d, &events, &solution.dual, &ends))
+            .transpose()?;
+        return Ok(Marginal::Stationary(law));
     }
     let units = solution.primal[..n]
         .iter()
@@ -163,7 +208,7 @@ fn direction(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Option<Dire
             }
         })
         .collect();
-    Ok(Some(Direction {
+    Ok(Marginal::Improve(Direction {
         units,
         multipliers: solution.primal[n..n + d.bounds.len()].to_vec(),
         marginal: solution.objective.neg(),
@@ -189,6 +234,42 @@ fn upper_tangent(
     Ok((prices, ceiling.sub(&q_dot(&slope, hold)?)))
 }
 
+fn baseline(d: &FactoredDomain, hold: &[Q], terms: u64, law: Support) -> Result<WorstCase> {
+    let (low, high) = wealth_range(d, hold);
+    let end = if low == high { low.add(&low) } else { high };
+    let dual = FactoredDual {
+        normalization: Q::zero(),
+        rows: vec![Q::zero(); d.bounds.len()],
+        breakpoints: vec![low, end],
+        log_terms: terms,
+    };
+    absolute(d, hold, dual, law.points, law.masses)
+}
+
+fn stationary(
+    p: &FactoredProblem,
+    hold: &[Q],
+    upper: &[Q],
+    terms: u64,
+    law: Support,
+) -> Result<Option<(WorstCase, Allocation)>> {
+    let (prices, bound) = upper_tangent(p, hold, upper, &law)?;
+    if !bound.is_zero() {
+        return Ok(None);
+    }
+    let held = baseline(&p.domain, hold, terms, law)?;
+    let allocation = Allocation {
+        units: hold.to_vec(),
+        gain: Q::zero(),
+        upper: bound,
+        prices,
+        rounds: 1,
+        generated: held.support.len(),
+        worst: held.clone(),
+    };
+    Ok(Some((held, allocation)))
+}
+
 pub(super) fn incumbent(
     p: &FactoredProblem,
     hold: &[Q],
@@ -197,13 +278,26 @@ pub(super) fn incumbent(
     law: &Support,
 ) -> Result<Option<(WorstCase, Allocation)>> {
     let d = &p.domain;
-    let Some(Direction {
+    let Direction {
         mut units,
         multipliers,
         marginal,
-    }) = direction(p, hold, upper)?
-    else {
-        return Ok(None);
+    } = match direction(p, hold, upper)? {
+        Marginal::Improve(change) => change,
+        Marginal::Stationary(projected) => {
+            // Dual prices already encode a candidate least-favorable law.
+            // Wealth-dependent derivatives must still be priced over the
+            // *whole* funding polytope. A nonzero bound proves no verdict.
+            if let Some(law) = projected {
+                if let Some(checked) = stationary(p, hold, upper, terms, law)? {
+                    return Ok(Some(checked));
+                }
+            }
+            let Some(witness) = support::adverse(d, hold, upper)? else {
+                return Ok(None);
+            };
+            return stationary(p, hold, upper, terms, witness);
+        }
     };
     let (held_low, held_high) = wealth_range(d, hold);
     let mut scale = Q::one();
@@ -253,20 +347,7 @@ pub(super) fn incumbent(
                         &p.portfolio_b,
                         &primal,
                     ))?;
-                    let baseline = FactoredDual {
-                        normalization: Q::zero(),
-                        rows: vec![Q::zero(); d.bounds.len()],
-                        breakpoints: vec![
-                            held_low.clone(),
-                            if held_low == held_high {
-                                held_low.add(&held_low)
-                            } else {
-                                held_high.clone()
-                            },
-                        ],
-                        log_terms: terms,
-                    };
-                    let held = absolute(d, hold, baseline, law.points.clone(), law.masses.clone())?;
+                    let held = baseline(d, hold, terms, law.clone())?;
                     let (prices, bound) = upper_tangent(p, hold, upper, law)?;
                     if q_lt(&bound, &gain) {
                         return Err(invalid("portfolio tangent below checked gain"));
