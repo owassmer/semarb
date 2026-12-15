@@ -806,6 +806,51 @@ pub(super) mod decision {
     }
 
     #[test]
+    fn cash_revisions_share_coefficients_but_reprice_hold_and_revoke_admission() {
+        use super::super::joint::{FundingState, LawBook, PricingCut};
+        let (mut scoped, mut funds, leg) = one_take(10);
+        let leg = leg.in_account(&funds.pools[0].account);
+        let alt = &mut scoped.menus[0].alternatives[1];
+        *alt = Alternative::orders(alt.kind, vec![leg.clone()], alt.lots.clone(), Vec::new()).unwrap();
+        let mut other = funds.pools[0].clone();
+        other.account = "second".into();
+        other.available_cash = Q::from_u64(2);
+        funds.pools.push(other);
+        funds.shared.push(vec![0, 1]);
+        let evidence = edge(&leg);
+        let laws = LawBook::new(&evidence.laws, &[]);
+        let rates = BTreeMap::new();
+        let state = FundingState::default();
+        let price = |funds: &BankrollState| PricingCut::for_family(&scoped, funds, &laws, &[])
+            .maintain(&state).assemble_bounded(&laws, &rates, None).unwrap().unwrap();
+        let first = price(&funds);
+        let requested = BTreeMap::from([(0, first.columns[0].units.clone())]);
+        assert!(first.can_arm(&requested).unwrap());
+        let key = first.exposure_key();
+        for (cash, floor, can_arm) in [(30, 30, false), (30, 0, true), (100, 0, true)] {
+            funds.pools[0].available_cash = Q::from_u64(cash);
+            funds.pools[0].maintenance_floor = Q::from_u64(floor);
+            let warm = price(&funds);
+            let cold = assemble(&scoped, &funds, &evidence, &rates).unwrap();
+            assert!(Arc::ptr_eq(&first.columns, &warm.columns));
+            assert!(Arc::ptr_eq(&first.problem.portfolio_a, &warm.problem.portfolio_a));
+            assert!(!key.matches(&warm));
+            assert!(warm.shares_exposure(&price(&funds)));
+            assert_eq!(warm.can_arm(&requested).unwrap(), can_arm);
+            assert!(warm.problem.portfolio_a == cold.problem.portfolio_a);
+            assert!(warm.problem.portfolio_b == cold.problem.portfolio_b);
+            assert!(warm.problem.domain == cold.problem.domain);
+            assert!(warm.precision == cold.precision && warm.wealth_scale == cold.wealth_scale);
+            let selected = decide(&warm).unwrap();
+            let rebuilt = decide(&cold).unwrap();
+            assert!(selected.units == rebuilt.units && selected.tier == rebuilt.tier);
+            assert!(selected.same_law_lower == rebuilt.same_law_lower);
+        }
+        funds.shared.clear();
+        assert!(!Arc::ptr_eq(&first.problem.portfolio_a, &price(&funds).problem.portfolio_a));
+    }
+
+    #[test]
     fn adverse_projection_preserves_the_take_when_evidence_can_price_it() {
         use super::super::joint::{LawBook, PricingCut};
         let (scoped, bankroll, leg) = one_take(10);

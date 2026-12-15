@@ -929,9 +929,20 @@ impl BankrollState {
     /// Funding reads custody coordinates and held amounts. Settlement
     /// cash is valued afresh on each evidence cut.
     pub(super) fn same_funding(&self, other: &Self) -> bool {
-        self.numeraire == other.numeraire
-            && self.cash_limits == other.cash_limits
+        self.cash_limits == other.cash_limits
             && self.pools == other.pools
+            && self.same_funding_structure(other)
+    }
+
+    /// Cash and maintenance move right-hand sides. A different pool order,
+    /// conversion, collateral grouping or obligation can move coefficients.
+    pub(super) fn same_funding_structure(&self, other: &Self) -> bool {
+        self.numeraire == other.numeraire
+            && self.pools.len() == other.pools.len()
+            && self.pools.iter().zip(&other.pools).all(|(a, b)| {
+                a.origin == b.origin && a.account == b.account
+                    && a.asset == b.asset && a.numeraire_rate == b.numeraire_rate
+            })
             && self.shared == other.shared
             && self.working_orders == other.working_orders
             && self.holdings.len() == other.holdings.len()
