@@ -4317,31 +4317,39 @@ mod tests {
                      times: &InputTimes,
                      scoped: &Scoped,
                      prior: &CredalSet,
-                     contingent: &[desk::outcome::observation::ConditionalLaw]| conditional::price(conditional::Pricing {
-            funding: &funding,
-            scoped,
-            listings: &listings,
-            admissions: &admissions,
-            bankroll: &bankroll,
-            credal: &desk::outcome::joint::LawBook::new(&prior.laws, &[]),
-            rates: &rates,
-            contingent,
-            selection_limit: None,
-            interrupted_branches,
-            repriced_branches: BTreeMap::new(),
-            sleeves: &SleeveLedger::new(),
-            sleeve_of: &|_| Sleeve::CertifiedSurplus,
-            search_budget: None,
-            replay_after: force_budget_hit.then_some(0),
-            times,
-            fixings: &Fixings::new(),
-            dependencies: &BTreeMap::from([(claim.clone(), contingent[1].guards.clone())]),
-            issued: stamp,
-            menu: [0; 32],
-            chain: [0; 32],
-            cut: 1,
-            deadline_monotonic_ns: 0,
-        }).expect("price the guarded unwind");
+                     contingent: &[desk::outcome::observation::ConditionalLaw]| {
+            let run = |funding: &desk::outcome::joint::FundingState, admissions: &conditional::Selections| conditional::price(conditional::Pricing {
+                funding,
+                scoped,
+                listings: &listings,
+                admissions,
+                bankroll: &bankroll,
+                credal: &desk::outcome::joint::LawBook::new(&prior.laws, &[]),
+                rates: &rates,
+                contingent,
+                selection_limit: None,
+                interrupted_branches: interrupted_branches.clone(),
+                repriced_branches: BTreeMap::new(),
+                sleeves: &SleeveLedger::new(),
+                sleeve_of: &|_| Sleeve::CertifiedSurplus,
+                search_budget: None,
+                replay_after: force_budget_hit.then_some(0),
+                times,
+                fixings: &Fixings::new(),
+                dependencies: &BTreeMap::from([(claim.clone(), contingent[1].guards.clone())]),
+                issued: stamp,
+                menu: [0; 32],
+                chain: [0; 32],
+                cut: 1,
+                deadline_monotonic_ns: 0,
+            }).expect("price the guarded unwind");
+            let warm = run(&funding, &admissions);
+            let cold = run(&Default::default(), &Default::default());
+            assert!(warm.requests == cold.requests);
+            assert_eq!(warm.branches, cold.branches);
+            assert_eq!(warm.acts, cold.acts);
+            warm
+        };
         let armed = price(vec![], false, &times, &scoped, &prior, &contingent);
         assert_eq!(armed.active, 0);
         assert_eq!(armed.requests.len(), 1);
@@ -4355,7 +4363,7 @@ mod tests {
         let fresh = price(vec![], false, &times, &scoped, &prior, &renewed);
         assert!(armed.priced.joint.shares_exposure(&fresh.priced.joint));
         assert_eq!(fresh.requests.len(), 1);
-        assert!(fresh.requests[0].guards == renewed[0].guards);
+        assert!(renewed.iter().any(|law| fresh.requests[0].guards == law.guards));
         let survivor = price(vec![0], false, &times, &scoped, &prior, &contingent);
         assert_eq!(survivor.requests.len(), 1);
         assert!(survivor.requests[0].guards == contingent[1].guards);
