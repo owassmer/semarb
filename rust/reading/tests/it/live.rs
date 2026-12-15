@@ -751,6 +751,7 @@ fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> R
     assert_eq!(scores.len(), choices.len());
     let mut by_task = BTreeMap::<String, f64>::new();
     let mut spreads = Vec::new();
+    let mut by_operator: Vec<(String, f32)> = Vec::new();
     for (scored, choice) in scores.into_iter().zip(&choices) {
         assert_eq!(scored.task, choice.task);
         assert_eq!(scored.compatible, choice.compatible);
@@ -787,6 +788,16 @@ fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> R
         let low = energies.iter().copied().fold(f32::INFINITY, f32::min);
         let spread = high - low;
         spreads.push(spread);
+        // Whether its alternatives differ by an operator's edge: one read from a slot's own bytes,
+        // not from a whole page.
+        let whole_page = |edge: &reading::semantic::graph::TypedEdge| {
+            bodies
+                .get(&edge.source_layer)
+                .is_some_and(|text| edge.source_bytes.start == 0 && edge.source_bytes.end == text.len())
+        };
+        if choice.alternatives.iter().flatten().any(|edge| !whole_page(edge)) {
+            by_operator.push((choice.id.clone(), spread));
+        }
         let weighed = model.heads.weigh(&frozen, &processor, &bodies, &choice.alternatives)?;
         let most = weighed.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let least = weighed.iter().copied().fold(f32::INFINITY, f32::min);
@@ -834,12 +845,14 @@ fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> R
         at(9),
         at(10)
     );
-    // Each operator that reads a slot is an edge of its own, so the untrained reader already holds
-    // a lesson's alternatives apart. Over three draws of the untrained heads on these lessons the
-    // spread at init was 0.024 to 0.113 nats at the tenth percentile, where one composed target per
-    // program held every lesson under 7.6e-4.
-    let tight = spreads.iter().filter(|s| **s < 1e-3).count();
-    assert!(tight * 10 <= spreads.len(), "{tight} of {} lessons held within 0.001 nats at init", spreads.len());
+    // Each operator that reads a slot is an edge of its own, so the untrained reader holds apart
+    // every lesson whose alternatives differ by one; a lesson whose programs differ only where no
+    // operator reads a slot differs only inside the composed program, and may not be. With one
+    // composed target per program, every lesson was held within 7.6e-4.
+    assert!(!by_operator.is_empty(), "no lesson whose alternatives differ by an operator's edge");
+    for (id, spread) in &by_operator {
+        assert!(*spread >= 1e-3, "{id}: alternatives an operator's edge separates held within {spread} nats at init");
+    }
     Ok(())
 }
 
