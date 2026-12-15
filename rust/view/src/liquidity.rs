@@ -423,6 +423,16 @@ type Scope = BTreeMap<String, BTreeMap<Key, (Agreement, Option<OrderReach>)>>;
 mod index;
 pub use index::{DepthIndex, PortfolioInventory};
 
+fn accumulate(total: &mut Option<OrderReach>, reach: &Option<OrderReach>) {
+    match (total.as_mut(), reach) {
+        (Some(amount), Some(extra)) => {
+            amount.buy = amount.buy.add(&extra.buy);
+            amount.sell = amount.sell.add(&extra.sell);
+        }
+        _ => *total = None,
+    }
+}
+
 fn mirror_origins(view: &View) -> BTreeSet<&str> {
     view.all_structural_venue_terms()
         .filter(|term| matches!(term.rule, VenueTermRule::SharedBookMirror(_)))
@@ -482,13 +492,7 @@ impl LiquidityInventory {
         });
         for (origin, listing, reach) in orders.into_iter().chain(reserved) {
             scope.entry(origin).or_default().entry(scoped_key(listing.id()))
-                .and_modify(|(_, total)| match (total.as_mut(), &reach) {
-                    (Some(amount), Some(extra)) => {
-                        amount.buy = amount.buy.add(&extra.buy);
-                        amount.sell = amount.sell.add(&extra.sell);
-                    }
-                    _ => *total = None,
-                })
+                .and_modify(|(_, total)| accumulate(total, &reach))
                 .or_insert((listing, reach));
         }
         for resting in view.resting_orders() {
@@ -1729,10 +1733,12 @@ mod tests {
         declare(&mut f, "A", 31);
         book(&mut f, "A", 32, ("0.1", "10"), ("0.2", "10"));
         let mut index = DepthIndex::default();
-        let mut freeze = |f: &Folded| {
+        let mut freeze = |f: &mut Folded, initial: bool| {
             let at = crate::terms::utc_from_wall_ns(stamp(100).wall_ns);
             let orders = ["A", "X_YES"].map(|code| ("venue".into(), agreement(code), None));
-            let snapshot = index.snapshot(&f.view, &f.market, &at, orders.clone());
+            let slots = f.market.take_changed_slots();
+            let delta = orders.clone().into_iter().filter(|_| initial).map(|(o, l, r)| (o, l, vec![r]));
+            let snapshot = index.snapshot(&f.view, &f.market, &at, &slots, delta);
             let dense = LiquidityInventory::for_order_prefixes(&f.view, &f.market, &at, orders);
             for route in &dense.route_bindings {
                 let (id, binding) = snapshot.lookup(&route.key).unwrap();
@@ -1749,11 +1755,11 @@ mod tests {
         let a = key("A", Side::Buy, "0.2");
         let yes = key("X_YES", Side::Sell, "0.6");
         let no = key("X_NO", Side::Buy, "0.4");
-        let first = freeze(&f);
-        let same = freeze(&f);
+        let first = freeze(&mut f, true);
+        let same = freeze(&mut f, false);
         assert!(first.shares_book(&same, &a) && first.shares_book(&same, &yes));
         book(&mut f, "X_YES", 33, ("0.6", "1"), ("0.7", "8"));
-        let next = freeze(&f);
+        let next = freeze(&mut f, false);
         assert!(first.shares_book(&next, &a));
         assert!(!first.shares_book(&next, &no));
         let route = |s: &PortfolioInventory, k| s.route_capacity(s.route_id(k).unwrap()).unwrap();
@@ -1764,7 +1770,7 @@ mod tests {
         assert_eq!(held.len(), 1);
         assert!(held[0].quantity == q("1") && held[0].route_id == route(&next, &no).id);
         f.market.retire_subscription("venue", 7, &agreement("X_YES"), BookExtent::Full, 0);
-        let retired = freeze(&f);
+        let retired = freeze(&mut f, false);
         assert!(retired.route_id(&no).is_none() && retired.route_id(&yes).is_none());
         assert!(retired.route_id(&a).is_some());
     }
