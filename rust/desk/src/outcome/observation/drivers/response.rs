@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use view::{Key, Stamp};
 
-// The next publication can be irregular. Later horizons are disjoint
+// Score only the fixing samples a prediction prices, in disjoint
 // blocks of contractual whole seconds: second 2, seconds 3..4, 5..8, ...
 // classified(wire_fact): milliseconds per contractual second.
 const SECOND: i64 = 1000;
@@ -118,13 +118,8 @@ impl Horizon {
         let Some(batch) = self.pending.as_ref() else {
             return;
         };
-        let (first, last) = if horizon == NEXT {
-            (now.at_ms, now.at_ms)
-        } else {
-            let Some(range) = block(batch.anchor.at_ms, horizon) else {
-                return;
-            };
-            range
+        let Some((first, last)) = block(batch.anchor.at_ms, horizon) else {
+            return;
         };
         if last > now.at_ms {
             return;
@@ -136,17 +131,21 @@ impl Horizon {
         {
             return;
         }
-        let label = if horizon == NEXT {
-            now.spot
+        let label = if first == last {
+            let Some(value) = path.value(first) else {
+                return;
+            };
+            super::q_f64(value)
         } else {
             let (observed, sum) = path.count_and_sum_in(first, last);
-            if i64::try_from(observed) != Ok(horizon / 2)
-                || path.disputed.range(first..=last).next().is_some()
-            {
+            if i64::try_from(observed) != Ok(horizon / 2) {
                 return;
             }
             sum / f(observed)
         };
+        if path.disputed.range(first..=last).next().is_some() {
+            return;
+        }
         if !(label > 0.0 && label.is_finite()) {
             return;
         }

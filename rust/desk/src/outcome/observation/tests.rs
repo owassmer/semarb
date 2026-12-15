@@ -2660,6 +2660,7 @@ fn check_response(delayed: bool) {
     let mut loss = 0.0;
     let mut current = None;
     let mut scored = 0;
+    let mut later = 0;
     for pair in file.windows(2) {
         let row = &pair[1];
         if row.ticks != 60 {
@@ -2742,6 +2743,15 @@ fn check_response(delayed: bool) {
             .law(&samples(row.ms + 2_000, 1), &instant(row.ms))
             .unwrap()
             .law;
+        if !delayed {
+            let block = head.law(&samples(row.ms + 5000, 2), &instant(row.ms)).unwrap();
+            let market = head.public.at(&view, &head.units);
+            if market.response_bounds(&brti(), &block.law).is_some() {
+                let partial = head.law(&samples(row.ms + 5000, 1), &instant(row.ms)).unwrap();
+                assert!(head.public.at(&view, &head.units).response_bounds(&brti(), &partial.law).is_none());
+                later += 1;
+            }
+        }
         let market = head.public.at(&view, &head.units);
         let late_market = late.public.at(&view, &late.units);
         assert!(late_market.response_bounds(&brti(), &law).is_none());
@@ -2767,6 +2777,10 @@ fn check_response(delayed: bool) {
         }
     }
     assert!(issued > 0 && loss < baseline);
+    if !delayed {
+        assert!(later > 0);
+        eprintln!("whole third-to-fourth second block forecasts {later}");
+    }
     eprintln!("response control delayed={delayed}: {issued} forecasts, {scored} scores, squared loss {loss}, persistence {baseline}");
     let (mut head, view, law) = current.unwrap();
     head.public.check_commitment();
@@ -2832,4 +2846,77 @@ fn check_response(delayed: bool) {
         .price(&brti(), &law, (law.reference, law.reference))
         .engines
         .contains("control prospective response"));
+}
+
+#[test]
+fn independent_publisher_lead_is_guarded_window_specific_and_revocable() {
+    let mut head = Head::new(&risk());
+    let mut view = view::Folded::default();
+    let mut seq = 0;
+    let input = |ms, value: &Q| Event::StreamTick {
+        party: Party::of(Scoped::of(b"publisher", b"control")),
+        quantity: Quantity::of(Scoped::of(b"control", b"opaque")),
+        stream_label: "opaque".to_owned(),
+        value: value.clone(),
+        unit: usd(),
+        valid_at: Some(instant(ms)),
+    };
+    let mut feed = |head: &mut Head, view: &mut view::Folded, event: Event, wall_ns| {
+        seq += 1;
+        let stamp = view::Stamp {
+            wall_ns,
+            monotonic_ns: seq,
+        };
+        view.apply(seq, stamp, &event);
+        head.observe(&event).unwrap();
+        head.public
+            .record(view, &[event], seq, stamp, &head.paths, &head.units)
+            .unwrap();
+    };
+    // Controlled delay of one recorded sample. The second publisher
+    // arrives after this target, before its next fixing observation.
+    for pair in rows().windows(2) {
+        let row = &pair[1];
+        let at = row.ms;
+        let wall = u64::try_from(at).unwrap() * 1_000_000;
+        feed(&mut head, &mut view, spot(at, &pair[0].value), wall);
+        feed(&mut head, &mut view, input(at, &row.value), wall + 1);
+        let mut next = head.law(&samples(at + 2000, 1), &instant(at)).unwrap();
+        let far = head.law(&samples(at + 1_025_000, 1), &instant(at)).unwrap();
+        let market = head.public.at(&view, &head.units);
+        let price = market.price(&brti(), &next.law, (next.law.reference, next.law.reference));
+        if !price.engines.contains("publisher lead") {
+            continue;
+        }
+        assert!(price.guards.iter().any(|guard| matches!(&guard.source,
+            view::GuardSource::Stream{party,..} if party.id().code()==b"control")
+            && guard.low.as_ref() == Some(&row.value)
+            && guard.low == guard.high));
+        assert!(!market
+            .price(&brti(), &far.law, (far.law.reference, far.law.reference))
+            .engines
+            .contains("publisher lead"));
+        let strike = &pair[0].value;
+        let before = next.below(strike, true).unwrap();
+        market
+            .condition(&brti(), &mut next, std::slice::from_ref(strike))
+            .unwrap();
+        assert!(before != next.below(strike, true).unwrap());
+        head.public.check_commitment();
+        feed(
+            &mut head,
+            &mut view,
+            input(at, &row.value.add(&Q::one())),
+            wall + 2,
+        );
+        head.public.check_commitment();
+        assert!(!head
+            .public
+            .at(&view, &head.units)
+            .price(&brti(), &next.law, (next.law.reference, next.law.reference))
+            .engines
+            .contains("publisher lead"));
+        return;
+    }
+    panic!("the controlled lead never reached pricing")
 }
