@@ -1,0 +1,144 @@
+"""Assess the current writer and its recorded decisions under the release lock."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def latest(path):
+    """Read the two most recent complete rows, including a partial tail as a write barrier."""
+    with path.open("rb") as log:
+        offset = log.seek(0, os.SEEK_END)
+        data = b""
+        while offset and data.count(b"\n") < 3:
+            length = min(offset, 65536)
+            offset -= length
+            log.seek(offset)
+            data = log.read(length) + data
+    lines = data.split(b"\n")
+    return [json.loads(line) for line in lines[-3:-1]], bool(lines[-1])
+
+
+def assess(rows, started_ns, now_ns, max_age_ns):
+    """A recorded hold counts. A rejected decision or a receipt from a prior process cannot."""
+    progress = []
+    for row in rows:
+        decision = row.get("decision", {})
+        market = decision.get("evidence", {}).get("market")
+        if not market:
+            progress.clear()
+            continue
+        when = market["monotonic_ns"]
+        if when < started_ns:
+            continue
+        if when > now_ns:
+            return "clock_error", None
+        reply = row["recorded"].get("Ok", "")
+        if not reply.startswith("recorded:"):
+            return "recording_failed", None
+        receipt = int(reply.split(":")[1])
+        cut = decision["cut"]
+        if receipt < cut:
+            return "invalid_receipt", None
+        if progress:
+            prior = progress[-1]
+            if (market["run"] != prior["run"] or cut <= prior["cut"]
+                    or receipt <= prior["receipt"] or when < prior["read_ns"]):
+                return "discontinuous", None
+        progress.append(dict(run=market["run"], cut=cut, receipt=receipt, read_ns=when))
+    last = progress[-1] if progress else None
+    if rows and not rows[-1].get("decision", {}).get("evidence", {}).get("market"):
+        return "decision_error", None
+    if now_ns - (last["read_ns"] if last else started_ns) > max_age_ns:
+        return "stalled", last
+    return ("advancing" if len(progress) >= 2 else "starting"), last
+
+
+def show(name):
+    fields = ("MainPID", "ActiveState", "ExecMainStartTimestampMonotonic", "NRestarts")
+    out = subprocess.check_output(["systemctl", "show", name, "--property=" + ",".join(fields)], text=True)
+    return dict(line.split("=", 1) for line in out.splitlines())
+
+
+def inspect_desk(root, tape, max_age_ns, recover):
+    desk = show("semarb-desk")
+    capture = show("semarb-capture")
+    status = dict(tape=str(tape), desk=desk, capture=capture)
+    if any(s["ActiveState"] != "active" or s["MainPID"] == "0" for s in (desk, capture)):
+        return dict(status, health="inactive")
+    config = root / "config"
+    env = dict(line.split("=", 1) for line in (config / "capture.env").read_text().splitlines())
+    if env["SEMARB_TAPE"] != str(tape):
+        return dict(status, health="tape_changed")
+    mandate = (config / "mandate.json").read_bytes()
+    if (not Path(env["SEMARB_RING"]).exists()
+            or json.loads(mandate)["tape"] != str(tape)
+            or hashlib.sha256(mandate).hexdigest() not in env["SEMARB_MANDATE_ARGS"]
+            or not all((tape / name).is_socket() for name in ("decisions", "submissions"))):
+        return dict(status, health="custody_unavailable")
+    report = root / "desk-decisions.jsonl"
+    before = report.stat() if report.exists() else None
+    rows, partial = latest(report) if before else ([], False)
+    # Rust tape time includes suspend. systemd start timestamps exclude it.
+    now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    started = max(int(s["ExecMainStartTimestampMonotonic"]) for s in (desk, capture))
+    started_ns = started * 1000 + now - time.monotonic_ns()
+    health, last = assess(rows, started_ns, now, max_age_ns)
+    status.update(health=health, last=last, uptime_s=(now - started_ns) / 1e9)
+    if rows and "decision" in rows[-1]:
+        stamp = rows[-1]["decision"]["evidence"]["market"]["wall_ns"]
+        status["last_decision_read_utc_ns"] = stamp
+    if last:
+        status["age_s"] = (now - last["read_ns"]) / 1e9
+    if not recover or health != "stalled" or partial:
+        return status
+    # Give a cold checkpoint restore additional time. Never cycle the same
+    # failed checkpoint, or intervene with orders or exposure outstanding.
+    if last is None and now - started_ns < 2 * max_age_ns:
+        return status
+    seed = root / "desk-decisions.state.json"
+    if not seed.exists() or not rows:
+        return dict(status, recovery="awaiting_checkpoint")
+    state = json.loads(seed.read_bytes())
+    sleeves = state["sleeves"]
+    if sleeves["pending_orders"] or sleeves["open_lots"] or rows[-1]["sent"]:
+        return dict(status, recovery="exposure")
+    if (state["source"]["cut"] < rows[-1]["decision"]["cut"]
+            or state["source"]["first_ns"] > status["last_decision_read_utc_ns"]):
+        return dict(status, recovery="checkpoint_behind")
+    executable = Path("/proc") / desk["MainPID"] / "exe"
+    attempted = root / "desk-recovery.json"
+    key = [str(tape), str(executable.resolve(strict=True)), state["digest"]]
+    if attempted.exists() and json.loads(attempted.read_bytes()) == key:
+        return dict(status, recovery="already_attempted")
+    if (show("semarb-desk") != desk or show("semarb-capture") != capture
+            or report.stat().st_mtime_ns != before.st_mtime_ns):
+        return dict(status, recovery="progress_during_check")
+    staged = attempted.with_suffix(".tmp")
+    staged.write_text(json.dumps(key))
+    staged.replace(attempted)
+    subprocess.run(["systemctl", "try-restart", "semarb-desk"], check=True)
+    return dict(status, recovery="restarted_desk")
+
+
+def main():
+    tape = Path(sys.argv[1])
+    root = tape.parent
+    with (root / "release.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        status = inspect_desk(root, tape, int(sys.argv[2]) * 10**9, "--recover" in sys.argv)
+        status["available"] = status["health"] == "advancing"
+        print(json.dumps(status), flush=True)
+        if status["health"] != "advancing":
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

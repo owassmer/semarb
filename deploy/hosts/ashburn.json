@@ -54,6 +54,7 @@
   ],
   "files": {
     "start_capture.py": "deploy/start_capture.py",
+    "desk_health.py": "deploy/desk_health.py",
     "recorder.py": ".agents/tools/recorder.py",
     "first_contact.sh": "deploy/first_contact.sh"
   },
@@ -133,6 +134,7 @@
           "semarb-custody-checkpoint.service",
           "semarb-catalog.service",
           "semarb-order-audit.service",
+          "semarb-desk-health.service",
           "semarb-recorder.service",
           "semarb-archive.service"
         ],

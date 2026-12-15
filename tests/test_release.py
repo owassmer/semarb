@@ -387,3 +387,41 @@ def test_release_sources_read_exact_committed_bytes_in_one_batch(tmp_path):
         'start': b'original', 'rows/raw data': b'\0\nbytes\xff'}
     with pytest.raises(ValueError, match='expected a blob'):
         release.release_sources(mirror, tree, {'missing': 'missing'}, {})
+
+
+def test_recorded_holds_must_advance_and_belong_to_this_process(tmp_path):
+    health = load(ROOT / "deploy/desk_health.py", "desk_health")
+    # Recorded cut, recording receipt and CLOCK_BOOTTIME of the 164452Z tape.
+    def row(cut, receipt, when):
+        return {"decision": {"cut": cut, "acts": [], "evidence": {"market": {
+            "run": 1797353112188909723, "monotonic_ns": when}}},
+            "recorded": {"Ok": f"recorded:{receipt}"}}
+
+    first = row(84097, 805962, 2467374400939)
+    second = row(336577, 6061301, 2482594225504)
+    log = tmp_path / 'decisions'
+    log.write_text("x" * 70000 + "\n" + json.dumps(first) + "\n" + json.dumps(second) + "\n{")
+    rows, partial = health.latest(log)
+    assert partial and rows == [first, second]
+    started = 2459962558000
+    now = 2482594225505
+    limit = 120_000_000_000
+    assert health.assess(rows, started, now, limit)[0] == "advancing"
+    assert health.assess(rows, started, now + limit, limit)[0] == "stalled"
+    assert health.assess(rows, now, now, limit)[0] == "starting"
+    assert health.assess(rows, now, now + limit + 1, limit)[0] == "stalled"
+    assert health.assess([second, first], started, now, limit)[0] == "discontinuous"
+    rows[-1]["recorded"] = {"Err": "closed"}
+    assert health.assess(rows, started, now, limit)[0] == "recording_failed"
+
+
+def test_release_superseded_while_staging_cannot_activate(monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "release", release)
+    advance = load(ROOT / "deploy" / "advance.py", "advance")
+    tips = iter(["candidate", "newer"])
+    monkeypatch.setattr(advance, "tip", lambda host: next(tips))
+    monkeypatch.setattr(release, "run", lambda argv: "")
+    monkeypatch.setattr(release, "stage", lambda host, sha: {"manifest": "verified"})
+    monkeypatch.setattr(release, "on_desk", lambda *a: pytest.fail("stale promotion"))
+    assert not advance.activate({}, "live", "candidate")

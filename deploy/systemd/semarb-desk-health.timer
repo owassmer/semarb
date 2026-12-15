@@ -1,0 +1,10 @@
+[Unit]
+Description=Monitor decision availability
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

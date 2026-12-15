@@ -7,6 +7,7 @@ from fractions import Fraction
 import inspect
 import json
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -60,7 +61,8 @@ def summarize(rows, start_ns):
             liquid_usd=float(Fraction(latest["cash"])),
             sleeves=latest["sleeves"],
             pools=[{"origin": pool["origin"], "asset": pool["asset"],
-                    "liquid": pool.get("owned_liquid"), "cause": pool["keeper"].get("cause")}
+                    "liquid": pool.get("owned_liquid"), "cause": pool["keeper"].get("cause"),
+                    "conservation": pool["keeper"]["conservation"]}
                    for pool in latest["capital"]["ledgers"]],
         )
     return report
@@ -102,6 +104,8 @@ def observe(host, verdict):
     start_ns = int(began.timestamp()) * 1_000_000_000
     with (root / "desk-decisions.jsonl").open("rb") as log:
         report = summarize((json.loads(line) for line in log if line.endswith(b"\n")), start_ns)
+    availability = inspect_desk(root, Path(env["SEMARB_TAPE"]), 120_000_000_000, False)
+    report["availability"] = availability
     if report["cuts"]:
         report["last_read_age_seconds"] = (datetime.now(timezone.utc).timestamp()
                                            - report["cuts"][-1]["read_ns"] / 1e9)
@@ -146,6 +150,8 @@ print(subprocess.check_output(["git", "--git-dir", sys.argv[1], "rev-parse",
 
 
 def scoreboard(host, sha):
+    import desk_health
+
     status = json.loads(release.ci("--status", "--release-gate", sha, "--json"))
     if status["state"] != "done" or status["verdict"]["exit_code"]:
         raise SystemExit("no passing release gate")
@@ -153,47 +159,111 @@ def scoreboard(host, sha):
     required = {key: verdict[key] for key in ("sha", "published_bins", "wall_ms", "finished_utc")}
     code = """from datetime import datetime, timezone
 from fractions import Fraction
-from pathlib import Path
-import json, sys
 """
+    code += inspect.getsource(desk_health).split("def main():", 1)[0]
     code += inspect.getsource(summarize) + inspect.getsource(observe)
     code += "print(json.dumps(observe(json.loads(sys.argv[1]), json.loads(sys.argv[2]))))"
     return json.loads(release.on_desk(host, code, json.dumps(host), json.dumps(required)))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("host", type=Path)
-    parser.add_argument("--promote", metavar="COMMIT", help="gate, integrate and upgrade the current tape")
-    args = parser.parse_args()
-    host = json.loads(args.host.read_bytes())
-    live = release.on_desk(host, """from pathlib import Path
+def live_commit(host):
+    return release.on_desk(host, """from pathlib import Path
 import sys
 print(Path(sys.argv[1]).resolve(strict=True).name)
 """, host["desk"]["current"]).strip()
+
+
+def activate(host, live, sha):
+    """Only a descendant still at the head of integration can replace this release."""
+    git = ["git", "-C", str(release.REPO)]
+    release.run([*git, "merge-base", "--is-ancestor", live, sha])
+    if tip(host) != sha:
+        return False
+    staged = release.stage(host, sha)
+    if tip(host) != sha:
+        return False
+    release.on_desk(host, release.UPGRADE, json.dumps(host), sha, staged["manifest"], live)
+    release.on_desk(host, release.PLACE, json.dumps(host))
+    return True
+
+
+def verify(host, sha, wait, deadline):
+    until = time.monotonic() + deadline
+    while True:
+        report = scoreboard(host, sha)
+        print(json.dumps(report), flush=True)
+        if report["recording_failures"] or not report["mandate_pinned"]:
+            return False
+        if report["multiple_recorded_cuts"] and report["availability"]["health"] == "advancing":
+            return True
+        if not wait or time.monotonic() >= until:
+            return False
+        time.sleep(5)
+
+
+def follow(host, deadline):
+    """Follow integrated releases. Fetch code as data, run this controller throughout."""
+    gate = host["gate"]
+    git = ["git", "-C", str(release.REPO)]
+    live = live_commit(host)
+    observed = live
+    while True:
+        sha = tip(host)
+        if sha != observed:
+            if subprocess.run([*git, "cat-file", "-e", sha + "^{commit}"],
+                              stderr=subprocess.DEVNULL).returncode:
+                release.run([*git, "-c", "core.sshCommand=ssh -o BatchMode=yes -i " + gate["key"],
+                             "fetch", "--quiet", "--no-tags", gate["ssh"] + ":" + gate["mirror"],
+                             "refs/heads/integration/one-state"])
+                if tip(host) != sha:
+                    continue
+            status = json.loads(release.ci("--status", "--release-gate", sha, "--json"))
+            if status["state"] == "unknown":
+                release.ci(sha, "--release-gate", "--priority", "-1", "--detach")
+            if status["state"] == "dropped":
+                raise SystemExit("release gate dropped for integration tip")
+            if status["state"] != "done":
+                time.sleep(3)
+                continue
+            verdict = status["verdict"]
+            if verdict["sha"] != sha or verdict["exit_code"]:
+                raise SystemExit("integration tip lacks its own passing release gate")
+            # Controller-only changes require no interruption on the operating tape.
+            diff = subprocess.run([*git, "diff", "--quiet", live, sha, "--", "rust", "deploy/systemd",
+                                   *host["files"].values(), *host["trees"].values(), "deploy/hosts"])
+            if diff.returncode == 1:
+                if not activate(host, live, sha):
+                    continue
+                live = sha
+                if not verify(host, sha, True, deadline):
+                    raise SystemExit("release failed to establish advancing recorded decisions")
+            elif diff.returncode:
+                raise SystemExit("could not compare production inputs")
+            observed = sha
+        time.sleep(3)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host", type=Path)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--promote", metavar="COMMIT", help="gate, integrate and upgrade the current tape")
+    action.add_argument("--follow", action="store_true", help="advance green integration releases")
+    parser.add_argument("--deadline", type=int, default=300, help="decision verification deadline in seconds")
+    args = parser.parse_args()
+    host = json.loads(args.host.read_bytes())
+    if args.follow:
+        follow(host, args.deadline)
+    live = live_commit(host)
     sha = live
     if args.promote:
         sha = release.run(["git", "-C", str(release.REPO), "rev-parse", "--verify",
                            "--end-of-options", args.promote + "^{commit}"]).strip()
         if sha != live:
-            release.run(["git", "-C", str(release.REPO), "merge-base", "--is-ancestor", live, sha])
             release.ci(sha, "--release-gate", "--merge", "--priority", "-1")
-            if tip(host) != sha:
-                raise SystemExit("superseded before staging")
-            staged = release.stage(host, sha)
-            if tip(host) != sha:
-                raise SystemExit("superseded before activation")
-            release.on_desk(host, release.UPGRADE, json.dumps(host), sha, staged["manifest"], live)
-            release.on_desk(host, release.PLACE, json.dumps(host))
-    while True:
-        report = scoreboard(host, sha)
-        print(json.dumps(report), flush=True)
-        if not args.promote or report["multiple_recorded_cuts"]:
-            break
-        if report["recording_failures"] or any(int(s["NRestarts"]) for s in report["units"].values()):
-            raise SystemExit("decision recording or service failure")
-        time.sleep(10)
-    return 0 if report["multiple_recorded_cuts"] and report["mandate_pinned"] else 1
+            if not activate(host, live, sha):
+                raise SystemExit("release superseded")
+    return 0 if verify(host, sha, bool(args.promote), args.deadline) else 1
 
 
 if __name__ == "__main__":
