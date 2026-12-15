@@ -139,12 +139,13 @@ struct Direction {
 /// Then t_s + sum r_i + sum A_r(w)y_r <= 0 works for every fill subset.
 /// Product rows use joint lower and upper probability bounds. The kernel
 /// rechecks the proposed prices on the original products.
-enum Marginal {
-    Improve(Direction),
-    Stationary(Option<Support>),
-}
-
-fn direction(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Marginal> {
+pub(super) fn incumbent(
+    p: &FactoredProblem,
+    hold: &[Q],
+    upper: &[Q],
+    terms: u64,
+    law: &Support,
+) -> Result<Option<(WorstCase, Allocation)>> {
     let d = &p.domain;
     let n = d.columns;
     let at = hold_point(p, hold)?;
@@ -181,7 +182,47 @@ fn direction(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Marginal> {
         matrix.add(i, j, Q::one());
     }
     let events = price_worlds(&mut matrix, &mut cost, d, Some(&retire))?;
-    let solution = matrix.minimize(cost, &mut GrowingMaster::default())?;
+    let native = cost.len();
+    let (matrix, rhs, cost) = matrix.standard(cost);
+    if let Some(proposal) = crate::sparse_portfolio::numerical::suggest(
+        &matrix,
+        &rhs,
+        &cost,
+        native,
+        n + d.bounds.len(),
+    )? {
+        let mut units = Vec::with_capacity(n);
+        for (j, amount) in proposal.coordinates[..n].iter().enumerate() {
+            let change = amount
+                .add(&q_div(&Q::one(), &Q::from_u64(2))?)
+                .floored()
+                .floor
+                .to_q();
+            let value = if retire[j] {
+                hold[j].sub(&change).max(&Q::zero())
+            } else {
+                hold[j].add(&change).min(&upper[j].floored().floor.to_q())
+            };
+            units.push(value);
+        }
+        if units != hold {
+            if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
+                eprintln!(
+                    "direction: {n} columns, {} numerical pivots",
+                    proposal.pivots
+                );
+            }
+            let candidate = Direction {
+                units,
+                multipliers: proposal.coordinates[n..].to_vec(),
+                marginal: proposal.scale,
+            };
+            if let Some(checked) = certify(p, hold, upper, terms, law, candidate)? {
+                return Ok(Some(checked));
+            }
+        }
+    }
+    let solution = GrowingMaster::default().solve(&matrix, &rhs, &cost, native)?;
     if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
         eprintln!(
             "direction: {} columns, {} pivots, favorable={}",
@@ -191,10 +232,21 @@ fn direction(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Marginal> {
         );
     }
     if !solution.objective.is_negative() {
-        let law = support::orientations(d)
+        let projected = support::orientations(d)
             .map(|ends| support::reconstruct(d, &events, &solution.dual, &ends))
             .transpose()?;
-        return Ok(Marginal::Stationary(law));
+        // Dual prices already encode a candidate least-favorable law.
+        // Wealth-dependent derivatives must still be priced over the
+        // *whole* funding polytope. A nonzero bound proves no verdict.
+        if let Some(law) = projected {
+            if let Some(checked) = stationary(p, hold, upper, terms, law)? {
+                return Ok(Some(checked));
+            }
+        }
+        let Some(witness) = support::adverse(d, hold, upper)? else {
+            return Ok(None);
+        };
+        return stationary(p, hold, upper, terms, witness);
     }
     let units = solution.primal[..n]
         .iter()
@@ -208,11 +260,18 @@ fn direction(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Marginal> {
             }
         })
         .collect();
-    Ok(Marginal::Improve(Direction {
-        units,
-        multipliers: solution.primal[n..n + d.bounds.len()].to_vec(),
-        marginal: solution.objective.neg(),
-    }))
+    certify(
+        p,
+        hold,
+        upper,
+        terms,
+        law,
+        Direction {
+            units,
+            multipliers: solution.primal[n..n + d.bounds.len()].to_vec(),
+            marginal: solution.objective.neg(),
+        },
+    )
 }
 
 fn upper_tangent(
@@ -270,35 +329,20 @@ fn stationary(
     Ok(Some((held, allocation)))
 }
 
-pub(super) fn incumbent(
+fn certify(
     p: &FactoredProblem,
     hold: &[Q],
     upper: &[Q],
     terms: u64,
     law: &Support,
+    change: Direction,
 ) -> Result<Option<(WorstCase, Allocation)>> {
     let d = &p.domain;
     let Direction {
         mut units,
         multipliers,
         marginal,
-    } = match direction(p, hold, upper)? {
-        Marginal::Improve(change) => change,
-        Marginal::Stationary(projected) => {
-            // Dual prices already encode a candidate least-favorable law.
-            // Wealth-dependent derivatives must still be priced over the
-            // *whole* funding polytope. A nonzero bound proves no verdict.
-            if let Some(law) = projected {
-                if let Some(checked) = stationary(p, hold, upper, terms, law)? {
-                    return Ok(Some(checked));
-                }
-            }
-            let Some(witness) = support::adverse(d, hold, upper)? else {
-                return Ok(None);
-            };
-            return stationary(p, hold, upper, terms, witness);
-        }
-    };
+    } = change;
     let (held_low, held_high) = wealth_range(d, hold);
     let mut scale = Q::one();
     let two = Q::from_u64(2);
@@ -341,7 +385,11 @@ pub(super) fn incumbent(
                 check_deadline()?;
                 let gain = verdict_to_result(same_law_lower(d, &units, hold, &dual))?;
                 if gain.is_positive() {
-                    let primal = hold_point(p, &units)?;
+                    // Rounding coupled quantities can break a funding row.
+                    // Shrink the joint candidate before trying another face.
+                    let Ok(primal) = hold_point(p, &units) else {
+                        break;
+                    };
                     verdict_to_result(check_sparse_primal(
                         &p.portfolio_a,
                         &p.portfolio_b,

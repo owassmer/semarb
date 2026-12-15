@@ -285,7 +285,7 @@ impl Rows {
         Ok((solved, bound))
     }
 
-    fn minimize(mut self, mut cost: Vec<Q>, master: &mut GrowingMaster) -> Result<SparseSolution> {
+    fn standard(mut self, mut cost: Vec<Q>) -> (SparseMatrix, Vec<Q>, Vec<Q>) {
         let native = cost.len();
         let rows = self.rhs.len();
         for i in 0..rows {
@@ -307,7 +307,13 @@ impl Rows {
             coefficients: self.entries,
         };
         cost.resize(matrix.columns, Q::zero());
-        master.solve(&matrix, &self.rhs, &cost, native)
+        (matrix, self.rhs, cost)
+    }
+
+    fn minimize(self, cost: Vec<Q>, master: &mut GrowingMaster) -> Result<SparseSolution> {
+        let native = cost.len();
+        let (matrix, rhs, cost) = self.standard(cost);
+        master.solve(&matrix, &rhs, &cost, native)
     }
 }
 

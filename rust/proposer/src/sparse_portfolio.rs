@@ -5,7 +5,7 @@
 //! state. Bland pivots operate on sparse dictionaries and an inverse column index; no dense
 //! matrix, leg cutoff or search-step cutoff determines the answer.
 
-mod numerical;
+pub(crate) mod numerical;
 pub mod sensitivity;
 
 use std::collections::{BTreeMap, BTreeSet};

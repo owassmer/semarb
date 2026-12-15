@@ -1,6 +1,6 @@
-//! A floating point dictionary selects the active face. Only its column
-//! indices survive. Recover native quantities and row prices on that face,
-//! then require the original sparse kernel to accept both, with zero gap.
+//! A floating dictionary suggests directions for exact certification.
+//! LP solutions additionally recover native quantities and prices on the
+//! selected face and must close the exact primal-dual gap.
 use super::{check_sparse_lp, invalid, q_div, ProposerError, SparseMatrix, SparseSolution};
 use crate::factored::check_deadline;
 use exact::certificate::Verdict;
@@ -8,7 +8,6 @@ use exact::num::{Mag, Sign, Q};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, ProposerError>;
-type Row = BTreeMap<usize, f64>;
 
 // A rejected basis goes back to exact polishing, even for one ulp.
 // classified(measured_machine): pivot noise relative to one in binary64.
@@ -41,79 +40,144 @@ fn scalar(value: &Q) -> f64 {
     }
 }
 
-fn eliminate(row: &mut Row, pivot: &Row, multiple: f64) {
-    for (&j, &a) in pivot {
-        let value = row.entry(j).or_default();
-        *value -= multiple * a;
-        if value.abs() <= NOISE {
-            row.remove(&j);
-        }
-    }
+// Each nonzero owns a slot in its column. The reverse link lets both
+// vectors swap-remove a cancelled coefficient without tree lookups.
+struct Entry {
+    column: usize,
+    value: f64,
+    slot: usize,
 }
 
 #[derive(Default)]
 pub(super) struct Dictionary {
-    rows: Vec<Row>,
+    rows: Vec<Vec<Entry>>,
     rhs: Vec<f64>,
     basic: Vec<usize>,
-    reduced: Row,
+    reduced: Vec<f64>,
     pivots: usize,
-    incidence: Vec<BTreeSet<usize>>,
+    incidence: Vec<Vec<(usize, usize)>>,
     infeasible: BTreeSet<(usize, usize)>,
+    // Only the row being updated is indexed. Clear its slots before
+    // touching a different row, including after a cancellation.
+    positions: Vec<Option<usize>>,
+}
+
+// A feasibility basis determines the size of the joint probability
+// witness. Preserve Bland ordering there. A proposed direction needs
+// only the order quantities and multipliers, so price the steepest
+// reduced cost first and prefer sparse leaving rows on ratio ties.
+#[derive(Clone, Copy)]
+enum PivotRule {
+    Bland,
+    Direction,
 }
 
 impl Dictionary {
+    fn insert(&mut self, i: usize, j: usize, value: f64) {
+        let slot = self.incidence[j].len();
+        let index = self.rows[i].len();
+        self.incidence[j].push((i, index));
+        self.rows[i].push(Entry {
+            column: j,
+            value,
+            slot,
+        });
+    }
+
+    fn remove(&mut self, i: usize, index: usize) -> f64 {
+        let entry = self.rows[i].swap_remove(index);
+        if let Some(moved) = self.rows[i].get(index) {
+            self.incidence[moved.column][moved.slot].1 = index;
+        }
+        let column = &mut self.incidence[entry.column];
+        column.swap_remove(entry.slot);
+        if let Some(&(row, offset)) = column.get(entry.slot) {
+            self.rows[row][offset].slot = entry.slot;
+        }
+        entry.value
+    }
+
+    fn eliminate(&mut self, i: usize, pivot: usize, index: usize) {
+        let factor = self.remove(i, index);
+        self.rhs[i] -= factor * self.rhs[pivot];
+        for (k, entry) in self.rows[i].iter().enumerate() {
+            self.positions[entry.column] = Some(k);
+        }
+        for k in 0..self.rows[pivot].len() {
+            let entry = &self.rows[pivot][k];
+            let j = entry.column;
+            let delta = factor * entry.value;
+            if let Some(offset) = self.positions[j] {
+                let value = self.rows[i][offset].value - delta;
+                if value.abs() <= NOISE {
+                    self.remove(i, offset);
+                    self.positions[j] = None;
+                    if let Some(moved) = self.rows[i].get(offset) {
+                        self.positions[moved.column] = Some(offset);
+                    }
+                } else {
+                    self.rows[i][offset].value = value;
+                }
+            } else if delta.abs() > NOISE {
+                self.insert(i, j, -delta);
+            }
+        }
+        for entry in &self.rows[i] {
+            self.positions[entry.column] = None;
+        }
+    }
+
     fn pivot(&mut self, leaving: usize, entering: usize) -> bool {
-        let mut row = std::mem::take(&mut self.rows[leaving]);
-        let Some(d) = row.remove(&entering) else {
+        let Some(index) = self.rows[leaving].iter().position(|e| e.column == entering) else {
             return false;
         };
-        row.insert(self.basic[leaving], 1.0);
-        for value in row.values_mut() {
-            *value /= d;
+        let divisor = self.remove(leaving, index);
+        let old = self.basic[leaving];
+        self.insert(leaving, old, 1.0);
+        for entry in &mut self.rows[leaving] {
+            entry.value /= divisor;
         }
         self.basic[leaving] = entering;
-        let at = self.rhs[leaving] / d;
-        self.rhs[leaving] = at;
-        let affected = std::mem::take(&mut self.incidence[entering]);
-        for i in affected {
-            if i == leaving {
-                continue;
-            }
-            let other = &mut self.rows[i];
-            let k = other.remove(&entering).expect("pivot incidence");
-            self.rhs[i] -= k * at;
+        self.rhs[leaving] /= divisor;
+        while let Some(&(i, offset)) = self.incidence[entering].last() {
+            self.eliminate(i, leaving, offset);
             if self.rhs[i] < -NOISE {
                 self.infeasible.insert((self.basic[i], i));
             } else {
                 self.infeasible.remove(&(self.basic[i], i));
             }
-            eliminate(other, &row, k);
-            for j in row.keys() {
-                if other.contains_key(j) {
-                    self.incidence[*j].insert(i);
-                } else {
-                    self.incidence[*j].remove(&i);
-                }
-            }
         }
-        self.infeasible.retain(|&(_, i)| i != leaving);
-        if at < -NOISE {
+        self.infeasible.remove(&(old, leaving));
+        if self.rhs[leaving] < -NOISE {
             self.infeasible.insert((entering, leaving));
         }
-        for j in row.keys() {
-            self.incidence[*j].insert(leaving);
+        let cost = std::mem::take(&mut self.reduced[entering]);
+        for entry in &self.rows[leaving] {
+            let value = &mut self.reduced[entry.column];
+            *value -= cost * entry.value;
+            if value.abs() <= NOISE {
+                *value = 0.0;
+            }
         }
-        if let Some(k) = self.reduced.remove(&entering) {
-            eliminate(&mut self.reduced, &row, k);
-        }
-        self.rows[leaving] = row;
         self.pivots += 1;
-        at.is_finite()
+        self.rhs[leaving].is_finite()
     }
 
-    fn optimize(&mut self) -> Result<bool> {
-        // Bland tie breaks. Floating point cycling is a reason to repair
+    fn entering(&self, rule: PivotRule) -> Option<usize> {
+        let mut eligible = self
+            .reduced
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| **value < -NOISE);
+        match rule {
+            PivotRule::Bland => eligible.next(),
+            PivotRule::Direction => eligible.min_by(|a, b| a.1.total_cmp(b.1)),
+        }
+        .map(|(column, _)| column)
+    }
+
+    fn optimize(&mut self, rule: PivotRule) -> Result<bool> {
+        // Prefer sparse pivots on ratio ties. Cycling is a reason to repair
         // this face exactly, never an economic stopping condition.
         // Brent's cycle detector keeps one basis rather than the entire
         // sequence. An apparent repetition only requests exact repair.
@@ -123,25 +187,27 @@ impl Dictionary {
         loop {
             check_deadline()?;
             let next = if let Some(&(_, i)) = self.infeasible.first() {
-                let cost = |j: &usize| match self.reduced.get(j) {
-                    Some(cost) => *cost,
-                    None => 0.0,
-                };
                 self.rows[i]
                     .iter()
-                    .filter(|(_, v)| **v < -NOISE)
-                    .map(|(&j, &v)| (j, cost(&j) / -v))
+                    .filter(|e| e.value < -NOISE)
+                    .map(|e| (e.column, self.reduced[e.column] / -e.value))
                     .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
                     .map(|(j, _)| (i, j))
-            } else if let Some((&j, _)) = self.reduced.iter().find(|(_, v)| **v < -NOISE) {
+            } else if let Some(j) = self.entering(rule) {
                 self.incidence[j]
                     .iter()
-                    .filter_map(|&i| {
-                        let a = self.rows[i][&j];
+                    .filter_map(|&(i, k)| {
+                        let a = self.rows[i][k].value;
                         (a > NOISE).then_some((i, self.rhs[i].max(0.0) / a))
                     })
                     .min_by(|a, b| {
                         a.1.total_cmp(&b.1)
+                            .then_with(|| match rule {
+                                PivotRule::Bland => std::cmp::Ordering::Equal,
+                                PivotRule::Direction => {
+                                    self.rows[a.0].len().cmp(&self.rows[b.0].len())
+                                }
+                            })
                             .then(self.basic[a.0].cmp(&self.basic[b.0]))
                     })
                     .map(|(i, _)| (i, j))
@@ -161,7 +227,9 @@ impl Dictionary {
             if period == power {
                 checkpoint.clone_from(&self.basic);
                 period = 0;
-                power = power.checked_mul(2).ok_or_else(|| invalid("pivot count overflow"))?;
+                power = power
+                    .checked_mul(2)
+                    .ok_or_else(|| invalid("pivot count overflow"))?;
             }
         }
     }
@@ -173,6 +241,20 @@ impl Dictionary {
         c: &[Q],
         native: usize,
     ) -> Result<Option<SparseSolution>> {
+        if !self.select(matrix, b, c, native, PivotRule::Bland)? {
+            return Ok(None);
+        }
+        self.recover(matrix, b, c, native)
+    }
+
+    fn select(
+        &mut self,
+        matrix: &SparseMatrix,
+        b: &[Q],
+        c: &[Q],
+        native: usize,
+        rule: PivotRule,
+    ) -> Result<bool> {
         if matrix.rows != b.len()
             || matrix.columns != c.len()
             || matrix.columns != native + matrix.rows
@@ -181,47 +263,33 @@ impl Dictionary {
             return Err(invalid("numerical basis dimension mismatch"));
         }
         if self.rows.is_empty() {
-            self.reduced = c[..native]
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| !v.is_zero())
-                .map(|(j, v)| (j, scalar(v)))
-                .collect();
+            self.reduced = c[..native].iter().map(scalar).collect();
         }
-        self.incidence.resize_with(matrix.columns, BTreeSet::new);
+        self.reduced.resize(matrix.columns, 0.0);
+        self.positions.resize(matrix.columns, None);
+        self.incidence.resize_with(matrix.columns, Vec::new);
         let first = self.rows.len();
         let mut cursor = matrix.coefficients.partition_point(|e| e.row < first);
         for (i, bound) in b.iter().enumerate().skip(first) {
-            let mut rhs = scalar(bound);
-            let mut row = Row::new();
+            self.rows.push(Vec::new());
+            self.basic.push(native + i);
+            self.rhs.push(scalar(bound));
             while let Some(e) = matrix.coefficients.get(cursor).filter(|e| e.row == i) {
                 if e.column < native {
-                    row.insert(e.column, scalar(&e.value));
+                    self.insert(i, e.column, scalar(&e.value));
                 }
                 cursor += 1;
             }
-            if first != 0 {
-                for r in 0..first {
-                    if let Some(k) = row.remove(&self.basic[r]) {
-                        rhs -= k * self.rhs[r];
-                        eliminate(&mut row, &self.rows[r], k);
-                    }
+            for r in 0..first {
+                if let Some(k) = self.rows[i].iter().position(|e| e.column == self.basic[r]) {
+                    self.eliminate(i, r, k);
                 }
             }
-            if rhs < -NOISE {
+            if self.rhs[i] < -NOISE {
                 self.infeasible.insert((native + i, i));
             }
-            for j in row.keys() {
-                self.incidence[*j].insert(i);
-            }
-            self.basic.push(native + i);
-            self.rhs.push(rhs);
-            self.rows.push(row);
         }
-        if !self.optimize()? {
-            return Ok(None);
-        }
-        self.recover(matrix, b, c, native)
+        self.optimize(rule)
     }
 
     fn recover(
@@ -287,6 +355,76 @@ impl Dictionary {
             pivots: self.pivots,
         }))
     }
+}
+
+/// The direction LP suggests orders and evidence multipliers. Its objective
+/// only sets the refinement scale. No floating point result is a bound.
+pub(crate) struct Suggestion {
+    pub coordinates: Vec<Q>,
+    pub scale: Q,
+    pub pivots: usize,
+}
+
+fn dyadic(value: f64) -> Option<Q> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    if value == 0.0 {
+        return Some(Q::zero());
+    }
+    // classified(wire_fact): binary64 significand width and biased exponent.
+    let hidden = 1_u64 << 52;
+    let bits = value.to_bits();
+    let exponent = usize::try_from(bits >> 52).expect("binary64 exponent fits usize");
+    let fraction = bits & (hidden - 1);
+    let significand = if exponent == 0 {
+        fraction
+    } else {
+        fraction + hidden
+    };
+    // classified(wire_fact): bias plus explicit significand bits.
+    let shift: usize = 1023 + 52;
+    let power = exponent.max(1);
+    let numerator =
+        Mag::from_u64(significand).mul(&crate::qmath::mag_pow2(power.max(shift) - shift));
+    let denominator =
+        exact::num::PosMag::from_mag(crate::qmath::mag_pow2(power.max(shift) - power))?;
+    Some(Q::from_ratio(Sign::Pos, numerator, denominator))
+}
+
+pub(crate) fn suggest(
+    matrix: &SparseMatrix,
+    b: &[Q],
+    c: &[Q],
+    native: usize,
+    needed: usize,
+) -> Result<Option<Suggestion>> {
+    let mut face = Dictionary::default();
+    if !face.select(matrix, b, c, native, PivotRule::Direction)? {
+        return Ok(None);
+    }
+    let mut coordinates = vec![Q::zero(); needed];
+    let mut improvement = 0.0;
+    for (&column, &amount) in face.basic.iter().zip(&face.rhs) {
+        if !amount.is_finite() {
+            return Ok(None);
+        }
+        improvement -= amount * scalar(&c[column]);
+        if column < needed {
+            let Some(value) = dyadic(amount.max(0.0)) else {
+                return Ok(None);
+            };
+            coordinates[column] = value;
+        }
+    }
+    let Some(scale) = dyadic(improvement).filter(Q::is_positive) else {
+        return Ok(None);
+    };
+    Ok(Some(Suggestion {
+        coordinates,
+        scale,
+        pivots: face.pivots,
+    }))
 }
 
 type Equations = BTreeMap<usize, (BTreeMap<usize, Q>, Q)>;
