@@ -113,10 +113,9 @@ pub struct BookChanges {
 }
 
 impl BookChanges {
-    pub fn freeze(&mut self, market: &mut Market, menus: &mut MenuState) -> Arc<BookIndex> {
-        let slots = market.take_changed_slots();
+    pub fn freeze(&mut self, market: &Market, menus: &mut MenuState, slots: &BTreeSet<usize>) -> Arc<BookIndex> {
         if let Some(index) = self.index.as_mut().and_then(Arc::get_mut) {
-            for &slot in &slots {
+            for &slot in slots {
                 index.update(slot, &market.cells()[slot]);
             }
         } else if self.index.is_none() || !slots.is_empty() {

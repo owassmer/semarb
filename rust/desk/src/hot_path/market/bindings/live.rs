@@ -107,11 +107,19 @@ impl Live {
         }
         let exec = &mut self.executor;
         for (&slot, indices) in &exec.by_slot {
+            // A retired or racing cell invalidates every act that needs it.
+            // Unrelated orders still have an intact feed and a funded grant.
+            let mut retire = || {
+                for &idx in indices {
+                    exec.reactor
+                        .withdraw_key(exec.subscriptions[idx].condition.key);
+                }
+            };
             let (seq, made) = match slot {
                 Slot::Book(index) => {
                     if !cells.read(index, &mut self.book) {
-                        self.gap();
-                        return Err("activation book is missing");
+                        retire();
+                        continue;
                     }
                     let b = &self.book;
                     let binding = &exec.reads[exec.subscriptions[indices[0]].witness];
@@ -119,9 +127,10 @@ impl Live {
                         return Err("book slot has a series source");
                     };
                     let owner = cells.slot(origin, b"", b"").ok_or("missing origin")?;
-                    let prepared = cells
-                        .prepare_book(index, owner, b.epoch, b.seq)
-                        .ok_or("book changed during preparation")?;
+                    let Some(prepared) = cells.prepare_book(index, owner, b.epoch, b.seq) else {
+                        retire();
+                        continue;
+                    };
                     self.books.insert(index, prepared);
                     (
                         b.seq,
@@ -135,8 +144,8 @@ impl Live {
                 }
                 Slot::Series(index) => {
                     if !cells.read_series(index, &mut self.series) {
-                        self.gap();
-                        return Err("activation series is missing");
+                        retire();
+                        continue;
                     }
                     let s = &self.series;
                     (
@@ -206,33 +215,45 @@ impl Live {
             self.gap();
             return Err(VisitError::Rejected("market feed is discontinuous"));
         }
-        let mut duplicate = false;
         let result = feed.visit(|entry, last| {
             if entry.made.receipt == u64::MAX {
                 return Err("market receipt overflow");
             }
-            duplicate |= self.stage(entry);
+            // Lifecycle and book changes can cite the same slot in a frame.
+            // stage withdraws that slot before any predicate is exercised.
+            self.stage(entry);
             if last {
                 let exec = &mut self.executor;
                 if !exec.pending.is_empty() {
-                    exec.finish(tape::clock::now().monotonic_ns, duplicate, &mut emit)?;
+                    exec.finish(tape::clock::now().monotonic_ns, &mut emit)?;
                     exec.pending.clear();
                 }
             }
             Ok(())
         });
         match result {
-            Ok(true) => self.next = feed.position(),
-            Ok(false) => {}
+            Ok(advanced) => {
+                if advanced {
+                    self.next = feed.position();
+                }
+                let exec = &mut self.executor;
+                if exec.reactor.waiting() {
+                    exec.reactor
+                        .apply(&[], tape::clock::now().monotonic_ns, |trigger| {
+                            let range = super::witness_range(&exec.subscriptions, &trigger);
+                            emit(trigger, &exec.reads[range]);
+                        })
+                        .map_err(VisitError::Rejected)?;
+                }
+            }
             Err(_) => self.gap(),
         }
         result
     }
 
-    fn stage(&mut self, entry: Taken) -> bool {
+    fn stage(&mut self, entry: Taken) {
         let made = entry.made;
         let exec = &mut self.executor;
-        let mut duplicate = false;
         match entry.change {
             Change::Book {
                 slot,
@@ -241,23 +262,25 @@ impl Live {
             } => {
                 let address = Slot::Book(slot);
                 let Some(p) = exec.publication(address, made) else {
-                    return false;
+                    return;
                 };
                 if self
                     .initial
                     .get(&address)
                     .is_some_and(|seen| cell_seq <= *seen)
                 {
-                    return false;
+                    return;
                 }
                 let Some(book) = self.books.get(&slot) else {
-                    return exec.stage(&Update::WithdrawBook(p));
+                    exec.stage(&Update::WithdrawBook(p));
+                    return;
                 };
                 if !top.held || !book.active() {
-                    return exec.stage(&Update::WithdrawBook(p));
+                    exec.stage(&Update::WithdrawBook(p));
+                    return;
                 }
                 write_touch(&mut self.book, top, cell_seq, made);
-                duplicate |= exec.stage(&Update::Published(p, &self.book, book, made));
+                exec.stage(&Update::Published(p, &self.book, book, made));
             }
             Change::Series {
                 slot,
@@ -269,10 +292,10 @@ impl Live {
                     .get(&Slot::Series(slot))
                     .is_some_and(|seen| cell_seq <= *seen)
                 {
-                    return false;
+                    return;
                 }
                 let Some(p) = exec.publication(Slot::Series(slot), made) else {
-                    return false;
+                    return;
                 };
                 // Every entry contains the exact value and clocks of this
                 // publication, even when the next tick has reversed the move.
@@ -287,18 +310,18 @@ impl Live {
                     wall_ns: made.wall_ns,
                     monotonic_ns: made.monotonic_ns,
                 };
-                duplicate |= exec.stage(&Update::Series(p, &self.series));
+                exec.stage(&Update::Series(p, &self.series));
             }
             Change::Ended { slot } | Change::Lifecycle { slot, .. } => {
                 if let Some(p) = exec.publication(Slot::Book(slot), made) {
-                    duplicate |= exec.stage(&Update::WithdrawBook(p));
+                    exec.stage(&Update::WithdrawBook(p));
                 }
             }
             Change::Origin { slot, .. } => {
                 if let Some(books) = self.origins.get(&slot) {
                     for &book in books {
                         if let Some(p) = exec.publication(Slot::Book(book), made) {
-                            duplicate |= exec.stage(&Update::WithdrawBook(p));
+                            exec.stage(&Update::WithdrawBook(p));
                         }
                     }
                 }
@@ -307,8 +330,6 @@ impl Live {
             // is not a new publication of the displayed quantity.
             Change::Print { .. } => {}
         }
-
-        duplicate
     }
 }
 

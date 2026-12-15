@@ -1,13 +1,972 @@
 //! Bind conditional entries to the exact market snapshot used to fund them.
 //! Replay restores only the physical cell address from the WAL. The price,
 //! epoch, source, clock and dependency order come from the replayed market.
-use super::{reaction, validity_ns, Made};
-use desk::hot_path::market::{Bindings, Dependency, Input, Publication};
+use super::{
+    decide_priced_with_sleeves, reaction, requests_with_sleeves, validity_ns, BankrollState,
+    Column, CredalSet, Fixings, InputTimes, Key, Made, Priced, QuoteGuard, Scoped, Sleeve,
+    SleeveLedger, SleeveOrderRecord, Q,
+};
+use desk::hot_path::market::{Bindings, Dependency, Input, Publication, Source};
 use desk::outcome::menu::{book_liveness_map, book_observed_ns};
-use std::collections::BTreeMap;
+use desk::outcome::{credal::Law, joint::Joint, observation::ConditionalLaw};
+use exact::{certificate::Verdict, sparse::check_sparse_primal};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 use view::{Act, DecisionRef, GuardSource, Market, OrderRequest};
+
+pub(super) struct Pricing<'a> {
+    pub scoped: &'a Scoped,
+    pub bankroll: &'a BankrollState,
+    pub credal: &'a CredalSet,
+    pub contingent: &'a [ConditionalLaw],
+    pub branch_base: &'a [Law],
+    pub rates: &'a BTreeMap<view::state::AccountKey, Q>,
+    pub sleeves: &'a SleeveLedger,
+    pub sleeve_of: &'a (dyn Fn(&Column) -> Sleeve + Sync),
+    pub search_budget: Option<Duration>,
+    pub force_budget_hit: bool,
+    pub selection_limit: Option<usize>,
+    pub interrupted_branches: Vec<usize>,
+    pub times: &'a InputTimes,
+    pub fixings: &'a Fixings,
+    pub dependencies: &'a BTreeMap<(String, Key), Vec<QuoteGuard>>,
+    pub issued: view::Stamp,
+    pub menu: [u8; 32],
+    pub chain: [u8; 32],
+    pub cut: u64,
+    pub deadline_monotonic_ns: u64,
+}
+
+pub(super) struct Bundle {
+    pub priced: Priced,
+    pub requests: Vec<OrderRequest>,
+    pub sleeve_orders: Vec<SleeveOrderRecord>,
+    pub active: usize,
+    pub selection_limit: Option<usize>,
+    pub displaced: Option<Value>,
+    pub interrupted: Vec<usize>,
+    pub branches: Vec<Value>,
+    pub acts: Vec<Value>,
+}
+
+impl Pricing<'_> {
+    fn solve(
+        &self,
+        credal: &CredalSet,
+        branch: Option<&ConditionalLaw>,
+        start: Instant,
+    ) -> Result<Priced, String> {
+        let mut priced = decide_priced_with_sleeves(
+            self.scoped,
+            self.bankroll,
+            credal,
+            self.rates,
+            proposer::factored::envelope::Goal::Publish,
+            self.sleeves,
+            Some(self.sleeve_of),
+            self.search_budget
+                .map(|limit| limit - start.elapsed().min(limit)),
+            branch.is_none() && self.force_budget_hit,
+        )?;
+        // A binding-rate search can return a previous incumbent on timeout.
+        // Replay cannot infer which reprice was interrupted from that incumbent.
+        // Use the same recorded timeout path as a first-round interruption.
+        if priced.searches > 1
+            && self
+                .search_budget
+                .is_some_and(|limit| start.elapsed() >= limit)
+        {
+            return self.timeout(credal);
+        }
+        if priced.decision.tier.is_some()
+            && priced.joint.columns.iter().enumerate().any(|(i, col)| {
+                priced.decision.units[i] != priced.joint.hold[i] && self.unavailable(col, branch)
+            })
+        {
+            let hold = priced.joint.hold.clone();
+            priced.decision = self.search_remaining(
+                &mut priced.joint,
+                &hold,
+                self.search_budget.map(|limit| start + limit),
+                branch,
+            )?;
+            if priced.decision.timed_out {
+                return self.timeout(credal);
+            }
+            priced.searches += 1;
+        }
+        Ok(priced)
+    }
+
+    fn timeout(&self, credal: &CredalSet) -> Result<Priced, String> {
+        decide_priced_with_sleeves(
+            self.scoped,
+            self.bankroll,
+            credal,
+            self.rates,
+            proposer::factored::envelope::Goal::Publish,
+            self.sleeves,
+            Some(self.sleeve_of),
+            None,
+            true,
+        )
+    }
+
+    fn unavailable(&self, column: &Column, branch: Option<&ConditionalLaw>) -> bool {
+        if self.times.conditional_only.is_empty() {
+            return false;
+        }
+        column.unit.iter().any(|leg| {
+            let immediate = leg.quote.is_some() || leg.mode.immediate();
+            let key = (leg.origin.clone(), leg.listing.clone(), immediate);
+            self.times.conditional_only.contains(&key)
+                && !branch.is_some_and(|law| {
+                    let at = self.issued.monotonic_ns;
+                    law.claims.contains(&(key.0, key.1))
+                        && self
+                            .times
+                            .oldest(at, &law.guards, at)
+                            .and_then(|first| desk::outcome::menu::current_at(first, at, immediate))
+                            .is_ok()
+                })
+        })
+    }
+
+    // The unrestricted optimum can repeat an already armed column or
+    // exhaust a pool that another crossing can still draw on. Search the
+    // remaining rows under the same prices and settlement law. Keep the
+    // original problem for the final all-exercised certificate.
+    fn search_remaining(
+        &self,
+        joint: &mut Joint,
+        reserved: &[Q],
+        deadline: Option<Instant>,
+        branch: Option<&ConditionalLaw>,
+    ) -> Result<super::Decision, String> {
+        let incremental: Vec<_> = reserved
+            .iter()
+            .zip(&joint.hold)
+            .map(|(used, held)| used.sub(held))
+            .collect();
+        let mut point = proposer::factored::hold_point(&joint.problem, &incremental)
+            .map_err(|error| error.to_string())?;
+        let mut remaining = point.split_off(joint.columns.len());
+        let sleeves: Vec<_> = joint.columns.iter().map(self.sleeve_of).collect();
+        let mut caps = Vec::new();
+        for (index, column) in joint.columns.iter_mut().enumerate() {
+            if incremental[index].is_positive() || self.unavailable(column, branch) {
+                caps.push((
+                    index,
+                    std::mem::replace(&mut column.units, joint.hold[index].clone()),
+                ));
+            }
+        }
+        std::mem::swap(&mut joint.problem.portfolio_b, &mut remaining);
+        let decision = desk::outcome::joint::decide_with_sleeves_bounded(
+            joint,
+            self.sleeves,
+            &sleeves,
+            deadline,
+        );
+        joint.problem.portfolio_b = remaining;
+        for (index, cap) in caps {
+            joint.columns[index].units = cap;
+        }
+        decision
+    }
+
+    fn requests(
+        &self,
+        priced: &Priced,
+        branch: Option<&ConditionalLaw>,
+    ) -> Result<(Vec<OrderRequest>, Vec<SleeveOrderRecord>), String> {
+        let deadline = match (self.deadline_monotonic_ns, branch) {
+            (0, Some(law)) => law.valid_until_ns,
+            (limit, Some(law)) => limit.min(law.valid_until_ns),
+            (limit, None) => limit,
+        };
+        requests_with_sleeves(
+            &priced.joint,
+            &priced.decision,
+            self.bankroll,
+            self.times,
+            self.fixings,
+            self.dependencies,
+            self.issued,
+            self.menu,
+            self.chain,
+            self.cut,
+            deadline,
+            self.sleeve_of,
+            branch,
+        )
+    }
+}
+
+// A crossing replaces the old observation, even if the new bound is vacuous.
+// A joint event mentioning any replaced claim cannot be kept in part.
+fn replace(base: &[Law], branch: &ConditionalLaw) -> Result<CredalSet, String> {
+    let affected: BTreeSet<_> = branch.claims.iter().map(|(o, k)| (o, k)).collect();
+    let mut priced = BTreeSet::new();
+    for replacement in &branch.credal.laws {
+        let Law::World { at, .. } = replacement else {
+            return Err("conditional observation must price settlement events".into());
+        };
+        if at.is_empty() {
+            return Err("conditional settlement event has no claims".into());
+        }
+        for (origin, listing, _) in at {
+            if !affected.contains(&(origin, listing)) {
+                return Err("conditional law prices a claim outside its coverage".into());
+            }
+            priced.insert((origin, listing));
+        }
+    }
+    let retained = base.iter().filter(|law| match law {
+        Law::World { at, .. } => !at.iter().any(|(o, k, _)| affected.contains(&(o, k))),
+        Law::ConditionalFill { order, .. } => {
+            let claim = (&order.origin, &order.listing);
+            !affected.contains(&claim) || priced.contains(&claim)
+        }
+        // Settlement identities and measured marginal contacts remain
+        // binding when an observation changes.
+        Law::Rows { .. }
+        | Law::Combination { .. }
+        | Law::Contact { .. }
+        | Law::Event { .. }
+        | Law::Accrual(_) => true,
+    });
+    Ok(CredalSet {
+        laws: retained.chain(&branch.credal.laws).cloned().collect(),
+    })
+}
+
+// A repriced leg can move every combination above it, including nested
+// combinations. Walk the settlement graph even when the leg has no book.
+fn dependents(laws: &[Law]) -> BTreeMap<&Key, Vec<&Key>> {
+    let mut outputs = BTreeMap::<_, Vec<_>>::new();
+    for law in laws {
+        if let Law::Combination { output, legs, .. } = law {
+            for (leg, _) in legs {
+                outputs.entry(leg).or_default().push(output);
+            }
+        }
+    }
+    outputs
+}
+
+fn affected_claims<'a>(
+    law: &'a ConditionalLaw,
+    outputs: &BTreeMap<&'a Key, Vec<&'a Key>>,
+    listings: &BTreeMap<&'a Key, BTreeSet<&'a String>>,
+) -> BTreeSet<(&'a String, &'a Key)> {
+    let mut affected = BTreeSet::new();
+    let mut pending = Vec::new();
+    for (origin, key) in &law.claims {
+        if listings
+            .get(key)
+            .is_some_and(|origins| origins.contains(origin))
+        {
+            affected.insert((origin, key));
+        }
+        pending.push(key);
+    }
+    // Combination identities use the listing registry and code. Their
+    // tradable outputs may be quoted at another origin than the input.
+    let mut visited = BTreeSet::new();
+    while let Some(key) = pending.pop() {
+        if !visited.insert(key) {
+            continue;
+        }
+        if let Some(next) = outputs.get(key) {
+            for &output in next {
+                if let Some(origins) = listings.get(output) {
+                    affected.extend(origins.iter().map(|&origin| (origin, output)));
+                }
+                pending.push(output);
+            }
+        }
+    }
+    affected
+}
+
+// Exercise is one-shot per native column. Never spend the proceeds of a
+// pending cancellation, nor assume that two disjoint price bands are OCO.
+fn coordinates(joint: &Joint, next: &Joint) -> Result<(), String> {
+    if joint.hold != next.hold
+        || joint.columns.len() != next.columns.len()
+        || joint
+            .columns
+            .iter()
+            .zip(&next.columns)
+            .any(|(a, b)| a.source != b.source || a.units != b.units)
+        || joint.problem.portfolio_a != next.problem.portfolio_a
+        || joint.problem.portfolio_b != next.problem.portfolio_b
+        || joint.reserved != next.reserved
+    {
+        return Err("contingent portfolio changed its funding coordinates".into());
+    }
+    Ok(())
+}
+
+fn combined(joint: &Joint, reserved: &[Q], next: &Bid) -> Result<Option<Vec<Q>>, String> {
+    if next.units.len() != joint.columns.len() {
+        return Err("portfolio dimensions disagree".into());
+    }
+    let mut total = reserved.to_vec();
+    for ((used, selected), held) in total.iter_mut().zip(&next.units).zip(&joint.hold) {
+        if selected == held || (next.index.is_none() && selected.sub(held).is_negative()) {
+            continue;
+        }
+        if used != held || selected.sub(held).is_negative() {
+            return Ok(None);
+        }
+        *used = selected.clone();
+    }
+    let problem = &joint.problem;
+    let Ok(point) = proposer::factored::hold_point(problem, &total) else {
+        return Ok(None);
+    };
+    match check_sparse_primal(&problem.portfolio_a, &problem.portfolio_b, &point) {
+        Verdict::Established { checked: true } => {}
+        Verdict::Rejected { .. } => return Err("invalid contingent funding certificate".into()),
+        Verdict::Refuted { .. } | Verdict::Established { checked: false } => return Ok(None),
+    }
+    Ok(joint.shared_depth_available(&total)?.then_some(total))
+}
+
+// A bid is a complete, independently certified portfolio. Its legs are
+// indivisible at admission even when the venue can fill only part of it.
+struct Bid {
+    index: Option<usize>,
+    units: Vec<Q>,
+    gain: Q,
+    key: Vec<u8>,
+    orders: Vec<OrderRequest>,
+    attribution: Vec<SleeveOrderRecord>,
+    acts: Vec<Value>,
+    economics: Value,
+    rates: BTreeMap<view::state::AccountKey, Q>,
+}
+
+impl Pricing<'_> {
+    fn bid(
+        &self,
+        priced: &Priced,
+        index: Option<usize>,
+        affected: &BTreeSet<(&String, &Key)>,
+    ) -> Result<Result<Bid, String>, String> {
+        use view::encoding::Encoded;
+        let branch = index.map(|i| &self.contingent[i]);
+        let (orders, attribution) = self.requests(priced, branch)?;
+        if branch.is_some()
+            && (orders.is_empty()
+                || !attribution
+                    .iter()
+                    .any(|leg| affected.contains(&(&leg.origin, &leg.listing))))
+        {
+            return Ok(Err("no affected entry".into()));
+        }
+        let at = self.issued.monotonic_ns;
+        for order in &orders {
+            let immediate = !matches!(
+                order.act,
+                Act::Enter {
+                    immediate: false,
+                    ..
+                }
+            );
+            if let Err(reason) = self
+                .times
+                .observed(order, at)
+                .and_then(|ns| desk::outcome::menu::current_at(ns, at, immediate))
+            {
+                return Ok(Err(reason));
+            }
+        }
+        let mut key = Vec::new();
+        for order in &orders {
+            order.encode(&mut key);
+        }
+        let economics = super::economics(
+            &priced.joint,
+            &priced.decision,
+            self.bankroll,
+            &orders,
+            &[],
+            &BTreeMap::new(),
+        )?;
+        Ok(Ok(Bid {
+            index,
+            orders,
+            attribution,
+            economics,
+            key,
+            rates: priced.rates.clone(),
+            gain: priced
+                .decision
+                .same_law_lower
+                .clone()
+                .ok_or("missing portfolio gain")?,
+            units: priced.decision.units.clone(),
+            acts: super::decision_acts(&priced.joint, &priced.decision, self.scoped),
+        }))
+    }
+}
+
+// No distribution over crossing histories is implicit in the conditional
+// bounds. Maximize coverage of qualified scenarios. Break ties by the
+// descending vector of certified gains, never their sum across worlds.
+fn rank(a: &Bid, b: &Bid) -> std::cmp::Ordering {
+    use exact::num::Cmp;
+    match a.gain.compare(&b.gain) {
+        Cmp::Less => std::cmp::Ordering::Greater,
+        Cmp::Greater => std::cmp::Ordering::Less,
+        Cmp::Equal => a
+            .index
+            .is_some()
+            .cmp(&b.index.is_some())
+            .then_with(|| a.key.cmp(&b.key)),
+    }
+}
+
+// Replay stops at the exact completed alternative, independent of worker
+// scheduling. Always certify the first feasible incumbent before stopping.
+struct Search {
+    deadline: Option<Instant>,
+    limit: Option<usize>,
+    completed: usize,
+}
+
+impl Search {
+    fn stopped(&mut self) -> bool {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            self.limit = Some(self.completed);
+        }
+        self.limit == Some(self.completed)
+    }
+}
+
+fn select(
+    joint: &Joint,
+    base: &[Q],
+    bids: &[Bid],
+    search: &mut Search,
+) -> Result<Vec<usize>, String> {
+    let mut best = Vec::new();
+    let mut chosen = Vec::new();
+    let mut pending = vec![(0, 0, base.to_vec())];
+    while let Some((mut i, prefix, mut reserved)) = pending.pop() {
+        chosen.truncate(prefix);
+        while i < bids.len() && chosen.len() + bids.len() - i > best.len() {
+            if !best.is_empty() && search.stopped() {
+                return Ok(if chosen.len() > best.len() {
+                    chosen
+                } else {
+                    best
+                });
+            }
+            search.completed += 1;
+            let bid = &bids[i];
+            if let Some(total) = combined(joint, &reserved, bid)? {
+                pending.push((i + 1, chosen.len(), reserved));
+                chosen.push(i);
+                reserved = total;
+            }
+            i += 1;
+        }
+        // Include-first traversal in economic order visits the preferred
+        // solution first at each cardinality.
+        if chosen.len() > best.len() {
+            best.clone_from(&chosen);
+        }
+    }
+    Ok(best)
+}
+
+fn hold(priced: &mut Priced) {
+    let decision = &mut priced.decision;
+    decision.units.clone_from(&priced.joint.hold);
+    decision.tier = None;
+    decision.chosen.clone_from(&decision.holding);
+    decision.same_law_lower = None;
+    decision.prices.clear();
+    *decision
+        .refusals
+        .entry("shared exposure or depth".into())
+        .or_default() += 1;
+}
+
+// A ready grant can leave the valuation worker while the scoped search
+// threads wind down. The sender has no custody authority. Only the one
+// returned result can proceed to the decision WAL.
+pub(super) fn valuation(
+    concurrent: bool,
+    run: impl FnOnce(&std::sync::mpsc::Sender<Result<Made, String>>) -> Result<(), String>
+        + Send
+        + 'static,
+) -> super::Valuation {
+    Box::new(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let execute = move || {
+            if let Err(reason) = run(&tx) {
+                let _ = tx.send(Err(reason));
+            }
+        };
+        if concurrent {
+            std::thread::Builder::new()
+                .name("policy-cut".into())
+                .spawn(execute)
+                .map_err(|e| e.to_string())?;
+        } else {
+            execute();
+        }
+        rx.recv()
+            .map_err(|_| "policy search stopped without a result")?
+    })
+}
+
+enum Proposal {
+    Interrupted,
+    Hold,
+    Refused(String),
+    Qualified(Box<Bid>),
+}
+
+enum Answer {
+    Active(Box<Priced>),
+    Future(usize, Proposal),
+}
+
+impl Pricing<'_> {
+    fn propose(
+        &self,
+        index: usize,
+        affected: &BTreeSet<(&String, &Key)>,
+        start: Instant,
+        reference: &std::sync::OnceLock<Joint>,
+    ) -> Result<Proposal, String> {
+        if self
+            .search_budget
+            .is_some_and(|limit| start.elapsed() >= limit)
+        {
+            return Ok(Proposal::Interrupted);
+        }
+        let law = &self.contingent[index];
+        let credal = replace(self.branch_base, law)?;
+        let priced = self.solve(&credal, Some(law), start)?;
+        let proposal = self.classify(&priced, index, affected)?;
+        // Retain a single funding reference and release every other world
+        // graph as soon as its grant has been compiled.
+        if matches!(proposal, Proposal::Qualified(_)) {
+            if let Some(first) = reference.get() {
+                coordinates(first, &priced.joint)?;
+            } else if let Err(other) = reference.set(priced.joint) {
+                coordinates(reference.get().ok_or("missing funding reference")?, &other)?;
+            }
+        }
+        Ok(proposal)
+    }
+
+    fn classify(
+        &self,
+        priced: &Priced,
+        index: usize,
+        affected: &BTreeSet<(&String, &Key)>,
+    ) -> Result<Proposal, String> {
+        if priced.decision.timed_out {
+            return Ok(Proposal::Interrupted);
+        }
+        if priced.decision.tier.is_none() {
+            return Ok(Proposal::Hold);
+        }
+        match self.bid(priced, Some(index), affected)? {
+            Ok(bid) => Ok(Proposal::Qualified(Box::new(bid))),
+            Err(reason) => Ok(Proposal::Refused(reason)),
+        }
+    }
+}
+
+impl Answer {
+    fn qualified(&self) -> bool {
+        match self {
+            Self::Active(p) => p.decision.tier.is_some(),
+            Self::Future(_, result) => matches!(result, Proposal::Qualified(_)),
+        }
+    }
+}
+
+struct Answers {
+    active: Option<Priced>,
+    results: BTreeMap<usize, Proposal>,
+    cutoff: Option<Instant>,
+}
+
+fn collect(
+    answers: &std::sync::mpsc::Receiver<Result<Answer, String>>,
+    start: Instant,
+    budget: Option<Duration>,
+) -> Result<Answers, String> {
+    let mut active = None;
+    let mut results = BTreeMap::new();
+    let mut cutoff = None::<Instant>;
+    loop {
+        let answer = match cutoff {
+            None => match answers.recv() {
+                Ok(answer) => answer,
+                Err(_) => break,
+            },
+            Some(deadline) => {
+                let remaining = match deadline.checked_duration_since(Instant::now()) {
+                    Some(duration) => duration,
+                    None => Duration::ZERO,
+                };
+                match answers.recv_timeout(remaining) {
+                    Ok(answer) => answer,
+                    Err(
+                        std::sync::mpsc::RecvTimeoutError::Timeout
+                        | std::sync::mpsc::RecvTimeoutError::Disconnected,
+                    ) => break,
+                }
+            }
+        };
+        let answer = answer?;
+        if cutoff.is_none() && answer.qualified() {
+            cutoff = budget.map(|limit| {
+                let elapsed = start.elapsed();
+                start + limit.min(elapsed + elapsed)
+            });
+        }
+        match answer {
+            Answer::Active(priced) => active = Some(*priced),
+            Answer::Future(index, proposal) => {
+                results.insert(index, proposal);
+            }
+        }
+    }
+    Ok(Answers {
+        active,
+        results,
+        cutoff,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn assert_ready_before_straggler(priced: Priced) {
+    let (sender, answers) = std::sync::mpsc::channel();
+    assert!(priced.decision.tier.is_some());
+    assert!(sender.send(Ok(Answer::Active(Box::new(priced)))).is_ok());
+    // Keep one sender open. A collector that waits for the outstanding
+    // scenario cannot deliver the result until that sender goes away.
+    let (release, wait) = std::sync::mpsc::channel();
+    let slow = std::thread::spawn(move || {
+        if wait.recv_timeout(Duration::from_secs(2)).is_err() {
+            let _ = sender.send(Err("publication waited for a straggler".into()));
+        }
+    });
+    let ready = collect(&answers, Instant::now(), Some(Duration::ZERO)).unwrap();
+    assert!(ready.active.is_some() && ready.results.is_empty());
+    release.send(()).unwrap();
+    slow.join().unwrap();
+}
+
+#[cfg(test)]
+pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
+    let mut result = None;
+    publish(input, |bundle| {
+        result = Some(bundle);
+        Ok(())
+    })?;
+    result.ok_or_else(|| "missing price".into())
+}
+
+pub(super) fn publish(
+    input: Pricing<'_>,
+    finish: impl FnOnce(Bundle) -> Result<(), String>,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let mut listings = BTreeMap::<_, BTreeSet<_>>::new();
+    let outputs = if input.contingent.is_empty() {
+        BTreeMap::new()
+    } else {
+        for leg in input
+            .scoped
+            .menus
+            .iter()
+            .flat_map(|menu| &menu.alternatives)
+            .flat_map(|a| &a.legs)
+        {
+            listings.entry(&leg.listing).or_default().insert(&leg.origin);
+        }
+        dependents(input.branch_base)
+    };
+    let mut branches = Vec::new();
+    let mut work = Vec::new();
+    for (index, law) in input.contingent.iter().enumerate() {
+        let at = input.issued.monotonic_ns;
+        if law.claims.is_empty() || law.guards.is_empty() || law.valid_until_ns <= at {
+            return Err("invalid contingent observation horizon or coverage".into());
+        }
+        let affected = affected_claims(law, &outputs, &listings);
+        let status = if input.interrupted_branches.contains(&index) {
+            json!({"index":index, "search_budget_hit":true})
+        } else if affected.is_empty() {
+            json!({"index":index, "refusal":"no executable claim"})
+        } else if let Err(reason) = input.times.oldest(at, &law.guards, at) {
+            json!({"index":index, "refusal":reason})
+        } else {
+            work.push((index, affected));
+            json!({"index":index, "hold":true})
+        };
+        branches.push(status);
+    }
+    if work.is_empty() {
+        let priced = input.solve(input.credal, None, start)?;
+        let (requests, sleeve_orders) = input.requests(&priced, None)?;
+        return finish(Bundle {
+            priced,
+            active: requests.len(),
+            requests,
+            sleeve_orders,
+            branches,
+            acts: vec![],
+            selection_limit: None,
+            displaced: None,
+            interrupted: input.interrupted_branches,
+        });
+    }
+
+    // Every lane sees the same cut. A completed qualified proposal gives
+    // competing lanes one observed pricing interval to return their bids.
+    // The WAL records exactly which solves were interrupted for replay.
+    let reference = std::sync::OnceLock::<Joint>::new();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = (std::thread::available_parallelism()
+        .map_err(|e| e.to_string())?
+        .get()
+        - 1)
+    .max(1)
+    .min(work.len());
+    let (send, answers) = std::sync::mpsc::channel::<Result<Answer, String>>();
+    std::thread::scope(|scope| {
+        let active_sender = send.clone();
+        let pricing = &input;
+        scope.spawn(move || {
+            let active = pricing.solve(pricing.credal, None, start);
+            let _ = active_sender.send(active.map(|p| Answer::Active(Box::new(p))));
+        });
+        for _ in 0..workers {
+            let reference = &reference;
+            let input = &input;
+            let work = &work;
+            let next = &next;
+            let sender = send.clone();
+            scope.spawn(move || {
+                while let Some((index, affected)) =
+                    work.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    let proposal = input.propose(*index, affected, start, reference);
+                    if sender
+                        .send(proposal.map(|p| Answer::Future(*index, p)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(send);
+        let Answers {
+            active,
+            mut results,
+            cutoff,
+        } = collect(&answers, start, input.search_budget)?;
+        drop(answers);
+        next.store(work.len(), std::sync::atomic::Ordering::Relaxed);
+        let incomplete = active.is_none() || results.len() < work.len();
+        let mut priced = match active {
+            Some(priced) => priced,
+            None => input.timeout(input.credal)?,
+        };
+        for (index, _) in &work {
+            results.entry(*index).or_insert(Proposal::Interrupted);
+        }
+        let joint = &priced.joint;
+        if joint
+            .problem
+            .portfolio_a
+            .coefficients
+            .iter()
+            .any(|entry| entry.column < joint.columns.len() && entry.value.is_negative())
+        {
+            return Err("a portfolio row credits unexecuted contingent proceeds".into());
+        }
+        let mut bids = Vec::new();
+        if priced.decision.tier.is_some() {
+            bids.push(input.bid(&priced, None, &BTreeSet::new())??);
+        }
+        let mut interrupted = input.interrupted_branches.clone();
+        if let Some(reference) = reference.get() {
+            coordinates(joint, reference)?;
+        }
+        for (index, proposal) in results {
+            match proposal {
+                Proposal::Interrupted => {
+                    interrupted.push(index);
+                    branches[index] = json!({"index":index,"search_budget_hit":true});
+                }
+                Proposal::Qualified(bid) => bids.push(*bid),
+                Proposal::Hold => continue,
+                Proposal::Refused(reason) => {
+                    branches[index] = json!({"index":index,"refusal":reason})
+                }
+            }
+        }
+        interrupted.sort_unstable();
+        bids.sort_by(rank);
+        let mut search = Search {
+            deadline: cutoff,
+            limit: input.selection_limit,
+            completed: 0,
+        };
+        let chosen = select(joint, &joint.hold, &bids, &mut search)?;
+        let mut reserved = joint.hold.clone();
+        for &i in &chosen {
+            reserved = combined(joint, &reserved, &bids[i])?.ok_or("invalid selection")?;
+        }
+        let mut displaced = None;
+        let mut selected = Vec::new();
+        let mut resize = Vec::new();
+        for (i, bid) in bids.into_iter().enumerate() {
+            if chosen.binary_search(&i).is_ok() {
+                selected.push(bid);
+                continue;
+            }
+            if let Some(index) = bid.index {
+                branches[index] = json!({"index":index,"refusal":"shared exposure or depth","qualified":true,"same_law_lower":super::ratio(&bid.gain)});
+                resize.push((index, bid.rates));
+            } else {
+                displaced = Some(json!({
+                    "economics":bid.economics,
+                    "same_law_lower":super::ratio(&bid.gain),
+                    "alternatives":bid.orders.iter().filter(|order| !matches!(order.act,Act::Cancel{..})).filter_map(|order| order.decision.as_ref().map(|d| d.alternative)).collect::<BTreeSet<_>>(),
+                    "orders":bid.orders.iter().map(|order| &order.client_order_id).collect::<Vec<_>>()
+                }));
+            }
+        }
+        // Price all possible reductions against the SAME certified reserve.
+        // A resize cannot claim cash or depth ahead of another resize.
+        if incomplete && !resize.is_empty() {
+            search.limit = Some(search.completed);
+        }
+        if !resize.is_empty() && !search.stopped() {
+            let mut smaller = Vec::new();
+            let workers = std::thread::available_parallelism()
+                .map_err(|e| e.to_string())?
+                .get();
+            for batch in resize.chunks(workers) {
+                if search.stopped() {
+                    break;
+                }
+                let remaining = match search.limit {
+                    Some(limit) => limit
+                        .checked_sub(search.completed)
+                        .ok_or("selection evidence out of order")?,
+                    None => batch.len(),
+                };
+                let options = std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for (index, rates) in batch.iter().take(remaining) {
+                        let law = &input.contingent[*index];
+                        let affected = affected_claims(law, &outputs, &listings);
+                        let input = &input;
+                        let reserved = &reserved;
+                        handles.push(scope.spawn(move || {
+                            let credal = replace(input.branch_base, law)?;
+                            let mut residual = desk::outcome::joint::assemble(
+                                input.scoped,
+                                input.bankroll,
+                                &credal,
+                                rates,
+                            )?;
+                            coordinates(joint, &residual)?;
+                            let decision = input.search_remaining(
+                                &mut residual,
+                                reserved,
+                                cutoff,
+                                Some(law),
+                            )?;
+                            let priced = Priced {
+                                joint: residual,
+                                decision,
+                                rates: rates.clone(),
+                                searches: 1,
+                            };
+                            input.classify(&priced, *index, &affected)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().map_err(|_| "resize worker panicked")?)
+                        .collect::<Result<Vec<_>, String>>()
+                })?;
+                for option in options {
+                    match option {
+                        Proposal::Interrupted => {
+                            search.limit = Some(search.completed);
+                            break;
+                        }
+                        Proposal::Qualified(bid) => smaller.push(*bid),
+                        Proposal::Hold | Proposal::Refused(_) => {}
+                    }
+                    search.completed += 1;
+                }
+            }
+            smaller.sort_by(rank);
+            if !smaller.is_empty() && !search.stopped() {
+                let chosen = select(joint, &reserved, &smaller, &mut search)?;
+                for (i, bid) in smaller.into_iter().enumerate() {
+                    if chosen.binary_search(&i).is_ok() {
+                        selected.push(bid);
+                    }
+                }
+            }
+        }
+        selected.sort_by_key(|bid| bid.index);
+        if priced.decision.tier.is_some() && !selected.iter().any(|bid| bid.index.is_none()) {
+            hold(&mut priced);
+        }
+        let mut out = Bundle {
+            priced,
+            selection_limit: search.limit,
+            displaced,
+            requests: vec![],
+            sleeve_orders: vec![],
+            active: 0,
+            interrupted,
+            branches,
+            acts: vec![],
+        };
+        for bid in selected {
+            if let Some(index) = bid.index {
+                out.branches[index] = json!({
+                    "index":index, "valid_until_ns":input.contingent[index].valid_until_ns,
+                    "economics":bid.economics,
+                    "orders": bid.orders.iter().map(|o| &o.client_order_id).collect::<Vec<_>>(),
+                    "same_law_lower":super::ratio(&bid.gain),
+                });
+                out.acts.extend(bid.acts);
+            } else {
+                out.active = bid.orders.len();
+            }
+            out.requests.extend(bid.orders);
+            out.sleeve_orders.extend(bid.attribution);
+        }
+        finish(out)
+    })
+}
 
 #[derive(Serialize, Deserialize)]
 struct Address {
@@ -83,12 +1042,21 @@ fn dependencies(
     mut lookup: impl FnMut(&GuardSource, &DecisionRef, u64) -> Result<Dependency, String>,
 ) -> Result<Vec<Dependency>, String> {
     let mut inputs: Vec<Dependency> = Vec::new();
+    let mut positions = BTreeMap::<Source, usize>::new();
     let observed = made.record["evidence"]["market"]["monotonic_ns"].as_u64();
     for request in entries(made) {
         let decision = request.decision.as_ref().ok_or("entry missing decision")?;
-        let age = validity_ns(!matches!(request.act, Act::Enter { immediate: false, .. }));
+        let age = validity_ns(!matches!(
+            request.act,
+            Act::Enter {
+                immediate: false,
+                ..
+            }
+        ));
         let mut require = |source: &GuardSource| -> Result<(), String> {
-            if let Some(d) = inputs.iter_mut().find(|d| d.source == *source) {
+            let name = Source::of(source);
+            if let Some(&index) = positions.get(&name) {
+                let d = &mut inputs[index];
                 d.max_age_ns = d.max_age_ns.min(age);
                 return Ok(());
             }
@@ -100,6 +1068,7 @@ fn dependencies(
             {
                 return Err("entry trigger changed during valuation".into());
             }
+            positions.insert(name, inputs.len());
             inputs.push(input);
             Ok(())
         };
@@ -144,7 +1113,9 @@ fn bind_freshness(
     }
     // Keep the original stamp for the cell identity check at exercise.
     // The request's absolute grant still caps every later publication.
-    let deadline = observed.checked_add(input.max_age_ns).ok_or("book deadline overflow")?;
+    let deadline = observed
+        .checked_add(input.max_age_ns)
+        .ok_or("book deadline overflow")?;
     input.max_age_ns = deadline.checked_sub(raw).ok_or("book clock regressed")?;
     Ok(())
 }
@@ -176,10 +1147,11 @@ pub(super) fn prepare(
     snapshot: &mut reaction::Snapshot,
 ) -> Result<(), String> {
     let orders: Vec<_> = entries(made).cloned().collect();
+    snapshot.register(&orders, &made.record);
     if orders.is_empty() {
         return Ok(());
     }
-    let inputs = dependencies(made, &snapshot.liveness, |source, decision, age| {
+    let inputs = dependencies(made, &snapshot.clocks.liveness, |source, decision, age| {
         snapshot
             .priced(source, decision.cut, decision.menu, age)
             .map_err(str::to_owned)
@@ -205,11 +1177,49 @@ pub(super) fn replay(made: &mut Made, market: &Market, cells: &Value) -> Result<
     if addresses.next().is_some() || inputs.is_empty() {
         return Err("unconsumed conditional citations".into());
     }
-    let mut bindings = Bindings::new();
+    let mut bindings = Bindings::new(&inputs)?;
     let mut grants = Vec::new();
     for order in entries(made) {
-        bindings.bind(order, &inputs)?;
+        bindings.bind(order)?;
         grants.push(bindings.authorization(&order.client_order_id)?.0);
     }
     commit(made, &inputs, &grants)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use desk::outcome::Resolution;
+
+    #[test]
+    fn vacuous_replacement_withdraws_joint_bounds_and_keeps_other_origins() {
+        let listing = (b"registry".to_vec(), b"claim".to_vec());
+        let event = |origin: &str| {
+            (
+                origin.to_owned(),
+                listing.clone(),
+                Resolution::Determined(Q::one()),
+            )
+        };
+        let bound = |at| Law::World {
+            at,
+            lower: Q::one(),
+            upper: Q::one(),
+        };
+        let prior = [
+            bound(vec![event("observed")]),
+            bound(vec![event("other"), event("observed")]),
+            bound(vec![event("other")]),
+        ];
+        let mut branch = ConditionalLaw {
+            claims: vec![("observed".into(), listing.clone())],
+            guards: Vec::new(),
+            valid_until_ns: 1,
+            credal: CredalSet::vacuous(),
+        };
+        let revised = replace(&prior, &branch).unwrap();
+        assert!(matches!(&revised.laws[..], [Law::World { at, .. }] if at == &[event("other")]));
+        branch.credal.laws.push(bound(vec![event("other")]));
+        assert!(replace(&prior, &branch).is_err());
+    }
 }

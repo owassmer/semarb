@@ -7,6 +7,7 @@ use desk::hot_path::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -22,9 +23,15 @@ use tape::{
 };
 use view::{encoding::Encoded, Exercise, MarketRead, OrderRequest};
 
+#[path = "reaction/wire.rs"]
+mod wire;
+
+#[path = "reaction/replay.rs"]
+pub(super) mod replay;
+
 #[path = "reaction/snapshot.rs"]
 mod snapshot;
-pub(super) use snapshot::{measurement, Snapshot};
+pub(super) use snapshot::{measurement, Clocks, Dirty, Snapshot};
 
 #[cfg(target_os = "linux")]
 #[path = "reaction/placement.rs"]
@@ -122,10 +129,14 @@ impl Plan {
         if snapshot.chain != Some(decision.chain) {
             return Err("conditional order cites another ledger chain".into());
         }
-        let mut bindings = Bindings::new();
-        let mut regions = Vec::with_capacity(requests.len());
-        let mut grants = Vec::with_capacity(requests.len());
-        let mut dispatches = Vec::with_capacity(requests.len());
+        let mut bindings = Bindings::new(inputs)?;
+        // Each native alternative is one act. Its legs share a predicate
+        // and expiry, while custody still receives a witness per order.
+        let remaining = requests.len();
+        let mut columns = BTreeMap::new();
+        let mut regions = Vec::with_capacity(remaining);
+        let mut grants = Vec::with_capacity(remaining);
+        let mut dispatches = Vec::with_capacity(remaining);
         let mut last_expiry = 0;
         for request in requests {
             let reference = request.decision.as_ref().ok_or("missing order decision")?;
@@ -136,17 +147,24 @@ impl Plan {
                 return Err("conditional orders span different decisions".into());
             }
             let expiry = request.deadline_monotonic_ns;
-            let conditions = bindings.bind(&request, inputs)?;
+            let conditions = bindings.bind(&request)?;
             let (grant, reads) = bindings.authorization(&request.client_order_id)?;
             grants.push(grant);
             let authorization = Authorization::new(&request, expiry)?;
-            dispatches.push(Some(Dispatch::prepare(request.clone(), reads)));
-            regions.push(Region {
-                orders: vec![(request, authorization)],
-                conditions,
-                certificate: decision.menu,
-                valid_from_ns: 0,
+            let index = *columns.entry(reference.alternative).or_insert_with(|| {
+                let index = regions.len();
+                regions.push(Region {
+                    orders: Vec::new(),
+                    conditions: Vec::new(),
+                    certificate: decision.menu,
+                    valid_from_ns: 0,
+                });
+                dispatches.push(Vec::new());
+                index
             });
+            dispatches[index].push(Some(Dispatch::prepare(request.clone(), reads)));
+            regions[index].conditions.extend(conditions);
+            regions[index].orders.push((request, authorization));
             last_expiry = last_expiry.max(expiry);
         }
         let feed = ChangesReader::open(&snapshot.feed).map_err(|e| e.to_string())?;
@@ -161,7 +179,6 @@ impl Plan {
             boundary: AtomicU64::new(u64::MAX),
             cancelled: AtomicBool::new(false),
         });
-        let remaining = dispatches.len();
         let (tx, rx) = sync_channel(remaining);
         // Each crossing takes the next socket, regardless of region order.
         // A single tick can activate every funded entry before any reply.
@@ -193,9 +210,9 @@ impl Plan {
 }
 
 /// All storage, including the IPC handoff, belongs to this publication.
-/// Trigger.region is the same index the compiler assigned to the order.
+/// Trigger.region indexes all legs of the same priced alternative.
 struct Offers {
-    dispatches: Vec<Option<Dispatch>>,
+    dispatches: Vec<Vec<Option<Dispatch>>>,
     ready: Vec<Receiver<PreparedSubmission>>,
     tx: SyncSender<(Dispatch, Attempt)>,
     failed: bool,
@@ -217,35 +234,47 @@ fn authorized(request: &OrderRequest, current: &AtomicU64) -> bool {
 }
 
 impl Offers {
-    fn send(&mut self, trigger: Trigger<'_>, reads: &[MarketRead], current: &AtomicU64) {
-        let (Some(mut packet), Some(ready)) =
-            (self.dispatches[trigger.region].take(), self.ready.pop())
-        else {
-            self.failed = true;
-            return;
-        };
-        packet.write(trigger.deadline_monotonic_ns, reads);
+    fn send(&mut self, trigger: Trigger<'_>, mut reads: &[MarketRead], current: &AtomicU64) {
+        let group = &mut self.dispatches[trigger.region];
+        for slot in group {
+            let (Some(mut packet), Some(ready)) = (slot.take(), self.ready.pop()) else {
+                self.failed = true;
+                return;
+            };
+            // Bindings::compile lays out the witnesses in region order,
+            // concatenating the exact dependencies of each order.
+            let (own, rest) = reads.split_at(packet.exercise.reads.len());
+            reads = rest;
+            packet.write(trigger.deadline_monotonic_ns, own);
+            let attempt = packet.start(ready, current);
+            self.failed |= self.tx.try_send((packet, attempt)).is_err();
+        }
+        debug_assert!(reads.is_empty());
+    }
+}
+
+impl Dispatch {
+    fn start(&mut self, ready: Receiver<PreparedSubmission>, current: &AtomicU64) -> Attempt {
         let started = match ready.try_recv() {
             Ok(socket) if !socket.expired() => {
-                packet.timing.ipc_begin_ns = clock::now().monotonic_ns;
+                self.timing.ipc_begin_ns = clock::now().monotonic_ns;
                 let result = socket
-                    .start(std::mem::take(&mut packet.bytes), || {
-                        authorized(&packet.exercise.request, current)
+                    .start(std::mem::take(&mut self.bytes), || {
+                        authorized(&self.exercise.request, current)
                     })
                     .inspect(|frame| {
                         if frame.complete() {
-                            packet.timing.ipc_written_ns = Some(clock::now().monotonic_ns);
+                            self.timing.ipc_written_ns = Some(clock::now().monotonic_ns);
                         }
                     });
                 Some(result)
             }
             _ => None,
         };
-        let attempt = Attempt {
+        Attempt {
             connection: ready,
             started,
-        };
-        self.failed |= self.tx.try_send((packet, attempt)).is_err();
+        }
     }
 }
 
@@ -343,6 +372,7 @@ impl Batch {
         orders: &Submitter,
         current: &AtomicU64,
         replies: &Sender<(String, Timing, PendingReply)>,
+        tracker: &wire::Tracker,
     ) -> Result<(), &'static str> {
         for (packet, attempt) in self.packets {
             let request = packet.exercise.request;
@@ -364,6 +394,7 @@ impl Batch {
                 }
             };
             let sent = start.and_then(|frame| frame.finish(valid));
+            tracker.trigger(&request, &timing);
             let id = request.client_order_id;
             match sent {
                 Ok(reply) => {
@@ -390,6 +421,8 @@ pub(super) struct Handle {
     feed: ChangesReader,
     prepare: Sender<Registration>,
     threads: Vec<JoinHandle<()>>,
+    tracker: wire::Tracker,
+    audit: Option<JoinHandle<()>>,
 }
 
 impl Handle {
@@ -429,20 +462,24 @@ impl Handle {
         let (prepare, plans) = channel();
         let (dispatch, batches) = channel::<Batch>();
         let (replies, pending) = channel::<(String, Timing, PendingReply)>();
+        let (tracker, audit) = wire::Tracker::start(feed.run(), tape)?;
+        let transport = tracker.clone();
         let feedback = thread::Builder::new()
             .name("reaction-reply".into())
             .spawn(move || {
                 for (id, timing, reply) in pending {
                     report(&id, &timing, reply.finish().map_err(|e| e.to_string()));
+                    transport.read();
                 }
             })
             .map_err(|e| e.to_string())?;
         let generation = current.clone();
+        let attempts = tracker.clone();
         let submitter = thread::Builder::new()
             .name("reaction-submit".into())
             .spawn(move || {
                 for batch in batches {
-                    if let Err(reason) = batch.submit(&orders, &generation, &replies) {
+                    if let Err(reason) = batch.submit(&orders, &generation, &replies, &attempts) {
                         eprintln!("decide reaction: {reason}");
                         return;
                     }
@@ -470,11 +507,13 @@ impl Handle {
             feed,
             prepare,
             threads: vec![consumer, warmer, submitter, feedback],
+            tracker,
+            audit: Some(audit),
         })
     }
 
     pub(super) fn snapshot(&self, ring: &Path) -> Result<Snapshot, String> {
-        let snapshot = Snapshot::open(ring, self.prepare.clone())?;
+        let snapshot = Snapshot::open(ring, self.prepare.clone(), self.tracker.clone())?;
         if snapshot.run != self.feed.run() {
             return Err("snapshot and reaction feed from different runs".into());
         }
@@ -506,6 +545,14 @@ impl Drop for Handle {
             if worker.join().is_err() {
                 eprintln!("decide reaction thread panicked");
             }
+        }
+        self.tracker.stop();
+        if self
+            .audit
+            .take()
+            .is_some_and(|worker| worker.join().is_err())
+        {
+            eprintln!("order transport worker panicked");
         }
     }
 }

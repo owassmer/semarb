@@ -53,25 +53,30 @@ fn receive(mut incoming: Incoming) -> PendingSubmission {
 
 #[test]
 fn recorded_crossing_reaches_the_order_socket_with_the_priced_guard_and_ioc_depth() {
-    exercise_crossing(false, false, false);
+    exercise_crossing(false, false, None);
 }
 
 #[test]
 fn a_take_across_two_levels_fires_on_the_publication_restoring_the_second_level() {
-    exercise_crossing(true, false, false);
+    exercise_crossing(true, false, None);
 }
 
 #[test]
 fn a_passive_price_enters_on_the_recorded_signal_with_its_book_guard() {
-    exercise_crossing(false, true, false);
+    exercise_crossing(false, true, None);
 }
 
 #[test]
 fn one_publication_can_use_two_prepared_sockets_before_the_first_reply() {
-    exercise_crossing(false, false, true);
+    exercise_crossing(false, false, Some(1));
 }
 
-fn exercise_crossing(sweep: bool, passive: bool, burst: bool) {
+#[test]
+fn a_ready_leg_waits_for_the_other_leg_and_both_use_the_earliest_expiry() {
+    exercise_crossing(false, false, Some(0));
+}
+
+fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     let csv =
         include_str!("../../../../../../rows/evidence/fixtures/kalshi/cfbenchmarks_brti_0436Z.csv");
     let ticks: Vec<_> = csv
@@ -334,21 +339,12 @@ fn exercise_crossing(sweep: bool, passive: bool, burst: bool) {
         assert!(book_breached(&touch, None, Some(ask)));
         assert!(book_breached(&sell, Some(bid), None));
     }
-    let guards = std::collections::BTreeMap::from([(
-        (origin.to_owned(), view::scoped_key(listing.id())),
-        vec![measure.clone(), touch.clone()],
-    )]);
-    snapshot
-        .freeze(
-            &market,
-            &mut source,
-            &priced,
-            &Default::default(),
-            &guards,
-            version,
-        )
-        .unwrap();
-    assert_eq!(snapshot.liveness[&(origin.to_owned(), 7)], later.monotonic_ns);
+    let mut dirty = super::Dirty { reset: true, ..Default::default() };
+    let changed = market.take_changed_slots();
+    snapshot.refresh(&market, &mut source, &mut dirty, &changed).unwrap();
+    snapshot.freeze(&priced, version);
+    assert_eq!(snapshot.clocks.liveness[&(origin.to_owned(), 7)], later.monotonic_ns);
+    assert_eq!(*snapshot.clocks, super::Clocks::at(&market));
     let priced_market = market.clone();
     // A new benchmark update enters the strategic view during the solve.
     // The answer still binds the first tick and exercises on the third.
@@ -407,10 +403,14 @@ fn exercise_crossing(sweep: bool, passive: bool, burst: bool) {
     wrong.decision.as_mut().unwrap().menu[0] ^= 1;
     assert!(Plan::prepare(&mut snapshot, vec![wrong], &inputs, &mut source).is_err());
     let mut orders = vec![order.clone()];
-    if burst {
+    if let Some(column) = peer_column {
         let mut peer = order.clone();
         peer.client_order_id.push_str("-second");
-        peer.decision.as_mut().unwrap().alternative = 1;
+        peer.decision.as_mut().unwrap().alternative = column;
+        if column == 0 {
+            peer.guards.clear();
+            peer.deadline_monotonic_ns -= 1;
+        }
         orders.push(peer);
     }
     let mut made = crate::Made {
@@ -443,14 +443,18 @@ fn exercise_crossing(sweep: bool, passive: bool, burst: bool) {
     handle.publish(2, Some(plan)).unwrap();
     assert!(handle.publish(2, None).is_err());
     let incoming = prewarmed(&socket);
-    let second = burst.then(|| prewarmed(&socket));
+    let second = peer_column.map(|_| prewarmed(&socket));
     publish(2);
     if sweep {
         publish_depth(6, asks.len());
     }
     let packet = receive(incoming);
     let exercise = view::encoding::decode_all::<Exercise>(&packet.payload).unwrap();
-    assert!(exercise.request == order);
+    let mut expected = order;
+    if peer_column == Some(0) {
+        expected.deadline_monotonic_ns = orders[1].deadline_monotonic_ns;
+    }
+    assert!(exercise.request == expected);
     assert_eq!(exercise.reads.len(), 2);
     assert!(exercise
         .reads
@@ -473,7 +477,11 @@ fn exercise_crossing(sweep: bool, passive: bool, burst: bool) {
         let next = receive(second);
         let other = view::encoding::decode_all::<Exercise>(&next.payload).unwrap();
         assert!(other.request == orders[1]);
-        assert!(other.reads == exercise.reads);
+        if peer_column == Some(0) {
+            assert!(other.reads == exercise.reads[1..]);
+        } else {
+            assert!(other.reads == exercise.reads);
+        }
         next.reply(false, "second recorded control").unwrap();
     }
     packet.reply(false, "recorded control").unwrap();
@@ -481,5 +489,27 @@ fn exercise_crossing(sweep: bool, passive: bool, burst: bool) {
     drop(handle);
     assert!(socket.try_begin().unwrap().is_none());
     drop(socket);
+    let previous = std::sync::Arc::clone(&snapshot.clocks);
+    dirty.series.insert((view::scoped_key(party.id()), view::scoped_key(quantity.id())));
+    let changed = market.take_changed_slots();
+    snapshot.refresh(&market, &mut source, &mut dirty, &changed).unwrap();
+    snapshot.freeze(&priced, version);
+    assert!(snapshot.priced(&stream, 2, version, age).is_err());
+    assert_eq!(snapshot.priced(&depth, 2, version, age).unwrap().sequence, 2);
+    assert_eq!(*snapshot.clocks, super::Clocks::at(&market));
+    let Event::BookSnapshot { listing: sibling_id, .. } = &sibling else { panic!() };
+    market.retire_subscription(origin, 7, sibling_id, BookExtent::Full, 0);
+    let changed = market.take_changed_slots();
+    assert_eq!(changed.len(), 1);
+    snapshot.refresh(&market, &mut source, &mut dirty, &changed).unwrap();
+    assert_eq!(*snapshot.clocks, super::Clocks::at(&market));
+    assert_eq!(snapshot.clocks.liveness[&(origin.to_owned(), 7)], stamp.monotonic_ns);
+    market.retire_origin(origin);
+    let changed = market.take_changed_slots();
+    snapshot.refresh(&market, &mut source, &mut dirty, &changed).unwrap();
+    snapshot.freeze(&priced, version);
+    assert!(snapshot.priced(&depth, 2, version, age).is_err());
+    assert!(snapshot.clocks.liveness.is_empty());
+    assert_eq!(previous.liveness[&(origin.to_owned(), 7)], later.monotonic_ns);
     std::fs::remove_dir_all(dir).unwrap();
 }
