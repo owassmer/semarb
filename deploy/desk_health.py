@@ -23,6 +23,27 @@ def latest(path):
     return [json.loads(line) for line in lines[-3:-1]], bool(lines[-1])
 
 
+def decision_outcome(row):
+    decision = row["decision"]
+    if decision["search_interrupted"]:
+        return "search_interrupted"
+    if decision.get("chosen") is None or decision.get("holding") is None:
+        return "no_comparison"
+    published = row.get("published_ns")
+    if published is None:
+        return "publication_unverified"
+    read = decision["evidence"]["market"]["monotonic_ns"]
+    if published < read:
+        return "clock_error"
+    if sorted(decision["orders"]) != sorted(g["client_order_id"] for g in decision["authorizations"]):
+        return "authorization_mismatch"
+    if any(grant["expires_monotonic_ns"] <= published for grant in decision["authorizations"]):
+        return "expired_at_publication"
+    if published - read >= 1_000_000_000:
+        return "late_comparison"
+    return "compared"
+
+
 def assess(rows, started_ns, now_ns, max_age_ns):
     """A recorded hold counts. A rejected decision or a receipt from a prior process cannot."""
     progress = []
@@ -35,7 +56,7 @@ def assess(rows, started_ns, now_ns, max_age_ns):
         when = market["monotonic_ns"]
         if when < started_ns:
             continue
-        if when > now_ns:
+        if when > now_ns or (row.get("published_ns") or 0) > now_ns:
             return "clock_error", None
         reply = row["recorded"].get("Ok", "")
         if not reply.startswith("recorded:"):
@@ -51,14 +72,8 @@ def assess(rows, started_ns, now_ns, max_age_ns):
                 return "discontinuous", None
         # fast::unchanged also records a row on timeout or without an
         # executable comparison. Only funded() supplies both valuations.
-        if decision["search_interrupted"]:
-            outcome = "search_interrupted"
-        elif decision["chosen"] is None or decision["holding"] is None:
-            outcome = "no_comparison"
-        else:
-            outcome = "compared"
         progress.append(dict(run=market["run"], cut=cut, receipt=receipt, read_ns=when,
-                             outcome=outcome, rounds=decision["rounds"]))
+                             outcome=decision_outcome(row), rounds=decision["rounds"]))
     last = progress[-1] if progress else None
     if rows and not rows[-1].get("decision", {}).get("evidence", {}).get("market"):
         return "decision_error", None
@@ -68,6 +83,8 @@ def assess(rows, started_ns, now_ns, max_age_ns):
         return "starting", last
     if last["outcome"] != "compared":
         return last["outcome"], last
+    if now_ns - last["read_ns"] >= 1_000_000_000:
+        return "stale_comparison", last
     return "advancing", last
 
 
