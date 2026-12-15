@@ -64,7 +64,7 @@ fn matches(test: &WorldTest, world: usize) -> bool {
     i < test.worlds.len() && test.worlds[i] == world
 }
 
-fn active(tests: &[WorldTest], worlds: &[usize]) -> bool {
+pub(super) fn active(tests: &[WorldTest], worlds: &[usize]) -> bool {
     let mut t = 0usize;
     while t < tests.len() {
         if !matches(&tests[t], worlds[tests[t].scope]) {

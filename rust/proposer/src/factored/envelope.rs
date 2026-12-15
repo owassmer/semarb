@@ -26,6 +26,7 @@ use exact::{
 mod chain;
 mod direction;
 mod eliminate;
+mod funding;
 mod separate;
 mod support;
 mod surplus;

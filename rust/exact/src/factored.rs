@@ -1033,14 +1033,16 @@ pub fn point_value(
     }
 }
 
-fn law_total(law: &[Q]) -> Q {
-    let mut total = Q::zero();
+fn cumulative_mass(law: &[Q]) -> Vec<Q> {
+    let mut sums = Vec::new();
+    sums.push(Q::zero());
     let mut j = 0usize;
     while j < law.len() {
-        total = total.add(&law[j]);
+        let total = sums[j].add(&law[j]);
+        sums.push(total);
         j += 1;
     }
-    total
+    sums
 }
 
 fn same_fills(left: &[bool], right: &[bool]) -> bool {
@@ -1054,52 +1056,6 @@ fn same_fills(left: &[bool], right: &[bool]) -> bool {
     left.len() == right.len()
 }
 
-/// Every point is dimension-checked before sharing any work, including
-/// points of mass zero. An unchanged world alone is insufficient: different
-/// fill bits change cash and the activity of product rows.
-fn invariant_on_support(support: &[FactoredPoint], scope: usize) -> bool {
-    let mut j = 1usize;
-    while j < support.len() {
-        if support[j].worlds[scope] != support[0].worlds[scope] {
-            return false;
-        }
-        if !same_fills(&support[j].fills[scope], &support[0].fills[scope]) {
-            return false;
-        }
-        j += 1;
-    }
-    true
-}
-
-fn varying_value(
-    domain: &FactoredDomain,
-    candidate: &[Q],
-    point: &FactoredPoint,
-    mass: &Q,
-    varying: &[usize],
-    fixed: &Q,
-    activity: Vec<Q>,
-) -> (Q, Q, Vec<Q>) {
-    let mut wealth = fixed.clone();
-    let mut continuation = Q::zero();
-    let mut rows = activity;
-    let mut i = 0usize;
-    while i < varying.len() {
-        let index = varying[i];
-        let scope = &domain.scopes[index];
-        let w = point.worlds[index];
-        wealth = wealth.add(&scope_wealth(scope, candidate, w, &point.fills[index]));
-        continuation = continuation.add(&scope.continuation[w]);
-        rows = scope_activity(scope, w, &point.fills[index], mass, rows);
-        i += 1;
-    }
-    (
-        wealth,
-        continuation,
-        joint::activity(&domain.atoms, &point.worlds, mass, rows),
-    )
-}
-
 fn support_fits(domain: &FactoredDomain, support: &[FactoredPoint]) -> bool {
     let mut p = 0usize;
     while p < support.len() {
@@ -1111,59 +1067,137 @@ fn support_fits(domain: &FactoredDomain, support: &[FactoredPoint]) -> bool {
     true
 }
 
-/// Extract terms whose inputs are identical at every point of the law.
-/// The law totals one, so their row contributions use mass one.
-fn fixed_part(
+/// Adjacent points can differ in other scopes while keeping this world's
+/// entire fill vector. All inputs, including zero-mass points, were checked.
+fn run_end(support: &[FactoredPoint], scope: usize, first: usize) -> usize {
+    let mut end = first + 1;
+    while end < support.len() {
+        if support[end].worlds[scope] != support[first].worlds[scope]
+            || !same_fills(&support[end].fills[scope], &support[first].fills[scope])
+        {
+            return end;
+        }
+        end += 1;
+    }
+    end
+}
+
+/// Linear activity and continuation use a run's total probability.
+/// Wealth changes by the difference between successive local values.
+/// Summing those differences through j reconstructs the full joint wealth
+/// at j before any logarithm. Joint predicates still see every point.
+fn scope_runs(
+    scope: &FactoredScope,
+    s: usize,
+    candidate: &[Q],
+    support: &[FactoredPoint],
+    cumulative: &[Q],
+    mut changes: Vec<Q>,
+    mut activity: Vec<Q>,
+) -> (Vec<Q>, Vec<Q>, Q) {
+    let mut upper = Q::zero();
+    let mut previous = Q::zero();
+    let mut first = 0usize;
+    while first < support.len() {
+        let end = run_end(support, s, first);
+        let mass = cumulative[end].sub(&cumulative[first]);
+        let w = support[first].worlds[s];
+        let value = scope_wealth(scope, candidate, w, &support[first].fills[s]);
+        changes[first] = changes[first].add(&value.sub(&previous));
+        previous = value;
+        upper = upper.add(&mass.mul(&scope.continuation[w]));
+        activity = scope_activity(scope, w, &support[first].fills[s], &mass, activity);
+        first = end;
+    }
+    (changes, activity, upper)
+}
+
+fn active_end(domain: &FactoredDomain, a: usize, support: &[FactoredPoint], first: usize) -> usize {
+    let mut end = first + 1;
+    while end < support.len() {
+        if !joint::active(&domain.atoms[a].tests, &support[end].worlds) {
+            return end;
+        }
+        end += 1;
+    }
+    end
+}
+
+fn atom_probability(
+    domain: &FactoredDomain,
+    a: usize,
+    support: &[FactoredPoint],
+    cumulative: &[Q],
+) -> Q {
+    let mut probability = Q::zero();
+    let mut start = 0usize;
+    while start < support.len() {
+        if joint::active(&domain.atoms[a].tests, &support[start].worlds) {
+            let stop = active_end(domain, a, support, start);
+            probability = probability.add(&cumulative[stop].sub(&cumulative[start]));
+            start = stop;
+        } else {
+            start += 1;
+        }
+    }
+    probability
+}
+
+fn wealth_end(changes: &[Q], first: usize) -> usize {
+    let mut end = first + 1;
+    while end < changes.len() {
+        if !changes[end].is_zero() {
+            return end;
+        }
+        end += 1;
+    }
+    end
+}
+
+fn law_value(
     domain: &FactoredDomain,
     candidate: &[Q],
     support: &[FactoredPoint],
-) -> (Q, Q, Vec<Q>, Vec<usize>) {
+    cumulative: &[Q],
+    terms: u64,
+) -> Verdict<(Q, Vec<Q>)> {
     let mut activity = Vec::new();
     let mut r = 0usize;
     while r < domain.bounds.len() {
         activity.push(Q::zero());
         r += 1;
     }
-    let mut fixed = domain.free_wealth.clone();
+    let mut changes = Vec::new();
+    let mut i = 0usize;
+    while i < support.len() {
+        changes.push(Q::zero());
+        i += 1;
+    }
     let mut upper = Q::zero();
-    let mut varying = Vec::new();
     let mut s = 0usize;
     while s < domain.scopes.len() {
-        if invariant_on_support(support, s) {
-            let scope = &domain.scopes[s];
-            let w = support[0].worlds[s];
-            fixed = fixed.add(&scope_wealth(scope, candidate, w, &support[0].fills[s]));
-            upper = upper.add(&scope.continuation[w]);
-            activity = scope_activity(scope, w, &support[0].fills[s], &Q::one(), activity);
-        } else {
-            varying.push(s);
-        }
+        let (next_changes, next_activity, value) = scope_runs(
+            &domain.scopes[s], s, candidate, support, cumulative, changes, activity,
+        );
+        changes = next_changes;
+        activity = next_activity;
+        upper = upper.add(&value);
         s += 1;
     }
-    (fixed, upper, activity, varying)
-}
-
-/// The common wealth remains inside each logarithm. Joint predicates
-/// always see the complete assignment.
-fn law_value(
-    domain: &FactoredDomain,
-    candidate: &[Q],
-    support: &[FactoredPoint],
-    law: &[Q],
-    terms: u64,
-) -> Verdict<(Q, Vec<Q>)> {
-    let (fixed, mut upper, mut activity, varying) = fixed_part(domain, candidate, support);
+    // A conjunction contributes its coefficient times the mass of
+    // its true runs. The predicate still sees the complete joint world.
+    let mut a = 0usize;
+    while a < domain.atoms.len() {
+        let atom = &domain.atoms[a];
+        let probability = atom_probability(domain, a, support, cumulative);
+        activity[atom.row] = activity[atom.row].add(&probability.mul(&atom.coefficient));
+        a += 1;
+    }
+    let mut wealth = domain.free_wealth.clone();
     let mut j = 0usize;
     while j < support.len() {
-        let (wealth, continuation, rows) = varying_value(
-            domain,
-            candidate,
-            &support[j],
-            &law[j],
-            &varying,
-            &fixed,
-            activity,
-        );
+        wealth = wealth.add(&changes[j]);
+        let end = wealth_end(&changes, j);
         let log = match log_interval(&wealth, terms) {
             Opt::Some { value } => value,
             Opt::None => {
@@ -1174,9 +1208,8 @@ fn law_value(
                 }
             }
         };
-        upper = upper.add(&law[j].mul(&log.upper.add(&continuation)));
-        activity = rows;
-        j += 1;
+        upper = upper.add(&cumulative[end].sub(&cumulative[j]).mul(&log.upper));
+        j = end;
     }
     Verdict::Established {
         checked: (upper, activity),
@@ -1228,12 +1261,16 @@ pub fn check_factored_upper(
             reason: RejectReason::DimensionMismatch,
         };
     }
-    if !nonnegative(law) || !matches!(law_total(law).compare(&Q::one()), Cmp::Equal) {
+    if !nonnegative(law) {
+        return Verdict::Rejected { reason: RejectReason::InvalidProbabilityLaw };
+    }
+    let cumulative = cumulative_mass(law);
+    if !matches!(cumulative[law.len()].compare(&Q::one()), Cmp::Equal) {
         return Verdict::Rejected {
             reason: RejectReason::InvalidProbabilityLaw,
         };
     }
-    let (upper, activity) = match law_value(domain, candidate, support, law, terms) {
+    let (upper, activity) = match law_value(domain, candidate, support, &cumulative, terms) {
         Verdict::Established { checked } => checked,
         Verdict::Rejected { reason } => return Verdict::Rejected { reason },
         Verdict::Refuted {

@@ -147,11 +147,11 @@ pub(super) fn incumbent(
     law: &Support,
 ) -> Result<Option<(WorstCase, Allocation)>> {
     let d = &p.domain;
-    let active = match support::screen(p, hold, upper)? {
+    let (active, parts) = match support::screen(p, hold, upper)? {
         support::Reduction::Stationary(witness) => {
             return stationary(p, hold, upper, terms, witness);
         }
-        support::Reduction::Active(mask) => mask,
+        support::Reduction::Active(mask, parts) => (mask, parts),
     };
     let scopes = eliminate::Index::keep(&active);
     let mut columns = vec![false; d.columns];
@@ -231,51 +231,7 @@ pub(super) fn incumbent(
     let events = price_worlds(&mut matrix, &mut cost, &local, Some(&retire))?;
     let native = cost.len();
     let (matrix, rhs, cost) = matrix.standard(cost);
-    if let Some(proposal) = crate::sparse_portfolio::numerical::suggest(
-        &matrix,
-        &rhs,
-        &cost,
-        native,
-        n + local.bounds.len(),
-    )? {
-        let mut units = hold.to_vec();
-        for (j, amount) in proposal.coordinates[..n].iter().enumerate() {
-            let change = amount
-                .add(&q_div(&Q::one(), &Q::from_u64(2))?)
-                .floored()
-                .floor
-                .to_q();
-            let original = cols.old[j];
-            units[original] = if retire[j] {
-                hold[original].sub(&change).max(&Q::zero())
-            } else {
-                hold[original].add(&change).min(&upper[original].floored().floor.to_q())
-            };
-        }
-        if units != hold {
-            if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
-                eprintln!(
-                    "direction: {n} columns, {} numerical pivots",
-                    proposal.pivots
-                );
-            }
-            let candidate = Direction {
-                units,
-                multipliers: laws.restore(&proposal.coordinates[n..]),
-                marginal: proposal.scale,
-            };
-            if let Some(checked) = certify(p, hold, upper, terms, law, candidate)? {
-                return Ok(Some(checked));
-            }
-        }
-    }
-    // Reconstruct only the selected face. If it cannot be certified,
-    // seek a feasible supporting law directly. A failed witness leaves
-    // the original problem open for the full same-law search.
-    let Some(solution) = crate::sparse_portfolio::numerical::checked_face(
-        &matrix, &rhs, &cost, native, false,
-    )?
-    else {
+    let Some(solution) = funding::solve(&matrix, &rhs, &cost, native, resources.old.len())? else {
         let Some(witness) = support::adverse(d, hold, upper)? else {
             return Ok(None);
         };
@@ -283,20 +239,31 @@ pub(super) fn incumbent(
     };
     if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
         eprintln!(
-            "direction: {} columns, {} pivots, favorable={}",
+            "direction: {} columns, {} total local and master pivots, favorable={}",
             n,
             solution.pivots,
             solution.objective.is_negative()
         );
     }
     if !solution.objective.is_negative() {
-        let projected = (scopes.old.len() == d.scopes.len()).then(|| support::orientations(d)).flatten()
-            .map(|ends| support::reconstruct(d, &events, &solution.dual, &ends))
+        let projected = support::fill_orientations(&local)
+            .map(|ends| {
+                let law = support::reconstruct(&local, &events, &solution.dual, &ends)?;
+                support::restore(parts, scopes.old, law)
+            })
             .transpose()?;
         // Dual prices already encode a candidate least-favorable law.
         // Wealth-dependent derivatives must still be priced over the
         // *whole* funding polytope. A nonzero bound proves no verdict.
-        if let Some(law) = projected {
+        // Joint predicate bounds in the pricing LP are relaxations.
+        // Accept their common-uniform coupling only if every original
+        // row holds, including predicates spanning multiple scopes.
+        if let Some(law) = projected.filter(|law| {
+            local.atoms.is_empty() || matches!(
+                check_factored_upper(d, hold, &law.points, &law.masses, terms),
+                exact::certificate::Verdict::Established { .. }
+            )
+        }) {
             if let Some(checked) = stationary(p, hold, upper, terms, law)? {
                 return Ok(Some(checked));
             }
@@ -307,12 +274,13 @@ pub(super) fn incumbent(
         return stationary(p, hold, upper, terms, witness);
     }
     let mut units = hold.to_vec();
+    let half = q_div(&Q::one(), &Q::from_u64(2))?;
     for (i, &j) in cols.old.iter().enumerate() {
-        let count = solution.primal[i].floored().floor.to_q();
+        let count = solution.primal[i].add(&half).floored().floor.to_q();
         units[j] = if retire[i] {
-            hold[j].sub(&count)
+            hold[j].sub(&count).max(&Q::zero())
         } else {
-            hold[j].add(&count)
+            hold[j].add(&count).min(&upper[j].floored().floor.to_q())
         };
     }
     certify(
