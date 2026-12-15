@@ -797,12 +797,11 @@ fn follow_live_bus_matches_offline_serve() -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-
 /// The lessons System One draws from real settled Kalshi markets train the reader in Z*'s one
 /// step. Each is a target of the step under its causal cut; the step scores it through the
-/// world's own reader and compositional heads; repeated steps lower its loss; a lesson offered at
-/// its own evidence cut is refused. Z*'s reader then weighs a listing's readings as one
-/// distribution over them.
+/// world's own reader and compositional heads, and the reader's backbone takes its gradient; the
+/// step lowers the lessons' own loss; a lesson offered at its own evidence cut is refused. Z*'s
+/// reader then weighs a listing's readings as one distribution over them.
 #[test]
 fn settlement_lessons_train_the_reader_in_the_one_step() -> Result<(), Box<dyn std::error::Error>> {
     use latent::world::{
@@ -812,8 +811,10 @@ fn settlement_lessons_train_the_reader_in_the_one_step() -> Result<(), Box<dyn s
     use std::sync::Arc;
 
     let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
-    // A tape as capture writes it: the venue's declarations, then 120 settled KXHIGHNY markets
-    // as Kalshi served them. Folded the way replay folds: intake, then System One per event.
+    // A tape as capture writes it: the venue's declarations, then one settled KXHIGHNY event's
+    // six markets as Kalshi served them (KXHIGHNY-26DEC01, the first six records of reading's
+    // recorded reply, each byte for byte), which teach both tasks the step takes. Folded the way
+    // replay folds: intake, then System One per event.
     let root = std::env::temp_dir().join(format!("zstar-lessons-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root)?;
@@ -832,8 +833,7 @@ fn settlement_lessons_train_the_reader_in_the_one_step() -> Result<(), Box<dyn s
     frames.push((
         "kalshi".into(),
         "rest/markets".into(),
-        include_bytes!("../../../../reading/tests/fixtures/kalshi_kxhighny_markets_reply.json")
-            .to_vec(),
+        include_bytes!("kxhighny_one_event.json").to_vec(),
     ));
     for (i, (origin, channel, payload)) in frames.into_iter().enumerate() {
         let t = wall + u64::try_from(i)?;
@@ -901,11 +901,9 @@ fn settlement_lessons_train_the_reader_in_the_one_step() -> Result<(), Box<dyn s
     assert_eq!(first.lessons, examples.len());
     assert!(first.reader_updated, "the reader's backbone takes the lessons' gradient");
     assert!(first.loss.is_finite() && first.loss > 0., "{}", first.loss);
-    for _ in 0..4 {
-        trainer.fit_joint(through, &examples, &latent::world::Rates::flat(1e-4), None)?;
-    }
+    // One step is the claim: the lessons' own loss falls when they train the reader.
     let after = held(&trainer)?;
-    eprintln!("lessons' loss {before} -> {after} over {} lessons, five steps", examples.len());
+    eprintln!("lessons' loss {before} -> {after} over {} lessons, one step", examples.len());
     assert!(after < before, "{before} -> {after}");
     // A lesson is never a target at the cut its own texts were stated at.
     let early = Example {
