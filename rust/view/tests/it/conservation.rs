@@ -317,6 +317,32 @@ fn distinct_keeper_ids_cannot_post_one_term_on_one_occurrence_twice() {
 }
 
 #[test]
+fn clearing_parent_index_tracks_unique_backers_across_wallets_and_origins() {
+    let mut fold = admitted_account();
+    let eur = Asset::of(Scoped::of(b"asset", b"EUR"));
+    for (cut, parent, asset, target) in [
+        (2, "account", usd(), "control"),
+        (3, "account", eur, "control"),
+        (4, "foreign", usd(), "other"),
+        (5, "second", usd(), "control"),
+    ] {
+        fold.apply(cut, stamp(), &Event::AccountEvidence {
+            origin: "control".into(), account: parent.into(), asset,
+            fact: AccountFact::Recourse {
+                origin: target.into(), account: "child".into(), asset: usd(),
+            },
+        });
+        let parents: Vec<_> = fold.clearing_parents("control", "child").collect();
+        if cut < 5 {
+            assert_eq!(parents, ["account"]);
+        } else {
+            assert_eq!(parents, ["account", "second"]);
+        }
+        assert!(fold.clearing_parents("other", "child").next().is_none());
+    }
+}
+
+#[test]
 fn warm_funding_matches_a_fresh_checkpoint_through_pending_and_durable_intent() {
     use view::encoding::{decode_all, Encoded};
     let mut fold = admitted_account();
@@ -927,6 +953,17 @@ fn held_orders_with_empty_client_id_and_pre_adoption_partial_fills_hold_and_rele
 
     // Case 1: manual order with empty client_order_id.
     let mut manual = admitted_account();
+    let eur = Asset::of(Scoped::of(b"asset", b"EUR"));
+    manual.apply(1, stamp(), &Event::AccountEvidence {
+        origin: "control".into(), account: "account".into(), asset: eur.clone(),
+        fact: AccountFact::AttestationSource { source: coverage_source().version().clone() },
+    });
+    manual.apply(1, stamp(), &Event::BalanceAttested {
+        origin: "control".into(), account: "account".into(), asset: eur.clone(),
+        total_cash: Some(q("5")), available: Some(q("5")), hold: Some(Q::zero()),
+        net_liquidation: None, as_of: None, includes: None, params: Vec::new(),
+    });
+    assert!(manual.funding_component("control", "account", &eur).is_ok());
     let manual_key = (
         "control".to_owned(),
         "account".to_owned(),
@@ -967,6 +1004,17 @@ fn held_orders_with_empty_client_id_and_pre_adoption_partial_fills_hold_and_rele
         },
     );
     assert!(manual.open_reserves().contains_key(&manual_key));
+    // A sibling queried first cannot deny the covered wallet or borrow its proof.
+    assert!(manual.funding_component("control", "account", &eur).is_err());
+    assert!(manual.funding_component("control", "account", &usd()).is_ok());
+    {
+        use view::encoding::{decode_all, Encoded};
+        let mut bytes = Vec::new();
+        manual.view.encode(&mut bytes);
+        let cold: View = decode_all(&bytes).unwrap();
+        assert!(cold.funding_component("control", "account", &usd()).is_ok());
+        assert!(cold.funding_component("control", "account", &eur).is_err());
+    }
     assert!(manual.held_order(&manual_key));
     assert_eq!(
         manual.exchange_order_id_for("control", "account", &manual_key.2),
@@ -1007,6 +1055,7 @@ fn held_orders_with_empty_client_id_and_pre_adoption_partial_fills_hold_and_rele
         },
     );
     balance_at(&mut manual, 4, q("10"));
+    assert!(manual.funding_component("control", "account", &eur).is_ok());
     assert!(
         !manual.open_reserves().contains_key(&manual_key),
         "manual empty-client-id held reserve must release on terminal cancel"
