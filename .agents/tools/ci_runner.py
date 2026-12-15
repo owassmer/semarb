@@ -2141,9 +2141,8 @@ def is_next_land(data: dict[str, Any]) -> bool:
 
 
 def queue_rank(data: dict[str, Any]) -> tuple[int, int]:
-    """Where a job stands: a land sent with `--next` first, then a build, whatever priority it was
-    sent with, then every other job by its priority (0 integration and lands, 1 builds as sent,
-    2 branches).
+    """Order: a land sent with `--next`, urgent integration releases, staging and
+    binary builds, then ordinary integration and branch checks by priority.
 
     `--next` is the release lane: a change the live desk is waiting for, which the integrator
     sends to gate alone and ahead of everything queued (twice on 14 Dec a release stack waited
@@ -2154,6 +2153,10 @@ def queue_rank(data: dict[str, Any]) -> tuple[int, int]:
     on 14 Dec while every new land entered ahead of them (room #2622)."""
     if is_next_land(data):
         return (-2, 0)
+    # A requested urgent integration release outranks a branch requesting
+    # binaries. Both carry release-gate, including ordinary priority-2 builds.
+    if data.get("mode") == "release-gate" and data.get("merge") and int(data.get("priority", 1)) < 0:
+        return (-2, 1)
     # A speculative workspace snapshot cannot be staged ahead of a shipping candidate.
     if data.get("mode") == "release-gate" and str(data.get("ref", "")).startswith("refs/ci/wip-"):
         return (int(data.get("priority", 2)), 1)

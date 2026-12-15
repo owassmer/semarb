@@ -1586,7 +1586,9 @@ def test_a_release_gate_staging_asks_for_ranks_ahead_of_lands_and_a_merge_candid
     staging = {"mode": "release-gate", "priority": 0}
     candidate = {"mode": "release-gate", "merge": True, "priority": 0}
     next_land = {"mode": "land", "priority": 0, "next": True}
-    assert runner.queue_rank(next_land) < runner.queue_rank(staging) < runner.queue_rank(land)
+    urgent = dict(candidate, priority=-1)
+    assert runner.queue_rank(next_land) < runner.queue_rank(urgent) < runner.queue_rank(staging)
+    assert runner.queue_rank(staging) < runner.queue_rank(land)
     assert runner.queue_rank(staging) == runner.queue_rank({"mode": "build-bin", "priority": 1})
     assert runner.queue_rank(candidate) == runner.queue_rank(land)
 
