@@ -7,10 +7,7 @@ use super::{
     region_resolution_bounds, regions, Calibrated, CredalLaw, Fixings, Forecast, Head, Joint, Key,
     LoweredJointRelation, Program, Refusal, Scoped, Series, PUBLISHER,
 };
-use crate::outcome::upstream::{
-    conditional::{deadline, Template},
-    Partitions,
-};
+use crate::outcome::upstream::conditional::{deadline, Template};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -90,8 +87,9 @@ struct Stream {
     members: BTreeSet<Name>,
     books: BTreeSet<Name>,
     pair: Option<Pair>,
-    partitions: Partitions,
-    programs: BTreeSet<Program>,
+    joint: Joint,
+    programs: BTreeMap<Program, BTreeSet<Name>>,
+    changed: BTreeSet<Program>,
     templates: Vec<Template>,
     expires: Option<u64>,
     refusals: BTreeMap<String, u64>,
@@ -275,6 +273,11 @@ impl State {
                 }
                 if let Some(stream) = self.streams.get_mut(&old.series) {
                     stream.members.remove(name);
+                    if let Some(prior) = &old.calibrated {
+                        let program = &prior.law.program;
+                        stream.changed.insert(program.clone());
+                        unlink(&mut stream.programs, program, name);
+                    }
                 }
                 for kind in &old.plan.kinds {
                     if let Some(n) = self.kinds.get_mut(kind) {
@@ -388,6 +391,31 @@ impl State {
                     .is_none_or(|old| old.regions != output.regions)
             {
                 triggers.insert(price.series.clone());
+            }
+            let same_market = match (&previous, &price.calibrated) {
+                (Some(old), Some(new)) => old.market == new.market,
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_fixing || !same_market {
+                let stream = self
+                    .streams
+                    .get_mut(&price.series)
+                    .expect("retained stream");
+                if let Some(old) = &previous {
+                    let program = &old.law.program;
+                    stream.changed.insert(program.clone());
+                    unlink(&mut stream.programs, program, name);
+                }
+                if let Some(new) = &price.calibrated {
+                    let program = &new.law.program;
+                    stream.changed.insert(program.clone());
+                    stream
+                        .programs
+                        .entry(program.clone())
+                        .or_default()
+                        .insert(name.clone());
+                }
             }
             groups.insert(price.series.clone());
             updates.insert(id, Some(output));
@@ -602,9 +630,9 @@ impl State {
                 self.expirations.remove(&(t, series.clone()));
             }
         }
-        let previous = std::mem::take(&mut stream.programs);
+        let programs = std::mem::take(&mut stream.changed);
         if stream.members.is_empty() {
-            for program in previous {
+            for program in programs {
                 updates.insert(SegmentId::Joint(series.clone(), program), None);
             }
             unlink(&mut self.aliases, &series.id.to_ascii_lowercase(), series);
@@ -629,47 +657,47 @@ impl State {
                 .or_default()
                 .insert(series.clone());
         }
-        let mut joint = Joint::default();
+        let mut edits = Joint::default();
+        for program in &programs {
+            for name in stream.programs.get(program).into_iter().flatten() {
+                let price = &self.prices[name];
+                let calibrated = price.calibrated.as_ref().ok_or("missing joint marginal")?;
+                edits.add(
+                    series.clone(),
+                    calibrated.clone(),
+                    std::slice::from_ref(&name.0),
+                    name.1.clone(),
+                    price.plan.regions.clone(),
+                    price.plan.error,
+                );
+            }
+        }
+        stream.joint.replace(series, &programs, edits);
+        for program in programs {
+            let id = SegmentId::Joint(series.clone(), program.clone());
+            if !stream.programs.contains_key(&program) {
+                updates.insert(id, None);
+                continue;
+            }
+            let mut output = Block::default();
+            if let Err(why) = stream.joint.group_laws(&program, series, &mut output.laws) {
+                output.refuse(why);
+            }
+            updates.insert(id, Some(output));
+        }
+        if !refresh_templates {
+            return Ok(());
+        }
         let mut fixings = Fixings::new();
         for name in &stream.members {
-            let price = &self.prices[name];
-            let Some(calibrated) = &price.calibrated else {
-                continue;
-            };
-            stream.programs.insert(calibrated.law.program.clone());
-            joint.add(
-                series.clone(),
-                calibrated.clone(),
-                std::slice::from_ref(&name.0),
-                name.1.clone(),
-                price.plan.regions.clone(),
-                price.plan.error,
-            );
             if let Some(output) =
                 block(&self.publisher, updates, &SegmentId::Marginal(name.clone()))
             {
                 fixings.extend(output.regions.clone());
             }
         }
-        joint.prepare(&stream.partitions)?;
-        for program in previous.difference(&stream.programs) {
-            updates.insert(SegmentId::Joint(series.clone(), program.clone()), None);
-        }
-        for program in &stream.programs {
-            let mut output = Block::default();
-            if let Err(why) = joint.group_laws(program, series, &mut output.laws) {
-                output.refuse(why);
-            }
-            updates.insert(
-                SegmentId::Joint(series.clone(), program.clone()),
-                Some(output),
-            );
-        }
-        if !refresh_templates {
-            return Ok(());
-        }
         stream.refusals.clear();
-        stream.templates = joint.templates(&fixings, |why| {
+        stream.templates = stream.joint.templates(&fixings, |why| {
             *stream.refusals.entry(why.to_owned()).or_default() += 1;
         });
         if !stream.templates.is_empty() {

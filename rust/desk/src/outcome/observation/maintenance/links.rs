@@ -51,15 +51,16 @@ impl Links {
             }
         }
         if let Some(changes) = cut.changes.filter(|_| !reset) {
+            // All indexed rows borrow one immutable relation for this cut.
+            // Pointer identity is local to this fold, never a published key.
+            let mut shared = BTreeMap::new();
             for target in &touched {
                 for factor in changes.semantic.factors(target) {
-                    if matches!(factor.allowed, Allowed::Rows(_))
-                        && factor
-                            .claims
-                            .iter()
-                            .any(|claim| claim_key(claim) == *target)
-                    {
-                        self.attach(target, Arc::new(factor.clone()));
+                    if matches!(factor.allowed, Allowed::Rows(_)) {
+                        let row = shared
+                            .entry(std::ptr::from_ref(factor))
+                            .or_insert_with(|| Arc::new(factor.clone()));
+                        self.attach(target, row.clone());
                     }
                 }
             }

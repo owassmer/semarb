@@ -1718,14 +1718,13 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         }
         joint
     };
-    let retained = super::super::upstream::Partitions::default();
     let original = build(0.0);
-    original.prepare(&retained).unwrap();
+    original.prepare(&Joint::default());
     let joint = build(0.0);
-    joint.prepare(&retained).unwrap();
+    joint.prepare(&original);
     assert!(original.shares_partition(&joint));
     let revised = build(0.01);
-    revised.prepare(&retained).unwrap();
+    revised.prepare(&original);
     assert!(!original.shares_partition(&revised));
     let mut laws = Vec::new();
     joint.extend(&mut laws, |reason| panic!("{reason}"));
