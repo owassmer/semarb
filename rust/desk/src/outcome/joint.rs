@@ -1481,6 +1481,9 @@ struct Geometry {
     capital: BankrollState,
     native: Vec<usize>,
     spans: BTreeMap<usize, NativeSpan>,
+    // Each span keeps its allocation alive through a Weak. Addresses are
+    // lookup keys only, never coordinates, ordering or replay evidence.
+    by_batch: BTreeMap<usize, usize>,
     exposure: Arc<ExposureIndex>,
     columns: Arc<Vec<Column>>,
     reserved: Arc<Vec<Debits>>,
@@ -1495,10 +1498,18 @@ impl Geometry {
     /// Only claim orders with a fixed account can skip debit binding.
     /// Delivery marks, missing columns and live working orders require a
     /// fresh binding. Structural screening is handled before this lookup.
-    fn binds(&self, scope: usize, menu: &Menu) -> bool {
-        let Some(span) = self.spans.get(&scope) else { return false };
-        menu.working.is_empty() && menu.alternatives.len() == span.range.len() + 1
-            && span.fixed_accounts && span.orders.ptr_eq(&menu.alternatives.identity())
+    fn prior_scope(&self, scope: usize, menu: &Menu) -> Option<usize> {
+        if !menu.working.is_empty() || menu.alternatives.len() <= 1 {
+            return None;
+        }
+        let orders = menu.alternatives.identity();
+        let prior = match self.spans.get(&scope) {
+            Some(span) if span.orders.ptr_eq(&orders) => scope,
+            _ => *self.by_batch.get(&orders.as_ptr().addr())?,
+        };
+        let span = &self.spans[&prior];
+        (span.fixed_accounts && span.orders.ptr_eq(&orders)
+            && menu.alternatives.len() == span.range.len() + 1).then_some(prior)
     }
 
     fn current(&self, scoped: &Scoped, bankroll: &BankrollState, columns: &[Column]) -> bool {
@@ -1619,7 +1630,7 @@ fn build_funding(
         None => None,
     };
     let compatible = previous.as_ref().filter(|prior| prior.capital.same_funding(bankroll));
-    type ScopeBuiltCols = Result<(Vec<(usize, Column, Debits)>, Vec<usize>, BTreeMap<String, u64>, adverse::Witnesses, Option<Q>), BuildError>;
+    type ScopeBuiltCols = Result<(Vec<(usize, Column, Debits)>, Vec<(usize, usize)>, BTreeMap<String, u64>, adverse::Witnesses, Option<Q>), BuildError>;
     let build_scope_cols = |range: std::ops::Range<usize>| -> ScopeBuiltCols {
         let mut local_cols = Vec::new();
         let mut retained = Vec::new();
@@ -1641,10 +1652,11 @@ fn build_funding(
             }
             // A completed negative witness search keeps every native column.
             // Reuse its debits only under the original full funding geometry.
-            if compatible.is_some_and(|prior| prior.binds(s, menu))
-                && (screen.is_some() || required.is_none())
+            if let Some(old) = compatible
+                .filter(|_| screen.is_some() || required.is_none())
+                .and_then(|prior| prior.prior_scope(s, menu))
             {
-                retained.push(s);
+                retained.push((s, old));
                 continue;
             }
             let start = local_cols.len();
@@ -1758,18 +1770,20 @@ fn build_funding(
     // If all spans survived, reuse them in place. Otherwise weave only
     // retained spans and fresh native columns in canonical scope order.
     let unchanged = compatible.filter(|prior| fresh.is_empty()
-        && retained.len() == prior.spans.len() && prior.depth.current(scoped));
+        && retained.len() == prior.spans.len()
+        && retained.iter().all(|(scope, old)| scope == old)
+        && prior.depth.current(scoped));
     let geometry = if let Some(prior) = unchanged {
         prior.clone()
     } else {
-        let retained_count = retained.iter().map(|scope| {
+        let retained_count = retained.iter().map(|(_, scope)| {
             compatible.expect("retained span has funding").spans[scope].range.len()
         }).sum::<usize>();
         let count = retained_count + fresh.iter().map(Vec::len).sum::<usize>();
         let mut columns = Vec::with_capacity(count);
         let mut reserved = Vec::with_capacity(count);
         let mut fresh = fresh.into_iter().flatten().peekable();
-        for s in retained {
+        for (s, old) in retained {
             budget.check()?;
             while fresh.peek().is_some_and(|(scope, _, _)| *scope < s) {
                 budget.check()?;
@@ -1778,9 +1792,16 @@ fn build_funding(
                 reserved.push(debit);
             }
             let prior = compatible.expect("retained span has funding");
-            let span = prior.spans[&s].range.clone();
-            columns.extend_from_slice(&prior.columns[span.clone()]);
-            reserved.extend_from_slice(&prior.reserved[span]);
+            for index in prior.spans[&old].range.clone() {
+                budget.check()?;
+                let mut column = prior.columns[index].clone();
+                let Source::Menu { scope, .. } = &mut column.source else {
+                    return Err("working order in retained native batch".into());
+                };
+                *scope = s;
+                columns.push(column);
+                reserved.push(prior.reserved[index].clone());
+            }
         }
         for (_, column, debit) in fresh {
             budget.check()?;
@@ -2047,6 +2068,7 @@ fn compile_geometry(
         hold: Arc::new(hold),
         capital: bankroll.clone(),
         native: spans.keys().copied().collect(),
+        by_batch: spans.iter().map(|(&scope, span)| (span.orders.as_ptr().addr(), scope)).collect(),
         spans,
         exposure: Arc::new(exposure),
         columns: Arc::new(columns),

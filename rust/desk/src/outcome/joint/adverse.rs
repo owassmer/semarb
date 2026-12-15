@@ -365,6 +365,51 @@ mod tests {
     };
 
     #[test]
+    fn displaced_native_batch_reuses_debits_at_current_coordinates() {
+        use crate::outcome::{
+            joint::{FundingState, Source},
+            menu::{Menu, Scoped},
+            world::WorldDomain,
+        };
+        let (mut scoped, funds, leg) = one_take(10);
+        let menu = &mut scoped.menus[0];
+        let alt = &mut menu.alternatives[1];
+        let bound = leg.in_account(&funds.pools[0].account);
+        *alt = Alternative::orders(alt.kind, vec![bound], alt.lots.clone(), Vec::new()).unwrap();
+        let empty = Menu::build(
+            menu.cut, menu.at, menu.now.clone(), menu.chain, menu.numeraire.clone(),
+            WorldDomain::compile(Vec::new(), &[], &[]).unwrap(),
+            menu.inventory.clone(), menu.reserved_uses.clone(), vec![Alternative::hold()],
+            Vec::new(), Vec::new(),
+        ).unwrap();
+        let state = FundingState::default();
+        let price = |scoped: &Scoped, history: &FundingState| {
+            PricingCut::new(scoped, &funds).maintain(history)
+                .assemble_bounded(&LawBook::new(&[], &[]), &BTreeMap::new(), None)
+                .unwrap().unwrap()
+        };
+        let first = price(&scoped, &state);
+        scoped.menus.insert(0, empty);
+        for (old, current) in [(0, 1), (1, 0)] {
+            {
+                let cache = state.geometry.lock().unwrap();
+                let prior = cache.as_ref().unwrap();
+                assert_eq!(prior.prior_scope(current, &scoped.menus[current]), Some(old));
+            }
+            let moved = price(&scoped, &state);
+            let cold = price(&scoped, &FundingState::default());
+            assert!(!moved.shares_exposure(&first));
+            assert_eq!(moved.columns.len(), 1);
+            assert!(moved.columns[0].source == Source::Menu { scope: current, alternative: 1 });
+            assert!(moved.problem.portfolio_a == cold.problem.portfolio_a);
+            let bounds = &moved.problem.portfolio_b;
+            assert_eq!(bounds.len(), cold.problem.portfolio_b.len());
+            assert!((0..bounds.len()).all(|row| bounds[row] == cold.problem.portfolio_b[row]));
+            scoped.menus.swap(0, 1);
+        }
+    }
+
+    #[test]
     fn retained_native_span_is_rescreened_on_structural_change() {
         use crate::outcome::{
             joint::FundingState,
