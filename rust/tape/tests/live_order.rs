@@ -58,7 +58,7 @@ fn a_tap_holds_every_receipt_from_its_first_in_order_however_far_behind() -> io:
     // Two receipts are on the tape before the tap exists: it starts after them.
     writer.ingest(stamp, frame(1, body), StorageClass::Rolling)?;
     writer.ingest(stamp, frame(1, body), StorageClass::Permanent)?;
-    let mut tap = writer.tap()?;
+    let mut tap = writer.tap(usize::MAX)?;
     assert_eq!(tap.first(), Seq(2));
     assert!(tap.try_take().is_none());
     assert_eq!(tap.behind(), 0);
@@ -124,6 +124,7 @@ fn receipt(tap: &mut Tap) -> Envelope {
         Taken::Receipt(receipt) => (*receipt).clone(),
         Taken::Nudged => panic!("nobody nudged"),
         Taken::Ended => panic!("the sequencer is still open"),
+        Taken::Spilled(at) => panic!("a tap with no window to speak of spilled at {at:?}"),
     }
 }
 
@@ -138,7 +139,7 @@ fn a_tap_joins_the_sequenced_prefix_exactly_once() -> io::Result<()> {
         monotonic_ns: 10,
     };
     writer.ingest(stamp, frame(1, body), StorageClass::Rolling)?;
-    let mut a = writer.tap()?;
+    let mut a = writer.tap(usize::MAX)?;
     assert_eq!(a.first(), Seq(1));
     assert_eq!(writer.published_cut()?, Seq(1));
     let mut reader = TapeReader::open(&dir.0)?;
@@ -153,7 +154,7 @@ fn a_tap_joins_the_sequenced_prefix_exactly_once() -> io::Result<()> {
     );
     assert!(a.try_take().is_none());
     writer.ingest(stamp, frame(2, body), StorageClass::Permanent)?;
-    let mut b = writer.tap()?;
+    let mut b = writer.tap(usize::MAX)?;
     assert_eq!(b.first(), Seq(2));
     writer.ingest(stamp, frame(3, body), StorageClass::Rolling)?;
     assert_eq!(writer.published_cut()?, Seq(3));
@@ -190,8 +191,8 @@ fn a_tap_joins_the_sequenced_prefix_exactly_once() -> io::Result<()> {
 fn a_stalled_tap_loses_nothing_and_costs_the_tap_beside_it_nothing() -> io::Result<()> {
     let dir = Directory::new("stalled")?;
     let writer = TapeWriter::open_live(&dir.0, TapeConfig::unbounded())?;
-    let mut stalled = writer.tap()?;
-    let mut current = writer.tap()?;
+    let mut stalled = writer.tap(usize::MAX)?;
+    let mut current = writer.tap(usize::MAX)?;
     let body = include_bytes!("../../../rows/evidence/fixtures/kalshi/sbe_orderbook_delta.json");
     // More than the bounded per-consumer queue this replaced ever held (131,072): one holder
     // takes nothing until the end, the other keeps pace, and neither sees a hole.
@@ -220,6 +221,73 @@ fn a_stalled_tap_loses_nothing_and_costs_the_tap_beside_it_nothing() -> io::Resu
     assert_eq!(receipt(&mut stalled), receipt(&mut current));
     drop((stalled, current));
     writer.close("tested")?;
+    Ok(())
+}
+
+#[test]
+fn a_tap_past_its_window_holds_no_more_and_its_holder_reads_the_rest_from_the_tape() -> io::Result<()> {
+    let dir = Directory::new("window")?;
+    let writer = TapeWriter::open_live(&dir.0, TapeConfig::unbounded())?;
+    let body = include_bytes!("../../../rows/evidence/fixtures/kalshi/sbe_orderbook_delta.json");
+    let stamp = |i: u64| Stamp {
+        wall_ns: 1_000 + i,
+        monotonic_ns: i,
+    };
+    // What one of these receipts weighs in a tap, read off a tap that holds it.
+    let weight = {
+        let probe = writer.tap(usize::MAX)?;
+        writer.ingest(stamp(0), frame(3, body), StorageClass::Rolling)?;
+        probe.behind_bytes()
+    };
+    assert!(weight > body.len());
+    // A window of three such receipts: the tap holds three and no fourth.
+    let mut tap = writer.tap(3 * weight)?;
+    assert_eq!(tap.first(), Seq(1));
+    for i in 1..=50 {
+        writer.ingest(stamp(i), frame(3, body), StorageClass::Rolling)?;
+    }
+    assert_eq!((tap.behind(), tap.behind_bytes()), (3, 3 * weight));
+    for i in 1..=3 {
+        assert_eq!(receipt(&mut tap).seq, Seq(i));
+    }
+    // Past its window it holds nothing, however much more is sequenced, and says where its
+    // holder reads from.
+    assert!(matches!(tap.take(), Taken::Spilled(Seq(4))));
+    for i in 51..=60 {
+        writer.ingest(stamp(i), frame(3, body), StorageClass::Rolling)?;
+    }
+    assert_eq!((tap.behind(), tap.behind_bytes()), (0, 0));
+    assert!(matches!(tap.try_take(), Some(Taken::Spilled(Seq(4)))));
+    // The holder rejoins at the sequencer's next and reads everything before it from the tape,
+    // each receipt as the sequencer published it.
+    assert_eq!(tap.rejoin(), Seq(61));
+    // Opened once the archive has written the first receipt it reads, as the fold's stage does.
+    while writer.published_cut()? <= Seq(4) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let mut tape = TapeReader::open_at(&dir.0, Seq(4))?;
+    for i in 4..=60 {
+        let read = loop {
+            if let Some(env) = tape.read_wait(Duration::from_millis(1))? {
+                break env;
+            }
+        };
+        assert!(read.seq == Seq(i) && read.stamp == stamp(i) && read.record == frame(3, body));
+    }
+    assert!(tap.try_take().is_none());
+    for i in 61..=63 {
+        writer.ingest(stamp(i), frame(4, body), StorageClass::Permanent)?;
+    }
+    for i in 61..=63 {
+        let got = receipt(&mut tap);
+        assert!(got.seq == Seq(i) && got.record == frame(4, body));
+    }
+    writer.close("windowed")?;
+    let Taken::Receipt(stopped) = tap.take() else {
+        panic!("the tape's close is the tap's last receipt");
+    };
+    assert!(matches!(stopped.record, Record::Stopped { .. }));
+    assert!(matches!(tap.take(), Taken::Ended));
     Ok(())
 }
 
@@ -307,7 +375,7 @@ fn live_recorded_throughput() -> io::Result<()> {
     assert!(window > 0);
     let dir = Directory::new("throughput")?;
     let writer = TapeWriter::open_live(&dir.0, TapeConfig::unbounded())?;
-    let mut tap = writer.tap()?;
+    let mut tap = writer.tap(usize::MAX)?;
     assert_eq!(tap.first(), Seq(0));
     let received = AtomicU64::new(0);
     let (tx, rx) = mpsc::channel();

@@ -189,11 +189,90 @@ fn report(payload: Vec<u8>) -> Record {
 }
 
 #[test]
+fn a_fold_that_falls_its_window_behind_reads_the_tape_and_publishes_every_step_once_in_order() {
+    let dir = scratch("window");
+    let ring = scratch("window-ring");
+    let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
+    // A window of nothing: the tap holds one receipt the fold has not taken, and any after it is
+    // read back from the tape.
+    let tap = writer.tap(0).expect("tap");
+    let bus = Bus {
+        ring: ring.clone(),
+        bytes: 64 << 20,
+    };
+    let (fold, ledger) = applier::spawn(
+        Arc::clone(&writer),
+        tap,
+        Some(&bus),
+        None,
+        7,
+        Arc::new(LatencyRegistry::new()),
+        StopSignal::new(),
+    )
+    .expect("spawn");
+    writer
+        .append_durable(Record::Began {
+            run_id: 7,
+            monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
+            binary_sha256: [0; 32],
+        })
+        .expect("began");
+    writer
+        .append_durable(intake::declarations::readers("capture"))
+        .expect("declaration");
+    // A read that holds the fold at cut 2 while the sequencer runs on: the receipts it leaves
+    // untaken go past the tap's window, so the fold reads them from the tape.
+    let (started, running) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let holding = ledger
+        .ask(Seq(2), move |view| {
+            started.send(()).expect("say the fold is held");
+            held.recv().expect("the fold's release");
+            view.cut_u64()
+        })
+        .expect("ask");
+    running.recv().expect("the fold is held");
+    let reports = 20_000u64;
+    for _ in 0..reports {
+        writer
+            .ingest(
+                clock::now(),
+                report(br#"{"schema":1,"series":[]}"#.to_vec()),
+                StorageClass::Permanent,
+            )
+            .expect("ingest");
+    }
+    release.send(()).expect("release the fold");
+    assert_eq!(holding.wait(), Ok(2));
+    // The fold reaches the tape's head through the tape and the tap together.
+    assert_eq!(ledger.now(|view| view.cut_u64()), Ok(reports + 2));
+    let last = writer.close("sealed").expect("close");
+    fold.join().expect("the fold's thread");
+
+    // Every record was published once and in order, and the chain through the last is the
+    // chain a decoding fold of the tape has there.
+    let mut follower =
+        Follower::attach(&ring, Replica::new(Some(writer.blob_store()))).expect("attach");
+    let steps = drain(&mut follower);
+    let (cold, records) = decoded(&dir);
+    assert_eq!(records, last.0 + 1);
+    assert_eq!(count(&steps), records);
+    assert!(steps
+        .windows(2)
+        .all(|pair| pair[1].outcome.cut == pair[0].outcome.cut + 1));
+    assert_eq!(steps.last().map(|step| step.chain), Some(cold.chain()));
+    assert_eq!(follower.view().cut_u64(), cold.view().cut_u64());
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_file(&ring);
+}
+
+#[test]
 fn a_read_of_the_one_state_runs_when_the_fold_has_reached_its_cut_and_not_before() {
     let dir = scratch("ledger");
     let ring = scratch("ledger-ring");
     let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
-    let tap = writer.tap().expect("tap");
+    let tap = writer.tap(usize::MAX).expect("tap");
     let measured = Arc::new(LatencyRegistry::new());
     let bus = Bus {
         ring: ring.clone(),

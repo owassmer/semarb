@@ -100,7 +100,7 @@ fn checkpointer(dir: &Path, every: NonZeroU64) -> Vec<Advanced> {
 /// restarted from.
 fn run(dir: &Path, run_id: u64, during: impl FnOnce(&applier::Ledger)) -> Option<Restart> {
     let writer = Arc::new(TapeWriter::open_live(dir, TapeConfig::unbounded()).expect("open the tape"));
-    let tap = writer.tap().expect("tap");
+    let tap = writer.tap(usize::MAX).expect("tap");
     let (fold, ledger) = applier::spawn(
         Arc::clone(&writer),
         tap,

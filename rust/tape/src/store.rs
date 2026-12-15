@@ -1070,9 +1070,11 @@ impl TapeWriter {
     pub fn committed_next(&self)->Seq{
         match &self.live{Some(live)=>live.committed_next(),None=>Seq(0)}
     }
-    /// Every receipt this writer sequences from now on, in order, for a holder in this process.
-    pub fn tap(&self)->io::Result<crate::live::Tap>{
-        self.live.as_ref().ok_or_else(||io::Error::other("no live sequencer"))?.tap()
+    /// Every receipt this writer sequences from now on, in order, for a holder in this process,
+    /// holding at most `window` of receipt weight the holder has not taken: past it the holder
+    /// reads the tape instead ([`crate::live::Taken::Spilled`]).
+    pub fn tap(&self, window: usize)->io::Result<crate::live::Tap>{
+        self.live.as_ref().ok_or_else(||io::Error::other("no live sequencer"))?.tap(window)
     }
     fn ordered(&self)->io::Result<Option<std::sync::MutexGuard<'_,crate::live::Front>>>{
         let front=self.live.as_ref().map(|live|live.lock());
@@ -3186,7 +3188,7 @@ mod tests {
     fn live_delivery_while_archive_mutex_is_held() -> io::Result<()> {
         let dir=fresh_dir("no-hol");
         let writer=TapeWriter::open_live(&dir,TapeConfig::unbounded())?;
-        let mut tap=writer.tap()?;
+        let mut tap=writer.tap(usize::MAX)?;
         let held=writer.inner.lock().expect("archive");
         let stamp=now();
         let frame=rolling_frame("blocked",32);
