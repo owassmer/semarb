@@ -180,23 +180,18 @@ impl Context {
         Request::Prepare { seq, requests }: Request,
     ) -> Result<GrantReady, String> {
         let mut templates = Vec::with_capacity(requests.len());
-        let mut ids = BTreeMap::new();
-        for (i, bytes) in requests.iter().enumerate() {
+        for bytes in &requests {
             let exercise: Exercise = decode_all(bytes).map_err(|_| "malformed_grant_template")?;
             let mut reset = exercise.clone();
             GrantTrigger::reset(&mut reset);
-            if reset != exercise || ids.insert(exercise.request.client_order_id.clone(), i).is_some() {
+            if reset != exercise {
                 return Err("invalid_grant_template".into());
             }
             templates.push(exercise);
         }
-        let expires = {
-            let current = grants.lock().map_err(|_| "decision_publication_lost")?;
-            if current.seq != Some(seq) || current.slots != ids || templates.is_empty() {
-                return Err("grant_membership_mismatch".into());
-            }
-            templates.iter().map(|t| current.template(t)).collect::<Result<Vec<_>, _>>()?
-        };
+        // Hash the canonical templates off the publication/WAL lock.
+        let bindings = grants.lock().map_err(|_| "decision_publication_lost")?.unprepared(seq)?;
+        let expires = bindings.verify(&templates)?;
         let templates = Arc::new(templates);
         let scan = templates.clone();
         let missing = self.ledger.view_at(Seq(seq.checked_add(1).ok_or("invalid_decision_seq")?), move |v| {
@@ -291,7 +286,7 @@ impl Context {
             }
         }
         let mut current = grants.lock().map_err(|_| "decision_publication_lost")?;
-        if current.seq != Some(seq) || current.consumed() || !current.prepared.is_empty() {
+        if !Arc::ptr_eq(&current.unprepared(seq)?, &bindings) {
             return Err("decision_superseded_or_consumed".into());
         }
         current.prepared = prepared;

@@ -2818,7 +2818,19 @@ fn handle_order(
 ) {
     let read = || {
         let Some(trigger) = view::encoding::GrantTrigger::decode(&pending.payload)? else {
-            return Asked::read(&pending.payload).map(|read| (read, None));
+            let message = Asked::read(&pending.payload)?;
+            match &message {
+                Asked::Request(exercise) if exercise.request.decision.is_some() => {
+                    let now = clock::now().monotonic_ns;
+                    exercise::check(exercise, now)?;
+                    inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?
+                        .preflight(exercise, now)?;
+                }
+                Asked::Request(_) => {}
+                #[cfg(test)]
+                Asked::Wire(_) => {}
+            }
+            return Ok((message, None));
         };
         let slot = {
             let active = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?;

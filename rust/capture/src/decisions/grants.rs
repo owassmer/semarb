@@ -50,8 +50,13 @@ pub(crate) struct Grants {
     active: Arc<()>,
     pub(crate) seq: Option<u64>,
     pub(crate) prepared: Vec<Option<Arc<crate::orders::prepare::Slot>>>,
-    pub(crate) slots: BTreeMap<String, usize>,
-    entries: BTreeMap<String, Option<Authorization>>,
+    bindings: Arc<Bindings>,
+    spent: Vec<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct Bindings {
+    entries: BTreeMap<String, (usize, Authorization)>,
 }
 
 pub(crate) type Shared = Arc<Mutex<Grants>>;
@@ -67,7 +72,7 @@ impl Grants {
             return Ok(Self::default());
         }
         let decision: Decision = serde_json::from_value(value).map_err(|e| e.to_string())?;
-        let mut orders: BTreeSet<_> = decision.orders.iter().collect();
+        let mut orders: BTreeMap<_, _> = decision.orders.iter().enumerate().map(|(i, id)| (id, i)).collect();
         let columns: BTreeSet<_> = decision.acts.iter().map(|a| a.column).collect();
         if decision.cut != cut.0 || orders.len() != decision.orders.len()
             || columns.len() != decision.acts.len() || orders.len() != decision.authorizations.len()
@@ -78,42 +83,59 @@ impl Grants {
 
         for grant in decision.authorizations {
             if grant.cut != cut.0 || grant.client_order_id.is_empty()
-                || !orders.remove(&grant.client_order_id) || !columns.contains(&grant.alternative)
+                || !columns.contains(&grant.alternative)
                 || decision.menu != digest_hex(&grant.menu) || decision.chain != digest_hex(&grant.chain)
                 || grant.expires_monotonic_ns == 0
             {
                 return Err("unbound_order_authorization".into());
             }
-            if let Some((origin, key)) = &grant.pin {
-                if origin.is_empty() || key.0.is_empty() || key.1.is_empty() {
-                    return Err("invalid_grant_listing".into());
-                }
-
+            if grant.pin.as_ref().is_some_and(|(origin, key)| origin.is_empty() || key.0.is_empty() || key.1.is_empty()) {
+                return Err("invalid_grant_listing".into());
             }
-            grants.insert(grant.client_order_id.clone(), Some(grant));
+            let i = orders.remove(&grant.client_order_id).ok_or("unbound_order_authorization")?;
+            grants.insert(grant.client_order_id.clone(), (i, grant));
         }
-        let slots = decision.orders.into_iter().enumerate().map(|(i, id)| (id, i)).collect();
-        Ok(Self { entries: grants, slots, ..Self::default() })
+        Ok(Self {
+            spent: vec![false; grants.len()],
+            bindings: Arc::new(Bindings { entries: grants }),
+            ..Self::default()
+        })
     }
 
-    pub(crate) fn consumed(&self) -> bool {
-        self.entries.values().any(Option::is_none)
+    pub(crate) fn unprepared(&self, seq: u64) -> Result<Arc<Bindings>, &'static str> {
+        if self.seq != Some(seq) || !self.prepared.is_empty() {
+            return Err("decision_superseded_or_prepared");
+        }
+        Ok(self.bindings.clone())
     }
 
     pub(crate) fn names(&self, id: &str) -> bool {
-        self.entries.contains_key(id)
+        self.bindings.entries.contains_key(id)
     }
 
     pub(crate) fn validity(&self) -> std::sync::Weak<()> {
         Arc::downgrade(&self.active)
     }
 
-    pub(crate) fn template(&self, exercise: &Exercise) -> Result<u64, &'static str> {
-        let id = &exercise.request.client_order_id;
-        let grant = self.entries.get(id).ok_or("unrecorded_decision_order")?
-            .as_ref().ok_or("consumed_decision_order")?;
-        grant.check(exercise)?;
-        Ok(grant.expires_monotonic_ns)
+    fn grant(&self, exercise: &Exercise, now: u64, check_bytes: bool) -> Result<usize, &'static str> {
+        let request = &exercise.request;
+        let (index, grant) = self.bindings.entries.get(&request.client_order_id)
+            .ok_or("unrecorded_decision_order")?;
+        if self.spent[*index] {
+            return Err("consumed_decision_order");
+        }
+        if check_bytes {
+            grant.check(exercise)?;
+        }
+        if request.deadline_monotonic_ns > grant.expires_monotonic_ns || now >= request.deadline_monotonic_ns {
+            return Err("decision_order_expired_or_extended");
+        }
+        Ok(*index)
+    }
+
+    pub(crate) fn preflight(&self, exercise: &Exercise, now: u64) -> Result<(), &'static str> {
+        let index = self.grant(exercise, now, true)?;
+        self.prepared.get(index).and_then(Option::as_ref).ok_or("grant_not_prepared")?.check()
     }
 
     pub(crate) fn slot(&self, seq: u64, slot: usize) -> Result<&Arc<crate::orders::prepare::Slot>, &'static str> {
@@ -129,38 +151,39 @@ impl Grants {
         prepared: Option<&Arc<crate::orders::prepare::Slot>>,
         now: u64,
     ) -> Result<(), &'static str> {
-        let request = &exercise.request;
-        let id = &request.client_order_id;
-        let entry = self.entries.get_mut(id).ok_or("unrecorded_decision_order")?;
-        let grant = entry.as_ref().ok_or("consumed_decision_order")?;
-        if prepared.is_none() {
-            grant.check(exercise)?;
-        }
-        if request.deadline_monotonic_ns > grant.expires_monotonic_ns || now >= request.deadline_monotonic_ns {
-            return Err("decision_order_expired_or_extended");
-        }
-        let index = *self.slots.get(id).ok_or("grant_not_prepared")?;
+        let index = self.grant(exercise, now, prepared.is_none())?;
         let slot = self.prepared.get(index).and_then(Option::as_ref).ok_or("grant_not_prepared")?;
         if prepared.is_some_and(|bound| !Arc::ptr_eq(bound, slot)) {
             return Err("decision_superseded");
         }
         slot.check()?;
-        *entry = None;
+        self.spent[index] = true;
         Ok(())
     }
 
     /// Check the exact request bytes, including the guards and column zero.
     /// The only mutable field is a deadline, which can only tighten expiry.
     pub(crate) fn consume(&mut self, exercise: &Exercise, now: u64) -> Result<(), &'static str> {
-        let request = &exercise.request;
-        let slot = self.entries.get_mut(&request.client_order_id).ok_or("unrecorded_decision_order")?;
-        let grant = slot.as_ref().ok_or("consumed_decision_order")?;
-        grant.check(exercise)?;
-        if request.deadline_monotonic_ns > grant.expires_monotonic_ns || now >= request.deadline_monotonic_ns {
-            return Err("decision_order_expired_or_extended");
-        }
-        *slot = None;
+        let index = self.grant(exercise, now, true)?;
+        self.spent[index] = true;
         Ok(())
+    }
+}
+
+impl Bindings {
+    pub(crate) fn verify(&self, templates: &[Exercise]) -> Result<Vec<u64>, &'static str> {
+        if templates.is_empty() || templates.len() != self.entries.len() {
+            return Err("grant_membership_mismatch");
+        }
+        templates.iter().enumerate().map(|(i, exercise)| {
+            let (index, grant) = self.entries.get(&exercise.request.client_order_id)
+                .ok_or("unrecorded_decision_order")?;
+            if *index != i {
+                return Err("grant_membership_mismatch");
+            }
+            grant.check(exercise)?;
+            Ok(grant.expires_monotonic_ns)
+        }).collect()
     }
 }
 
@@ -296,7 +319,7 @@ impl Publication {
 
     pub(crate) fn record(&mut self, writer: &TapeWriter, record: Record, evidence: &[Seq]) -> Result<Seq, String> {
         let mut grants = Grants::read(&record)?;
-        if let Some(Some(first)) = grants.entries.values().next() {
+        if let Some((_, first)) = grants.bindings.entries.values().next() {
             if self.chain(writer, first.cut)? != first.chain {
                 return Err("decision_chain_mismatch".into());
             }
