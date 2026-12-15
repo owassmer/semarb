@@ -160,10 +160,9 @@ pub(super) struct Joint(BTreeMap<GroupKey, Group>);
 
 impl Program {
     pub(super) fn measurement(&self) -> Self {
-        Self {
-            places: None,
-            ..self.clone()
-        }
+        let mut raw = self.clone();
+        raw.places = None;
+        raw
     }
 }
 
