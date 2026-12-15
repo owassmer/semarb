@@ -951,6 +951,24 @@ fn constrain_exits(
     Ok(())
 }
 
+/// An unused leg with both definite truth values can realize any hit
+/// probability. A possible void is different: it enters every upper row.
+fn free_binary_leg(menu: &Menu, claim: usize) -> bool {
+    if !menu.holdings.is_empty() || !menu.working.is_empty() || menu.alternatives.len() != 1 {
+        return false;
+    }
+    let mut yes = false;
+    let mut no = false;
+    for world in &menu.domain.worlds {
+        let Resolution::Determined(award) = &world.resolutions[claim] else {
+            return false;
+        };
+        yes |= award.is_positive();
+        no |= !award.is_positive();
+    }
+    yes && no
+}
+
 /// The credal terms one scope carries, in world-then-row order, and their right-hand sides.
 struct Credal {
     bounds: Vec<Q>,
@@ -1158,6 +1176,7 @@ fn world_events(
     // emitting rows so the declaration order cannot hide a nested dependency.
     let mut combinations = Vec::new();
     let mut readers = BTreeMap::<usize, Vec<usize>>::new();
+    let mut uses = BTreeMap::<usize, usize>::new();
     for law in laws {
         budget.check()?;
         let Law::Combination {
@@ -1190,7 +1209,21 @@ fn world_events(
         for &(scope, _) in out_locs {
             readers.entry(scope).or_default().push(combinations.len());
         }
+        for &((scope, _), _) in &leg_locs {
+            *uses.entry(scope).or_default() += 1;
+        }
         combinations.push((out_locs, n, allowed_misses, leg_locs));
+    }
+    // Project only private leaves. An output, a repeated leg or a scope
+    // with any other law, action or exposure must preserve its joint incidence.
+    for (outputs, _, _, legs) in &mut combinations {
+        budget.check()?;
+        if outputs.len() == 1 {
+            legs.retain(|&((s, i), _)| {
+                needed.contains(&s) || readers.contains_key(&s) || uses[&s] != 1
+                    || !free_binary_leg(&scoped.menus[s], i)
+            });
+        }
     }
     let mut pending: Vec<_> = readers.keys().copied().filter(|s| needed.contains(s)).collect();
     while let Some(scope) = pending.pop() {
@@ -1238,38 +1271,49 @@ fn world_events(
                 }
                 leg_sets.push((s_leg, hit, miss, undet));
             }
-            // Exact Fréchet lower bound (pointwise >= 1 in every admissible world,
-            // including partial voids/pending):
-            //   1[out=Yes|Void] + sum_i (1/(k+1) * 1[leg_i=miss] + 1[leg_i=undet]) >= 1
-            let miss_weight = Q::one().over(
-                Sign::Pos,
-                &PosQ::whole(PosMag::from_u64(*allowed_misses + 1).ok_or("positive")?),
-            );
-            let lower_row = rows.row(Q::one());
-            for &w in out_yes.iter().chain(&out_void) {
-                rows.terms.entry(s_out).or_default().push(FactoredTerm {
-                    row: lower_row,
-                    world: w,
-                    legs: Vec::new(),
-                    coefficient: Q::one(),
-                });
-            }
-            for (s_leg, _, miss, undet) in &leg_sets {
-                for &w in miss {
-                    rows.terms.entry(*s_leg).or_default().push(FactoredTerm {
-                        row: lower_row,
-                        world: w,
-                        legs: Vec::new(),
-                        coefficient: miss_weight.clone(),
-                    });
-                }
-                for &w in undet {
-                    rows.terms.entry(*s_leg).or_default().push(FactoredTerm {
+            // Eliminate the sum z of the f private miss probabilities.
+            // Write y,v for output yes and void, H,M,U for retained hit,
+            // miss and undetermined sums (H+M+U=n-f), k for allowed misses.
+            // For k>0 the original rows give 0 <= z <= f and
+            //   L=(k+1)(1-y-v-U)-M <= z <= H+f-(n-k)(y-U)=R.
+            // R-L=(n-k-1)(1-y)+k*y+(k+1)v+nU >= 0, so L<=f and R>=0
+            // suffice. Any such z extends the law by independent mixtures
+            // of the two definite leaf worlds, without changing wealth.
+            // For k=0 let every private leg hit exactly on output yes.
+            // This satisfies its own upper row and, for f>0, the lower
+            // row. The retained individual upper rows are unchanged.
+            let free = n - u64::try_from(leg_locs.len()).map_err(|_| "combination incidence")?;
+            if free <= *allowed_misses {
+                let miss_weight = Q::one().over(
+                    Sign::Pos,
+                    &PosQ::whole(PosMag::from_u64(*allowed_misses + 1).ok_or("positive")?),
+                );
+                let lower_row = rows.row(Q::one().sub(&miss_weight.mul(&Q::from_u64(free))));
+                for &w in out_yes.iter().chain(&out_void) {
+                    rows.terms.entry(s_out).or_default().push(FactoredTerm {
                         row: lower_row,
                         world: w,
                         legs: Vec::new(),
                         coefficient: Q::one(),
                     });
+                }
+                for (s_leg, _, miss, undet) in &leg_sets {
+                    for &w in miss {
+                        rows.terms.entry(*s_leg).or_default().push(FactoredTerm {
+                            row: lower_row,
+                            world: w,
+                            legs: Vec::new(),
+                            coefficient: miss_weight.clone(),
+                        });
+                    }
+                    for &w in undet {
+                        rows.terms.entry(*s_leg).or_default().push(FactoredTerm {
+                            row: lower_row,
+                            world: w,
+                            legs: Vec::new(),
+                            coefficient: Q::one(),
+                        });
+                    }
                 }
             }
             // Exact Fréchet upper bound(s) (pointwise >= 0 in every admissible world):
@@ -1305,13 +1349,13 @@ fn world_events(
                         }
                     }
                 }
-            } else {
-                // sum_i (1/(n-k) * 1[leg_i=hit] + 1[leg_i=undet]) - 1[out=Yes] >= 0
+            } else if free < n - *allowed_misses {
+                // The eliminated hits can contribute up to f/(n-k).
                 let hit_weight = Q::one().over(
                     Sign::Pos,
                     &PosQ::whole(PosMag::from_u64(n - *allowed_misses).ok_or("positive")?),
                 );
-                let upper_row = rows.row(Q::zero());
+                let upper_row = rows.row(hit_weight.mul(&Q::from_u64(free)).neg());
                 for &w in &out_yes {
                     rows.terms.entry(s_out).or_default().push(FactoredTerm {
                         row: upper_row,
