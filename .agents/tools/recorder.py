@@ -18,11 +18,26 @@ and byte count against its own sealed receipt for that file.
 
 Which files are sealed: while the writer has the tape open, in each store
 (custody_, ledger_, seg_) every file but the highest-numbered one, which it is
-still writing; a market segment is uploaded once it is in its compacted columnar
-form, so the object that is kept is the file that stays on disk. Once the writer
-has let the tape go, every file is as it stays, the last of each store included.
-The writer says which it is: it holds an exclusive lock on TAPE/LOCK for as long
-as it has the tape open (rust/tape/src/store.rs).
+still writing. Once the writer has let the tape go, every file is as it stays,
+the last of each store included. The writer says which it is: it holds an
+exclusive lock on TAPE/LOCK for as long as it has the tape open
+(rust/tape/src/store.rs).
+
+A sealed file is stored as it stands, and stored again whenever its bytes
+change: a writer that compacts a market segment into its columnar form renames
+the new file over the old one and seals it again, and the next pass finds a
+receipt that no longer names the file's bytes. Each file is hashed and uploaded
+from one open descriptor, so a rename during the pass cannot put bytes in the
+bucket that the receipt does not name.
+
+Once the tape is closed and wholly archived, the recorder's last act is the
+manifest PREFIX/archive/whole.json: every file of the tape (retention.zst
+included) with the object, bytes and sha256 its receipt names. A reader of the
+bucket knows the tape is complete by it, and nothing on the tape changes after
+it. It is written once: a recorder run again on a closed tape leaves an
+existing manifest alone, since what reads the bucket later (the columnar pass,
+.agents/tools/columnar_pass.py) may have rewritten the tape's objects and their
+receipts and the manifest with them.
 
 Governing bodies (TAPE/blobs/<aa>/<sha256>) are named by their digest, so each
 is stored create-only under BLOBS/<aa>/<sha256> and storing one twice is the
@@ -53,17 +68,13 @@ import json
 import os
 from pathlib import Path
 import struct
-import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 
 STORES = ('custody_', 'ledger_', 'seg_')
-# A compacted market segment, once decompressed, begins with the length sentinel u32::MAX in little
-# endian and then the format tag (rust/tape/src/columnar.rs: COLUMNAR_MAGIC_LEN, COLUMNAR_MAGIC_TAG,
-# written in that order). A row-form segment begins with a record's length instead.
-COLUMNAR_MAGIC = b'\xff\xff\xff\xff' + b'SACOL001'
+MANIFEST = 'archive/whole.json'
 METADATA = 'http://metadata.google.internal/computeMetadata/v1'
 
 
@@ -97,22 +108,15 @@ def sealed(names, tape_closed=False):
     return result
 
 
-def columnar(path):
-    """Whether a market segment has been rewritten into its compacted columnar form."""
-    with subprocess.Popen(['zstd', '-dc', str(path)], stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as proc:
-        head = proc.stdout.read(len(COLUMNAR_MAGIC))
-        proc.kill()
-    return head == COLUMNAR_MAGIC
-
-
-def digests(path):
+def digests(f):
+    """sha256, md5 (base64, as the bucket states it) and length of what `f` reads from where it
+    stands; it is left at the start again, so the same descriptor uploads the same bytes."""
     sha, md5, size = hashlib.sha256(), hashlib.md5(), 0
-    with path.open('rb') as f:
-        while chunk := f.read(1 << 22):
-            sha.update(chunk)
-            md5.update(chunk)
-            size += len(chunk)
+    while chunk := f.read(1 << 22):
+        sha.update(chunk)
+        md5.update(chunk)
+        size += len(chunk)
+    f.seek(0)
     return sha.hexdigest(), base64.b64encode(md5.digest()).decode(), size
 
 
@@ -137,23 +141,27 @@ class Bucket:
         return f'{self.prefix}/{file_name}' if self.prefix else file_name
 
     def stored(self, object_name):
-        """The metadata of an object the bucket already holds."""
+        """The metadata of an object the bucket already holds, or None when it holds none."""
         name = urllib.parse.quote(object_name, safe='')
         request = urllib.request.Request(
             f'https://storage.googleapis.com/storage/v1/b/{self.bucket}/o/{name}',
             headers={'Authorization': 'Bearer ' + self.authorize()})
-        with self.open_url(request) as reply:
-            return json.loads(reply.read())
+        try:
+            with self.open_url(request) as reply:
+                return json.loads(reply.read())
+        except urllib.error.HTTPError as refusal:
+            if refusal.code == 404:
+                return None
+            raise
 
-    def store(self, path, md5, size, name=None, create_only=False, content=None):
-        """Upload `path` (or `content`, bytes already read from it) and return the stored
-        object's metadata as the bucket states it. `create_only` is for an object named by
-        its content: the bucket refuses a second copy, and the first one is then checked."""
-        object_name = self.name(path.name if name is None else name)
+    def store(self, file_name, body, md5, size, create_only=False):
+        """Upload what `body` (a binary file object) reads as PREFIX/`file_name` and return the
+        stored object's metadata as the bucket states it. `create_only` is for an object named
+        by its content: the bucket refuses a second copy, and the first one is then checked."""
+        object_name = self.name(file_name)
         url = (f'https://storage.googleapis.com/upload/storage/v1/b/{self.bucket}/o'
                f"?uploadType=media&name={urllib.parse.quote(object_name, safe='')}"
                + ('&ifGenerationMatch=0' if create_only else ''))
-        body = path.open('rb') if content is None else io.BytesIO(content)
         try:
             request = urllib.request.Request(url, data=body, method='POST', headers={
                 'Authorization': 'Bearer ' + self.authorize(),
@@ -164,10 +172,8 @@ class Bucket:
             if not create_only or refusal.code != 412:
                 raise
             stored = self.stored(object_name)
-        finally:
-            body.close()
-        if stored.get('md5Hash') != md5 or int(stored.get('size', -1)) != size:
-            raise RuntimeError(f'stored object differs from {path.name}')
+        if stored is None or stored.get('md5Hash') != md5 or int(stored.get('size', -1)) != size:
+            raise RuntimeError(f'stored object differs from {file_name}')
         return stored
 
 
@@ -211,29 +217,26 @@ def store_receipt(tape, bucket, file_name):
     path = receipt_path(tape, file_name)
     content = path.read_bytes()
     md5 = base64.b64encode(hashlib.md5(content).digest()).decode()
-    bucket.store(path, md5, len(content), name=f'archive/{path.name}', content=content)
+    bucket.store(f'archive/{path.name}', io.BytesIO(content), md5, len(content))
 
 
-def archive_once(tape, bucket, is_columnar=columnar, tape_closed=False):
-    """Archive every sealed file that has no receipt for its current bytes. Returns the names.
-    On a closed tape nothing will compact a row-form segment any more, so it is archived as it
-    stays."""
+def archive_once(tape, bucket, tape_closed=False):
+    """Archive every sealed file that has no receipt for its current bytes. Returns the names."""
     names = set(os.listdir(tape))
     done = []
     for file_name in sealed(names, tape_closed):
-        path = tape / file_name
-        if file_name.startswith('seg_') and not tape_closed and not is_columnar(path):
-            continue
         try:
-            sha256, md5, size = digests(path)
+            f = (tape / file_name).open('rb')
         except FileNotFoundError:
             continue  # the writer pruned it after an earlier receipt
-        target = receipt_path(tape, file_name)
-        if target.exists():
-            prior = read_receipt(target)
-            if prior['sha256'] == sha256 and prior['bytes'] == str(size):
-                continue
-        stored = bucket.store(path, md5, size)
+        with f:
+            sha256, md5, size = digests(f)
+            target = receipt_path(tape, file_name)
+            if target.exists():
+                prior = read_receipt(target)
+                if prior['sha256'] == sha256 and prior['bytes'] == str(size):
+                    continue
+            stored = bucket.store(file_name, f, md5, size)
         write_receipt(tape, file_name, {
             'uri': f'gs://{bucket.bucket}/{bucket.name(file_name)}', 'bytes': size,
             'sha256': sha256, 'md5': md5, 'generation': stored.get('generation')})
@@ -272,10 +275,11 @@ def archive_blobs(tape, blobs):
     for path in blob_files(tape):
         if path.name in known:
             continue
-        sha256, md5, size = digests(path)
-        if sha256 != path.name:
-            raise RuntimeError(f'blob {path.name} does not hash to its name')
-        blobs.store(path, md5, size, name=f'{path.name[:2]}/{path.name}', create_only=True)
+        with path.open('rb') as f:
+            sha256, md5, size = digests(f)
+            if sha256 != path.name:
+                raise RuntimeError(f'blob {path.name} does not hash to its name')
+            blobs.store(f'{path.name[:2]}/{path.name}', f, md5, size, create_only=True)
         index.parent.mkdir(mode=0o700, exist_ok=True)
         with index.open('a') as out:
             out.write(path.name + '\n')
@@ -297,12 +301,32 @@ def archive_retention(tape, bucket):
         return None
     md5 = base64.b64encode(hashlib.md5(content).digest()).decode()
     name = f'retention/{sha256}.zst'
-    stored = bucket.store(path, md5, len(content), name=name, create_only=True, content=content)
+    stored = bucket.store(name, io.BytesIO(content), md5, len(content), create_only=True)
     write_receipt(tape, path.name, {
         'uri': f'gs://{bucket.bucket}/{bucket.name(name)}', 'bytes': len(content),
         'sha256': sha256, 'md5': md5, 'generation': stored.get('generation')})
     store_receipt(tape, bucket, path.name)
     return name
+
+
+def archive_manifest(tape, bucket):
+    """Store PREFIX/archive/whole.json for a closed, wholly archived tape, unless the bucket holds
+    one already. It lists every file the receipts name, the ones the writer has pruned included,
+    and every governing body stored for the tape. Returns its name, or None."""
+    if bucket.stored(bucket.name(MANIFEST)) is not None:
+        return None
+    files = []
+    for path in sorted((tape / 'archive').glob('*.receipt')):
+        receipt = read_receipt(path)
+        files.append({'name': path.name[:-len('.receipt')], 'uri': receipt['uri'],
+                      'bytes': int(receipt['bytes']), 'sha256': receipt['sha256'],
+                      'generation': receipt['generation']})
+    blobs, _ = archived_blobs(tape)
+    content = (json.dumps({'tape': tape.name, 'files': files, 'blobs': sorted(blobs)}, indent=1)
+               + '\n').encode()
+    md5 = base64.b64encode(hashlib.md5(content).digest()).decode()
+    bucket.store(MANIFEST, io.BytesIO(content), md5, len(content), create_only=True)
+    return MANIFEST
 
 
 class Changes:
@@ -349,6 +373,8 @@ def run(argv):
             archived += 1
         if tape_closed:
             if archived == 0:
+                if archive_manifest(tape, bucket) is not None:
+                    print(f'archived {MANIFEST}', flush=True)
                 print(f'{tape.name} is closed and wholly archived', flush=True)
                 return 0
             continue

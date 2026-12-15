@@ -37,6 +37,8 @@ class Store:
         assert request.get_header('Authorization') == 'Bearer t'
         if request.get_method() == 'GET':
             name = request.full_url.rsplit('/o/', 1)[1]
+            if name not in self.objects:
+                raise urllib.error.HTTPError(request.full_url, 404, 'Not Found', {}, None)
             return io.BytesIO(json.dumps(self.metadata(name)).encode())
         name, _, condition = request.full_url.split('name=')[1].partition('&')
         body = request.data.read()
@@ -98,8 +100,8 @@ def test_a_closed_tape_is_archived_whole_and_the_recorder_ends(monkeypatch, caps
         writer = os.open(root / 'LOCK', os.O_RDWR)
         fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # While the writer holds the tape, the last file of each store stays out.
-        assert recorder.archive_once(root, bucket(store), is_columnar=lambda p: False,
-                                     tape_closed=recorder.closed(root)) == ['ledger_00000000.zst']
+        assert recorder.archive_once(root, bucket(store), tape_closed=recorder.closed(root)) == [
+            'ledger_00000000.zst']
         os.close(writer)
         real = recorder.Bucket
         monkeypatch.setattr(recorder, 'Bucket', lambda uri: real(uri, authorize=lambda: 't', open_url=store))
@@ -109,7 +111,38 @@ def test_a_closed_tape_is_archived_whole_and_the_recorder_ends(monkeypatch, caps
                            ('seg_00000000.zst', b'row form, never compacted')]:
             assert store.objects[f'ashburn%2Ftapes%2Ft1%2F{name}'] == body
             assert (root / 'archive' / f'{name}.receipt').exists()
-        assert capsys.readouterr().out.splitlines()[-1].endswith('is closed and wholly archived')
+        out = capsys.readouterr().out.splitlines()
+        assert out[-2:] == ['archived archive/whole.json', f'{root.name} is closed and wholly archived']
+        # The manifest names every file by its receipt.
+        whole = json.loads(store.objects['ashburn%2Ftapes%2Ft1%2Farchive%2Fwhole.json'])
+        assert [f['name'] for f in whole['files']] == [
+            'custody_00000000.zst', 'ledger_00000000.zst', 'ledger_00000001.zst', 'seg_00000000.zst']
+        assert whole['files'][3] == {
+            'name': 'seg_00000000.zst', 'uri': 'gs://b/ashburn/tapes/t1/seg_00000000.zst',
+            'bytes': len(b'row form, never compacted'),
+            'sha256': hashlib.sha256(b'row form, never compacted').hexdigest(),
+            'generation': recorder.read_receipt(root / 'archive' / 'seg_00000000.zst.receipt')['generation']}
+        # A recorder run again on the closed tape stores nothing and leaves the manifest alone,
+        # even one the columnar pass has rewritten since.
+        store.objects['ashburn%2Ftapes%2Ft1%2Farchive%2Fwhole.json'] = b'rewritten by the columnar pass'
+        generation = store.generation
+        assert recorder.run(['recorder.py', str(root), 'gs://b/ashburn/tapes/t1']) == 0
+        assert store.generation == generation
+        assert store.objects['ashburn%2Ftapes%2Ft1%2Farchive%2Fwhole.json'] == b'rewritten by the columnar pass'
+        assert capsys.readouterr().out.splitlines() == [f'{root.name} is closed and wholly archived']
+
+
+def test_the_manifest_names_segments_the_writer_has_pruned():
+    with tempfile.TemporaryDirectory() as temp:
+        root = tape(Path(temp), {'seg_00000000.zst': b'S0', 'seg_00000001.zst': b'S1'})
+        store = Store()
+        assert recorder.archive_once(root, bucket(store), tape_closed=True) == [
+            'seg_00000000.zst', 'seg_00000001.zst']
+        # The writer prunes a segment on its receipt; the tape still holds it, in the bucket.
+        (root / 'seg_00000000.zst').unlink()
+        assert recorder.archive_manifest(root, bucket(store)) == 'archive/whole.json'
+        whole = json.loads(store.objects['ashburn%2Ftapes%2Ft1%2Farchive%2Fwhole.json'])
+        assert [f['name'] for f in whole['files']] == ['seg_00000000.zst', 'seg_00000001.zst']
 
 
 def test_archives_sealed_files_once_and_again_only_when_their_bytes_change():
@@ -118,14 +151,15 @@ def test_archives_sealed_files_once_and_again_only_when_their_bytes_change():
             'ledger_00000000.zst': b'L0', 'ledger_00000001.zst': b'open',
             'seg_00000000.zst': b'row form', 'seg_00000001.zst': b'compacted', 'seg_00000002.zst': b'open'})
         store = Store()
-        compacted = {'seg_00000001.zst'}
-        done = recorder.archive_once(root, bucket(store), is_columnar=lambda p: p.name in compacted)
-        assert done == ['ledger_00000000.zst', 'seg_00000001.zst']
+        done = recorder.archive_once(root, bucket(store))
+        # A sealed market segment is stored as it stands, row form or columnar.
+        assert done == ['ledger_00000000.zst', 'seg_00000000.zst', 'seg_00000001.zst']
         receipts = {f'ashburn%2Ftapes%2Ft1%2Farchive%2F{name}.receipt':
                     (root / 'archive' / f'{name}.receipt').read_bytes() for name in done}
         # Each sealed file is stored, and so is its receipt: the bucket alone maps the name to
         # the object.
         assert store.objects == {'ashburn%2Ftapes%2Ft1%2Fledger_00000000.zst': b'L0',
+                                 'ashburn%2Ftapes%2Ft1%2Fseg_00000000.zst': b'row form',
                                  'ashburn%2Ftapes%2Ft1%2Fseg_00000001.zst': b'compacted',
                                  **receipts}
         receipt = (root / 'archive' / 'ledger_00000000.zst.receipt').read_text()
@@ -137,13 +171,40 @@ def test_archives_sealed_files_once_and_again_only_when_their_bytes_change():
         assert sorted(p.name for p in root.iterdir() if p.is_file()) == [
             'ledger_00000000.zst', 'ledger_00000001.zst', 'seg_00000000.zst', 'seg_00000001.zst',
             'seg_00000002.zst']
-        assert recorder.archive_once(root, bucket(store), is_columnar=lambda p: p.name in compacted) == []
-        # The row-form segment is archived once it has been compacted, as the file that stays.
+        assert recorder.archive_once(root, bucket(store)) == []
+        # A writer that compacts the segment renames new bytes over it; they are stored again
+        # and the receipt names them.
         (root / 'seg_00000000.zst').write_bytes(b'now columnar')
-        compacted.add('seg_00000000.zst')
-        assert recorder.archive_once(root, bucket(store), is_columnar=lambda p: p.name in compacted) == [
-            'seg_00000000.zst']
+        assert recorder.archive_once(root, bucket(store)) == ['seg_00000000.zst']
         assert store.objects['ashburn%2Ftapes%2Ft1%2Fseg_00000000.zst'] == b'now columnar'
+        assert recorder.read_receipt(root / 'archive' / 'seg_00000000.zst.receipt')['sha256'] == (
+            hashlib.sha256(b'now columnar').hexdigest())
+
+
+def test_a_file_renamed_over_during_the_pass_is_stored_as_the_bytes_its_receipt_names(monkeypatch):
+    """The writer's compactor renames the columnar file over a segment at any moment. The
+    recorder hashes and uploads one descriptor, so the receipt names the bytes the bucket
+    holds; the next pass stores the new file."""
+    with tempfile.TemporaryDirectory() as temp:
+        root = tape(Path(temp), {'seg_00000000.zst': b'row form', 'seg_00000001.zst': b'open'})
+        store = Store()
+        hashed = recorder.digests
+
+        def rename_after_hashing(f):
+            result = hashed(f)
+            staged = root / 'seg_00000000.zst.compact.tmp'
+            staged.write_bytes(b'columnar, renamed in between')
+            os.replace(staged, root / 'seg_00000000.zst')
+            return result
+
+        monkeypatch.setattr(recorder, 'digests', rename_after_hashing)
+        assert recorder.archive_once(root, bucket(store)) == ['seg_00000000.zst']
+        assert store.objects['ashburn%2Ftapes%2Ft1%2Fseg_00000000.zst'] == b'row form'
+        assert recorder.read_receipt(root / 'archive' / 'seg_00000000.zst.receipt')['sha256'] == (
+            hashlib.sha256(b'row form').hexdigest())
+        monkeypatch.setattr(recorder, 'digests', hashed)
+        assert recorder.archive_once(root, bucket(store)) == ['seg_00000000.zst']
+        assert store.objects['ashburn%2Ftapes%2Ft1%2Fseg_00000000.zst'] == b'columnar, renamed in between'
 
 
 def test_no_receipt_when_the_stored_object_differs():
@@ -212,29 +273,3 @@ def test_the_retention_index_is_stored_by_content_and_its_receipt_names_the_late
         receipt = recorder.read_receipt(root / 'archive' / 'retention.zst.receipt')
         assert receipt['uri'] == f'gs://b/ashburn/tapes/t1/{second}'
         assert receipt['sha256'] == hashlib.sha256(b'sealed 0, sealed 1').hexdigest()
-
-
-# The first 16 decompressed bytes of seg_00000000.zst of the operating tape tape-20261214T0345Z
-# (probe-2, 2026-12-14): the u32::MAX length sentinel, the tag SACOL001, then the first block.
-REAL_COLUMNAR_HEAD = bytes.fromhex('ffffffff5341434f4c30303150000000')
-
-
-def zstd_file(root, name, content):
-    import subprocess
-    path = root / name
-    path.write_bytes(subprocess.run(['zstd', '-q', '-c'], input=content, stdout=subprocess.PIPE,
-                                    check=True).stdout)
-    return path
-
-
-def test_a_compacted_segment_is_read_as_columnar_by_its_real_header():
-    """The recorder's test of compaction against the bytes the tape writer actually writes: a
-    segment whose header the check misreads is never archived, so never pruned."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        assert recorder.columnar(zstd_file(root, 'seg_00000000.zst', REAL_COLUMNAR_HEAD + b'rest'))
-        # A row-form segment begins with its first record's length.
-        assert not recorder.columnar(zstd_file(root, 'seg_00000001.zst',
-                                               b'\x50\x00\x00\x00' + REAL_COLUMNAR_HEAD[4:]))
-        # The bare tag, without the sentinel the writer puts before it, is not the format.
-        assert not recorder.columnar(zstd_file(root, 'seg_00000002.zst', b'SACOL001' + b'rest'))
