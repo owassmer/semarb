@@ -707,6 +707,8 @@ pub struct Law {
     /// second of the window is published (`None` while unpublished seconds remain).
     pub n_observed: u64,
     pub observed_sum: Option<Q>,
+    /// Shared by every strike that inverts this partially observed fixing.
+    partial_sum: std::sync::Arc<std::sync::OnceLock<Q>>,
     pub observed_sum_f64: f64,
     /// The last published value and its instant.
     pub reference_ms: i64,
@@ -803,6 +805,7 @@ impl Law {
                 n_window,
                 n_observed,
                 observed_sum: Some(q_sum),
+                partial_sum: Default::default(),
                 observed_sum_f64: f_sum,
                 reference_ms,
                 reference,
@@ -877,6 +880,7 @@ impl Law {
             n_window,
             n_observed,
             observed_sum: None,
+            partial_sum: Default::default(),
             observed_sum_f64,
             reference_ms,
             reference,
@@ -968,9 +972,12 @@ fn shared_sum_contiguous(start_d: f64, m: u64) -> f64 {
 
 /// The levels of the band the calibration counts at: a grid even in log odds, so its tails are
 /// as fine as its middle.
-fn levels() -> Vec<f64> {
-    // Log odds from -24 to 24 in quarter steps.
-    (-96..=96).map(|k: i32| 1.0 / (1.0 + (-f64::from(k) / 4.0).exp())).collect()
+fn levels() -> &'static [f64] {
+    static GRID: std::sync::LazyLock<Vec<f64>> = std::sync::LazyLock::new(|| {
+        // Log odds from -24 to 24 in quarter steps.
+        (-96..=96).map(|k: i32| 1.0 / (1.0 + (-f64::from(k) / 4.0).exp())).collect()
+    });
+    &GRID
 }
 
 /// `kl(a, b)` of two Bernoulli laws.
@@ -1602,7 +1609,7 @@ impl Head {
     /// Update the governing projection relative to the two published
     /// parents. Market conditioning and deadlines always use this issue.
     pub fn laws_incremental(
-        &mut self,
+        &self,
         lowered: &LoweredJointRelation,
         scoped: &Scoped,
         issued: view::Stamp,
@@ -1626,7 +1633,7 @@ impl Head {
     }
 
     fn forecast(
-        &mut self,
+        &self,
         lowered: &LoweredJointRelation,
         scoped: &Scoped,
         issued: view::Stamp,
@@ -1647,6 +1654,9 @@ impl Head {
         {
             return Err("observation: market and menu disagree on decision cut or clock".into());
         }
+        // The shared graph owns the actual trial history. Keep query-local
+        // stratum ordinals out of the writer so the frozen head can be borrowed.
+        let mut strata = self.strata.clone();
         let plans::Snapshot { active, mut refusals } = self.plans.resolve(lowered, scoped, changes)?;
         let mut fixings = Fixings::new();
         let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
@@ -1657,7 +1667,7 @@ impl Head {
         let drivers = self.public.at(view, &self.units);
         let mut joint = Joint::default();
         let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
-        for ((origin, listing_key), plan) in &active {
+        for ((origin, listing_key), plan) in active.iter() {
             let fixing = &plan.fixing;
             let regions = &plan.regions;
             let auth_err = plan.error;
@@ -1670,7 +1680,7 @@ impl Head {
                 &self.agreement,
                 &self.incompatible,
                 self.risk,
-                &mut self.strata,
+                &mut strata,
                 fixing,
                 at,
             ) {
