@@ -505,6 +505,25 @@ impl<'f> Statement<'f> {
         }
     }
 
+    /// A slot of an attached event that a declared table names by the token's text, whole, where
+    /// the declaration refuses a word it does not name. A null or an empty text fills nothing.
+    pub fn event_mapped_refusing(
+        &mut self,
+        event: &'static str,
+        slot: &'static str,
+        value: Value<'_>,
+        table: &[(&str, &'static str)],
+    ) -> Result<(), DecodeError> {
+        let Some(text) = stated_text(value) else {
+            return Ok(());
+        };
+        let Some((_, named)) = table.iter().find(|(token, _)| *token == &*text) else {
+            return Err(self.refused(format!("states {event} {slot} as {text:?}, a word its declaration does not map")));
+        };
+        self.attach(event, slot, AttachedValue::Named(named), Some(value.span()));
+        Ok(())
+    }
+
     /// A slot of an attached event the declaration states.
     pub fn event_constant(&mut self, event: &'static str, slot: &'static str, value: &'static str) {
         self.attach(event, slot, AttachedValue::Named(value), None);
@@ -1032,6 +1051,26 @@ impl<'f> Statement<'f> {
         }
     }
 
+    /// A top of book's best level on one side: stated where the record states both its price and
+    /// its size and the size is positive. A side quoted with nothing resting, or without its price
+    /// or its size, has no best level.
+    fn top_levels(&mut self, price: &str, size: &str) -> Vec<(Q, Q)> {
+        let prices = self.take_all(price);
+        let sizes = self.take_all(size);
+        let mut levels = Vec::new();
+        for (at, price) in prices {
+            let Some((_, size)) = sizes.iter().find(|(size_at, _)| *size_at == at) else {
+                continue;
+            };
+            if let (SlotValue::Decimal(price), SlotValue::Decimal(size)) = (price, size) {
+                if size.is_positive() {
+                    levels.push((price, size.clone()));
+                }
+            }
+        }
+        levels
+    }
+
     /// The levels a record states on one side, each a price and a size read in one element.
     fn side_levels(&mut self, price: &str, size: &str) -> Result<Vec<(Q, Q)>, DecodeError> {
         let prices = self.take_all(price);
@@ -1152,6 +1191,14 @@ impl<'f> Statement<'f> {
         match cents(value) {
             Some(q) => self.push(name, ParamValue::Scalar { value: q }, value),
             None => self.unlisted(name, value),
+        }
+    }
+
+    /// A flag the venue states by naming it in a member of its own: true where the token is
+    /// `word`, and nothing stated of it where the token names anything else.
+    pub fn flag_when(&mut self, name: &str, word: &str, value: Value<'_>) {
+        if value.text().is_some_and(|text| text == word) {
+            self.push(name, ParamValue::Flag { value: true }, value);
         }
     }
 
@@ -1715,8 +1762,12 @@ impl<'f> Statement<'f> {
                     .map_err(|_| self.refused(format!("numbers its frame {written:?}, not a whole number")))?,
             ),
         };
-        let bids = self.side_levels("bid_price", "bid_size")?;
-        let asks = self.side_levels("ask_price", "ask_size")?;
+        let top = matches!(extent, BookExtent::Top);
+        let (bids, asks) = if top {
+            (self.top_levels("bid_price", "bid_size"), self.top_levels("ask_price", "ask_size"))
+        } else {
+            (self.side_levels("bid_price", "bid_size")?, self.side_levels("ask_price", "ask_size")?)
+        };
         let sides = self.take_all("side");
         let prices = self.take_all("price");
         let sizes = self.take_all("size");
@@ -1736,6 +1787,15 @@ impl<'f> Statement<'f> {
                 other => return Err(self.refused(format!("names a level's side {other:?}, neither bid nor ask"))),
             };
             sided.push((side, price, size));
+        }
+        // A top of book that quotes neither side states nothing: it is no statement that the book
+        // is empty, which only a full book states.
+        if top && bids.is_empty() && asks.is_empty() && sided.is_empty() {
+            return match book.as_str() {
+                "snapshot" => Ok(()),
+                "update" => Err(self.refused("states changes to a top of book, which has no levels to change".into())),
+                other => Err(self.refused(format!("states a book {other:?}, neither snapshot nor update"))),
+            };
         }
         let origin = self.frame.origin.to_owned();
         let stream_id = self.frame.stream_id;
@@ -1823,11 +1883,12 @@ impl<'f> Statement<'f> {
         self.market_members()?;
         let cited = self.cited();
         let listing = self.take_listing()?;
+        // "unknown" is the venue stating that it does not know which side took.
         let side = match self.take_name("side")?.as_deref() {
-            None => None,
+            None | Some("unknown") => None,
             Some("buy") => Some(Side::Buy),
             Some("sell") => Some(Side::Sell),
-            Some(other) => return Err(self.refused(format!("names a taker side {other:?}, neither buy nor sell"))),
+            Some(other) => return Err(self.refused(format!("names a taker side {other:?}, neither buy, sell nor unknown"))),
         };
         let price = self.take_decimal("price")?.ok_or_else(|| self.refused("states no price".into()))?;
         let qty = self.take_decimal("quantity")?.ok_or_else(|| self.refused("states no quantity".into()))?;

@@ -117,32 +117,6 @@ fn sealed_receipts_preserve_global_order_socket_identity_and_retirement() {
 }
 
 #[test]
-fn roster_is_a_dirty_superset_not_authority() {
-    let mut lane = BookLane::new(41);
-    let req =
-        br#"{"type":"subscribe","channel":"level2","product_ids":["BIP-20DEC30-CDE","BTC-USDC"]}"#;
-    lane.prepare(frame(0, 41, Direction::Out, req.to_vec()))
-        .unwrap();
-    assert!(matches!(lane.footprint(), Footprint::Barrier));
-    let ack=br#"{"channel":"subscriptions","events":[{"subscriptions":{"level2":["BIP-20DEC30-CDE"],"heartbeats":["heartbeats"]}}]}"#;
-    let sealed = lane
-        .prepare(frame(1, 41, Direction::In, ack.to_vec()))
-        .unwrap();
-    assert!(matches!(sealed.footprint(), Footprint::Barrier));
-    assert!(matches!(lane.footprint(),Footprint::Books(r) if r.len()==2));
-    let book = lane
-        .prepare(frame(2, 41, Direction::In, snapshot()))
-        .unwrap();
-    assert!(matches!(book.footprint(),Footprint::Books(r) if r.len()==1));
-    let change=br#"{"channel":"l2_data","sequence_num":3,"events":[{"product_id":"BIP-20DEC30-CDE","type":"update","updates":[{"side":"bid","price_level":"2","new_quantity":"1"}]},{"product_id":"FOREIGN","type":"update","updates":[{"side":"bid","price_level":"1","new_quantity":"1"}]}]}"#;
-    let unexpected = lane
-        .prepare(frame(3, 41, Direction::In, change.to_vec()))
-        .unwrap();
-    assert!(matches!(unexpected.footprint(), Footprint::Barrier));
-    assert!(matches!(lane.footprint(), Footprint::Barrier));
-}
-
-#[test]
 fn scalar_fidelity_and_duplicate_fields() {
     for wire in [
         "0",
@@ -279,7 +253,7 @@ fn recorded_lane_equals_cold_at_each_receipt() {
             let a = Instant::now();
             let ready = lane.prepare(e.clone()).unwrap();
             let b = Instant::now();
-            if matches!(ready.footprint(), Footprint::Books(_)) {
+            if matches!(ready.effects(), Footprint::Books(_)) {
                 known += 1;
             }
             let out = hot.take_prepared(ready).unwrap();

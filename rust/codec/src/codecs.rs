@@ -933,7 +933,7 @@ impl Codecs {
             }
             Reader::KalshiMargin(r) => kalshi::read_margin(r, channel, account, stream_id, payload),
             Reader::PolymarketUs(r) => pmus::read(r, channel, account, stream_id, payload),
-            Reader::Coinbase(r) => coinbase::read(r, channel, account, stream_id, payload),
+            Reader::Coinbase(r) => coinbase::read(r, channel, account, payload),
             Reader::Ibkr(r) => ibkr::read(r, channel, account, payload),
             Reader::IbkrPublic(r) => ibkr_public::read(r, parameter, channel, account, payload),
             Reader::DeribitQuotes => global_discovery::decode_deribit(channel, payload),

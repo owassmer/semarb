@@ -116,6 +116,11 @@ impl BookStatement {
         DecodeError::new(&self.origin, &self.channel, format!("a {} {} record {why}", self.venue, self.record))
     }
 
+    /// The refusal of a whole frame its declaration says is no frame of its message.
+    pub fn frame_refused(&self, why: &str) -> DecodeError {
+        DecodeError::new(&self.origin, &self.channel, why)
+    }
+
     fn word(&self, word: Word) -> &str {
         match word {
             Word::Static(text) => text,
@@ -293,6 +298,18 @@ impl BookStatement {
                 Err(_) => return Err(self.refused(format!("numbers its frame {:?}, not a whole number", self.word(written)))),
             },
         };
+        // A top of book is no socket's full book: nothing here holds it, and its levels, which the
+        // full reading states only where a side is quoted whole, are not read further.
+        if top {
+            return match self.word(book) {
+                "snapshot" => {
+                    out.push(registry, self.word(listing), sequence, Stated::Top);
+                    Ok(())
+                }
+                "update" => Err(self.refused("states changes to a top of book, which has no levels to change".into())),
+                other => Err(self.refused(format!("states a book {other:?}, neither snapshot nor update"))),
+            };
+        }
         for levels in [&mut self.bid_price, &mut self.bid_size, &mut self.ask_price, &mut self.ask_size, &mut self.price, &mut self.size] {
             levels.sort_by_key(|(rank, _)| *rank);
         }
@@ -330,10 +347,6 @@ impl BookStatement {
             .chain(sided.iter().copied());
         let code = self.word(listing);
         let outcome = match self.word(book) {
-            "snapshot" if top => {
-                out.push(registry, code, sequence, Stated::Top);
-                Ok(())
-            }
             "snapshot" => {
                 let bids = out.pairs.len();
                 out.pairs.extend(levels.clone().filter(|(side, _, _)| *side == Side::Buy).map(|(_, price, size)| (price, size)));
@@ -343,7 +356,6 @@ impl BookStatement {
                 out.push(registry, code, sequence, Stated::Snapshot { bids: bids..asks, asks: asks..end });
                 Ok(())
             }
-            "update" if top => Err("states changes to a top of book, which has no levels to change".to_owned()),
             "update" => {
                 out.update(registry, code, sequence, levels);
                 Ok(())

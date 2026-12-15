@@ -103,6 +103,10 @@ enum Encoding {
     Agreement(String),
     Quantity(String),
     Source(String),
+    /// A flag that holds where the token is this word: the venue states the parameter by naming
+    /// it in a member of its own (a product's status "limit_only"), and a token naming anything
+    /// else states nothing of it.
+    FlagWhen(String),
 }
 
 fn encoding(stated: &Value) -> Result<Encoding, String> {
@@ -132,6 +136,7 @@ fn encoding(stated: &Value) -> Result<Encoding, String> {
         Some(("quantity", registry)) => Ok(Encoding::Quantity(registry.to_owned())),
         Some(("source", registry)) => Ok(Encoding::Source(registry.to_owned())),
         Some(("denomination", code)) => Ok(Encoding::Denomination(code.to_owned())),
+        Some(("flag_when", word)) => Ok(Encoding::FlagWhen(word.to_owned())),
         Some(_) | None => Err(format!("unknown encoding {stated}")),
     }
 }
@@ -227,6 +232,10 @@ enum Attached {
     Map(Vec<(String, String)>),
     /// A value as the venue writes it, with the decimal it writes where it writes one.
     Stated,
+    /// The token's text names one of the slot's values by a declared table, and a token the
+    /// table does not name is refused: the declaration says what each of the venue's words
+    /// means, and a word it has not seen means nothing yet.
+    MapRefusing(Vec<(String, String)>),
 }
 
 /// The kind of value a slot of an attached event holds.
@@ -322,7 +331,8 @@ impl SlotType {
                 | Encoding::Text(_)
                 | Encoding::Agreement(_)
                 | Encoding::Quantity(_)
-                | Encoding::Source(_),
+                | Encoding::Source(_)
+                | Encoding::FlagWhen(_),
             ) => false,
         }
     }
@@ -509,9 +519,16 @@ enum Declares {
     /// the venue's whole statement of its scope, so that a quantity it stops stating is
     /// withdrawn.
     AccountTerms { whole: bool },
-    /// A typed event of [`EVENTS`], with the slots stated as constants (by their code) and the
-    /// slots stated as the sum of several fields (by how many).
-    Event { kind: String, constants: Vec<(String, String, SlotType)>, sums: Vec<(String, usize)> },
+    /// A typed event of [`EVENTS`], with the slots stated as constants (by their code), the
+    /// slots stated as the sum of several fields (by how many), and the slots the place holding
+    /// the record states ("held": a frame's sequence, stated once for every record it holds),
+    /// each with its kind of value.
+    Event {
+        kind: String,
+        constants: Vec<(String, String, SlotType)>,
+        sums: Vec<(String, usize)>,
+        held: Vec<(String, SlotType)>,
+    },
 }
 
 #[derive(Debug)]
@@ -681,11 +698,19 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         ((Some(kind), None, None, Some(Value::Object(slots))), Some((_, table))) => {
             let mut constants = Vec::new();
             let mut sums = Vec::new();
+            let mut held = Vec::new();
             for (slot, slot_type) in *table {
                 let within = |why: &str| format!("slot {slot:?}: {why}");
                 match slots.get(*slot) {
-                    None => return Err(within("not stated: from a field, a constant, or \"none\"")),
+                    None => {
+                        return Err(within(
+                            "not stated: from a field, a constant, \"held\" by the place holding the record, or \"none\"",
+                        ))
+                    }
                     Some(Value::String(none)) if none == "none" => {}
+                    Some(Value::String(stated)) if stated == "held" => {
+                        held.push(((*slot).to_owned(), *slot_type));
+                    }
                     Some(Value::Object(declared)) => {
                         for key in declared.keys() {
                             if !matches!(
@@ -852,7 +877,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
             if let Some(unknown) = slots.keys().find(|slot| !table.iter().any(|(name, _)| name == slot)) {
                 return Err(format!("a {kind} has no slot {unknown:?}"));
             }
-            Declares::Event { kind: kind.to_owned(), constants, sums }
+            Declares::Event { kind: kind.to_owned(), constants, sums, held }
         }
         (_, Some(_)) => {
             return Err("a typed event states its slots, and no constituting_source or whole".into())
@@ -926,10 +951,17 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                 }
                 let stated = stated.as_object().ok_or(within("not a slot statement"))?;
                 for key in stated.keys() {
-                    if !matches!(key.as_str(), "at" | "as" | "map" | "value") {
+                    if !matches!(key.as_str(), "at" | "as" | "map" | "value" | "unmapped") {
                         return Err(within(&format!("unknown member {key:?}")));
                     }
                 }
+                // What a token the table does not name states: nothing (the default), or the
+                // record is refused ("refused").
+                let refusing = match stated.get("unmapped") {
+                    None => false,
+                    Some(Value::String(word)) if word == "refused" && stated.get("map").is_some() => true,
+                    Some(_) => return Err(within("only a mapped slot states \"unmapped\": \"refused\"")),
+                };
                 let at = match stated.get("at") {
                     Some(at) => Some(path(at.as_str().ok_or(within("a path is text"))?)?),
                     None => None,
@@ -951,7 +983,11 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                             }
                             pairs.push((token.clone(), value.to_owned()));
                         }
-                        Attached::Map(pairs)
+                        if refusing {
+                            Attached::MapRefusing(pairs)
+                        } else {
+                            Attached::Map(pairs)
+                        }
                     }
                     (AttachedType::Stated, Some(_), Some(Value::String(stated)), None, None) if stated == "stated" => {
                         Attached::Stated
@@ -1104,6 +1140,7 @@ fn read_field(out: &mut String, pad: &str, field: &Field, name: &str, var: &str)
         }
         Encoding::Quantity(registry) => format!("st.quantity({name}, {}, {var});", lit(registry)),
         Encoding::Source(registry) => format!("st.source({name}, {}, {var});", lit(registry)),
+        Encoding::FlagWhen(word) => format!("st.flag_when({name}, {}, {var});", lit(word)),
     };
     match &field.absent {
         None => {
@@ -1158,7 +1195,8 @@ fn read_shape(
                 | Encoding::Text(_)
                 | Encoding::Agreement(_)
                 | Encoding::Quantity(_)
-                | Encoding::Source(_),
+                | Encoding::Source(_)
+                | Encoding::FlagWhen(_),
                 false,
             ) => "addend_decimal",
             (
@@ -1175,7 +1213,8 @@ fn read_shape(
                 | Encoding::Text(_)
                 | Encoding::Agreement(_)
                 | Encoding::Quantity(_)
-                | Encoding::Source(_),
+                | Encoding::Source(_)
+                | Encoding::FlagWhen(_),
                 true,
             ) => "subtrahend_decimal",
         };
@@ -1209,6 +1248,14 @@ fn read_shape(
                     .join(", ");
                 format!("st.event_mapped({event}, {slot}, {var}, &[{table}]);")
             }
+            Attached::MapRefusing(pairs) => {
+                let table = pairs
+                    .iter()
+                    .map(|(token, value)| format!("({}, {})", lit(token), lit(value)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("st.event_mapped_refusing({event}, {slot}, {var}, &[{table}])?;")
+            }
             // record() admits only the encodings an attached slot's kind reads; were another
             // to reach here, the build stops.
             Attached::Read(
@@ -1221,7 +1268,8 @@ fn read_shape(
                 | Encoding::Text(_)
                 | Encoding::Agreement(_)
                 | Encoding::Quantity(_)
-                | Encoding::Source(_),
+                | Encoding::Source(_)
+                | Encoding::FlagWhen(_),
             ) => "compile_error!(\"an attached slot is not read from this encoding\");".to_owned(),
         };
         let _ = writeln!(out, "{pad}{line}");
@@ -1242,16 +1290,6 @@ fn read_shape(
         (true, None) => "compile_error!(\"a level slot is read outside an array\")".to_owned(),
         (false, _) => rank.to_string(),
     };
-    if let Some((slot, Encoding::Agreement(registry), rank)) = &shape.slot {
-        let _ = writeln!(
-            out,
-            "{pad}st.slot_agreement({}, {}, {}, {var})?;",
-            lit(slot),
-            lit(registry),
-            ranked(rank)
-        );
-        return;
-    }
     if let (Some((slot, Encoding::Name, rank)), false) = (&shape.slot, shape.mapped.is_empty()) {
         let table = shape
             .mapped
@@ -1268,29 +1306,7 @@ fn read_shape(
         return;
     }
     if let Some((slot, encoding, rank)) = &shape.slot {
-        let read = match encoding {
-            Encoding::Decimal => "slot_decimal",
-            Encoding::Cents => "slot_cents",
-            Encoding::Rfc3339 => "slot_rfc3339",
-            Encoding::UnixSeconds => "slot_unix_seconds",
-            Encoding::UnixMillis => "slot_unix_millis",
-            Encoding::Asset => "slot_asset",
-            Encoding::Name => "slot_name",
-            // record() admits only the encodings a slot's kind reads; were another to reach
-            // here, the build stops.
-            Encoding::Flag
-            | Encoding::Iso8601
-            | Encoding::Tree
-            | Encoding::Denomination(_)
-            | Encoding::Text(_)
-            | Encoding::Agreement(_)
-            | Encoding::Quantity(_)
-            | Encoding::Source(_) => {
-                let _ = writeln!(out, "{pad}compile_error!(\"a slot is not read from this encoding\");");
-                return;
-            }
-        };
-        let _ = writeln!(out, "{pad}st.{read}({}, {}, {var})?;", lit(slot), ranked(rank));
+        let _ = writeln!(out, "{pad}{}", slot_read(slot, encoding, &ranked(rank), var));
         return;
     }
     if !shape.positions.is_empty() {
@@ -1395,6 +1411,34 @@ fn read_shape(
         }
     }
     let _ = writeln!(out, "{pad}}}");
+}
+
+/// The read of one slot of the event a record declares, from `var`, at `rank`: the call that
+/// fills it as its encoding gives the value.
+fn slot_read(slot: &str, encoding: &Encoding, rank: &str, var: &str) -> String {
+    let read = match encoding {
+        Encoding::Agreement(registry) => {
+            return format!("st.slot_agreement({}, {}, {rank}, {var})?;", lit(slot), lit(registry));
+        }
+        Encoding::Decimal => "slot_decimal",
+        Encoding::Cents => "slot_cents",
+        Encoding::Rfc3339 => "slot_rfc3339",
+        Encoding::UnixSeconds => "slot_unix_seconds",
+        Encoding::UnixMillis => "slot_unix_millis",
+        Encoding::Asset => "slot_asset",
+        Encoding::Name => "slot_name",
+        // record() and place() admit only the encodings a slot's kind reads; were another to
+        // reach here, the build stops.
+        Encoding::Flag
+        | Encoding::Iso8601
+        | Encoding::Tree
+        | Encoding::Denomination(_)
+        | Encoding::Text(_)
+        | Encoding::Quantity(_)
+        | Encoding::Source(_)
+        | Encoding::FlagWhen(_) => return "compile_error!(\"a slot is not read from this encoding\");".to_owned(),
+    };
+    format!("st.{read}({}, {rank}, {var})?;", lit(slot))
 }
 
 fn write_record(out: &mut String, record: &Record) {
@@ -1584,6 +1628,7 @@ fn write_book_place(
     let pad = "    ".repeat(level);
     if declares_book(record) {
         let _ = writeln!(out, "{pad}books_{}(st, {var})?;", record.function);
+        write_fills(out, &pad, stated, from);
         let _ = writeln!(out, "{pad}if st.holds() {{");
         let _ = writeln!(out, "{pad}    st.finish(out)?;");
         let _ = writeln!(out, "{pad}}}");
@@ -1634,6 +1679,10 @@ struct Place {
     each: Vec<Step>,
     record: String,
     inherits: Vec<(String, Field)>,
+    /// The slots of the record's event this place states for every record it holds, each from
+    /// a member of what holds them (the frame, for a message's own place): the member, the slot
+    /// and how its token encodes the value.
+    fills: Vec<(String, String, Encoding)>,
     /// The member of the holding record that this record's subject is named within, where the
     /// venue names it only among that holder's records.
     within: Option<String>,
@@ -1662,11 +1711,28 @@ fn place(stated: &Value, nested: bool) -> Result<Place, String> {
         .ok_or("a place names no record")?
         .to_owned();
     let mut inherits = Vec::new();
+    let mut fills = Vec::new();
     if let Some(stated) = map.get("inherits") {
-        if !nested {
-            return Err("only a record held in another inherits from it".into());
-        }
         for stated in stated.as_array().ok_or("inherits is not a list")? {
+            // A slot the record declares held, stated once by what holds the records (a frame's
+            // sequence for each book the frame states).
+            if let Some(slot) = stated.get("fills") {
+                let fill = stated.as_object().ok_or("an inherited slot is an object")?;
+                if let Some(key) = fill.keys().find(|key| !matches!(key.as_str(), "at" | "fills" | "as")) {
+                    return Err(format!("an inherited slot states an unknown member {key:?}"));
+                }
+                let slot = slot.as_str().filter(|slot| !slot.is_empty()).ok_or("fills names a slot")?;
+                let at = path(fill.get("at").and_then(Value::as_str).ok_or("an inherited slot states no path")?)?;
+                let [Step::Member(member)] = at.as_slice() else {
+                    return Err("an inherited slot is one named member of what holds the record".into());
+                };
+                let encoding = encoding(fill.get("as").ok_or("an inherited slot states no encoding")?)?;
+                fills.push((member.clone(), slot.to_owned(), encoding));
+                continue;
+            }
+            if !nested {
+                return Err("only a record held in another inherits a field from it".into());
+            }
             let (at, field) = field(stated)?;
             let ([Step::Member(member)], Some(_)) = (at.as_slice(), &field.states) else {
                 return Err("an inherited field is one named member of the holding record".into());
@@ -1702,7 +1768,40 @@ fn place(stated: &Value, nested: bool) -> Result<Place, String> {
             on.push(token.as_str().ok_or("a dispatch token is text")?.to_owned());
         }
     }
-    Ok(Place { each, record, inherits, within, holds, on })
+    Ok(Place { each, record, inherits, fills, within, holds, on })
+}
+
+/// The slots a place states for each record it holds are exactly the slots the record declares
+/// held, each read as that slot's kind of value.
+fn check_fills(record: &Record, stated: &Place) -> Result<(), String> {
+    let held: &[(String, SlotType)] = match &record.declares {
+        Declares::Event { held, .. } => held,
+        Declares::Listing { .. } | Declares::Agreement | Declares::AccountTerms { .. } => &[],
+    };
+    for (slot, slot_type) in held {
+        let Some((_, _, encoding)) = stated.fills.iter().find(|(_, filled, _)| filled == slot) else {
+            return Err(format!("record {:?} declares {slot:?} held, and a place holding it states none", stated.record));
+        };
+        if !slot_type.reads(encoding) {
+            return Err(format!("a place states {slot:?} of {:?} in an encoding that does not give its kind of value", stated.record));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for (_, slot, _) in &stated.fills {
+        if !held.iter().any(|(declared, _)| declared == slot) || !seen.insert(slot.as_str()) {
+            return Err(format!("a place states {slot:?} of {:?}, which the record does not declare held, or states it twice", stated.record));
+        }
+    }
+    Ok(())
+}
+
+/// The reads of the slots a place states for a record it holds, from `from`, what holds it.
+fn write_fills(out: &mut String, pad: &str, stated: &Place, from: &str) {
+    for (member, slot, encoding) in &stated.fills {
+        let _ = writeln!(out, "{pad}if let Some(held) = {from}.member({}) {{", lit(member));
+        let _ = writeln!(out, "{pad}    {}", slot_read(slot, encoding, "0", "held"));
+        let _ = writeln!(out, "{pad}}}");
+    }
 }
 
 /// The walk from `from` to each record of one place, and the read of each.
@@ -1718,6 +1817,7 @@ fn write_place(
     let record = records
         .get(&stated.record)
         .ok_or(format!("no record {:?} is declared", stated.record))?;
+    check_fills(record, stated)?;
     let pad = "    ".repeat(depth);
     *counter += 1;
     let label = format!("'p{counter}");
@@ -1785,8 +1885,13 @@ fn write_place(
         let _ = writeln!(out, "{}found = true;", "    ".repeat(level));
     }
     let pad = "    ".repeat(level);
-    let binding = if stated.inherits.is_empty() && stated.within.is_none() { "st" } else { "mut st" };
+    let binding = if stated.inherits.is_empty() && stated.within.is_none() && stated.fills.is_empty() {
+        "st"
+    } else {
+        "mut st"
+    };
     let _ = writeln!(out, "{pad}let {binding} = {}(frame, {var})?;", record.function);
+    write_fills(out, &pad, stated, from);
     if let Some(member) = &stated.within {
         if record.subject.is_none() {
             return Err(format!("record {:?} names no subject to be within another", stated.record));
@@ -1892,7 +1997,8 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                             return Err(within(format!("dispatch states an unknown member {key:?}")));
                         }
                     }
-                    let at = path(stated.get("at").and_then(Value::as_str).ok_or(within("dispatch states no path".into()))?)
+                    let written = stated.get("at").and_then(Value::as_str).ok_or(within("dispatch states no path".into()))?;
+                    let at = path(written)
                         .map_err(within)?;
                     let mut members = Vec::new();
                     for step in &at {
@@ -1912,10 +2018,20 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                         .get("token")
                         .and_then(Value::as_u64)
                         .ok_or(within("dispatch names the token by its position".into()))?;
-                    if stated.get("absent").and_then(Value::as_str) != Some("states nothing") {
-                        return Err(within("dispatch says what a frame without the text states: \"states nothing\"".into()));
-                    }
-                    Some((members.join(", "), cut.to_owned(), token))
+                    // What a frame that states no such text is: one of the session's own, which
+                    // states nothing, or no frame of the message at all (a venue's error, which
+                    // names no channel), which is refused.
+                    let refused = match stated.get("absent").and_then(Value::as_str) {
+                        Some("states nothing") => false,
+                        Some("refused") => true,
+                        Some(_) | None => {
+                            return Err(within(
+                                "dispatch says what a frame without the text is: \"states nothing\" or \"refused\"".into(),
+                            ))
+                        }
+                    };
+                    let absent = format!("a {name} frame states no {written}");
+                    Some((members.join(", "), cut.to_owned(), token, refused.then_some(absent)))
                 }
             };
             provenance(map.get("provenance")).map_err(within)?;
@@ -2018,13 +2134,20 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                 let _ = writeln!(out, "        return Ok(());");
                 let _ = writeln!(out, "    }}");
             }
-            if let Some((members, cut, token)) = &dispatch {
+            if let Some((members, cut, token, refused)) = &dispatch {
                 let _ = writeln!(
                     out,
                     "    let Some(dispatch) = dispatch_token(root, &[{members}], {}, {token}) else {{",
                     format!("{cut:?}").replace('"', "'")
                 );
-                let _ = writeln!(out, "        return Ok(());");
+                match refused {
+                    Some(why) => {
+                        let _ = writeln!(out, "        return Err(DecodeError::new(frame.origin, frame.channel, {}));", lit(why));
+                    }
+                    None => {
+                        let _ = writeln!(out, "        return Ok(());");
+                    }
+                }
                 let _ = writeln!(out, "    }};");
             }
             out.push_str(&body);
@@ -2071,13 +2194,20 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                     let _ = writeln!(out, "        return Ok(());");
                     let _ = writeln!(out, "    }}");
                 }
-                if let Some((members, cut, token)) = &dispatch {
+                if let Some((members, cut, token, refused)) = &dispatch {
                     let _ = writeln!(
                         out,
                         "    let Some(dispatch) = super::dispatch_piece(root, &[{members}], {}, {token}) else {{",
                         format!("{cut:?}").replace('"', "'")
                     );
-                    let _ = writeln!(out, "        return Ok(());");
+                    match refused {
+                        Some(why) => {
+                            let _ = writeln!(out, "        return Err(st.frame_refused({}));", lit(why));
+                        }
+                        None => {
+                            let _ = writeln!(out, "        return Ok(());");
+                        }
+                    }
                     let _ = writeln!(out, "    }};");
                 }
                 out.push_str(&book_body);

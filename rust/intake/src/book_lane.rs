@@ -1,11 +1,19 @@
 //! One ordered preparation lane per public market socket. Preparation owns
 //! no View and never advances a cut. The scheduler drops lanes on disconnect
-//! or session reset. Only Fold publishes, in physical receipt order.
-pub use codec::coinbase::Footprint;
-use codec::{coinbase, DecodeError};
+//! or session reset. Only Fold publishes, in physical receipt order. Each
+//! socket is read by its declared message, as the fold reads it.
+use codec::DecodeError;
 use std::sync::Arc;
 use tape::record::{Direction, Envelope, Record};
-use view::{scoped_key, Event, PreparedBooks};
+use view::{scoped_key, Event, Key, PreparedBooks};
+
+/// What a prepared frame can change: the named books alone, or anything
+/// (a barrier). It bounds what to invalidate; it proves nothing the venue did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Footprint {
+    Barrier,
+    Books(Arc<[Key]>),
+}
 
 // This is a statement about effects, NOT subscription eligibility. Even
 // before the ACK a completely decoded frame may affect only named books.
@@ -27,14 +35,12 @@ fn effects(events: &[Event]) -> Footprint {
 pub struct BookLane {
     stream: u64,
     previous: Option<u64>,
-    codec: coinbase::BookLane,
 }
 
 /// A sealed receipt. The caller cannot swap a payload, a cut or prepared
 /// levels independently, even between two otherwise identical sockets.
 pub struct Prepared {
     env: Arc<Envelope>,
-    footprint: Footprint,
     effects: Footprint,
     decoded: Option<Result<PreparedBooks, DecodeError>>,
 }
@@ -45,9 +51,6 @@ impl Prepared {
     pub fn envelope(&self) -> &Envelope {
         &self.env
     }
-    pub fn footprint(&self) -> &Footprint {
-        &self.footprint
-    }
     pub(crate) fn into_parts(self) -> (Arc<Envelope>, Option<Result<PreparedBooks, DecodeError>>) {
         (self.env, self.decoded)
     }
@@ -57,7 +60,6 @@ impl BookLane {
         Self {
             stream: stream_id,
             previous: None,
-            codec: coinbase::BookLane::new(stream_id),
         }
     }
     pub fn classify(env: &Envelope) -> Option<u64> {
@@ -72,7 +74,7 @@ impl BookLane {
         else {
             return None;
         };
-        (coinbase::BookLane::accepts(origin, channel, account, *kind)
+        (codec::coinbase::public_market(origin, channel, account, *kind)
             || codec::pmus::public_market(origin, channel, account, *kind))
         .then_some(*stream_id)
     }
@@ -94,9 +96,6 @@ impl BookLane {
             Ok((o, s)) if o == "coinbase" || o == "polymarket-us" => Some(s),
             Ok(_) | Err(_) => None,
         }
-    }
-    pub fn footprint(&self) -> Footprint {
-        self.codec.footprint()
     }
     pub fn prepare(&mut self, env: Arc<Envelope>) -> Result<Prepared, String> {
         self.prepare_observed(env, |_| ())
@@ -126,22 +125,12 @@ impl BookLane {
         else {
             return Err("not a public socket".into());
         };
-        let pmus = codec::pmus::public_market(origin, channel, account, *kind);
-        let (footprint, events) = match direction {
-            Direction::Out => {
-                if !pmus {
-                    self.codec.outbound(payload);
-                }
-                (Footprint::Barrier, None)
+        let events = match direction {
+            Direction::Out => None,
+            Direction::In if codec::pmus::public_market(origin, channel, account, *kind) => {
+                Some(codec::pmus::read_markets(channel, account, self.stream, payload))
             }
-            Direction::In if pmus => (
-                Footprint::Barrier,
-                Some(codec::pmus::read_markets(channel, account, self.stream, payload)),
-            ),
-            Direction::In => {
-                let (keys, out) = self.codec.inbound(channel, payload);
-                (keys, Some(out))
-            }
+            Direction::In => Some(codec::coinbase::read_market(channel, account, self.stream, payload)),
         };
         let effects = match &events {
             Some(Ok(events)) => effects(events),
@@ -152,7 +141,6 @@ impl BookLane {
         self.previous = Some(env.seq.0);
         Ok(Prepared {
             env,
-            footprint,
             effects,
             decoded,
         })

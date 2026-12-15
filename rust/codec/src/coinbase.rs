@@ -5,8 +5,8 @@
 //! - Advanced Trade `fills` with `size_in_quote == true` post `-commission` once per fill in the
 //!   product's quote asset (`keeperQuoteFeeOnce`) and convert quote `size` to base `size / price`.
 //! - `accounts` attest `total_cash = available + hold`, `available`, and `hold` across all assets.
-//! - `ws/advanced` `l2_data` emits atomic `Event::BookUpdates` batches with `LevelOp::SetLevel`
-//!   (`0` removes level); `ticker` updates orthogonal `BookExtent::Top` quotes without touching L2.
+//! - The public market socket (`ws/advanced`, `ws/market`) is read by its declaration,
+//!   `coinbase.market_ws` in `rows/sources/coinbase.json` ([`read_market`]).
 
 use exact::name::{Agreement, Quantity, Scoped, Source};
 use exact::num::{Sign, Q};
@@ -16,10 +16,6 @@ use view::{Event, OrderIntent};
 
 use crate::num::{asset, parse_q_value, parse_rfc3339, usd_asset};
 use crate::DecodeError;
-
-mod lane;
-mod market;
-pub use lane::{BookLane, Footprint};
 
 const ORIGIN: &str = "coinbase";
 
@@ -57,8 +53,6 @@ fn quote_currency_of(channel: &str, product_id: &str) -> Result<String, DecodeEr
 /// [`crate::Codecs`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reader {
-    /// Public market-data WebSocket envelopes (level2, ticker, market trades).
-    MarketWs,
     Products,
     Fills,
     Orders,
@@ -77,7 +71,6 @@ pub enum Reader {
 impl Reader {
     pub fn named(name: &str) -> Option<Self> {
         Some(match name {
-            "market_ws" => Self::MarketWs,
             "products" => Self::Products,
             "fills" => Self::Fills,
             "orders" => Self::Orders,
@@ -95,7 +88,6 @@ impl Reader {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::MarketWs => "market_ws",
             Self::Products => "products",
             Self::Fills => "fills",
             Self::Orders => "orders",
@@ -112,20 +104,10 @@ impl Reader {
 }
 
 /// Decode one Coinbase payload as the message its declaration names.
-pub(crate) fn read(
-    reader: Reader,
-    channel: &str,
-    account: &str,
-    stream_id: u64,
-    payload: &[u8],
-) -> Result<Vec<Event>, DecodeError> {
-    if reader == Reader::MarketWs {
-        return market::decode(channel, stream_id, payload);
-    }
+pub(crate) fn read(reader: Reader, channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
     match reader {
-        Reader::MarketWs => market::decode(channel, stream_id, payload),
         Reader::Products => decode_products(channel, &val),
         Reader::Fills => decode_fills(channel, account, &val),
         Reader::Orders => decode_orders(channel, account, &val),
@@ -138,6 +120,18 @@ pub(crate) fn read(
         Reader::CfmSweeps => decode_cfm_sweeps(channel, account, &val),
         Reader::WsUser => decode_ws_user(channel, account, &val),
     }
+}
+
+/// Whether a frame is one of Coinbase's public market sockets: an unsigned connection's received
+/// text on `ws/advanced` or `ws/market`.
+pub fn public_market(origin: &str, channel: &str, account: &str, kind: u16) -> bool {
+    origin == ORIGIN && matches!(channel, "ws/market" | "ws/advanced") && account.is_empty() && kind == 1
+}
+
+/// Read one frame of Coinbase's public market socket by its declaration, `coinbase.market_ws`.
+pub fn read_market(channel: &str, account: &str, stream_id: u64, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+    let frame = crate::message::Frame { origin: ORIGIN, channel, account, stream_id };
+    crate::message::read(crate::message::Message::CoinbaseMarketWs, frame, payload).map(|stated| stated.events)
 }
 
 fn is_cde_product(product_id: &str) -> bool {
@@ -299,34 +293,25 @@ fn push_product(channel: &str, events: &mut Vec<Event>, p: &Value) -> Result<(),
         .get("product_id")
         .and_then(Value::as_str)
         .ok_or_else(|| DecodeError::new(ORIGIN, channel, "product missing product_id"))?;
-    declare_product(channel, events, p, pid, None)
+    declare_product(channel, events, p, pid)
 }
 
-fn declare_product(
-    channel: &str,
-    events: &mut Vec<Event>,
-    p: &Value,
-    pid: &str,
-    ws_status: Option<&str>,
-) -> Result<(), DecodeError> {
+fn declare_product(channel: &str, events: &mut Vec<Event>, p: &Value, pid: &str) -> Result<(), DecodeError> {
     let mut params = Vec::new();
+    // A term like every other parameter of the listing, as the status socket's declaration
+    // states it: a term's scope names it by its code.
     if let Some(ptype) = p.get("product_type").and_then(Value::as_str) {
         params.push(Param {
-            quantity: Quantity::of(Scoped::of(b"quantity", b"product_type")),
+            quantity: Quantity::of(Scoped::of(b"term", b"product_type")),
             value: ParamValue::Quantity {
                 quantity: Quantity::of(Scoped::of(b"coinbase product_type", ptype.as_bytes())),
             },
         });
     }
-    for (rest_key, stream_key) in [
+    for (field, stream_key) in [
         ("base_currency_id", "base_currency"),
         ("quote_currency_id", "quote_currency"),
     ] {
-        let field = if ws_status.is_some() {
-            stream_key
-        } else {
-            rest_key
-        };
         if let Some(raw) = p.get(field) {
             let code = raw
                 .as_str()
@@ -409,8 +394,6 @@ fn declare_product(
         "trading_disabled",
         "auction_mode",
     ] {
-        // An online stream can still describe a limit-only product. Only an
-        // explicit mode change or a product flag revises that restriction.
         let declared = p
             .get(field)
             .filter(|v| !v.is_null())
@@ -420,14 +403,7 @@ fn declare_product(
                 })
             })
             .transpose()?;
-        if declared == Some(false) && ws_status == Some(field) {
-            return Err(DecodeError::new(
-                ORIGIN,
-                channel,
-                format!("conflicting {field}"),
-            ));
-        }
-        if let Some(value) = declared.or((ws_status == Some(field)).then_some(true)) {
+        if let Some(value) = declared {
             params.push(Param {
                 quantity: Quantity::of(Scoped::of(b"term", field.as_bytes())),
                 value: ParamValue::Flag { value },
@@ -479,9 +455,6 @@ fn declare_product(
         params,
         legs: Vec::new(),
     });
-    if ws_status.is_some() {
-        return Ok(());
-    }
     let trading = p.get("trading_disabled").and_then(Value::as_bool);
     let open = session
         .and_then(|s| s.get("is_session_open"))

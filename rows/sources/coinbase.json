@@ -96,6 +96,88 @@
         "includes": "none"
       },
       "fields": []
+    },
+    "l2_book": {
+      "declares": "book",
+      "provenance": [
+        {"doc_key": "coinbase_ws_level2", "sha256": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213", "file": "sources/922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213.md", "from": "        id: l2_data", "through": "value of \"0\" means the level can be removed."}
+      ],
+      "slots": {
+        "listing": {"at": "$.product_id", "as": {"agreement": "coinbase product"}},
+        "book": {"at": "$.type", "as": "name"},
+        "extent": {"value": "full", "as": "name"},
+        "sequence": "held",
+        "bid_price": "none",
+        "bid_size": "none",
+        "ask_price": "none",
+        "ask_size": "none",
+        "side": {"at": "$.updates[*].side", "as": "name", "map": {"bid": "bid", "offer": "ask"}},
+        "price": {"at": "$.updates[*].price_level", "as": "decimal"},
+        "size": {"at": "$.updates[*].new_quantity", "as": "decimal"}
+      },
+      "fields": [],
+      "withheld": ["$.updates[*].event_time"]
+    },
+    "ticker_top": {
+      "declares": "book",
+      "provenance": [
+        {"doc_key": "coinbase_ws_ticker", "sha256": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64", "file": "sources/380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64.md", "from": "        id: ticker", "through": "                      - name: best_ask_quantity"}
+      ],
+      "slots": {
+        "listing": {"at": "$.product_id", "as": {"agreement": "coinbase product"}},
+        "book": {"value": "snapshot", "as": "name"},
+        "extent": {"value": "top", "as": "name"},
+        "sequence": "held",
+        "bid_price": {"at": "$.best_bid", "as": "decimal"},
+        "bid_size": {"at": "$.best_bid_quantity", "as": "decimal"},
+        "ask_price": {"at": "$.best_ask", "as": "decimal"},
+        "ask_size": {"at": "$.best_ask_quantity", "as": "decimal"},
+        "side": "none",
+        "price": "none",
+        "size": "none"
+      },
+      "fields": [],
+      "withheld": ["$.type", "$.price", "$.volume_24_h", "$.low_24_h", "$.high_24_h", "$.low_52_w", "$.high_52_w", "$.price_percent_chg_24_h"]
+    },
+    "market_trade": {
+      "declares": "trade",
+      "provenance": [
+        {"doc_key": "coinbase_ws_market_trades", "sha256": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771", "file": "sources/c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771.md", "from": "        id: market_trades", "through": "description: Time the trade occurred (RFC 3339)."},
+        {"doc_key": "coinbase_ws_market_trades", "sha256": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771", "file": "sources/c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771.md", "from": "                      - name: side", "through": "description: The maker's side of the trade."}
+      ],
+      "slots": {
+        "listing": {"at": "$.product_id", "as": {"agreement": "coinbase product"}},
+        "side": {"at": "$.side", "as": "name", "map": {"BUY": "sell", "SELL": "buy", "UNKNOWN_ORDER_SIDE": "unknown"}},
+        "price": {"at": "$.price", "as": "decimal"},
+        "quantity": {"at": "$.size", "as": "decimal"},
+        "id": {"at": "$.trade_id", "as": "name"},
+        "at": {"at": "$.time", "as": "rfc3339"}
+      },
+      "fields": [],
+      "withheld": []
+    },
+    "status_product": {
+      "declares": "listing",
+      "subject": {"at": "$.id", "registry": "coinbase product"},
+      "constituting_source": {"registry": "coinbase source", "code": "coinbase_advanced_api"},
+      "provenance": [
+        {"doc_key": "coinbase_ws_status", "sha256": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103", "file": "sources/4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103.md", "from": "        id: status", "through": "                      - name: min_market_funds"}
+      ],
+      "fields": [
+        {"at": "$.product_type", "states": "product_type", "as": {"quantity": "coinbase product_type"}},
+        {"at": "$.base_currency", "states": "base_currency", "as": "asset"},
+        {"at": "$.quote_currency", "states": "quote_currency", "as": "asset"},
+        {"at": "$.base_increment", "states": "least_fill", "as": "decimal"},
+        {"at": "$.quote_increment", "states": "quote_increment", "as": "decimal"},
+        {"at": "$.min_market_funds", "states": "min_market_funds", "as": "decimal"},
+        {"at": "$.status", "states": "limit_only", "as": {"flag_when": "limit_only"}},
+        {"at": "$.status", "states": "post_only", "as": {"flag_when": "post_only"}},
+        {"at": "$.status", "states": "cancel_only", "as": {"flag_when": "cancel_only"}}
+      ],
+      "events": {
+        "lifecycle": {"kind": {"at": "$.status", "map": {"online": "activated", "limit_only": "activated", "post_only": "activated", "delisted": "closed", "internal": "closed", "offline": "halted", "cancel_only": "halted"}, "unmapped": "refused"}, "detail": {"at": "$.status", "as": "name"}, "effective_at": "none"}
+      },
+      "withheld": ["$.display_name", "$.status_message"]
     }
   },
   "messages": {
@@ -106,6 +188,23 @@
       ],
       "places": [
         {"each": "$.accounts[*]", "record": "account"}
+      ]
+    },
+    "coinbase.market_ws": {
+      "provenance": [
+        {"doc_key": "coinbase_ws_level2", "sha256": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213", "file": "sources/922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213.md", "from": "        id: l2_data", "through": "value of \"0\" means the level can be removed."},
+        {"doc_key": "coinbase_ws_ticker", "sha256": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64", "file": "sources/380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64.md", "from": "        id: ticker", "through": "                      - name: best_ask_quantity"},
+        {"doc_key": "coinbase_ws_market_trades", "sha256": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771", "file": "sources/c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771.md", "from": "        id: market_trades", "through": "description: Time the trade occurred (RFC 3339)."},
+        {"doc_key": "coinbase_ws_status", "sha256": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103", "file": "sources/4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103.md", "from": "        id: status", "through": "                      - name: min_market_funds"},
+        {"doc_key": "coinbase_ws_heartbeats", "sha256": "fd31083d9d6fcd37f87e646ab02817fd2b25d6fe05ecf29059ae0c412deee808", "file": "sources/fd31083d9d6fcd37f87e646ab02817fd2b25d6fe05ecf29059ae0c412deee808.md", "from": "        id: heartbeat", "through": "Increments each heartbeat; verifies no messages were"}
+      ],
+      "dispatch": {"at": "$.channel", "cut": "/", "token": 0, "absent": "refused"},
+      "session": {"at": "$.channel", "in": ["heartbeats", "subscriptions"]},
+      "places": [
+        {"on": ["l2_data"], "each": "$.events[*]", "record": "l2_book", "inherits": [{"at": "$.sequence_num", "fills": "sequence", "as": "name"}]},
+        {"on": ["ticker"], "each": "$.events[*].tickers[*]", "record": "ticker_top", "inherits": [{"at": "$.sequence_num", "fills": "sequence", "as": "name"}]},
+        {"on": ["market_trades"], "each": "$.events[*].trades[*]", "record": "market_trade"},
+        {"on": ["status"], "each": "$.events[*].products[*]", "record": "status_product"}
       ]
     }
   },
