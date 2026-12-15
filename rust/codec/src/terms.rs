@@ -3460,6 +3460,23 @@ pub fn locate_sources_dir() -> Option<PathBuf> {
 }
 
 #[test]
+fn embedded_declarations_match_the_checkout_running_cargo_test() {
+    // Cargo runs tests in the package directory, even when the target came from another checkout.
+    let dir = Path::new("../../rows/sources");
+    let mut paths = fs::read_dir(dir).unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect::<Vec<_>>();
+    paths.sort();
+    assert_eq!(paths.len(), crate::codecs::SOURCES.len());
+    for (path, &(name, bytes)) in paths.iter().zip(crate::codecs::SOURCES) {
+        assert_eq!(path.file_name().unwrap(), name);
+        assert!(fs::read(path).unwrap() == bytes, "embedded declaration differs from {}", path.display());
+    }
+    declared_terms().expect("embedded terms must decode");
+}
+
+#[test]
 fn quote_mandate_is_independent_of_the_wire_key() {
     use view::encoding::Encoded as _;
     for name in ["kalshi", "polymarket-us"] {
