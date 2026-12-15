@@ -602,12 +602,13 @@ pub(super) mod decision {
 
     #[test]
     fn adverse_projection_preserves_the_take_when_evidence_can_price_it() {
-        use super::super::joint::PricingCut;
+        use super::super::joint::{LawBook, PricingCut};
         let (scoped, bankroll, leg) = one_take(10);
         let empty = CredalSet::vacuous();
         let rates = BTreeMap::new();
-        let cut = PricingCut::for_family(&scoped, &bankroll, &empty, &[]);
-        let reduced = cut.assemble_bounded(&empty, &rates, None).unwrap().unwrap();
+        let base = LawBook::new(&empty.laws, &[]);
+        let cut = PricingCut::for_family(&scoped, &bankroll, &base, &[]);
+        let reduced = cut.assemble_bounded(&base, &rates, None).unwrap().unwrap();
         let full = assemble(&scoped, &bankroll, &empty, &rates).unwrap();
         assert_eq!(reduced.projected_columns(), 1);
         assert!(reduced.adverse_world(&leg.listing).is_some());
@@ -619,6 +620,7 @@ pub(super) mod decision {
         assert!(rejected.portfolio_upper == Some(Q::zero()));
 
         let evidence = edge(&leg);
+        let evidence = LawBook::new(&evidence.laws, &[]);
         assert!(cut.assemble_bounded(&evidence, &rates, None).is_err());
         let priced = PricingCut::for_family(&scoped, &bankroll, &evidence, &[]);
         let joint = priced.assemble_bounded(&evidence, &rates, None).unwrap().unwrap();

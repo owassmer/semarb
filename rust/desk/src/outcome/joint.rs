@@ -27,7 +27,11 @@
 //! over the incumbent under the same joint law.
 
 mod adverse;
+mod laws;
+pub use laws::LawBook;
 mod depth;
+mod exposure;
+use exposure::ExposureIndex;
 mod fast;
 
 use super::{
@@ -82,6 +86,7 @@ pub struct Column {
 
 /// A decision problem assembled from a cut's scopes, ready for the factored search.
 pub struct Joint {
+    exposure: Arc<ExposureIndex>,
     depth: Arc<depth::Depth>,
     projected: Arc<adverse::Projection>,
     pub problem: FactoredProblem,
@@ -1346,7 +1351,8 @@ pub fn assemble(
     credal: &CredalSet,
     rates: &BTreeMap<view::state::AccountKey, Q>,
 ) -> Result<Joint, String> {
-    assemble_until(&PricingCut::new(scoped, bankroll), credal, rates, &Budget::default())
+    let laws = LawBook::new(&credal.laws, &[]);
+    assemble_until(&PricingCut::new(scoped, bankroll), &laws, rates, &Budget::default())
         .map_err(|err| match err {
             BuildError::Invalid(reason) => reason,
             BuildError::Interrupted => unreachable!("unbounded construction"),
@@ -1398,12 +1404,12 @@ pub struct PricingCut<'a> {
 }
 
 struct Funding {
+    exposure: Arc<ExposureIndex>,
     columns: Arc<Vec<Column>>,
     on_scope: Vec<Vec<usize>>,
     reserved: Arc<Vec<Debits>>,
     depth: Arc<depth::Depth>,
     projected: Arc<adverse::Projection>,
-    matrix: Arc<SparseMatrix>,
     bounds: Vec<Q>,
     pool_rows: Vec<Option<usize>>,
     free: Q,
@@ -1421,7 +1427,7 @@ impl<'a> PricingCut<'a> {
     pub fn for_family(
         scoped: &'a Scoped,
         bankroll: &'a BankrollState,
-        active: &'a CredalSet,
+        active: &'a LawBook<'a>,
         branches: &'a [super::observation::ConditionalLaw],
     ) -> Self {
         Self {
@@ -1434,7 +1440,7 @@ impl<'a> PricingCut<'a> {
     /// Interrupted assembly has no executable or comparable result.
     pub fn assemble_bounded(
         &self,
-        credal: &CredalSet,
+        credal: &LawBook<'_>,
         rates: &BTreeMap<view::state::AccountKey, Q>,
         deadline: Option<Instant>,
     ) -> Result<Option<Joint>, String> {
@@ -1789,14 +1795,17 @@ fn build_funding(
             false
         }
     });
-    coefficients.retain(|e| !e.value.is_zero());
+    let exposure = ExposureIndex::new(
+        &columns,
+        SparseMatrix { rows: n_rows, columns: native + n_rows, coefficients },
+    );
     Ok(Funding {
+        exposure: Arc::new(exposure),
         columns: Arc::new(columns),
         on_scope,
         reserved: Arc::new(reserved),
         depth: Arc::new(depth),
         projected: Arc::new(projected),
-        matrix: Arc::new(SparseMatrix { rows: n_rows, columns: native + n_rows, coefficients }),
         bounds: rows.bounds,
         pool_rows,
         free: free.over(Sign::Pos, &scale),
@@ -1809,7 +1818,7 @@ fn build_funding(
 
 fn assemble_until(
     cut: &PricingCut<'_>,
-    credal: &CredalSet,
+    credal: &LawBook<'_>,
     rates: &BTreeMap<view::state::AccountKey, Q>,
     budget: &Budget<'_>,
 ) -> Result<Joint, BuildError> {
@@ -1831,27 +1840,10 @@ fn assemble_until(
     // leaves its bit free, including zero and every adverse realization.
     // Conditioning admission on a marginal would erase hedges and trades
     // whose surplus follows directly from the contract.
-    let mut by_order = BTreeMap::new();
-    let mut settlement = Vec::new();
-    for (i, law) in credal.laws.iter().enumerate() {
-        budget.check()?;
-        if !funding.projected.is_empty() && adverse::check(law, &funding.projected)? {
-            continue;
-        }
-        let mut index = |key| {
-            by_order.entry(key).or_insert_with(Vec::new).push(i);
-        };
-        match law {
-            Law::Event { parts, .. } => {
-                for part in parts {
-                    index(part.order.key());
-                }
-            }
-            Law::Accrual(accrual) => index(accrual.order.key()),
-            Law::ConditionalFill { order, .. } | Law::Contact { order, .. } => index(order.key()),
-            Law::Rows { .. } | Law::World { .. } | Law::Combination { .. } => settlement.push(law),
-        }
+    if let Some(family) = &cut.family {
+        credal.validate(family.active, &funding.projected)?;
     }
+    let settlement = credal.settlement().collect();
     let threads = match std::thread::available_parallelism() {
         Ok(n) => n.get(),
         Err(_) => 1,
@@ -1938,19 +1930,19 @@ fn assemble_until(
             releases.push((c, latest));
         }
         let mut accruals: Vec<(usize, FactoredLeg, Q)> = Vec::new();
-        let mut applicable: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut applicable = BTreeMap::new();
         for (l, (_, leg)) in orders.iter().enumerate() {
             let key = super::credal::OrderKey::of(leg);
-            for &i in by_order.get(&key).into_iter().flatten() {
-                let candidates = applicable.entry(i).or_default();
+            for (i, law) in credal.orders(&key) {
+                let (_, candidates) = applicable.entry(i).or_insert_with(|| (law, Vec::new()));
                 if candidates.last() != Some(&l) {
                     candidates.push(l);
                 }
             }
         }
-        for (i, candidates) in applicable {
+        for (law, candidates) in applicable.into_values() {
             budget.check()?;
-            match &credal.laws[i] {
+            match law {
                 Law::Contact { order, upper } => {
                     for l in candidates {
                         let leg = orders[l].1;
@@ -2217,6 +2209,7 @@ fn assemble_until(
     }
     let hold = columns.iter().map(|c| c.hold.clone()).collect();
     Ok(Joint {
+        exposure: Arc::clone(&funding.exposure),
         depth: funding.depth.clone(),
         projected: funding.projected.clone(),
         problem: FactoredProblem {
@@ -2227,7 +2220,7 @@ fn assemble_until(
                 bounds: credal_rows.bounds,
                 columns: native,
             },
-            portfolio_a: funding.matrix.clone(),
+            portfolio_a: funding.exposure.matrix.clone(),
             portfolio_b: funding.bounds.clone(),
         },
         columns: columns.clone(),
@@ -2553,13 +2546,14 @@ pub fn price_until(
     sleeve_of: Option<&dyn Fn(&Column) -> Sleeve>,
     control: SearchBudget,
 ) -> Result<Priced, String> {
-    PricingCut::new(scoped, bankroll).price_until(credal, base, goal, sleeves, sleeve_of, control)
+    let laws = LawBook::new(&credal.laws, &[]);
+    PricingCut::new(scoped, bankroll).price_until(&laws, base, goal, sleeves, sleeve_of, control)
 }
 
 impl PricingCut<'_> {
     pub fn price_until(
         &self,
-        credal: &CredalSet,
+        credal: &LawBook<'_>,
         base: &BTreeMap<view::state::AccountKey, Q>,
         goal: Goal,
         sleeves: &SleeveLedger,
