@@ -1672,9 +1672,11 @@ fn write_byte_list(out: &mut Vec<u8>, bytes: &[u8]) {
         if idx > 0 {
             out.push(b',');
         }
+        // classified(wire_fact): RFC 8259 section 6 decimal JSON octet needs a hundreds digit at 100
         if *b >= 100 {
             out.push(b'0' + b / 100);
         }
+        // classified(wire_fact): RFC 8259 section 6 decimal JSON octet needs a tens digit at 10
         if *b >= 10 {
             out.push(b'0' + (b / 10) % 10);
         }

@@ -3,8 +3,11 @@
 //! The first ten continuation bytes cannot encode a client ID length.
 use crate::{Exercise, MarketRead, Stamp};
 
+// classified(wire_fact): ten ULEB128 continuation bytes exceed the u64 client ID length encoding
 const PREFIX: [u8; 10] = [0xff; 10];
+// classified(wire_fact): GrantTrigger carries sequence, slot, deadline and count as little-endian u64s
 const HEADER: usize = 4 * 8;
+// classified(wire_fact): each witness carries sequence, cut, two clocks, validity flag and duration as u64s
 const READ: usize = 6 * 8;
 
 pub struct GrantTrigger<'a> {
