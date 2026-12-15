@@ -710,12 +710,12 @@ fn prepare_at(
     // source of the desk's risk (`source_risk(1)`).
     let Forecast {
         delta: forecast_delta,
-        credal: obs_laws,
         refusals: obs_refused,
         regions: fixings,
         dependencies,
         conditional,
         by_engine,
+        ..
     } = evidence.obs.laws_incremental(
         lowered, &scoped, issued, kinds, view, state.menus.delta(), evidence.semantic_delta,
     )?;
@@ -752,7 +752,7 @@ fn prepare_at(
     });
     drop(checked);
     let menu = menu_digest(&scoped);
-    let obs_law_count = obs_laws.laws.len();
+    let obs_law_count: usize = forecast_delta.segments().values().map(|rows| rows.len()).sum();
     if let Some((snapshot, _)) = reaction {
         snapshot.freeze(&scoped, menu, Arc::clone(&books.clocks))?;
     }
@@ -857,7 +857,9 @@ fn prepare_at(
             }
         };
         let laws = desk::outcome::joint::LawBook::new(
-            credal.laws.iter().chain(&obs_laws.laws).chain(&fill_laws.laws),
+            credal.laws.iter()
+                .chain(forecast_delta.segments().values().flat_map(|rows| rows.iter()))
+                .chain(&fill_laws.laws),
             &active_only.laws,
         );
         conditional::publish(conditional::Pricing {
