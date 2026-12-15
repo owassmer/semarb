@@ -194,7 +194,7 @@ fn exercise_crossing(sweep: bool, passive: bool) {
     let top = book.asks.first().unwrap();
     let (limit, size) = if passive {
         let bid = book.bids.first().unwrap();
-        (bid.price, bid.qty)
+        (bid.price.add(&intake::forecast::number("0.001").unwrap()), bid.qty)
     } else if sweep {
         let next = book.asks.iter().nth(1).unwrap();
         (next.price, top.qty.add(&next.qty))
@@ -290,19 +290,24 @@ fn exercise_crossing(sweep: bool, passive: bool) {
         low: Some(Q::from_u64(47210)),
         high: None,
     };
-    let touch = QuoteGuard {
-        source: depth.clone(),
-        low: Some(
-            market
-                .book(origin, &listing)
-                .unwrap()
-                .bids
-                .first()
-                .unwrap()
-                .price,
-        ),
-        high: None,
-    };
+    use crate::{MakerTouch, Side};
+    use intake::guards::book_breached;
+    let external = MakerTouch::at(&market, origin, &listing).unwrap();
+    let touch = external.guard(origin, listing.clone(), Side::Buy, &limit).unwrap();
+    if passive {
+        let bid = external.own(Side::Buy).unwrap();
+        let ask = external.own(Side::Sell).unwrap();
+        let tick = intake::forecast::number("0.001").unwrap();
+        let sell = external.guard(origin, listing.clone(), Side::Sell, &ask.sub(&tick)).unwrap();
+        assert!(touch.low.as_ref() == Some(bid));
+        assert!(sell.high.as_ref() == Some(ask));
+        assert!(!book_breached(&touch, Some(bid), Some(ask)));
+        assert!(!book_breached(&sell, Some(bid), Some(ask)));
+        assert!(book_breached(&touch, Some(&bid.sub(&tick)), Some(ask)));
+        assert!(book_breached(&sell, Some(bid), Some(&ask.add(&tick))));
+        assert!(book_breached(&touch, None, Some(ask)));
+        assert!(book_breached(&sell, Some(bid), None));
+    }
     let guards = std::collections::BTreeMap::from([(
         (origin.to_owned(), view::scoped_key(listing.id())),
         vec![measure.clone(), touch.clone()],

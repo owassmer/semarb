@@ -700,8 +700,10 @@ fn prepare_at(
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let issued_at = issued.monotonic_ns;
-    let times = InputTimes::at(view);
-    scoped.require_inputs(|leg| times.require_current(leg, &fixings, &dependencies, issued));
+    let mut times = InputTimes::at(view);
+    scoped.require_inputs(|leg| {
+        times.require_current(&view.market, leg, &fixings, &dependencies, issued)
+    });
     let menu = menu_digest(&scoped);
     let obs_law_count = obs_laws.laws.len();
     if let Some((snapshot, source)) = reaction {
@@ -826,6 +828,7 @@ fn prepare_at(
             &joint,
             &decision,
             &bankroll,
+            &times,
             &fixings,
             &dependencies,
             issued,
@@ -1033,6 +1036,7 @@ fn parse_zstar_joint_read(val: &Value, max_cut: u64) -> Option<JointRead> {
 /// cannot identify which interval contains the observed reference.
 fn order_guards(
     leg: &desk::outcome::Leg,
+    times: &InputTimes,
     fixings: &Fixings,
     issued: view::Stamp,
     mut deadline: u64,
@@ -1040,18 +1044,9 @@ fn order_guards(
     let mut guards = Vec::new();
     if !leg.mode.immediate() {
         let listing = Agreement::of(Name::of(&leg.listing.0, &leg.listing.1));
-        let (low, high) = match leg.side {
-            Side::Buy => (Some(leg.limit.clone()), None),
-            Side::Sell => (None, Some(leg.limit.clone())),
-        };
-        guards.push(QuoteGuard {
-            source: GuardSource::Book {
-                origin: leg.origin.clone(),
-                listing,
-            },
-            low,
-            high,
-        });
+        let touch = times.makers.get(&(leg.origin.clone(), leg.listing.clone()))
+            .ok_or("maker lacks priced book")?;
+        guards.push(touch.guard(&leg.origin, listing, leg.side, &leg.limit)?);
     }
     if let Some(regions) = fixings.get(&(leg.origin.clone(), leg.listing.clone())) {
         let mut active = regions.iter().filter(|r| r.contains(&r.reference));
@@ -1110,6 +1105,7 @@ fn requests_with_sleeves(
     joint: &Joint,
     decision: &Decision,
     bankroll: &BankrollState,
+    times: &InputTimes,
     fixings: &Fixings,
     dependencies: &BTreeMap<(String, Key), Vec<QuoteGuard>>,
     issued: view::Stamp,
@@ -1134,7 +1130,7 @@ fn requests_with_sleeves(
     for (column, leg_index, leg) in send {
         let client_order_id = id(column, leg_index);
         let (mut guards, deadline_monotonic_ns) =
-            order_guards(&leg, fixings, issued, deadline_monotonic_ns)?;
+            order_guards(&leg, times, fixings, issued, deadline_monotonic_ns)?;
         if let Some(inputs) = dependencies.get(&(leg.origin.clone(), leg.listing.clone())) {
             guards.extend_from_slice(inputs);
         }
@@ -2088,10 +2084,59 @@ fn recover_live_gap(
     Ok(())
 }
 
+struct MakerTouch {
+    bid: Option<Q>,
+    ask: Option<Q>,
+}
+
+impl MakerTouch {
+    fn at(market: &view::Market, origin: &str, listing: &Agreement) -> Result<Self, String> {
+        let cell = market.cell_of(origin, listing).ok_or("maker lacks market")?;
+        let (bids, asks) = match (&cell.book, &cell.top) {
+            (Some(book), _) => (&book.bids, &book.asks),
+            (None, Some(top)) => (&top.bids, &top.asks),
+            (None, None) => return Err("maker lacks priced book".into()),
+        };
+        Ok(Self {
+            bid: bids.first().map(|level| level.price),
+            ask: asks.first().map(|level| level.price),
+        })
+    }
+
+    fn own(&self, side: Side) -> Result<&Q, String> {
+        match side {
+            Side::Buy => self.bid.as_ref().ok_or_else(|| "maker lacks bid".into()),
+            Side::Sell => self.ask.as_ref().ok_or_else(|| "maker lacks ask".into()),
+        }
+    }
+
+    fn guard(
+        &self,
+        origin: &str,
+        listing: Agreement,
+        side: Side,
+        limit: &Q,
+    ) -> Result<QuoteGuard, String> {
+        // An improving order cannot supply its own touch before dispatch.
+        // Deeper orders still withdraw when the book retreats past the limit.
+        let external = self.own(side)?;
+        let (low, high) = match side {
+            Side::Buy => (Some(limit.min(external)), None),
+            Side::Sell => (None, Some(limit.max(external))),
+        };
+        Ok(QuoteGuard {
+            source: GuardSource::Book { origin: origin.to_owned(), listing },
+            low,
+            high,
+        })
+    }
+}
+
 /// A newer unrelated receipt cannot refresh the book or any observation
 /// guarding the order. Require the actual publisher, not just a quantity name.
 struct InputTimes {
     books: BTreeMap<(String, Key), u64>,
+    makers: BTreeMap<(String, Key), MakerTouch>,
     streams: BTreeMap<(Key, Key), Option<u64>>,
 }
 
@@ -2119,7 +2164,7 @@ impl InputTimes {
                 .and_modify(|t| *t = None)
                 .or_insert(Some(tick.stamp.monotonic_ns));
         }
-        Self { books, streams }
+        Self { books, streams, makers: BTreeMap::new() }
     }
 
     fn book(&self, origin: &str, listing: &Agreement) -> Result<u64, String> {
@@ -2158,7 +2203,8 @@ impl InputTimes {
     }
 
     fn require_current(
-        &self,
+        &mut self,
+        market: &view::Market,
         leg: &desk::outcome::Leg,
         fixings: &Fixings,
         dependencies: &BTreeMap<(String, Key), Vec<QuoteGuard>>,
@@ -2170,8 +2216,19 @@ impl InputTimes {
         if let Some(inputs) = dependencies.get(&key) {
             first = self.oldest(first, inputs, at)?;
         }
+        if !leg.mode.immediate() {
+            use std::collections::btree_map::Entry;
+            let touch = match self.makers.entry(key.clone()) {
+                Entry::Occupied(slot) => slot.into_mut(),
+                Entry::Vacant(slot) => {
+                    let listing = Agreement::of(Name::of(&leg.listing.0, &leg.listing.1));
+                    slot.insert(MakerTouch::at(market, &leg.origin, &listing)?)
+                }
+            };
+            touch.own(leg.side)?;
+        }
         if fixings.contains_key(&key) {
-            let (guards, deadline) = order_guards(leg, fixings, issued, 0)?;
+            let (guards, deadline) = order_guards(leg, self, fixings, issued, 0)?;
             first = self.oldest(first, &guards, at)?;
             if deadline <= at {
                 return Err("fixing expired at decision cut".into());
@@ -3735,7 +3792,9 @@ mod tests {
             region(None, Some(q(4_999_969, 100))),
             region(Some(q(4_999_970, 100)), None),
         ])]);
-        let (taking, deadline) = order_guards(&ioc, &fixings, issued, 0).unwrap();
+        let mut times = InputTimes::at(&Folded::default());
+        times.makers.insert(key.clone(), MakerTouch { bid: Some(q(45, 100)), ask: None });
+        let (taking, deadline) = order_guards(&ioc, &times, &fixings, issued, 0).unwrap();
         assert_eq!(deadline, 1_000_000_016);
         assert!(matches!(
             taking.as_slice(),
@@ -3743,18 +3802,18 @@ mod tests {
                 if *low == q(4_999_970, 100)
         ));
         let sell = make_leg(Side::Sell, LimitMode::IOC, q(45, 100));
-        let (against, deadline) = order_guards(&sell, &fixings, issued, 800).unwrap();
+        let (against, deadline) = order_guards(&sell, &times, &fixings, issued, 800).unwrap();
         assert_eq!(deadline, 800);
         assert!(taking == against);
 
         // 2. Resting buy at 0.45 gets BOTH own-book guard (low=0.45) AND exact BRTI stream guard
         //    (low = 60 * 49999.995 - 59 * 50000 = 49999.70).
         let resting_buy = make_leg(Side::Buy, LimitMode::POST_ONLY, q(45, 100));
-        let (guards, _) = order_guards(&resting_buy, &fixings, issued, 0).unwrap();
+        let (guards, _) = order_guards(&resting_buy, &times, &fixings, issued, 0).unwrap();
         fixings.get_mut(&key).unwrap().push(region(None, None));
-        assert!(order_guards(&ioc, &fixings, issued, 0).is_err());
+        assert!(order_guards(&ioc, &times, &fixings, issued, 0).is_err());
         fixings.get_mut(&key).unwrap().truncate(1);
-        assert!(order_guards(&ioc, &fixings, issued, 0).is_err());
+        assert!(order_guards(&ioc, &times, &fixings, issued, 0).is_err());
         assert_eq!(guards.len(), 2);
         assert!(matches!(
             &guards[0],
@@ -3975,6 +4034,7 @@ mod tests {
             &priced.joint,
             &priced.decision,
             &bankroll,
+            &InputTimes::at(&folded),
             &Fixings::new(),
             &BTreeMap::new(),
             stamp,
