@@ -259,6 +259,14 @@ pub struct MenuDelta {
     pub changed_series: BTreeSet<(Key, Key)>,
     pub changed_listings: BTreeSet<Key>,
     pub changed_claims: BTreeSet<Name>,
+    positions: BTreeMap<Name, Vec<(usize, usize)>>,
+}
+
+impl MenuDelta {
+    /// Current coordinates of revised claims. Removed claims have no coordinates.
+    pub fn positions(&self, claim: &Name) -> &[(usize, usize)] {
+        self.positions.get(claim).map_or(&[], Vec::as_slice)
+    }
 }
 
 fn same_claim(left: &super::ClaimEntry, right: &super::ClaimEntry) -> bool {
@@ -425,14 +433,15 @@ impl MenuState {
                     .map(|c| (c.origin.clone(), c.listing.clone())),
             );
         };
-        for menu in menus {
+        let mut positions = BTreeMap::<Name, Vec<(usize, usize)>>::new();
+        for (scope, menu) in menus.iter().enumerate() {
             let domain = &menu.domain;
             let Some(first) = domain.claims.first() else {
                 continue;
             };
             let key = (first.origin.clone(), first.listing.clone());
             if let Some(old) = self.prior.remove(&key) {
-                if old.same_grid(domain)
+                if !self.lost_parent && old.same_grid(domain)
                     && old.claims.len() == domain.claims.len()
                     && old
                         .claims
@@ -444,6 +453,10 @@ impl MenuState {
                     continue;
                 }
                 mark(&old);
+            }
+            for (i, claim) in domain.claims.iter().enumerate() {
+                let name = (claim.origin.clone(), claim.listing.clone());
+                positions.entry(name).or_default().push((scope, i));
             }
             mark(domain);
             next.insert(key, domain.clone());
@@ -460,6 +473,7 @@ impl MenuState {
             revision,
             changed_slots: std::mem::take(&mut self.pending),
             changed_claims: changed,
+            positions,
         };
         self.lost_parent = false;
         Ok(())
