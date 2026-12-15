@@ -366,6 +366,18 @@ impl Compiler {
 }
 
 impl Settlement {
+    /// All distinct passages in declaration order, including the observation
+    /// and its operators. Several citations can share the same source clause.
+    pub fn passages(&self) -> Vec<PassageText> {
+        let mut passages = Vec::new();
+        for passage in self.witnesses.iter().flat_map(|w| &w.passages) {
+            if !passages.contains(passage) {
+                passages.push(passage.clone());
+            }
+        }
+        passages
+    }
+
     pub fn measurement(&self) -> Option<&MeasuredAward> {
         match &self.law {
             Law::Complement { measured, .. } => measured.as_deref(),
