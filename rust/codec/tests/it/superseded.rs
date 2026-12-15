@@ -266,7 +266,12 @@ fn a_subscription_declared_as_an_envelope_grammar_reads_as_its_messages() {
             assert_eq!(then.channel, today.channel);
             assert_eq!(messages(&then.subscribe.connect), messages(&today.subscribe.connect), "{origin} {}", then.channel);
             assert_eq!(messages(&then.subscribe.symbols), messages(&today.subscribe.symbols), "{origin} {}", then.channel);
-            assert_eq!(messages(&then.subscribe.fixed_topics), messages(&today.subscribe.fixed_topics));
+            // Today's Deribit declaration also subscribes every option's mark price by index
+            // (markprice.options), a change to what is subscribed and not to the grammar: every
+            // fixed topic declared then is declared today.
+            let then_fixed = messages(&then.subscribe.fixed_topics);
+            let today_fixed = messages(&today.subscribe.fixed_topics);
+            assert!(then_fixed.iter().all(|topic| today_fixed.contains(topic)), "{origin} {}", then.channel);
             // Today's OKX declaration no longer subscribes the mark price (8ed7bf6f), a change
             // to what is subscribed and not to the grammar: every topic declared today was
             // declared then.

@@ -557,13 +557,7 @@ impl Codecs {
     /// binds to a declared message that states no book, and for one it binds to nothing.
     pub fn book_reader(self: &Arc<Self>, origin: &str, channel: &str, account: &str, stream_id: u64) -> Option<crate::message::books::BookReader> {
         use crate::message::books::{Binary, BookReader};
-        let market = match self.binding(origin, channel) {
-            Ok((grammar, _)) => {
-                matches!(self.with_planes(origin, channel, |planes| Ok(planes.of_channel(grammar))), Ok(Some(place)) if place.has(crate::Plane::Market))
-            }
-            Err(_) => false,
-        };
-        if !market {
+        if !self.on_market_plane(origin, channel) {
             return None;
         }
         match self.reader(origin, channel) {
@@ -576,6 +570,40 @@ impl Codecs {
             }
             Ok(_) => Some(BookReader::decoded(Arc::clone(self), origin, channel, account, stream_id, None)),
             Err(_) => None,
+        }
+    }
+
+    /// A reader of the series values a socket of `origin` on `channel` states, signed in as
+    /// `account`, each as the quantity its declared unit makes of the venue's figure: through the
+    /// reader the declaration binds to the channel, as the fold reads them. `None` for a channel
+    /// none of whose frames go to the market plane, for one the declaration binds to a declared
+    /// message that states no series' value, and for one it binds to nothing.
+    pub fn tick_reader(self: &Arc<Self>, origin: &str, channel: &str, account: &str, stream_id: u64) -> Option<crate::message::ticks::TickReader> {
+        use crate::message::ticks::TickReader;
+        if !self.on_market_plane(origin, channel) {
+            return None;
+        }
+        match self.reader(origin, channel) {
+            Ok((Reader::Declared(message), _)) => {
+                if crate::message::states_ticks(message) {
+                    Some(TickReader::new(Arc::clone(self), origin, channel, account, stream_id))
+                } else {
+                    None
+                }
+            }
+            Ok(_) => Some(TickReader::new(Arc::clone(self), origin, channel, account, stream_id)),
+            Err(_) => None,
+        }
+    }
+
+    /// Whether any frame of `origin` on `channel` goes to the market plane, by the channel's
+    /// declared place.
+    fn on_market_plane(&self, origin: &str, channel: &str) -> bool {
+        match self.binding(origin, channel) {
+            Ok((grammar, _)) => {
+                matches!(self.with_planes(origin, channel, |planes| Ok(planes.of_channel(grammar))), Ok(Some(place)) if place.has(crate::Plane::Market))
+            }
+            Err(_) => false,
         }
     }
 

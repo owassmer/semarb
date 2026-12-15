@@ -215,3 +215,111 @@ fn an_options_ticker_states_its_implied_volatility_and_a_futures_only_its_mark()
     odd["params"]["data"]["a_member_deribit_adds"] = serde_json::json!(1);
     assert!(codec::declared_frame("deribit", "ws/api/v2", "", 1, &serde_json::to_vec(&odd).expect("payload")).is_err());
 }
+
+/// The unit a tick of `measure` is in, by its declaration, for the series `series`: what its
+/// role says it is, and the dimension and scale of the unit the reading states.
+fn hundredth() -> exact::num::PosQ {
+    exact::num::PosQ::unit_fraction(exact::num::PosMag::from_u64(100).expect("100"))
+}
+
+/// Every Deribit series is in the unit its declaration states: a ticker's implied volatility is
+/// a percent (its 80 is 0.8 of a year's volatility), a price is an amount of the currency the
+/// instrument states as its quote or counter currency, named by reference to the instrument, and
+/// each series is of the instrument its code names, by the registry the declaration states.
+#[test]
+fn every_deribit_series_is_in_its_declared_unit() {
+    use exact::num::Sign;
+    use exact::unit::Dimension;
+    let data = fixture("ws_ticker_option")["params"]["data"].take();
+    let series = data["instrument_name"].as_str().expect("instrument").to_owned();
+    let mut kinds = Vec::new();
+    for event in read("ws_ticker_option").expect("ticker") {
+        let Event::StreamTick { quantity, value, unit, stream_label, .. } = event else {
+            panic!("a ticker states ticks");
+        };
+        let measure = String::from_utf8_lossy(quantity.id().registry()).into_owned();
+        let meaning = codec::message::series_meaning("deribit", &measure).expect("a declared meaning");
+        let subject = meaning.subject_of(&stream_label).expect("a declared subject");
+        assert!(subject.id().registry() == b"deribit instrument" && subject.id().code() == series.as_bytes());
+        let kind = meaning.role("kind").expect("a role states its kind");
+        match kind {
+            "implied volatility" => {
+                assert!(matches!(unit.numerator(), Dimension::Ratio), "{measure}");
+                assert!(meaning.role("basis") == Some("annual"));
+                assert!(unit.quantity(&value) == value.scaled(Sign::Pos, &hundredth()), "{measure}: a percent");
+            }
+            "underlying price" | "mark price" => {
+                let parameter = if kind == "mark price" { "quote currency" } else { "counter currency" };
+                let Dimension::Asset { asset } = unit.numerator() else {
+                    panic!("{measure}: a price is an amount of an asset");
+                };
+                assert!(asset.id().registry() == format!("deribit instrument {parameter}").as_bytes(), "{measure}");
+                assert!(asset.id().code() == series.as_bytes(), "{measure}");
+                assert!(unit.quantity(&value) == value, "{measure}");
+            }
+            other => panic!("{measure}: a ticker states no {other}"),
+        }
+        kinds.push(measure);
+    }
+    kinds.sort();
+    assert!(kinds == ["deribit ask iv", "deribit bid iv", "deribit mark iv", "deribit mark price", "deribit underlying price"]);
+}
+
+/// The markprice channel states every option of an index at every expiry, each its mark implied
+/// volatility as a fraction (the channel's own example: 0.9) and its mark price in the option's
+/// quote currency; the frame is the channel's documented example.
+#[test]
+fn the_markprice_channel_states_every_options_mark_volatility_as_a_fraction() {
+    use exact::unit::Dimension;
+    let frame = serde_json::json!({"jsonrpc": "2.0", "method": "subscription", "params": {
+        "channel": "markprice.options.btc_usd",
+        "data": [
+            {"timestamp": 1_622_470_378_005_u64, "mark_price": 0.0333, "iv": 0.9, "instrument_name": "BTC-2JUN21-37000-P"},
+            {"timestamp": 1_622_470_378_005_u64, "mark_price": 0.117, "iv": 0.9, "instrument_name": "BTC-4JUN21-40500-P"}
+        ]
+    }});
+    let events = codec::declared_frame("deribit", "ws/api/v2", "", 1, &serde_json::to_vec(&frame).expect("frame")).expect("markprice");
+    let mut stated = Vec::new();
+    for event in &events {
+        let Event::StreamTick { quantity, value, unit, stream_label, .. } = event else {
+            panic!("the markprice channel states ticks");
+        };
+        let measure = String::from_utf8_lossy(quantity.id().registry()).into_owned();
+        match measure.as_str() {
+            "deribit options mark iv" => {
+                assert!(matches!(unit.numerator(), Dimension::Ratio));
+                assert!(unit.quantity(value) == q(&serde_json::json!(0.9)));
+            }
+            "deribit options mark price" => {
+                let Dimension::Asset { asset } = unit.numerator() else {
+                    panic!("a mark price is an amount of an asset");
+                };
+                assert!(asset.id().registry() == b"deribit instrument quote currency" && asset.id().code() == stream_label.as_bytes());
+            }
+            other => panic!("the markprice channel states no {other}"),
+        }
+        stated.push((measure, stream_label.clone()));
+    }
+    stated.sort();
+    assert!(stated.len() == 4);
+    assert!(stated[0] == ("deribit options mark iv".to_owned(), "BTC-2JUN21-37000-P".to_owned()));
+}
+
+/// A socket's tick reader states each series value as the quantity its unit makes of the venue's
+/// figure, in the digits a cell holds: a percent of the ticker becomes its fraction.
+#[test]
+fn the_tick_reader_holds_a_percent_as_its_fraction() {
+    let codecs = codec::declared().expect("declarations");
+    let mut reader = codecs.tick_reader("deribit", "ws/api/v2", "", 1).expect("a socket that states ticks");
+    let payload = serde_json::to_vec(&fixture("ws_ticker_option")).expect("payload");
+    let data = fixture("ws_ticker_option")["params"]["data"].take();
+    let ticks = reader.read(&payload).expect("ticks");
+    let mark_iv = ticks
+        .iter()
+        .find(|tick| tick.quantity.id().registry() == b"deribit mark iv")
+        .expect("the mark iv");
+    let stated = q(&data["mark_iv"]).scaled(exact::num::Sign::Pos, &hundredth());
+    assert!(mark_iv.value == view::Decimal64::of(&stated));
+    assert!(mark_iv.valid_ns.is_some());
+    assert!(ticks.len() == 5);
+}

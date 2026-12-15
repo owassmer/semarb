@@ -64,16 +64,100 @@ fn stated_at<'d>(root: Value<'d>, path: &[&str]) -> Option<std::borrow::Cow<'d, 
 }
 
 pub mod books;
+pub mod ticks;
+
+/// Whether a declared message states any series' value.
+pub(crate) fn states_ticks(message: Message) -> bool {
+    generated::states_ticks(message)
+}
 
 mod generated {
     use super::books::{BookFrame, BookStatement};
-    use super::{dispatch_token, Frame, Kind, Stated, Statement, Value};
+    use super::{dispatch_token, Frame, Kind, Scale, SeriesMeaning, Stated, Statement, TickUnit, Value};
     use crate::DecodeError;
 
     include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 }
 
 pub use generated::Message;
+
+/// A power of ten a declared series' figure is multiplied by to be a quantity in its unit: a
+/// numerator and a denominator, one of them 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scale {
+    pub numer: u64,
+    pub denom: u64,
+}
+
+impl Scale {
+    /// The scale as an exact positive fraction; `None` where either part is zero, which no
+    /// declaration states.
+    pub fn q(&self) -> Option<exact::num::PosQ> {
+        Some(exact::num::PosQ::of(exact::num::PosMag::from_u64(self.numer)?, exact::num::PosMag::from_u64(self.denom)?))
+    }
+}
+
+/// What a declared series' number is in: a pure number, a probability or a count, or an amount
+/// of an asset, which is the asset the record's asset slot names or, named by reference, the one
+/// the series' subject states as `parameter`; each with the scale its figure is multiplied by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TickUnit {
+    Ratio(Scale),
+    Probability(Scale),
+    Count(Scale),
+    Asset(Scale),
+    AssetOf { registry: &'static str, parameter: &'static str, scale: Scale },
+}
+
+impl TickUnit {
+    /// The scale the venue's figure is multiplied by.
+    pub fn scale(&self) -> Scale {
+        match self {
+            TickUnit::Ratio(scale)
+            | TickUnit::Probability(scale)
+            | TickUnit::Count(scale)
+            | TickUnit::Asset(scale)
+            | TickUnit::AssetOf { scale, .. } => *scale,
+        }
+    }
+}
+
+/// What one declared series is: who publishes it, what it measures, what its number is (its
+/// role: a kind, and whatever else the declaration states of it, such as a side or a basis), its
+/// unit, and the registry its series' codes name things in.
+#[derive(Clone, Copy, Debug)]
+pub struct SeriesMeaning {
+    pub publisher: &'static str,
+    pub measure: &'static str,
+    pub role: &'static [(&'static str, &'static str)],
+    pub unit: TickUnit,
+    pub subject: Option<&'static str>,
+}
+
+impl SeriesMeaning {
+    /// What the role states as `key`.
+    pub fn role(&self, key: &str) -> Option<&'static str> {
+        self.role.iter().find(|(stated, _)| *stated == key).map(|(_, value)| *value)
+    }
+
+    /// The thing the series `series` of this meaning is of, where its declaration names the
+    /// registry its codes are in: a typed name, never a match on how a publisher spells it.
+    pub fn subject_of(&self, series: &str) -> Option<Agreement> {
+        self.subject.map(|registry| Agreement::of(Scoped::of(registry.as_bytes(), series.as_bytes())))
+    }
+}
+
+/// What a declaration states the series `publisher` publishes under `measure` is.
+pub fn series_meaning(publisher: &str, measure: &str) -> Option<&'static SeriesMeaning> {
+    generated::SERIES_MEANINGS
+        .iter()
+        .find(|meaning| meaning.publisher == publisher && meaning.measure == measure)
+}
+
+/// Every series meaning this build's declarations state.
+pub fn series_meanings() -> &'static [SeriesMeaning] {
+    generated::SERIES_MEANINGS
+}
 
 /// The frame a message arrived as: who fetched it, on what channel, and the account the
 /// connection is signed in as (empty for a public one).
@@ -1914,10 +1998,11 @@ impl<'f> Statement<'f> {
         Ok(())
     }
 
-    /// End the statement as a value of a series its publisher states continuously: the value, in
-    /// the asset it is an amount of where it is one and as a plain number otherwise, at the
+    /// End the statement as a value of a series its publisher states continuously: the value as
+    /// the venue writes it, in the unit its declaration states (`declared`: a pure number, a
+    /// probability, a count, or an amount of an asset, each scaled by a power of ten), at the
     /// instant the publisher says it is the value at.
-    pub fn tick(mut self, out: &mut Stated) -> Result<(), DecodeError> {
+    pub fn tick(mut self, out: &mut Stated, declared: TickUnit) -> Result<(), DecodeError> {
         self.reduce()?;
         self.market_members()?;
         let cited = self.cited();
@@ -1925,15 +2010,30 @@ impl<'f> Statement<'f> {
         let measure = self.take_name("measure")?.ok_or_else(|| self.refused("names no measure".into()))?;
         let series = self.take_name("series")?.ok_or_else(|| self.refused("names no series".into()))?;
         let value = self.take_decimal("value")?.ok_or_else(|| self.refused("states no value".into()))?;
-        let unit = match self.take("asset") {
-            None => num::pure_unit(),
-            Some(SlotValue::Asset(asset)) => {
-                UnitSpec::of(Dimension::Asset { asset }, Denominator::One, exact::num::PosQ::one())
-            }
-            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Name(_) | SlotValue::Agreement(_)) => {
+        let Some(scale) = declared.scale().q() else {
+            return Err(self.refused("states its unit's scale as no power of ten".into()));
+        };
+        let stated_asset = self.take("asset");
+        let dimension = match (declared, stated_asset) {
+            (TickUnit::Ratio(_), None) => Dimension::Ratio,
+            (TickUnit::Probability(_), None) => Dimension::Probability,
+            (TickUnit::Count(_), None) => Dimension::Count,
+            (TickUnit::Asset(_), Some(SlotValue::Asset(asset))) => Dimension::Asset { asset },
+            (TickUnit::Asset(_), None) => return Err(self.refused("states no asset its value is an amount of".into())),
+            // The asset the series' subject states as the parameter, named as itself: that it is
+            // one asset or another is what the subject's terms say, and a law reading them uses it.
+            (TickUnit::AssetOf { registry, parameter, .. }, None) => Dimension::Asset {
+                asset: Asset::of(Scoped::of(format!("{registry} {parameter}").as_bytes(), series.as_bytes())),
+            },
+            (
+                TickUnit::Ratio(_) | TickUnit::Probability(_) | TickUnit::Count(_) | TickUnit::AssetOf { .. },
+                Some(SlotValue::Asset(_)),
+            ) => return Err(self.refused("states an asset for a value its unit makes no amount of one".into())),
+            (_, Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Name(_) | SlotValue::Agreement(_))) => {
                 return Err(self.refused("fills asset with another kind of value".into()))
             }
         };
+        let unit = UnitSpec::of(dimension, Denominator::One, scale);
         let valid_at = self.take_instant("at")?;
         out.cited.push(cited);
         out.events.push(Event::StreamTick {

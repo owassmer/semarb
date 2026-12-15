@@ -438,6 +438,9 @@
     },
     "tick_size": {
       "declares": "tick",
+      "role": {"kind": "price increment"},
+      "unit": {"asset": {"subject": "quote currency"}, "scale": "1"},
+      "subject": {"registry": "polymarket-intl token"},
       "slots": {
         "publisher": {
           "value": "polymarket",
@@ -455,7 +458,6 @@
           "at": "$.new_tick_size",
           "as": "decimal"
         },
-        "asset": "none",
         "at": {
           "at": "$.timestamp",
           "as": "unix_millis"

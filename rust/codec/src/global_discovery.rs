@@ -113,6 +113,12 @@ pub fn decode_deribit(channel: &str, payload: &[u8]) -> Result<Vec<Event>, Decod
     };
 
     let party = Party::of(Scoped::of(b"venue", b"deribit"));
+    // A book summary's mark implied volatility is Deribit's percent, the scale its ticker's
+    // declaration states for the same measure.
+    let iv_unit = crate::message::series_meaning("deribit", "deribit mark iv")
+        .and_then(|meaning| meaning.unit.scale().q())
+        .map(|scale| UnitSpec::of(Dimension::Ratio, Denominator::One, scale))
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "this build declares no unit of deribit's mark iv"))?;
     let mut events = Vec::with_capacity(items.len() * 4);
     for obj in items {
         let Some(inst) = obj
@@ -147,7 +153,7 @@ pub fn decode_deribit(channel: &str, payload: &[u8]) -> Result<Vec<Event>, Decod
             ("mid_price", px_unit.clone()),
             ("mark_price", px_unit.clone()),
             ("last", px_unit.clone()),
-            ("mark_iv", pure_unit()),
+            ("mark_iv", iv_unit.clone()),
             ("underlying_price", usd_unit()),
             ("estimated_delivery_price", usd_unit()),
             ("open_interest", pure_unit()),

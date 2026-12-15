@@ -251,6 +251,8 @@
                 "deribit_price_index.eth_usd",
                 "deribit_volatility_index.btc_usd",
                 "deribit_volatility_index.eth_usd",
+                "markprice.options.btc_usd",
+                "markprice.options.eth_usd",
                 "trades.future.BTC.100ms",
                 "trades.future.ETH.100ms",
                 "trades.option.BTC.100ms",
@@ -322,6 +324,7 @@
         "code": "deribit_openapi"
       },
       "provenance": [
+        {"doc_key": "deribit_openapi", "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649", "file": "sources/5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649.json", "from": "Counter currency of the instrument's currency pair (e.g. USD or USDC).", "through": "Counter currency of the instrument's currency pair (e.g. USD or USDC)."},
         {
           "doc_key": "deribit_openapi",
           "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649",
@@ -425,6 +428,7 @@
           "states": "quote currency",
           "as": "asset"
         },
+        {"at": "$.counter_currency", "states": "counter currency", "as": "asset"},
         {
           "at": "$.price_index",
           "states": "price index",
@@ -610,6 +614,9 @@
     },
     "price_index": {
       "declares": "tick",
+      "role": {"kind": "index price"},
+      "unit": {"asset": {"subject": "quote currency"}, "scale": "1"},
+      "subject": {"registry": "deribit price index"},
       "provenance": [
         {
           "doc_key": "deribit_asyncapi",
@@ -650,7 +657,6 @@
           "at": "$.price",
           "as": "decimal"
         },
-        "asset": "none",
         "at": {
           "at": "$.timestamp",
           "as": "unix_millis"
@@ -660,7 +666,11 @@
     },
     "volatility_index": {
       "declares": "tick",
+      "role": {"kind": "volatility index", "basis": "annual"},
+      "unit": {"ratio": "1/100"},
+      "subject": {"registry": "deribit price index"},
       "provenance": [
+        {"doc_key": "deribit_asyncapi", "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b", "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json", "from": "\"volatility\": 129.36", "through": "\"volatility\": 129.36"},
         {
           "doc_key": "deribit_asyncapi",
           "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
@@ -686,7 +696,6 @@
           "at": "$.volatility",
           "as": "decimal"
         },
-        "asset": "none",
         "at": {
           "at": "$.timestamp",
           "as": "unix_millis"
@@ -696,6 +705,9 @@
     },
     "ticker_mark_iv": {
       "declares": "tick",
+      "role": {"kind": "implied volatility", "basis": "annual", "side": "mark"},
+      "unit": {"ratio": "1/100"},
+      "subject": {"registry": "deribit instrument"},
       "when": [
         {
           "at": "$.mark_iv",
@@ -703,6 +715,7 @@
         }
       ],
       "provenance": [
+        {"doc_key": "deribit_openapi", "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649", "file": "sources/5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649.json", "from": "\"mark_iv\": 80", "through": "\"mark_iv\": 80"},
         {
           "doc_key": "deribit_asyncapi",
           "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
@@ -728,7 +741,6 @@
           "at": "$.mark_iv",
           "as": "decimal"
         },
-        "asset": "none",
         "at": {
           "at": "$.timestamp",
           "as": "unix_millis"
@@ -764,6 +776,9 @@
     },
     "ticker_bid_iv": {
       "declares": "tick",
+      "role": {"kind": "implied volatility", "basis": "annual", "side": "bid"},
+      "unit": {"ratio": "1/100"},
+      "subject": {"registry": "deribit instrument"},
       "when": [
         {
           "at": "$.bid_iv",
@@ -771,6 +786,7 @@
         }
       ],
       "provenance": [
+        {"doc_key": "deribit_openapi", "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649", "file": "sources/5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649.json", "from": "\"mark_iv\": 80", "through": "\"mark_iv\": 80"},
         {
           "doc_key": "deribit_asyncapi",
           "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
@@ -796,7 +812,6 @@
           "at": "$.bid_iv",
           "as": "decimal"
         },
-        "asset": "none",
         "at": {
           "at": "$.timestamp",
           "as": "unix_millis"
@@ -832,6 +847,9 @@
     },
     "ticker_ask_iv": {
       "declares": "tick",
+      "role": {"kind": "implied volatility", "basis": "annual", "side": "ask"},
+      "unit": {"ratio": "1/100"},
+      "subject": {"registry": "deribit instrument"},
       "when": [
         {
           "at": "$.ask_iv",
@@ -839,6 +857,7 @@
         }
       ],
       "provenance": [
+        {"doc_key": "deribit_openapi", "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649", "file": "sources/5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649.json", "from": "\"mark_iv\": 80", "through": "\"mark_iv\": 80"},
         {
           "doc_key": "deribit_asyncapi",
           "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
@@ -864,7 +883,6 @@
           "at": "$.ask_iv",
           "as": "decimal"
         },
-        "asset": "none",
         "at": {
           "at": "$.timestamp",
           "as": "unix_millis"
@@ -900,6 +918,9 @@
     },
     "ticker_underlying_price": {
       "declares": "tick",
+      "role": {"kind": "underlying price"},
+      "unit": {"asset": {"subject": "counter currency"}, "scale": "1"},
+      "subject": {"registry": "deribit instrument"},
       "when": [
         {
           "at": "$.underlying_price",
@@ -907,6 +928,7 @@
         }
       ],
       "provenance": [
+        {"doc_key": "deribit_openapi", "sha256": "5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649", "file": "sources/5fa1a88a61ab55e13af5a5aacfb93254f83b5b4a8df78f54182f81126c751649.json", "from": "Counter currency of the instrument's currency pair (e.g. USD or USDC).", "through": "Counter currency of the instrument's currency pair (e.g. USD or USDC)."},
         {
           "doc_key": "deribit_asyncapi",
           "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b",
@@ -932,7 +954,6 @@
           "at": "$.underlying_price",
           "as": "decimal"
         },
-        "asset": "none",
         "at": {
           "at": "$.timestamp",
           "as": "unix_millis"
@@ -968,6 +989,9 @@
     },
     "ticker_mark_price": {
       "declares": "tick",
+      "role": {"kind": "mark price"},
+      "unit": {"asset": {"subject": "quote currency"}, "scale": "1"},
+      "subject": {"registry": "deribit instrument"},
       "when": [
         {
           "at": "$.mark_price",
@@ -1000,7 +1024,6 @@
           "at": "$.mark_price",
           "as": "decimal"
         },
-        "asset": "none",
         "at": {
           "at": "$.timestamp",
           "as": "unix_millis"
@@ -1033,7 +1056,9 @@
         "$.funding_8h",
         "$.delivery_price"
       ]
-    }
+    },
+    "markprice_iv": {"declares": "tick", "role": {"kind": "implied volatility", "basis": "annual", "side": "mark"}, "unit": {"ratio": "1"}, "subject": {"registry": "deribit instrument"}, "provenance": [{"doc_key": "deribit_asyncapi", "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b", "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json", "from": "Options mark price updates for the given `index_name`.", "through": "Options mark price updates for the given `index_name`."}, {"doc_key": "deribit_asyncapi", "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b", "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json", "from": "\"iv\": 0.9", "through": "\"iv\": 0.9"}], "slots": {"publisher": {"value": "deribit", "as": "name"}, "measure": {"value": "deribit options mark iv", "as": "name"}, "series": {"at": "$.instrument_name", "as": "name"}, "value": {"at": "$.iv", "as": "decimal"}, "at": {"at": "$.timestamp", "as": "unix_millis"}}, "fields": [], "withheld": ["$.mark_price"]},
+    "markprice_mark_price": {"declares": "tick", "role": {"kind": "mark price"}, "unit": {"asset": {"subject": "quote currency"}, "scale": "1"}, "subject": {"registry": "deribit instrument"}, "provenance": [{"doc_key": "deribit_asyncapi", "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b", "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json", "from": "Options mark price updates for the given `index_name`.", "through": "Options mark price updates for the given `index_name`."}, {"doc_key": "deribit_asyncapi", "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b", "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json", "from": "The mark price for the instrument", "through": "The mark price for the instrument"}], "slots": {"publisher": {"value": "deribit", "as": "name"}, "measure": {"value": "deribit options mark price", "as": "name"}, "series": {"at": "$.instrument_name", "as": "name"}, "value": {"at": "$.mark_price", "as": "decimal"}, "at": {"at": "$.timestamp", "as": "unix_millis"}}, "fields": [], "withheld": ["$.iv"]}
   },
   "messages": {
     "deribit.instruments": {
@@ -1146,7 +1171,9 @@
           "on": [
             "ticker"
           ]
-        }
+        },
+  {"each": "$.params.data[*]", "record": "markprice_iv", "on": ["markprice"]},
+  {"each": "$.params.data[*]", "record": "markprice_mark_price", "on": ["markprice"]}
       ]
     }
   }

@@ -551,6 +551,8 @@ struct Record {
     /// The conditions under which the record states anything, in declared order: for each,
     /// whether its token must be one of the declared values (true) or none of them (false).
     conditions: Vec<bool>,
+    /// What a tick's number is; no other record states one.
+    tick: Option<TickDecl>,
 }
 
 /// A declaration's citation of the passages that define what it states: each a document by
@@ -618,6 +620,8 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                 | "withheld"
                 | "when"
                 | "legs"
+                | "unit"
+                | "role"
         ) {
             return Err(format!("unknown member {key:?}"));
         }
@@ -634,7 +638,37 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
     let event = EVENTS.iter().find(|(event, _)| Some(*event) == kind);
     let mut subject_with = Vec::new();
     let mut subject_at = None;
-    let subject = match (event, map.get("subject")) {
+    // A tick states what its number is: its unit, its role, and the registry its series' codes
+    // name things in. Its unit gives the record the asset slot it reads.
+    let tick = match kind {
+        Some("tick") => Some(tick_meaning(map)?),
+        Some(_) | None => {
+            if map.contains_key("unit") || map.contains_key("role") {
+                return Err("only a tick states a unit and a role".into());
+            }
+            None
+        }
+    };
+    let subject_member = match &tick {
+        Some(_) => None,
+        None => map.get("subject"),
+    };
+    let tick_slots = match &tick {
+        Some((_, asset)) => {
+            let mut slots = map
+                .get("slots")
+                .and_then(Value::as_object)
+                .cloned()
+                .ok_or("a tick states its slots")?;
+            if slots.contains_key("asset") {
+                return Err("a tick states its asset in its unit, not among its slots".into());
+            }
+            slots.insert("asset".to_owned(), asset.clone());
+            Some(Value::Object(slots))
+        }
+        None => None,
+    };
+    let subject = match (event, subject_member) {
         (None, Some(subject)) => {
             let at = path(&text(subject, "at").ok_or("subject states no path")?)?;
             let [Step::Member(member)] = at.as_slice() else {
@@ -661,7 +695,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         kind,
         map.get("constituting_source"),
         map.get("whole"),
-        map.get("slots"),
+        tick_slots.as_ref().or(map.get("slots")),
     );
     let declares = match (stated, event) {
         ((Some("listing"), Some(source), None, None), None) => Declares::Listing {
@@ -1094,7 +1128,154 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         shape,
         attached_constants,
         conditions,
+        tick: tick.map(|(declared, _)| declared),
     })
+}
+
+/// What a declared series' number is: the unit it is in, what it is (its role, by kind and
+/// whatever else the declaration states of it), and the registry its series' codes name things in.
+#[derive(Debug)]
+struct TickDecl {
+    unit: TickUnitDecl,
+    /// The power of ten the venue's figure is multiplied by to be a quantity in the unit, as a
+    /// numerator and a denominator.
+    scale: (u64, u64),
+    role: Vec<(String, String)>,
+    subject: Option<String>,
+}
+
+/// The dimension of a declared series' unit.
+#[derive(Debug)]
+enum TickUnitDecl {
+    Ratio,
+    Probability,
+    Count,
+    /// An amount of the asset the record's asset slot names.
+    Asset,
+    /// An amount of the asset the series' subject states as this parameter, named by reference.
+    AssetOf(String),
+}
+
+/// A tick record's `unit`, `role` and `subject`, and the asset slot its unit gives the record:
+/// a code, a slot as any other slot states one, or "none" where the unit is no amount of an asset
+/// the frame or the declaration names.
+fn tick_meaning(map: &serde_json::Map<String, Value>) -> Result<(TickDecl, Value), String> {
+    let stated_unit = map
+        .get("unit")
+        .and_then(Value::as_object)
+        .ok_or("a tick states its unit: a ratio, a probability, a count, or an asset with its scale")?;
+    if let Some(key) = stated_unit.keys().find(|key| !matches!(key.as_str(), "ratio" | "probability" | "count" | "asset" | "scale")) {
+        return Err(format!("a tick's unit states an unknown member {key:?}"));
+    }
+    let subject = match map.get("subject") {
+        None => None,
+        Some(Value::Object(stated)) => {
+            if let Some(key) = stated.keys().find(|key| key.as_str() != "registry") {
+                return Err(format!("a tick's subject states its registry alone, not {key:?}"));
+            }
+            let registry = stated
+                .get("registry")
+                .and_then(Value::as_str)
+                .filter(|registry| !registry.is_empty())
+                .ok_or("a tick's subject states its registry")?;
+            Some(registry.to_owned())
+        }
+        Some(_) => return Err("a tick's subject is an object that states its registry".into()),
+    };
+    let role = match map.get("role") {
+        Some(Value::Object(stated)) => {
+            let mut role = Vec::new();
+            for (key, value) in stated {
+                let value = value
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .ok_or(format!("a tick's role states {key:?} as a text"))?;
+                role.push((key.clone(), value.to_owned()));
+            }
+            if !role.iter().any(|(key, _)| key == "kind") {
+                return Err("a tick's role states its kind".into());
+            }
+            role
+        }
+        Some(_) | None => return Err("a tick states its role: what its number is, by kind".into()),
+    };
+    let none = Value::String("none".to_owned());
+    let (unit, scale, asset) = match (stated_unit.get("ratio"), stated_unit.get("probability"), stated_unit.get("count"), stated_unit.get("asset")) {
+        (Some(scale), None, None, None) => (TickUnitDecl::Ratio, scale, none),
+        (None, Some(scale), None, None) => (TickUnitDecl::Probability, scale, none),
+        (None, None, Some(scale), None) => (TickUnitDecl::Count, scale, none),
+        (None, None, None, Some(asset)) => {
+            let scale = stated_unit.get("scale").ok_or("a tick whose unit is an asset states its scale")?;
+            match asset {
+                Value::String(code) if !code.is_empty() => (TickUnitDecl::Asset, scale, serde_json::json!({"value": code, "as": "asset"})),
+                Value::Object(stated) if stated.contains_key("subject") => {
+                    if stated.len() != 1 {
+                        return Err("an asset a tick's subject states is named by its parameter alone".into());
+                    }
+                    let parameter = stated
+                        .get("subject")
+                        .and_then(Value::as_str)
+                        .filter(|parameter| !parameter.is_empty())
+                        .ok_or("an asset a tick's subject states is named by the parameter that states it")?;
+                    if subject.is_none() {
+                        return Err("a tick whose asset its subject states names its subject's registry".into());
+                    }
+                    (TickUnitDecl::AssetOf(parameter.to_owned()), scale, none)
+                }
+                Value::Object(_) => (TickUnitDecl::Asset, scale, asset.clone()),
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+                    return Err("a tick's asset is a code, a slot, or the parameter of its subject that states it".into())
+                }
+            }
+        }
+        _ => return Err("a tick's unit is one of a ratio, a probability, a count or an asset".into()),
+    };
+    if stated_unit.get("scale").is_some() && !matches!(unit, TickUnitDecl::Asset | TickUnitDecl::AssetOf(_)) {
+        return Err("a tick's scale is stated beside an asset; a ratio, a probability or a count is its scale".into());
+    }
+    Ok((TickDecl { unit, scale: power_of_ten(scale)?, role, subject }, asset))
+}
+
+/// A scale stated as a power of ten ("1", "100", "1/100"), as a numerator and a denominator. A
+/// cell holds a series' value as decimal digits, which a power of ten keeps exact.
+fn power_of_ten(stated: &Value) -> Result<(u64, u64), String> {
+    let refused = || format!("a scale is a power of ten such as \"1\" or \"1/100\", not {stated}");
+    let text = stated.as_str().ok_or_else(refused)?;
+    let (inverse, digits) = match text.split_once('/') {
+        Some(("1", digits)) => (true, digits),
+        Some(_) => return Err(refused()),
+        None => (false, text),
+    };
+    let Some((first, zeros)) = digits.as_bytes().split_first() else {
+        return Err(refused());
+    };
+    if *first != b'1' || zeros.iter().any(|digit| *digit != b'0') {
+        return Err(refused());
+    }
+    let power = 10u64
+        .checked_pow(u32::try_from(zeros.len()).map_err(|_| refused())?)
+        .filter(|power| *power <= 1_000_000_000_000_000_000)
+        .ok_or_else(refused)?;
+    Ok(if inverse { (1, power) } else { (power, 1) })
+}
+
+/// The runtime's statement of a declared series' unit.
+fn tick_unit(tick: &TickDecl) -> String {
+    let (numer, denom) = tick.scale;
+    let scale = format!("Scale {{ numer: {numer}, denom: {denom} }}");
+    match (&tick.unit, &tick.subject) {
+        (TickUnitDecl::Ratio, _) => format!("TickUnit::Ratio({scale})"),
+        (TickUnitDecl::Probability, _) => format!("TickUnit::Probability({scale})"),
+        (TickUnitDecl::Count, _) => format!("TickUnit::Count({scale})"),
+        (TickUnitDecl::Asset, _) => format!("TickUnit::Asset({scale})"),
+        (TickUnitDecl::AssetOf(parameter), Some(registry)) => format!(
+            "TickUnit::AssetOf {{ registry: {}, parameter: {}, scale: {scale} }}",
+            lit(registry),
+            lit(parameter)
+        ),
+        // Refused where the record is read; were one to reach here, the build stops.
+        (TickUnitDecl::AssetOf(_), None) => "compile_error!(\"a tick's asset is its subject's, and it names no subject\")".to_owned(),
+    }
 }
 
 /// The name of a parameter read at a place: the declared one, or the place's own path, each
@@ -1667,7 +1848,10 @@ fn finish(record: &Record) -> String {
         }
         Declares::Agreement => "st.agreement_terms(out)?;".into(),
         Declares::AccountTerms { whole } => format!("st.account_terms({whole}, out)?;"),
-        Declares::Event { kind, .. } => format!("st.{}(out)?;", ident(kind)),
+        Declares::Event { kind, .. } => match &record.tick {
+            Some(tick) => format!("st.tick(out, {})?;", tick_unit(tick)),
+            None => format!("st.{}(out)?;", ident(kind)),
+        },
     };
     // A record whose declared conditions do not hold states nothing.
     if record.conditions.is_empty() {
@@ -1938,8 +2122,12 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
     let mut messages: BTreeMap<String, String> = BTreeMap::new();
     // Each message that states books, by its reading for books alone.
     let mut book_messages: BTreeMap<String, String> = BTreeMap::new();
+    // Each message that states a series' value.
+    let mut tick_messages: BTreeSet<String> = BTreeSet::new();
     // Each message's frames that are whole texts and state nothing (a keepalive's reply).
     let mut literals: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // What each declared series is, by its publisher and measure.
+    let mut meanings: BTreeMap<(String, String), String> = BTreeMap::new();
     for (file, doc) in sources {
         let within = |why: String| format!("{file}: {why}");
         let (Some(stated_records), stated_messages) = (doc.get("records"), doc.get("messages"))
@@ -1963,6 +2151,40 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
         {
             let record = record(venue, origin, name, stated)
                 .map_err(|why| within(format!("record {name:?}: {why}")))?;
+            if let (Some(tick), Declares::Event { constants, .. }) = (&record.tick, &record.declares) {
+                let constant = |slot: &str| {
+                    constants
+                        .iter()
+                        .find(|(stated, _, _)| stated == slot)
+                        .map(|(_, code, _)| code.clone())
+                };
+                let (Some(publisher), Some(measure)) = (constant("publisher"), constant("measure")) else {
+                    return Err(within(format!(
+                        "record {name:?}: a tick names its publisher and its measure as constants, so each series it states has one meaning"
+                    )));
+                };
+                let role = tick
+                    .role
+                    .iter()
+                    .map(|(key, value)| format!("({}, {})", lit(key), lit(value)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let subject = match &tick.subject {
+                    Some(registry) => format!("Some({})", lit(registry)),
+                    None => "None".to_owned(),
+                };
+                let entry = format!(
+                    "    SeriesMeaning {{ publisher: {}, measure: {}, role: &[{role}], unit: {}, subject: {subject} }},",
+                    lit(&publisher),
+                    lit(&measure),
+                    tick_unit(tick)
+                );
+                if meanings.insert((publisher.clone(), measure.clone()), entry).is_some() {
+                    return Err(within(format!(
+                        "record {name:?}: {publisher}'s series {measure:?} is declared by two records"
+                    )));
+                }
+            }
             write_record(&mut out, &record);
             if declares_book(&record) {
                 write_book_twin(&mut out, &record);
@@ -1981,6 +2203,7 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
             let mut book_body = String::new();
             let mut book_counter = 0;
             let mut books = false;
+            let mut ticks = false;
             let map = stated.as_object().ok_or(within("not an object".into()))?;
             for key in map.keys() {
                 if !matches!(key.as_str(), "provenance" | "places" | "dispatch" | "session" | "literals" | "batched") {
@@ -2070,6 +2293,7 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                 let mut pending = vec![&stated];
                 while let Some(next) = pending.pop() {
                     held.insert(next.record.clone());
+                    ticks |= records.get(&next.record).is_some_and(|record| record.tick.is_some());
                     pending.extend(next.holds.iter());
                 }
             }
@@ -2218,6 +2442,9 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
                 let _ = writeln!(out, "}}");
                 book_messages.insert(name.clone(), twin);
             }
+            if ticks {
+                tick_messages.insert(name.clone());
+            }
             if messages.insert(name.clone(), function).is_some() {
                 return Err(within("declared twice".into()));
             }
@@ -2288,6 +2515,14 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
     }
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "\n/// Whether a message states any series' value.");
+    let _ = writeln!(out, "pub(super) fn states_ticks(message: Message) -> bool {{");
+    let _ = writeln!(out, "    match message {{");
+    for name in messages.keys() {
+        let _ = writeln!(out, "        Message::{} => {},", variant(name), tick_messages.contains(name));
+    }
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
     let _ = writeln!(out, "\n/// Whether a message states any listing's book.");
     let _ = writeln!(out, "pub(super) fn states_books(message: Message) -> bool {{");
     let _ = writeln!(out, "    match message {{");
@@ -2316,6 +2551,15 @@ fn generate(sources: &[(String, Value)]) -> Result<String, String> {
     }
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
+    let _ = writeln!(
+        out,
+        "\n/// What every series a declared tick states is, by its publisher and measure: its role, its\n/// unit, and the registry its series' codes name things in."
+    );
+    let _ = writeln!(out, "pub(super) static SERIES_MEANINGS: &[SeriesMeaning] = &[");
+    for entry in meanings.values() {
+        let _ = writeln!(out, "{entry}");
+    }
+    let _ = writeln!(out, "];");
     Ok(out)
 }
 

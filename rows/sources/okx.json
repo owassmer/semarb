@@ -370,6 +370,9 @@
     },
     "index_price": {
       "declares": "tick",
+      "role": {"kind": "index price"},
+      "unit": {"asset": {"subject": "quote currency"}, "scale": "1"},
+      "subject": {"registry": "okx index"},
       "when": [
         {
           "at": "$.idxPx",
@@ -395,7 +398,6 @@
           "at": "$.idxPx",
           "as": "decimal"
         },
-        "asset": "none",
         "at": {
           "at": "$.ts",
           "as": "unix_millis"
@@ -421,6 +423,9 @@
     },
     "funding_rate": {
       "declares": "tick",
+      "role": {"kind": "funding rate"},
+      "unit": {"ratio": "1"},
+      "subject": {"registry": "okx instrument"},
       "when": [
         {
           "at": "$.fundingRate",
@@ -446,7 +451,6 @@
           "at": "$.fundingRate",
           "as": "decimal"
         },
-        "asset": "none",
         "at": {
           "at": "$.ts",
           "as": "unix_millis"
@@ -481,6 +485,9 @@
     },
     "funding_premium": {
       "declares": "tick",
+      "role": {"kind": "funding premium"},
+      "unit": {"ratio": "1"},
+      "subject": {"registry": "okx instrument"},
       "when": [
         {
           "at": "$.premium",
@@ -506,7 +513,6 @@
           "at": "$.premium",
           "as": "decimal"
         },
-        "asset": "none",
         "at": {
           "at": "$.ts",
           "as": "unix_millis"
