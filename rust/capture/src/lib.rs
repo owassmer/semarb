@@ -816,6 +816,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         }
         let tws_cfg = config.tws.clone();
         let gov = Arc::clone(&rate_governor);
+        let order_codecs = Arc::clone(tape_sink.codecs());
         let planes = orders::PlaneBoundaryConfig {
             catalog_socket: Some(config.directory.join("catalog")),
             cells_path: config.bus.as_ref().map(|b| b.ring.with_extension("cells")),
@@ -836,6 +837,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                     run_id,
                     None,
                     planes,
+                    order_codecs,
                 );
             }) {
             Ok(h) => handles.push(h),

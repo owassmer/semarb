@@ -90,6 +90,9 @@ pub struct Auditor {
     fold: Publisher,
     custody_only: bool,
     undecoded: Undecoded,
+    // Dispatch outcomes already durable when the order was admitted, even if
+    // the fold was still behind their sequence numbers.
+    dispatch_gaps: Undecoded,
     pending_tape: Vec<PendingIntent>,
     pending_pins: Vec<(u64, view::Stamp, view::PinListing)>,
     last_non_guard_cut: u64,
@@ -134,6 +137,7 @@ impl Auditor {
             fold: Publisher::new(fold),
             custody_only,
             undecoded: Undecoded::default(),
+            dispatch_gaps: Undecoded::default(),
             pending_tape: Vec::new(),
             pending_pins: Vec::new(),
             last_non_guard_cut: 0,
@@ -336,6 +340,9 @@ impl Auditor {
             else {
                 return Ok(None);
             };
+            if matches!(env.record, Record::Began { .. } | Record::OrderOutcome { .. }) {
+                self.dispatch_gaps.note(&env, super::uncertain_dispatch(&env).as_ref());
+            }
             match &env.record {
                 Record::OrderOutcome {
                     origin,
@@ -698,7 +705,7 @@ impl Auditor {
         let cell_arg = replayed_cell.as_ref().map(|(slot, cell)| (*slot, cell));
         let verdict = match (
             admit_with_overlay_and_cell(folded, &overlay, &request, &local, cell_arg),
-            undecoded.of(origin),
+            self.dispatch_gaps.of(origin).or_else(|| undecoded.of(origin)),
         ) {
             (Err(refusal), _) => Verdict::Contradicted(refusal.reason),
             // A new order is not admitted on a state that lacks one of its origin's receipts.

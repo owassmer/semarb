@@ -947,7 +947,7 @@ impl OrderInbox {
     fn on_dispatch_finished(
         &mut self,
         finished: DispatchFinished,
-        reply_body: Option<&[u8]>,
+        venue_id: Option<String>,
         guard_book: &GuardBook,
     ) {
         if finished.is_cancel {
@@ -964,20 +964,20 @@ impl OrderInbox {
         let Some(mut entry) = self.live_cancels.remove(&key) else {
             return;
         };
+        if finished.status == DispatchStatus::WireUncertain {
+            // Neither a transport failure nor an unreadable acknowledgement retires a
+            // quote. Preserve a breach that raced the reply until identity is resolved.
+            self.live_cancels.insert(key, entry);
+            return;
+        }
         if finished.status != DispatchStatus::Accepted {
             guard_book.release(&key.0, &key.2);
             return;
         }
         match entry.state {
             CachedOrderState::PendingAck { cancel_on_ack } => {
-                let Some(body) = reply_body else {
-                    guard_book.release(&key.0, &key.2);
-                    return;
-                };
-                let Some(venue_order_id) =
-                    extract_reply_order_id(body, &entry.endpoint.reply_order_id_path)
-                else {
-                    guard_book.release(&key.0, &key.2);
+                let Some(venue_order_id) = venue_id else {
+                    self.live_cancels.insert(key, entry);
                     return;
                 };
                 let mut ack_seq = entry.enter_intent_seq;
@@ -1020,6 +1020,7 @@ pub fn serve_order_boundary(
     stop: StopSignal,
     run_id: u64,
     guards: Option<GuardChannel>,
+    codecs: Arc<codec::Codecs>,
 ) {
     serve_order_boundary_with_planes(
         submissions,
@@ -1034,6 +1035,7 @@ pub fn serve_order_boundary(
         run_id,
         guards,
         PlaneBoundaryConfig::default(),
+        codecs,
     );
 }
 
@@ -1057,6 +1059,7 @@ pub fn serve_order_boundary_with_planes(
     run_id: u64,
     guards: Option<GuardChannel>,
     planes: PlaneBoundaryConfig,
+    codecs: Arc<codec::Codecs>,
 ) {
     let (poll, wake, guard_rx) = match guards {
         Some(ch) => (ch.poll, ch.wake, Some(ch.rx)),
@@ -1145,9 +1148,9 @@ pub fn serve_order_boundary_with_planes(
             if let Some((conn, guard)) = done.idle {
                 http_pool.put_back(&dispatch.origin, &dispatch.host, dispatch.port, conn, guard);
             }
-            let (result, reply_body, clock) = match done.result {
+            let (result, venue_id, clock) = match done.result {
                 Ok(response) => {
-                    let (res, body) = http_dispatch(response, dispatch.ack_channel.is_some());
+                    let (res, body) = http_dispatch(response, &dispatch, &codecs);
                     (res, body, Some(done.received_ns))
                 }
                 Err(e) => (uncertain(&e.to_string()), None, None),
@@ -1157,9 +1160,10 @@ pub fn serve_order_boundary_with_planes(
                 clock,
                 &writer,
                 &stop,
+                &ledger,
                 &mut inbox.pending_intents,
             );
-            inbox.on_dispatch_finished(finished, reply_body.as_deref(), ledger.guards());
+            inbox.on_dispatch_finished(finished, venue_id, ledger.guards());
         }
         if stop.is_stopped() {
             break;
@@ -1172,6 +1176,7 @@ pub fn serve_order_boundary_with_planes(
                 time,
                 &writer,
                 &stop,
+                &ledger,
                 &mut inbox.pending_intents,
             );
             inbox.on_dispatch_finished(finished, None, ledger.guards());
@@ -1199,7 +1204,7 @@ pub fn serve_order_boundary_with_planes(
             run_id,
             &mut lane,
             &mut inbox,
-            ledger.guards(),
+            &ledger,
         );
         if stop.is_stopped() {
             break;
@@ -1251,6 +1256,7 @@ pub fn serve_order_boundary_with_planes(
             None,
             &writer,
             &stop,
+            &ledger,
             &mut inbox.pending_intents,
         );
     }
@@ -1258,7 +1264,7 @@ pub fn serve_order_boundary_with_planes(
     while let Some((dispatch, done)) = lane.next() {
         let (result, clock) = match done.result {
             Ok(response) => (
-                http_dispatch(response, dispatch.ack_channel.is_some()).0,
+                http_dispatch(response, &dispatch, &codecs).0,
                 Some(done.received_ns),
             ),
             Err(e) => (uncertain(&e.to_string()), None),
@@ -1268,6 +1274,7 @@ pub fn serve_order_boundary_with_planes(
             clock,
             &writer,
             &stop,
+            &ledger,
             &mut inbox.pending_intents,
         );
     }
@@ -1277,6 +1284,7 @@ pub fn serve_order_boundary_with_planes(
             None,
             &writer,
             &stop,
+            &ledger,
             &mut inbox.pending_intents,
         );
     }
@@ -1292,18 +1300,23 @@ fn record_outcome(
     status: DispatchStatus,
     detail: &str,
     pending_intents: &mut [PendingIntent],
-) {
-    if let Err(err) = writer.append_durable(Record::OrderOutcome {
+) -> Option<tape::record::Envelope> {
+    let outcome = match writer.append_durable(Record::OrderOutcome {
         client_order_id: client_order_id.to_owned(),
         origin: origin.to_owned(),
         account: account.to_owned(),
         status,
         detail: detail.to_owned(),
     }) {
-        eprintln!("capture: durable Record::OrderOutcome failed: {err}");
-        stop.trigger("wal_fsync_failed");
-    }
+        Ok(env) => Some(env),
+        Err(err) => {
+            eprintln!("capture: durable Record::OrderOutcome failed: {err}");
+            stop.trigger("wal_fsync_failed");
+            None
+        }
+    };
     note_pending_outcome(pending_intents, origin, account, client_order_id, status);
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1317,7 +1330,7 @@ fn refuse_pre_send(
     reason: &str,
     pending_intents: &mut [PendingIntent],
 ) {
-    record_outcome(
+    let _ = record_outcome(
         writer,
         stop,
         client_order_id,
@@ -3238,6 +3251,15 @@ fn handle_order(
     } else {
         None
     };
+    let cancel_native_id = if is_cancel {
+        match &handled {
+            HandledSubmission::Prepared(prep) => prep.cancel_order_ids.first().cloned(),
+            #[cfg(test)]
+            HandledSubmission::Wire(_) => extract_endpoint_id_param(&ep_cfg, method, target).map(str::to_owned),
+        }
+    } else {
+        None
+    };
     let intent_meta = match &handled {
         HandledSubmission::Prepared(prep) => match write_prepared_wal_bytes(
             prep,
@@ -3366,14 +3388,8 @@ fn handle_order(
         released: is_cancel,
         acted: false,
     });
-    if is_cancel {
-        if let Some(target_client) = cancel_target_client.as_ref() {
-            inbox
-                .live_cancels
-                .remove(&(origin.to_owned(), account.to_owned(), target_client.clone()));
-            ledger.guards().release(origin, target_client);
-        }
-    }
+    // A cancel WAL is not proof of cancellation. Only the matching response
+    // or the keeper's terminal state can retire the resting order's guard.
 
     // The socket was obtained before the WAL. Never sign an expired intent.
     if Instant::now() >= deadline_instant {
@@ -3494,6 +3510,8 @@ fn handle_order(
                         host: connect_host.into(),
                         port: connect_port,
                         ack_channel: ep_cfg.ack_channel.clone(),
+                        reply_order_id_path: ep_cfg.reply_order_id_path.clone(),
+                        cancel_native_id,
                         run_id,
                         intent_seq,
                         probe,
@@ -3644,6 +3662,8 @@ fn handle_order(
                         host: resolved_host.clone(),
                         port: 0,
                         ack_channel: ep_cfg.ack_channel.clone(),
+                        reply_order_id_path: ep_cfg.reply_order_id_path.clone(),
+                        cancel_native_id,
                         run_id,
                         intent_seq,
                         probe,
@@ -3719,6 +3739,8 @@ fn handle_order(
         host: resolved_host,
         port: 0,
         ack_channel: ep_cfg.ack_channel.clone(),
+        reply_order_id_path: ep_cfg.reply_order_id_path.clone(),
+        cancel_native_id,
         run_id,
         intent_seq,
         probe,
@@ -3730,6 +3752,7 @@ fn handle_order(
         None,
         writer,
         stop,
+        ledger,
         &mut inbox.pending_intents,
     );
     inbox.on_dispatch_finished(finished, None, ledger.guards());
@@ -3747,7 +3770,7 @@ fn drain_guard_cancels(
     run_id: u64,
     lane: &mut http::Lane,
     inbox: &mut OrderInbox,
-    guard_book: &GuardBook,
+    ledger: &Ledger,
 ) {
     let now = Instant::now();
     let count = inbox.pending_guard_cancels.len();
@@ -3769,7 +3792,7 @@ fn drain_guard_cancels(
             run_id,
             lane,
             inbox,
-            guard_book,
+            ledger,
         ) {
             inbox.pending_guard_cancels.push_back((defer_until, retry));
         }
@@ -3795,7 +3818,7 @@ fn fire_guard_cancel(
     run_id: u64,
     lane: &mut http::Lane,
     inbox: &mut OrderInbox,
-    guard_book: &GuardBook,
+    ledger: &Ledger,
 ) -> Option<(Option<Instant>, CachedLiveOrder)> {
     let (venue_order_id, ack_seq, tws_order_id) = match &entry.state {
         CachedOrderState::Ready {
@@ -3920,7 +3943,7 @@ fn fire_guard_cancel(
     let (status, accepted, detail, ack_frames) = match entry.endpoint.transport {
         OrderTransport::Http1Tls => {
             let Some(signer) = creds.get(&entry.origin) else {
-                record_outcome(
+                let _ = record_outcome(
                     writer,
                     stop,
                     &cancel_client_id,
@@ -3937,7 +3960,7 @@ fn fire_guard_cancel(
             let Ok(mut headers) =
                 signer.sign_request(method, connect_host, &inbox.cancel_target_buf)
             else {
-                record_outcome(
+                let _ = record_outcome(
                     writer,
                     stop,
                     &cancel_client_id,
@@ -3976,6 +3999,8 @@ fn fire_guard_cancel(
                         host: connect_host.into(),
                         port: connect_port,
                         ack_channel: entry.endpoint.ack_channel,
+                        reply_order_id_path: entry.endpoint.reply_order_id_path.clone(),
+                        cancel_native_id: Some(venue_order_id),
                         run_id,
                         intent_seq,
                         probe,
@@ -4017,7 +4042,7 @@ fn fire_guard_cancel(
                 match (TwsRequest::CancelOrder { order_id: oid }).to_v228_payload() {
                 Ok(b) => b,
                 Err(err) => {
-                    record_outcome(
+                    let _ = record_outcome(
                         writer,
                         stop,
                         &cancel_client_id,
@@ -4043,6 +4068,8 @@ fn fire_guard_cancel(
                         host: entry.host,
                         port: 0,
                         ack_channel: entry.endpoint.ack_channel,
+                        reply_order_id_path: entry.endpoint.reply_order_id_path.clone(),
+                        cancel_native_id: Some(venue_order_id),
                         run_id,
                         intent_seq,
                         probe,
@@ -4079,6 +4106,8 @@ fn fire_guard_cancel(
         host: entry.host,
         port: 0,
         ack_channel: entry.endpoint.ack_channel,
+        reply_order_id_path: entry.endpoint.reply_order_id_path.clone(),
+        cancel_native_id: Some(venue_order_id),
         run_id,
         intent_seq,
         probe,
@@ -4090,9 +4119,10 @@ fn fire_guard_cancel(
         None,
         writer,
         stop,
+        ledger,
         &mut inbox.pending_intents,
     );
-    inbox.on_dispatch_finished(finished, None, guard_book);
+    inbox.on_dispatch_finished(finished, None, ledger.guards());
     None
 }
 
@@ -4105,24 +4135,99 @@ fn uncertain(reason: &str) -> DispatchResult {
         Vec::new(),
     )
 }
-fn http_dispatch(resp: wire::http1::Response, ack: bool) -> (DispatchResult, Option<Vec<u8>>) {
+/// This receipt is independent of the fold cut: the boundary itself made the
+/// dispatch. Both live admission and the audit's physical scan see it first.
+fn uncertain_dispatch(env: &tape::record::Envelope) -> Option<codec::DecodeError> {
+    if let Record::OrderOutcome {
+        origin, status: DispatchStatus::WireUncertain, detail, ..
+    } = &env.record {
+        Some(codec::DecodeError::new(origin, intake::transport::CHANNEL, detail))
+    } else {
+        None
+    }
+}
+
+impl Dispatch {
+    /// Use the run's bindings, not a second grammar for the live path. A wrapped
+    /// entry has no venue frame reader: the same parser also checks it on replay.
+    fn http_identity(&self, codecs: &codec::Codecs, body: &[u8]) -> Result<Option<String>, String> {
+        let channel = self.ack_channel.as_deref();
+        if channel == Some(intake::entry::CHANNEL) {
+            if self.is_cancel {
+                // A cancellation is not an entry proof and can return an empty object.
+                let value: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+                if !value.is_object() || value.get("error").is_some_and(|e| !e.is_null()) {
+                    return Err("invalid cancel acknowledgement".into());
+                }
+                return Ok(None);
+            }
+            return intake::entry::submitted_id(body).map(Some).map_err(str::to_owned);
+        }
+        if let Some(channel) = channel {
+            let events = codecs.decode(&self.origin, channel, &self.account, 0, body)
+                .map_err(|err| err.to_string())?;
+            if self.is_cancel {
+                let Some(target) = &self.cancel_native_id else {
+                    return Err("cancel has no native target".into());
+                };
+                if !events.iter().any(|e| matches!(e, view::Event::AccountEvidence {
+                    fact: view::AccountFact::OrderCancellation { order_id, .. }, ..
+                } if order_id == target)) {
+                    return Err("acknowledgement does not cancel the requested order".into());
+                }
+                return Ok(None);
+            }
+            let id = extract_reply_order_id(body, &self.reply_order_id_path)
+                .ok_or("missing native submission id")?;
+            if !events.iter().any(|e| matches!(e, view::Event::OrderState {
+                order_id, client_order_id, ..
+            } if *order_id == id && (client_order_id.is_empty() || *client_order_id == self.client_order_id))) {
+                return Err("acknowledgement does not identify the submitted order".into());
+            }
+            return Ok(Some(id));
+        }
+        // The HTTP result envelope is the sole acknowledgement on endpoints
+        // with no separate frame reader. A 2xx may still carry a failed result.
+        let value: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        if self.is_cancel {
+            let Some([result]) = value["results"].as_array().map(Vec::as_slice) else {
+                return Err("missing individual cancellation result".into());
+            };
+            if result["success"].as_bool() != Some(true) || self.cancel_native_id.is_none()
+                || result["order_id"].as_str() != self.cancel_native_id.as_deref() {
+                return Err("cancellation not confirmed for requested order".into());
+            }
+            return Ok(None);
+        }
+        if value["success"].as_bool() != Some(true)
+            || value["success_response"].get("client_order_id")
+                .is_some_and(|v| v.as_str() != Some(self.client_order_id.as_str())) {
+            return Err("entry not confirmed for submitted client".into());
+        }
+        let id = extract_reply_order_id(body, &self.reply_order_id_path)
+            .ok_or("missing native submission id")?;
+        Ok(Some(id))
+    }
+}
+
+fn http_dispatch(
+    resp: wire::http1::Response,
+    dispatch: &Dispatch,
+    codecs: &codec::Codecs,
+) -> (DispatchResult, Option<String>) {
     match resp.status {
         200..=299 => {
-            let reply_body = (!resp.body.is_empty()).then(|| resp.body.clone());
-            let frames = if !resp.body.is_empty() && ack {
+            let checked = dispatch.http_identity(codecs, &resp.body);
+            let frames = if checked.is_err() || dispatch.ack_channel.is_some() {
                 vec![(resp.status, resp.body)]
             } else {
                 Vec::new()
             };
-            (
-                (
-                    DispatchStatus::Accepted,
-                    true,
-                    format!("http {}", resp.status),
-                    frames,
-                ),
-                reply_body,
-            )
+            match checked {
+                Ok(id) => ((DispatchStatus::Accepted, true, format!("http {}", resp.status), frames), id),
+                Err(why) => ((DispatchStatus::WireUncertain, true,
+                    format!("wire_uncertain: http {}: {why}", resp.status), frames), None),
+            }
         }
         // HTTP 409 Conflict can indicate a duplicate accepted order: treat
         // conservatively as WireUncertain so active reserves are NEVER released!
@@ -4180,6 +4285,8 @@ struct Dispatch {
     host: String,
     port: u16,
     ack_channel: Option<String>,
+    reply_order_id_path: Vec<String>,
+    cancel_native_id: Option<String>,
     run_id: u64,
     intent_seq: u64,
     probe: WriteProbe,
@@ -4193,6 +4300,7 @@ impl Dispatch {
         response_ns: Option<u64>,
         writer: &TapeWriter,
         stop: &StopSignal,
+        ledger: &Ledger,
         pending_intents: &mut [PendingIntent],
     ) -> DispatchFinished {
         let (status, accepted, detail, ack_frames) = result;
@@ -4209,7 +4317,7 @@ impl Dispatch {
             cancel_target_client,
             ..
         } = self;
-        record_outcome(
+        let outcome = record_outcome(
             writer,
             stop,
             &client_order_id,
@@ -4219,8 +4327,23 @@ impl Dispatch {
             &detail,
             pending_intents,
         );
+        // The outcome was written from the dispatch, not from the reply. It binds
+        // uncertainty even if the venue response is inside a capture wrapper or absent.
+        if let Some(env) = outcome {
+            if let Some(why) = uncertain_dispatch(&env) {
+                ledger.refuse(&env, &why);
+            }
+        }
         let mut ack_seq = None;
-        if let Some(ack_ch) = ack_channel.as_deref() {
+        // An untrusted reply must not enter the ordinary account reader as a
+        // statement about some *other* order. Keep its bytes bound to this WAL;
+        // intake::entry never admits a WireUncertain outcome as an entry proof.
+        let response_channel = if status == DispatchStatus::WireUncertain && !ack_frames.is_empty() {
+            Some(intake::entry::CHANNEL)
+        } else {
+            ack_channel.as_deref()
+        };
+        if let Some(ack_ch) = response_channel {
             for (frame_kind, ack_body) in ack_frames {
                 let frame = if ack_ch == intake::entry::CHANNEL {
                     let reply = intake::entry::Reply {

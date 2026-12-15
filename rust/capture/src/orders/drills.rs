@@ -1699,11 +1699,9 @@ fn leased_drill(dir: &std::path::Path, mode: &'static str) {
         let accept = || requests.recv_timeout(patience).expect("request");
         let (id, mut held) = accept();
         assert_eq!(id, "held");
-        let answer = |peer: &mut StreamOwned<ServerConnection, std::net::TcpStream>| {
-            peer.write_all(
-                b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .expect("201");
+        let answer = |peer: &mut StreamOwned<ServerConnection, std::net::TcpStream>, id: &str| {
+            let body = format!(r#"{{"order_id":"ex-{id}","client_order_id":"{id}","fill_count":"0.00","remaining_count":"5.00","ts_ms":1796885233179}}"#);
+            write!(peer, "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).expect("201");
             peer.flush().expect("flush");
         };
         if mode == "cooldown" {
@@ -1714,11 +1712,11 @@ fn leased_drill(dir: &std::path::Path, mode: &'static str) {
         if mode == "reverse" {
             let (id, mut early) = accept();
             assert_eq!(id, "early");
-            answer(&mut early);
+            answer(&mut early, "early");
         }
         wait.recv_timeout(patience).expect("test end");
         if mode == "reverse" {
-            answer(&mut held);
+            answer(&mut held, "held");
         }
         if mode == "cooldown" {
             held.write_all(b"}").expect("tail");
@@ -1995,7 +1993,8 @@ fn a_reply_the_decoder_refuses_closes_its_origin_to_new_orders_for_the_run() {
     let send_order = |cid: &str| submitter.send(&command(cid, "3.00", 5_000_000_000));
 
     assert_eq!(send_order("before").expect("before"), "http 201");
-    assert_eq!(send_order("garbled").expect("garbled"), "http 201");
+    assert!(send_order("garbled").expect("in flight").split_once(": ")
+        .is_some_and(|(status, _)| status == "wire_uncertain"));
     let refusal = send_order("after")
         .expect_err("the origin's state has a gap")
         .to_string();
@@ -2045,6 +2044,96 @@ fn a_reply_the_decoder_refuses_closes_its_origin_to_new_orders_for_the_run() {
         ]
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// A reply to a wrapped order is about the dispatch's venue, not the local
+/// recorder. Hold the applier inside a read through the whole completion.
+#[test]
+fn wrapped_reply_refuses_the_dispatch_origin_before_the_fold_and_on_replay() {
+    use super::{http_dispatch, uncertain_dispatch, Dispatch};
+    use crate::applier::{spawn_custody, Undecoded};
+    use std::sync::mpsc;
+    use tape::record::Seq;
+    use wire::write::WriteProbe;
+
+    let dir = scratch("wrapped-ack");
+    let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
+    let stop = StopSignal::new();
+    let (fold, ledger) = spawn_custody(
+        writer.clone(), writer.tap(usize::MAX).expect("tap"), None, None,
+        Arc::new(crate::latency::LatencyRegistry::new()), stop.clone(),
+    ).expect("applier");
+    let run_id = tape::clock::now().wall_ns;
+    writer.append_durable(Record::Began {
+        run_id, monotonic_clock: tape::clock::MONOTONIC_CLOCK.into(), binary_sha256: [0; 32],
+    }).expect("begin");
+    let origin = "polymarket-us";
+    let account = "drill-account";
+    let client = "wrapped";
+    let intent_seq = writer.append_durable(Record::OrderIntent {
+        client_order_id: client.into(), origin: origin.into(), account: account.into(),
+        asset: "USD".into(), worst_debit: "1.00".into(), worst_loss: "1.00".into(),
+        deadline_monotonic_ns: u64::MAX, payload: b"{}".to_vec(),
+    }).expect("intent").seq.0;
+    let dispatch = Dispatch {
+        pending: None, client_order_id: client.into(), origin: origin.into(), account: account.into(),
+        host: "localhost".into(), port: 443, ack_channel: Some(intake::entry::CHANNEL.into()),
+        reply_order_id_path: vec!["id".into()], cancel_native_id: None, run_id, intent_seq,
+        probe: WriteProbe::new(|| tape::clock::now().monotonic_ns, u64::MAX, Instant::now()),
+        is_cancel: false, cancel_target_client: None,
+    };
+    let codecs = codec::declared().expect("declared");
+    let reply = |body: &[u8]| http_dispatch(wire::http1::Response {
+        status: 200, headers: vec![], body: body.to_vec(),
+    }, &dispatch, &codecs);
+    let ((accepted, ..), native) = reply(br#"{"id":"a","executions":[{"order":{"id":"a"}}]}"#);
+    assert_eq!(accepted, DispatchStatus::Accepted);
+    assert_eq!(native.as_deref(), Some("a"));
+    for bad in [b"".as_slice(), b"{", br#"{"id":""}"#, br#"{"id":"a","executions":{}}"#] {
+        let ((status, ..), native) = reply(bad);
+        assert_eq!(status, DispatchStatus::WireUncertain);
+        assert!(native.is_none());
+    }
+    let (result, native) = reply(br#"{"id":"a","executions":[{"order":{"id":"b"}}]}"#);
+    assert!(native.is_none());
+    let (signal, frozen) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let blocked = ledger.ask(writer.next_seq(), move |_| {
+        signal.send(()).expect("frozen");
+        let _ = wait.recv();
+    }).expect("freeze");
+    frozen.recv_timeout(Duration::from_secs(5)).expect("frozen");
+    let finished = dispatch.finish(result, None, &writer, &stop, &ledger, &mut []);
+    assert_eq!(finished.status, DispatchStatus::WireUncertain);
+    let refusal = ledger.undecoded(origin).expect("blocked before fold");
+    assert_eq!(refusal.seq, Seq(intent_seq + 1));
+    assert_eq!(ledger.undecoded("capture"), None);
+    assert_eq!(ledger.undecoded("kalshi"), None);
+    resume.send(()).expect("resume");
+    blocked.wait().expect("release");
+    assert!(ledger.now(move |f| f.view.open_reserves().contains_key(&(
+        origin.into(), account.into(), client.into(),
+    ))).expect("reserve"));
+    stop.trigger("done");
+    writer.close("done").expect("close");
+    fold.join().expect("join");
+    let mut cold = Undecoded::default();
+    let mut reader = TapeReader::open(&dir).expect("read");
+    let mut wrapped = false;
+    while let Some(env) = reader.read_next().expect("read") {
+        cold.note(&env, uncertain_dispatch(&env).as_ref());
+        if let Record::Frame { origin: wrapper, channel, payload, .. } = env.record {
+            assert_eq!(wrapper, "capture");
+            assert_eq!(channel, intake::entry::CHANNEL);
+            let actual: intake::entry::Reply = serde_json::from_slice(&payload).expect("wrapper");
+            assert_eq!((actual.origin.as_str(), actual.intent_seq, actual.run_id), (origin, intent_seq, run_id));
+            wrapped = true;
+        }
+    }
+    assert!(wrapped);
+    assert_eq!(cold.of(origin), Some(&refusal));
+    assert_eq!(cold.of("capture"), None);
+    fs::remove_dir_all(dir).expect("scratch");
 }
 
 /// An order request names an order and nothing of the venue's wire. Capture writes the venue's
@@ -2839,6 +2928,7 @@ mod guard_cancel_drills {
                 boundary_stop,
                 run_id,
                 Some(guard_ch),
+                codec::declared().expect("fixture bindings"),
             );
         });
 
@@ -3215,6 +3305,7 @@ mod guard_cancel_drills {
                 boundary_stop,
                 run_id,
                 None,
+                codec::declared().expect("fixture bindings"),
             );
         });
 
@@ -3830,6 +3921,7 @@ mod plane1_custody_drills {
                     run_id,
                     Some(guard_ch),
                     planes,
+                    codec::declared().expect("fixture bindings"),
                 );
             })
         };
@@ -4218,6 +4310,7 @@ mod plane1_custody_drills {
                     run_id,
                     None,
                     planes,
+                    codec::declared().expect("fixture bindings"),
                 );
             })
         };

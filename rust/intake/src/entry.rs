@@ -36,6 +36,24 @@ impl Reply {
         })
     }
 }
+/// The native identity in an entry acknowledgement. The order boundary checks the
+/// same bytes before admitting another order; the fold additionally binds the WAL.
+pub fn submitted_id(body: &[u8]) -> Result<String, &'static str> {
+    let reply: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "invalid submit response")?;
+    let id = reply["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing native submission id")?;
+    if let Some(executions) = reply.get("executions") {
+        let rows = executions.as_array().ok_or("invalid execution array")?;
+        if rows.iter().any(|e| e["order"]["id"].as_str() != Some(id)) {
+            return Err("submission response changes native order");
+        }
+    }
+    Ok(id.to_owned())
+}
+
 pub(crate) fn accept(
     folded: &mut view::Folded,
     ops: &mut Vec<view::Op>,
@@ -122,28 +140,17 @@ pub(crate) fn accept(
         {
             return Err("unbound order entry wire");
         }
-        let reply: serde_json::Value =
-            serde_json::from_slice(&x.body).map_err(|_| "invalid submit response")?;
-        let id = reply["id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or("missing native submission id")?;
-        if let Some(executions) = reply.get("executions") {
-            let rows = executions.as_array().ok_or("invalid execution array")?;
-            if rows.iter().any(|e| e["order"]["id"].as_str() != Some(id)) {
-                return Err("submission response changes native order");
-            }
-        }
+        let id = submitted_id(&x.body)?;
         let bound = folded.view.bind_entry(
             key.clone(),
-            id,
+            &id,
             version.clone(),
             doc.version().clone(),
             env.seq.0,
         );
         ops.push(view::Op::BindEntry {
             key,
-            id: id.to_owned(),
+            id,
             request: version,
             reply: doc.version().clone(),
         });

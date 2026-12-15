@@ -51,6 +51,7 @@ fn boundary(test: impl FnOnce(&Submitter, &TapeWriter, &StopSignal)) {
             signal,
             run_id,
             None,
+            codec::declared().expect("fixture bindings"),
         )
     });
     let client = Submitter::new(&dir);
