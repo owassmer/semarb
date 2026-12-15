@@ -62,7 +62,6 @@ struct BookMeta {
     quote: Option<String>,
     asset_pair: bool,
     direct_series: Option<Vec<u8>>,
-    has_legs: bool,
 }
 
 fn param_value<'a>(params: &'a [Param], label: &[u8]) -> Option<&'a ParamValue> {
@@ -91,10 +90,9 @@ fn param_text(params: &[Param], label: &[u8]) -> Option<String> {
 
 fn extract_book_meta(params: &[Param], has_legs: bool) -> BookMeta {
     if has_legs {
-        return BookMeta {
-            has_legs: true,
-            ..BookMeta::default()
-        };
+        // A combined payoff has no declared one-to-one basis. Its
+        // observed price remains eligible for prospective discovery.
+        return BookMeta::default();
     }
     let asset_pair = [b"base_currency".as_slice(), b"quote_currency"]
         .iter()
@@ -116,7 +114,6 @@ fn extract_book_meta(params: &[Param], has_legs: bool) -> BookMeta {
         quote,
         asset_pair,
         direct_series,
-        has_legs: false,
     }
 }
 
@@ -570,9 +567,6 @@ impl Public {
     }
 
     pub(super) fn index_book(&mut self, origin: &str, key: &Key) {
-        if self.catalog.book_meta.get(key).is_some_and(|m| m.has_legs) {
-            return;
-        }
         let entry = (origin.to_owned(), key.clone());
         // One live position per book. Each series reads just the changes
         // since its previous publication, regardless of elapsed wall time.
@@ -829,9 +823,7 @@ impl Public {
             }
             for cell in view.market.cells() {
                 let key = scoped_key(cell.listing.id());
-                if !self.catalog.book_meta.get(&key).is_some_and(|m| m.has_legs) {
-                    self.index_book(&cell.origin, &key);
-                }
+                self.index_book(&cell.origin, &key);
             }
         }
         for event in events {
@@ -851,9 +843,7 @@ impl Public {
             } = event
             {
                 let key = scoped_key(listing.id());
-                if !self.catalog.book_meta.get(&key).is_some_and(|m| m.has_legs) {
-                    self.index_book(origin, &key);
-                }
+                self.index_book(origin, &key);
             }
         }
         self.record_at(

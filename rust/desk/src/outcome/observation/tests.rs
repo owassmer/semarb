@@ -2670,6 +2670,10 @@ fn check_response(delayed: bool) {
     let mut late = Head::new(&risk());
     let mut view = view::Folded::default();
     let id = exact::name::Agreement::of(Scoped::of(b"response control", b"reciprocal"));
+    // A composite book can lead a fixing without a declared linear basis.
+    for observer in [&mut head, &mut late] {
+        observer.public.declare_listing(&id, &[], true);
+    }
     let mut seq = 0;
     let mut issued = 0;
     let mut frozen: Option<(f64, f64, f64)> = None;
