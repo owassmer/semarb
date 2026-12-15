@@ -7126,7 +7126,7 @@ impl View {
             .code();
 
         let Some((contract, spec)) = self.select_contract(listing, &ctx, at)? else {
-            return Err("missing_venue_terms");
+            return Err("missing_venue_terms: no contract spec applies to the listing");
         };
         if contract.origin != origin {
             return Err("foreign_contract_spec");
@@ -7309,7 +7309,7 @@ impl View {
         }
 
         let Some((_, f_id, fold_spec)) = order_fold else {
-            return Err("missing_venue_terms");
+            return Err("missing_venue_terms: no order fee fold applies to the listing");
         };
         let mut term_ids_used = vec![c_id, f_id];
         // Pin each independent schedule through reservation and WAL revalidation.
@@ -7326,14 +7326,14 @@ impl View {
                     .exchange
                     .as_ref()
                     .and_then(|exchange| exchange.quote_increment.as_ref())
-                    .ok_or("missing_venue_terms")?;
+                    .ok_or("missing_venue_terms: no balance precision applies and the contract states no quote increment")?;
                 find_scalar(field.as_bytes())
                     .and_then(to_pos_q)
                     .ok_or("invalid_listing_quote_increment")?
             }
         };
         let Some((_, tf_id, t_formula)) = taker_formula else {
-            return Err("missing_venue_terms");
+            return Err("missing_venue_terms: no taker fee formula applies to the listing");
         };
 
         let mut fee_term_roles = BTreeMap::from([(tf_id.clone(), TermRole::Taker)]);

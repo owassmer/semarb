@@ -249,7 +249,7 @@ fn every_deribit_series_is_in_its_declared_unit() {
                 assert!(unit.quantity(&value) == value.scaled(Sign::Pos, &hundredth()), "{measure}: a percent");
             }
             "underlying price" | "mark price" => {
-                let parameter = if kind == "mark price" { "quote currency" } else { "counter currency" };
+                let parameter = if kind == "mark price" { "quote_currency" } else { "counter currency" };
                 let Dimension::Asset { asset } = unit.numerator() else {
                     panic!("{measure}: a price is an amount of an asset");
                 };
@@ -294,7 +294,7 @@ fn the_markprice_channel_states_every_options_mark_volatility_as_a_fraction() {
                 let Dimension::Asset { asset } = unit.numerator() else {
                     panic!("a mark price is an amount of an asset");
                 };
-                assert!(asset.id().registry() == b"deribit instrument quote currency" && asset.id().code() == stream_label.as_bytes());
+                assert!(asset.id().registry() == b"deribit instrument quote_currency" && asset.id().code() == stream_label.as_bytes());
             }
             other => panic!("the markprice channel states no {other}"),
         }

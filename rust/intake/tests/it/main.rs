@@ -12,6 +12,7 @@ mod accounts;
 mod agreement_params;
 mod book_lane;
 mod book_reader;
+mod books_resolve;
 mod coinbase_futures_unit;
 mod delivery;
 mod history_coverage;

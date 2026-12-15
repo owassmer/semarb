@@ -439,7 +439,7 @@
     "tick_size": {
       "declares": "tick",
       "role": {"kind": "price increment"},
-      "unit": {"asset": {"subject": "quote currency"}, "scale": "1"},
+      "unit": {"asset": {"subject": "quote_currency"}, "scale": "1"},
       "subject": {"registry": "polymarket-intl token"},
       "slots": {
         "publisher": {

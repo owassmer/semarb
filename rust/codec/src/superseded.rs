@@ -63,6 +63,10 @@ pub const CHANGES: &[Change] = &[
         commit: "planes",
         read: planes_as_this_build_places,
     },
+    Change {
+        commit: "contract-spec-members",
+        read: contract_spec_members_as_this_build_states,
+    },
 ];
 
 /// The place in [`CHANGES`] of the change `commit` made.
@@ -372,6 +376,67 @@ fn history_and_completion_by_name(doc: &mut Value) -> Result<(), DecodeError> {
             };
             if let Some(stamped) = pagination.remove("stamp_genesis") {
                 pagination.insert("stamp_complete".to_owned(), stamped);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// contract-spec-members: a contract spec states how a venue's own records are read for what a
+/// contract is: which of a product's fields are its base, its fee asset and its quote increment
+/// (`exchange`), where its trading closes (`trading_close`), the currency it settles in
+/// (`settlement_currency`). Those three were added to the kind after declarations were recorded,
+/// and a contract spec recorded before one reads with it as this build's declaration of the same
+/// origin states it in the contract spec of the same id. A member the recorded spec states keeps
+/// its recorded value, a spec this build does not state reads as recorded, and no other member is
+/// added (a measured award an earlier change reads away stays away).
+fn contract_spec_members_as_this_build_states(doc: &mut Value) -> Result<(), DecodeError> {
+    let refused = |detail: String| DecodeError::new("terms", DECLARATIONS, detail);
+    let Some(object) = doc.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(origin) = object.get("origin").and_then(Value::as_str).map(str::to_owned) else {
+        return Ok(());
+    };
+    let Some(Value::Array(terms)) = object.get_mut("terms") else {
+        return Ok(());
+    };
+    let mut ours = None;
+    for (_, payload) in crate::codecs::SOURCES {
+        let declared: Value = serde_json::from_slice(payload).map_err(|e| refused(format!("this build's declaration: {e}")))?;
+        if declared.get("origin").and_then(Value::as_str) == Some(origin.as_str()) {
+            ours = Some(declared);
+            break;
+        }
+    }
+    let Some(Value::Array(our_terms)) = ours.as_mut().and_then(|declared| declared.get_mut("terms")).map(Value::take) else {
+        return Ok(());
+    };
+    for term in terms {
+        let Some(id) = term.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        let Some(Value::Object(rule)) = term.get_mut("rule") else {
+            continue;
+        };
+        if rule.get("kind").and_then(Value::as_str) != Some("contract_spec") {
+            continue;
+        }
+        let Some(Value::Object(our_rule)) = our_terms
+            .iter()
+            .find(|our| our.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            .and_then(|our| our.get("rule"))
+        else {
+            continue;
+        };
+        if our_rule.get("kind") != rule.get("kind") {
+            continue;
+        }
+        // The members the kind gained that say how the venue's records are read; a rule an earlier
+        // change reads away (a measured award) stays away.
+        for (member, value) in our_rule {
+            if matches!(member.as_str(), "exchange" | "trading_close" | "settlement_currency") && !rule.contains_key(member) {
+                rule.insert(member.clone(), value.clone());
             }
         }
     }

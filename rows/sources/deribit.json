@@ -425,7 +425,7 @@
         },
         {
           "at": "$.quote_currency",
-          "states": "quote currency",
+          "states": "quote_currency",
           "as": "asset"
         },
         {"at": "$.counter_currency", "states": "counter currency", "as": "asset"},
@@ -615,7 +615,7 @@
     "price_index": {
       "declares": "tick",
       "role": {"kind": "index price"},
-      "unit": {"asset": {"subject": "quote currency"}, "scale": "1"},
+      "unit": {"asset": {"subject": "quote_currency"}, "scale": "1"},
       "subject": {"registry": "deribit price index"},
       "provenance": [
         {
@@ -990,7 +990,7 @@
     "ticker_mark_price": {
       "declares": "tick",
       "role": {"kind": "mark price"},
-      "unit": {"asset": {"subject": "quote currency"}, "scale": "1"},
+      "unit": {"asset": {"subject": "quote_currency"}, "scale": "1"},
       "subject": {"registry": "deribit instrument"},
       "when": [
         {
@@ -1058,7 +1058,7 @@
       ]
     },
     "markprice_iv": {"declares": "tick", "role": {"kind": "implied volatility", "basis": "annual", "side": "mark"}, "unit": {"ratio": "1"}, "subject": {"registry": "deribit instrument"}, "provenance": [{"doc_key": "deribit_asyncapi", "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b", "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json", "from": "Options mark price updates for the given `index_name`.", "through": "Options mark price updates for the given `index_name`."}, {"doc_key": "deribit_asyncapi", "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b", "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json", "from": "\"iv\": 0.9", "through": "\"iv\": 0.9"}], "slots": {"publisher": {"value": "deribit", "as": "name"}, "measure": {"value": "deribit options mark iv", "as": "name"}, "series": {"at": "$.instrument_name", "as": "name"}, "value": {"at": "$.iv", "as": "decimal"}, "at": {"at": "$.timestamp", "as": "unix_millis"}}, "fields": [], "withheld": ["$.mark_price"]},
-    "markprice_mark_price": {"declares": "tick", "role": {"kind": "mark price"}, "unit": {"asset": {"subject": "quote currency"}, "scale": "1"}, "subject": {"registry": "deribit instrument"}, "provenance": [{"doc_key": "deribit_asyncapi", "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b", "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json", "from": "Options mark price updates for the given `index_name`.", "through": "Options mark price updates for the given `index_name`."}, {"doc_key": "deribit_asyncapi", "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b", "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json", "from": "The mark price for the instrument", "through": "The mark price for the instrument"}], "slots": {"publisher": {"value": "deribit", "as": "name"}, "measure": {"value": "deribit options mark price", "as": "name"}, "series": {"at": "$.instrument_name", "as": "name"}, "value": {"at": "$.mark_price", "as": "decimal"}, "at": {"at": "$.timestamp", "as": "unix_millis"}}, "fields": [], "withheld": ["$.iv"]}
+    "markprice_mark_price": {"declares": "tick", "role": {"kind": "mark price"}, "unit": {"asset": {"subject": "quote_currency"}, "scale": "1"}, "subject": {"registry": "deribit instrument"}, "provenance": [{"doc_key": "deribit_asyncapi", "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b", "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json", "from": "Options mark price updates for the given `index_name`.", "through": "Options mark price updates for the given `index_name`."}, {"doc_key": "deribit_asyncapi", "sha256": "9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b", "file": "sources/9ecf01baf9e7fca53365c7cd3f8466832b80409cbde49b6117b780c82c09d85b.json", "from": "The mark price for the instrument", "through": "The mark price for the instrument"}], "slots": {"publisher": {"value": "deribit", "as": "name"}, "measure": {"value": "deribit options mark price", "as": "name"}, "series": {"at": "$.instrument_name", "as": "name"}, "value": {"at": "$.mark_price", "as": "decimal"}, "at": {"at": "$.timestamp", "as": "unix_millis"}}, "fields": [], "withheld": ["$.iv"]}
   },
   "messages": {
     "deribit.instruments": {

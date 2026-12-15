@@ -290,3 +290,42 @@ fn a_subscription_declared_as_an_envelope_grammar_reads_as_its_messages() {
         }
     }
 }
+
+/// The contract specs a declaration recorded on Dec 11 (the Ashburn recording, schema 1, terms
+/// alone) states, as this build reads them: each reads with every member this build's spec of the
+/// same id states and it does not (Coinbase's spot spec gains which product fields are its base,
+/// its fee asset and its quote increment; PMUS's gains its settlement currency and its trading
+/// close), and every member it states keeps its recorded value.
+#[test]
+fn a_contract_spec_recorded_before_its_members_reads_with_this_builds() {
+    for origin in ["coinbase", "polymarket-us"] {
+        let recorded = fixture(&format!("ashburn_20261211/{origin}.json"));
+        let read: Value = serde_json::from_slice(&read_recorded(&recorded).expect("reads")).expect("json");
+        let before: Value = serde_json::from_slice(&recorded).expect("json");
+        let today: Value = serde_json::from_slice(
+            &std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../rows/sources/{origin}.json"))).expect("today's"),
+        )
+        .expect("json");
+        let spec = |doc: &Value, id: &str| -> Option<serde_json::Map<String, Value>> {
+            doc["terms"].as_array()?.iter().find(|term| term["id"] == id)?["rule"].as_object().cloned()
+        };
+        let mut filled = 0;
+        for term in before["terms"].as_array().expect("terms") {
+            if term["rule"]["kind"] != "contract_spec" {
+                continue;
+            }
+            let id = term["id"].as_str().expect("an id");
+            let (then, now, ours) = (spec(&before, id).expect("recorded"), spec(&read, id).expect("read"), spec(&today, id).expect("today's"));
+            for (member, value) in &then {
+                assert!(now.get(member) == Some(value), "{origin} {id}: {member} keeps its recorded value");
+            }
+            for (member, value) in &ours {
+                if matches!(member.as_str(), "exchange" | "trading_close" | "settlement_currency") && !then.contains_key(member) {
+                    assert!(now.get(member) == Some(value), "{origin} {id}: {member} reads as this build states it");
+                    filled += 1;
+                }
+            }
+        }
+        assert!(filled > 0, "{origin}: Dec 11's contract specs predate members this build states");
+    }
+}

@@ -371,7 +371,7 @@
     "index_price": {
       "declares": "tick",
       "role": {"kind": "index price"},
-      "unit": {"asset": {"subject": "quote currency"}, "scale": "1"},
+      "unit": {"asset": {"subject": "quote_currency"}, "scale": "1"},
       "subject": {"registry": "okx index"},
       "when": [
         {
