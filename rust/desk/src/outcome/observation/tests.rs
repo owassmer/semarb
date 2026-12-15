@@ -2762,6 +2762,45 @@ fn check_response(delayed: bool) {
     eprintln!("response control delayed={delayed}: {issued} forecasts, {scored} scores, squared loss {loss}, persistence {baseline}");
     let (mut head, view, law) = current.unwrap();
     head.public.check_commitment();
+    let at = law.reference_ms;
+    let mut priced = head.law(&fixing(at + 61_000), &instant(at)).unwrap();
+    let strike = head.paths[&brti()].value(at).unwrap();
+    let unconditioned = priced.below(strike, true).unwrap();
+    head.public
+        .at(&view, &head.units)
+        .condition(&brti(), &mut priced, std::slice::from_ref(strike))
+        .unwrap();
+    assert!(!priced.market.is_empty());
+    assert!(priced.below(strike, true).unwrap() != unconditioned);
+
+    let mut corrected = head.snapshot();
+    let correction = spot(at, &strike.add(&Q::one()));
+    corrected.observe(&correction).unwrap();
+    corrected
+        .public
+        .record(
+            &view,
+            &[correction],
+            seq + 1,
+            view::Stamp {
+                wall_ns: u64::try_from(at).unwrap() * 1_000_000 + 1,
+                monotonic_ns: seq + 1,
+            },
+            &corrected.paths,
+            &corrected.units,
+        )
+        .unwrap();
+    corrected.public.check_commitment();
+    assert!(corrected
+        .public
+        .at(&view, &corrected.units)
+        .response_bounds(&brti(), &law)
+        .is_none());
+    assert!(head
+        .public
+        .at(&view, &head.units)
+        .response_bounds(&brti(), &law)
+        .is_some());
     if !delayed {
         head.public.reset_basis();
         head.public.check_commitment();

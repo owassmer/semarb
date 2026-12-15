@@ -811,7 +811,19 @@ impl Public {
             let at_ms = i64::try_from(instant_ns(at)?.div_euclid(ns_per_ms))
                 .map_err(|_| "publisher clock overflow")?;
             let spot = q_f64(&unit.quantity(value));
-            if spot <= 0.0 || !spot.is_finite() || !paths.contains_key(&series) {
+            let Some(path) = paths.get(&series) else {
+                continue;
+            };
+            // Revisions of either training inputs or labels invalidate
+            // the learned response. A fresh fit spends a new risk share.
+            if path.disputed.contains(&at_ms) {
+                if let Some(mut old) = self.responses.remove(&series) {
+                    old.withdraw(&series, &mut self.commitment);
+                    self.leads.record(&series);
+                }
+                continue;
+            }
+            if spot <= 0.0 || !spot.is_finite() {
                 continue;
             }
             // Layer A: Tick-0 declared metadata links with continuous prospective e-process accountability.

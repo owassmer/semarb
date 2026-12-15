@@ -65,20 +65,13 @@ impl Responses {
         stamp: Stamp,
         commitment: &mut Commitment,
     ) {
-        for book in self.live.keys() {
-            commitment.set(response_key(series, book), None);
-        }
-        self.live.clear();
+        self.withdraw(series, commitment);
         // Both forecasts were frozen before this label. An external
         // source must also beat the publisher's own fitted dynamics.
-        let own = match self
+        let own = self
             .pending
             .get(&Source::Publication)
-            .and_then(|t| t.forecast)
-        {
-            Some(value) => value,
-            None => 0.0,
-        };
+            .and_then(|t| t.forecast);
         for (book, trial) in std::mem::take(&mut self.pending) {
             let fit = self.fits.get_mut(&book).expect("issued response fit");
             if cut <= trial.cut
@@ -92,8 +85,15 @@ impl Responses {
             if let Some(prediction) = trial.forecast {
                 fit.score.update(actual, prediction, fit.alpha);
                 if book != Source::Publication {
-                    fit.incremental
-                        .update(actual - own, prediction - own, fit.alpha);
+                    // With no active publisher innovation its forecast is
+                    // persistence. Keep that trial in the comparison too.
+                    match own {
+                        Some(value) => {
+                            fit.incremental
+                                .update(actual - value, prediction - value, fit.alpha)
+                        }
+                        None => fit.incremental.update(actual, prediction, fit.alpha),
+                    }
                 }
             }
             fit.xx += trial.change * trial.change;
@@ -124,7 +124,8 @@ impl Responses {
             return Ok(None);
         }
         let change = source.value.ln() - old.value.ln();
-        if change != 0.0 {
+        if change != 0.0 && i128::from(anchor.at_ms) * 1_000_000 <= i128::from(anchor.stamp.wall_ns)
+        {
             let fit = match self.fits.entry(book.clone()) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => entry.insert(Fit {
@@ -206,6 +207,13 @@ impl Responses {
             }
             commitment.set(response_key(series, book), Some(hash.finalize().into()));
         }
+    }
+
+    pub fn withdraw(&mut self, series: &Series, commitment: &mut Commitment) {
+        for source in self.live.keys() {
+            commitment.set(response_key(series, source), None);
+        }
+        self.live.clear();
     }
 
     pub fn retire(
