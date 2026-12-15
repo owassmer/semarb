@@ -175,8 +175,8 @@ fn grade_asset_dispute_and_withdrawal_are_not_interchangeable() -> Result<(), St
     append(&mut absent, "kalshi", "venue/terms", include_bytes!("../../../../rows/sources/kalshi.json"));
     append(&mut absent, "kalshi", "rest/markets", include_bytes!("../fixtures/kalshi_settled_markets.json"));
     let bare = absent.listing(&listings[0].agreement).unwrap();
-    let missing = Compiler::default().compile(&absent, &bare).err().expect("no source");
-    assert_eq!(worker.compile(&absent, &bare).err(), Some(missing));
+    let missing = Compiler::default().compile(&absent, &bare).map(|_| ()).expect_err("no source");
+    assert_eq!(worker.compile(&absent, &bare).map(|_| ()), Err(missing));
     let witness = proof[0].clone();
     let replacement = view::RetainedSourceDocument::from_bytes(
         witness.version.source,
@@ -192,9 +192,9 @@ fn grade_asset_dispute_and_withdrawal_are_not_interchangeable() -> Result<(), St
         &replacement.into_event(),
     );
     let fresh = view.listing(&listings[0].agreement).unwrap();
-    let cold = Compiler::default().compile(&view, &fresh).err().expect("rival edition");
-    assert_eq!(worker.compile(&view, &fresh).err(), Some(cold.clone()));
-    assert_eq!(c.compile(&view, &fresh).err(), Some(cold));
+    let cold = Compiler::default().compile(&view, &fresh).map(|_| ()).expect_err("rival edition");
+    assert_eq!(worker.compile(&view, &fresh).map(|_| ()), Err(cold.clone()));
+    assert_eq!(c.compile(&view, &fresh).map(|_| ()), Err(cold));
     Ok(())
 }
 
