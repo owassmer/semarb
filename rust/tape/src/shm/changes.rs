@@ -13,6 +13,14 @@
 //! entry it wants overwritten and is told so ([`Gap`]), with the positions it did not see; the
 //! cells it reads hold the latest state of everything those entries named. Nothing is skipped
 //! silently, and a writer never waits for a reader.
+//!
+//! Several threads write, and an entry's published position guards a reader against one of them.
+//! So an entry has one writer at a time: the header states how far the runs are whole (every
+//! position below it is of a run whose writer has finished), and a writer about to reuse an entry
+//! waits until that has passed the position the entry last held. It waits only for a writer that
+//! is inside a run a whole ring behind it, which is a thread the machine has stopped running;
+//! without the wait the two write the same entry at once, and the entry the newer one publishes
+//! holds words of both.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -34,6 +42,8 @@ const H_CAPACITY: usize = 16;
 const H_RESERVED: usize = 24;
 // classified(wire_fact): header word offset of the word readers sleep on, bumped at every run
 const H_WAKE: usize = 32;
+// classified(wire_fact): header word offset of the position every run below which is whole
+const H_COMMITTED: usize = 40;
 // classified(wire_fact): the header's length in bytes, one page
 const HEADER: usize = 4096;
 // classified(wire_fact): an entry's length in bytes, two cache lines
@@ -311,6 +321,7 @@ impl ChangesWriter {
         map.atomic_u64(H_RUN).store(run, Ordering::Relaxed);
         map.atomic_u64(H_CAPACITY).store(to_u64(capacity), Ordering::Relaxed);
         map.atomic_u64(H_RESERVED).store(0, Ordering::Relaxed);
+        map.atomic_u64(H_COMMITTED).store(0, Ordering::Relaxed);
         map.atomic_u64(H_MAGIC).store(MAGIC, Ordering::Release);
         match OpenOptions::new().read(true).write(true).open(path) {
             Ok(prior) if prior.metadata()?.len() >= to_u64(HEADER) => {
@@ -337,8 +348,34 @@ impl ChangesWriter {
         HEADER + usize::try_from(position & self.mask).expect("a masked position fits usize") * ENTRY
     }
 
+    /// Move the header's whole-runs position past every finished run that starts at it, and say
+    /// where it stands. A run is finished once its first entry is published, which its writer
+    /// does last; whichever writer finds it finished moves the position, so a run that finished
+    /// before the one ahead of it is passed by that one's writer.
+    fn commit(&self) -> u64 {
+        let map = &self.map.0;
+        let committed = map.atomic_u64(H_COMMITTED);
+        loop {
+            let at = committed.load(Ordering::Acquire);
+            let base = self.entry(at);
+            if map.atomic_u64(base + E_PUBLISHED).load(Ordering::Acquire) != at + 1 {
+                return at;
+            }
+            // No writer reuses the entry at the whole-runs position before the position has
+            // moved, so this count is the run's own whenever the exchange finds it unmoved.
+            let count = map.atomic_u64(base + E_SHAPE).load(Ordering::Relaxed) & 0xffff_ffff;
+            let _ = committed.compare_exchange(at, at + count, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
     /// Publish what one receipt changed, as one run. Nothing for no change.
     pub fn publish(&self, made: Made, changes: &[Change]) -> io::Result<()> {
+        self.publish_stepped(made, changes, |_| {})
+    }
+
+    /// [`ChangesWriter::publish`], telling `stored` each position whose words are in place and
+    /// which is not yet published.
+    fn publish_stepped(&self, made: Made, changes: &[Change], mut stored: impl FnMut(u64)) -> io::Result<()> {
         if changes.is_empty() {
             return Ok(());
         }
@@ -348,6 +385,13 @@ impl ChangesWriter {
         }
         let map = &self.map.0;
         let first = map.atomic_u64(H_RESERVED).fetch_add(u64::from(count), Ordering::AcqRel);
+        // The run's entries last held the positions a ring before its own. Their writers have
+        // finished once the runs are whole past the last of those.
+        if let Some(held) = (first + u64::from(count) - 1).checked_sub(self.mask + 1) {
+            while self.commit() <= held {
+                std::thread::yield_now();
+            }
+        }
         // Publish the first entry last. Seeing its release also acquires every
         // sibling. A consumer can stage the receipt in one pass without a
         // growable scratch vector, even when a frame changes thousands of slots.
@@ -374,9 +418,11 @@ impl ChangesWriter {
             if let Change::Book { top, .. } = change {
                 word(E_EPOCH).store(top.epoch, Ordering::Relaxed);
             }
+            stored(position);
             // Every word is in place before the position that publishes them.
             word(E_PUBLISHED).store(position + 1, Ordering::Release);
         }
+        self.commit();
         let wake = map.atomic_u32(H_WAKE);
         wake.fetch_add(1, Ordering::Release);
         wake_all(wake);
@@ -729,6 +775,76 @@ mod tests {
         }
         assert_eq!(receipts.last(), Some(&9), "the newest run is read");
         assert!(receipts.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    }
+
+    /// A writer the machine stops inside an entry still holds that entry when the others have
+    /// reserved a whole ring past it. The writer that would reuse the entry waits for it. One
+    /// that did not wait wrote the entry at the same time: the stopped writer's remaining words
+    /// landed among the newer one's, under the newer one's published position or under the older
+    /// one's, and a reader took a run mixed of two receipts or stood waiting at a position that
+    /// had gone back.
+    #[test]
+    fn a_writer_stopped_inside_an_entry_is_waited_for_by_the_writer_a_ring_ahead() {
+        let at = file("stopped");
+        let writer = Arc::new(ChangesWriter::create(&at.0, 8, 1).expect("create"));
+        let mut reader = ChangesReader::open(&at.0).expect("open");
+        let run = |receipt: u64| -> Vec<Change> {
+            (0..2u32).map(|slot| Change::Book { slot, cell_seq: receipt, top: top_of(receipt) }).collect()
+        };
+        let (inside, entered) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let stopped = {
+            let writer = Arc::clone(&writer);
+            let changes = run(100);
+            std::thread::spawn(move || {
+                let mut held = Some(held);
+                writer
+                    .publish_stepped(made(100, 1), &changes, |_| {
+                        if let Some(held) = held.take() {
+                            inside.send(()).expect("say the writer is inside an entry");
+                            held.recv().expect("the writer's release");
+                        }
+                    })
+                    .expect("publish");
+            })
+        };
+        entered.recv().expect("the writer is inside an entry");
+        // Another stream's runs: the fourth is the first to reuse the stopped writer's entries.
+        let ahead = {
+            let writer = Arc::clone(&writer);
+            std::thread::spawn(move || {
+                for receipt in 0..8u64 {
+                    writer.publish(made(receipt, 2), &run(receipt)).expect("publish");
+                }
+            })
+        };
+        let began = std::time::Instant::now();
+        while !ahead.is_finished() && began.elapsed() < std::time::Duration::from_millis(200) {
+            std::thread::yield_now();
+        }
+        assert!(!ahead.is_finished(), "the writer a ring ahead wrote the entry its holder was inside");
+        release.send(()).expect("release the writer");
+        stopped.join().expect("the stopped writer");
+        ahead.join().expect("the writer ahead");
+        let mut out = Vec::new();
+        let mut last = None;
+        loop {
+            match reader.next(&mut out) {
+                Ok(true) => {
+                    let first = out[0].made;
+                    assert_eq!(out.len(), 2, "a whole run");
+                    for (taken, change) in out.iter().zip(run(first.receipt)) {
+                        assert_eq!(taken.made, first, "one receipt's run");
+                        assert_eq!(taken.change, change);
+                    }
+                    last = Some(first);
+                }
+                Ok(false) => break,
+                Err(_) => {}
+            }
+        }
+        assert_eq!(last, Some(made(7, 2)), "the newest run is read");
+        assert_eq!(reader.position(), reader.reserved(), "the reader stands at the feed's end");
     }
 
     /// Writers on several threads publish runs at once: a reader sees every run whole, never a
