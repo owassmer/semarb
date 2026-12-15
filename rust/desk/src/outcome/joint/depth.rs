@@ -72,6 +72,27 @@ impl Depth {
         })
     }
 
+    /// Every native prefix and each outstanding reservation must still
+    /// belong to the identical immutable route and resource segment.
+    pub(super) fn current(&self, scoped: &Scoped) -> bool {
+        let Some(menu) = scoped.menus.first() else {
+            return self.ladder.is_empty() && self.reserved.is_empty();
+        };
+        if self.reserved != menu.reserved_uses {
+            return false;
+        }
+        if Arc::ptr_eq(&self.inventory, &menu.inventory) {
+            return true;
+        }
+        let shared = |id| self.inventory.shares_route(&menu.inventory, id);
+        let mut checked = BTreeSet::new();
+        self.reserved.iter().all(|usage| shared(usage.route_id))
+            && self.ladder.iter().all(|walk| {
+                !checked.insert(walk.routes.0.as_ptr())
+                    || walk.routes.0.iter().all(|(id, _)| shared(*id))
+            })
+    }
+
     /// min(per_unit*x, touch) is concave. Its endpoint chord is a
     /// necessary condition on a feasible order. Deeper slices start at
     /// zero and must not charge a partial ticket before the touch is gone.

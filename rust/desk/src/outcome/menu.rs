@@ -574,7 +574,7 @@ fn live_books(
 /// One immutable ladder per side and cut. The endpoint is cumulative
 /// quantity, so any executable prefix needs just the leg's own quantity.
 #[derive(Clone)]
-pub struct RouteLadder(Arc<[(u64, Q)]>);
+pub struct RouteLadder(pub(super) Arc<[(u64, Q)]>);
 
 impl RouteLadder {
     fn build(

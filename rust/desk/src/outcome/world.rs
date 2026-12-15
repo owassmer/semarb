@@ -926,6 +926,21 @@ impl BankrollState {
         Ok(state)
     }
 
+    /// Funding reads custody coordinates and held amounts. Settlement
+    /// cash is valued afresh on each evidence cut.
+    pub(super) fn same_funding(&self, other: &Self) -> bool {
+        self.numeraire == other.numeraire
+            && self.cash_limits == other.cash_limits
+            && self.pools == other.pools
+            && self.shared == other.shared
+            && self.working_orders == other.working_orders
+            && self.holdings.len() == other.holdings.len()
+            && self.holdings.iter().zip(&other.holdings).all(|(a, b)| {
+                a.origin == b.origin && a.account == b.account
+                    && a.holding == b.holding && a.principal_basis == b.principal_basis
+            })
+    }
+
     /// Total starting bankroll value in the common numeraire across all pools.
     pub fn total_liquid_numeraire(&self) -> Result<PosQ, String> {
         let mut sum = Q::zero();

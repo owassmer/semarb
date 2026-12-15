@@ -573,6 +573,15 @@ impl PortfolioInventory {
         self.lookup(key).map(|(id, _)| id)
     }
 
+    /// A retired segment leaves a gap above its predecessor. The floor
+    /// lookup alone does not establish membership in the current inventory.
+    pub fn shares_route(&self, other: &Self, id: u64) -> bool {
+        let Some(key) = id.checked_sub(1) else { return false };
+        let Some(segment) = self.segments.floor(&key) else { return false };
+        segment.depth.route_capacity(id - segment.base).is_some()
+            && other.segments.floor(&key).is_some_and(|next| Arc::ptr_eq(segment, next))
+    }
+
     pub fn route_capacity(&self, id: u64) -> Option<RouteCapacity> {
         let segment = self.segments.floor(&id.checked_sub(1)?)?;
         let mut route = segment.depth.route_capacity(id - segment.base)?.clone();

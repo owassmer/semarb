@@ -657,6 +657,7 @@ type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 
 #[derive(Default)]
 struct EconomicState {
+    funding: Arc<desk::outcome::joint::FundingState>,
     menus: desk::outcome::menu::MenuState,
     fills: desk::outcome::fills::FillIndex,
 }
@@ -842,6 +843,7 @@ fn prepare_at(
             t1 - t0, refresh + (t1b - t1)
         );
     }
+    let funding = state.funding.clone();
     let concurrent = search_budget.is_some() && !conditional.is_empty();
     Ok(Some(conditional::valuation(concurrent, move |ready| {
         let sleeve_of = |col: &Column| -> Sleeve {
@@ -874,6 +876,7 @@ fn prepare_at(
             &active_only.laws,
         );
         conditional::publish(conditional::Pricing {
+                funding: &funding,
                 scoped: &scoped,
                 bankroll: &bankroll,
                 credal: &laws,
@@ -4310,6 +4313,7 @@ mod tests {
                      scoped: &Scoped,
                      prior: &CredalSet,
                      contingent: &[desk::outcome::observation::ConditionalLaw]| conditional::price(conditional::Pricing {
+            funding: &desk::outcome::joint::FundingState::default(),
             scoped,
             listings: &listings,
             bankroll: &bankroll,

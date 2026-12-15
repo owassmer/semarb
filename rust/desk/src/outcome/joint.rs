@@ -1402,27 +1402,69 @@ pub struct PricingCut<'a> {
     bankroll: &'a BankrollState,
     funding: std::sync::Mutex<Option<Arc<Funding>>>,
     family: Option<adverse::Family<'a>>,
+    state: Option<&'a FundingState>,
 }
 
-struct Funding {
+/// A completed matrix may outlive its evidence cut. No predictive law,
+/// rate, authorization or decision is inherited with it.
+#[derive(Default)]
+pub struct FundingState(std::sync::Mutex<Option<Arc<Geometry>>>);
+
+struct Geometry {
+    capital: BankrollState,
+    identities: Vec<std::sync::Weak<super::menu::Orders>>,
     exposure: Arc<ExposureIndex>,
     columns: Arc<Vec<Column>>,
-    on_scope: Vec<Vec<usize>>,
     reserved: Arc<Vec<Debits>>,
     depth: Arc<depth::Depth>,
-    projected: Arc<adverse::Projection>,
     bounds: Vec<Q>,
     pool_rows: Vec<Option<usize>>,
     free: Q,
+    tick: Option<Q>,
+}
+
+impl Geometry {
+    fn current(&self, scoped: &Scoped, bankroll: &BankrollState, columns: &[Column]) -> bool {
+        if self.columns.len() != columns.len() || !self.capital.same_funding(bankroll) {
+            return false;
+        }
+        for (index, (prior, current)) in self.columns.iter().zip(columns).enumerate() {
+            if prior.source != current.source {
+                return false;
+            }
+            let Source::Menu { scope, alternative } = current.source else {
+                // A working order is rebound to the latest venue terms.
+                return false;
+            };
+            let order = &scoped.menus[scope].alternatives[alternative];
+            if !self.identities[index].ptr_eq(&order.identity()) {
+                return false;
+            }
+        }
+        self.depth.current(scoped)
+    }
+}
+
+struct Funding {
+    geometry: Arc<Geometry>,
+    on_scope: Vec<Vec<usize>>,
+    projected: Arc<adverse::Projection>,
     total: PosQ,
     scale: PosQ,
     precision: Q,
     refusals: BTreeMap<String, u64>,
 }
 
+impl std::ops::Deref for Funding {
+    type Target = Geometry;
+    fn deref(&self) -> &Geometry {
+        &self.geometry
+    }
+}
+
 impl<'a> PricingCut<'a> {
     pub fn new(scoped: &'a Scoped, bankroll: &'a BankrollState) -> Self {
-        Self { scoped, bankroll, funding: Default::default(), family: None }
+        Self { scoped, bankroll, funding: Default::default(), family: None, state: None }
     }
 
     pub fn for_family(
@@ -1435,6 +1477,11 @@ impl<'a> PricingCut<'a> {
             family: Some(adverse::Family { active, branches }),
             ..Self::new(scoped, bankroll)
         }
+    }
+
+    pub fn maintain(mut self, state: &'a FundingState) -> Self {
+        self.state = Some(state);
+        self
     }
 
     /// Bind another law to this exact portfolio, including for resizes.
@@ -1459,7 +1506,7 @@ impl<'a> PricingCut<'a> {
         if let Some(funding) = &*cache {
             return Ok(funding.clone());
         }
-        let funding = Arc::new(build_funding(self.scoped, self.bankroll, self.family.as_ref(), budget)?);
+        let funding = Arc::new(build_funding(self.scoped, self.bankroll, self.family.as_ref(), self.state, budget)?);
         *cache = Some(funding.clone());
         Ok(funding)
     }
@@ -1469,6 +1516,7 @@ fn build_funding(
     scoped: &Scoped,
     bankroll: &BankrollState,
     family: Option<&adverse::Family<'_>>,
+    state: Option<&FundingState>,
     budget: &Budget<'_>,
 ) -> Result<Funding, BuildError> {
     let total = bankroll.total_liquid_numeraire()?;
@@ -1607,6 +1655,46 @@ fn build_funding(
     }
 
 
+    let previous = match state {
+        Some(cache) => cache.0.lock().map_err(|_| "funding history poisoned")?.clone(),
+        None => None,
+    };
+    let geometry = match previous {
+        Some(prior) if prior.current(scoped, bankroll, &columns) => prior,
+        _ => {
+            let geometry = Arc::new(compile_geometry(scoped, bankroll, columns, reserved, &scale, budget)?);
+            if let Some(cache) = state {
+                *cache.0.lock().map_err(|_| "funding history poisoned")? = Some(geometry.clone());
+            }
+            geometry
+        }
+    };
+    if let Some(value) = &geometry.tick {
+        precision = Some(match precision { Some(old) => old.min(value), None => value.clone() });
+    }
+    let precision = match precision {
+        Some(value) => value,
+        None => Q::one(),
+    };
+    Ok(Funding {
+        geometry,
+        on_scope,
+        projected: Arc::new(projected),
+        total,
+        scale,
+        precision,
+        refusals,
+    })
+}
+
+fn compile_geometry(
+    scoped: &Scoped,
+    bankroll: &BankrollState,
+    columns: Vec<Column>,
+    reserved: Vec<Debits>,
+    scale: &PosQ,
+    budget: &Budget<'_>,
+) -> Result<Geometry, BuildError> {
     // Portfolio rows: each column's units, each pool's budget, each route and resource.
     let mut rows = Rows {
         entries: Vec::with_capacity(columns.len()),
@@ -1769,23 +1857,23 @@ fn build_funding(
             }
         }
     }
-    // The comparison's precision: what a tick on a least fill of any column is worth.
+    let mut tick: Option<Q> = None;
+    let mut identities = Vec::with_capacity(columns.len());
     for column in &columns {
         budget.check()?;
+        identities.push(match column.source {
+            Source::Menu { scope, alternative } => scoped.menus[scope].alternatives[alternative].identity(),
+            Source::Working { .. } => std::sync::Weak::new(),
+        });
         for leg in &column.unit {
-            if let Some(v) = tick_value(bankroll, &scale, leg) {
-                precision = Some(match precision {
+            if let Some(v) = tick_value(bankroll, scale, leg) {
+                tick = Some(match tick {
                     None => v,
                     Some(p) => p.min(&v),
                 });
             }
         }
     }
-    // With no traded order there is nothing finer than the bankroll to resolve.
-    let precision = match precision {
-        Some(p) => p,
-        None => Q::one(),
-    };
     let native = columns.len();
     let n_rows = rows.bounds.len();
     let mut coefficients = rows.entries;
@@ -1812,20 +1900,17 @@ fn build_funding(
         &columns,
         SparseMatrix { rows: n_rows, columns: native + n_rows, coefficients },
     );
-    Ok(Funding {
+    Ok(Geometry {
+        capital: bankroll.clone(),
+        identities,
         exposure: Arc::new(exposure),
         columns: Arc::new(columns),
-        on_scope,
         reserved: Arc::new(reserved),
         depth: Arc::new(depth),
-        projected: Arc::new(projected),
         bounds: rows.bounds,
         pool_rows,
-        free: free.over(Sign::Pos, &scale),
-        scale,
-        total,
-        precision,
-        refusals,
+        free: free.over(Sign::Pos, scale),
+        tick,
     })
 }
 
