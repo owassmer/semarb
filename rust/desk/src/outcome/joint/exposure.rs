@@ -9,7 +9,7 @@ use exact::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 pub(super) struct ExposureIndex {
@@ -88,13 +88,37 @@ impl ExposureIndex {
     }
 }
 
+/// Only the original published cut can identify a search. The producer
+/// rotates exposure when bounds or holds change. Weak identities prevent
+/// address reuse without retaining the old matrix or market inventory.
+pub struct ExposureKey {
+    exposure: Weak<ExposureIndex>,
+    columns: Weak<Vec<Column>>,
+    matrix: Weak<SparseMatrix>,
+    depth: Weak<super::depth::Depth>,
+}
+
+impl ExposureKey {
+    pub fn matches(&self, joint: &Joint) -> bool {
+        self.exposure.as_ptr() == Arc::as_ptr(&joint.exposure)
+            && self.columns.as_ptr() == Arc::as_ptr(&joint.columns)
+            && self.matrix.as_ptr() == Arc::as_ptr(&joint.problem.portfolio_a)
+            && self.depth.as_ptr() == Arc::as_ptr(&joint.depth)
+    }
+}
+
 impl Joint {
-    /// Every branch must refer to the same retained native projection.
+    pub fn exposure_key(&self) -> ExposureKey {
+        ExposureKey {
+            exposure: Arc::downgrade(&self.exposure),
+            columns: Arc::downgrade(&self.columns),
+            matrix: Arc::downgrade(&self.problem.portfolio_a),
+            depth: Arc::downgrade(&self.depth),
+        }
+    }
+
     pub fn shares_exposure(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.exposure, &other.exposure)
-            && Arc::ptr_eq(&self.columns, &other.columns)
-            && Arc::ptr_eq(&self.problem.portfolio_a, &other.problem.portfolio_a)
-            && Arc::ptr_eq(&self.depth, &other.depth)
+        self.exposure_key().matches(other)
     }
 
     pub fn require_debits(&self) -> Result<(), String> {
@@ -166,5 +190,126 @@ impl Joint {
             Verdict::Refuted { .. } | Verdict::Established { checked: false } => Ok(false),
             Verdict::Rejected { .. } => Err("invalid contingent funding certificate".into()),
         }
+    }
+}
+
+// Search bounds only. Publication requires Joint::can_arm on the entire
+// chosen set against the original matrix and exact shared liquidity.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Limit {
+    Column(usize),
+    Row(usize),
+    Route(u64),
+    Resource(u64),
+}
+
+#[derive(Default)]
+struct Headroom {
+    slack: BTreeMap<Limit, Q>,
+    undo: Vec<(Limit, Option<Q>)>,
+}
+
+impl Headroom {
+    fn charge(&mut self, key: Limit, bound: &Q, amount: &Q) {
+        let remaining = match self.slack.get(&key) {
+            Some(slack) => slack,
+            None => bound,
+        }
+        .sub(amount);
+        self.undo.push((key, self.slack.insert(key, remaining)));
+    }
+
+    fn rewind(&mut self, mark: usize) {
+        for (key, previous) in self.undo.drain(mark..).rev() {
+            if let Some(value) = previous {
+                self.slack.insert(key, value);
+            } else {
+                self.slack.remove(&key);
+            }
+        }
+    }
+}
+
+pub struct Admissions<'a> {
+    joint: &'a Joint,
+    limits: Headroom,
+    marks: Vec<usize>,
+}
+
+impl Joint {
+    pub fn admissions(&self, base: &BTreeMap<usize, Q>) -> Result<Admissions<'_>, String> {
+        self.require_debits()?;
+        let mut search = Admissions {
+            joint: self,
+            limits: Headroom::default(),
+            marks: Vec::new(),
+        };
+        for &column in &self.exposure.held {
+            search.debit(column, &self.columns[column].hold);
+        }
+        if !search.include(base, true, 0)? {
+            return Err("infeasible standing exposure".into());
+        }
+        search.limits.undo.clear();
+        Ok(search)
+    }
+}
+
+impl Admissions<'_> {
+    fn debit(&mut self, column: usize, units: &Q) {
+        for term in self.joint.exposure.terms(column) {
+            self.limits.charge(
+                Limit::Row(term.row),
+                &self.joint.problem.portfolio_b[term.row],
+                &term.value.mul(units),
+            );
+        }
+    }
+
+    fn include(
+        &mut self,
+        entries: &BTreeMap<usize, Q>,
+        standing: bool,
+        mark: usize,
+    ) -> Result<bool, String> {
+        for (&column, units) in entries {
+            let native = self
+                .joint
+                .columns
+                .get(column)
+                .ok_or("unknown armed column")?;
+            if native.hold.is_positive()
+                || !units.is_positive()
+                || units.compare(&native.units) == Cmp::Greater
+            {
+                return Ok(false);
+            }
+            self.limits
+                .charge(Limit::Column(column), &Q::one(), &Q::one());
+            self.debit(column, units);
+        }
+        self.joint
+            .depth
+            .charges(entries, standing, |key, bound, amount| {
+                self.limits.charge(key, bound, amount);
+            })?;
+        Ok(self.limits.undo[mark..]
+            .iter()
+            .all(|(key, _)| !self.limits.slack[key].is_negative()))
+    }
+
+    pub fn push(&mut self, entries: &BTreeMap<usize, Q>) -> Result<bool, String> {
+        let mark = self.limits.undo.len();
+        self.marks.push(mark);
+        let result = self.include(entries, false, mark);
+        if !matches!(result, Ok(true)) {
+            self.pop();
+        }
+        result
+    }
+
+    pub fn pop(&mut self) {
+        self.limits
+            .rewind(self.marks.pop().expect("one mark per admitted bid"));
     }
 }

@@ -216,6 +216,10 @@ impl Alternative {
         *self.0.id.get_or_init(|| self.compute_id())
     }
 
+    pub(super) fn identity(&self) -> std::sync::Weak<Orders> {
+        Arc::downgrade(&self.0)
+    }
+
     pub(super) fn compiled(&self) -> Option<&super::joint::CompiledOrder> {
         self.0.compiled.as_ref()
     }
@@ -570,7 +574,7 @@ fn live_books(
 /// One immutable ladder per side and cut. The endpoint is cumulative
 /// quantity, so any executable prefix needs just the leg's own quantity.
 #[derive(Clone)]
-pub struct RouteLadder(Arc<[(u64, Q)]>);
+pub struct RouteLadder(pub(super) Arc<[(u64, Q)]>);
 
 impl RouteLadder {
     fn build(
@@ -1073,13 +1077,39 @@ fn scope_factors(
 impl Scoped {
     /// Remove whole new actions when any required leg lacks authority.
     /// A stale book never removes its settlement worlds or existing exposure.
-    pub fn require_inputs(&mut self, mut check: impl FnMut(&Leg) -> Result<(), String>) {
+    /// Record each evidence slot once, only after an entire bundle passes.
+    pub fn require_inputs(
+        &mut self,
+        mut check: impl FnMut(&Leg) -> Result<usize, String>,
+        mut admit: impl FnMut(&Leg),
+    ) {
+        let mut admitted = Vec::new();
+        let mut pending = Vec::new();
         for menu in &mut self.menus {
             let before = menu.alternatives.len();
             menu.alternatives.retain(|alternative| {
-                if let Err(why) = alternative.legs.iter().try_for_each(&mut check) {
-                    *self.refusals.entry(why).or_default() += 1;
-                    return false;
+                pending.clear();
+                for (index, leg) in alternative.legs.iter().enumerate() {
+                    match check(leg) {
+                        Ok(slot) => {
+                            if admitted.len() <= slot {
+                                admitted.resize(slot + 1, false);
+                            }
+                            if !admitted[slot] {
+                                pending.push((slot, index));
+                            }
+                        }
+                        Err(why) => {
+                            *self.refusals.entry(why).or_default() += 1;
+                            return false;
+                        }
+                    }
+                }
+                for &(slot, index) in &pending {
+                    if !admitted[slot] {
+                        admit(&alternative.legs[index]);
+                        admitted[slot] = true;
+                    }
                 }
                 true
             });
