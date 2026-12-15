@@ -12,6 +12,8 @@ pub struct Forecast {
     pub credal: CredalSet,
     pub refusals: BTreeMap<String, u64>,
     pub regions: Fixings,
+    pub dependencies: BTreeMap<(String, Key), Vec<QuoteGuard>>,
+    pub by_engine: BTreeMap<String, u64>,
 }
 
 pub type Fixings = BTreeMap<(String, Key), Vec<FixingRegion>>;

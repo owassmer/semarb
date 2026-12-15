@@ -548,11 +548,16 @@ fn decide_at(
         credal: obs_laws,
         refusals: obs_refused,
         regions: _,
+        dependencies,
+        by_engine,
     } = obs.laws(lowered, &scoped, &now, kinds, view)?;
     for (reason, n) in obs_refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let obs_law_count = obs_laws.laws.len();
+    if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
+        eprintln!("observation cut={cut} laws={obs_law_count} priced={by_engine:?} refusals={:?}", scoped.refusals);
+    }
     // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
     let (credal, refused) = CredalSet::from_system_one(lowered, &source_risk(2), kinds)?;
     for (reason, n) in refused {
@@ -607,6 +612,7 @@ fn decide_at(
         &bankroll,
         lowered,
         &obs,
+        &dependencies,
         &now,
         menu,
         chain,
@@ -643,6 +649,7 @@ fn decide_at(
     record["observation"] = json!({
         "series": obs.paths.len(),
         "laws": obs_law_count,
+        "by_engine": by_engine,
     });
     record["fill_laws"] = json!({
         "kinds_counted": fills.kinds.len(),
@@ -831,6 +838,7 @@ fn requests(
     bankroll: &BankrollState,
     lowered: &LoweredJointRelation,
     obs: &ObservationHead,
+    dependencies: &BTreeMap<(String, view::Key), Vec<QuoteGuard>>,
     now: &exact::instant::UtcInstant,
     menu: [u8; 32],
     chain: [u8; 32],
@@ -848,7 +856,12 @@ fn requests(
     };
     let mut out = Vec::new();
     for (column, leg_index, leg) in send {
-        let guards = quote_guards_for_leg(&leg, lowered, obs, now);
+        let mut guards = quote_guards_for_leg(&leg, lowered, obs, now);
+        if !leg.mode.immediate() {
+            if let Some(inputs) = dependencies.get(&(leg.origin.clone(), leg.listing.clone())) {
+                guards.extend_from_slice(inputs);
+            }
+        }
         out.push(OrderRequest {
             client_order_id: id(column, leg_index),
             origin: leg.origin.clone(),
@@ -1297,6 +1310,7 @@ impl Tally {
                 return Err(format!("observation head: {reason}"));
             }
         }
+        self.obs.observe_market(view, step)?;
         self.panel.routes_mut().observe(receipt, step)?;
         let items = self.panel.step(view, &step.transition)?;
         for item in &items {
@@ -1680,6 +1694,7 @@ fn advance_replica_forward(
                             return Err(format!("observation head advance: {reason}"));
                         }
                     }
+                    obs.observe_market(replica.folded(), &outcome)?;
                     routes.observe(&entry.step.receipt, &outcome)?;
                 }
             }
@@ -1707,6 +1722,7 @@ fn advance_replica_forward(
                 return Err(format!("observation head advance: {reason}"));
             }
         }
+        obs.observe_market(fold.folded(), &step)?;
         routes.observe(&receipt, &step)?;
     }
     let folded = std::mem::take(fold.folded_mut());
@@ -1814,6 +1830,7 @@ fn rebuild_for_tally(
                                     return Err(format!("observation head rebuild: {reason}"));
                                 }
                             }
+                            obs.observe_market(replica.folded(), &applied.outcome)?;
                             routes.observe(&applied.receipt, &applied.outcome)?;
                         }
                         Ok(None) | Err(_) => break,
@@ -1829,6 +1846,7 @@ fn rebuild_for_tally(
                                     return Err(format!("observation head rebuild: {reason}"));
                                 }
                             }
+                            obs.observe_market(replica.folded(), &applied.outcome)?;
                             routes.observe(&applied.receipt, &applied.outcome)?;
                         }
                         Ok(None) | Err(_) => break,
@@ -1858,6 +1876,7 @@ fn rebuild_for_tally(
                     return Err(format!("observation head rebuild: {reason}"));
                 }
             }
+            obs.observe_market(fold.folded(), &step)?;
             routes.observe(&receipt, &step)?;
         }
         let folded = std::mem::take(fold.folded_mut());
@@ -1881,6 +1900,7 @@ fn rebuild_for_tally(
                 return Err(format!("observation head rebuild: {reason}"));
             }
         }
+        obs.observe_market(fold.folded(), &step)?;
         routes.observe(&receipt, &step)?;
     }
     let folded = std::mem::take(fold.folded_mut());
@@ -2576,6 +2596,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     return Err(format!("observation head replay gap: {reason}"));
                 }
             }
+            tally.obs.observe_market(fold.folded(), &step)?;
             tally.panel.routes_mut().observe(&receipt, &step)?;
         } else if s1_deferred_mode {
             tally.step_live(&receipt, fold.folded(), &step)?;
@@ -3577,6 +3598,7 @@ mod tests {
             &bankroll,
             &lowered,
             &obs,
+            &BTreeMap::new(),
             &now,
             [0u8; 32],
             [0u8; 32],

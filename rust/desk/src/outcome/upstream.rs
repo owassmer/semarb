@@ -116,8 +116,10 @@ struct Group {
     readings: Vec<Reading>,
 }
 
+type GroupKey = (Series, Program, (u64,Option<bool>));
+
 #[derive(Default)]
-pub(super) struct Joint(BTreeMap<(Series, Program), Group>);
+pub(super) struct Joint(BTreeMap<GroupKey, Group>);
 
 impl Joint {
     pub(super) fn add(
@@ -131,7 +133,7 @@ impl Joint {
     ) {
         let group = self
             .0
-            .entry((series, calibrated.law.program.clone()))
+            .entry((series, calibrated.law.program.clone(),calibrated.statistic_key()))
             .or_insert_with(|| Group {
                 calibrated,
                 readings: Vec::new(),

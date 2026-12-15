@@ -16,6 +16,24 @@ fn phi(x: f64) -> f64 {
 }
 
 impl Lognormal {
+    /// Reflection principle for a mean-preserving lognormal path in variance
+    /// time. The running extreme can only move farther as that clock advances.
+    /// A maximum (minimum) of rolling averages cannot exceed the maximum
+    /// (fall below the minimum) of the path from which it is computed.
+    pub(crate) fn passage_ceiling(&self, k:f64, upward:bool, time_ratio:f64)->f64 {
+        let start = if upward {self.mean.1} else {self.mean.0};
+        if k<=0.0 {return if upward {1.0} else {0.0}}
+        let sign = if upward {1.0} else {-1.0};
+        let distance = sign*(k.ln()-start.ln());
+        if distance<=0.0 {return 1.0}
+        let v=self.variance.1*time_ratio;
+        if v<=0.0 {return 0.0}
+        let drift=-sign*v*0.5;
+        let direct=phi((drift-distance)/v.sqrt());
+        let reflected=(-sign*distance).exp()*phi((-drift-distance)/v.sqrt());
+        (direct+reflected).min(1.0)
+    }
+
     pub fn new(mean: (f64, f64), variance: (f64, f64)) -> Result<Self, Refusal> {
         if ![mean.0, mean.1, variance.0, variance.1]
             .into_iter()

@@ -86,8 +86,10 @@ fn image<'a>(
 pub(in crate::outcome) fn project(
     scoped: &Scoped,
     laws: &mut Vec<Law>,
+    dependencies: &mut BTreeMap<(String, Key), Vec<view::QuoteGuard>>,
     mut refuse: impl FnMut(&str),
 ) {
+    let direct = dependencies.clone();
     let mut sources = BTreeMap::<(&String, &Key), Vec<Mass<'_>>>::new();
     for law in laws.iter() {
         if let Law::World { at, lower, upper } = law {
@@ -129,6 +131,7 @@ pub(in crate::outcome) fn project(
                     outcome,
                 );
                 let mut improved = false;
+                let mut inputs = Vec::new();
                 for &(i, prices) in &anchors {
                     if i == j {
                         continue;
@@ -144,14 +147,25 @@ pub(in crate::outcome) fn project(
                             continue;
                         }
                     };
-                    improved |= lo.compare(&bound.lower) == Cmp::Greater
-                        || hi.compare(&bound.upper) == Cmp::Less;
+                    if lo.compare(&bound.lower) == Cmp::Greater || hi.compare(&bound.upper) == Cmp::Less {
+                        improved = true;
+                        let source = &domain.claims[i];
+                        if let Some(guards) = direct.get(&(source.origin.clone(), source.listing.clone())) {
+                            inputs.extend(guards);
+                        }
+                    }
                     bound.lower = bound.lower.max(&lo);
                     bound.upper = bound.upper.min(&hi);
                 }
                 if !bound.consistent() {
                     refuse("upstream: conflicting cross-claim forecasts");
                 } else if improved {
+                    let needed = dependencies.entry((target.origin.clone(), target.listing.clone())).or_default();
+                    for input in inputs {
+                        if !needed.contains(input) {
+                            needed.push(input.clone());
+                        }
+                    }
                     derived.push(Law::World {
                         at: vec![(
                             target.origin.clone(),

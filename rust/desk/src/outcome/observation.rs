@@ -58,6 +58,8 @@ use view::{scoped_key, terms::Fixing, Event, Key};
 
 mod pricing;
 mod regions;
+mod drivers;
+mod statistic;
 pub use regions::{FixingRegion, Fixings, Forecast, CELL_PLACES};
 
 /// A published series: its publisher, by its key in the registry of publishers, and the
@@ -609,6 +611,8 @@ pub struct Law {
     /// The band of the log-variance of the mean of the unpublished values.
     pub s2_lo: f64,
     pub s2_hi: f64,
+    /// Sum of common exposure times divided by the square of the remaining sample count.
+    exposure_seconds: f64,
 }
 
 /// Evaluate `band` directly from its scalar parameters without constructing a `Law`.
@@ -677,6 +681,7 @@ impl Law {
                 reference: ref_point.f,
                 s2_lo: 0.0,
                 s2_hi: 0.0,
+                exposure_seconds: 0.0,
             });
         }
         let (reference_ms, reference) = match path.intermediate.range(..=at_ms).next_back() {
@@ -725,9 +730,10 @@ impl Law {
             }
             (f_sum, shared_sum(&mut ahead) + shared_sum(&mut behind))
         };
-        let (v_lo, v_hi) = path
-            .variance_band(at_ms, program.seconds * sec_ms)
-            .ok_or("too few returns on the path to measure its variance")?;
+        let (v_lo, v_hi) = match path.variance_band(at_ms, program.seconds * sec_ms) {
+            Some(variance) => variance,
+            None => drivers::INITIAL_VARIANCE,
+        };
         let n = f(n_unobserved);
         let (s2_lo, s2_hi) = ((v_lo * shared / (n * n)).ln_1p(), (v_hi * shared / (n * n)).ln_1p());
         Ok(Self {
@@ -740,6 +746,7 @@ impl Law {
             reference,
             s2_lo,
             s2_hi,
+            exposure_seconds: shared / (n * n),
         })
     }
 
@@ -1077,7 +1084,10 @@ impl Stratum {
             Some(j) => kl_bounds(n, self.lower_hits[j], log_inv_delta).0,
             None => 0.0,
         };
-        (lower, upper)
+        // A forecast in K, with explicit model mass from first contact. Shrink it
+        // toward the empirical calibration envelope as disjoint trials accumulate.
+        // The mixture itself is a predictive prior, not a confidence sequence.
+        drivers::calibrate((lo,hi), (lower,upper), n)
     }
 }
 
@@ -1145,6 +1155,7 @@ fn statistic(label: &str) -> Option<Statistic> {
 /// The observation head.
 #[derive(Clone)]
 pub struct Head {
+    public: drivers::Public,
     pub paths: BTreeMap<Series, Path>,
     /// Venue statements of a trailing mean awaiting their window's values: the series, the
     /// window (with the places the statement is rounded to) and the stated value.
@@ -1164,6 +1175,7 @@ impl Head {
     /// half for the calibration of its laws and half for the measurement of its series.
     pub fn new(risk: &Q) -> Self {
         Self {
+            public: drivers::Public::default(),
             paths: BTreeMap::new(),
             pending: Vec::new(),
             agreement: BTreeMap::new(),
@@ -1174,6 +1186,10 @@ impl Head {
             incompatible: std::collections::BTreeSet::new(),
             risk: q_f64(risk),
         }
+    }
+
+    pub fn observe_market(&mut self, view: &view::Folded, step: &intake::FoldOutcome) -> Result<(), String> {
+        self.public.record(view, &step.events, step.cut, step.stamp, &self.paths)
     }
 
     /// A publisher's whole seconds enter the fixing. Intermediate ticks condition the
@@ -1312,8 +1328,7 @@ impl Head {
             stratum.advance(path, &program, at_ms);
             stratum.clone()
         };
-        // A series no venue statement has been held against is measured by none: its
-        // measurement bound is then the whole of the unit interval.
+        // A new comparison stratum begins at the predictive disagreement prior.
         let agreement = match self.agreement.get(&(series, program.seconds, program.closure)) {
             Some(a) => a.clone(),
             None => Agreement {
@@ -1325,6 +1340,8 @@ impl Head {
             law,
             stratum,
             agreement,
+            market: None,
+            statistic: statistic::Statistic::default(),
             risk: self.risk,
         })
     }
@@ -1332,6 +1349,7 @@ impl Head {
     /// Snapshot of recorded paths and calibration state for passing off the tally thread.
     pub fn snapshot(&self) -> Self {
         Self {
+            public: self.public.clone(),
             paths: self.paths.clone(),
             pending: self.pending.clone(),
             agreement: self.agreement.clone(),
@@ -1347,7 +1365,8 @@ impl Head {
     /// A digest of the head's recorded paths and measurement counts for deterministic replay.
     pub fn digest(&self) -> [u8; 32] {
         let mut h = crate::markout::Sha256::new();
-        h.update(b"semarb:observation-head:v3");
+        h.update(b"semarb:observation-head:v4");
+        h.update(self.public.digest());
         h.update(self.evidence.clone().finalize());
         for (series, path) in &self.paths {
             crate::markout::field(&mut h, &series.publisher.0);
@@ -1395,13 +1414,13 @@ impl Head {
         let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
             .map_err(|_| "observation: decision time out of range")?;
         let mut laws = Vec::new();
+        let mut dependencies = BTreeMap::new();
+        let mut by_engine = BTreeMap::new();
+        let public = self.public.clone();
+        let drivers = public.at(view);
         let mut joint = Joint::default();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
-        // Allocate one third of head risk to inferred fixing/program authorities (leaving one third
-        // each for calibration and measurement via Calibrated::log_inv).
-        // classified(wire_fact): three equal risk shares (calibration, measurement, authority)
-        let auth_risk = self.risk / 3.0;
         for claim in scoped.menus.iter().flat_map(|menu| &menu.domain.claims) {
             let listing_key = &claim.listing;
             if !seen.insert((&claim.origin, listing_key)) {
@@ -1420,15 +1439,29 @@ impl Head {
                 Some(found) => found.as_slice(),
                 None => &[],
             };
+            let measured_award = settlement.measurement();
+            let mut predicted = if measured_award.is_none_or(|award| matches!(
+                award.pays_on, view::terms::PaysOn::Determination(_)))
+                && !candidates.iter().any(|c| c.observation_term.is_some()) {
+                let id=exact::name::Agreement::of(exact::name::Scoped::of(&listing_key.0,&listing_key.1));
+                let scale=if let reading::outcome::Law::Complement{full, measured:None}=&settlement.law {
+                    candidates.iter().all(|c| c.basis.is_none()).then_some(full)
+                } else {None};
+                view.listing(&id).and_then(|listing| drivers::hypothesis::read(&listing,&self.paths,scale))
+            } else {None};
+            let prediction = predicted.as_mut().and_then(|p|p.regions.take());
+            let forecast_fixing=predicted.as_ref().map(|p|&p.fixing);
             let pricing::Pricing { fixing, regions, authorities } =
-                match pricing::bind(listing_key, settlement.measurement(), candidates) {
+                match (forecast_fixing,prediction) {
+                    (Some(fixing),Some(regions)) => pricing::Pricing{fixing,regions,authorities:Vec::new()},
+                    _=>match pricing::bind(listing_key, measured_award, candidates,forecast_fixing) {
                     Ok(p) => p,
                     Err(why) => {
                         refuse(why);
                         continue;
                     }
-                };
-            let mut auth_err = 0.0;
+                }};
+            let mut auth_err = if predicted.is_some() {drivers::CONTAMINATION} else {0.0};
             let mut measured = true;
             for authority in authorities {
                 if authority.validate().is_err() {
@@ -1444,31 +1477,17 @@ impl Head {
                 else {
                     continue;
                 };
-                if *pairs == 0 {
-                    measured = false;
-                    break;
-                }
                 let name = format!("obs {reader_version} {kind}");
                 let next = u64::try_from(kinds.len()).map_err(|_| "kinds")?;
-                let k = *kinds.entry(name).or_insert(next);
-                let share = auth_risk / fk(k);
-                let n = f(*pairs);
-                let log_inv = (1.0 / share).ln() + (n * (n + 1.0)).ln();
-                auth_err += kl_bounds(*pairs, *disagreements, log_inv).1;
+                kinds.entry(name).or_insert(next);
+                auth_err += drivers::measurement_error(*disagreements,*pairs);
             }
             if !measured {
-                refuse("observation: inferred fixing or program authority has no settled trial");
+                refuse("observation: invalid fixing or program evidence");
                 continue;
             }
-            let calibrated = match self.law(fixing, at) {
+            let mut calibrated = match self.law(fixing, at) {
                 Ok(c) => c,
-                Err(why) => {
-                    refuse(why);
-                    continue;
-                }
-            };
-            let bounds = match region_resolution_bounds(&regions, &calibrated, auth_err) {
-                Ok(b) => b,
                 Err(why) => {
                     refuse(why);
                     continue;
@@ -1476,11 +1495,35 @@ impl Head {
             };
             let series = Series::of_fixing(fixing);
             let path = self.paths.get(&series).ok_or("observation: priced series missing")?;
-            match regions::compile(path, &series, &calibrated.law, &regions, at_ms) {
+            if let Some(p)=predicted.as_ref() {
+                calibrated.statistic=statistic::Statistic::at(path,&calibrated.law,at_ms,p.tail,p.running_maximum)?;
+            }
+            let price = drivers.price(&series, &calibrated.law);
+            calibrated.market = price.model;
+            let bounds = match region_resolution_bounds(&regions, &calibrated, auth_err) {
+                Ok(b) => b,
+                Err(why) => {
+                    refuse(why);
+                    continue;
+                }
+            };
+            if bounds.iter().any(|(_, (lo,hi))| lo.is_positive() || *hi != Q::one()) {
+                let name = String::from_utf8_lossy(&series.publisher.1).into_owned();
+                *by_engine.entry(name).or_default() += 1;
+                for engine in price.engines {
+                    *by_engine.entry(engine).or_default() += 1;
+                }
+                if !price.guards.is_empty() {
+                    dependencies.insert((claim.origin.clone(),listing_key.clone()),price.guards);
+                }
+            }
+            if calibrated.statistic.arithmetic() {
+              match regions::compile(path, &series, &calibrated.law, &regions, at_ms) {
                 Ok(branches) => {
                     fixings.insert((claim.origin.clone(), listing_key.clone()), branches);
                 }
                 Err(why) => refuse(why),
+              }
             }
             joint.add(
                 series, calibrated, std::slice::from_ref(&claim.origin),
@@ -1498,8 +1541,9 @@ impl Head {
             }
         }
         joint.extend(&mut laws, &mut refuse);
-        super::upstream::cross::project(scoped, &mut laws, refuse);
-        Ok(Forecast { credal: CredalSet { laws }, refusals, regions: fixings })
+        drivers.transport(lowered, scoped, &mut laws, &mut dependencies, &mut by_engine, &mut refuse);
+        super::upstream::cross::project(scoped, &mut laws, &mut dependencies, refuse);
+        Ok(Forecast { credal: CredalSet { laws }, refusals, regions: fixings, dependencies, by_engine })
     }
 }
 
@@ -1705,6 +1749,8 @@ fn agrees(mean: &Q, stated: &Q, places: u32) -> bool {
 /// A law with its calibration and measurement, ready to state bounds.
 #[derive(Clone)]
 pub struct Calibrated {
+    market: Option<super::upstream::Lognormal>,
+    statistic: statistic::Statistic,
     pub law: Law,
     pub stratum: Stratum,
     pub agreement: Agreement,
@@ -1712,6 +1758,9 @@ pub struct Calibrated {
 }
 
 impl Calibrated {
+    pub(super) fn statistic_key(&self) -> (u64,Option<bool>) {
+        self.statistic.key()
+    }
     fn log_inv(&self, first: u64) -> f64 {
         // The k-th to appear takes 1/((k+1)(k+2)) of its third of the head's risk (one third
         // calibration, one third measurement, one third inferred fixing/program authorities).
@@ -1725,12 +1774,7 @@ impl Calibrated {
     /// from: its most, from the venue comparisons.
     pub fn measurement(&self) -> f64 {
         let a = &self.agreement;
-        let n = a.trials;
-        if n == 0 {
-            return 1.0;
-        }
-        let log_inv = self.log_inv(a.first) + (f(n) * (f(n) + 1.0)).ln();
-        kl_bounds(n, a.misses, log_inv).1
+        drivers::measurement_error(a.misses, a.trials)
     }
 
     /// Bounds on `P(fixing < k)` (`strict`) or `P(fixing <= k)`, as exact rationals.
@@ -1744,7 +1788,7 @@ impl Calibrated {
     /// the publisher and settlement disagree. Every endpoint shares that event.
     pub(super) fn recorded_below(&self, k: &Q, strict: bool) -> Result<(Q, Q), Refusal> {
         let c = self.law.boundary(k, strict)?;
-        let (lo, hi) = if let Some(mean) = self.law.exact_mean() {
+        let (lo, hi) = if let Some(mean) = self.statistic.exact(&self.law)? {
             // Every second published: the mean is exact, and so is which side of `c` it is.
             match mean.compare(&c) {
                 exact::num::Cmp::Less => (1.0, 1.0),
@@ -1756,9 +1800,8 @@ impl Calibrated {
                 exact::num::Cmp::Equal => (0.0, 1.0),
             }
         } else {
-            let (model_lo, model_hi) = self.law.band(q_f64(&c));
-            self.stratum
-                .calibrated(model_lo, model_hi, self.log_inv(self.stratum.first))
+            let model = self.statistic.forecast(&self.law,self.market,q_f64(&c))?;
+            self.stratum.calibrated(model.0, model.1, self.log_inv(self.stratum.first))
         };
         Ok((down(lo), up(hi)))
     }

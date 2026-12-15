@@ -1,0 +1,330 @@
+//! A predictive reading of the issuer's collection rule while its empirical
+//! reading is unresolved. The cash alternatives always come from the settlement.
+//! No forecast here adds a payoff to, or prunes a payoff from, the contract.
+use super::{BTreeMap, BTreeSet, Path, Series};
+use crate::outcome::{
+    observation::{key, whole, ClaimRegions},
+    Resolution,
+};
+use exact::{
+    name::{Quantity, Scoped},
+    num::Q,
+    schema::ParamValue,
+};
+use view::{
+    terms::{Fixing, Operator, PublishedSeries},
+    Listing,
+};
+
+fn number(word: &str) -> Option<u64> {
+    match word {
+        "a" | "one" => Some(1),
+        "sixty" => Some(60),
+        value => {
+            let Ok(n) = value.parse() else { return None };
+            Some(n)
+        }
+    }
+}
+
+pub(in crate::outcome::observation) struct Prediction {
+    pub fixing: Fixing,
+    pub tail: u64,
+    pub running_maximum: Option<bool>,
+    pub regions: Option<ClaimRegions>,
+}
+
+fn field<'a>(listing: &'a Listing, parameter: &[u8]) -> Option<&'a ParamValue> {
+    let mut entries = listing
+        .params
+        .iter()
+        .filter(|p| p.quantity.id().code() == parameter);
+    let value = &entries.next()?.value;
+    entries.next().is_none().then_some(value)
+}
+
+pub(super) fn named<'a>(listing: &'a Listing, parameter: &[u8]) -> Option<&'a [u8]> {
+    let ParamValue::Quantity { quantity } = field(listing, parameter)? else {
+        return None;
+    };
+    Some(quantity.id().code())
+}
+
+fn scalar(listing: &Listing, parameter: &[u8]) -> Option<Q> {
+    let ParamValue::Scalar { value } = field(listing, parameter)? else {
+        return None;
+    };
+    Some(value.clone())
+}
+
+fn binary(full: &Q, lower: Option<Q>, upper: Option<Q>) -> Option<ClaimRegions> {
+    if !full.is_positive() {
+        return None;
+    }
+    let (knots, inside) = match (lower, upper) {
+        (Some(a), Some(b)) if a.compare(&b) == exact::num::Cmp::Less => {
+            (vec![a, b], vec![false, true, true, true, false])
+        }
+        (Some(a), Some(b)) if a == b => (vec![a], vec![false, true, false]),
+        (Some(a), None) => (vec![a], vec![false, true, true]),
+        (None, Some(b)) => (vec![b], vec![true, true, false]),
+        _ => return None,
+    };
+    let cells = inside
+        .into_iter()
+        .map(|inside| {
+            let amount = if inside { full.clone() } else { Q::zero() };
+            vec![Some(Resolution::Determined(amount))]
+        })
+        .collect();
+    Some(ClaimRegions { knots, cells })
+}
+
+pub(in crate::outcome::observation) fn read(
+    listing: &Listing,
+    paths: &BTreeMap<Series, Path>,
+    full: Option<&Q>,
+) -> Option<Prediction> {
+    let mut words = Vec::new();
+    let mut until = None;
+    let mut precision = BTreeSet::new();
+    let mut index = None;
+    for p in &listing.params {
+        match (p.quantity.id().code(), &p.value) {
+            (
+                b"primary rules" | b"secondary rules" | b"description",
+                ParamValue::Inline { text, .. },
+            ) => {
+                let Ok(body) = std::str::from_utf8(text.bytes()) else {
+                    return None;
+                };
+                words.extend(
+                    body.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '%')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase),
+                );
+            }
+            (b"window_end", ParamValue::Instant { value }) => {
+                if until.is_some_and(|prior| prior != value) {
+                    return None;
+                }
+                until = Some(value);
+            }
+            (b"index_symbol", ParamValue::Quantity { quantity }) => {
+                if index.is_some_and(|id| id != quantity.id().code()) {
+                    return None;
+                }
+                index = Some(quantity.id().code());
+            }
+            (b"price_decimals" | b"custom_strike.round_digits", ParamValue::Scalar { .. }) => {
+                let Ok(digits) = whole(&p.value) else {
+                    return None;
+                };
+                let Ok(places) = u64::try_from(digits) else {
+                    return None;
+                };
+                precision.insert(places);
+            }
+            _ => {}
+        }
+    }
+    let end = until.or_else(|| {
+        let ParamValue::Instant { value } = field(listing, b"close time")? else {
+            return None;
+        };
+        Some(value)
+    })?;
+    let has = |word: &str| words.iter().any(|w| w == word);
+    let trimmed = has("trimmed") && has("mean");
+    let mut spans = BTreeSet::new();
+    for pair in words.windows(2) {
+        let scale = match pair[1].as_str() {
+            "seconds" | "second" => 1,
+            "minute" | "minutes" => 60,
+            _ => continue,
+        };
+        if let Some(n) = number(&pair[0]) {
+            spans.insert(n.checked_mul(scale)?);
+        }
+        if pair[0] == "last" && pair[1] == "minute" {
+            spans.insert(scale);
+        }
+    }
+    let mut counts = BTreeSet::new();
+    for group in words.windows(3) {
+        if group[1] == "decimal" && group[2] == "places" {
+            precision.insert(number(&group[0])?);
+        }
+        if group[2] == "prices" {
+            if let Some(n) = number(&group[0]) {
+                counts.insert(n);
+            }
+        }
+    }
+    if spans.len() != 1 || precision.len() != 1 {
+        return None;
+    }
+    if !trimmed
+        && (!has("average")
+            || !(has("before") || has("preceding"))
+            || counts != spans
+            || !has("nearest")
+            || !has("rounded"))
+    {
+        return None;
+    }
+    let seconds = spans.pop_first()?;
+    let places = precision.pop_first()?;
+    let tail = if trimmed {
+        let mut percentages = BTreeMap::new();
+        for pair in words.windows(2) {
+            if let Some((percent, "")) = pair[1].split_once('%') {
+                if percentages
+                    .insert(pair[0].as_str(), number(percent)?)
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+        }
+        let percent = *percentages.get("top")?;
+        // classified(wire_fact): symmetric trimming must retain a nonempty central fraction.
+        const HALF_PERCENTAGE: u64 = 50;
+        if percentages.get("bottom") != Some(&percent)
+            || percent >= HALF_PERCENTAGE
+            || percent == 0
+            || seconds.checked_mul(percent)? % 100 != 0
+        {
+            return None;
+        }
+        seconds * percent / 100
+    } else {
+        0
+    };
+    let mut sources = paths.keys().filter(|series| {
+        let Ok(id) = std::str::from_utf8(&series.id) else {
+            return false;
+        };
+        let Ok(publisher) = std::str::from_utf8(&series.publisher.1) else {
+            return false;
+        };
+        let name: Vec<_> = publisher
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        !name.is_empty()
+            && words
+                .iter()
+                .enumerate()
+                .any(|(i, _)| words.get(i..i + name.len()) == Some(name.as_slice()))
+            && (index == Some(series.id.as_slice()) || has(&id.to_ascii_lowercase()))
+    });
+    let series = sources.next()?;
+    if sources.next().is_some() || index.is_some_and(|id| id != series.id) {
+        return None;
+    }
+    let parameter = |name: &[u8]| key(b"parameter", name);
+    let quantity = |code: &[u8]| ParamValue::Quantity {
+        quantity: Quantity::of(Scoped::of(b"observation value", code)),
+    };
+    let count = |n| ParamValue::Scalar {
+        value: Q::from_u64(n),
+    };
+    let Ok(id) = String::from_utf8(series.id.clone()) else {
+        return None;
+    };
+    let fixing = Fixing {
+        series: PublishedSeries {
+            publisher: series.publisher.clone(),
+            id,
+        },
+        operators: vec![
+            Operator {
+                op: key(b"operator", b"trailing_mean"),
+                params: BTreeMap::from([
+                    (
+                        parameter(b"end"),
+                        ParamValue::Instant { value: end.clone() },
+                    ),
+                    (parameter(b"seconds"), count(seconds)),
+                    (parameter(b"interval"), quantity(b"start_closed_end_open")),
+                ]),
+            },
+            Operator {
+                op: key(b"operator", b"round"),
+                params: BTreeMap::from([
+                    (parameter(b"places"), count(places)),
+                    (parameter(b"mode"), quantity(b"nearest")),
+                ]),
+            },
+        ],
+    };
+    let mut running_maximum = None;
+    let mut regions = None;
+    if let Some(scale) = full {
+        let exposure = super::exposures().get(series)?;
+        if named(listing, b"asset_price_currency")? != exposure.counter.as_bytes()
+            || !named(listing, b"asset_symbol")?.eq_ignore_ascii_case(exposure.base.as_bytes())
+            || named(listing, b"long_side_description")? != b"Yes"
+            || named(listing, b"short_side_description")? != b"No"
+        {
+            return None;
+        }
+        let lower = scalar(listing, b"range_lower");
+        let upper = scalar(listing, b"range_upper");
+        let strike = scalar(listing, b"strike");
+        let (lo, hi) = match (
+            named(listing, b"asset_price_market_type")?,
+            lower,
+            upper,
+            strike,
+        ) {
+            (b"ASSET_PRICE_MARKET_TYPE_RANGE", low, high, None) => {
+                let valid = matches!(
+                    (
+                        named(listing, b"range_kind")?,
+                        low.is_some(),
+                        high.is_some()
+                    ),
+                    (b"ASSET_PRICE_RANGE_KIND_INTERIOR", true, true)
+                        | (b"ASSET_PRICE_RANGE_KIND_ABOVE", true, false)
+                        | (b"ASSET_PRICE_RANGE_KIND_BELOW", false, true)
+                );
+                if !valid || has("crosses") {
+                    return None;
+                }
+                (low, high)
+            }
+            (b"ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW", None, None, Some(k))
+                if has("above") && !has("below") =>
+            {
+                (Some(k), None)
+            }
+            (b"ASSET_PRICE_MARKET_TYPE_ONE_TOUCH", None, None, Some(k))
+                if has("crosses") && has("any") && trimmed =>
+            {
+                let upward = match named(listing, b"direction")? {
+                    b"ASSET_PRICE_DIRECTION_UP" if has("above") && !has("below") => true,
+                    b"ASSET_PRICE_DIRECTION_DOWN" if has("below") && !has("above") => false,
+                    _ => return None,
+                };
+                running_maximum = Some(upward);
+                if upward {
+                    (Some(k), None)
+                } else {
+                    (None, Some(k))
+                }
+            }
+            _ => return None,
+        };
+        regions = Some(binary(scale, lo, hi)?);
+    } else if has("crosses") || has("any") && trimmed {
+        return None;
+    }
+    Some(Prediction {
+        fixing,
+        tail,
+        running_maximum,
+        regions,
+    })
+}

@@ -1,0 +1,20 @@
+# Public forecasting relationships. A book on a different quote asset supplies
+# a return in its own units. No cash conversion or identity follows from a row.
+# publisher, index, base, counter, origin, registry, native instrument, quote
+cf benchmarks	BRTI	BTC	USD	coinbase	coinbase product	BTC-USD	USD
+cf benchmarks	BRTI	BTC	USD	kraken	kraken	XXBTZUSD	USD
+cf benchmarks	BRTI	BTC	USD	okx	okx	BTC-USD	USD
+cf benchmarks	BRTI	BTC	USD	okx	okx	BTC-USDT	USDT
+cf benchmarks	ETHUSD_RTI	ETH	USD	coinbase	coinbase product	ETH-USD	USD
+cf benchmarks	ETHUSD_RTI	ETH	USD	kraken	kraken	XETHZUSD	USD
+cf benchmarks	ETHUSD_RTI	ETH	USD	okx	okx	ETH-USD	USD
+cf benchmarks	ETHUSD_RTI	ETH	USD	okx	okx	ETH-USDT	USDT
+cf benchmarks	SOLUSD_RTI	SOL	USD	coinbase	coinbase product	SOL-USD	USD
+cf benchmarks	SOLUSD_RTI	SOL	USD	kraken	kraken	SOLUSD	USD
+cf benchmarks	SOLUSD_RTI	SOL	USD	okx	okx	SOL-USDT	USDT
+cf benchmarks	XRPUSD_RTI	XRP	USD	coinbase	coinbase product	XRP-USD	USD
+cf benchmarks	XRPUSD_RTI	XRP	USD	kraken	kraken	XXRPZUSD	USD
+cf benchmarks	XRPUSD_RTI	XRP	USD	okx	okx	XRP-USDT	USDT
+cf benchmarks	DOGEUSD_RTI	DOGE	USD	coinbase	coinbase product	DOGE-USD	USD
+cf benchmarks	DOGEUSD_RTI	DOGE	USD	kraken	kraken	XDGUSD	USD
+cf benchmarks	DOGEUSD_RTI	DOGE	USD	okx	okx	DOGE-USDT	USDT
