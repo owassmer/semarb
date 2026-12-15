@@ -77,15 +77,19 @@ impl OrderRef {
         }
     }
 
-    /// Whether `leg` is this order at no more than the quantity read.
-    pub fn covers(&self, leg: &Leg) -> bool {
+    /// Whether the two orders differ at most in size.
+    pub(super) fn same_order(&self, leg: &Leg) -> bool {
         leg.origin == self.origin
             && leg.listing == self.listing
             && (leg.side == Side::Buy) == self.buy
             && leg.mode.immediate() == self.immediate
             && leg.mode.post_only == self.post_only
             && format_ratio(&leg.limit) == self.limit
-            && leg.quantity.compare(&self.quantity) != exact::num::Cmp::Greater
+    }
+
+    /// Whether `leg` is this order at no more than the quantity read.
+    pub fn covers(&self, leg: &Leg) -> bool {
+        self.same_order(leg) && leg.quantity.compare(&self.quantity) != exact::num::Cmp::Greater
     }
 }
 

@@ -14,14 +14,13 @@
 //! filled whole, and states, valid at every count (`markout::bound`), the least the chance of a
 //! whole fill can be.
 //!
-//! The law speaks to the fill alone and leaves the payment free: whether a filled order's claim
-//! then pays is the adversary's to couple, so being filled because the quote was stale costs
-//! everything the worlds allow. That is exactly what a plan that gains in every world needs, and
-//! it is all this states; an act whose gain depends on which world comes needs the joint read.
+//! The marginal law leaves payment free. Where a claim has a world law, settlement-labelled
+//! orders can also bound fills on winners and on losers separately. A whole fill at a larger
+//! size implies a whole fill at a smaller one in the same book. A miss need not carry over.
 use super::{
     credal::{CredalSet, Law, OrderRef, Part},
     menu::Scoped,
-    Resolution,
+    Leg, Resolution,
 };
 use crate::markout::{bound::bound, latency::Routes, ActionId, Emitted, Kind as LabelKind, Source};
 use exact::{
@@ -30,7 +29,7 @@ use exact::{
 };
 use intake::order_wire::format_ratio;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use view::{scoped_key, Event, Folded, Key, View};
 
 // classified(wire_fact): five one-sided bounds per fill kind (1 marginal + 4 outcome-conditioned)
@@ -64,14 +63,6 @@ fn size_tier_floor(q: &Q) -> Option<u8> {
     (0..SIZE_TIER_COUNT)
         .rev()
         .find(|&t| tier_floor_q(t).compare(q) != Cmp::Greater)
-}
-
-/// Smallest size tier `t` with `tier_floor_q(t) >= q`, or `None` when `q > 10_000`.
-fn size_tier_ceil(q: &Q) -> Option<u8> {
-    if !q.is_positive() {
-        return None;
-    }
-    (0..SIZE_TIER_COUNT).find(|&t| tier_floor_q(t).compare(q) != Cmp::Less)
 }
 
 /// A kind of order: a fill law's coordinate.
@@ -108,6 +99,58 @@ pub struct Count {
     pub unpaid_whole: u64,
     /// The least quantity counted: an order no larger fills whole at least as often.
     pub least: Q,
+}
+
+/// One simultaneous read per counted tier, reusable across sizes and listings. Keep the two
+/// reverse-tail risk shares unspent. A tier pools orders of varying size, so a bound on how
+/// often those orders *miss* gives no lower bound on misses even at the tier's smallest size.
+struct Lower {
+    whole: Q,
+    paid: Q,
+    unpaid: Q,
+}
+
+impl Count {
+    fn lower(&self, risk: &Q) -> Result<Lower, String> {
+        let share = self
+            .first
+            .checked_add(2)
+            .and_then(|n| n.checked_mul(n - 1))
+            .and_then(PosMag::from_u64)
+            .ok_or("invalid fill risk share")?;
+        let five = PosQ::whole(PosMag::from_u64(JOINT_BOUNDS_PER_KIND).ok_or("five")?);
+        let alpha = risk
+            .over(Sign::Pos, &PosQ::whole(share))
+            .over(Sign::Pos, &five);
+        Ok(Lower {
+            whole: bound(self.labels, self.whole, &alpha)?,
+            paid: bound(self.paid_labels, self.paid_whole, &alpha)?,
+            unpaid: bound(self.unpaid_labels, self.unpaid_whole, &alpha)?,
+        })
+    }
+}
+
+/// The lower bounds that are strongest for at least one quantity. A point is redundant only
+/// when another bound is at least as strong *and* covers at least as many contracts.
+#[derive(Default)]
+struct Support(Vec<(Q, Q)>);
+
+impl Support {
+    fn add(&mut self, quantity: &Q, lower: &Q) {
+        let covers = |a: &Q, b: &Q| a.compare(b) != Cmp::Less;
+        if !quantity.is_positive()
+            || !lower.is_positive()
+            || self
+                .0
+                .iter()
+                .any(|(q, p)| covers(q, quantity) && covers(p, lower))
+        {
+            return;
+        }
+        self.0
+            .retain(|(q, p)| !(covers(quantity, q) && covers(lower, p)));
+        self.0.push((quantity.clone(), lower.clone()));
+    }
 }
 
 struct Open {
@@ -191,7 +234,8 @@ impl Fills {
                 if label.change {
                     return;
                 }
-                let Some(arrival_ns) = self.open.get(&label.action).map(|open| open.arrival_ns) else {
+                let Some(arrival_ns) = self.open.get(&label.action).map(|open| open.arrival_ns)
+                else {
                     return;
                 };
                 if label.horizon_ns > arrival_ns {
@@ -322,14 +366,9 @@ impl Fills {
         self.open.clear();
     }
 
-    /// The fill laws for the orders of the cut's menus:
-    /// 1. Marginal whole-fill lower bound `P(filled) >= q_L` (for certified surplus and multi-leg
-    ///    baskets).
-    /// 2. Joint `(filled, paid)` adverse-selection laws whenever `world_laws` provides a calibrated
-    ///    probability interval `P(side_paid) ∈ [p_L, p_U]` for the order's claim AND settled trials
-    ///    measure conditional fill rates `P(filled | paid)` and `P(filled | ¬paid)`.
-    ///
-    /// All five one-sided bounds per kind share `alpha / 5` (union bound `<= alpha`).
+    /// Read each immediate order up to the quantities its evidence covers. A displayed depth is
+    /// a maximum, not a minimum order. Different tiers can give the strongest whole-fill and
+    /// settlement-conditioned bounds at different sizes.
     pub fn laws(
         &self,
         view: &Folded,
@@ -338,210 +377,164 @@ impl Fills {
         world_laws: &CredalSet,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
         let mut laws = Vec::new();
-        let mut seen: BTreeSet<(String, Key, bool, bool, String, String)> = BTreeSet::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
         let touches = touches(view);
-        let world_paid = extract_world_paid_bounds(world_laws);
-        let five = PosQ::whole(PosMag::from_u64(JOINT_BOUNDS_PER_KIND).ok_or("five")?);
+        let world_paid = extract_world_paid_bounds(world_laws, scoped);
+        let mut requests: BTreeMap<(&str, &Key, bool, bool, String), Vec<&Leg>> = BTreeMap::new();
         for menu in &scoped.menus {
             for alternative in &menu.alternatives {
-                let single_claim_take = alternative.kind == super::menu::ActKind::Take
-                    && menu.domain.claims.len() == 1;
+                let single_claim_take =
+                    alternative.kind == super::menu::ActKind::Take && menu.domain.claims.len() == 1;
                 for leg in &alternative.legs {
                     if !leg.mode.immediate() {
                         continue;
                     }
                     let buy = leg.side == Side::Buy;
-                    // Exact mathematical dominance: a lone uncoupled immediate take with no world
-                    // probability law can never beat holding in the worst-case world; skipping its
-                    // marginal fill law keeps dead single-claim takes out of the exact LP solver.
+                    // A lone uncoupled take without a world law cannot beat holding.
                     if single_claim_take
-                        && !world_paid.contains_key(&(leg.origin.clone(), leg.listing.clone(), buy))
+                        && !world_paid.contains_key(&(leg.origin.clone(), leg.listing.clone()))
                     {
                         continue;
                     }
-                    if !seen.insert((
-                        leg.origin.clone(),
-                        leg.listing.clone(),
-                        buy,
-                        leg.mode.post_only,
-                        format_ratio(&leg.limit),
-                        format_ratio(&leg.quantity),
-                    )) {
-                        continue;
-                    }
-                    let (bid, ask) = match touches.get(&(leg.origin.clone(), leg.listing.clone())) {
-                        Some((bid, ask)) => (bid.clone(), ask.clone()),
-                        None => (None, None),
-                    };
-                    let base_kind = Kind {
-                        origin: leg.origin.clone(),
-                        buy,
-                        immediate: true,
-                        post_only: leg.mode.post_only,
-                        through: through(buy, &leg.limit, bid.as_ref(), ask.as_ref()),
-                        spread: spread(bid.as_ref(), ask.as_ref()),
-                        min_size_tier: 0,
-                    };
-                    let need_t = size_tier_ceil(&leg.quantity);
-                    // Probe at most 6 tiers to find the smallest predictable bucket whose
-                    // `count.least >= leg.quantity` (also permitting a lower tier if its observed
-                    // `count.least >= leg.quantity`).
-                    let mut chosen: Option<&Count> = None;
-                    let mut any_for_base = false;
-                    for tier in 0..SIZE_TIER_COUNT {
-                        let probe = Kind {
-                            min_size_tier: tier,
-                            ..base_kind.clone()
-                        };
-                        if let Some(c) = self.kinds.get(&probe) {
-                            any_for_base = true;
-                            if (need_t.is_some_and(|nt| tier >= nt)
-                                || leg.quantity.compare(&c.least) != Cmp::Greater)
-                                && leg.quantity.compare(&c.least) != Cmp::Greater
-                            {
-                                chosen = Some(c);
-                                break;
-                            }
+                    requests
+                        .entry((
+                            &leg.origin,
+                            &leg.listing,
+                            buy,
+                            leg.mode.post_only,
+                            format_ratio(&leg.limit),
+                        ))
+                        .or_default()
+                        .push(leg);
+                }
+            }
+        }
+
+        let mut measured = BTreeMap::new();
+        for ((_, _, buy, post_only, _), legs) in requests {
+            let leg = legs[0];
+            let requested = legs.iter().fold(Q::zero(), |q, l| q.max(&l.quantity));
+            let key = (leg.origin.clone(), leg.listing.clone());
+            let (bid, ask) = match touches.get(&key) {
+                Some((b, a)) => (b.as_ref(), a.as_ref()),
+                None => (None, None),
+            };
+            let at_touch = if buy {
+                ask.is_some_and(|a| leg.limit.compare(a) != Cmp::Less)
+            } else {
+                bid.is_some_and(|b| leg.limit.compare(b) != Cmp::Greater)
+            };
+            let mut kind = Kind {
+                origin: leg.origin.clone(),
+                buy,
+                immediate: true,
+                post_only,
+                through: through(buy, &leg.limit, bid, ask),
+                spread: spread(bid, ask),
+                min_size_tier: 0,
+            };
+            let payout = world_paid.get(&key).filter(|p| p.binary);
+            let mut whole = Support::default();
+            let mut paid = Support::default();
+            let mut unpaid = Support::default();
+            let mut covered = Q::zero();
+            let mut counted = false;
+            let mut prior = Q::zero();
+            for tier in 0..SIZE_TIER_COUNT {
+                kind.min_size_tier = tier;
+                let Some((kind, count)) = self.kinds.get_key_value(&kind) else {
+                    continue;
+                };
+                counted = true;
+                let lower = match measured.entry(kind) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => e.insert(count.lower(risk)?),
+                };
+                let size = requested.min(&count.least);
+                whole.add(&size, &lower.whole);
+                if payout.is_some() {
+                    paid.add(&size, &lower.paid);
+                    unpaid.add(&size, &lower.unpaid);
+                }
+
+                // C3 applies only to an actual menu request at the first tier that covers it.
+                // Clipping a deeper quote to the observed size never creates a new prior.
+                // classified(owner_directive): existing IOC cold-start policy (0c8d99b7), fewer than 20 labels
+                let cold_min_labels = 20u64;
+                if at_touch
+                    && !lower.whole.is_positive()
+                    && count.labels > 0
+                    && count.labels < cold_min_labels
+                    && count
+                        .whole
+                        .checked_mul(2)
+                        .is_some_and(|w| w >= count.labels)
+                {
+                    for l in &legs {
+                        if l.quantity.compare(&covered) == Cmp::Greater
+                            && l.quantity.compare(&size) != Cmp::Greater
+                        {
+                            prior = prior.max(&l.quantity);
                         }
                     }
-                    // classified(owner_directive): docs/ACCEPTANCE.md §C3 empirical maturation floor for immediate IOC fill laws
-                    let cold_min_labels = 20u64;
-                    let at_or_through_touch = match (buy, bid.as_ref(), ask.as_ref()) {
-                        (true, _, Some(a)) => leg.limit.compare(a) != Cmp::Less,
-                        (false, Some(b), _) => leg.limit.compare(b) != Cmp::Greater,
-                        (true, _, None) | (false, None, _) => false,
-                    };
-                    let Some(count) = chosen else {
-                        // Explicit conservative cold-start execution law (docs/ACCEPTANCE.md §C3):
-                        // only for immediate IOC orders at/through live displayed touch (enabling
-                        // immediate inventory unwinds & certified Tier-1 takes before tcp_rtt;
-                        // never for passive quotes or off-book illusions; fail-closed on bad contact).
-                        if at_or_through_touch && !any_for_base {
-                            // classified(owner_directive): docs/ACCEPTANCE.md §C3 conservative 50% cold-start IOC fill lower bound
-                            let half = Q::from_u64_ratio(
-                                Sign::Pos,
-                                1,
-                                PosMag::from_u64(2).ok_or("two")?,
-                            );
-                            laws.push(Law::Event {
-                                parts: vec![Part {
-                                    order: OrderRef::of(leg),
-                                    filled: Some(true),
-                                    paid: None,
-                                }],
-                                lower: half,
-                                upper: Q::one(),
-                            });
-                            refuse("fill law: cold_start_c3_prior_used");
-                        } else {
-                            refuse(if any_for_base {
-                                "fill law: larger than every order of its kind counted"
-                            } else {
-                                "fill law: no order of this kind has been labelled at its arrival"
-                            });
-                        }
-                        continue;
-                    };
-                    let share = (count.first + 1) * (count.first + 2);
-                    let alpha = risk
-                        .over(
-                            Sign::Pos,
-                            &PosQ::whole(PosMag::from_u64(share).ok_or("a share")?),
-                        )
-                        .over(Sign::Pos, &five);
-                    let emp_lower = bound(count.labels, count.whole, &alpha)?;
-                    // classified(owner_directive): docs/ACCEPTANCE.md §C3 50% empirical sanity check multiplier
-                    let two_u64 = 2u64;
-                    let lower = if !emp_lower.is_positive()
-                        && count.labels < cold_min_labels
-                        && at_or_through_touch
-                        && count
-                            .whole
-                            .checked_mul(two_u64)
-                            .is_some_and(|w| w >= count.labels)
-                    {
-                        refuse("fill law: cold_start_c3_prior_used");
-                        // classified(owner_directive): docs/ACCEPTANCE.md §C3 conservative 50% cold-start IOC fill lower bound while labels < 20 and empirical fill rate >= 50%
-                        Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(2).ok_or("two")?)
-                    } else {
-                        emp_lower
-                    };
-                    let order_ref = OrderRef {
-                        quantity: count.least.clone(),
-                        ..OrderRef::of(leg)
-                    };
-                    if lower.is_positive() {
-                        laws.push(Law::Event {
-                            parts: vec![Part {
-                                order: order_ref.clone(),
-                                filled: Some(true),
-                                paid: None,
-                            }],
-                            lower,
-                            upper: Q::one(),
-                        });
-                    } else {
-                        refuse("fill law: its counts bound a whole fill by nothing");
+                }
+                covered = covered.max(&size);
+            }
+            if !counted {
+                if !at_touch {
+                    refuse("fill law: no order of this kind has been labelled at its arrival");
+                    continue;
+                }
+                prior = requested;
+            }
+            if prior.is_positive() {
+                // classified(owner_directive): existing 50% IOC cold-start prior (0c8d99b7)
+                let half = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(2).ok_or("two")?);
+                whole.add(&prior, &half);
+                refuse("fill law: cold_start_c3_prior_used");
+            }
+            if whole.0.is_empty() {
+                refuse("fill law: its counts bound a whole fill by nothing");
+            }
+            if counted && payout.is_some() && paid.0.is_empty() && unpaid.0.is_empty() {
+                refuse("fill law: no positive settled joint fill bound");
+            }
+            let mut emit = |quantity: &Q, paid, filled, lower, upper| {
+                laws.push(Law::Event {
+                    parts: vec![Part {
+                        order: OrderRef {
+                            quantity: quantity.clone(),
+                            ..OrderRef::of(leg)
+                        },
+                        filled: Some(filled),
+                        paid,
+                    }],
+                    lower,
+                    upper,
+                });
+            };
+            for (quantity, lower) in whole.0 {
+                emit(&quantity, None, true, lower, Q::one());
+            }
+            let Some(payout) = payout else { continue };
+            for (wins, support) in [(true, paid), (false, unpaid)] {
+                let (lo, hi) = if buy == wins { &payout.yes } else { &payout.no };
+                for (quantity, rate) in support.0 {
+                    if lo.is_positive() {
+                        emit(&quantity, Some(wins), true, lo.mul(&rate), Q::one());
                     }
-                    // Joint `(filled, paid)` adverse-selection cells: combine calibrated world
-                    // probability `P(side_paid) ∈ [p_lo, p_hi]` with settled conditional fill bounds.
-                    let Some((p_lo, p_hi)) = world_paid.get(&(leg.origin.clone(), leg.listing.clone(), buy)) else {
-                        continue;
-                    };
-                    if count.paid_labels == 0 || count.unpaid_labels == 0 {
-                        refuse("fill law: no settled paid/unpaid trials for joint adverse-selection law");
-                        continue;
-                    }
-                    let q_pos_lo = bound(count.paid_labels, count.paid_whole, &alpha)?;
-                    let q_pos_hi = Q::one().sub(&bound(
-                        count.paid_labels,
-                        count.paid_labels - count.paid_whole,
-                        &alpha,
-                    )?);
-                    let q_neg_lo = bound(count.unpaid_labels, count.unpaid_whole, &alpha)?;
-                    let q_neg_hi = Q::one().sub(&bound(
-                        count.unpaid_labels,
-                        count.unpaid_labels - count.unpaid_whole,
-                        &alpha,
-                    )?);
-                    let not_p_lo = Q::one().sub(p_hi);
-                    let not_p_hi = Q::one().sub(p_lo);
-                    let cells = [
-                        (true, true, p_lo.mul(&q_pos_lo), p_hi.mul(&q_pos_hi)),
-                        (true, false, not_p_lo.mul(&q_neg_lo), not_p_hi.mul(&q_neg_hi)),
-                        (
+                    // P(miss and paid) <= P(paid) (1 - rate). For a fixed mass this follows
+                    // from the fill floor already. Voids also match 'unpaid' in the solver,
+                    // but never entered our settled trials, so cannot be bounded as losses.
+                    if (wins || !payout.voidable) && lo.compare(hi) == Cmp::Less {
+                        emit(
+                            &quantity,
+                            Some(wins),
                             false,
-                            true,
-                            p_lo.mul(&Q::one().sub(&q_pos_hi)),
-                            p_hi.mul(&Q::one().sub(&q_pos_lo)),
-                        ),
-                        (
-                            false,
-                            false,
-                            not_p_lo.mul(&Q::one().sub(&q_neg_hi)),
-                            not_p_hi.mul(&Q::one().sub(&q_neg_lo)),
-                        ),
-                    ];
-                    for (filled, paid, lo, hi) in cells {
-                        let lo = lo.max(&Q::zero());
-                        let hi = hi.min(&Q::one());
-                        if !lo.is_positive() && hi == Q::one() {
-                            continue;
-                        }
-                        if lo.compare(&hi) == Cmp::Greater {
-                            continue;
-                        }
-                        laws.push(Law::Event {
-                            parts: vec![Part {
-                                order: order_ref.clone(),
-                                filled: Some(filled),
-                                paid: Some(paid),
-                            }],
-                            lower: lo,
-                            upper: hi,
-                        });
+                            Q::zero(),
+                            hi.mul(&Q::one().sub(&rate)),
+                        );
                     }
                 }
             }
@@ -550,15 +543,32 @@ impl Fills {
     }
 }
 
-/// Extract per-`(origin, listing, buy)` probability intervals `[p_lo, p_hi]` for `side_paid` from
-/// single-claim `Law::World` bounds in `world_laws` (e.g., from `observation::Head` or `Z*`).
-fn extract_world_paid_bounds(world_laws: &CredalSet) -> BTreeMap<(String, Key, bool), (Q, Q)> {
-    let mut out: BTreeMap<(String, Key, bool), (Q, Q)> = BTreeMap::new();
-    let mut update = |key: (String, Key, bool), lo: Q, hi: Q| {
-        let entry = out.entry(key).or_insert((Q::zero(), Q::one()));
-        entry.0 = entry.0.max(&lo);
-        entry.1 = entry.1.min(&hi);
-    };
+/// Bounds on determined YES and NO outcomes. A void pays neither predicate used in the
+/// solver and did not enter the settlement counts. A bound on one side's probability then
+/// caps the other side's mass but cannot establish a positive floor for it.
+struct Payout {
+    yes: (Q, Q),
+    no: (Q, Q),
+    voidable: bool,
+    binary: bool,
+}
+
+impl Payout {
+    fn intersect(&mut self) {
+        self.yes.1 = self.yes.1.min(&Q::one().sub(&self.no.0));
+        self.no.1 = self.no.1.min(&Q::one().sub(&self.yes.0));
+        if !self.voidable {
+            self.yes.0 = self.yes.0.max(&Q::one().sub(&self.no.1));
+            self.no.0 = self.no.0.max(&Q::one().sub(&self.yes.1));
+        }
+    }
+}
+
+fn extract_world_paid_bounds(
+    world_laws: &CredalSet,
+    scoped: &Scoped,
+) -> BTreeMap<(String, Key), Payout> {
+    let mut out = BTreeMap::new();
     for law in &world_laws.laws {
         let Law::World { at, lower, upper } = law else {
             continue;
@@ -566,23 +576,53 @@ fn extract_world_paid_bounds(world_laws: &CredalSet) -> BTreeMap<(String, Key, b
         let [(origin, listing, Resolution::Determined(award))] = at.as_slice() else {
             continue;
         };
-        if award.is_positive() {
-            update((origin.clone(), listing.clone(), true), lower.clone(), upper.clone());
-            update(
-                (origin.clone(), listing.clone(), false),
-                Q::one().sub(upper),
-                Q::one().sub(lower),
-            );
-        } else if award.is_zero() {
-            update((origin.clone(), listing.clone(), false), lower.clone(), upper.clone());
-            update(
-                (origin.clone(), listing.clone(), true),
-                Q::one().sub(upper),
-                Q::one().sub(lower),
-            );
+        if !lower.is_positive() && *upper == Q::one() {
+            continue;
+        }
+        let payout = out
+            .entry((origin.clone(), listing.clone()))
+            .or_insert_with(|| Payout {
+                yes: (Q::zero(), Q::one()),
+                no: (Q::zero(), Q::one()),
+                voidable: false,
+                binary: true,
+            });
+        let interval = if award.is_positive() {
+            &mut payout.yes
+        } else {
+            &mut payout.no
+        };
+        interval.0 = interval.0.max(lower);
+        interval.1 = interval.1.min(upper);
+    }
+    for menu in &scoped.menus {
+        for (i, claim) in menu.domain.claims.iter().enumerate() {
+            let Some(payout) = out.get_mut(&(claim.origin.clone(), claim.listing.clone())) else {
+                continue;
+            };
+            // Counts grade a sell as paid only on a zero long award. Interior grades can pay
+            // both sides, so retain only the marginal fill read in such a world domain.
+            let reading::outcome::Law::Complement { full, .. } = &claim.settlement.law else {
+                payout.binary = false;
+                continue;
+            };
+            payout.voidable |= claim.admits_void_refund;
+            for world in &menu.domain.worlds {
+                match &world.resolutions[i] {
+                    Resolution::Determined(q) => payout.binary &= q.is_zero() || q == full,
+                    Resolution::VoidRefund => payout.voidable = true,
+                    Resolution::Pending => payout.binary = false,
+                }
+            }
         }
     }
-    out.retain(|_, (lo, hi)| lo.compare(hi) != Cmp::Greater && (lo.is_positive() || *hi != Q::one()));
+    out.retain(|_, p| {
+        if !p.binary {
+            return true;
+        }
+        p.intersect();
+        p.yes.0.compare(&p.yes.1) != Cmp::Greater && p.no.0.compare(&p.no.1) != Cmp::Greater
+    });
     out
 }
 
@@ -596,7 +636,10 @@ fn touches(view: &Folded) -> BTreeMap<(String, Key), (Option<Q>, Option<Q>)> {
             (None, Some(top)) => (top.bids.first().map(price), top.asks.first().map(price)),
             (None, None) => continue,
         };
-        out.insert((cell.origin.clone(), view::scoped_key(cell.listing.id())), touch);
+        out.insert(
+            (cell.origin.clone(), view::scoped_key(cell.listing.id())),
+            touch,
+        );
     }
     out
 }
@@ -621,19 +664,247 @@ mod tests {
                     upper: q(9, 10),
                 },
                 Law::World {
-                    at: vec![("kalshi".into(), m.clone(), Resolution::Determined(Q::zero()))],
+                    at: vec![(
+                        "kalshi".into(),
+                        m.clone(),
+                        Resolution::Determined(Q::zero()),
+                    )],
                     lower: q(15, 100),
                     upper: q(35, 100),
                 },
             ],
         };
-        let bounds = extract_world_paid_bounds(&laws);
+        let scoped = Scoped {
+            cut: 0,
+            chain: [0; 32],
+            menus: Vec::new(),
+            refusals: BTreeMap::new(),
+            timing: BTreeMap::new(),
+        };
+        let bounds = extract_world_paid_bounds(&laws, &scoped);
+        let payout = bounds.get(&("kalshi".into(), m)).unwrap();
         // Buy YES paid: [0.70, 0.90] ∩ [1 - 0.35, 1 - 0.15] = [0.70, 0.85].
-        let buy = bounds.get(&("kalshi".into(), m.clone(), true)).unwrap();
+        let buy = &payout.yes;
         assert!(buy.0 == q(7, 10) && buy.1 == q(85, 100));
         // Sell YES (paid when award == 0): [0.15, 0.30].
-        let sell = bounds.get(&("kalshi".into(), m, false)).unwrap();
+        let sell = &payout.no;
         assert!(sell.0 == q(15, 100) && sell.1 == q(3, 10));
+    }
+
+    /// The recorded ETH ask is 1,099 contracts. The counts and the world law in these
+    /// controls are synthetic, independent of the market's actual resolution.
+    fn eth_ask() -> (Folded, Scoped, Kind, CredalSet) {
+        use crate::outcome::tests::{decision::one_take, eth_market};
+        use exact::schema::{BookExtent, BookLevel};
+        let (_, listing, _, _, lot, ask, bid) = eth_market();
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("eth_leg.json")).unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(rows[0]["body"].as_str().unwrap()).unwrap();
+        let qty = |field: &str| {
+            intake::forecast::number(data["markets"][0][field].as_str().unwrap()).unwrap()
+        };
+        let size = qty("yes_ask_size_fp");
+        let lots = format_ratio(&size.over(Sign::Pos, &lot)).parse().unwrap();
+        let (scoped, _, leg) = one_take(lots);
+        assert!(leg.quantity == size && leg.limit == ask);
+        let kind = Kind {
+            origin: leg.origin.clone(),
+            buy: true,
+            immediate: true,
+            post_only: false,
+            through: Some("0".into()),
+            spread: Some(format_ratio(&ask.sub(&bid))),
+            min_size_tier: 1,
+        };
+        let mut view = Folded::default();
+        view.apply(
+            1,
+            scoped.menus[0].at,
+            &Event::BookSnapshot {
+                origin: leg.origin.clone(),
+                stream_id: 1,
+                listing,
+                extent: BookExtent::Full,
+                bids: vec![BookLevel {
+                    price: bid,
+                    qty: qty("yes_bid_size_fp"),
+                }],
+                asks: vec![BookLevel {
+                    price: ask,
+                    qty: size,
+                }],
+                sequence: Some(1),
+            },
+        );
+        let payout = CredalSet {
+            laws: vec![Law::World {
+                at: vec![(leg.origin, leg.listing, Resolution::Determined(Q::one()))],
+                lower: q(7, 10),
+                upper: q(8, 10),
+            }],
+        };
+        (view, scoped, kind, payout)
+    }
+
+    fn count(first: u64, labels: u64, whole: u64, least: u64) -> Count {
+        Count {
+            first,
+            labels,
+            whole,
+            paid_labels: 0,
+            paid_whole: 0,
+            unpaid_labels: 0,
+            unpaid_whole: 0,
+            least: Q::from_u64(least),
+        }
+    }
+
+    #[test]
+    fn arrival_counts_change_the_order_sent_on_the_same_recorded_book() {
+        use crate::outcome::{
+            credal::source_risk,
+            joint::{decide_priced, orders, Tier},
+            tests::decision::sizing::{book, check_wire},
+        };
+        let (fold, scoped, bankroll, ask) = book();
+        let (_, _, mut kind, payout) = eth_ask();
+        // The same 200 large trials (100 fills) are included in each wider sample.
+        // The 1,800 added fills occur only at the indicated small size. Neither
+        // experiment changes displayed liquidity or the assumed settlement interval.
+        for size in [0, 1, 10] {
+            let mut history = Fills::default();
+            for tier in 1..=3 {
+                kind.min_size_tier = tier;
+                let record = if tier_floor_q(tier).compare(&Q::from_u64(size)) != Cmp::Greater {
+                    count(u64::from(tier - 1), 2000, 1900, size)
+                } else {
+                    count(u64::from(tier - 1), 200, 100, 125)
+                };
+                history.kinds.insert(kind.clone(), record);
+            }
+            let (fills, _) = history
+                .laws(fold.folded(), &scoped, &source_risk(3), &payout)
+                .unwrap();
+            let laws = CredalSet {
+                laws: payout.laws.clone(),
+            }
+            .with(fills);
+            let priced = decide_priced(&scoped, &bankroll, &laws, &BTreeMap::new()).unwrap();
+            let (send, cancel) = orders(&priced.joint, &priced.decision).unwrap();
+            assert!(cancel.is_empty() && !priced.decision.timed_out);
+            if size == 0 {
+                assert!(send.is_empty() && priced.decision.tier.is_none());
+                continue;
+            }
+            let [(c, _, leg)] = send.as_slice() else {
+                panic!("one supported take")
+            };
+            assert!(priced.decision.tier == Some(Tier::CredalGrowth));
+            assert!(OrderRef::of(&ask).covers(leg) && leg.quantity == Q::from_u64(size));
+            if size == 10 {
+                let reserved = priced.joint.reserved[*c][0].mul(&priced.decision.units[*c]);
+                assert!(reserved == q(39_642, 10_000));
+                check_wire(&fold, leg, reserved);
+            }
+        }
+    }
+
+    #[test]
+    fn deeper_quote_preserves_every_strict_improvement_in_fill_support() {
+        let (view, scoped, mut kind, payout) = eth_ask();
+        let mut fills = Fills::default();
+        // Nested observations. The 1-contract tier is stronger than the 125-contract one.
+        // With no 10..99 trials, tiers 2 and 3 cover the same size. Retain just the stronger.
+        fills.kinds.insert(kind.clone(), count(0, 2_000, 1_900, 1));
+        kind.min_size_tier = 2;
+        fills.kinds.insert(kind.clone(), count(1, 200, 100, 125));
+        kind.min_size_tier = 3;
+        fills.kinds.insert(kind, count(2, 200, 100, 125));
+        let risk = total_risk();
+        let (laws, refused) = fills.laws(&view, &scoped, &risk, &payout).unwrap();
+        assert!(!refused.contains_key("fill law: cold_start_c3_prior_used"));
+        assert_eq!(laws.laws.len(), 2);
+        for (i, (size, trials, hits, share)) in [(1, 2_000, 1_900, 10), (125, 200, 100, 30)]
+            .into_iter()
+            .enumerate()
+        {
+            let Law::Event {
+                parts,
+                lower,
+                upper,
+            } = &laws.laws[i]
+            else {
+                panic!("event")
+            };
+            let alpha = risk.over(Sign::Pos, &PosQ::whole(PosMag::from_u64(share).unwrap()));
+            assert!(parts[0].order.quantity == Q::from_u64(size));
+            assert!(parts[0].filled == Some(true) && parts[0].paid.is_none());
+            assert!(*lower == bound(trials, hits, &alpha).unwrap() && *upper == Q::one());
+        }
+        let unknown = CredalSet { laws: Vec::new() };
+        assert!(fills
+            .laws(&view, &scoped, &risk, &unknown)
+            .unwrap()
+            .0
+            .laws
+            .is_empty());
+    }
+
+    #[test]
+    fn clipping_never_creates_a_cold_start_prior() {
+        let (view, mut scoped, kind, payout) = eth_ask();
+        let mut fills = Fills::default();
+        let read = |f: &Fills, s: &Scoped| f.laws(&view, s, &total_risk(), &payout).unwrap().0;
+        assert_eq!(read(&fills, &scoped).laws.len(), 1);
+        fills.kinds.insert(kind, count(0, 1, 1, 1));
+        assert!(read(&fills, &scoped).laws.is_empty());
+        // A real one-contract request is still eligible, only up to its requested quantity.
+        let mut smaller = scoped.menus[0].alternatives[1].clone();
+        smaller.legs[0].quantity = Q::one();
+        scoped.menus[0].alternatives.push(smaller);
+        let laws = read(&fills, &scoped);
+        assert_eq!(laws.laws.len(), 1);
+        let Law::Event { parts, lower, .. } = &laws.laws[0] else {
+            panic!("event")
+        };
+        assert!(parts[0].order.quantity == Q::one() && *lower == q(1, 2));
+    }
+
+    #[test]
+    fn pooled_sizes_bound_only_fills_from_below_and_void_is_not_a_settled_loss() {
+        let (view, scoped, kind, payout) = eth_ask();
+        let mut fills = Fills::default();
+        let mut history = count(0, 500, 300, 1);
+        history.paid_labels = 200;
+        history.paid_whole = 100;
+        history.unpaid_labels = 200;
+        history.unpaid_whole = 100;
+        fills.kinds.insert(kind, history);
+        let (laws, _) = fills.laws(&view, &scoped, &total_risk(), &payout).unwrap();
+        let rate = bound(200, 100, &q(1, 1_000)).unwrap();
+        assert_eq!(laws.laws.len(), 3);
+        for law in &laws.laws {
+            let Law::Event {
+                parts,
+                lower,
+                upper,
+            } = law
+            else {
+                panic!("event")
+            };
+            assert!(parts[0].order.quantity == Q::one());
+            match (parts[0].filled, parts[0].paid) {
+                (Some(true), None) => assert!(*upper == Q::one()),
+                (Some(true), Some(true)) => {
+                    assert!(*lower == q(7, 10).mul(&rate) && *upper == Q::one());
+                }
+                (Some(false), Some(true)) => {
+                    assert!(lower.is_zero() && *upper == q(8, 10).mul(&Q::one().sub(&rate)));
+                }
+                _ => panic!("unmeasured void mass cannot establish losses"),
+            }
+        }
     }
 
     #[test]
@@ -665,11 +936,9 @@ mod tests {
         assert_eq!(size_tier_floor(&Q::from_u64(1)), Some(1));
         assert_eq!(size_tier_floor(&Q::from_u64(50)), Some(2));
         assert_eq!(size_tier_floor(&Q::from_u64(100)), Some(3));
-        assert_eq!(size_tier_ceil(&Q::from_u64(25)), Some(3));
-        assert_eq!(size_tier_ceil(&q(5, 100)), Some(1));
         // 100-lot trials populate tiers 1..=3; a 1-lot trial populates tier 1 only,
-        // leaving tier 3 (`least = 100 >= 25`) intact for a 25-lot unwind while still
-        // refusing a 500-lot order.
+        // leaving tier 3 (`least = 100 >= 25`) intact for a 25-lot unwind, or up to
+        // 100 lots on a 500-lot book.
         assert!(tier_floor_q(3).compare(&Q::from_u64(25)) != Cmp::Less);
         assert!(tier_floor_q(3).compare(&Q::from_u64(100)) != Cmp::Greater);
         assert!(tier_floor_q(3).compare(&Q::from_u64(500)) == Cmp::Less);

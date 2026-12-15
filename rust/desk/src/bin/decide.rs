@@ -78,7 +78,7 @@ use tape::{
     submission::Submitter,
 };
 use view::{
-    encoding::Encoded, scoped_key, Act, DecisionRef, Folded, GuardSource, Key, OrderIntent,
+    encoding::Encoded, scoped_key, Act, DecisionRef, Folded, GuardSource, Key,
     OrderRequest, QuoteGuard, View,
 };
 
@@ -247,14 +247,17 @@ fn positive(q: &Q) -> Result<PosQ, String> {
     }
 }
 
-/// The intent of an order by its side and whether it closes a held claim.
-fn intent(leg: &Leg) -> OrderIntent {
-    match (leg.side, leg.closing) {
-        (Side::Buy, false) => OrderIntent::BuyLong,
-        (Side::Sell, true) => OrderIntent::SellLong,
-        (Side::Sell, false) => OrderIntent::SellShort,
-        (Side::Buy, true) => OrderIntent::BuyShort,
-    }
+/// The exact quantity, limit and direction the optimizer priced.
+fn order_entry(leg: &Leg) -> Result<Act, String> {
+    let intent = leg.intent()?;
+    Ok(Act::Enter {
+        listing: Agreement::of(Name::of(&leg.listing.0, &leg.listing.1)),
+        intent,
+        quantity: leg.quantity.clone(),
+        limit: leg.limit.clone(),
+        immediate: leg.mode.immediate(),
+        post_only: leg.mode.post_only,
+    })
 }
 
 /// The digest of a cut's joint menu: every scope's menu, in order, at its chain and cut.
@@ -865,15 +868,8 @@ fn requests(
         out.push(OrderRequest {
             client_order_id: id(column, leg_index),
             origin: leg.origin.clone(),
-            account: account(&leg.origin, &leg.asset()?),
-            act: Act::Enter {
-                listing: Agreement::of(Name::of(&leg.listing.0, &leg.listing.1)),
-                intent: intent(&leg),
-                quantity: leg.quantity.clone(),
-                limit: leg.limit.clone(),
-                immediate: leg.mode.immediate(),
-                post_only: leg.mode.post_only,
-            },
+            account: leg.account.clone().or(account(&leg.origin, &leg.funding_asset()?)),
+            act: order_entry(&leg)?,
             deadline_monotonic_ns,
             decision: Some(DecisionRef {
                 menu,
@@ -2641,6 +2637,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use view::OrderIntent;
     use super::*;
     use intake::bus::Publisher;
     use tape::{
@@ -3191,6 +3188,137 @@ mod tests {
             Arc::new(desk::markout::cash::Venue::Claim(terms)),
             Arc::new(settlement),
         )
+    }
+
+    fn dispatched_intent(leg: &Leg) -> OrderIntent {
+        let mut bytes = Vec::new();
+        order_entry(leg).unwrap().encode(&mut bytes);
+        let Act::Enter {
+            intent,
+            quantity,
+            limit,
+            ..
+        } = view::encoding::decode_all::<Act>(&bytes).unwrap()
+        else {
+            panic!("expected a venue order")
+        };
+        assert!(quantity == leg.quantity && limit == leg.limit);
+        assert!(intent.yes_side() == leg.side);
+        intent
+    }
+
+    #[test]
+    fn dispatch_preserves_all_four_binary_intents_and_the_yes_limit() {
+        use desk::outcome::{Course, Order};
+        use exact::schema::BookLevel;
+        use intake::admission::LimitMode;
+
+        // Independent YES and NO quotes on a recorded ETH book. Zero fees here isolate
+        // principal: YES costs 37¢ and sells for 36¢, NO costs 64¢ and sells for 63¢.
+        let rows: Vec<Value> =
+            serde_json::from_str(include_str!("../outcome/eth_leg.json")).unwrap();
+        let book: Value = serde_json::from_str(rows[0]["body"].as_str().unwrap()).unwrap();
+        let market = &book["markets"][0];
+        let price =
+            |field: &str| intake::forecast::number(market[field].as_str().unwrap()).unwrap();
+        let listing = (
+            b"kalshi market".to_vec(),
+            market["ticker"].as_str().unwrap().as_bytes().to_vec(),
+        );
+        let (venue, settlement) =
+            test_binary_venue_and_settlement("kalshi", &listing, true, PosQ::one());
+        let ask = price("yes_ask_dollars");
+        let bid = price("yes_bid_dollars");
+        let open = |side, limit: &Q| {
+            Leg::claim(
+                Order {
+                    origin: "kalshi".into(),
+                    listing: listing.clone(),
+                    side,
+                    mode: LimitMode::IOC,
+                    limit: limit.clone(),
+                    quantity: Q::one(),
+                    closing: false,
+                },
+                venue.clone(),
+                settlement.clone(),
+            )
+            .unwrap()
+        };
+        let yes = open(Side::Buy, &ask);
+        let no = open(Side::Sell, &bid);
+        let sell_yes = yes.close_leg(&Q::one(), &bid, LimitMode::IOC).unwrap();
+        let sell_no = no.close_leg(&Q::one(), &ask, LimitMode::IOC).unwrap();
+        for (leg, expected, principal) in [
+            (yes, OrderIntent::BuyLong, ask.neg()),
+            (sell_yes, OrderIntent::SellLong, bid),
+            (no, OrderIntent::BuyShort, price("no_ask_dollars").neg()),
+            (sell_no, OrderIntent::SellShort, price("no_bid_dollars")),
+        ] {
+            let intent = dispatched_intent(&leg);
+            assert_eq!(intent, expected);
+            let filled = leg
+                .cash(&Course {
+                    slices: &[BookLevel {
+                        price: leg.limit.clone(),
+                        qty: Q::one(),
+                    }],
+                    role: view::TermRole::Taker,
+                    unit: None,
+                })
+                .unwrap();
+            assert!(filled.postings[0].amount == principal);
+            assert_eq!(intent.is_buy(), principal.is_negative());
+        }
+    }
+
+    #[test]
+    fn delivery_dispatches_two_way_asset_orders_and_a_transfer_is_not_an_order() {
+        use desk::{markout::cash::Venue, outcome::Order};
+        use exact::name::Asset;
+        use intake::admission::LimitMode;
+
+        let listing = (b"coinbase product".to_vec(), b"BTC-USD".to_vec());
+        let (venue, _) = test_binary_venue_and_settlement("coinbase", &listing, true, PosQ::one());
+        let mut terms = venue.terms().clone();
+        terms.is_binary = false;
+        terms.full_payout = None;
+        let usd = Asset::of(Name::of(b"asset", b"USD"));
+        let exchange = view::AssetExchange {
+            base: Asset::of(Name::of(b"asset", b"BTC")),
+            quote: usd.clone(),
+            units: Q::one(),
+            fee_asset: usd.clone(),
+        };
+        let buy = Leg::delivery(
+            Order {
+                origin: "coinbase".into(),
+                listing,
+                side: Side::Buy,
+                mode: LimitMode::IOC,
+                limit: Q::one(),
+                quantity: Q::one(),
+                closing: false,
+            },
+            Arc::new(Venue::Delivery(terms, exchange)),
+        )
+        .unwrap();
+        let sell = buy.close_leg(&Q::one(), &Q::one(), LimitMode::IOC).unwrap();
+        assert_eq!(dispatched_intent(&buy), OrderIntent::BuyLong);
+        assert_eq!(dispatched_intent(&sell), OrderIntent::SellLong);
+        assert!(buy.funding_asset().unwrap() == buy.asset().unwrap());
+        assert!(sell.funding_asset().unwrap() != sell.asset().unwrap());
+        let transfer = Leg::transfer(
+            "coinbase".into(),
+            "kalshi".into(),
+            (b"rail".to_vec(), b"USD".to_vec()),
+            scoped_key(usd.id()),
+            Q::one(),
+            Q::zero(),
+            reading::outcome::Schedule::default(),
+        )
+        .unwrap();
+        assert!(order_entry(&transfer).is_err());
     }
 
     #[test]

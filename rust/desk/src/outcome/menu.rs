@@ -164,7 +164,12 @@ impl Alternative {
 
     pub fn id(&self) -> AlternativeId {
         let mut h = Sha256::new();
-        h.update(b"semarb:alternative:v2");
+        let bound = self.legs.iter().any(|leg| leg.account.is_some());
+        if bound {
+            h.update(b"semarb:alternative:account:v1");
+        } else {
+            h.update(b"semarb:alternative:v2");
+        }
         h.update([self.kind.tag()]);
         h.update(self.legs.len().to_le_bytes());
         for (leg, lot) in self.legs.iter().zip(&self.lots) {
@@ -177,6 +182,12 @@ impl Alternative {
                 u8::from(leg.mode.post_only),
                 u8::from(leg.closing),
             ]);
+            if bound {
+                match &leg.account {
+                    Some(account) => { h.update([1]); field(&mut h, account.as_bytes()); }
+                    None => h.update([0]),
+                }
+            }
             for q in [&leg.limit, &leg.quantity, &lot.to_q()] {
                 field(&mut h, format_ratio(q).as_bytes());
             }
@@ -289,14 +300,13 @@ struct LiveBook {
     origin: String,
     agreement: Agreement,
     key: Key,
-    listing: view::state::Listing,
+    conditions: Result<Arc<view::terms::OrderConditions>, &'static str>,
     bids: Vec<BookLevel>,
     asks: Vec<BookLevel>,
     venue: Arc<Venue>,
     settlement: Option<Arc<Settlement>>,
     lot: PosQ,
     tick: PosQ,
-    units: Q,
     admits_sell: bool,
 }
 
@@ -333,14 +343,13 @@ fn live_book(
         origin: origin.to_owned(),
         agreement: agreement.clone(),
         key: scoped_key(agreement.id()),
-        listing,
+        conditions: view::terms::OrderConditions::read(&listing, &units).map(Arc::new),
         bids,
         asks,
         venue: Arc::new(venue),
         settlement,
         lot,
         tick,
-        units,
         admits_sell,
     })
 }
@@ -366,28 +375,33 @@ fn bind_leg(
         quantity: qty.clone(),
         closing,
     };
-    let leg = match &m.settlement {
+    let mut leg = match &m.settlement {
         Some(s) => Leg::claim(order, m.venue.clone(), s.clone()),
         None => Leg::delivery(order, m.venue.clone()),
     }?;
+    let conditions = m.conditions.as_ref().map_err(|e| e.to_string())?;
+    conditions.limit_mode(mode.post_only, mode.immediate())?;
+    leg.entry = Some(conditions.clone());
     let mut uses = Vec::new();
     if mode.immediate() {
         let levels = if side == Side::Buy { &m.asks } else { &m.bids };
-        let (_, slices) = sweep(levels, side == Side::Buy, &limit, &qty);
-        let book_side = opposite(side);
+        let (covered, slices) = sweep(levels, side == Side::Buy, &limit, &qty);
+        if covered != qty {
+            return Err("the displayed depth does not cover the order".into());
+        }
+        // The route key names the aggressor. A buy takes an ask and a sale takes a bid.
         for sl in slices {
             let rk = NativeRouteKey {
                 origin: m.origin.clone(),
                 listing: m.agreement.clone(),
-                side: book_side,
+                side,
                 price: sl.price,
             };
-            if let Some(&route_id) = routes.get(&rk) {
-                uses.push(RouteUse {
-                    route_id,
-                    quantity: sl.qty,
-                });
-            }
+            let &route_id = routes.get(&rk).ok_or("a displayed level has no liquidity route")?;
+            uses.push(RouteUse {
+                route_id,
+                quantity: sl.qty,
+            });
         }
     }
     Ok((leg, m.lot.clone(), uses))
@@ -624,7 +638,7 @@ enum Node {
 }
 
 /// A working order of the bankroll as a leg under its listing's terms.
-fn working_leg(
+pub(super) fn working_leg(
     view: &View,
     compiler: &mut Compiler,
     order: &super::world::WorkingOrder,
@@ -638,23 +652,26 @@ fn working_leg(
     let o = Order {
         origin: order.origin.clone(),
         listing: scoped_key(order.listing.id()),
-        side: order.side,
+        side: order.intent.yes_side(),
         mode: LimitMode::GTC,
         limit: order.limit.clone(),
         quantity: order.remaining_qty.clone(),
-        closing: false,
+        closing: matches!(&*venue, Venue::Claim(_)) && !order.intent.is_buy(),
     };
-    match &*venue {
+    let bound = match &*venue {
         Venue::Claim(_) => {
             let settlement = Arc::new(
                 compiler
                     .compile(view, &listing)
                     .map_err(|e| format!("working order: settlement terms: {e}"))?,
             );
-            Ok((Leg::claim(o, venue.clone(), settlement.clone())?, Some(settlement)))
+            (Leg::claim(o, venue.clone(), settlement.clone())?, Some(settlement))
         }
-        Venue::Delivery(..) => Ok((Leg::delivery(o, venue.clone())?, None)),
-    }
+        Venue::Delivery(..) => (Leg::delivery(o, venue.clone())?, None),
+    };
+    let (mut leg, settlement) = bound;
+    leg.account = Some(order.account.clone());
+    Ok((leg, settlement))
 }
 
 /// The latest instant a listing's award can be determined at, as its declaration states it: the
@@ -1212,7 +1229,7 @@ impl Scoped {
 
         let mut alternatives = vec![Alternative::hold()];
         for m in &books {
-            let conditions = match view::terms::OrderConditions::read(&m.listing, &m.units) {
+            let conditions = match &m.conditions {
                 Ok(c) => c,
                 Err(reason) => {
                     refuse(format!("book: order conditions: {reason}"));
@@ -1255,7 +1272,8 @@ impl Scoped {
                         continue;
                     }
                     match bind_leg(m, exit, LimitMode::IOC, limit, lot_mul(&m.lot, &range.last), true, routes)
-                        .and_then(|(leg, lot, uses)| {
+                        .and_then(|(mut leg, lot, uses)| {
+                            leg.account = Some(held.account.clone());
                             Alternative::orders(ActKind::UnwindPosition, vec![leg], vec![lot], uses)
                         }) {
                         Ok(alt) => alternatives.push(alt),

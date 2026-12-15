@@ -20,6 +20,7 @@ use super::{Holding, Resolution};
 use crate::markout::{cash::Venue, Fold};
 use exact::{
     certificate::{check_multi_basis_payoff_infimum, UnderlyingDomain, Verdict},
+    cumulative::Cumulative,
     funding::Funded,
     name::Agreement,
     num::{Cmp, PosQ, Q},
@@ -33,7 +34,7 @@ use std::{
     sync::Arc,
 };
 use reading::formula::{Bindings, Graph};
-use view::{scoped_key, Folded, Key};
+use view::{scoped_key, AccountLedger, Folded, Key, OrderIntent};
 
 /// Positive MECE classification of which governing clause generated a claim's
 /// resolution at a world point.
@@ -476,9 +477,40 @@ pub struct WorkingOrder {
     pub account: String,
     pub client_order_id: String,
     pub listing: Agreement,
-    pub side: Side,
+    pub intent: OrderIntent,
     pub limit: Q,
     pub remaining_qty: Q,
+}
+
+impl WorkingOrder {
+    pub(super) fn from_ledger(ledger: &AccountLedger, client_id: &str) -> Option<Self> {
+        let order = ledger
+            .orders
+            .values()
+            .find(|o| !o.terminal && o.client_order_id == client_id)?;
+        let Cumulative::OrderOpen { summed, .. } = ledger.check_order_cumulative(&order.order_id)? else {
+            return None;
+        };
+        // A fill can arrive before the next order update or after it. Both streams describe
+        // the same executions, so take the greatest known cumulative quantity only once.
+        let mut filled = summed;
+        if let Some(stated) = &order.filled {
+            filled = filled.max(stated);
+        }
+        if let Some((lower, _)) = &order.stated_filled_lower_bound {
+            filled = filled.max(lower);
+        }
+        let remaining_qty = order.qty.sub(&filled);
+        remaining_qty.is_positive().then(|| Self {
+            origin: ledger.origin.clone(),
+            account: ledger.account.clone(),
+            client_order_id: client_id.to_owned(),
+            listing: order.listing.clone(),
+            intent: order.intent,
+            limit: order.limit.clone(),
+            remaining_qty,
+        })
+    }
 }
 
 /// Complete multi-pool, multi-asset bankroll state of the desk at a cut.
@@ -664,18 +696,9 @@ impl BankrollState {
         let mut working_orders = Vec::new();
         for ((origin, account, client_id), reserve) in view.open_reserves() {
             if let Some(order) = view
-                .accounts()
-                .get(&(origin.clone(), account.clone(), scoped_key(reserve.asset.id())))
-                .and_then(|l| {
-                    l.orders
-                        .values()
-                        .find(|o| o.client_order_id == *client_id && !o.terminal)
-                })
+                .account(origin, account, &reserve.asset)
+                .and_then(|ledger| WorkingOrder::from_ledger(ledger, client_id))
             {
-                let mut rem = order.qty.clone();
-                if let Some(f) = &order.filled {
-                    rem = rem.sub(f);
-                }
                 // An order working at a pool that is not funded is no act of this bankroll's:
                 // cancelling it frees nothing the desk can spend, and its fills post to no pool.
                 let funded = pools
@@ -687,17 +710,7 @@ impl BankrollState {
                         .or_default() += 1;
                     continue;
                 }
-                if rem.is_positive() {
-                    working_orders.push(WorkingOrder {
-                        origin: origin.clone(),
-                        account: account.clone(),
-                        client_order_id: client_id.clone(),
-                        listing: order.listing.clone(),
-                        side: order.side,
-                        limit: order.limit.clone(),
-                        remaining_qty: rem,
-                    });
-                }
+                working_orders.push(order);
             }
         }
 
