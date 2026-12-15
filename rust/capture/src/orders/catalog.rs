@@ -15,7 +15,9 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::{HandleGuard, StopSignal};
 use exact::name::Agreement;
+use wire::tls::ShutdownHandle;
 use view::custody::{catalog_forms, CatalogReply, CatalogRequest, PinListing};
 use view::encoding::{decode_all, Encoded, Forms};
 
@@ -25,8 +27,8 @@ const FRAME_LEN_BYTES: usize = 4;
 // classified(estimated_band): maximum accepted catalog frame payload (64 MiB; covers multi-PDF governing rule chains while bounding malformed socket frames)
 const MAX_CATALOG_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
-// classified(measured_machine): local Unix socket I/O timeout for Plane 3 catalog pin requests
-const CATALOG_IO_TIMEOUT: Duration = Duration::from_secs(5);
+// classified(measured_machine): bound the local catalog handshake and request write
+pub(super) const CATALOG_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn write_frame<W: Write, T: Encoded>(w: &mut W, value: &T) -> io::Result<()> {
     let mut buf = Vec::new();
@@ -63,14 +65,15 @@ fn read_frame<R: Read, T: Encoded>(r: &mut R) -> io::Result<T> {
 /// transparently if the peer restarts.
 pub struct CatalogClient {
     path: PathBuf,
-    stream: Option<UnixStream>,
+    stop: StopSignal,
+    stream: Option<(UnixStream, HandleGuard)>,
 }
 
 impl CatalogClient {
     /// Prepare a client targeting `path` (e.g. `<tape_dir>/catalog`). Connects lazily on the
     /// first `pin()` call so startup succeeds even if Plane 3 comes up slightly after custody.
-    pub fn new(path: PathBuf) -> Self {
-        Self { path, stream: None }
+    pub fn new(path: PathBuf, stop: StopSignal) -> Self {
+        Self { path, stop, stream: None }
     }
 
     pub fn path(&self) -> &Path {
@@ -78,9 +81,14 @@ impl CatalogClient {
     }
 
     fn connect(&mut self) -> Result<&mut UnixStream, String> {
+        if self.stop.is_stopped() {
+            return Err("stopping".into());
+        }
         if self.stream.is_none() {
             let mut stream = UnixStream::connect(&self.path)
                 .map_err(|err| format!("catalog_connect:{err}"))?;
+            let guard = self.stop.register(ShutdownHandle::of(&stream)
+                .map_err(|err| format!("catalog_shutdown:{err}"))?);
             stream
                 .set_read_timeout(Some(CATALOG_IO_TIMEOUT))
                 .map_err(|err| format!("catalog_timeout:{err}"))?;
@@ -93,9 +101,12 @@ impl CatalogClient {
             if server_forms != expected {
                 return Err("catalog_forms_mismatch".to_owned());
             }
-            self.stream = Some(stream);
+            // The server holds the request until it covers the watch. A slow
+            // catalog is still connected. Stop shuts down even a partial read.
+            stream.set_read_timeout(None).map_err(|err| format!("catalog_timeout:{err}"))?;
+            self.stream = Some((stream, guard));
         }
-        Ok(self.stream.as_mut().expect("connected catalog stream"))
+        Ok(&mut self.stream.as_mut().expect("connected catalog stream").0)
     }
 
     /// Fetch and fail-closed validate a [`PinListing`] for `(origin, listing)` from Plane 3, as the

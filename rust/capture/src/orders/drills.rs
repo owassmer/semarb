@@ -4588,6 +4588,135 @@ mod plane1_custody_drills {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// While the catalog is short of the first watch, later watches must
+    /// enter the tape, orders can expire, and both pins can still arrive.
+    #[test]
+    fn a_lagging_catalog_cannot_postpone_the_next_watch_or_extend_an_order() {
+        use super::super::catalog::{CatalogClient, CATALOG_IO_TIMEOUT};
+        use super::super::pins::Lane;
+        use intake::bus::Publisher;
+        use tape::record::Seq;
+
+        let dir = scratch("pin-lag");
+        let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
+        let stop = StopSignal::new();
+        let (fold, ledger) = crate::applier::spawn_custody(
+            Arc::clone(&writer), writer.tap(usize::MAX).expect("tap"), None, None,
+            Arc::new(crate::latency::LatencyRegistry::new()), stop.clone(),
+        ).expect("custody");
+        writer.append_durable(Record::Began {
+            run_id: clock::now().wall_ns,
+            monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
+            binary_sha256: [0; 32],
+        }).expect("began");
+        for origin in ["capture", "kalshi"] {
+            writer.append_durable(intake::declarations::readers(origin)).expect("readers");
+        }
+        for kind in ["series", "events", "markets"] {
+            writer.append_durable(Record::Frame {
+                stream_id: 1, origin: "kalshi".into(), channel: format!("rest/{kind}"),
+                account: String::new(), direction: Direction::In, kind: 200,
+                payload: evidence::read(&format!("20261205T0700Z/kalshi/catalog_{kind}.json")),
+            }).expect("recorded Kalshi catalog");
+        }
+        let read = |dir: &std::path::Path| {
+            let mut tape = TapeReader::open(dir).expect("catalog tape");
+            let mut catalog = Publisher::new(intake::Fold::new().for_plane(codec::Plane::Catalog));
+            while let Some(env) = tape.read_next().expect("catalog receipt") {
+                catalog.take(&env).expect("fold");
+            }
+            catalog
+        };
+        let catalog = read(&dir);
+        let mut listings = catalog.view().resolved_listings().map(|l| l.agreement);
+        let first = listings.next().expect("first listing");
+        let second = listings.next().expect("second listing");
+        let third = listings.next().expect("third listing");
+        let through = writer.next_seq().0;
+        let (seen, asked) = mpsc::channel();
+        let (release, paused) = mpsc::channel();
+        let paused = std::sync::Mutex::new(paused);
+        let path = dir.join("catalog");
+        let tape = dir.clone();
+        let server = LoopbackCatalog::bind(path.clone(), move |request| {
+            let CatalogRequest::Pin { origin, listing, at_least } = request else {
+                panic!("expected a pin")
+            };
+            seen.send(at_least).expect("request");
+            if at_least == through + 1 || at_least == through + 4 {
+                paused.lock().expect("lock").recv_timeout(Duration::from_secs(25)).expect("release");
+            }
+            let catalog = read(&tape);
+            assert!(catalog.taken() >= at_least);
+            let mut pin = catalog.view().extract_pin_listing(&origin, &listing, catalog.chain(), None)
+                .expect("catalog evidence").expect("listing");
+            pin.catalog_cut = catalog.taken();
+            CatalogReply::Pinned(Box::new(pin))
+        }).expect("catalog service");
+        let (_poll, wake) = wire::poll::WakeablePoll::new().expect("poll");
+        let mut lane = Lane::open(path.clone(), Arc::clone(&writer), ledger.clone(), stop.clone(), wake, 2)
+            .expect("start pin lane");
+        assert!(lane.request("kalshi", &first, through, None));
+        assert_eq!(asked.recv_timeout(Duration::from_secs(10)).expect("first ask"), through + 1);
+
+        let submissions = Submissions::bind(&dir).expect("orders");
+        let deadline = clock::now().monotonic_ns + 1_000_000_000;
+        let order = OrderRequest {
+            client_order_id: "watch-expiry".into(), origin: "kalshi".into(), account: None,
+            act: Act::Enter {
+                listing: second.clone(), intent: OrderIntent::BuyLong,
+                quantity: ratio(1, 1), limit: ratio(1, 2), immediate: false, post_only: true,
+            },
+            deadline_monotonic_ns: deadline, decision: None, guards: Vec::new(),
+        };
+        let reply = Submitter::new(&dir).begin(&encode_order_req(&order)).expect("submit");
+        let incoming = submissions.try_begin().expect("accept").expect("incoming");
+        let tape::submission::Progress::Complete(pending) = incoming.advance().expect("request")
+        else { panic!("incomplete order") };
+        assert!(lane.request("kalshi", &second, through, Some((deadline, pending))));
+        let watched = second.clone();
+        let (seen, watches) = mpsc::channel();
+        ledger.ask_view(Seq(through + 2), move |view| {
+            let _ = seen.send((view.is_pinned(&watched), view.pinned().count()));
+        }).expect("watch check");
+        let before = watches.recv_timeout(Duration::from_secs(10)).expect("both watches before either answer");
+        assert_eq!(lane.expire(deadline - 1, Duration::from_secs(1)), Duration::from_nanos(1));
+        lane.expire(deadline, Duration::from_secs(1));
+        assert_eq!(reply.finish().expect_err("expired").to_string(), "submission refused: deadline_expired");
+        assert_eq!(before, (true, 0));
+        // Hold the first pin past the transport timeout. Reconnecting would
+        // repeat its original ask before the second listing can be served.
+        assert!(matches!(
+            asked.recv_timeout(CATALOG_IO_TIMEOUT + Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        release.send(()).expect("unpause");
+        assert_eq!(asked.recv_timeout(Duration::from_secs(10)).expect("second ask"), through + 2);
+        let (seen, pins) = mpsc::channel();
+        ledger.ask_view(Seq(through + 4), move |view| {
+            let held = [first, second].iter().all(|l| view.held_pin(&view::scoped_key(l.id())).is_some());
+            let _ = seen.send(held);
+        }).expect("pin check");
+        assert!(pins.recv_timeout(Duration::from_secs(10)).expect("both answers"));
+        drop(lane);
+
+        // A shutdown must still wake a client with an unanswered request.
+        let mut client = CatalogClient::new(path, stop.clone());
+        let (returned, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = returned.send(client.pin("kalshi", &third, through + 4).is_err());
+        });
+        assert_eq!(asked.recv_timeout(Duration::from_secs(10)).expect("third ask"), through + 4);
+        stop.trigger("drill_done");
+        assert!(result.recv_timeout(Duration::from_secs(2)).expect("stopped reader"));
+        release.send(()).expect("release stopped request");
+        worker.join().expect("reader joined");
+        drop(server);
+        writer.close("drill_done").expect("close");
+        fold.join().expect("custody joined");
+        fs::remove_dir_all(&dir).expect("scratch");
+    }
+
     #[test]
     fn custody_recovers_one_unanswered_debit_after_sigkill() {
         use rustix::process::{getpid, kill_process, Signal};

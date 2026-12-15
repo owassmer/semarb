@@ -6,6 +6,7 @@ use exact::name::Agreement;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
+use std::time::Duration;
 use tape::record::Seq;
 
 type Key = (String, view::Key);
@@ -17,10 +18,17 @@ struct Lookup {
     through: u64,
 }
 
+struct Answer {
+    key: Key,
+    through: u64,
+    result: Result<(), String>,
+}
+
 pub(super) struct Lane {
-    send: mpsc::SyncSender<Lookup>,
-    done: mpsc::Receiver<(Key, Result<(), String>)>,
-    waiting: BTreeMap<Key, Vec<PendingSubmission>>,
+    send: mpsc::SyncSender<(Lookup, Option<u64>)>,
+    done: mpsc::Receiver<Answer>,
+    waiting: BTreeMap<Key, Vec<(u64, PendingSubmission)>>,
+    watched: BTreeMap<Key, u64>,
     scan: Option<mpsc::Receiver<Scan>>,
     last_scan: Option<(u64, Targets)>,
     path: PathBuf,
@@ -32,22 +40,9 @@ fn fetch(
     writer: &TapeWriter,
     stop: &StopSignal,
     ledger: &Ledger,
-    watched: &mut BTreeMap<Key, u64>,
     key: &Key,
 ) -> Result<(), String> {
-    let through = match watched.get(key) {
-        Some(&cut) => cut,
-        None => {
-            let env = writer.append_durable(intake::pin::watch(&request.listing)).map_err(|err| {
-                stop.trigger("custody_watch_wal_failed");
-                format!("custody_watch_wal_failed:{err}")
-            })?;
-            let cut = env.seq.0 + 1;
-            watched.insert(key.clone(), cut);
-            cut
-        }
-    };
-    let minimum = through.max(request.through);
+    let minimum = request.through;
     let pin = client.pin(&request.origin, &request.listing, minimum)?;
     if pin.catalog_cut < minimum || pin.catalog_cut > writer.next_seq().0 {
         return Err(format!("catalog_cut_mismatch:{}:{minimum}", pin.catalog_cut));
@@ -71,7 +66,6 @@ fn fetch(
     if !applied {
         return Err("custody_pin_not_adopted".into());
     }
-    watched.remove(key);
     Ok(())
 }
 
@@ -84,18 +78,45 @@ impl Lane {
         wake: WakeHandle,
         capacity: usize,
     ) -> std::io::Result<Self> {
-        let (send, work) = mpsc::sync_channel::<Lookup>(capacity);
+        // Sequence every watch independently of the catalog's progress.
+        // While it catches up to one watch, the next listings already have
+        // a fixed lower bound and custody is taking their lifecycle changes.
+        let (send, work) = mpsc::sync_channel::<(Lookup, Option<u64>)>(capacity);
+        let (watched, requests) = mpsc::sync_channel(capacity);
+        let tape = Arc::clone(&writer);
+        let stopping = stop.clone();
+        std::thread::Builder::new().name("custody-watch".into()).spawn(move || {
+            for (mut request, previous) in work {
+                if stopping.is_stopped() {
+                    break;
+                }
+                let through = match previous {
+                    Some(cut) => cut,
+                    None => match tape.append_durable(intake::pin::watch(&request.listing)) {
+                        Ok(env) => env.seq.0 + 1,
+                        Err(err) => {
+                            eprintln!("capture: cannot persist custody watch: {err}");
+                            stopping.trigger("custody_watch_wal_failed");
+                            break;
+                        }
+                    },
+                };
+                request.through = request.through.max(through);
+                if watched.send(request).is_err() {
+                    break;
+                }
+            }
+        })?;
         let (reply, done) = mpsc::sync_channel(capacity);
-        let mut client = CatalogClient::new(path.clone());
-        let mut watched = BTreeMap::new();
+        let mut client = CatalogClient::new(path.clone(), stop.clone());
         std::thread::Builder::new().name("custody-pins".into()).spawn(move || {
-            while let Ok(request) = work.recv() {
+            for request in requests {
                 if stop.is_stopped() {
                     break;
                 }
                 let key = (request.origin.clone(), view::scoped_key(request.listing.id()));
-                let result = fetch(&mut client, &request, &writer, &stop, &ledger, &mut watched, &key);
-                if reply.send((key, result)).is_err() {
+                let result = fetch(&mut client, &request, &writer, &stop, &ledger, &key);
+                if reply.send(Answer { key, through: request.through, result }).is_err() {
                     break;
                 }
                 if wake.wake().is_err() && !stop.is_stopped() {
@@ -104,7 +125,10 @@ impl Lane {
                 }
             }
         })?;
-        Ok(Self { send, done, waiting: BTreeMap::new(), scan: None, last_scan: None, path })
+        Ok(Self {
+            send, done, waiting: BTreeMap::new(), watched: BTreeMap::new(),
+            scan: None, last_scan: None, path,
+        })
     }
 
     fn available(&self) -> bool {
@@ -112,7 +136,21 @@ impl Lane {
     }
 
     pub(super) fn pending(&self) -> impl Iterator<Item = &PendingSubmission> {
-        self.waiting.values().flatten()
+        self.waiting.values().flatten().map(|(_, order)| order)
+    }
+
+    /// A listing watch belongs to custody. Each order waiting on it has
+    /// its own deadline, even when the catalog has yet to reach the watch.
+    pub(super) fn expire(&mut self, now: u64, mut idle: Duration) -> Duration {
+        for orders in self.waiting.values_mut() {
+            for (_, order) in orders.extract_if(.., |(until, _)| *until <= now) {
+                let _ = order.reply(false, "deadline_expired");
+            }
+            for (until, _) in orders {
+                idle = idle.min(Duration::from_nanos(*until - now));
+            }
+        }
+        idle
     }
 
     pub(super) fn request(
@@ -120,15 +158,16 @@ impl Lane {
         origin: &str,
         listing: &Agreement,
         through: u64,
-        pending: Option<PendingSubmission>,
+        pending: Option<(u64, PendingSubmission)>,
     ) -> bool {
         let key = (origin.to_owned(), view::scoped_key(listing.id()));
         let queue = match self.waiting.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
                 let job = Lookup { origin: origin.into(), listing: listing.clone(), through };
-                if self.send.try_send(job).is_err() {
-                    if let Some(order) = pending {
+                let previous = self.watched.get(entry.key()).copied();
+                if self.send.try_send((job, previous)).is_err() {
+                    if let Some((_, order)) = pending {
                         let _ = order.reply(false, "catalog_lookup_unavailable");
                     }
                     return false;
@@ -147,19 +186,23 @@ impl Lane {
         ready: &mut VecDeque<PendingSubmission>,
     ) -> Result<(), &'static str> {
         loop {
-            let (key, result) = match self.done.try_recv() {
+            let Answer { key, through, result } = match self.done.try_recv() {
                 Ok(completion) => completion,
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("catalog_worker_lost"),
             };
             let queue = self.waiting.remove(&key).ok_or("catalog_unknown_completion")?;
             match result {
-                Ok(()) => ready.extend(queue),
+                Ok(()) => {
+                    self.watched.remove(&key);
+                    ready.extend(queue.into_iter().map(|(_, order)| order));
+                }
                 Err(reason) => {
+                    self.watched.insert(key, through);
                     if queue.is_empty() {
                         eprintln!("capture: adopted listing pin refused: {reason}");
                     }
-                    for waiter in queue {
+                    for (_, waiter) in queue {
                         let _ = waiter.reply(false, &reason);
                     }
                 }

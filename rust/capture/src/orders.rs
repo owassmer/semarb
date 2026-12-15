@@ -802,6 +802,9 @@ impl OrderInbox {
         let now = Instant::now();
         // classified(measured_machine): fallback poll cadence when waking on timer deadlines
         let mut idle = Duration::from_millis(20).min(self.broker.idle(now));
+        if let Some(catalog) = &mut self.catalog {
+            idle = catalog.expire(clock::now().monotonic_ns, idle);
+        }
         for t in self.connecting.iter().map(|v| v.0) {
             idle = match t.checked_duration_since(now) {
                 Some(rem) => idle.min(rem),
@@ -2808,10 +2811,13 @@ fn handle_order(
             return;
         }
     };
-    let request_guards = match &asked {
-        Asked::Request(exercise) => exercise.request.guards.clone(),
+    let (request_guards, pin_deadline) = match &asked {
+        Asked::Request(exercise) => (
+            exercise.request.guards.clone(),
+            Some(exercise.request.deadline_monotonic_ns),
+        ),
         #[cfg(test)]
-        Asked::Wire(_) => Vec::new(),
+        Asked::Wire(wire) => (Vec::new(), wire["deadline_monotonic_ns"].as_u64()),
     };
     let (client_order_id, origin) = (client_order_id.as_str(), origin.as_str());
     // One reading of the world state, holding everything this process has committed to before
@@ -2950,7 +2956,11 @@ fn handle_order(
                 Ok(result) => result,
                 Err(listing) => {
                     if let Some(catalog) = &mut inbox.catalog {
-                        catalog.request(origin, &listing, cut, Some(pending));
+                        let Some(deadline) = pin_deadline else {
+                            let _ = pending.reply(false, "missing_deadline");
+                            return;
+                        };
+                        catalog.request(origin, &listing, cut, Some((deadline, pending)));
                     } else {
                         let _ = pending.reply(false, "catalog_lookup_unavailable");
                     }
