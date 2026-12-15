@@ -797,3 +797,37 @@ fn private_entry_proves_the_same_fee_scope_to_the_pool_and_the_order() {
         assert!(proceeds == q(1462, 10000));
     }
 }
+
+#[test]
+fn a_paid_terminal_exit_releases_its_debit_while_the_claim_is_still_open() {
+    let mut records = load_records("tape-20261215T0343Z-pmus-unwind/records.bin");
+    records.extend(load_records("tape-20261215T0343Z-pmus-unwind/coverage.bin"));
+    records.sort_by_key(|receipt| receipt.seq.0);
+    let mut fold = Fold::declared().expect("declarations");
+    fold.load_default_venue_terms().expect("terms");
+    let (inventory, earlier) = records.split_last().expect("the final position statement");
+    assert!(matches!(&inventory.record, tape::record::Record::Frame { channel, .. }
+        if channel == "rest/positions"));
+    for receipt in earlier {
+        assert!(fold.take(receipt).decode_error.is_none(), "receipt {}", receipt.seq.0);
+    }
+    let (key, held) = fold.view().open_reserves().first_key_value().expect("uncovered execution");
+    let key = key.clone();
+    let asset = held.asset.clone();
+    let loss = held.worst_loss.clone();
+    assert!(held.worst_debit == q(303, 10000) && loss.is_positive());
+    assert!(!matches!(fold.view().check_funded(&key.0, &key.1, &asset, &Q::zero()),
+        Funded::Admits { .. }));
+    assert!(fold.take(inventory).decode_error.is_none());
+    let view = fold.view();
+    let retained = view.open_reserves().get(&key).expect("remaining claim risk");
+    assert!(retained.worst_debit.is_zero() && retained.worst_loss == loss);
+    assert!(view.capital_release(&key).is_none());
+    assert!(view.check_laws().is_ok());
+    let Funded::Admits { left } = view.check_funded(&key.0, &key.1, &asset, &Q::zero()) else {
+        panic!("covered exit must make its proceeds spendable");
+    };
+    assert!(left == q(1310366, 10000));
+    assert!(matches!(view.check_funded(&key.0, &key.1, &asset, &left.add(&q(1, 10000))),
+        Funded::Short { .. }));
+}

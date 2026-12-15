@@ -835,6 +835,146 @@ impl View {
         })
     }
 
+    /// Check the native order, every fill and the signed amount it
+    /// actually posted against the independently reserved continuation.
+    fn terminal_order(
+        &self,
+        ledger: &AccountLedger,
+        cash: &ClaimCash,
+        order_id: &str,
+    ) -> Option<(ReserveKey, &Reserve, u64)> {
+        let origin = &ledger.origin;
+        let account = &ledger.account;
+        let order = ledger.orders.get(order_id)?;
+        if !order.terminal {
+            return None;
+        }
+        let mut latest = order.cut;
+        let client_id = match self.order_id_to_client.get(&(
+            origin.clone(),
+            account.clone(),
+            order_id.to_owned(),
+        )) {
+            Some(client) => client.clone(),
+            None => order.client_order_id.to_owned(),
+        };
+        let key = (origin.clone(), account.clone(), client_id);
+        let (sent, reserve) = self.recoveries.submitted.get(&key)?;
+        let is_held = self.recoveries.held.contains(&key);
+        let held_baseline = self.recoveries.held_filled.get(&key);
+        if self.recoveries.active.contains_key(&key)
+            || self.recoveries.contradicted.contains(&key)
+            || !(self.open_reserves.contains_key(&key)
+                || self.committed_filled_loss.contains_key(&key))
+            || reserve.asset != ledger.asset
+            || reserve.listing.as_ref()? != &order.listing
+            || reserve.order_intent.is_some_and(|i| i != order.intent)
+            || !self.matches_limit(&key, ledger, order_id)
+            || order.cut <= *sent
+            || self.posting_order(&key)? != order_id
+            || self
+                .order_posting_closures
+                .get(&key)
+                .is_some_and(|c| !c.remaining_debit.is_zero())
+        {
+            return None;
+        }
+        for fill in ledger.fills.values().filter(|fill| fill.order_id == order_id) {
+            if (!is_held && fill.cut <= *sent)
+                || fill.intent != order.intent
+                || fill.listing != order.listing
+            {
+                return None;
+            }
+            latest = latest.max(fill.cut);
+        }
+        let mut signed = Vec::new();
+        if let Some(ids) = cash.orders.get(order_id) {
+            for id in ids {
+                signed.push(cash.postings.get(id)?.clone());
+                latest = latest.max(ledger.postings.get(id)?.cut);
+            }
+        } else {
+            let filled_matches_baseline = match held_baseline {
+                Some(baseline) => order.filled.as_ref() == Some(baseline),
+                None => order.filled.as_ref().is_some_and(Q::is_zero),
+            };
+            let has_pre_adoption_fills =
+                is_held && held_baseline.is_some_and(Q::is_positive);
+            let post_adoption = |pid: &str| {
+                !has_pre_adoption_fills
+                    || ledger.postings.get(pid).is_none_or(|p| p.cut > *sent)
+            };
+            if !filled_matches_baseline
+                || ledger
+                    .posting_terms
+                    .iter()
+                    .any(|(pid, p)| p.order_id.as_deref() == Some(order_id) && post_adoption(pid))
+                || ledger
+                    .order_fee_inputs
+                    .iter()
+                    .any(|(pid, p)| p.order_id == order_id && post_adoption(pid))
+                || ledger
+                    .execution_postings
+                    .iter()
+                    .any(|(pid, (o, _))| o == order_id && post_adoption(pid))
+                || (is_held
+                    && ledger
+                        .fills
+                        .values()
+                        .any(|f| f.order_id == order_id && f.cut > *sent))
+            {
+                return None;
+            }
+        }
+        if !conservation_admits(&releasable_after_reconciliation(
+            &reserve.original_debit,
+            &sum_postings(&signed).neg(),
+            &Q::zero(),
+            true,
+            true,
+        )) {
+            return None;
+        }
+        Some((key, reserve, latest))
+    }
+
+    /// A completed order may have no further debit even while the
+    /// account owns other units of its claim. Keep the loss reservation
+    /// until both rights discharge. A new conflict restores the debit.
+    fn order_debit_paid(
+        &self,
+        ledger: &AccountLedger,
+        coverage: &KeeperCoverage,
+        cash: &ClaimCash,
+        key: &ReserveKey,
+    ) -> Option<()> {
+        let order_id = self.posting_order(key)?;
+        if self.held_order(key)
+            || !cash.orders.contains_key(order_id)
+            || !cash.without_principal.is_empty()
+            || !cash.without_matching_commission.is_empty()
+            || !ledger.holds_covered(coverage)
+        {
+            return None;
+        }
+        let (client, reserve, latest) = self.terminal_order(ledger, cash, order_id)?;
+        let positions = self.account_positions(&ledger.origin, &ledger.account)?;
+        let listing = scoped_key(reserve.listing.as_ref()?.id());
+        let inventory = coverage.inventory?;
+        if &client != key
+            || coverage.total? < latest
+            || coverage.available? < latest
+            || inventory < latest
+            || inventory != positions.inventory_cut?
+            || !ledger.attestation_sources.contains_key(&coverage.available?)
+            || !position_partition(ledger, positions, &listing, &cash.trades, &cash.discharges)
+        {
+            return None;
+        }
+        Some(())
+    }
+
     fn closed_group(
         &self,
         ledger: &AccountLedger,
@@ -872,93 +1012,11 @@ impl View {
         let mut clients = BTreeSet::new();
         let mut reserves = Vec::new();
         for order_id in order_ids {
-            let order = ledger.orders.get(order_id)?;
-            let client_id = match self.order_id_to_client.get(&(
-                origin.clone(),
-                account.clone(),
-                order_id.clone(),
-            )) {
-                Some(client) => client.clone(),
-                None => order.client_order_id.clone(),
-            };
-            let key = (origin.clone(), account.clone(), client_id);
-            let (sent, reserve) = self.recoveries.submitted.get(&key)?;
-            let is_held = self.recoveries.held.contains(&key);
-            let held_baseline = self.recoveries.held_filled.get(&key);
-            if self.recoveries.active.contains_key(&key)
-                || self.recoveries.contradicted.contains(&key)
-                || !clients.insert(key.clone())
-                || !(self.open_reserves.contains_key(&key)
-                    || self.committed_filled_loss.contains_key(&key))
-                || reserve.asset != ledger.asset
-                || reserve.listing.as_ref()? != &order.listing
-                || reserve.order_intent.is_some_and(|i| i != order.intent)
-                || !self.matches_limit(&key, ledger, order_id)
-                || order.cut <= *sent
-                || self.posting_order(&key)? != order_id
-                || self
-                    .order_posting_closures
-                    .get(&key)
-                    .is_some_and(|c| !c.remaining_debit.is_zero())
-            {
+            let (key, reserve, through) = self.terminal_order(ledger, &cash, order_id)?;
+            if !clients.insert(key.clone()) {
                 return None;
             }
-            if ledger.fills.values().any(|f| {
-                &f.order_id == order_id
-                    && ((!is_held && f.cut <= *sent)
-                        || f.intent != order.intent
-                        || f.listing != order.listing)
-            }) {
-                return None;
-            }
-            let mut signed = Vec::new();
-            if let Some(ids) = cash.orders.get(order_id) {
-                for id in ids {
-                    signed.push(cash.postings.get(id)?.clone());
-                }
-            } else {
-                let filled_matches_baseline = match held_baseline {
-                    Some(baseline) => order.filled.as_ref() == Some(baseline),
-                    None => order.filled.as_ref().is_some_and(Q::is_zero),
-                };
-                let has_pre_adoption_fills =
-                    is_held && held_baseline.is_some_and(Q::is_positive);
-                let post_adoption = |pid: &str| {
-                    !has_pre_adoption_fills
-                        || ledger.postings.get(pid).is_none_or(|p| p.cut > *sent)
-                };
-                if !filled_matches_baseline
-                    || ledger
-                        .posting_terms
-                        .iter()
-                        .any(|(pid, p)| p.order_id.as_ref() == Some(order_id) && post_adoption(pid))
-                    || ledger
-                        .order_fee_inputs
-                        .iter()
-                        .any(|(pid, p)| &p.order_id == order_id && post_adoption(pid))
-                    || ledger
-                        .execution_postings
-                        .iter()
-                        .any(|(pid, (o, _))| o == order_id && post_adoption(pid))
-                    || (is_held
-                        && ledger
-                            .fills
-                            .values()
-                            .any(|f| &f.order_id == order_id && f.cut > *sent))
-                {
-                    return None;
-                }
-            }
-            if !conservation_admits(&releasable_after_reconciliation(
-                &reserve.original_debit,
-                &sum_postings(&signed).neg(),
-                &Q::zero(),
-                true,
-                true,
-            )) {
-                return None;
-            }
-            latest = latest.max(order.cut);
+            latest = latest.max(through);
             reserves.push((key, reserve.clone()));
         }
         if !cash.trades.is_empty() {
@@ -1012,6 +1070,7 @@ impl View {
             return;
         }
         let mut new = Vec::new();
+        let mut paid = BTreeSet::new();
         let mut revoked = BTreeSet::new();
 
         // A reserve is released only for an order the desk holds one for, and a release is
@@ -1136,6 +1195,17 @@ impl View {
                     let Some(cash) = groups.get(&listing) else {
                         continue;
                     };
+                    for order_id in cash.orders.keys() {
+                        let Some(order) = ledger.orders.get(order_id) else {
+                            continue;
+                        };
+                        let key = (origin.to_owned(), account.to_owned(), order.client_order_id.clone());
+                        if self.open_reserves.contains_key(&key)
+                            && self.order_debit_paid(ledger, &coverage, cash, &key).is_some()
+                        {
+                            paid.insert(key);
+                        }
+                    }
                     let ids = cash.orders.keys().cloned().collect();
                     if let Some(r) =
                         self.closed_group(ledger, &listing, cash.clone(), cut, &ids, &coverage)
@@ -1143,6 +1213,16 @@ impl View {
                         new.push(r);
                     }
                 }
+            }
+        }
+        for (key, reserve) in &mut self.open_reserves {
+            if key.0 != origin || key.1 != account || self.order_posting_closures.contains_key(key) {
+                continue;
+            }
+            let due = if paid.contains(key) { Q::zero() } else { reserve.original_debit.clone() };
+            if reserve.worst_debit != due {
+                reserve.worst_debit = due;
+                self.recoveries.last_change = Some(cut);
             }
         }
         if !new.is_empty() || !revoked.is_empty() {

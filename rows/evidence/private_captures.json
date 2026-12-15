@@ -1209,6 +1209,10 @@
    "bytes": 2931902,
    "sha256": "859cebfc8e91eaf9c30b6e2211d149dc5b5dfe8945064dcd47a3c7bf4cfa4119"
   },
+  "tape-20261215T0343Z-pmus-unwind/coverage.bin": {
+   "bytes": 26734022,
+   "sha256": "67dd9bfb6eca649c326efa4f7ca03e1cb646f942fcfb52bbe1edbcbb5eed8f59"
+  },
   "tape-20261215T0343Z-pmus-unwind/records.bin": {
    "bytes": 7103706,
    "sha256": "1b0f5aca9058bad709cd8f2c55518c4489402648518da3b9f169fae06dd02d52"
