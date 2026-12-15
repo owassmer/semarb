@@ -1183,16 +1183,25 @@ pub fn assemble(
         // What a venue pays a resting order for resting: one more leg of the order's column, set
         // where the reward accrues, with the law that it accrues, unfilled, at least so often.
         let mut accruals: Vec<(usize, FactoredLeg, Q)> = Vec::new();
-        let mut applicable = common.clone();
-        for (_, leg) in &orders {
-            applicable.extend(matching(leg));
+        // Preserve law and leg order. The key narrows the join while covers
+        // still checks the issued size. A multipart law may index a leg twice.
+        let mut applicable: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &i in &common {
+            applicable.entry(i).or_default();
         }
-        applicable.sort_unstable();
-        applicable.dedup();
-        for i in applicable {
+        for (l, (_, leg)) in orders.iter().enumerate() {
+            for i in matching(leg) {
+                let candidates = applicable.entry(i).or_default();
+                if candidates.last() != Some(&l) {
+                    candidates.push(l);
+                }
+            }
+        }
+        for (i, candidates) in applicable {
             match &credal.laws[i] {
                 Law::Contact { order, upper } => {
-                    for (l, (_, leg)) in orders.iter().enumerate() {
+                    for l in candidates {
+                        let leg = orders[l].1;
                         if order.covers(leg) {
                             let row = credal_rows.row(upper.neg());
                             for world in 0..worlds {
@@ -1208,7 +1217,8 @@ pub fn assemble(
                     positive,
                     lower,
                 } => {
-                    for (l, (_, leg)) in orders.iter().enumerate() {
+                    for l in candidates {
+                        let leg = orders[l].1;
                         if !order.covers(leg) {
                             continue;
                         }
@@ -1246,7 +1256,8 @@ pub fn assemble(
                         lower,
                         ..
                     } = &**accrual;
-                    for (l, (c, leg)) in orders.iter().enumerate() {
+                    for l in candidates {
+                        let (c, leg) = &orders[l];
                         if leg.mode.immediate() || !order.covers(leg) {
                             continue;
                         }
@@ -1324,18 +1335,16 @@ pub fn assemble(
                     // Each set of legs the event speaks to, in part order.
                     let mut matches: Vec<Vec<usize>> = Vec::new();
                     if parts.len() == 1 {
-                        for l in 0..orders.len() {
+                        for l in candidates {
                             if covers(&parts[0], l) {
                                 matches.push(vec![l]);
                             }
                         }
                     } else {
-                        for &c in &on_scope[s] {
-                            let mine: Vec<usize> =
-                                (0..orders.len()).filter(|&l| orders[l].0 == c).collect();
-                            if let Some(assigned) =
-                                assign(parts, &mine, &covers)
-                            {
+                        // Orders are appended in column order. Every leg
+                        // that can match a part is among these candidates.
+                        for mine in candidates.chunk_by(|&a, &b| orders[a].0 == orders[b].0) {
+                            if let Some(assigned) = assign(parts, mine, &covers) {
                                 matches.push(assigned);
                             }
                         }

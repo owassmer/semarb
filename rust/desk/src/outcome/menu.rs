@@ -336,6 +336,37 @@ impl LiveBook {
     }
 }
 
+/// No displayed prefix beyond this quantity can execute. At the best
+/// tick even a fee-free delivery must reserve the principal in its own
+/// account. Deeper prices can only increase that debit on a purchase,
+/// and a sale always debits the same base quantity. The joint rows still
+/// charge the actual schedules, including fees in a second asset.
+fn delivery_reach(
+    book: &LiveBook,
+    bankroll: &BankrollState,
+    side: Side,
+    touch: &Q,
+) -> Result<Q, String> {
+    let Venue::Delivery(terms, exchange) = &*book.venue else {
+        return Err("delivery reach requires an asset exchange".into());
+    };
+    let lot = book.lot.to_q();
+    let Opt::Some { value } = terms.spot_reserve(
+        side, &lot, touch, &[exact::fees::FeeSchedule::Zero], &Opt::None,
+    ) else {
+        return Err("invalid principal reservation at the touch".into());
+    };
+    let (asset, debit) = match side {
+        Side::Buy => (exchange.quote.id(), value.quote),
+        Side::Sell => (exchange.base.id(), value.base),
+    };
+    let k = bankroll.pool_index(&book.origin, Some(&book.account), &scoped_key(asset))?;
+    let pool = &bankroll.pools[k];
+    let headroom = pool.available_cash.sub(&pool.maintenance_floor);
+    let count = proposer::qmath::q_div(&headroom, &debit).map_err(|e| e.to_string())?;
+    Ok(lot_mul(&book.lot, &Rounding::Down.apply(&PosQ::one(), &count)))
+}
+
 /// Exact spot reservation debits quote for a purchase and base for a
 /// sale. Every leg needs its own clearing coordinate even in a circuit:
 /// another leg's uncertain execution cannot finance this one.
@@ -1471,12 +1502,31 @@ impl Scoped {
                     } else {
                         (&m.bids, Rounding::Down)
                     };
+                    let reach = match (&*m.venue, levels.first()) {
+                        (Venue::Delivery(..), Some(level)) => {
+                            let touch = round.apply(&m.tick, &level.price);
+                            match delivery_reach(m, bankroll, side, &touch) {
+                                Ok(cap) => Some(cap),
+                                Err(reason) => {
+                                    refuse(format!("take: no principal bound at touch: {reason}"));
+                                    None
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
                     let mut available = Q::zero();
                     let mut iter = levels.iter().peekable();
                     while let Some(level) = iter.next() {
+                        if reach.as_ref().is_some_and(|cap| available.compare(cap) != Cmp::Less) {
+                            break;
+                        }
                         available = available.add(&level.qty);
+                        if let Some(cap) = &reach {
+                            available = available.min(cap);
+                        }
                         let limit = round.apply(&m.tick, &level.price);
-                        if iter
+                        if reach.as_ref() != Some(&available) && iter
                             .peek()
                             .is_some_and(|next| round.apply(&m.tick, &next.price) == limit)
                         {
@@ -1844,6 +1894,60 @@ fn circuits(
 mod tests {
     use super::*;
     use crate::outcome::world::PoolAccount;
+
+    #[test]
+    fn recorded_delivery_reach_stops_at_the_last_fundable_lot_on_each_side() {
+        let (fold, _) = crate::markout::tests::coinbase_book();
+        let origin = "coinbase";
+        let agreement = fold.view().resolved_listing_by_code(origin, "BTC-USD").unwrap().agreement;
+        let book = fold.folded().market.book(origin, &agreement).unwrap();
+        let (venue, lot, tick, units, admits_sell) = Fold::venue(fold.view(), origin, &agreement).unwrap();
+        let account = "wallet";
+        let market = LiveBook {
+            account: account.into(),
+            origin: origin.into(),
+            key: scoped_key(agreement.id()),
+            listing: fold.view().listing(&agreement).unwrap(),
+            agreement,
+            bids: book.bids.iter().collect(),
+            asks: book.asks.iter().collect(),
+            venue: Arc::new(venue.unwrap()),
+            settlement: None,
+            lot,
+            tick,
+            units,
+            admits_buy: true,
+            admits_sell,
+            immediate: true,
+            resting: false,
+            buy_routes: OnceLock::new(),
+            sell_routes: OnceLock::new(),
+        };
+        let Venue::Delivery(terms, exchange) = &*market.venue else { panic!("expected delivery") };
+        let usd = scoped_key(exchange.quote.id());
+        let qty = market.lot.to_q();
+        let ask = &market.asks[0].price;
+        let bid = &market.bids[0].price;
+        let base = qty.mul(&terms.contract_size);
+        let quote = Rounding::Up.apply(&terms.balance_grid, &base.mul(ask));
+        for count in [0, 1, 3] {
+            let lots = Q::from_u64(count);
+            let pools = [(usd.clone(), &quote), (scoped_key(exchange.base.id()), &base)]
+                .into_iter()
+                .map(|(asset, debit)| PoolAccount {
+                    origin: origin.into(),
+                    account: account.into(),
+                    asset,
+                    available_cash: debit.mul(&lots.add(&Q::one())),
+                    maintenance_floor: debit.clone(),
+                    numeraire_rate: Q::one(),
+                })
+                .collect();
+            let funds = BankrollState::new(usd.clone(), pools, vec![], vec![]).unwrap();
+            assert!(delivery_reach(&market, &funds, Side::Buy, ask).unwrap() == qty.mul(&lots));
+            assert!(delivery_reach(&market, &funds, Side::Sell, bid).unwrap() == qty.mul(&lots));
+        }
+    }
 
     #[test]
     fn only_posting_assets_expand_the_scope_and_displayed_marks_take_precedence() {
