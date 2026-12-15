@@ -318,18 +318,55 @@ pub fn sweep(levels: &[BookLevel], buy: bool, limit: &Q, quantity: &Q) -> (Q, Ve
     }
     (covered, slices)
 }
+/// A private report is usable at once. A book update can arrive later and
+/// settle several delays, some of which fell due before that report.
+struct OwnFills {
+    at_delay: Execution,
+    pending: VecDeque<(u64, Execution)>,
+}
+struct Execution {
+    quantity: Q,
+    paid: Option<Q>,
+    witness: Option<u64>,
+    terminated: bool,
+}
+impl Execution {
+    fn fill(&self) -> Kind {
+        Kind::Fill {
+            filled: self.quantity.clone(),
+            basis: Basis::Venue {
+                fill_seq: self.witness,
+            },
+            cash: self.paid.clone(),
+        }
+    }
+}
+impl OwnFills {
+    fn latest(&self) -> &Execution {
+        match self.pending.back() {
+            Some((_, latest)) => latest,
+            None => &self.at_delay,
+        }
+    }
+    fn report(&mut self, elapsed: u64, next: Execution) -> Kind {
+        let change = next.fill();
+        self.pending.push_back((elapsed, next));
+        change
+    }
+    fn advance(&mut self, horizon: u64) {
+        while self.pending.front().is_some_and(|(age, _)| *age <= horizon) {
+            self.at_delay = self.pending.pop_front().expect("front observed").1;
+        }
+    }
+}
 struct Trial {
     action: Arc<Action>,
     id: ActionId,
     // Resting: the quantity traded strictly through the limit by the last
-    // delay labelled. Own: the venue's cumulative fills. An immediate
-    // counterfactual keeps none: it meets the book standing at each delay.
+    // delay labelled. An immediate counterfactual keeps none. It meets the
+    // book standing at each delay.
     quantity: Q,
-    // Own: signed cash of the venue's fills so far.
-    paid: Option<Q>,
-    own: bool,
-    // Own: true once PreSendRefused or VenueRejected establishes zero venue exposure.
-    terminated: bool,
+    own: Option<Box<OwnFills>>,
     // Resting: the origin's prints were observed live before the action, so
     // no print through the limit is a zero and not an unobserved window.
     covered: bool,
@@ -434,12 +471,10 @@ impl Trial {
     /// counterfactual executes against `book`, the depth it arrives on.
     fn fill(&self, terms: &mut Terms<'_>, book: &Depth) -> (Q, Kind) {
         let a = &self.action;
-        let (filled, basis, cash) = if self.own {
-            let basis = Basis::Venue {
-                fill_seq: self.witness,
-            };
-            (self.quantity.clone(), basis, self.paid.clone())
-        } else if a.mode.immediate() {
+        if let Some(own) = &self.own {
+            return (own.at_delay.quantity.clone(), own.at_delay.fill());
+        }
+        let (filled, basis, cash) = if a.mode.immediate() {
             let buy = a.side == Side::Buy;
             let levels = if buy { &*book.asks } else { &*book.bids };
             let (filled, slices) = sweep(levels, buy, &a.limit, &a.quantity);
@@ -493,7 +528,9 @@ impl Trial {
         let Some(&h) = self.action.horizons.get(self.cursor) else {
             return;
         };
-        if let Some(due) = self.action.at.monotonic_ns.checked_add(h) {
+        if let Some(own) = &mut self.own {
+            own.advance(h);
+        } else if let Some(due) = self.action.at.monotonic_ns.checked_add(h) {
             while self.flow.front().is_some_and(|(time, ..)| *time <= due) {
                 let (_, seq, q) = self.flow.pop_front().expect("front observed");
                 self.quantity = self.quantity.add(&q).min(&self.action.quantity);
@@ -516,12 +553,15 @@ impl Trial {
         };
         // A resting order with no trade through its limit is a zero only
         // where the origin's prints were being observed.
-        let unobserved =
-            !self.own && !self.action.mode.immediate() && self.witness.is_none() && !self.covered;
+        let unobserved = self.own.is_none()
+            && !self.action.mode.immediate()
+            && self.witness.is_none()
+            && !self.covered;
         for kind in [Some(fill), markout].into_iter().flatten() {
             // An own order terminated by PreSendRefused / VenueRejected has
             // proven zero fill even if the market stream later closes early.
-            let fill_known_zero = self.own && self.terminated && matches!(kind, Kind::Fill { .. });
+            let fill_known_zero = self.own.as_ref().is_some_and(|own| own.at_delay.terminated)
+                && matches!(kind, Kind::Fill { .. });
             let incomplete =
                 (!fill_known_zero && censored) || (unobserved && matches!(kind, Kind::Fill { .. }));
             out.push(Emitted::Label(Box::new(label(
@@ -668,7 +708,7 @@ impl Window {
         if let Some(due) = trial.due() {
             self.due.insert((due, serial));
         }
-        if trial.own {
+        if trial.own.is_some() {
             self.own.insert(trial.id, serial);
         } else if !trial.action.mode.immediate() {
             let slot = (Limit(trial.action.limit.clone()), serial);
@@ -1103,9 +1143,15 @@ impl Fold {
                 action: action.clone(),
                 id,
                 quantity: Q::zero(),
-                paid: Some(Q::zero()),
-                own: true,
-                terminated: false,
+                own: Some(Box::new(OwnFills {
+                    at_delay: Execution {
+                        quantity: Q::zero(),
+                        paid: Some(Q::zero()),
+                        witness: None,
+                        terminated: false,
+                    },
+                    pending: VecDeque::new(),
+                })),
                 covered: true,
                 witness: None,
                 flow: VecDeque::new(),
@@ -1827,9 +1873,7 @@ impl Fold {
                             action: action.clone(),
                             id,
                             quantity: Q::zero(),
-                            paid: None,
-                            own: false,
-                            terminated: false,
+                            own: None,
                             covered,
                             witness: None,
                             flow: VecDeque::new(),
@@ -2039,24 +2083,24 @@ impl Fold {
             .get(&id)
             .and_then(|serial| w.trials.get_mut(serial))
             .ok_or("own rejection after its last registered delay")?;
-        if trial.quantity.is_positive() {
+        let own = trial.own.as_mut().expect("indexed own order");
+        if own.latest().quantity.is_positive() {
             return Err("refused or rejected own order already has a fill".into());
         }
-        trial.terminated = true;
-        trial.witness = Some(t.cut);
         let elapsed = t
             .stamp
             .monotonic_ns
             .checked_sub(trial.action.at.monotonic_ns)
             .ok_or("own rejection stamped before its order")?;
-        let mut terms = Terms {
-            venue: w.venue.as_deref(),
-            unpriced: &mut self.unpriced,
-            priced: self.priced,
+        let rejected = Execution {
+            quantity: Q::zero(),
+            paid: Some(Q::zero()),
+            witness: Some(t.cut),
+            terminated: true,
         };
         out.push(Emitted::Label(Box::new(tagged(
             trial.id,
-            trial.fill(&mut terms, &w.depth).1,
+            own.report(elapsed, rejected),
             t.cut,
             elapsed,
             false,
@@ -2090,7 +2134,9 @@ impl Fold {
             .get(id)
             .and_then(|serial| w.trials.get_mut(serial))
             .ok_or("own fill after its last registered delay")?;
-        if trial.terminated {
+        let own = trial.own.as_mut().expect("indexed own order");
+        let last = own.latest();
+        if last.terminated {
             return Err("fill on a refused or rejected own order".into());
         }
         // The venue's stated fee is the charge; the principal is its price.
@@ -2113,25 +2159,24 @@ impl Fold {
             }
             None => None,
         };
-        trial.quantity = trial.quantity.add(quantity);
-        trial.paid = match (&trial.paid, posted) {
+        let paid = match (&last.paid, posted) {
             (Some(paid), Some(posted)) => Some(paid.add(&posted)),
             _ => None,
         };
-        trial.witness = Some(t.cut);
         let elapsed = t
             .stamp
             .monotonic_ns
             .checked_sub(trial.action.at.monotonic_ns)
             .ok_or("own fill stamped before its order")?;
-        let mut terms = Terms {
-            venue: w.venue.as_deref(),
-            unpriced: &mut self.unpriced,
-            priced: self.priced,
+        let filled = Execution {
+            quantity: last.quantity.add(quantity),
+            paid,
+            witness: Some(t.cut),
+            terminated: false,
         };
         out.push(Emitted::Label(Box::new(tagged(
             trial.id,
-            trial.fill(&mut terms, &w.depth).1,
+            own.report(elapsed, filled),
             t.cut,
             elapsed,
             false,
@@ -2215,7 +2260,7 @@ impl Fold {
             }
             return;
         }
-        if !self.overlapping && w.trials.values().any(|trial| !trial.own) {
+        if !self.overlapping && w.trials.values().any(|trial| trial.own.is_none()) {
             return;
         }
         if let Err(reason) = self.launch(folded, t, listing, book_cut, extent, key, out) {
