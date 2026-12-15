@@ -1,6 +1,8 @@
 //! Train, replay, and live-follow the shared state over the canonical receipt stream. This
 //! binary has no writer, order channel, secret, or account-based predictor.
 use desk::markout as observed;
+#[path = "zstar-state/benchmark.rs"]
+mod benchmark;
 #[path = "zstar-state/fit.rs"]
 mod fit;
 #[path = "zstar-state/frame.rs"]
@@ -349,8 +351,11 @@ fn execute() -> Result<(), String> {
 /// whole number of the venue's ticks, so no change is a value a label takes exactly); of a fill,
 /// how many filled none of the order, part, and all of it.
 fn census(dir: &std::path::Path) -> Result<(), String> {
+    println!("{}", census_report(dir)?);
+    Ok(())
+}
+fn census_report(dir: &std::path::Path) -> Result<serde_json::Value, String> {
     use latent::world::{dataset, Target};
-    use std::cmp::Ordering;
     #[derive(Default, serde::Serialize)]
     struct Kind {
         rows: u64,
@@ -378,10 +383,12 @@ fn census(dir: &std::path::Path) -> Result<(), String> {
             kind.rows += 1;
             kind.with_table += u64::from(row.table.is_some());
             match &row.example.target {
-                Target::Scalar { query, value, cell } => {
-                    if let [Some(quote), None] = query.anchors() {
+                Target::Scalar { query, cell, .. } => {
+                    // Absolute prices can round to the same float several ticks
+                    // apart. The grid displacement was taken in exact quantities.
+                    if let (Some((_, true)), Some(c)) = (query.frame(), cell) {
                         kind.quoted += 1;
-                        kind.at_quote += u64::from(value.total_cmp(&quote) == Ordering::Equal);
+                        kind.at_quote += u64::from(c.value == 0.);
                     }
                     kind.on_grid += u64::from(cell.is_some());
                 }
@@ -405,20 +412,16 @@ fn census(dir: &std::path::Path) -> Result<(), String> {
         return Err("a set whose segments do not hold the rows it states".into());
     }
     let origin = set.origin();
-    println!(
-        "{}",
-        serde_json::json!({
-            "segments": set.extent().segments,
-            "rows": rows,
-            "complete_through": set.extent().complete,
-            "weights_checkpoint": origin.checkpoint,
-            "weights_steps": origin.steps,
-            "weights_trained_through": origin.through,
-            "rows_with_table": kinds.values().map(|k| k.with_table).sum::<u64>(),
-            "kinds": kinds,
-        })
-    );
-    Ok(())
+    Ok(serde_json::json!({
+        "segments": set.extent().segments,
+        "rows": rows,
+        "complete_through": set.extent().complete,
+        "weights_checkpoint": origin.checkpoint,
+        "weights_steps": origin.steps,
+        "weights_trained_through": origin.through,
+        "rows_with_table": kinds.values().map(|k| k.with_table).sum::<u64>(),
+        "kinds": kinds,
+    }))
 }
 fn main() {
     if let Err(why) = execute() {

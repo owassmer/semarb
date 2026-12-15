@@ -1,43 +1,20 @@
 //! One observed path supplies all nested quantity thresholds. Private venue
 //! evidence is never manufactured by an order-book experiment.
 use super::*;
+use desk::markout::Baseline;
 use exact::name::Scoped;
-use exact::num::{Cmp, Q};
 
-/// How much of an order filled, decided exactly on the quantities; only a part carries a float,
-/// the fraction the model reads.
-#[derive(Clone, Copy)]
-enum Filled {
-    Nothing,
-    Part(f32),
-    Whole,
-}
-impl Filled {
-    /// `filled` of an order for `quantity`, refused when it lies outside the order.
-    fn of(filled: &Q, quantity: &Q) -> Result<Filled, String> {
-        if filled.is_zero() {
-            return Ok(Filled::Nothing);
-        }
-        let Q::Of { sign, size } = quantity else {
-            return Err("a fill of an order for no quantity".into());
-        };
-        let ratio = filled.over(*sign, size);
-        match (ratio.is_positive(), ratio.compare(&Q::one())) {
-            (true, Cmp::Less) => Ok(Filled::Part(value(&ratio)?)),
-            (true, Cmp::Equal) => Ok(Filled::Whole),
-            (true, Cmp::Greater) | (false, Cmp::Less | Cmp::Equal | Cmp::Greater) => {
-                Err("a fill outside its order's quantity".into())
-            }
-        }
-    }
-    fn fraction(self) -> f32 {
-        match self {
-            Filled::Nothing => 0.,
-            Filled::Part(fraction) => fraction,
-            Filled::Whole => 1.,
-        }
-    }
-}
+// Each entry is a question the desk can ask at issue. A partial fill's realized
+// fraction is not one of these questions.
+const QUESTIONS: [Measure; 7] = [
+    Measure::Fill,
+    Measure::Bid,
+    Measure::Ask,
+    Measure::BidGiven { fraction: 0. },
+    Measure::BidGiven { fraction: 1. },
+    Measure::AskGiven { fraction: 0. },
+    Measure::AskGiven { fraction: 1. },
+];
 
 pub(super) struct Experiment {
     action: Arc<Action>,
@@ -50,7 +27,10 @@ pub(super) struct Experiment {
     /// of it.
     grid: Option<Arc<super::super::observed::Grid>>,
     filled: Option<Filled>,
-    reference: BTreeMap<u64, f32>,
+    baseline: Arc<Baseline>,
+    // An order may have no quoted comparison at all. Only the forecasts made
+    // at issue occupy space while the order is open.
+    reference: Vec<(u64, Measure, Reference)>,
     // Only evaluation retains predictions; no autodiff graphs across cuts.
     predictions: BTreeMap<u64, Vec<Estimate>>,
 }
@@ -90,15 +70,25 @@ impl Experiment {
             }),
         }
     }
-    fn pending(&self, h: u64, measure: Measure, slot: usize) -> Pending {
+    fn reference(&self, h: u64, measure: Measure) -> Option<Reference> {
+        self.reference
+            .iter()
+            .find(|(delay, m, _)| *delay == h && *m == measure)
+            .map(|(_, _, reference)| *reference)
+    }
+    fn pending(&self, h: u64, measure: Measure) -> Pending {
+        // Only a query made at issue can have a prediction. Interior fractions
+        // are training observations, never issued conditional forecasts.
+        let estimate = self.predictions.get(&h).and_then(|values| {
+            QUESTIONS
+                .iter()
+                .position(|m| *m == measure)
+                .map(|slot| values[slot])
+        });
         Pending {
             query: self.query(h, measure),
-            estimate: self.predictions.get(&h).map(|v| v[slot]),
-            table: if measure == Measure::Fill {
-                self.reference.get(&h).copied()
-            } else {
-                None
-            },
+            estimate,
+            table: self.reference(h, measure),
             grid: self.grid.clone(),
         }
     }
@@ -134,7 +124,8 @@ impl Run {
                     observations.entry(key.clone())
                 {
                     let a = Agreement::of(Scoped::of(&action.listing.0, &action.listing.1));
-                    let o = self.observation(folded, t, &action.origin, &a, Some(action.book_seq))?;
+                    let o =
+                        self.observation(folded, t, &action.origin, &a, Some(action.book_seq))?;
                     if baseline.bid.as_ref().map(value).transpose()? != o.bid
                         || baseline.ask.as_ref().map(value).transpose()? != o.ask
                     {
@@ -151,7 +142,8 @@ impl Run {
                     carries,
                     grid,
                     filled: None,
-                    reference: BTreeMap::new(),
+                    baseline,
+                    reference: Vec::new(),
                     predictions: BTreeMap::new(),
                 };
                 // The count table's read of this order at issue, before any of its own labels:
@@ -159,12 +151,31 @@ impl Run {
                 let scored = self.report.trained_through.is_some_and(|c| t.cut > c);
                 if scored || self.rows.is_some() {
                     for h in case.action.horizons.iter() {
-                        if let Some(cell) = self.table.for_action(&case.action, &baseline, *h) {
-                            if cell.quantity.is_positive() {
-                                let ratio =
-                                    proposer::qmath::q_div(&cell.filled_quantity, &cell.quantity)
-                                        .map_err(|e| e.to_string())?;
-                                case.reference.insert(*h, value(&ratio)?);
+                        if let Some(cell) = self.table.for_action(&case.action, &case.baseline, *h)
+                        {
+                            for m in QUESTIONS {
+                                // A price change needs that side's quote at issue. A frame
+                                // anchored to the opposite side is a different variable.
+                                let quoted = match m {
+                                    Measure::BidGiven { .. } => {
+                                        case.observation.quotes[0].is_some()
+                                    }
+                                    Measure::AskGiven { .. } => {
+                                        case.observation.quotes[1].is_some()
+                                    }
+                                    Measure::Fill => true,
+                                    Measure::Bid
+                                    | Measure::Ask
+                                    | Measure::Print
+                                    | Measure::Entry
+                                    | Measure::Exit
+                                    | Measure::Settlement => false,
+                                };
+                                if quoted {
+                                    if let Some(r) = self.benchmarks.at(cell, m)? {
+                                        case.reference.push((*h, m, r));
+                                    }
+                                }
                             }
                         }
                     }
@@ -172,25 +183,16 @@ impl Run {
                 if scored {
                     let mut qs = Vec::new();
                     for h in case.action.horizons.iter() {
-                        for m in [
-                            Measure::Fill,
-                            Measure::Bid,
-                            Measure::Ask,
-                            Measure::BidGiven { fraction: 0. },
-                            Measure::BidGiven { fraction: 1. },
-                            Measure::AskGiven { fraction: 0. },
-                            Measure::AskGiven { fraction: 1. },
-                        ] {
+                        for m in QUESTIONS {
                             qs.push(case.query(*h, m));
                         }
                     }
                     let predictions = self.trainer()?.predict(&qs)?;
+                    if predictions.len() != qs.len() {
+                        return Err("prediction count differs from the issued queries".into());
+                    }
                     for (q, p) in qs.iter().zip(predictions) {
-                        let reference = if q.measure == Measure::Fill {
-                            case.reference.get(&q.horizon_ns).copied()
-                        } else {
-                            None
-                        };
+                        let reference = case.reference(q.horizon_ns, q.measure);
                         self.spool(q, p, reference, Some(id))?;
                         case.predictions.entry(q.horizon_ns).or_default().push(p);
                     }
@@ -239,9 +241,8 @@ impl Run {
                 if case.action.horizons.binary_search(&h).is_err() {
                     return Err("non-registered delay on scheduled observation".into());
                 }
-                let p = case.pending(h, Measure::Fill, 0);
+                let p = case.pending(h, Measure::Fill);
                 let of_order = Filled::of(&filled, &case.action.quantity)?;
-                let fraction = of_order.fraction();
                 case.filled = Some(of_order);
                 if self.previous.is_some_and(|c| seq <= c) {
                     return Ok(());
@@ -266,33 +267,39 @@ impl Run {
                     });
                     // All sibling actions from this cut share one graph.
                 } else if let Some(prediction) = p.estimate {
-                    self.report.score(&p.query, prediction, fraction, p.table, None)?;
+                    self.report
+                        .score(&p.query, prediction, Outcome::Fill(of_order), p.table)?;
                 } else {
                     self.report.overlap_with_training += 1;
                 }
             }
             Kind::Markout { bid, ask, .. } => {
                 let case = self.active.get(&row.action).ok_or("unregistered markout")?;
-                let b = case.pending(h, Measure::Bid, 1);
-                let a = case.pending(h, Measure::Ask, 2);
+                let b = case.pending(h, Measure::Bid);
+                let a = case.pending(h, Measure::Ask);
                 let conditional = case.filled.map(|of_order| {
                     let fraction = of_order.fraction();
-                    let slots = match of_order {
-                        Filled::Nothing => [3, 5],
-                        Filled::Part(_) | Filled::Whole => [4, 6],
-                    };
-                    let mut given_bid = case.pending(h, Measure::BidGiven { fraction }, slots[0]);
-                    let mut given_ask = case.pending(h, Measure::AskGiven { fraction }, slots[1]);
-                    // The response at an intermediate realized fraction was not separately
-                    // published. It can supervise training but is not a prospective score.
-                    if let Filled::Part(_) = of_order {
-                        given_bid.estimate = None;
-                        given_ask.estimate = None;
-                    }
-                    [given_bid, given_ask]
+                    [
+                        case.pending(h, Measure::BidGiven { fraction }),
+                        case.pending(h, Measure::AskGiven { fraction }),
+                    ]
                 });
                 let unconditional = case.carries
-                    || matches!(case.action.source, super::super::observed::Source::Own { .. });
+                    || matches!(
+                        case.action.source,
+                        super::super::observed::Source::Own { .. }
+                    );
+                // Table::observe has already registered this delay. Only its stable
+                // identity is read here. The forecasts were frozen before the fill.
+                let history = match case.filled {
+                    Some(Filled::Nothing | Filled::Whole) if !row.censored => Some(
+                        self.table
+                            .for_action(&case.action, &case.baseline, h)
+                            .ok_or("an observed mark without its count cell")?
+                            .first,
+                    ),
+                    None | Some(Filled::Nothing | Filled::Whole | Filled::Part { .. }) => None,
+                };
                 if case.action.horizons.last() == Some(&h) {
                     self.active.remove(&row.action);
                 }
@@ -306,17 +313,8 @@ impl Run {
                 }
                 // Each side of the quote after the fill is its own label, as observed.
                 if let Some([given_bid, given_ask]) = conditional {
-                    if given_bid.estimate.is_none()
-                        && self
-                            .report
-                            .trained_through
-                            .is_some_and(|c| given_bid.query.observation.cut > c)
-                    {
-                        self.report.conditional_partial += 1;
-                    } else {
-                        self.reveal(given_bid, seq, bid.as_ref())?;
-                        self.reveal(given_ask, seq, ask.as_ref())?;
-                    }
+                    self.reveal_mark(given_bid, seq, bid.as_ref(), history)?;
+                    self.reveal_mark(given_ask, seq, ask.as_ref(), history)?;
                 }
             }
         }

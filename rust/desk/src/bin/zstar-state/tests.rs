@@ -167,6 +167,241 @@ fn options(root: &Path, reader: &Path, run: &str, offset: u64) -> Options {
         system_one: true,
     }
 }
+
+/// The recorded Coinbase product, fee tier and opening BTC-USD depth, followed by controlled
+/// changes one second apart. At the original spread the same immediate buy is issued three
+/// times. First the bid ticks down, then the offer ticks up, then only bid size changes.
+/// These are counterfactual depth labels, never venue reports of execution.
+fn repeated_buy(path: &Path) -> Result<u64, Box<dyn std::error::Error>> {
+    let w = TapeWriter::open(path, TapeConfig::unbounded())?;
+    intake::declarations::declare(&w, &["coinbase"]);
+    let rows = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows");
+    let bundle =
+        intake::provenance::load_scoped_bundle(&rows.join("sources"), |o| o == "coinbase")?;
+    let mut frames: Vec<_> = bundle
+        .frames
+        .into_iter()
+        .map(|f| (f.origin, f.channel, String::new(), f.payload))
+        .collect();
+    let base = rows.join("evidence/fixtures/coinbase");
+    for (channel, account, file) in [
+        ("rest/product", "", "rest_product_spot.json"),
+        (
+            "rest/transaction_summary",
+            "account",
+            "account/rest_transaction_summary.json",
+        ),
+    ] {
+        let frame: Value = serde_json::from_slice(&fs::read(base.join(file))?)?;
+        frames.push((
+            "coinbase".into(),
+            channel.into(),
+            account.into(),
+            serde_json::to_vec(&frame["payload"])?,
+        ));
+    }
+    let first = 1 + u64::try_from(frames.len())?;
+    let snapshot = fs::read(base.join("ws_l2_snapshot_spot.json"))?;
+    let open: Value = serde_json::from_slice(&snapshot)?;
+    let levels = &open["events"][0]["updates"];
+    let bid = levels[0]["new_quantity"]
+        .as_str()
+        .ok_or("opening bid size")?;
+    let ask = levels[1]["new_quantity"]
+        .as_str()
+        .ok_or("opening offer size")?;
+    let mut sequence = open["sequence_num"].as_u64().ok_or("opening sequence")?;
+    let mut books = vec![snapshot];
+    for (side, old, new, qty) in [
+        ("bid", "46517.36", "46517.35", bid),
+        ("bid", "46517.35", "46517.36", bid),
+        ("offer", "46517.37", "46517.38", ask),
+        ("offer", "46517.38", "46517.37", ask),
+        ("bid", "46517.36", "46517.36", "0.00446768"),
+    ] {
+        sequence += 1;
+        let mut changes = Vec::new();
+        if old != new {
+            changes.push(serde_json::json!({"side":side,"price_level":old,"new_quantity":"0"}));
+        }
+        changes.push(serde_json::json!({"side":side,"price_level":new,"new_quantity":qty}));
+        books.push(serde_json::to_vec(&serde_json::json!({
+            "channel":"l2_data","sequence_num":sequence,
+            "events":[{"type":"update","product_id":"BTC-USD","updates":changes}]
+        }))?);
+    }
+    frames.extend(
+        books
+            .into_iter()
+            .map(|body| ("coinbase".into(), "ws/advanced".into(), String::new(), body)),
+    );
+    for (i, (origin, channel, account, payload)) in frames.into_iter().enumerate() {
+        let seq = u64::try_from(i)? + 1;
+        let book = seq >= first;
+        let wall_ns = 1_796_961_327_842_983_467 + seq * 1_000_000_000 - first * 1_000_000_000;
+        w.append_batch_stamped(vec![(
+            Stamp {
+                wall_ns,
+                monotonic_ns: wall_ns,
+            },
+            Record::Frame {
+                stream_id: 1,
+                origin,
+                channel,
+                account,
+                direction: Direction::In,
+                kind: if book { 1 } else { 200 },
+                payload,
+            },
+            if book {
+                StorageClass::Rolling
+            } else {
+                StorageClass::Permanent
+            },
+        )])?;
+    }
+    w.close("completed")?;
+    stored(path)?;
+    Ok(first)
+}
+
+#[test]
+fn conditional_benchmarks_use_only_marks_known_at_issue() -> Result<(), Box<dyn std::error::Error>>
+{
+    use exact::schema::Side;
+    use latent::world::{
+        dataset::{Reader, Reference},
+        Basis, Measure, Target,
+    };
+    let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+    let root = std::env::temp_dir().join(format!("markout-{}", tape::clock::now().monotonic_ns));
+    fs::create_dir(&root)?;
+    let first = repeated_buy(&root.join("tape"))?;
+    let mut write = options(&root, &reader, "rows", first);
+    write.system_one = false;
+    write.end = Some(first + 5);
+    write.reads = None;
+    write.rows = Some((root.join("set"), 1));
+    let architecture = write.architecture;
+    replay::run(write)?;
+    let report: Value = serde_json::from_slice(&fs::read(root.join("rows.json"))?)?;
+    assert_eq!(report["decode_errors"], 0);
+    // The two one-tick changes per side survive even if the absolute
+    // prices round to the same model input.
+    let census = super::census_report(&root.join("set"))?;
+    for side in ["bid", "ask"] {
+        let counts = &census["kinds"][format!("coinbase:{side}:1000000000")];
+        assert_eq!(counts["quoted"], 5);
+        assert_eq!(counts["at_quote"], 3);
+    }
+    let set = Reader::open(&root.join("set"))?;
+    assert_eq!(set.boundary(0)?.through, first + 1);
+    let (mut fills, mut bids, mut asks) = (Vec::new(), Vec::new(), Vec::new());
+    for segment in 0..set.extent().segments {
+        for row in set.segment(segment)? {
+            let query = match &row.example.target {
+                Target::Scalar { query, .. } | Target::Fill { query, .. } => query,
+                Target::Native { .. } | Target::Reading(_) | Target::Decision(_) => continue,
+            };
+            if !query
+                .action
+                .as_ref()
+                .is_some_and(|a| a.side == Side::Buy && a.basis == Basis::Displayed)
+                || ![first, first + 2, first + 4].contains(&query.observation.cut)
+            {
+                continue;
+            }
+            assert_eq!(row.example.usable, query.observation.cut + 1);
+            match query.measure {
+                Measure::Fill => fills.push(row.table),
+                Measure::BidGiven { fraction } => bids.push((fraction, row.table)),
+                Measure::AskGiven { fraction } => asks.push((fraction, row.table)),
+                Measure::Bid
+                | Measure::Ask
+                | Measure::Entry
+                | Measure::Exit
+                | Measure::Print
+                | Measure::Settlement => return Err("unexpected counterfactual read".into()),
+            }
+        }
+    }
+    assert_eq!(
+        fills,
+        [
+            None,
+            Some(Reference::Fill {
+                fraction: 1.,
+                labels: 1,
+                filled: 1,
+                whole: 1
+            }),
+            Some(Reference::Fill {
+                fraction: 0.5,
+                labels: 2,
+                filled: 1,
+                whole: 1
+            }),
+        ]
+    );
+    for (side, steps) in [(bids, -1.), (asks, 0.)] {
+        // The second buy misses, so its mark neither uses nor changes the full-fill forecast.
+        assert_eq!(
+            side,
+            [
+                (1., None),
+                (0., None),
+                (1., Some(Reference::Price { steps, labels: 1 }))
+            ]
+        );
+    }
+    super::fit::run(super::fit::FitOptions {
+        rows: root.join("set"),
+        reader: reader.clone(),
+        checkpoint: root.join("fit.pack"),
+        report: root.join("fit.json"),
+        device: "flex".into(),
+        train_segments: 1,
+        epochs: 1,
+        batch: 32,
+        rates: latent::world::Rates::flat(0.00001),
+        resume: None,
+        architecture,
+    })?;
+    let fitted: Value = serde_json::from_slice(&fs::read(root.join("fit.json"))?)?;
+    // Independently warm the table from the beginning and resume the fitted
+    // weights at their own cut. Replaying must recover the same denominators
+    // and reference errors, including the first mark inside the training prefix.
+    let mut resumed = options(&root, &reader, "resumed", first);
+    resumed.end = Some(first + 5);
+    resumed.checkpoint = root.join("fit.pack");
+    resumed.system_one = false;
+    replay::run(resumed)?;
+    let replayed: Value = serde_json::from_slice(&fs::read(root.join("resumed.json"))?)?;
+    for scores in [&fitted["test"], &replayed["test"]] {
+        let fills = &scores["coinbase:fill:1000000000:Displayed:Buy"]["fill"];
+        // The table calls the miss certain to fill, then puts half on the subsequent fill.
+        // The other held-out buy had a different limit and no comparable prior order.
+        for measure in ["any", "whole", "fraction"] {
+            let paired = &fills[measure]["paired"];
+            assert_eq!(paired["n"], 2, "{measure}");
+            assert_eq!(paired["reference_sse"], 1.25, "{measure}");
+        }
+        // The last buy sees both sides unchanged. Its full-fill table predicted (-1, 0).
+        for (kind, pairs, sse) in [
+            ("bid_given_empty", 0, 0.),
+            ("bid_given_full", 1, 1.),
+            ("ask_given_empty", 0, 0.),
+            ("ask_given_full", 1, 0.),
+        ] {
+            let score = &scores[format!("coinbase:{kind}:1000000000:Displayed:Buy")];
+            assert_eq!(score["price"]["table"]["n"], pairs, "{kind}");
+            assert_eq!(score["price"]["table"]["reference_sse"], sse, "{kind}");
+        }
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// A run without System One writes the panel's labels exactly as a run with it does: System One
 /// states the joint labels and the lessons, and nothing else of the run reads it. The run without
 /// it teaches no lesson and states no System One census.

@@ -1,9 +1,11 @@
 //! The denominator belongs to a question at its actual evidence cut. Score
 //! only reads made before the observation; give paired errors on identical
 //! populations, rather than comparing a selective baseline to the full model.
-use latent::world::{tick, Cell, Estimate, LessonScore, Measure, Query};
-use sha2::{Digest, Sha256};
+use super::benchmark::count;
+use exact::num::{Cmp, Q};
+use latent::world::{dataset::Reference, tick, Cell, Estimate, LessonScore, Measure, Query};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// The energy spreads of one task's scored lessons: each lesson's largest alternative energy less
@@ -33,7 +35,10 @@ impl Spread {
                 return Err("a lesson's spread is not finite and non-negative".into());
             }
             let decade = EDGES.iter().take_while(|edge| *s >= **edge).count();
-            *self.decades.get_mut(decade).ok_or("a spread past the last decade")? += 1;
+            *self
+                .decades
+                .get_mut(decade)
+                .ok_or("a spread past the last decade")? += 1;
             self.spreads.push(*s);
         }
         self.spreads.sort_by(f32::total_cmp);
@@ -42,26 +47,191 @@ impl Spread {
         };
         for (slot, tenths) in self.percentiles.iter_mut().zip(TENTHS) {
             // classified(objective_output): a percentile's place, in tenths of the lessons
-            let at = last.checked_mul(tenths).ok_or("a percentile index past usize")? / 10;
-            *slot = *self.spreads.get(at).ok_or("a percentile past the last lesson")?;
+            let at = last
+                .checked_mul(tenths)
+                .ok_or("a percentile index past usize")?
+                / 10;
+            *slot = *self
+                .spreads
+                .get(at)
+                .ok_or("a percentile past the last lesson")?;
         }
         Ok(())
     }
 }
+/// Classify from the venue quantities, before any conversion to model coordinates.
+#[derive(Clone, Copy)]
+pub(super) enum Filled {
+    Nothing,
+    Part { fraction: f64, coordinate: f32 },
+    Whole,
+}
+impl Filled {
+    pub(super) fn of(filled: &Q, quantity: &Q) -> Result<Self, String> {
+        if !quantity.is_positive() || (!filled.is_zero() && !filled.is_positive()) {
+            return Err("invalid order or fill quantity".into());
+        }
+        if filled.is_zero() {
+            return Ok(Self::Nothing);
+        }
+        match filled.compare(quantity) {
+            Cmp::Greater => Err("fill exceeds order quantity".into()),
+            Cmp::Equal => Ok(Self::Whole),
+            Cmp::Less => {
+                let ratio = proposer::qmath::q_div(filled, quantity).map_err(|e| e.to_string())?;
+                let x = desk::outcome::observation::q_f64(&ratio);
+                if !x.is_finite() || x <= 0. || x > 1. {
+                    return Err("partial fraction outside numerical range".into());
+                }
+                let coordinate = latent::world::value(&ratio)?.min(1_f32.next_down());
+                Ok(Self::Part {
+                    fraction: x,
+                    coordinate,
+                })
+            }
+        }
+    }
+    /// The conditional query stores a float. Its endpoints identify two issued
+    /// forecasts, so an interior training target must stay interior on disk.
+    pub(super) fn fraction(self) -> f32 {
+        match self {
+            Self::Nothing => 0.,
+            Self::Whole => 1.,
+            Self::Part { coordinate, .. } => coordinate,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Outcome {
+    Fill(Filled),
+    Scalar { value: f32, cell: Option<Cell> },
+}
+
+/// Raw paired sums answer the sample question. The inverse inclusion weights
+/// answer the corresponding question over the sampled order grid. Both sides
+/// always have exactly the same denominator.
 #[derive(Default, Serialize)]
-pub struct Pair {
+struct Pair {
     n: u64,
     model_sse: f64,
     reference_sse: f64,
+    weight: u128,
+    weighted_model_sse: f64,
+    weighted_reference_sse: f64,
 }
 impl Pair {
-    fn add(&mut self, y: f64, p: f64, r: Option<f32>) {
-        if let Some(b) = r {
-            self.n += 1;
-            self.model_sse += (y - p).powi(2);
-            self.reference_sse += (y - f64::from(b)).powi(2);
+    fn add(&mut self, y: f64, model: f64, reference: f64, one_in: u64) {
+        let ours = (y - model).powi(2);
+        let theirs = (y - reference).powi(2);
+        self.n += 1;
+        self.model_sse += ours;
+        self.reference_sse += theirs;
+        self.weight += u128::from(one_in);
+        self.weighted_model_sse += count(one_in) * ours;
+        self.weighted_reference_sse += count(one_in) * theirs;
+    }
+}
+#[derive(Default, Serialize)]
+struct EstimateScore {
+    model_sse: f64,
+    weighted_model_sse: f64,
+    paired: Pair,
+}
+impl EstimateScore {
+    fn add(&mut self, y: f64, model: f64, reference: Option<f64>, one_in: u64) {
+        self.model_sse += (y - model).powi(2);
+        self.weighted_model_sse += count(one_in) * (y - model).powi(2);
+        if let Some(r) = reference {
+            self.paired.add(y, model, r, one_in);
         }
     }
+}
+
+#[derive(Default, Serialize)]
+struct FillScores {
+    /// Empty, partial and full in the same order as Estimate::fill.
+    classes: [u64; 3],
+    any: EstimateScore,
+    whole: EstimateScore,
+    fraction: EstimateScore,
+    class_brier: f64,
+    /// A single zero likelihood makes the total log loss infinite.
+    finite_log_loss: f64,
+    zero_likelihood: u64,
+}
+impl FillScores {
+    fn add(
+        &mut self,
+        outcome: Filled,
+        p: Estimate,
+        reference: Option<Reference>,
+        one_in: u64,
+    ) -> Result<(), String> {
+        let masses = p
+            .fill
+            .ok_or("fill forecast without class probabilities")?
+            .map(f64::from);
+        let [empty, partial, whole] = masses;
+        // Three probabilities are normalized in binary32. Allow one unit
+        // of rounding error per entry at the scale of their sum.
+        let rounding = f64::from(f32::EPSILON) * 3.;
+        if !p.mean.is_finite()
+            || p.mean < whole - rounding
+            || p.mean > partial + whole + rounding
+            || masses.iter().any(|v| !(0.0..=1.0).contains(v))
+            || (empty + partial + whole - 1.).abs() > rounding
+        {
+            return Err("invalid fill probability vector".into());
+        }
+        let (class, fraction) = match outcome {
+            Filled::Nothing => (0, 0.),
+            Filled::Part { fraction, .. } => (1, fraction),
+            Filled::Whole => (2, 1.),
+        };
+        let (amount, any, full) = match reference {
+            None => (None, None, None),
+            Some(Reference::Fraction(x)) => (Some(f64::from(x)), None, None),
+            Some(Reference::Fill {
+                fraction,
+                labels,
+                filled,
+                whole,
+            }) => {
+                if labels == 0 || whole > filled || filled > labels {
+                    return Err("invalid table counts".into());
+                }
+                (
+                    Some(f64::from(fraction)),
+                    Some(count(filled) / count(labels)),
+                    Some(count(whole) / count(labels)),
+                )
+            }
+            Some(Reference::Price { .. }) => return Err("price benchmark for a fill".into()),
+        };
+        self.classes[class] += 1;
+        self.any
+            .add(f64::from(class != 0), partial + whole, any, one_in);
+        self.whole.add(f64::from(class == 2), whole, full, one_in);
+        self.fraction.add(fraction, p.mean, amount, one_in);
+        if masses[class] == 0. {
+            self.zero_likelihood += 1;
+        } else {
+            self.finite_log_loss -= masses[class].ln();
+        }
+        for (i, mass) in masses.into_iter().enumerate() {
+            self.class_brier += (mass - f64::from(i == class)).powi(2);
+        }
+        Ok(())
+    }
+}
+
+/// Point comparisons in initial ticks use the quoted law's location. Its
+/// hurdle and tails enter the distributional score below.
+#[derive(Default, Serialize)]
+struct PriceScores {
+    unchanged: Pair,
+    table: Pair,
 }
 #[derive(Default, Serialize)]
 pub struct Score {
@@ -74,16 +244,17 @@ pub struct Score {
     cells: u64,
     cell_nll: f64,
     pit: [u64; 10],
-    in_steps: Pair,
+    weight: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    price: Option<PriceScores>,
     alpha_min: Option<f64>,
     alpha_max: Option<f64>,
     bounded_mean: [Pair; 2],
     bounded_n: u64,
     bounded_sum_squared_error: f64,
     bounded_log_score: f64,
-    table: Pair,
-    fill_log_loss: f64,
-    fill_brier: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fill: Option<FillScores>,
 }
 #[derive(Default, Serialize)]
 pub struct Report {
@@ -170,9 +341,14 @@ pub struct Report {
     pub public_grade_labels: u64,
     pub retracted: u64,
     pub censored_paths: u64,
+    /// Observed bid and ask labels at a partial fill, used for training only.
     pub conditional_partial: u64,
     pub horizons: Vec<u64>,
     pub test: BTreeMap<String, Score>,
+}
+pub(super) fn partial(measure: Measure) -> bool {
+    matches!(measure, Measure::BidGiven { fraction } | Measure::AskGiven { fraction }
+        if fraction > 0. && fraction < 1.)
 }
 pub fn label(q: &Query) -> String {
     let kind = match q.measure {
@@ -184,12 +360,26 @@ pub fn label(q: &Query) -> String {
         Measure::Fill => "fill",
         Measure::Entry => "entry",
         Measure::Exit => "exit",
-        Measure::BidGiven { .. } => "conditional_bid",
-        Measure::AskGiven { .. } => "conditional_ask",
+        Measure::BidGiven { fraction: 0. } => "bid_given_empty",
+        Measure::BidGiven { fraction: 1. } => "bid_given_full",
+        Measure::BidGiven { .. } => "bid_given_partial",
+        Measure::AskGiven { fraction: 0. } => "ask_given_empty",
+        Measure::AskGiven { fraction: 1. } => "ask_given_full",
+        Measure::AskGiven { .. } => "ask_given_partial",
     };
     let mut name = format!("{}:{kind}:{}", q.observation.origin, q.horizon_ns);
     if let Some(a) = &q.action {
-        name.push_str(&format!(":{:?}", a.basis));
+        let side = match a.side {
+            exact::schema::Side::Buy => "Buy",
+            exact::schema::Side::Sell => "Sell",
+        };
+        name.push_str(&format!(":{:?}:{side}", a.basis));
+        if a.immediate && a.basis == latent::world::Basis::Venue {
+            name.push_str(":immediate");
+        }
+        if a.post_only {
+            name.push_str(":post_only");
+        }
     }
     name
 }
@@ -205,7 +395,10 @@ impl Report {
             let uniform = self.lesson_uniform.entry(task.clone()).or_insert((0, 0.));
             uniform.0 += lessons;
             uniform.1 += score.uniform;
-            self.lesson_spread.entry(task).or_default().add(&score.spreads)?;
+            self.lesson_spread
+                .entry(task)
+                .or_default()
+                .add(&score.spreads)?;
         }
         Ok(())
     }
@@ -213,16 +406,29 @@ impl Report {
         &mut self,
         q: &Query,
         p: Estimate,
-        y: f32,
-        table: Option<f32>,
-        cell: Option<Cell>,
+        outcome: Outcome,
+        table: Option<Reference>,
     ) -> Result<(), String> {
         let s = self.test.entry(label(q)).or_default();
-        let target = f64::from(y);
-        if !target.is_finite() || !p.mean.is_finite() {
-            return Err("nonfinite score".into());
+        let one_in = match &q.action {
+            Some(a) => a.one_in,
+            None => q.observation.one_in,
+        };
+        if one_in == 0 || !p.mean.is_finite() {
+            return Err("invalid inclusion probability or forecast".into());
         }
         s.observed += 1;
+        s.weight += u128::from(one_in);
+        let (y, cell) = match outcome {
+            Outcome::Fill(filled) => {
+                return s.fill.get_or_insert_default().add(filled, p, table, one_in);
+            }
+            Outcome::Scalar { value, cell } => (value, cell),
+        };
+        let target = f64::from(y);
+        if !target.is_finite() || p.fill.is_some() {
+            return Err("invalid scalar score".into());
+        }
         if let Some(full) = q.bounded() {
             let anchors = q.anchors();
             let p = (p.mean / f64::from(full)).clamp(f64::EPSILON, 1. - f64::EPSILON);
@@ -234,22 +440,9 @@ impl Report {
             s.bounded_sum_squared_error += (normalized - p).powi(2);
             s.bounded_log_score -= normalized * p.ln() + (1. - normalized) * (1. - p).ln();
             for (pair, anchor) in s.bounded_mean.iter_mut().zip(anchors) {
-                pair.add(normalized, p, anchor.map(|c| c / full));
-            }
-            return Ok(());
-        }
-        if let Some(probs) = p.fill {
-            s.table.add(target, p.mean, table);
-            let class = if y == 0. {
-                0
-            } else if y == 1. {
-                2
-            } else {
-                1
-            };
-            s.fill_log_loss -= f64::from(probs[class]).ln();
-            for (i, mass) in probs.iter().enumerate() {
-                s.fill_brier += (f64::from(*mass) - f64::from(i == class)).powi(2);
+                if let Some(a) = anchor {
+                    pair.add(normalized, p, f64::from(a / full), one_in);
+                }
             }
             return Ok(());
         }
@@ -302,9 +495,19 @@ impl Report {
         }
         let value = f64::from(cell.value);
         if law.stays.is_some() {
-            s.in_steps.n += 1;
-            s.in_steps.model_sse += (value - location).powi(2);
-            s.in_steps.reference_sse += value.powi(2);
+            let price = s.price.get_or_insert_default();
+            price.unchanged.add(value, location, 0., one_in);
+            match table {
+                Some(Reference::Price { steps, .. }) => {
+                    price.table.add(value, location, steps, one_in);
+                }
+                Some(Reference::Fraction(_) | Reference::Fill { .. }) => {
+                    return Err("fill benchmark for a price".into());
+                }
+                None => {}
+            }
+        } else if table.is_some() {
+            return Err("price benchmark without its own initial quote".into());
         }
         s.alpha_min = Some(match s.alpha_min {
             Some(a) => a.min(alpha),
@@ -327,4 +530,78 @@ fn draw(d: &[u8; 32]) -> f64 {
     let word = f64::from(u32::MAX) + 1.;
     let top = f64::from(u32::from_le_bytes([0xff, 0xff, 0x1f, 0])) + 1.;
     (f64::from(high) * word + f64::from(low)) / (top * word)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn half() -> Estimate {
+        // Half the order with certainty. This has the same mean fraction as
+        // equal chances of trading zero or the whole order.
+        Estimate {
+            mean: 0.5,
+            deviation: 0.,
+            df: None,
+            fill: Some([0., 1., 0.]),
+            law: None,
+        }
+    }
+
+    #[test]
+    fn equal_fraction_can_have_opposite_execution_risk() -> Result<(), String> {
+        let mut s = FillScores::default();
+        let half_fill = Filled::of(&Q::one(), &Q::from_u64(2))?;
+        let table = Reference::Fill {
+            fraction: 0.5,
+            labels: 2,
+            filled: 1,
+            whole: 1,
+        };
+        s.add(half_fill, half(), Some(table), 7)?;
+        assert_eq!(s.classes, [0, 1, 0]);
+        assert_eq!(s.class_brier, 0.);
+        assert_eq!(s.fraction.paired.model_sse, 0.);
+        assert_eq!(s.fraction.paired.reference_sse, 0.);
+        assert_eq!(s.any.paired.model_sse, 0.);
+        assert_eq!(s.whole.paired.model_sse, 0.);
+        assert_eq!(s.any.paired.reference_sse, 0.25);
+        assert_eq!(s.whole.paired.reference_sse, 0.25);
+        assert_eq!(s.any.paired.weighted_reference_sse, 1.75);
+        // No class frequencies can be inferred from a stored fraction alone.
+        s.add(Filled::Whole, half(), Some(Reference::Fraction(0.5)), 3)?;
+        s.add(Filled::Nothing, half(), None, 5)?;
+        assert_eq!(s.classes, [1, 1, 1]);
+        assert_eq!(s.any.paired.n, 1);
+        assert_eq!(s.whole.paired.n, 1);
+        assert_eq!(s.fraction.paired.n, 2);
+        assert_eq!(s.fraction.paired.weight, 10);
+        assert_eq!(s.fraction.paired.weighted_model_sse, 0.75);
+        assert_eq!(s.fraction.weighted_model_sse, 2.);
+        assert_eq!(s.zero_likelihood, 2);
+        assert_eq!(s.class_brier, 4.);
+        Ok(())
+    }
+
+    #[test]
+    fn a_partial_fill_cannot_round_into_a_full_fill() -> Result<(), String> {
+        let qty = Q::from_u64(100_000_000);
+        let observed = Filled::of(&qty.sub(&Q::one()), &qty)?;
+        assert!(matches!(observed, Filled::Part { .. }));
+        assert!(observed.fraction() > 0. && observed.fraction() < 1.);
+        let mut s = FillScores::default();
+        s.add(observed, half(), None, 1)?;
+        assert_eq!(s.classes, [0, 1, 0]);
+        assert_eq!(s.whole.model_sse, 0.);
+        assert!(s.fraction.model_sse < 0.25);
+        assert!(Filled::of(&qty.add(&Q::one()), &qty).is_err());
+        assert!(Filled::of(&Q::zero(), &Q::zero()).is_err());
+        assert!(Filled::of(&Q::one().neg(), &qty).is_err());
+        let mut broken = half();
+        broken.fill = Some([0., 1., 1.]);
+        assert!(s.add(observed, broken, None, 1).is_err());
+        broken.fill = Some([0., 0., 1.]);
+        assert!(s.add(observed, broken, None, 1).is_err());
+        Ok(())
+    }
 }
