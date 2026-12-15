@@ -139,6 +139,29 @@ fn fixing(end_ms: i64) -> Fixing {
     }
 }
 
+#[test]
+fn scale_revisions_and_unit_conflicts_on_recorded_window() {
+    let rows = rows();
+    let mut head = fed(&rows[..100], None, None);
+    let sample = &rows[88];
+    let mut same = spot(sample.ms, &sample.value.mul(&Q::from_u64(100)));
+    let Event::StreamTick { unit, .. } = &mut same else {panic!()};
+    *unit = UnitSpec::of(usd().numerator().clone(),Denominator::One,
+        PosQ::of(PosMag::one(),PosMag::from_u64(100).expect("cent")));
+    head.observe(&same).expect("equivalent units");
+    let end = rows[99].ms;
+    let law = |h:&mut Head| h.law(&fixing(end),&instant(end));
+    let mut fork=head.snapshot();
+    let mut wrong=spot(sample.ms,&sample.value);
+    let Event::StreamTick {unit,..}=&mut wrong else {panic!()};
+    *unit=UnitSpec::of(Dimension::Ratio,Denominator::One,PosQ::one());
+    fork.observe(&wrong).expect("unit change");
+    assert!(law(&mut fork).is_err());
+    assert!(law(&mut head).is_ok());
+    head.observe(&spot(sample.ms,&sample.value.add(&Q::one()))).expect("conflict");
+    assert!(law(&mut head).is_err());
+}
+
 fn risk() -> Q {
     crate::outcome::credal::total_risk()
 }
@@ -188,6 +211,9 @@ fn every_recorded_window_mean_equals_kalshis_average() {
     let path = head.paths.get(&brti()).expect("BRTI's path");
     assert_eq!(path.len(), 3383);
     assert_eq!(path.conflicts, 0);
+    let amended = fed(&rows, None, Some(rows[100].ms));
+    assert_ne!(head.digest(),amended.digest());
+    assert_eq!(head.digest(),head.snapshot().digest());
     let full: Vec<&Row> = rows.iter().filter(|r| r.ticks == 60).collect();
     let agreement = head.agreement.get(&brti()).expect("compared");
     assert_eq!(agreement.disagreed, 0);
@@ -257,6 +283,12 @@ fn the_realized_fixing_is_exactly_on_its_own_knot() {
     for row in rows.iter().filter(|r| r.ticks == 60).step_by(37) {
         let calibrated = head.law(&fixing(row.ms), &instant(row.ms)).expect("a law");
         let mean = calibrated.law.exact_mean().expect("whole");
+        let mut raw = fixing(row.ms);
+        raw.operators.pop();
+        let raw = head.law(&raw, &instant(row.ms)).expect("unrounded");
+        let (strict_lo, strict_hi) = raw.below(&mean,true).expect("strict");
+        let (inclusive_lo, inclusive_hi) = raw.below(&mean,false).expect("inclusive");
+        assert!(strict_lo.is_zero() && strict_hi.compare(&inclusive_lo)==Cmp::Less && inclusive_hi == Q::one());
         let floored = mean.mul(&hundred.to_q()).floored();
         let cents = match floored.part {
             exact::num::Part::Whole | exact::num::Part::UnderHalf => floored.floor.to_q(),
@@ -494,6 +526,37 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         q_f64(&yes_range.1 .0),
         q_f64(&yes_range.1 .1)
     );
+    // Same measured window through both compiled programs. Only a common draw can
+    // satisfy both; drawing separately would manufacture the impossible (0,1) pair.
+    let mut joint = Joint::default();
+    let binary = claim_key(&bin_claim.claim);
+    let range = claim_key(&range_claim.claim);
+    joint.add(brti(),calibrated.clone(),&["kalshi".into()],binary.clone(),bin_regions,0.0);
+    joint.add(brti(),calibrated.clone(),&["kalshi".into()],range.clone(),range_regions,0.0);
+    let mut laws=Vec::new();
+    joint.extend(&mut laws,|reason|panic!("{reason}"));
+    let one=Resolution::Determined(Q::one());
+    let mut found=false;
+    for law in laws {
+        let CredalLaw::World {at,lower,upper} = law else {panic!("world law")};
+        assert_eq!(at.len(),2);
+        assert!(at[0].1==binary && at[1].1==range);
+        assert!(lower.compare(&upper)!=Cmp::Greater);
+        if at[1].2==one {
+            assert!(at[0].2==one);
+            assert!(lower==yes_range.1.0);
+            found=true;
+        }
+    }
+    assert!(found);
+    // A different end time is NOT a common draw, even on the same publisher's series.
+    let other = head.law(&fixing(end+1000),&instant(end-12_000)).expect("next window");
+    let mut separate=Joint::default();
+    separate.add(brti(),calibrated,&["kalshi".into()],binary,evaluate_claim_regions(&bin_claim).unwrap().unwrap(),0.0);
+    separate.add(brti(),other,&["kalshi".into()],range,evaluate_claim_regions(&range_claim).unwrap().unwrap(),0.0);
+    let mut laws = Vec::new();
+    separate.extend(&mut laws,|reason|panic!("{reason}"));
+    assert!(laws.is_empty());
 }
 
 /// Positive control: inline O(log N) prefix `variance_band` and closed-form `shared_sum_contiguous`

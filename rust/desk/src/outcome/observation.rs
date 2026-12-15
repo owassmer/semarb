@@ -35,6 +35,7 @@
 use super::{
     credal::{CredalSet, Law as CredalLaw},
     menu::{claim_key, Scoped},
+    upstream::{marginal as region_resolution_bounds, Joint},
     Resolution,
 };
 use exact::{
@@ -50,7 +51,9 @@ use reading::{
         egraph::{LoweredClaim, LoweredJointRelation, WallAuthority},
     },
 };
+use sha2::Digest;
 use std::collections::BTreeMap;
+use view::encoding::Encoded;
 use view::{scoped_key, terms::Fixing, Event, Key};
 
 /// A published series: its publisher, by its key in the registry of publishers, and the
@@ -75,7 +78,7 @@ impl Series {
 const PUBLISHER: &[u8] = b"publisher";
 
 /// A window's closure: which of its two ends are in it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Closure {
     /// `[T - L, T)`.
     StartClosedEndOpen,
@@ -84,7 +87,7 @@ pub enum Closure {
 }
 
 /// What a fixing's operators say to do with its series, as far as the head has a law for it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Program {
     /// The end of the averaging window, in milliseconds of the UTC clock.
     pub end_ms: i64,
@@ -321,7 +324,8 @@ fn int_i128(i: &Int) -> Result<i128, Refusal> {
         Int::Zero => Ok(0),
         Int::Of { sign, mag } => {
             let m = mag.as_mag();
-            if m.limb_at(2) != 0 {
+            // classified(wire_fact): i128 holds at most two 64-bit magnitude limbs
+            if m.limb_len() > 2 {
                 return Err("an integer out of range");
             }
             let v = u128::from(m.limb_at(0)) | (u128::from(m.limb_at(1)) << 64);
@@ -396,6 +400,7 @@ pub struct Path {
     values: BTreeMap<i64, Point>,
     /// Seconds stated twice with different values: kept as first stated, and counted.
     pub conflicts: u64,
+    disputed: std::collections::BTreeSet<i64>,
 }
 
 impl Path {
@@ -423,7 +428,10 @@ impl Path {
 
     fn note(&mut self, at_ms: i64, value: &Q) {
         match self.values.get(&at_ms) {
-            Some(held) if held.value != *value => self.conflicts += 1,
+            Some(held) if held.value != *value => {
+                self.conflicts += 1;
+                self.disputed.insert(at_ms);
+            }
             Some(_) => {}
             None => {
                 let f_val = q_f64(value);
@@ -650,12 +658,16 @@ impl Law {
             .point_at_or_before(at_ms)
             .ok_or("no value of the series by the cut")?;
         let reference = ref_point.f;
-        if reference <= 0.0 {
-            return Err("the series' last value is not positive");
-        }
         let obs_hi = last_ms.min(at_ms);
         let n_observed = path.count_in(first_ms, obs_hi);
         let n_unobserved = n_window - n_observed;
+        // An incomplete forecast reads the entire variance history. A completed window only
+        // reads its own samples: a dispute outside that window cannot change its mean.
+        let start = if n_unobserved == 0 { first_ms } else { i64::MIN };
+        let end = if n_unobserved == 0 { last_ms } else { at_ms };
+        if start <= end && path.disputed.range(start..=end).next().is_some() {
+            return Err("contradictory publisher values in fixing evidence");
+        }
         if n_unobserved == 0 {
             let mut q_sum = Q::zero();
             let mut f_sum = 0.0;
@@ -674,6 +686,9 @@ impl Law {
                 s2_lo: 0.0,
                 s2_hi: 0.0,
             });
+        }
+        if !reference.is_finite() || reference <= 0.0 {
+            return Err("log returns require a finite positive reference");
         }
         let expected_past = if obs_hi < first_ms {
             0
@@ -1131,7 +1146,11 @@ pub struct Head {
     /// window (with the places the statement is rounded to) and the stated value.
     pending: Vec<(Series, Program, Q)>,
     pub agreement: BTreeMap<Series, Agreement>,
-    pub strata: BTreeMap<(Series, u32), Stratum>,
+    pub strata: BTreeMap<(Series, i64, Closure, u32), Stratum>,
+    evidence: sha2::Sha256,
+    encoding: Vec<u8>,
+    units: BTreeMap<Series, exact::unit::UnitSpec>,
+    incompatible: std::collections::BTreeSet<Series>,
     /// The head's share of the desk's total evidence risk.
     risk: f64,
 }
@@ -1145,6 +1164,10 @@ impl Head {
             pending: Vec::new(),
             agreement: BTreeMap::new(),
             strata: BTreeMap::new(),
+            evidence: sha2::Sha256::new(),
+            encoding: Vec::new(),
+            units: BTreeMap::new(),
+            incompatible: std::collections::BTreeSet::new(),
             risk: q_f64(risk),
         }
     }
@@ -1159,7 +1182,7 @@ impl Head {
             stream_label,
             value,
             valid_at,
-            ..
+            unit,
         } = event
         else {
             return Ok(());
@@ -1176,7 +1199,8 @@ impl Head {
         let party = scoped_key(party.id());
         if party == series.publisher {
             if at_ms.rem_euclid(1000) == 0 && ns.rem_euclid(1_000_000) == 0 {
-                self.paths.entry(series).or_default().note(at_ms, value);
+                self.bind(event, &series, unit);
+                self.paths.entry(series).or_default().note(at_ms, &unit.quantity(value));
             }
         } else if let Some(stat) = statistic(stream_label) {
             let program = Program {
@@ -1185,10 +1209,23 @@ impl Head {
                 closure: stat.closure,
                 places: stat.places,
             };
-            self.pending.push((series, program, value.clone()));
+            self.bind(event, &series, unit);
+            self.pending.push((series, program, unit.quantity(value)));
         }
         self.settle_pending(at_ms);
         Ok(())
+    }
+
+    // Bind the actual decimals, units, publisher, instant and revisions in receipt order.
+    // Two equal-length tapes with different prices must not share replay evidence.
+    fn bind(&mut self, event: &Event, series: &Series, unit: &exact::unit::UnitSpec) {
+        let original = self.units.entry(series.clone()).or_insert_with(|| unit.clone());
+        if original.numerator() != unit.numerator() || original.denominator() != unit.denominator() {
+            self.incompatible.insert(series.clone());
+        }
+        self.encoding.clear();
+        event.encode(&mut self.encoding);
+        self.evidence.update(&self.encoding);
     }
 
     /// Compare every venue statement whose window has been recorded through `at_ms`.
@@ -1241,6 +1278,9 @@ impl Head {
     pub fn law(&mut self, fixing: &Fixing, at: &UtcInstant) -> Result<Calibrated, Refusal> {
         let program = Program::of(fixing)?;
         let series = Series::of_fixing(fixing);
+        if self.incompatible.contains(&series) {
+            return Err("publisher series has inconsistent units");
+        }
         let path = self
             .paths
             .get(&series)
@@ -1256,7 +1296,7 @@ impl Head {
             let next = count(self.strata.len());
             let stratum = self
                 .strata
-                .entry((series.clone(), k))
+                .entry((series.clone(), program.seconds, program.closure, k))
                 .or_insert_with(|| Stratum::new(next, k));
             stratum.advance(path, &program, at_ms);
             stratum.clone()
@@ -1282,9 +1322,13 @@ impl Head {
     pub fn snapshot(&self) -> Self {
         Self {
             paths: self.paths.clone(),
-            pending: Vec::new(),
+            pending: self.pending.clone(),
             agreement: self.agreement.clone(),
             strata: self.strata.clone(),
+            evidence: self.evidence.clone(),
+            encoding: Vec::new(),
+            units: self.units.clone(),
+            incompatible: self.incompatible.clone(),
             risk: self.risk,
         }
     }
@@ -1292,7 +1336,8 @@ impl Head {
     /// A digest of the head's recorded paths and measurement counts for deterministic replay.
     pub fn digest(&self) -> [u8; 32] {
         let mut h = crate::markout::Sha256::new();
-        h.update(b"semarb:observation-head:v1");
+        h.update(b"semarb:observation-head:v2");
+        h.update(self.evidence.clone().finalize());
         for (series, path) in &self.paths {
             crate::markout::field(&mut h, &series.publisher.0);
             crate::markout::field(&mut h, &series.publisher.1);
@@ -1335,6 +1380,7 @@ impl Head {
             }
         }
         let mut laws = Vec::new();
+        let mut joint = Joint::default();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
         // Allocate one third of head risk to inferred fixing/program authorities (leaving one third
@@ -1355,10 +1401,15 @@ impl Head {
             }
             let mut auth_err = 0.0;
             let mut measured = true;
-            for authority in [read_fixing.basis.as_ref(), claim.basis.as_ref()]
-                .into_iter()
-                .flatten()
-            {
+            let (Some(fixing_basis), Some(payout_basis)) = (&read_fixing.basis, &claim.basis) else {
+                refuse("observation: no evidence for fixing or payout program");
+                continue;
+            };
+            for authority in [fixing_basis, payout_basis] {
+                if authority.validate().is_err() {
+                    measured = false;
+                    break;
+                }
                 let WallAuthority::Inferred {
                     reader_version,
                     kind,
@@ -1409,6 +1460,7 @@ impl Head {
                     continue;
                 }
             };
+            joint.add(Series::of_fixing(&read_fixing.fixing), calibrated, origins, listing_key.clone(), regions, auth_err);
             for (resolution, (lower, upper)) in bounds {
                 if !lower.is_positive() && upper == Q::one() {
                     continue;
@@ -1422,6 +1474,7 @@ impl Head {
                 }
             }
         }
+        joint.extend(&mut laws, refuse);
         Ok((CredalSet { laws }, refusals))
     }
 }
@@ -1430,11 +1483,11 @@ impl Head {
 /// `knots` in strictly increasing order (`k_0 < ... < k_{m-1}`), and `2m + 1` elementary cells:
 /// even index `2j` = open interval `(k_{j-1}, k_j)`, odd index `2j + 1` = point `{k_j}`.
 /// Each cell lists the set of `Resolution`s admitted across `claim.programs` (`None` = open/review).
-struct ClaimRegions {
-    knots: Vec<Q>,
+pub(super) struct ClaimRegions {
+    pub(super) knots: Vec<Q>,
     /// Per elementary cell (`2 * knots.len() + 1` entries): for each program, the resolution it
     /// produces on that cell (`None` if requirement failed / ambiguous / open).
-    cells: Vec<Vec<Option<Resolution>>>,
+    pub(super) cells: Vec<Vec<Option<Resolution>>>,
 }
 
 fn substitute_slots(
@@ -1533,7 +1586,7 @@ fn eval_program_at(
 }
 
 type BoundProgram = (Vec<(ValueExpr, ValueExpr)>, Vec<ValueExpr>);
-type ResolutionBound = (Resolution, (Q, Q));
+pub(super) type ResolutionBound = (Resolution, (Q, Q));
 
 fn evaluate_claim_regions(claim: &LoweredClaim) -> Result<Option<ClaimRegions>, Refusal> {
     let stated = port_name(Port::Stated);
@@ -1609,107 +1662,6 @@ fn evaluate_claim_regions(claim: &LoweredClaim) -> Result<Option<ClaimRegions>, 
     }))
 }
 
-/// Probability bounds for a contiguous index range `[start_idx, end_idx]` of elementary cells in
-/// `ClaimRegions` (`2 * j` = open interval `(k_{j-1}, k_j)`, `2 * j + 1` = point `{k_j}`).
-fn run_bounds(
-    knots: &[Q],
-    start_idx: usize,
-    end_idx: usize,
-    calibrated: &Calibrated,
-) -> Result<(f64, f64), Refusal> {
-    // classified(wire_fact): elementary partition alternates open intervals (even) and boundary knots (odd)
-    let stride = 2usize;
-    let (hi_lo, hi_hi) = if end_idx == stride * knots.len() {
-        (1.0, 1.0)
-    } else if end_idx.is_multiple_of(stride) {
-        // Ends on open interval (..., k_{end_idx / 2}): strict `< k`
-        let (a, b) = calibrated.below(&knots[end_idx / stride], true)?;
-        (q_f64(&a), q_f64(&b))
-    } else {
-        // Ends on point `{k_{end_idx / 2}}`: inclusive `<= k`
-        let (a, b) = calibrated.below(&knots[end_idx / stride], false)?;
-        (q_f64(&a), q_f64(&b))
-    };
-    let (lo_lo, lo_hi) = if start_idx == 0 {
-        (0.0, 0.0)
-    } else if start_idx % stride == 1 {
-        // Starts at point `{k_{start_idx / 2}}`: subtract strict `< k`
-        let (a, b) = calibrated.below(&knots[start_idx / stride], true)?;
-        (q_f64(&a), q_f64(&b))
-    } else {
-        // Starts at open interval `(k_{start_idx / 2 - 1}, ...)`: subtract inclusive `<= k`
-        let (a, b) = calibrated.below(&knots[start_idx / stride - 1], false)?;
-        (q_f64(&a), q_f64(&b))
-    };
-    Ok(((hi_lo - lo_hi).max(0.0), (hi_hi - lo_lo).min(1.0)))
-}
-
-fn region_resolution_bounds(
-    regions: &ClaimRegions,
-    calibrated: &Calibrated,
-    auth_err: f64,
-) -> Result<Vec<ResolutionBound>, Refusal> {
-    let mut distinct: Vec<Resolution> = Vec::new();
-    for cell in &regions.cells {
-        for r in cell.iter().flatten() {
-            if !distinct.contains(r) {
-                distinct.push(r.clone());
-            }
-        }
-    }
-    let mut out = Vec::with_capacity(distinct.len());
-    for res in distinct {
-        let all_match: Vec<bool> = regions
-            .cells
-            .iter()
-            .map(|c| !c.is_empty() && c.iter().all(|o| o.as_ref() == Some(&res)))
-            .collect();
-        let any_match: Vec<bool> = regions
-            .cells
-            .iter()
-            .map(|c| c.iter().any(|o| o.is_none() || o.as_ref() == Some(&res)))
-            .collect();
-        let mut lower_sum = 0.0;
-        let mut i = 0;
-        while i < all_match.len() {
-            if !all_match[i] {
-                i += 1;
-                continue;
-            }
-            let mut j = i;
-            while j + 1 < all_match.len() && all_match[j + 1] {
-                j += 1;
-            }
-            let (lo, _) = run_bounds(&regions.knots, i, j, calibrated)?;
-            lower_sum += lo;
-            i = j + 1;
-        }
-        let mut upper_sum = 0.0;
-        let mut i = 0;
-        while i < any_match.len() {
-            if !any_match[i] {
-                i += 1;
-                continue;
-            }
-            let mut j = i;
-            while j + 1 < any_match.len() && any_match[j + 1] {
-                j += 1;
-            }
-            let (_, hi) = run_bounds(&regions.knots, i, j, calibrated)?;
-            upper_sum += hi;
-            i = j + 1;
-        }
-        out.push((
-            res,
-            (
-                down((lower_sum - auth_err).max(0.0)),
-                up((upper_sum + auth_err).min(1.0)),
-            ),
-        ));
-    }
-    Ok(out)
-}
-
 /// Whether a venue's statement of a mean, rounded to the nearest at `places`, is the exact mean
 /// so rounded: at a tie, either neighbour.
 fn agrees(mean: &Q, stated: &Q, places: u32) -> bool {
@@ -1762,7 +1714,10 @@ impl Calibrated {
             match mean.compare(&c) {
                 exact::num::Cmp::Less => (1.0, 1.0),
                 exact::num::Cmp::Greater => (0.0, 0.0),
-                // On the rounding boundary itself: a tie, which the text's nearest leaves open.
+                exact::num::Cmp::Equal if self.law.program.places.is_none() => {
+                    if strict { (0.0, 0.0) } else { (1.0, 1.0) }
+                }
+                // Only a rounding boundary leaves either neighbour admissible.
                 exact::num::Cmp::Equal => (0.0, 1.0),
             }
         } else {
