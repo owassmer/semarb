@@ -47,16 +47,17 @@ use view::{
 };
 
 /// One digest over the concatenated fields.
-pub(crate) struct Sha256(Vec<u8>);
+#[derive(Clone, Default)]
+pub(crate) struct Sha256(sha2::Sha256);
 impl Sha256 {
     pub(crate) fn new() -> Self {
-        Self(Vec::new())
+        Self::default()
     }
     pub(crate) fn update(&mut self, bytes: impl AsRef<[u8]>) {
-        self.0.extend_from_slice(bytes.as_ref())
+        sha2::Digest::update(&mut self.0, bytes)
     }
     pub(crate) fn finalize(self) -> [u8; 32] {
-        tape::blob::sha256_bytes(&self.0)
+        sha2::Digest::finalize(self.0).into()
     }
 }
 

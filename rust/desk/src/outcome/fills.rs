@@ -122,7 +122,7 @@ pub struct Fills {
     /// (at most one trial per distinct market and kind so correlated same-market orders never
     /// inflate settlement counts).
     pending_settlement: BTreeMap<Key, BTreeMap<Kind, bool>>,
-    pub kinds: BTreeMap<Kind, Count>,
+    pub kinds: std::sync::Arc<BTreeMap<Kind, Count>>,
     /// Orders issued on a route with no measured delay: never counted.
     pub unmeasured: u64,
 }
@@ -218,8 +218,7 @@ impl Fills {
                 }
                 let whole = *filled == open.quantity;
                 let first = u64::try_from(self.kinds.len()).expect("number of measured actions");
-                let count = self
-                    .kinds
+                let count = std::sync::Arc::make_mut(&mut self.kinds)
                     .entry(open.kind.clone())
                     .or_insert_with(|| Count {
                         first,
@@ -265,7 +264,7 @@ impl Fills {
             };
             let long_paid = fix.value.is_positive();
             for (kind, filled_whole) in trials {
-                let Some(count) = self.kinds.get_mut(&kind) else {
+                let Some(count) = std::sync::Arc::make_mut(&mut self.kinds).get_mut(&kind) else {
                     continue;
                 };
                 if long_paid {
@@ -300,7 +299,7 @@ impl Fills {
         h.update(b"semarb:fill-counts:v6");
         h.update(self.flow.digest());
         h.update(self.unmeasured.to_le_bytes());
-        for (kind, count) in &self.kinds {
+        for (kind, count) in self.kinds.iter() {
             crate::markout::field(&mut h, format!("{kind:?}").as_bytes());
             h.update(count.first.to_le_bytes());
             h.update(count.labels.to_le_bytes());
