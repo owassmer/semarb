@@ -35,7 +35,9 @@ fn raw_document_frames_restore_exact_governing_bytes() {
         replay
             .retained_source(&version)
             .expect("retained source")
-            .bytes(),
+            .bytes(None)
+            .expect("bytes the state holds")
+            .as_ref(),
         bytes
     );
     let digest_events = codec::declared_frame("issuer", url, "", 0, version.digest.bytes())
@@ -98,7 +100,7 @@ fn governing_fetch_and_raw_source_frames_share_one_verified_revision() {
     };
     assert!(view.has_retained_source(&version));
     assert_eq!(
-        view.retained_source(&version).expect("retained").bytes(),
+        view.retained_source(&version).expect("retained").bytes(None).expect("bytes the state holds").as_ref(),
         b"abc"
     );
     assert!(matches!(

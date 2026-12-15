@@ -12,25 +12,59 @@ use sha2::{Digest as _, Sha256};
 /// The private fields prevent a digest-only observation from being used as retained evidence.
 /// This binds bytes to a version; applicability and the interpretation of those bytes remain
 /// properties of the governing term and its occurrence-bound compilation.
+///
+/// The bytes are held in the state, or, for a body the tape's blob store holds, by the digest
+/// they were checked against when the state took them ([`Self::stored_from`]): the blob store
+/// keeps them, and a reader reads them there ([`Self::bytes`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct RetainedSourceDocument {
     version: SourceVersion,
-    bytes: Vec<u8>,
+    held: Held,
 }
+
+/// Where a retained document's checked bytes are.
+#[derive(Clone, PartialEq, Eq)]
+enum Held {
+    /// In the state: a body made from a frame's own bytes.
+    Bytes(Vec<u8>),
+    /// In the tape's blob store under the version's digest, `len` bytes long, checked against
+    /// both when the state took them.
+    Stored { len: u64 },
+}
+
+/// A blob read: the bytes a tape's blob store holds under a SHA-256 (its 32 bytes), as a reader
+/// of a stored body is given it by whoever holds the blob store.
+pub type BlobRead<'r> = &'r dyn Fn(&[u8; 32]) -> Result<Vec<u8>, String>;
 
 impl RetainedSourceDocument {
     pub fn from_bytes(source: Source, bytes: Vec<u8>) -> Self {
         let digest = sha256_digest(&bytes);
         Self {
             version: SourceVersion { source, digest },
-            bytes,
+            held: Held::Bytes(bytes),
         }
     }
 
+    /// The document of `bytes`, a body the tape's blob store holds: its digest is computed from
+    /// the bytes, as [`Self::from_bytes`] computes it, and only their length is kept.
+    pub fn stored_from(source: Source, bytes: &[u8]) -> Self {
+        let digest = sha256_digest(bytes);
+        let len = u64::try_from(bytes.len()).expect("retained body length fits u64");
+        Self {
+            version: SourceVersion { source, digest },
+            held: Held::Stored { len },
+        }
+    }
+
+    /// Whether the bytes are held in the blob store rather than in the state.
+    pub fn is_stored(&self) -> bool {
+        matches!(self.held, Held::Stored { .. })
+    }
+
     /// Represent this retained version through the canonical issuer revision event (strictly for
-    /// public governing documents).
+    /// public governing documents): with its bytes, or as the header of a stored body.
     pub fn into_event(self) -> crate::event::Event {
-        let body_len = u64::try_from(self.bytes.len()).expect("retained body length fits u64");
+        let (body, body_len, body_stored) = self.held.into_body();
         crate::event::Event::SourceServed {
             source: self.version.source,
             digest: self.version.digest,
@@ -39,9 +73,9 @@ impl RetainedSourceDocument {
             effective_at: None,
             supersedes: None,
             content_type: None,
-            body: Some(self.bytes),
+            body,
             body_len: Some(body_len),
-            body_stored: false,
+            body_stored,
         }
     }
 
@@ -53,13 +87,13 @@ impl RetainedSourceDocument {
         origin: impl Into<String>,
         account: impl Into<String>,
     ) -> crate::event::Event {
-        let body_len = u64::try_from(self.bytes.len()).expect("retained body length fits u64");
+        let (body, body_len, _) = self.held.into_body();
         crate::event::Event::AccountSourceServed {
             origin: origin.into(),
             account: account.into(),
             source: self.version.source,
             digest: self.version.digest,
-            body: Some(self.bytes),
+            body,
             body_len: Some(body_len),
         }
     }
@@ -68,9 +102,60 @@ impl RetainedSourceDocument {
         &self.version
     }
 
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+    /// The document's bytes: those the state holds, or those `load` reads from the tape's blob
+    /// store under the digest, which must hash to it and be the length checked when the state
+    /// took them. A stored body with no blob read given, or one whose read fails either test, is
+    /// refused by name, never read as empty.
+    pub fn bytes(&self, load: Option<BlobRead<'_>>) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        let len = match &self.held {
+            Held::Bytes(bytes) => return Ok(std::borrow::Cow::Borrowed(bytes.as_slice())),
+            Held::Stored { len } => *len,
+        };
+        let address = <[u8; 32]>::try_from(self.version.digest.bytes())
+            .map_err(|_| format!("stored body of {}: its digest is not 32 bytes", named(&self.version.source)))?;
+        let Some(load) = load else {
+            return Err(format!(
+                "stored body of {} at {}: no blob read was given to read it",
+                named(&self.version.source),
+                hex(&address)
+            ));
+        };
+        let bytes = load(&address).map_err(|why| format!("stored body at {}: {why}", hex(&address)))?;
+        if !matches!(u64::try_from(bytes.len()), Ok(read) if read == len) {
+            return Err(format!("stored body at {}: {} bytes where {len} are recorded", hex(&address), bytes.len()));
+        }
+        if sha256_digest(&bytes) != self.version.digest {
+            return Err(format!("stored body at {}: its bytes are not its digest's", hex(&address)));
+        }
+        Ok(std::borrow::Cow::Owned(bytes))
     }
+}
+
+impl Held {
+    /// The body an event states for these bytes: the bytes, their length, and whether the blob
+    /// store holds them.
+    fn into_body(self) -> (Option<Vec<u8>>, u64, bool) {
+        match self {
+            Held::Bytes(bytes) => {
+                let len = u64::try_from(bytes.len()).expect("retained body length fits u64");
+                (Some(bytes), len, false)
+            }
+            Held::Stored { len } => (None, len, true),
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A source as a refusal names it: its registry and code.
+fn named(source: &Source) -> String {
+    format!(
+        "{} {}",
+        String::from_utf8_lossy(source.id().registry()),
+        String::from_utf8_lossy(source.id().code())
+    )
 }
 
 /// Content identity shared by source decoding and retained revision construction.
@@ -1487,4 +1572,8 @@ fn schedule_price<'a>(schedule: &exact::fees::FeeSchedule, inputs: &'a OrderFeeI
 // ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
 // made of. Each statement is checked against its type: a field or variant added and not
 // stated here stops the build at the statement that lacks it.
-crate::encoding::record!(RetainedSourceDocument { version, bytes });
+crate::encoding::record!(RetainedSourceDocument { version, held });
+crate::encoding::choice!(Held {
+    0 => Bytes(f0),
+    1 => Stored { len },
+});

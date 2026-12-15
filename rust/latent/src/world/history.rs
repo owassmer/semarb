@@ -247,6 +247,15 @@ impl History {
             ..Self::default()
         })
     }
+    /// The blob read this history reads stored bodies through, as a retained document's reader
+    /// takes it.
+    fn blob_read(&self) -> Option<view::BlobRead<'_>> {
+        match &self.loader {
+            Some(load) => Some(load.as_ref()),
+            None => None,
+        }
+    }
+
     pub fn with_blobs(
         learned: Learned,
         load: impl Fn(&[u8; 32]) -> Result<Vec<u8>, String> + Send + 'static,
@@ -405,7 +414,7 @@ impl History {
                     return Ok(Vec::new());
                 };
                 let bytes: Arc<[u8]> = if let Some(body) = &record.body {
-                    Arc::from(body.bytes())
+                    Arc::from(body.bytes(self.blob_read())?.as_ref())
                 } else if record.body_stored {
                     let load = self.loader.as_ref().ok_or("stored source requires blob reader")?;
                     let digest = record
@@ -885,7 +894,7 @@ impl History {
                         .filter(|r| r.observed_cut <= cut)
                     {
                         let bytes: Option<Arc<[u8]>> = if let Some(body) = &r.body {
-                            Some(Arc::from(body.bytes()))
+                            Some(Arc::from(body.bytes(self.blob_read())?.as_ref()))
                         } else if r.body_stored {
                             let load = self
                                 .loader

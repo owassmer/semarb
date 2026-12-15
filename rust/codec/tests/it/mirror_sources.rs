@@ -113,7 +113,9 @@ fn archived_pdf_is_loaded_and_bound_to_the_native_mirror_law() {
     assert_eq!(
         view.retained_source(&version)
             .expect("original PDF retained")
-            .bytes(),
+            .bytes(None)
+            .expect("bytes the state holds")
+            .as_ref(),
         DOCUMENT
     );
 }

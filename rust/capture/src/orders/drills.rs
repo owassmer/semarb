@@ -3772,7 +3772,8 @@ mod plane1_custody_drills {
         let p3_view = build_plane3_kalshi_view("KXPIN1", "EVPIN1", "SERPIN1");
         let valid_kxka_pin: PinListing = p3_view
             .view
-            .extract_pin_listing("kalshi", &kxka, [0xABu8; 32])
+            .extract_pin_listing("kalshi", &kxka, [0xABu8; 32], None)
+            .expect("the KXKA pin's documents are read")
             .expect("extract KXKA pin");
         let tampered_market = Agreement::of(Scoped::of(b"kalshi market", b"KXTAMPERED"));
         let mut tampered_pin = valid_kxka_pin.clone();
@@ -4263,7 +4264,8 @@ mod plane1_custody_drills {
         let p3 = build_plane3_kalshi_view("KXADOPT", "EVADOPT", "SERADOPT");
         let adopt_pin = p3
             .view
-            .extract_pin_listing("kalshi", &kxadopt, [0xCDu8; 32])
+            .extract_pin_listing("kalshi", &kxadopt, [0xCDu8; 32], None)
+            .expect("the adopt pin's documents are read")
             .expect("extract adopt pin");
         let catalog_path = dir.join("catalog");
         let kxadopt_srv = kxadopt.clone();

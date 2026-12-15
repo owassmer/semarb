@@ -66,8 +66,9 @@ fn main() -> Result<(), String> {
             .blob_store(),
         None => reader.blob_store(),
     };
+    let bodies = desk::tape_bodies(blobs.clone());
     let mut desk = Intake::with_blob_store(blobs);
-    let mut one = SystemOne::new("system-one census")?;
+    let mut one = SystemOne::new("system-one census")?.with_bodies(std::sync::Arc::clone(&bodies));
     // A recording whose recorder kept no copy of the documents its settlement terms cite compiles
     // them from the pinned archive possessed before it, as zstar-state's --prior takes it:
     // SEMARB_PRIOR names the archive, SEMARB_PRIOR_SHA256 its pin's digest and
@@ -261,7 +262,8 @@ fn main() -> Result<(), String> {
     let mut compiler = match &prior {
         Some(p) => reading::outcome::Compiler::historical(std::sync::Arc::clone(p)),
         None => reading::outcome::Compiler::default(),
-    };
+    }
+    .with_bodies(Some(bodies));
     let mut declared = BTreeMap::<String, usize>::new();
     let mut declared_violations: Vec<Value> = Vec::new();
     for fix in view.payout_fixes().values() {

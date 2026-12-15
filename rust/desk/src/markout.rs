@@ -971,7 +971,13 @@ impl Fold {
     /// read from a pinned archive of what the desk held then. An offline
     /// replay of an old tape sets it; a live fold has every term on its tape.
     pub fn use_prior(&mut self, prior: Arc<reading::archive::Prior>) {
-        self.compiler = Compiler::historical(prior);
+        self.compiler = Compiler::historical(prior).with_bodies(self.compiler.bodies());
+    }
+    /// The settlement terms' documents the view retains by digest are read through `bodies`,
+    /// the blob read of the tape the view is folded from.
+    pub fn with_bodies(mut self, bodies: reading::corpus::Bodies) -> Self {
+        self.compiler = std::mem::take(&mut self.compiler).with_bodies(Some(bodies));
+        self
     }
     /// The journal writes an order's intent before sending it. The action is
     /// issued here, against the book standing at that cut, so nothing of the

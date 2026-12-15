@@ -368,7 +368,8 @@ fn current(
     if doc.version() != &revision.version {
         return Err("misbound contract list".into());
     }
-    let page: Value = serde_json::from_slice(doc.bytes()).map_err(|e| e.to_string())?;
+    // IBKR's contract list is made from the frame's own bytes, so the view holds it whole.
+    let page: Value = serde_json::from_slice(&doc.bytes(None)?).map_err(|e| e.to_string())?;
     Ok((revision, constituents(&page)?))
 }
 

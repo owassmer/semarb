@@ -133,7 +133,13 @@ fn main() -> Result<(), String> {
     if tapes.is_empty() {
         return Err("usage: track2_crypto_backtest [--max-records N] TAPE1 [TAPE2 ...]".into());
     }
-    let mut one = SystemOne::new("track2")?;
+    // One System One folds every tape, so it reads a retained body from whichever tape's blob
+    // store holds it.
+    let mut stores = Vec::with_capacity(tapes.len());
+    for tape in &tapes {
+        stores.push(TapeReader::open(std::path::Path::new(tape)).map_err(|e| e.to_string())?.blob_store());
+    }
+    let mut one = SystemOne::new("track2")?.with_bodies(desk::tapes_bodies(stores));
     one.track_changes();
     let mut head = Head::new(&source_risk(1));
     let mut first_wall: Option<u64> = None;

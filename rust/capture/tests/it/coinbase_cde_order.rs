@@ -483,7 +483,8 @@ fn coinbase_cde_custody_mode_matches_full_fold_bounds_while_dropping_other_produ
     // produces byte-identical `wire_request` and exact `admit` bounds as the full catalog fold!
     let cde_pin = full
         .view()
-        .extract_pin_listing("coinbase", &cde_listing, [0x11u8; 32])
+        .extract_pin_listing("coinbase", &cde_listing, [0x11u8; 32], None)
+        .expect("the CDE pin's documents are read")
         .expect("extract CDE PinListing");
     let mut pin_custody = Fold::declared_custody().expect("declared_custody");
     pin_custody

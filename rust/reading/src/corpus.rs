@@ -36,6 +36,19 @@ impl PartialOrd for Name {
     }
 }
 
+/// The blob read of a tape: the bytes the tape's blob store holds under a SHA-256, the body of a
+/// document the view keeps by its digest ([`view::RetainedSourceDocument::is_stored`]). Given to
+/// whoever reads documents from a view folded from that tape ([`Document::from_retained`]).
+pub type Bodies = Arc<dyn Fn(&[u8; 32]) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// The blob read `bodies` holds, as a reader of a retained document takes it.
+pub(crate) fn blob_read(bodies: &Option<Bodies>) -> Option<view::BlobRead<'_>> {
+    match bodies {
+        Some(read) => Some(read.as_ref()),
+        None => None,
+    }
+}
+
 /// The archived bytes of a version that a source gave.
 #[derive(Clone)]
 pub struct Document {
@@ -63,16 +76,24 @@ impl Document {
         })
     }
 
-    /// Construct a [`Document`] directly from a [`view::RetainedSourceDocument`] whose
-    /// private constructor already bound `version.digest == sha256(bytes)` at intake.
-    /// Avoids re-hashing tens of megabytes of immutable governing documents on every
-    /// `Corpus::from_view` call while preserving exact cryptographic digest binding.
-    pub fn from_retained(retained: &view::RetainedSourceDocument) -> Self {
-        Document {
+    /// The [`Document`] of a document the view retains ([`view::RetainedSourceDocument`]), whose
+    /// bytes were checked against `version.digest` when the view took them: those it holds,
+    /// without hashing them again, or a body it keeps by digest, read through `load` from the
+    /// tape's blob store and checked there against the digest and the length. A stored body
+    /// with no blob read given, or one whose read fails either check, is refused by name.
+    pub fn from_retained(
+        retained: &view::RetainedSourceDocument,
+        load: Option<view::BlobRead<'_>>,
+    ) -> Result<Self, String> {
+        let bytes: Arc<[u8]> = match retained.bytes(load)? {
+            std::borrow::Cow::Borrowed(bytes) => Arc::from(bytes),
+            std::borrow::Cow::Owned(bytes) => Arc::from(bytes),
+        };
+        Ok(Document {
             version: retained.version().clone(),
-            bytes: Arc::from(retained.bytes()),
+            bytes,
             sections: Arc::default(),
-        }
+        })
     }
 
     pub fn version(&self) -> &SourceVersion {
@@ -438,53 +459,27 @@ fn reference_order(left: &Reference, right: &Reference) -> Ordering {
 }
 
 impl Corpus {
-    /// Build a [`Corpus`] populated with every inline governing artifact body currently active in
-    /// `view.source_lineages()`.
-    pub fn from_view(view: &View) -> Self {
-        let mut corpus = Self::default();
-        for lineage in view.source_lineages().values() {
-            let Some(active) = lineage.revisions.get(lineage.active_index) else {
-                continue;
-            };
-            let Some(retained) = active
-                .body
-                .as_ref()
-                .filter(|doc| doc.version() == &active.version)
-            else {
-                continue;
-            };
-            let _ = corpus.receive(Document::from_retained(retained));
-        }
-        corpus
-    }
-
     /// Build a [`Corpus`] from `view.source_lineages()`, loading content-addressed blobs lazily
     /// through `load_blob` whenever a revision is stored out-of-band (`body_stored == true`).
     ///
     /// Fails closed if any blob marked `body_stored` fails to load or fails cryptographic SHA-256
     /// verification against `active.version.digest` inside [`Document::of`].
-    pub fn from_view_with_loader<F, E>(view: &View, mut load_blob: F) -> Result<Self, String>
+    pub fn from_view_with_loader<F, E>(view: &View, load_blob: F) -> Result<Self, String>
     where
-        F: FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
+        F: Fn(&[u8; 32]) -> Result<Vec<u8>, E>,
         E: fmt::Display,
     {
+        let read = |address: &[u8; 32]| load_blob(address).map_err(|err| format!("blob load failed: {err}"));
         let mut corpus = Self::default();
         for lineage in view.source_lineages().values() {
             let Some(active) = lineage.revisions.get(lineage.active_index) else {
                 continue;
             };
-            let doc = if let Some(ref inline) = active.body {
-                if active.body_len.is_some_and(|length| {
-                    !matches!(u64::try_from(inline.bytes().len()), Ok(actual) if actual == length)
-                }) {
-                    return Err(
-                        "document byte length differs from its recorded source header".to_owned(),
-                    );
-                }
-                if inline.version() != &active.version {
+            let doc = if let Some(ref retained) = active.body {
+                if retained.version() != &active.version {
                     return Err("retained document version differs from active revision".to_owned());
                 }
-                Document::from_retained(inline)
+                Document::from_retained(retained, Some(&read))?
             } else if active.body_stored {
                 let raw = active.version.digest.bytes();
                 if raw.len() != 32 {

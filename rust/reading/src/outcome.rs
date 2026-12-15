@@ -49,6 +49,8 @@ struct Cached {
 pub struct Compiler {
     checked: BTreeMap<(String, String), Cached>,
     prior: Option<Arc<Prior>>,
+    /// The tape's blob read, for the bodies the view retains by digest.
+    bodies: Option<crate::corpus::Bodies>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -137,7 +139,20 @@ impl Compiler {
         Self {
             prior: Some(prior),
             checked: BTreeMap::new(),
+            bodies: None,
         }
+    }
+
+    /// This compiler, reading the bodies the view retains by digest through `bodies`, the blob
+    /// read of the tape the view was folded from.
+    pub fn with_bodies(mut self, bodies: Option<crate::corpus::Bodies>) -> Self {
+        self.bodies = bodies;
+        self
+    }
+
+    /// The blob read this compiler reads retained bodies through, if it was given one.
+    pub fn bodies(&self) -> Option<crate::corpus::Bodies> {
+        self.bodies.clone()
     }
 
     fn witnesses(&mut self, view: &View, term: &VenueTermRecord) -> Result<Arc<[Witness]>, String> {
@@ -176,12 +191,9 @@ impl Compiler {
         let mut proofs = Vec::with_capacity(editions.len());
         for (c, (recorded, provenance)) in term.provenance.iter().zip(editions) {
             let doc = if let Some(r) = recorded {
-                let bytes = r
-                    .body
-                    .as_ref()
-                    .ok_or("missing retained publication")?
-                    .bytes();
-                Document::of(r.version.clone(), Arc::from(bytes)).map_err(|e| e.to_string())?
+                let retained = r.body.as_ref().ok_or("missing retained publication")?;
+                let load = crate::corpus::blob_read(&self.bodies);
+                Document::from_retained(retained, load)?
             } else {
                 self.prior
                     .as_ref()

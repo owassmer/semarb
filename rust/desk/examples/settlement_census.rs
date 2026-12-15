@@ -22,7 +22,8 @@ fn main() -> Result<(), String> {
     let listings = view.resolved_listings().len();
     let prefix = json!({"cut":view.cut_u64(),"ledger_records":count.records,"listings":listings,"decode_errors":count.decode_errors,"fixes":view.payout_fixes().len()});
     eprintln!("{prefix}");
-    let mut compiler = Compiler::default();
+    let blobs = tape::store::TapeReader::open(Path::new(&path)).map_err(|e| e.to_string())?.blob_store();
+    let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(blobs)));
     let mut populations = BTreeMap::<String, Counts>::new();
     let mut refusals = BTreeMap::<String, Counts>::new();
     let mut checks = BTreeMap::<String, Counts>::new();

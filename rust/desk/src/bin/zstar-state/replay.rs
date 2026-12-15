@@ -1323,6 +1323,8 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .blob_store();
     let mut replica = Replica::new(Some(blobs.clone()));
+    // The governing bodies the view retains by digest are read from this tape's blob store.
+    let bodies = desk::tape_bodies(blobs.clone());
     // Venue terms are themselves recorded publications. Never inject the
     // checkout's current source bundle into the past (it also advances cut 0).
     let writer = options
@@ -1335,7 +1337,8 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         Fold::on_request(options.horizons.clone(), Routes::default())?
     } else {
         Fold::new(options.horizons.clone(), Routes::default())?
-    };
+    }
+    .with_bodies(Arc::clone(&bodies));
     // The tape's name seeds every draw, so a run draws again what it drew.
     let sampler = match options.sample {
         Some(sample) => {
@@ -1361,7 +1364,8 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     let compiler = match &prior {
         Some(p) => Compiler::historical(Arc::clone(p)),
         None => Compiler::default(),
-    };
+    }
+    .with_bodies(Some(Arc::clone(&bodies)));
     // System One compiles each listing's terms with the same pinned archive: a recording that
     // kept no copy of the documents they cite otherwise states no certified factor.
     let one_prior = prior.clone();
@@ -1375,7 +1379,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     }
     let one = if options.system_one {
         // Its factors become joint labels as they change, from the first transition on.
-        let mut one = SystemOne::new("system one fold")?;
+        let mut one = SystemOne::new("system one fold")?.with_bodies(Arc::clone(&bodies));
         if let Some(p) = &one_prior {
             one = one.with_prior(Arc::clone(p));
         }

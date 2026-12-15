@@ -1074,8 +1074,10 @@ pub struct SourceRevision {
 }
 
 impl SourceRevision {
-    /// Source admission uses only bytes whose digest and recorded length were checked. The
-    /// blob-storage flag records physical availability; it does not replace retained evidence.
+    /// Source admission uses only bytes whose digest and recorded length were checked when the
+    /// state took them: kept whole, or, for a body the tape's blob store holds, kept by that
+    /// digest. The blob-storage flag records physical availability; it does not replace retained
+    /// evidence.
     pub fn has_body(&self) -> bool {
         self.body.is_some()
     }
@@ -1177,8 +1179,11 @@ impl SourceLineage {
             if existing.content_type.is_none() {
                 existing.content_type = incoming.content_type;
             }
-            if existing.body.is_none() {
-                existing.body = incoming.body;
+            // A checked body the blob store holds replaces the same bytes kept whole.
+            if let Some(document) = incoming.body {
+                if existing.body.is_none() || document.is_stored() {
+                    existing.body = Some(document);
+                }
             }
             if existing.body_len.is_none() {
                 existing.body_len = incoming.body_len;
@@ -1735,14 +1740,23 @@ impl View {
     /// Extract a complete, self-contained [`crate::custody::PinListing`] for `(origin, listing)`
     /// from this view (used by Plane 3's catalog service and custody tests so zero translation
     /// glue exists between Plane 3 and Plane 1). Returns `None` if `listing` is not declared.
+    ///
+    /// Each cited document goes into the pin whole: a body the view keeps by its digest is read
+    /// through `read`, the blob read of the tape the view was folded from
+    /// ([`crate::source::RetainedSourceDocument::bytes`]). A cited body that cannot be read so,
+    /// with no read given, a failed read, or bytes that are not its digest's or its length, is
+    /// refused by name, so a pin never goes out short of a document it cites.
     pub fn extract_pin_listing(
         &self,
         origin: &str,
         listing: &Agreement,
         catalog_chain: [u8; 32],
-    ) -> Option<crate::custody::PinListing> {
+        read: Option<crate::source::BlobRead<'_>>,
+    ) -> Result<Option<crate::custody::PinListing>, String> {
         let root_key = scoped_key(listing.id());
-        let raw = self.listings.get(&root_key)?;
+        let Some(raw) = self.listings.get(&root_key) else {
+            return Ok(None);
+        };
         let constituting_source = Source::of(self.names.scoped(raw.constituting_source));
         let params: Vec<Param> = raw.params.iter().map(|p| self.names.param(p)).collect();
         let legs: Vec<Leg> = raw.legs.iter().map(|l| self.names.leg(l)).collect();
@@ -1825,7 +1839,7 @@ impl View {
                 version_tag: rev.version_tag.clone(),
                 published_at: rev.published_at.clone(),
                 effective_at: rev.effective_at.clone(),
-                body: doc.bytes().to_vec(),
+                body: doc.bytes(read)?.into_owned(),
             });
         }
 
@@ -1836,7 +1850,7 @@ impl View {
         let payout_fix = self.payout_fixes.get(&root_key).cloned();
         let settlement_finalized = payout_fix.as_ref().is_some_and(|f| !f.preliminary);
 
-        Some(crate::custody::PinListing {
+        Ok(Some(crate::custody::PinListing {
             origin: origin.to_owned(),
             listing: listing.clone(),
             constituting_source,
@@ -1849,7 +1863,7 @@ impl View {
             settlement_finalized,
             catalog_cut: self.cut_u64(),
             catalog_chain,
-        })
+        }))
     }
 
     /// Check whether applying `pin` to this view conflicts with any already-held declaration,
@@ -2912,16 +2926,22 @@ impl View {
                     record: rec_mag,
                     supersedes: supersedes.clone(),
                     content_type: content_type.clone(),
+                    // Bytes are evidence once checked here against the digest and the declared
+                    // length. A body the tape's blob store holds (`body_stored`) is then kept by
+                    // that digest alone, its bytes left in the blob store for a reader to read
+                    // there ([`crate::source::RetainedSourceDocument::bytes`]); a body made from a
+                    // frame's own bytes is kept whole.
                     body: body.as_ref().and_then(|bytes| {
                         if body_len.is_some_and(|length| {
                             !matches!(u64::try_from(bytes.len()), Ok(actual) if actual == length)
                         }) {
                             return None;
                         }
-                        let document = crate::source::RetainedSourceDocument::from_bytes(
-                            source.clone(),
-                            bytes.clone(),
-                        );
+                        let document = if *body_stored {
+                            crate::source::RetainedSourceDocument::stored_from(source.clone(), bytes)
+                        } else {
+                            crate::source::RetainedSourceDocument::from_bytes(source.clone(), bytes.clone())
+                        };
                         (document.version().digest == *digest).then_some(document)
                     }),
                     body_len: *body_len,
@@ -7552,7 +7572,10 @@ mod tests {
             let revision = revision.active().expect("recorded revision");
             assert!(revision.body_stored, "physical storage remains diagnostic");
             if let Some(document) = &revision.body {
-                assert_eq!(document.bytes(), bytes.as_slice());
+                // Checked here, and kept by its digest: the bytes come back through the blob read.
+                assert!(document.is_stored(), "a checked body the blob store holds is kept by its digest");
+                let from_store = |_: &[u8; 32]| -> Result<Vec<u8>, String> { Ok(bytes.to_vec()) };
+                assert_eq!(document.bytes(Some(&from_store)).expect("read through the blob store").as_ref(), bytes.as_slice());
                 assert!(document.version().digest == digest);
             }
         }

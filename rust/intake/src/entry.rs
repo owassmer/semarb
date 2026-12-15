@@ -97,12 +97,14 @@ pub(crate) fn accept(
             .clone()
             .ok_or("missing order request digest")?,
     };
+    // An order request is account evidence made from the frame's own bytes: the view holds it whole.
     let bytes = folded.view
         .retained_account_evidence(&version)
         .ok_or("missing order request bytes")?
-        .bytes();
+        .bytes(None)
+        .map_err(|_| "the order request's bytes are not held in the state")?;
     let sent: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| "invalid order request")?;
+        serde_json::from_slice(&bytes).map_err(|_| "invalid order request")?;
     let method = sent["method"].as_str().ok_or("missing order method")?;
     let target = sent["target"].as_str().ok_or("missing order endpoint")?;
     let at = view::terms::utc_from_wall_ns(env.stamp.wall_ns);

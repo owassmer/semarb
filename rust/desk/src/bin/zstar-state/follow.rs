@@ -684,10 +684,17 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
     let learned = trainer.learned()?;
     let dfs = trainer.tail_df_base()?;
     let processor = Processor::load(&options.reader).map_err(|e| e.to_string())?;
+    // The governing bodies the view retains by digest are read from the followed tape's blob store.
+    let bodies = desk::tape_bodies(
+        TapeReader::open(&options.tape)
+            .map_err(|e| format!("open tape: {e}"))?
+            .blob_store(),
+    );
     let compiler = match &prior {
         Some(p) => Compiler::historical(Arc::clone(p)),
         None => Compiler::default(),
-    };
+    }
+    .with_bodies(Some(bodies));
     let tracker = BusTracker::attach(options.tape.clone(), &options.ring, learned.clone(), prior)?;
     let writer = BufWriter::new(create_file(&options.reads)?);
     let report = FollowReport {

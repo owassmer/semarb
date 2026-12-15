@@ -1176,6 +1176,8 @@ struct Tally {
     seed_digest: Option<[u8; 32]>,
     /// The next record to take.
     cut: u64,
+    /// The tape's blob read, for the governing bodies the view retains by digest.
+    bodies: reading::corpus::Bodies,
 }
 
 fn clone_reading(r: &LoweredReading) -> LoweredReading {
@@ -1227,22 +1229,29 @@ fn clone_lowered(r: &LoweredJointRelation) -> LoweredJointRelation {
 }
 
 impl Tally {
-    fn new() -> Result<Self, String> {
-        Self::with_s1_mode(false)
+    fn new(bodies: reading::corpus::Bodies) -> Result<Self, String> {
+        Self::with_s1_mode(false, bodies)
     }
 
-    fn new_live() -> Result<Self, String> {
-        Self::with_s1_mode(true)
+    fn new_live(bodies: reading::corpus::Bodies) -> Result<Self, String> {
+        Self::with_s1_mode(true, bodies)
     }
 
-    fn with_s1_mode(s1_deferred_mode: bool) -> Result<Self, String> {
+    /// System One as this tally folds it: reading the governing bodies the view retains by digest
+    /// through the tape's blob read.
+    fn system_one(bodies: &reading::corpus::Bodies) -> Result<SystemOne, String> {
+        Ok(SystemOne::new(SYSTEM_ONE)?.with_bodies(Arc::clone(bodies)))
+    }
+
+    fn with_s1_mode(s1_deferred_mode: bool, bodies: reading::corpus::Bodies) -> Result<Self, String> {
         Ok(Self {
-            one: SystemOne::new(SYSTEM_ONE)?,
+            one: Self::system_one(&bodies)?,
             kept: None,
             obs: ObservationHead::new(&source_risk(1)),
             // Only issue counterfactual orders on routes with a measured delay, at that arrival
             // horizon alone (zero wasted burst work before latency reports arrive).
             panel: Markout::new(vec![1], Routes::default())?
+                .with_bodies(Arc::clone(&bodies))
                 .fills_alone()
                 .one_at_a_time()
                 .at_arrival_only(),
@@ -1257,6 +1266,7 @@ impl Tally {
             s1_resume_log: Vec::new(),
             seed_digest: None,
             cut: 0,
+            bodies,
         })
     }
 
@@ -1311,7 +1321,7 @@ impl Tally {
 
     /// Resume synchronously (used by synchronous `replay` and tests).
     fn resume(&mut self, view: &View, to: u64) -> Result<(), String> {
-        let mut one = SystemOne::new(SYSTEM_ONE)?;
+        let mut one = Self::system_one(&self.bodies)?;
         one.read_view(view)?;
         self.one = one;
         self.kept = None;
@@ -1331,7 +1341,7 @@ impl Tally {
     /// Non-blocking gap resume for `live()`: queues `view`'s listings and determinations in ~10 ms
     /// so `drain_s1_budget` processes them in 50 ms slices without ever wrapping the ring.
     fn resume_deferred(&mut self, view: &View, to: u64) -> Result<(), String> {
-        self.one = SystemOne::new(SYSTEM_ONE)?;
+        self.one = Self::system_one(&self.bodies)?;
         self.kept = None;
         self.s1_queue.clear();
         self.s1_resume_queue = build_s1_resume_queue(view)?;
@@ -2067,7 +2077,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         .blob_store();
     let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
         .map_err(|e| format!("ring: {e}"))?;
-    let mut tally = Tally::new_live()?;
+    let mut tally = Tally::new_live(desk::tape_bodies(blobs.clone()))?;
     if state_path.exists() {
         match load_seed_evidence(&state_path).and_then(|seed| {
             let fills_n = seed.fills.len();
@@ -2121,7 +2131,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             })
             .map_err(|e| format!("the submitter's thread: {e}"))?;
     }
-    let mut compiler = Compiler::default();
+    let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(blobs.clone())));
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     let mut chain: Option<[u8; 32]> = None;
@@ -2260,10 +2270,10 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
     let mut fold = Intake::with_blob_store(reader.blob_store());
     let mut out = BufWriter::new(File::create(&report).map_err(|e| format!("{}: {e}", report.display()))?);
-    let mut compiler = Compiler::default();
+    let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(reader.blob_store())));
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut tally = Tally::new()?;
+    let mut tally = Tally::new(desk::tape_bodies(reader.blob_store()))?;
     if let Some(p) = &state_path {
         if p.exists() {
             let seed = load_seed_evidence(p)?;
@@ -2467,10 +2477,10 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut read: BTreeMap<u64, Evidence> = BTreeMap::new();
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
     let mut fold = Intake::with_blob_store(reader.blob_store());
-    let mut compiler = Compiler::default();
+    let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(reader.blob_store())));
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut tally = Tally::with_s1_mode(s1_deferred_mode)?;
+    let mut tally = Tally::with_s1_mode(s1_deferred_mode, desk::tape_bodies(reader.blob_store()))?;
     if let Some(Some(expected_seed)) = &cited_seed {
         let seed_file = state_path
             .as_ref()
@@ -2822,7 +2832,7 @@ mod tests {
             );
             chain = applied.chain;
         }
-        let mut tally = Tally::with_s1_mode(deferred_s1)?;
+        let mut tally = Tally::with_s1_mode(deferred_s1, desk::tape_bodies(blobs.clone()))?;
         if let Some(target) = gap_before {
             let replica = rebuild_for_tally(
                 dir,
@@ -2848,7 +2858,7 @@ mod tests {
                 tally.drain_s1_budget(f.view(), Duration::from_secs(5))?;
             }
         } else {
-            let mut f = Follower::attach(&ring, Replica::new(Some(blobs)))
+            let mut f = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
                 .map_err(|e| format!("attach straight: {e}"))?;
             assert_eq!(f.resumes_at(), 0, "straight test ring must not wrap");
             while let Followed::Step(applied) = f.poll().map_err(|s| format!("poll straight: {s:?}"))? {
@@ -2875,7 +2885,7 @@ mod tests {
         if tamper_digest {
             evidence.digest[0] ^= 0xff;
         }
-        let mut compiler = Compiler::default();
+        let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(blobs.clone())));
         let mut kinds = BTreeMap::new();
         let ledger = Ledger::default();
         let cut = follower.view().cut_u64();
@@ -3602,7 +3612,7 @@ mod tests {
         use desk::outcome::fills::{Count as FillCount, Kind as FillKind};
         use desk::outcome::reward::{Count as RewCount, Kind as RewKind};
 
-        let mut t1 = Tally::new_live().unwrap();
+        let mut t1 = Tally::new_live(desk::tape_bodies(tape::blob::BlobStore::new(std::env::temp_dir().join("decide-seed-test-blobs")))).unwrap();
         let fk = FillKind {
             origin: "polymarket-us".into(),
             buy: false,
@@ -3649,7 +3659,7 @@ mod tests {
         let loaded = load_seed_evidence(&path).expect("load seed");
         assert_eq!(loaded.digest, seed.digest);
 
-        let mut t2 = Tally::new_live().unwrap();
+        let mut t2 = Tally::new_live(desk::tape_bodies(tape::blob::BlobStore::new(std::env::temp_dir().join("decide-seed-test-blobs")))).unwrap();
         let d = apply_seed_evidence(&mut t2, &loaded).expect("apply seed");
         assert_eq!(hex(&d), seed.digest);
         assert_eq!(t2.fills.kinds.get(&fk).unwrap().labels, 80);

@@ -25,7 +25,7 @@ pub use event::{
 };
 pub use source::{
     ConservationObligation, ConservationRequirement, ConservationSubject, OccurrenceSource,
-    OrderFeeApplication, OrderFeeInputs, PostingInputs, RetainedSourceDocument,
+    BlobRead, OrderFeeApplication, OrderFeeInputs, PostingInputs, RetainedSourceDocument,
 };
 pub use market::{
     decimal_units, Cell, Decimal64, Figure, Folded, Ladder, Lane, Market, OriginState, PreparedBooks, SocketBook, StreamBook,

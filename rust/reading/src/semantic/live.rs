@@ -985,6 +985,8 @@ pub struct SystemOne {
     /// layer name and text.
     pages: BTreeMap<String, Vec<(String, String)>>,
     unreadable_governing: BTreeMap<String, usize>,
+    /// The tape's blob read, for the governing bodies the view retains by digest.
+    bodies: Option<crate::corpus::Bodies>,
     /// The listings that name each governing document.
     naming: BTreeMap<(String, String), BTreeSet<ClaimKey>>,
     /// The programs each listing was read as at tick zero, among its issuer's, before anything
@@ -1108,6 +1110,7 @@ impl SystemOne {
             pool_programs: BTreeMap::new(),
             pages: BTreeMap::new(),
             unreadable_governing: BTreeMap::new(),
+            bodies: None,
             naming: BTreeMap::new(),
             at_tick_zero: BTreeMap::new(),
             tick_zero: BTreeMap::new(),
@@ -1135,7 +1138,16 @@ impl SystemOne {
     /// Without it such a recording compiles no declared program and no combination's function,
     /// so it states no certified factor.
     pub fn with_prior(mut self, prior: Arc<Prior>) -> Self {
-        self.compiler = Compiler::historical(prior);
+        self.compiler = Compiler::historical(prior).with_bodies(self.bodies.clone());
+        self
+    }
+
+    /// A fold of a tape whose governing bodies the view retains by digest, their bytes in the
+    /// tape's blob store: `bodies` reads them there. Without it every such body is refused by
+    /// name, and its document reads as unreadable.
+    pub fn with_bodies(mut self, bodies: crate::corpus::Bodies) -> Self {
+        self.compiler = std::mem::take(&mut self.compiler).with_bodies(Some(Arc::clone(&bodies)));
+        self.bodies = Some(bodies);
         self
     }
 
@@ -1360,18 +1372,20 @@ impl SystemOne {
                 let Some(retained) = view.retained_governing_document(&version) else {
                     continue;
                 };
-                let document = Document::from_retained(retained);
-                let pages = match SourceText::read(&document) {
+                let load = crate::corpus::blob_read(&self.bodies);
+                let document = Document::from_retained(retained, load);
+                let read = match &document {
+                    Ok(document) => SourceText::read(document).map_err(|why| format!("{why}")),
+                    Err(why) => Err(why.clone()),
+                };
+                let pages = match read {
                     Ok(text) => (1..=text.page_count())
                         .filter_map(|n| text.page(n))
                         .filter(|page| !page.trim().is_empty())
                         .map(|page| (digest(page.as_bytes()), page.to_owned()))
                         .collect(),
                     Err(why) => {
-                        *self
-                            .unreadable_governing
-                            .entry(format!("{why}"))
-                            .or_default() += 1;
+                        *self.unreadable_governing.entry(why).or_default() += 1;
                         Vec::new()
                     }
                 };

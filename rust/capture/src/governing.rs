@@ -1935,13 +1935,16 @@ mod tests {
         assert!(active.body_stored);
         let mut active_sha = [0u8; 32];
         active_sha.copy_from_slice(active.version.digest.bytes());
+        // The view holds the stored body by its digest alone, and its bytes come back through
+        // the tape's blob store, checked against the digest and the recorded length.
+        let retained = active.body.as_ref().expect("the active revision is retained");
+        assert!(retained.is_stored(), "a body the blob store holds is kept by its digest");
+        let read_blob = |digest: &[u8; 32]| blobs.get_verified(digest).map_err(|err| err.to_string());
         assert_eq!(
-            active
-                .body
-                .as_ref()
-                .map(view::RetainedSourceDocument::bytes),
-            Some(b"Kalshi CPI Official Rulebook v2 Amended".as_slice())
+            retained.bytes(Some(&read_blob)).expect("read through the blob store").as_ref(),
+            b"Kalshi CPI Official Rulebook v2 Amended".as_slice()
         );
+        assert!(retained.bytes(None).is_err(), "a stored body read with no blob read is refused");
         assert_eq!(
             blobs.get_verified(&active_sha).expect("verified v2 blob"),
             b"Kalshi CPI Official Rulebook v2 Amended"

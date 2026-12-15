@@ -135,7 +135,11 @@ fn kalshi_market_event_series_and_coinbase_cde_pin_listing_cold_replay_matches_f
     let mut k_pins: Vec<PinListing> = Vec::new();
     let mut saw_parent_chain = false;
     for (origin, listing) in &missing_k {
-        if let Some(pin) = full_k.view().extract_pin_listing(origin, listing, [0x42u8; 32]) {
+        if let Some(pin) = full_k
+            .view()
+            .extract_pin_listing(origin, listing, [0x42u8; 32], None)
+            .expect("the pin's documents are read")
+        {
             assert_eq!(pin.validate(), Ok(()));
             if !pin.agreements.is_empty() {
                 saw_parent_chain = true;
@@ -313,7 +317,8 @@ fn kalshi_market_event_series_and_coinbase_cde_pin_listing_cold_replay_matches_f
         .agreement;
     let cde_pin = full_cb
         .view()
-        .extract_pin_listing("coinbase", &cde_listing, [0x99u8; 32])
+        .extract_pin_listing("coinbase", &cde_listing, [0x99u8; 32], None)
+        .expect("the CDE pin's documents are read")
         .expect("extract CDE PinListing");
     assert_eq!(cde_pin.validate(), Ok(()));
 
