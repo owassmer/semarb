@@ -4228,6 +4228,7 @@ mod plane1_custody_drills {
             payload: serde_json::to_vec(&grant).expect("grant bytes"),
         }, &[snap_env.seq]).expect("publish decision");
         let mut preparation = super::super::prepare::Context {
+            sources: super::super::exercise::Sources::new(cells_path.clone(), run_id),
             ledger: ledger.clone(),
             credentials: cfg.credentials.clone(),
             catalog: super::super::CatalogClient::new(catalog_path.clone(), stop.clone()),

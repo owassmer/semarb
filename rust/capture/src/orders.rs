@@ -59,7 +59,7 @@ mod pins;
 pub(crate) mod prepare;
 #[cfg(test)]
 mod drills;
-mod exercise;
+pub(crate) mod exercise;
 mod http;
 pub use catalog::CatalogClient;
 use crate::applier::{Ended, Ledger};
@@ -2918,10 +2918,21 @@ fn handle_order(
 
     // Plane 2 SHM book cell read (lock-free seqlock copy, ~100 ns) performed strictly on the
     // boundary thread before reading `as_custody`. Passive `post_only` orders and cancels skip it.
-    let shm_cell = match &enter_info {
-        Some((listing, false)) => inbox.read_shm_cell(origin, listing),
+    let shm_cell = match (&enter_info, &prepared, &asked) {
+        (Some((_, false)), Some(slot), Asked::Request(order)) => {
+            match slot.market.target(order) {
+                Ok(cell) => cell,
+                Err(reason) => {
+                    let _ = pending.reply(false, reason);
+                    return;
+                }
+            }
+        }
+        (Some((listing, false)), _, _) => inbox.read_shm_cell(origin, listing),
         _ => None,
     };
+
+    let target_sequence = shm_cell.as_ref().map(|(_, image)| image.seq);
 
     // Admission reads the actual custody cut and its outstanding local intents.
     let admission = {
@@ -3251,15 +3262,15 @@ fn handle_order(
         HandledSubmission::Wire(_) => None,
     };
     let market_check = if let Some(order) = conditional {
-        let Some(cells) = inbox.cells_reader() else {
-            let _ = pending.reply(false, "missing_market_cells");
+        let Some(slot) = &prepared else {
+            let _ = pending.reply(false, "grant_not_prepared");
             return;
         };
         if !exercise::target_matches(&order, cell_witness.as_ref()) {
             let _ = pending.reply(false, "market_target_mismatch");
             return;
         }
-        if let Err(reason) = exercise::validate(&order, &cells, run_id, clock::now().monotonic_ns) {
+        if let Err(reason) = slot.market.validate(&order, run_id, clock::now().monotonic_ns) {
             let _ = pending.reply(false, reason);
             return;
         }
@@ -3269,7 +3280,7 @@ fn handle_order(
                 evidence_seqs.push(seq);
             }
         }
-        Some((order, cells))
+        Some(order)
     } else {
         None
     };
@@ -3537,10 +3548,11 @@ fn handle_order(
         probe.before_write(move || {
             if let Some(slot) = &prepared {
                 slot.check().map_err(io::Error::other)?;
-            }
-            if let Some((exercise, cells)) = &market_check {
-                exercise::validate(exercise, cells, run_id, clock::now().monotonic_ns)
-                    .map_err(io::Error::other)?;
+                slot.market.verify_target(target_sequence).map_err(io::Error::other)?;
+                if let Some(exercise) = &market_check {
+                    slot.market.validate(exercise, run_id, clock::now().monotonic_ns)
+                        .map_err(io::Error::other)?;
+                }
             }
             if active.strong_count() == 0 {
                 return Err(io::Error::other("decision_superseded"));

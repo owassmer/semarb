@@ -832,6 +832,7 @@ fn run_with(
     let publication = decisions::grants::Publication::new(config.bus.as_ref().map(|bus| (bus.ring.clone(), run_id)));
     let grants = Arc::clone(&publication.grants);
     let preparation = custody.as_ref().map(|(_, ledger)| orders::prepare::Context {
+        sources: orders::exercise::Sources::new(applier::cells_path(&config.directory, config.bus.as_ref()), run_id),
         ledger: ledger.clone(),
         credentials: Arc::clone(&config.credentials),
         catalog: orders::CatalogClient::new(config.directory.join("catalog"), stop.clone()),

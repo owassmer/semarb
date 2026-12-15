@@ -18,6 +18,7 @@ pub(crate) enum Request {
 
 pub(crate) struct Context {
     pub ledger: Ledger,
+    pub sources: exercise::Sources,
     pub credentials: Arc<Credentials>,
     pub catalog: CatalogClient,
     pub stop: StopSignal,
@@ -26,6 +27,7 @@ pub(crate) struct Context {
 pub(crate) struct Slot {
     template: std::sync::Mutex<Arc<Exercise>>,
     pub(super) cancel: bool,
+    pub(super) market: exercise::Market,
     pub(super) wire: PreparedSubmission,
     pub(super) account: String,
     group: Arc<Group>,
@@ -237,7 +239,7 @@ impl Context {
         let failures = pins::preload(missing, &mut self.catalog, writer, &self.ledger, &self.stop)?;
         let creds = self.credentials.clone();
         let work = templates.clone();
-        let (through, bound) = self.ledger.now(move |folded| {
+        let (through, split, bound) = self.ledger.now(move |folded| {
             folded.view.prune_custody_bindings();
             let mut venues = BTreeMap::new();
             let mut alternatives = BTreeMap::<u64, Vec<PendingIntent>>::new();
@@ -258,7 +260,7 @@ impl Context {
                 }
                 Ok::<_, String>(row)
             }).collect::<Vec<_>>();
-            (folded.view.cut_u64(), rows)
+            (folded.view.cut_u64(), folded.market.is_apart(), rows)
         }).map_err(|_| "custody_ledger_ended")?;
         let mut result = GrantReady {
             seq, through, orders: u64::try_from(templates.len()).map_err(|_| "grant_count_overflow")?, ready: Vec::new(), failed: BTreeMap::new(),
@@ -276,8 +278,15 @@ impl Context {
             for (i, row) in rows {
                 match row {
                     Ok((wire, account, binding)) => {
-                        members.push((i, wire, account));
-                        evidence.push(binding);
+                        match self.sources.bind(&templates[i], split) {
+                            Ok(market) => {
+                                members.push((i, wire, account, market));
+                                evidence.push(binding);
+                            }
+                            Err(reason) => {
+                                result.failed.insert(templates[i].request.client_order_id.clone(), reason.into());
+                            }
+                        }
                     }
                     Err(reason) => {
                         result.failed.insert(templates[i].request.client_order_id.clone(), reason);
@@ -290,7 +299,7 @@ impl Context {
             } else {
                 Err("alternative_incomplete")
             };
-            for (i, wire, account) in members {
+            for (i, wire, account, market) in members {
                 let template = templates[i].clone();
                 let id = template.request.client_order_id.clone();
                 let group = match &group {
@@ -303,6 +312,7 @@ impl Context {
                 let slot = Arc::new(Slot {
                     cancel: matches!(template.request.act, Act::Cancel { .. }),
                     template: std::sync::Mutex::new(Arc::new(template)),
+                    market,
                     wire,
                     account,
                     group,
