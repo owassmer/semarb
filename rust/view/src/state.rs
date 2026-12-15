@@ -8704,6 +8704,7 @@ mod tests {
                 (good, 2, Err("fills exceed submitted quantity".to_owned())),
             ] {
                 let mut resumed: crate::Folded = decode_all(&bytes).unwrap();
+                assert_eq!(resumed.check_account_fills(&key.0, &key.1), Ok(()));
                 resumed.apply(6, stamp(6), &execution("next", price, qty));
                 assert_eq!(resumed.check_account_fills(&key.0, &key.1), expected);
             }

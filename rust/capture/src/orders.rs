@@ -1917,10 +1917,20 @@ fn check_pending_funding(
     debit: &Q,
     overlay: &[&PendingIntent],
 ) -> Result<(), Refusal> {
+    if view.check_account_fills(origin, account).is_err() {
+        return Err(Refusal::recorded(account, "fill_contradicts_own_order"));
+    }
     let pending = overlay.iter().filter(|p| !p.released).map(|p| {
         (p.origin.as_str(), p.account.as_str(), &p.asset, &p.worst_debit)
     });
     match view.check_funded_with_pending(origin, account, asset, debit, pending) {
+        // The funding component already requires conservation of every
+        // included pool. Only a refusal needs to distinguish the root cause.
+        Funded::Invalid { reason: exact::funding::FundingInvalid::ConservationRefused }
+            if !matches!(view.check_pool_conservation(origin, account, asset), Verdict::Established { .. }) =>
+        {
+            Err(Refusal::recorded(account, "account_conservation_refused"))
+        }
         Funded::Invalid { reason: exact::funding::FundingInvalid::ReserveMissing } => {
             Err(Refusal::recorded(account, "pending_shared_collateral"))
         }
@@ -2112,15 +2122,6 @@ fn admit_prepared_with_overlay_and_cell(
             .is_some_and(|w| w.acting.iter().any(|o| o == origin))
         {
             return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
-        }
-        if view.check_account_fills(origin, account).is_err() {
-            return Err(Refusal::recorded(account, "fill_contradicts_own_order"));
-        }
-        if !matches!(
-            view.check_pool_conservation(origin, account, &asset),
-            Verdict::Established { .. }
-        ) {
-            return Err(Refusal::recorded(account, "account_conservation_refused"));
         }
         check_pending_funding(view, origin, account, &asset, &effective_debit, &active_overlay)?;
     }
@@ -2645,16 +2646,6 @@ pub fn admit_with_overlay_and_cell(
         {
             return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
         }
-        if view.check_account_fills(origin, account).is_err() {
-            return Err(Refusal::recorded(account, "fill_contradicts_own_order"));
-        }
-        if !matches!(
-            view.check_pool_conservation(origin, account, &asset),
-            Verdict::Established { .. }
-        ) {
-            return Err(Refusal::recorded(account, "account_conservation_refused"));
-        }
-
         check_pending_funding(view, origin, account, &asset, &effective_debit, &active_overlay)?;
     }
 
