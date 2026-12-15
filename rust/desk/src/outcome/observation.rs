@@ -59,6 +59,7 @@ use view::{scoped_key, terms::Fixing, Event, Key};
 mod drivers;
 mod graph;
 mod overlay;
+mod plans;
 mod pricing;
 mod regions;
 mod statistic;
@@ -1301,6 +1302,7 @@ fn statistic(label: &str) -> Option<Statistic> {
 /// The observation head.
 #[derive(Clone)]
 pub struct Head {
+    plans: plans::Plans,
     partitions: super::upstream::Partitions,
     public: drivers::Public,
     anchors: drivers::Anchors,
@@ -1323,6 +1325,7 @@ impl Head {
     /// half for publication forecasts and half for adaptive relationship discovery.
     pub fn new(risk: &Q) -> Self {
         Self {
+            plans: plans::Plans::default(),
             partitions: super::upstream::Partitions::default(),
             public: drivers::Public::new(q_f64(risk) / 2.0),
             anchors: drivers::Anchors::default(),
@@ -1537,6 +1540,7 @@ impl Head {
     /// Snapshot of recorded paths and calibration state for passing off the tally thread.
     pub fn snapshot(&self) -> Self {
         Self {
+            plans: self.plans.clone(),
             partitions: self.partitions.clone(),
             public: self.public.clone(),
             anchors: self.anchors.clone(),
@@ -1592,6 +1596,44 @@ impl Head {
         kinds: &mut BTreeMap<String, u64>,
         view: &view::Folded,
     ) -> Result<Forecast, String> {
+        self.forecast(lowered, scoped, issued, kinds, view, None)
+    }
+
+    /// Update the governing projection relative to the two published
+    /// parents. Market conditioning and deadlines always use this issue.
+    pub fn laws_incremental(
+        &mut self,
+        lowered: &LoweredJointRelation,
+        scoped: &Scoped,
+        issued: view::Stamp,
+        kinds: &mut BTreeMap<String, u64>,
+        view: &view::Folded,
+        delta: &super::menu::MenuDelta,
+        semantic: &reading::semantic::publication::Delta,
+    ) -> Result<Forecast, String> {
+        let changes = plans::Changes {
+            current: plans::Revision {
+                cut: delta.cut,
+                menu: delta.revision,
+                semantics: semantic.revision,
+            },
+            parent_cut: delta.parent,
+            parent_semantics: semantic.parent,
+            names: &delta.changed_claims,
+            listings: semantic.changed_claims.iter().map(claim_key).collect(),
+        };
+        self.forecast(lowered, scoped, issued, kinds, view, Some(changes))
+    }
+
+    fn forecast(
+        &mut self,
+        lowered: &LoweredJointRelation,
+        scoped: &Scoped,
+        issued: view::Stamp,
+        kinds: &mut BTreeMap<String, u64>,
+        view: &view::Folded,
+        changes: Option<plans::Changes<'_>>,
+    ) -> Result<Forecast, String> {
         // The market read can advance while the custody prefix stays fixed.
         let at = &view::terms::utc_from_wall_ns(issued.wall_ns);
         if view.cut_u64() != scoped.cut
@@ -1605,14 +1647,7 @@ impl Head {
         {
             return Err("observation: market and menu disagree on decision cut or clock".into());
         }
-        let mut readings: BTreeMap<Key, Vec<&LoweredClaim>> = BTreeMap::new();
-        for claim in &lowered.claims {
-            readings
-                .entry(claim_key(&claim.claim))
-                .or_default()
-                .push(claim);
-        }
-        let mut seen = std::collections::BTreeSet::new();
+        let plans::Snapshot { active, mut refusals } = self.plans.resolve(lowered, scoped, changes)?;
         let mut fixings = Fixings::new();
         let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
             .map_err(|_| "observation: decision time out of range")?;
@@ -1621,63 +1656,14 @@ impl Head {
         let mut by_engine = BTreeMap::new();
         let drivers = self.public.at(view, &self.units);
         let mut joint = Joint::default();
-        let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
-        for claim in scoped.menus.iter().flat_map(|menu| &menu.domain.claims) {
-            let listing_key = &claim.listing;
-            if !seen.insert((&claim.origin, listing_key)) {
-                continue;
-            }
-            let settlement = &claim.settlement;
-            if settlement.origin != claim.origin
-                || settlement.listing != *listing_key
-                || settlement.cut > scoped.cut
-            {
-                return Err("observation: foreign or future settlement".into());
-            }
-            if matches!(settlement.law, reading::outcome::Law::Exchange(_)) {
-                continue;
-            }
-            let candidates = match readings.get(listing_key) {
-                Some(found) => found.as_slice(),
-                None => &[],
-            };
-            let measured_award = settlement.measurement();
-            let pricing::Pricing {
-                fixing,
-                regions,
-                authorities,
-            } = match pricing::bind(listing_key, measured_award, candidates) {
-                Ok(pricing) => pricing,
-                Err(why) => {
-                    refuse(why);
-                    continue;
-                }
-            };
-            let mut auth_err = 0.0;
-            let mut measured = true;
-            for authority in authorities {
-                if authority.validate().is_err() {
-                    measured = false;
-                    break;
-                }
-                let WallAuthority::Inferred {
-                    reader_version,
-                    kind,
-                    pairs,
-                    disagreements,
-                } = authority
-                else {
-                    continue;
-                };
-                let name = format!("obs {reader_version} {kind}");
+        for ((origin, listing_key), plan) in &active {
+            let fixing = &plan.fixing;
+            let regions = &plan.regions;
+            let auth_err = plan.error;
+            for kind in &plan.kinds {
                 let next = u64::try_from(kinds.len()).map_err(|_| "kinds")?;
-                kinds.entry(name).or_insert(next);
-                auth_err += drivers::measurement_error(*disagreements, *pairs);
-            }
-            if !measured {
-                refuse("observation: invalid fixing or program evidence");
-                continue;
+                kinds.entry(kind.clone()).or_insert(next);
             }
             let mut calibrated = match Self::law_inner(
                 &self.paths,
@@ -1701,7 +1687,7 @@ impl Head {
                 .ok_or("observation: priced series missing")?;
             let (engines, mut guards) =
                 drivers.condition(&series, &mut calibrated, &regions.knots)?;
-            let bounds = match region_resolution_bounds(&regions, &calibrated, auth_err) {
+            let bounds = match region_resolution_bounds(regions, &calibrated, auth_err) {
                 Ok(b) => b,
                 Err(why) => {
                     refuse(why);
@@ -1725,7 +1711,7 @@ impl Head {
                             path,
                             &series,
                             &calibrated.law,
-                            &regions,
+                            regions,
                             at_ms,
                         ) {
                             Ok(branches) => branches,
@@ -1740,7 +1726,7 @@ impl Head {
                     if branches.is_empty() {
                         guards.push(guard);
                     } else {
-                        fixings.insert((claim.origin.clone(), listing_key.clone()), branches);
+                        fixings.insert((origin.clone(), listing_key.clone()), branches);
                     }
                 }
                 let name = String::from_utf8_lossy(&series.publisher.1).into_owned();
@@ -1749,15 +1735,15 @@ impl Head {
                     *by_engine.entry(engine).or_default() += 1;
                 }
                 if !guards.is_empty() {
-                    dependencies.insert((claim.origin.clone(), listing_key.clone()), guards);
+                    dependencies.insert((origin.clone(), listing_key.clone()), guards);
                 }
             }
             joint.add(
                 series,
                 calibrated,
-                std::slice::from_ref(&claim.origin),
+                std::slice::from_ref(origin),
                 listing_key.clone(),
-                regions,
+                regions.clone(),
                 auth_err,
             );
             for (resolution, (lower, upper)) in bounds {
@@ -1765,7 +1751,7 @@ impl Head {
                     continue;
                 }
                 laws.push(CredalLaw::World {
-                    at: vec![(claim.origin.clone(), listing_key.clone(), resolution)],
+                    at: vec![(origin.clone(), listing_key.clone(), resolution)],
                     lower,
                     upper,
                 });
