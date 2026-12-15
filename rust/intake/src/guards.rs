@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 
-use exact::name::Scoped;
+use exact::name::{Party, Quantity, Scoped};
 use exact::num::{Cmp, Q};
 use view::{Event, GuardSource, Market, Op, QuoteGuard, Transition};
 
@@ -155,7 +155,7 @@ impl Index {
 /// Whether a book whose best bid and best ask are `bid` and `ask` is outside `guard`'s band. A
 /// side the book does not state is outside it: with no bid there is no price the order's bid
 /// stands behind, so the guard fails closed and the order is cancelled.
-fn book_breached(guard: &QuoteGuard, bid: Option<&Q>, ask: Option<&Q>) -> bool {
+pub fn book_breached(guard: &QuoteGuard, bid: Option<&Q>, ask: Option<&Q>) -> bool {
     let below = guard
         .low
         .as_ref()
@@ -168,7 +168,7 @@ fn book_breached(guard: &QuoteGuard, bid: Option<&Q>, ask: Option<&Q>) -> bool {
 }
 
 /// Whether a stream value is outside `guard`'s band.
-fn stream_breached(guard: &QuoteGuard, value: &Q) -> bool {
+pub fn stream_breached(guard: &QuoteGuard, value: &Q) -> bool {
     guard.low.as_ref().is_some_and(|low| matches!(value.compare(low), Cmp::Less))
         || guard.high.as_ref().is_some_and(|high| matches!(value.compare(high), Cmp::Greater))
 }
@@ -276,6 +276,49 @@ impl GuardBook {
         }
     }
 
+    /// Check the guards on the series `party` publishes of `quantity` against its value `value`,
+    /// the quantity in the series' declared unit (as its cell holds it, and as decide states a
+    /// band), and send each breached order once. The thread that reads the socket stating the value calls
+    /// this after it writes the series' cell, so a breach leaves at the receipt that stated the
+    /// value (`cut`), with no fold between.
+    pub fn check_stream(&self, party: &Party, quantity: &Quantity, value: &Q, cut: u64) {
+        if self.guarded.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut index = self.lock();
+        let key = (name_key(party.id()), name_key(quantity.id()));
+        let orders: Vec<Order> = match index.streams.get(&key) {
+            Some(orders) => orders.clone(),
+            None => return,
+        };
+        let breached: Vec<Order> = orders
+            .into_iter()
+            .filter(|order| {
+                index.orders.get(order).is_some_and(|(_, guards)| {
+                    guards.iter().any(|guard| match &guard.source {
+                        GuardSource::Stream { party: p, quantity: q } => p == party && q == quantity && stream_breached(guard, value),
+                        GuardSource::Book { .. } => false,
+                    })
+                })
+            })
+            .collect();
+        if breached.is_empty() {
+            return;
+        }
+        for order in breached {
+            if let Some((account, _)) = index.remove(&order) {
+                let (origin, client_order_id) = order;
+                // A boundary that has gone takes no breach; there is no order left to cancel.
+                let _ = self.breaches.send(GuardBreach { client_order_id, origin, account, cut });
+            }
+        }
+        self.guarded.store(index.orders.len(), Ordering::Release);
+        drop(index);
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
+    }
+
     /// Check the guards on every cell and stream `transition` touched, against `market` as it
     /// stands after the transition's market halves are applied, and send each breached order
     /// once. The lane calls this with its market, for every step, in order.
@@ -306,7 +349,11 @@ impl GuardBook {
                                 breached.push(order.clone());
                             }
                         }
-                    } else if let Event::StreamTick { party, quantity, value, .. } = event {
+                    } else if let Event::StreamTick { party, quantity, value, unit, .. } = event {
+                        // A stream's guards are stated in the series' declared unit (decide's
+                        // bands come from the observation path, which notes unit.quantity(value)),
+                        // so the figure checked is the quantity, never the venue's number.
+                        let value = &unit.quantity(value);
                         let key = (name_key(party.id()), name_key(quantity.id()));
                         if let Some(orders) = index.streams.get(&key) {
                             for order in orders {

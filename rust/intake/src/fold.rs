@@ -405,6 +405,7 @@ fn decode_capture_session_environment(
 /// nothing of [`View`], so it can be made on a thread of its own, ahead of the fold, which then
 /// applies it ([`Fold::take_sessioned`]). A fold that makes it itself makes the same calls.
 pub struct Sessioned {
+    plane: SessionPlane,
     seq: u64,
     own: Option<CaptureRecord>,
     began: Option<DecodeError>,
@@ -445,6 +446,8 @@ pub struct Session {
     standing: Option<std::sync::Arc<Codecs>>,
     /// The plane of the desk this session reads ([`Fold::for_plane`]).
     plane: SessionPlane,
+    /// Ledger retention is independent of which frames the decoder reads.
+    custody_only: bool,
 }
 
 /// The plane a session reads: every receipt's, or one plane's (codec's declared planes). A venue
@@ -453,6 +456,7 @@ pub struct Session {
 enum SessionPlane {
     #[default]
     Every,
+    Exact,
     Custody,
     Market,
     Catalog,
@@ -467,12 +471,14 @@ impl SessionPlane {
         }
     }
 
-    fn plane(self) -> Option<codec::Plane> {
+    fn includes(self, place: codec::Place) -> bool {
+        use codec::Plane;
         match self {
-            SessionPlane::Every => None,
-            SessionPlane::Custody => Some(codec::Plane::Custody),
-            SessionPlane::Market => Some(codec::Plane::Market),
-            SessionPlane::Catalog => Some(codec::Plane::Catalog),
+            Self::Every => true,
+            Self::Exact => place.has(Plane::Custody) || place.has(Plane::Catalog),
+            Self::Custody => place.has(Plane::Custody),
+            Self::Market => place.has(Plane::Market),
+            Self::Catalog => place.has(Plane::Catalog),
         }
     }
 }
@@ -510,6 +516,36 @@ impl Session {
         self.decoder.codecs()
     }
 
+    /// Whether this session reads `env`: the one rule of which receipts a fold takes. A session
+    /// of every plane reads every receipt; a session of one plane ([`Fold::for_plane`]) reads
+    /// every receipt but a frame the declarations place on other planes only, inbound by
+    /// [`Codecs::plane`] and sent by [`Codecs::sent_plane`]. Records that are not frames, the
+    /// declarations, a frame of a channel with no binding and a frame the declarations cannot
+    /// place are read on every plane, so the fold states why it refuses what it cannot read. A
+    /// receipt the session does not read changes nothing it holds, so a publisher has no step
+    /// for it ([`crate::bus::Publisher::take`]), and every fold resumed from its state reads the
+    /// tape as it did.
+    pub fn reads(&self, env: &Envelope) -> bool {
+        if self.plane == SessionPlane::Every {
+            return true;
+        }
+        let Record::Frame { origin, channel, direction, payload, .. } = &env.record else {
+            return true;
+        };
+        let codecs = self.decoder.codecs();
+        if channel == codec::DECLARATIONS || codecs.binding(origin, channel).is_err() {
+            return true;
+        }
+        let place = match direction {
+            Direction::In => codecs.plane(origin, channel, payload),
+            Direction::Out => codecs.sent_plane(origin, channel, payload),
+        };
+        match place {
+            Ok(place) => self.plane.includes(place),
+            Err(_) => true,
+        }
+    }
+
     /// Decode one receipt in sequence. `prepared` says a book lane decoded the frame already;
     /// `predecoded` is the decode a pool made of a frame that reads alone.
     pub fn take(
@@ -537,6 +573,7 @@ impl Session {
             | Record::Stopped { .. } => None,
         };
         let mut made = Sessioned {
+            plane: self.plane,
             seq: cut,
             own,
             began: None,
@@ -571,16 +608,9 @@ impl Session {
                 kind,
                 payload,
             } => {
-                // A session of one plane reads only its plane's frames: a venue's inbound frame
-                // the declarations place elsewhere is neither stated nor decoded, and its step only
-                // advances the cut. Capture's own records, outbound frames and any frame the
-                // router cannot place are read on every plane, so nothing is dropped unread.
-                let elsewhere = own.is_none()
-                    && *direction == Direction::In
-                    && self.plane.plane().is_some_and(|plane| {
-                        matches!(self.decoder.codecs().plane(origin, channel, payload), Ok(place) if !place.has(plane))
-                    });
-                if elsewhere {
+                // A frame this session does not read ([`Self::reads`]) is neither stated nor
+                // decoded, and its step only advances the cut.
+                if !self.reads(env) {
                     made.keeper = self.decoder.keeper_deliveries();
                     return made;
                 }
@@ -598,6 +628,7 @@ impl Session {
                             | CaptureRecord::OrderVerifier
                             | CaptureRecord::OrderEntryReceipt
                             | CaptureRecord::CustodyPinListing
+                            | CaptureRecord::CatalogRestatement
                             | CaptureRecord::RuntimeLatency
                             | CaptureRecord::KeeperDesignation
                             | CaptureRecord::SessionEnvironment
@@ -1123,6 +1154,7 @@ impl Fold {
     pub fn custody() -> Self {
         Self {
             folded: Folded::custody(),
+            session: Session { custody_only: true, ..Session::default() },
             ..Self::new()
         }
     }
@@ -1147,6 +1179,17 @@ impl Fold {
         self
     }
 
+    /// Whether this session retains every plane, including the market half of mixed frames.
+    pub fn full_observations(&self) -> bool {
+        self.session.plane == SessionPlane::Every && !self.folded.view.is_custody_only()
+    }
+
+    /// Whether this fold reads `env` ([`Session::reads`]). A fold whose session a stage holds
+    /// ([`Self::take_session`]) reads by the stage's session.
+    pub fn reads(&self, env: &Envelope) -> bool {
+        self.session.reads(env)
+    }
+
     /// Read every run under these bindings, plus what each run declares.
     pub fn with_codecs(mut self, codecs: std::sync::Arc<Codecs>) -> Self {
         // Reader bindings stated for frames that carry no recorded declaration of their own
@@ -1161,7 +1204,10 @@ impl Fold {
     /// fold has decoded every receipt so far with, so the stage carries on from the next one.
     pub fn take_session(&mut self) -> Session {
         self.session_elsewhere = true;
-        std::mem::take(&mut self.session)
+        let session = std::mem::take(&mut self.session);
+        self.session.plane = session.plane;
+        self.session.custody_only = session.custody_only;
+        session
     }
 
     /// The reader bindings in force for the run being folded: those the fold started with and
@@ -1187,6 +1233,21 @@ impl Fold {
         fold
     }
 
+    /// The exact fold as capture's is once the market's frames leave it ([`crate::split`]): its
+    /// market is held elsewhere ([`view::Market::apart`], the cells), so no op writes a market here
+    /// and a read that needs a book reads the book's cell. A replay that must admit as capture's
+    /// boundary admitted (the auditor's) folds this way.
+    pub fn exact_with_blob_store(blob_store: BlobStore) -> Self {
+        Self::with_blob_store(blob_store).exact()
+    }
+
+    /// Read custody and catalog receipts, leaving market data to the cells.
+    pub fn exact(mut self) -> Self {
+        self.session.plane = SessionPlane::Exact;
+        self.folded.market = view::Market::apart();
+        self
+    }
+
     /// Construct a Plane 1 Custody fold that verifies and retains each named governing body at its
     /// recorded cut while dropping public books and unpinned catalog listings in O(1).
     pub fn custody_with_blob_store(blob_store: BlobStore) -> Self {
@@ -1204,9 +1265,14 @@ impl Fold {
     /// from the receipt `next` on ([`crate::lane::MarketLane`]). The fold then applies each op's
     /// ledger half alone, and every read of its state that needs the market borrows the lane's,
     /// once the lane holds every step before the read's cut.
+    ///
+    /// The market itself is the cells' ([`crate::split`]): no step carries a market op, so the lane
+    /// holds a market held elsewhere ([`view::Market::apart`]) and writes only the marks the ledger
+    /// states (an origin's halt, a listing's end). A read that needs the market (the order
+    /// boundary's taking-order depth) finds it apart and reads the book's cell.
     pub fn hand_market_to_lane(&mut self, next: u64) -> std::sync::Arc<crate::lane::MarketLane> {
-        let market = std::mem::replace(&mut self.folded.market, view::Market::apart());
-        let lane = std::sync::Arc::new(crate::lane::MarketLane::new(market, &self.folded.view, next));
+        self.folded.market = view::Market::apart();
+        let lane = std::sync::Arc::new(crate::lane::MarketLane::new(view::Market::apart(), &self.folded.view, next));
         self.lane = Some(std::sync::Arc::clone(&lane));
         lane
     }
@@ -1330,7 +1396,7 @@ impl Fold {
     /// A resumed fold holds its own session; a capture that decodes on a stage takes it from
     /// the fold again ([`Self::take_session`]), as from a fold that began at the tape's start.
     pub(crate) fn resume_from(input: &mut Input<'_>, blob_store: Option<BlobStore>) -> Result<Self, Malformed> {
-        Ok(Fold {
+        let mut fold = Fold {
             folded: Encoded::decode(input)?,
             count: Encoded::decode(input)?,
             session: Encoded::decode(input)?,
@@ -1342,7 +1408,35 @@ impl Fold {
             ops: Vec::new(),
             session_elsewhere: false,
             lane: None,
-        })
+        };
+        if fold.session.custody_only != fold.folded.view.is_custody_only() {
+            return view::encoding::malformed("snapshot ledger and session disagree on custody retention");
+        }
+        fold.restore_market_mode();
+        Ok(fold)
+    }
+
+    /// Start from zero under the same retention and reader settings as a carried
+    /// checkpoint. Its dynamic bindings, history and counters belong to the later cut.
+    pub(crate) fn start_from_carried(bytes: &[u8], blobs: Option<BlobStore>) -> Result<Self, Malformed> {
+        let mut input = Input::new(bytes);
+        Count::decode(&mut input)?;
+        let session = Session::decode(&mut input)?;
+        let mut fold = if session.custody_only { Self::custody() } else { Self::new() };
+        fold.blob_store = blobs;
+        fold.session.plane = session.plane;
+        fold.session.standing = session.standing;
+        fold.session.decoder = fold.session.fresh();
+        fold.restore_market_mode();
+        Ok(fold)
+    }
+
+    // Market::apart is a property of the session holding the market. The market's own
+    // encoding contains only its data, so both forms of restart must restore that mode.
+    fn restore_market_mode(&mut self) {
+        if self.session.plane == SessionPlane::Exact || self.folded.view.is_custody_only() {
+            self.folded.market = view::Market::apart();
+        }
     }
 
     /// Take the carried state [`Self::carried`] wrote into this fold: everything but the ledger
@@ -1354,7 +1448,10 @@ impl Fold {
     pub(crate) fn resume_carried(&mut self, bytes: &[u8]) -> Result<(), Malformed> {
         let mut input = Input::new(bytes);
         let count = Encoded::decode(&mut input)?;
-        let session = Encoded::decode(&mut input)?;
+        let session = Session::decode(&mut input)?;
+        if session.custody_only != self.folded.view.is_custody_only() {
+            return view::encoding::malformed("carried session disagrees with ledger custody retention");
+        }
         let closed_streams = Encoded::decode(&mut input)?;
         let run = Encoded::decode(&mut input)?;
         let history = Encoded::decode(&mut input)?;
@@ -1364,6 +1461,7 @@ impl Fold {
         }
         self.count = count;
         self.session = session;
+        self.restore_market_mode();
         self.closed_streams = closed_streams;
         self.run = run;
         self.history = history;
@@ -1459,62 +1557,6 @@ impl Fold {
         self.take_projected(env, |_| true)
     }
 
-    /// Take one receipt strictly for `plane`, consulting [`Codecs::plane`] / [`Codecs::sent_plane`]
-    /// before decoding any frame. Receipts routed exclusively to other planes advance the cut and
-    /// clock in O(1) without decoding payloads.
-    pub fn take_for_plane(&mut self, env: &Envelope, plane: codec::Plane) -> FoldOutcome {
-        if let Record::Frame {
-            origin,
-            channel,
-            direction,
-            payload,
-            ..
-        } = &env.record
-        {
-            if channel != codec::DECLARATIONS {
-                let codecs = self.codecs();
-                if codecs.binding(origin, channel).is_ok() {
-                    let place = match direction {
-                        Direction::In => codecs.plane(origin, channel, payload),
-                        Direction::Out => codecs.sent_plane(origin, channel, payload),
-                    };
-                    if let Ok(place) = place {
-                        if !place.has(plane) {
-                            let cut = env.seq.0;
-                            let stamp = Stamp {
-                                wall_ns: env.stamp.wall_ns,
-                                monotonic_ns: env.stamp.monotonic_ns,
-                            };
-                            self.count.records += 1;
-                            self.folded.view.advance(cut, stamp);
-                            return FoldOutcome {
-                                trade: None,
-                                reportable: None,
-                                cut,
-                                stamp,
-                                transition: Transition {
-                                    cut,
-                                    stamp,
-                                    ops: vec![Op::Advance],
-                                },
-                                events: Vec::new(),
-                                observations: Vec::new(),
-                                bulletins: Vec::new(),
-                                decode_error: None,
-                                forecast_receipt: None,
-                                latency: Vec::new(),
-                                routes: Vec::new(),
-                                requests: Vec::new(),
-                                stated_by: None,
-                                public: false,
-                            };
-                        }
-                    }
-                }
-            }
-        }
-        self.take(env)
-    }
 
     /// Fold one envelope through the exact same canonical session decoder, cut/stamp advancement,
     /// decode-error accounting, and returned `events` vector as [`Self::take`], applying only the
@@ -1570,6 +1612,9 @@ impl Fold {
     where
         F: FnMut(&Event) -> bool,
     {
+        // A forecast or walk completion may borrow the market inside this transition.
+        // Only the preceding step has reached the lane, even after many skipped frames.
+        let market_through = self.folded.view.cut_u64();
         self.ops.clear();
         let mut observations = Vec::new();
         let mut bulletins = Vec::new();
@@ -1779,6 +1824,39 @@ impl Fold {
                                 _=>{stats.errors+=1;decode_error=Some(DecodeError::new(origin,channel,"unbound production account selection"));}
                             }
                             advance(&mut self.folded.view, &mut self.ops, cut, stamp);
+                        } else if own == Some(CaptureRecord::CatalogRestatement) {
+                            // The venue's own lifecycle event, as the socket's frame stated it.
+                            let lifecycle = crate::lifecycle::decode_payload(payload).and_then(|stated| {
+                                if *stream_id != 0 || !account.is_empty() {
+                                    return Err("lifecycle record outside the public capture stream".to_owned());
+                                }
+                                if *kind != crate::lifecycle::FRAME_KIND {
+                                    return Err(format!("unknown lifecycle record kind {kind}"));
+                                }
+                                if stated.source >= cut {
+                                    return Err(format!("lifecycle source {} must precede receipt {cut}", stated.source));
+                                }
+                                Ok(stated)
+                            });
+                            match lifecycle {
+                                Ok(stated) => {
+                                    stats.events += 1;
+                                    if keep(&stated.event)
+                                        && (!self.folded.view.is_custody_only()
+                                            || self.folded.view.keeps_in_custody(&stated.event))
+                                    {
+                                        apply(&mut self.folded, &mut self.ops, cut, stamp, &stated.event);
+                                    } else {
+                                        advance(&mut self.folded.view, &mut self.ops, cut, stamp);
+                                    }
+                                    events.push(stated.event);
+                                }
+                                Err(reason) => {
+                                    advance(&mut self.folded.view, &mut self.ops, cut, stamp);
+                                    stats.errors += 1;
+                                    decode_error = Some(DecodeError::new(origin, channel, reason));
+                                }
+                            }
                         } else if own == Some(CaptureRecord::SessionEnvironment) {
                             match decode_capture_session_environment(
                                 &self.folded.view, stamp, account, payload,
@@ -1866,7 +1944,7 @@ impl Fold {
                                         if let Some(start) = self.history.take_whole_set_start(
                                             *stream_id, origin, account, channel,
                                         ) {
-                                            match with_market(&mut self.folded, self.lane.as_deref(), cut, |folded| {
+                                            match with_market(&mut self.folded, self.lane.as_deref(), market_through, |folded| {
                                                 close_absent(folded, origin, channel, &set, start, &decoded)
                                             }) {
                                                 Ok(closed) => decoded.extend(closed),
@@ -2221,7 +2299,7 @@ impl Fold {
             Record::Forecast { manifest_blob, .. } => {
                 self.count.forecasts += 1;
                 let blobs = self.blob_store.as_ref();
-                match with_market(&mut self.folded, self.lane.as_deref(), cut, |folded| {
+                match with_market(&mut self.folded, self.lane.as_deref(), market_through, |folded| {
                     crate::forecast::event(env, folded, blobs)
                 }) {
                     Ok(None) => {
@@ -2293,12 +2371,12 @@ impl Fold {
             }
         }
 
+        let mut transition = Transition { cut, stamp, ops: std::mem::take(&mut self.ops) };
+        if session.plane == SessionPlane::Exact {
+            crate::split::exact_only(&mut transition);
+        }
         FoldOutcome {
-            transition: Transition {
-                cut,
-                stamp,
-                ops: std::mem::take(&mut self.ops),
-            },
+            transition,
             trade: if decode_error.is_none() {trade} else {None},
             reportable: if decode_error.is_none() {reportable} else {None},
             cut,
@@ -2430,7 +2508,7 @@ mod tests {
             },
         };
         let asked = br#"{"schema":1,"origin":"kalshi","channel":"rest/markets","base_path":"/trade-api/v2/markets","target":"/trade-api/v2/markets?limit=1000","walk_id":"w","page":1,"cursor":null}"#;
-        let published = publisher.take(&request(0, asked)).expect("published");
+        let published = publisher.take(&request(0, asked)).expect("published").expect("a whole fold steps on every receipt");
         assert_eq!(published.step.decode_error, None);
         assert_eq!(
             published.step.requests,
@@ -2446,7 +2524,7 @@ mod tests {
         let read: crate::bus::Step = decode_all(&bytes).expect("the step reads back");
         assert!(read == published.step);
         let unnamed = br#"{"schema":1,"origin":"kalshi","base_path":"/trade-api/v2/markets","target":"/x","walk_id":"w","page":1,"cursor":null}"#;
-        let refused = publisher.take(&request(1, unnamed)).expect("published");
+        let refused = publisher.take(&request(1, unnamed)).expect("published").expect("a whole fold steps on every receipt");
         assert!(refused.step.decode_error.is_some());
         assert!(refused.step.requests.is_empty());
     }
@@ -2583,7 +2661,7 @@ mod tests {
 // ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
 // made of. Each statement is checked against its type: a field or variant added and not
 // stated here stops the build at the statement that lacks it.
-view::encoded_record!(Session { decoder, run, closed_streams, standing, plane });
-view::encoded_choice!(SessionPlane { 0 => Every, 1 => Custody, 2 => Market, 3 => Catalog, });
+view::encoded_record!(Session { decoder, run, closed_streams, standing, plane, custody_only });
+view::encoded_choice!(SessionPlane { 0 => Every, 1 => Custody, 2 => Market, 3 => Catalog, 4 => Exact, });
 view::encoded_record!(ChannelStats { frames_in, frames_out, events, errors, bytes });
 view::encoded_record!(Count { records, began, stopped, order_intents, order_outcomes, forecasts, words, economic_decisions, channels });

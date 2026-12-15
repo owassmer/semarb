@@ -490,6 +490,27 @@ impl RingReader {
 
     /// Take the next record into `buf`, without waiting.
     pub fn next(&mut self, buf: &mut Vec<u8>) -> io::Result<Next> {
+        self.read_next(|ring, start, len| {
+            buf.clear();
+            buf.resize(to_usize(len)?, 0);
+            ring.read_wrapped(start, buf)
+        })
+    }
+
+    /// Take only the final bytes of the payload, excluding alignment padding.
+    /// As with `next`, the output is valid only for a returned `Record`.
+    pub fn next_tail(&mut self, out: &mut [u8]) -> io::Result<Next> {
+        self.read_next(|ring, start, len| {
+            let skip = len.checked_sub(to_u64(out.len()))
+                .ok_or_else(|| invalid("short ring record"))?;
+            ring.read_wrapped(start + skip, out)
+        })
+    }
+
+    fn read_next(
+        &mut self,
+        copy: impl FnOnce(&Self, u64, u64) -> io::Result<()>,
+    ) -> io::Result<Next> {
         let (head, _) = self.published();
         let behind = head
             .checked_sub(self.pos)
@@ -508,11 +529,11 @@ impl RingReader {
             Some(padded) if len <= self.capacity - PREFIX => PREFIX + padded,
             Some(_) | None => 0,
         };
-        if size != 0 && size <= behind {
-            buf.clear();
-            buf.resize(to_usize(len)?, 0);
-            self.read_wrapped(self.pos + PREFIX, buf)?;
-        }
+        let copied = if size != 0 && size <= behind {
+            copy(self, self.pos + PREFIX, len)
+        } else {
+            Err(invalid("malformed ring record"))
+        };
         // Only now is it known whether those bytes were the record. The writer moves the front
         // before it writes a byte, so if the front is still within one region of the cursor
         // after the copy, nothing copied was written over.
@@ -520,9 +541,7 @@ impl RingReader {
         if !self.intact() {
             return Ok(self.overrun());
         }
-        if size == 0 || size > behind {
-            return Err(invalid("malformed ring record"));
-        }
+        copied?;
         if seq < self.expect {
             return Err(invalid("ring record out of sequence"));
         }
@@ -580,6 +599,32 @@ mod tests {
         writer.publish(702, b"skips").expect("a number may skip");
         assert_eq!(reader.next(&mut buf).expect("record"), Next::Record { seq: 702 });
         assert_eq!((reader.cut(), reader.publisher_cut()), (703, 703));
+    }
+
+    #[test]
+    fn suffix_is_the_end_of_the_payload_even_across_wraps_gaps_and_overruns() {
+        let path = scratch("tail");
+        let mut writer = RingWriter::create(&path, 4096, 7, 0, &[]).expect("create");
+        let mut reader = RingReader::open(&path).expect("open");
+        let mut slow = RingReader::open(&path).expect("second reader");
+        let mut tail = [0u8; 32];
+        for i in 0..600u64 {
+            let seq = 2 * i;
+            let data: Vec<_> = (0..32 + i % 89)
+                .map(|x| u8::try_from((seq + x) % 251).expect("byte"))
+                .collect();
+            writer.publish(seq, &data).expect("publish");
+            assert_eq!(reader.next_tail(&mut tail).expect("record"), Next::Record { seq });
+            assert_eq!(tail.as_slice(), &data[data.len() - tail.len()..]);
+        }
+        assert_eq!(reader.next_tail(&mut tail).expect("idle"), Next::Idle);
+        assert_eq!(slow.next_tail(&mut tail).expect("lapped"), Next::Overrun { from: 0, to: 1199 });
+        writer.publish(1200, b"short").expect("short");
+        assert!(reader.next_tail(&mut tail).is_err());
+        let mut short = [0; 5];
+        assert_eq!(reader.next_tail(&mut short).expect("retry"), Next::Record { seq: 1200 });
+        assert_eq!(&short, b"short");
+        assert_eq!(slow.next_tail(&mut short).expect("after gap"), Next::Record { seq: 1200 });
     }
 
     /// Numbers that skip, as the exact fold's steps carry their receipts': a reader takes each

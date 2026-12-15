@@ -98,7 +98,6 @@ impl SessionDecoder {
         ) {
             return Ok(Delivery::default());
         }
-        let err = |why| DecodeError::new(origin, channel, why);
         let book = events.iter().any(|e| {
             matches!(
                 e,
@@ -108,6 +107,20 @@ impl SessionDecoder {
                 } | Event::BookUpdates { .. }
             )
         });
+        self.book_delivery(origin, channel, stream, raw, book)
+    }
+
+    /// The SBE socket reader has already decoded the integer levels. It
+    /// checks exactly the same delivery sequence as a full event decoder.
+    pub(crate) fn book_delivery(
+        &mut self,
+        origin: &str,
+        channel: &str,
+        stream: u64,
+        raw: &[u8],
+        book: bool,
+    ) -> Result<Delivery, DecodeError> {
+        let err = |why| DecodeError::new(origin, channel, why);
         let prior = self.kalshi_books.get(&stream).copied();
         let (sid, seq, sent_ms) = if raw.first() == Some(&b'{') {
             if !book && prior.is_none() {

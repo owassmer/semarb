@@ -77,14 +77,18 @@ fn count(steps: &[Applied]) -> u64 {
     u64::try_from(steps.len()).expect("a count")
 }
 
-/// A fold of the whole recording that decodes every record, as an offline reader makes one, and
-/// how many records it took.
+/// A fold of the whole recording that takes every record as capture's exact fold does (the
+/// split's rule, [`Publisher::take`]: a frame of the market alone has no step, and no step
+/// keeps a market op), as an offline reader of the exact state makes one, and how many records
+/// it took.
 fn decoded(dir: &Path) -> (Publisher, u64) {
     let mut reader = TapeReader::open(dir).expect("open the tape");
-    let mut publisher = Publisher::new(Fold::with_blob_store(reader.blob_store()));
+    let mut publisher = Publisher::new(Fold::exact_with_blob_store(reader.blob_store()));
     let mut records = 0;
     while let Some(env) = reader.read_next().expect("read the tape") {
-        let published = publisher.take(&env).expect("fold");
+        let Some(published) = publisher.take(&env).expect("fold") else {
+            continue;
+        };
         assert!(
             published.step.decode_error.is_none(),
             "{:?}",

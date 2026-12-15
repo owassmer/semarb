@@ -19,6 +19,9 @@ use tape::submission::{PendingSubmission, Submissions};
 
 use crate::StopSignal;
 
+pub(crate) mod grants;
+use grants::Publication;
+
 fn decode_request(bytes: &[u8], next: Seq) -> Result<(Record, Vec<Seq>), String> {
     let request: Value = serde_json::from_slice(bytes).map_err(|e| format!("invalid_json: {e}"))?;
     if request.get("kind").and_then(Value::as_str) != Some("economic_decision") {
@@ -189,7 +192,7 @@ fn verify_archived_cut(
     Ok(())
 }
 
-fn persist_request(bytes: &[u8], writer: &TapeWriter) -> Result<Seq, String> {
+fn record_request(bytes: &[u8], writer: &TapeWriter, publication: &mut Publication) -> Result<Seq, String> {
     // Dispatch by kind, then parse the original bytes with the schema's duplicate-field
     // checks. Neither a forecast nor a decision is an order submission.
     #[derive(Deserialize)]
@@ -249,14 +252,11 @@ fn persist_request(bytes: &[u8], writer: &TapeWriter) -> Result<Seq, String> {
             .map_err(|_| "invalid_decision_blob_reference".to_owned())?;
         verify_archived_cut(&writer.blob_store(), &reference, *cut)?;
     }
-    writer
-        .append_durable_with_deps(record, &evidence)
-        .map(|envelope| envelope.seq)
-        .map_err(|error| format!("decision_wal_failed:{:?}", error.kind()))
+    publication.record(writer, record, &evidence)
 }
 
-fn persist(pending: PendingSubmission, writer: &TapeWriter) {
-    match persist_request(&pending.payload, writer) {
+fn persist(pending: PendingSubmission, writer: &TapeWriter, publication: &mut Publication) {
+    match record_request(&pending.payload, writer, publication) {
         Ok(seq) => {
             let _ = pending.reply(true, &format!("recorded:{}", seq.0));
         }
@@ -266,9 +266,9 @@ fn persist(pending: PendingSubmission, writer: &TapeWriter) {
     }
 }
 
-pub fn serve(submissions: Submissions, writer: Arc<TapeWriter>, stop: StopSignal) {
+pub(crate) fn serve(submissions: Submissions, writer: Arc<TapeWriter>, stop: StopSignal, mut publication: Publication) {
     if let Err(err) =
-        crate::orders::serve_records(submissions, &stop, |request| persist(request, &writer))
+        crate::orders::serve_records(submissions, &stop, |request| persist(request, &writer, &mut publication))
     {
         eprintln!("capture: derived record listener failed: {err}");
         stop.trigger("decision_listener_failed");
@@ -282,6 +282,10 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use tape::store::{TapeConfig, TapeReader};
+
+    fn persist_request(bytes: &[u8], writer: &TapeWriter) -> Result<Seq, String> {
+        record_request(bytes, writer, &mut Publication::new(None))
+    }
 
     fn blob_request(reference: EconomicBlobRef, cut: u64) -> Value {
         json!({

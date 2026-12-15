@@ -503,7 +503,7 @@ enum Source {
     /// The reader the channel's declaration binds, whose book events are applied as integers: a
     /// channel whose books no declared record states (Kalshi's SBE books among them).
     Decoded {
-        codecs: Arc<Codecs>,
+        decoder: Box<crate::SessionDecoder>,
         account: String,
         stream_id: u64,
         pairs: Vec<(Figure, Figure)>,
@@ -524,6 +524,7 @@ pub struct BookReader {
     channel: String,
     source: Source,
     books: StreamBooks,
+    events: Option<Vec<Event>>,
     changed: Vec<usize>,
     /// The listings the last frame stated a full book of, or changes to: registry and code, in
     /// `names`.
@@ -544,6 +545,32 @@ fn note(stated: &mut Vec<(Range<usize>, Range<usize>)>, names: &mut String, regi
 fn changed_book(changed: &mut Vec<usize>, at_book: usize) {
     if changed.last() != Some(&at_book) {
         changed.push(at_book);
+    }
+}
+
+fn retire_stream(books: &mut StreamBooks, changed: &mut Vec<usize>) {
+    for place in 0..books.len() {
+        if let Some(book) = books.book_mut(place).filter(|book| book.held) {
+            book.retire();
+            changed.push(place);
+        }
+    }
+}
+
+fn retire_listing(
+    books: &mut StreamBooks,
+    changed: &mut Vec<usize>,
+    listing: &exact::name::Agreement,
+    extent: BookExtent,
+) {
+    if extent == BookExtent::Full {
+        let id = listing.id();
+        if let Some(place) = books.find(id.registry(), id.code()) {
+            if let Some(book) = books.book_mut(place).filter(|book| book.held) {
+                book.retire();
+                changed.push(place);
+            }
+        }
     }
 }
 
@@ -570,7 +597,7 @@ impl BookReader {
     /// `stream_id` of `origin`, signed in as `account` (empty for a public one).
     pub(crate) fn decoded(codecs: Arc<Codecs>, origin: &str, channel: &str, account: &str, stream_id: u64, binary: Option<Binary>) -> Self {
         let source = Source::Decoded {
-            codecs,
+            decoder: Box::new(crate::SessionDecoder::with_codecs(codecs)),
             account: account.to_owned(),
             stream_id,
             pairs: Vec::new(),
@@ -586,6 +613,7 @@ impl BookReader {
             channel: channel.to_owned(),
             source,
             books: StreamBooks::default(),
+            events: None,
             changed: Vec::new(),
             stated: Vec::new(),
             names: String::new(),
@@ -599,7 +627,8 @@ impl BookReader {
         self.changed.clear();
         self.stated.clear();
         self.names.clear();
-        let Self { origin, channel, source, books, changed, stated, names } = self;
+        self.events = None;
+        let Self { origin, channel, source, books, changed, stated, names, events: decoded } = self;
         match source {
             Source::Declared(declared) => {
                 let Declared { message, statement, frame, buffers } = &mut **declared;
@@ -640,14 +669,24 @@ impl BookReader {
                     }
                 }
             }
-            Source::Decoded { codecs, account, stream_id, pairs, updates, binary } => {
+            Source::Decoded { decoder, account, stream_id, pairs, updates, binary } => {
                 // A binary frame of a channel whose reader reads a binary schema: its book straight
                 // from the schema's integers, as the reader reads the same frame.
                 let binary_frame = payload.first().is_some_and(|byte| *byte != b'{');
                 if let Some((schema, book)) = binary.as_deref_mut().filter(|_| binary_frame) {
                     book.clear();
                     match schema {
-                        Binary::KalshiPredictions => crate::kalshi_sbe::read_books(channel, payload, false, book)?,
+                        Binary::KalshiPredictions => {
+                            let yes = matches!(decoder.kalshi_use_yes_price.get(stream_id), Some(true));
+                            crate::kalshi_sbe::read_books(channel, payload, yes, book)?;
+                            let delivery = decoder.book_delivery(origin, channel, *stream_id, payload, book.stated.is_some())?;
+                            if delivery.retire {
+                                retire_stream(books, changed);
+                            }
+                            if decoder.kalshi_removed.get(stream_id).is_some_and(|removed| removed.contains(&book.code)) {
+                                return Ok(changed);
+                            }
+                        }
                         Binary::KalshiMargin => crate::kalshi_margin_sbe::read_books(channel, payload, book)?,
                     }
                     let (registry, code) = (book.registry.as_bytes(), book.code.as_bytes());
@@ -675,7 +714,15 @@ impl BookReader {
                     }
                     return Ok(changed);
                 }
-                let events = codecs.decode(origin, channel, account, *stream_id, payload)?;
+                let mut events = decoder.decode_inbound(origin, channel, account, *stream_id, payload)?;
+                let delivery = decoder.delivery(origin, channel, *stream_id, payload, &events)?;
+                if delivery.retire {
+                    retire_stream(books, changed);
+                }
+                if let Some((listing, extent)) = decoder.take_retired_subscription() {
+                    retire_listing(books, changed, &listing, extent);
+                }
+                decoder.retain_subscribed(*stream_id, &mut events);
                 for event in &events {
                     let taken = if let Event::BookSnapshot { listing, extent: BookExtent::Full, bids, asks, sequence, .. } = event {
                         pairs.clear();
@@ -703,9 +750,28 @@ impl BookReader {
                         changed_book(changed, at_book);
                     }
                 }
+                *decoded = Some(events);
             }
         }
         Ok(changed)
+    }
+
+    /// Any events already read while applying the last book. A socket can
+    /// publish a frame's other values without decoding its body a second time.
+    pub fn take_events(&mut self) -> Option<Vec<Event>> {
+        self.events.take()
+    }
+
+    /// Bind the stream's native requests and immediately withdraw cancelled
+    /// subscriptions. These are the bytes the session decoder sees on tape.
+    pub fn outbound(&mut self, payload: &[u8]) -> &[usize] {
+        self.changed.clear();
+        if let Source::Decoded { decoder, stream_id, .. } = &mut self.source {
+            for (listing, extent) in decoder.observe_outbound(&self.origin, &self.channel, *stream_id, payload) {
+                retire_listing(&mut self.books, &mut self.changed, &listing, extent);
+            }
+        }
+        &self.changed
     }
 
     /// The listings the last frame read stated a full book of, or changes to one, in order: each

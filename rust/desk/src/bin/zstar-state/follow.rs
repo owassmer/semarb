@@ -217,6 +217,9 @@ pub(super) fn rebuild(
         Some(restored) => (restored.publisher, Some(restored.checkpoint), restored.applied),
         None => (Publisher::new(Intake::with_blob_store(blobs.clone())), None, 0),
     };
+    if !publisher.fold().full_observations() {
+        return Err(format!("{} omits market observations required by Z* history", store.display()));
+    }
     let folded_from = publisher.taken();
     let mut folded = 0u64;
     if folded_from < target {
@@ -237,7 +240,8 @@ pub(super) fn rebuild(
             }
             let published = publisher
                 .take(&env)
-                .map_err(|e| format!("fold the tape at {seq}: {e}"))?;
+                .map_err(|e| format!("fold the tape at {seq}: {e}"))?
+                .ok_or_else(|| format!("full observation fold skipped receipt {seq}"))?;
             history.advance(publisher.folded(), &published.step.transition)?;
             record_prints(&mut history, &published.step.transition)?;
             folded += 1;
@@ -247,7 +251,8 @@ pub(super) fn rebuild(
     if history.next() != next {
         history.reset(next)?;
     }
-    let replica = Replica::of(publisher.into_folded(), Some(blobs), next);
+    let chain = publisher.chain();
+    let replica = Replica::at(publisher.into_folded(), Some(blobs), next, chain);
     let restart = Restart {
         store,
         checkpoint,
@@ -289,6 +294,9 @@ impl BusTracker {
         )?;
         let mut follower =
             Follower::attach(ring, Replica::new(Some(blobs))).map_err(|e| format!("ring: {e}"))?;
+        if !follower.full_observations() {
+            return Err(format!("{} omits market observations required by Z* history", ring.display()));
+        }
         let mut resyncs = 0u64;
         let mut restarts = Vec::new();
         let start = follower.resumes_at();

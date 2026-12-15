@@ -27,6 +27,9 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 tape = { path = "../tape" }
 view = { path = "../view" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["thread"] }
+
 [dev-dependencies]
 evidence = { path = "../evidence" }
 

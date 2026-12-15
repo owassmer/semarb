@@ -137,7 +137,7 @@ struct Cold {
 impl Cold {
     fn new(dir: &Path) -> Cold {
         let blobs = TapeReader::open(dir).expect("open the tape").blob_store();
-        Cold { publisher: Publisher::new(Fold::with_blob_store(blobs)), chains: Vec::new() }
+        Cold { publisher: Publisher::new(Fold::exact_with_blob_store(blobs)), chains: Vec::new() }
     }
 
     /// This fold as it stood, carried on over the tape at `dir`, whose receipts before it are the
@@ -153,8 +153,9 @@ impl Cold {
         let mut reader = TapeReader::open_at(dir, Seq(self.publisher.taken())).expect("open the tape");
         while through.is_none_or(|through| self.publisher.taken() <= through) {
             let Some(env) = reader.read_next().expect("read the tape") else { break };
-            let published = self.publisher.take(&env).expect("fold");
-            self.chains.push((env.seq.0, published.chain));
+            if let Some(published) = self.publisher.take(&env).expect("fold") {
+                self.chains.push((env.seq.0, published.chain));
+            }
         }
     }
 }
@@ -229,6 +230,54 @@ fn copy_dir(from: &Path, to: &Path) {
             let _ = fs::copy(entry.path(), &target);
         }
     }
+}
+
+/// A receipt can be recorded while replay is still in the previous run. A stop
+/// carries only the bounded work already handed to the decoder. The next start
+/// crosses that exact cut and sees every receipt the writer acknowledged.
+#[test]
+fn recording_and_stopping_do_not_wait_for_replay() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let tape = scratch("behind");
+    let records = recorded();
+    seeded(&tape);
+    let writer = Arc::new(TapeWriter::open_live(&tape, TapeConfig::unbounded()).expect("open"));
+    let tap = writer.tap(applier::TAP_WINDOW).expect("tap");
+    let first = tap.first();
+    let stop = StopSignal::new();
+    let (handle, ledger) = applier::spawn(
+        Arc::clone(&writer), tap, None, Some(&ops()), 7, Arc::new(LatencyRegistry::new()), stop.clone(),
+    ).expect("start");
+    let (paused, wait) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let _read = ledger.ask_view(Seq(1), move |view| {
+        paused.send(view.cut_u64()).expect("signal replay");
+        resume.recv_timeout(Duration::from_secs(10)).expect("resume");
+    }).expect("ask during replay");
+    let cut = wait.recv_timeout(Duration::from_secs(10)).expect("first read");
+    assert!(cut < first.0);
+    writer.append_durable(Record::Began {
+        run_id: 7, monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(), binary_sha256: BUILD,
+    }).expect("new run");
+    let frame = records.into_iter().find(|r| matches!(r, Record::Frame { .. })).expect("recorded frame");
+    writer.append_durable(frame).expect("record while replay is behind");
+    let started = Instant::now();
+    stop.trigger("behind");
+    release.send(()).expect("resume");
+    writer.close("behind").expect("close");
+    handle.join().expect("bounded stop");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let built = checkpointer(&tape, NonZeroU64::MIN);
+    let partial = built.last().expect("carry at partial stop").cut;
+    assert!(partial < first.0, "replay drained the backlog");
+    let restart = run(&tape, 8, |_| {}).expect("restart from partial cut");
+    assert_eq!(restart.checkpoint, partial);
+    let mut cold = Cold::new(&tape);
+    cold.catch_up(&tape, None);
+    holds_the_cold_fold(&tape, &cold, "partial stop");
+    fs::remove_dir_all(tape).expect("cleanup");
 }
 
 #[test]
@@ -314,7 +363,7 @@ fn the_checkpointer_builds_a_planes_checkpoints_under_its_own_build() {
     let mut publisher = Publisher::new(Fold::with_blob_store(reader.blob_store()));
     let mut last = None;
     while let Some(env) = reader.read_next().expect("read the tape") {
-        let published = publisher.take(&env).expect("fold");
+        let published = publisher.take(&env).expect("fold").expect("a whole fold steps on every receipt");
         let count = Counted::of(publisher.fold().count(), &published.step.receipt);
         store.append(&published, count).expect("store the step");
         last = Some((env.seq.0, published.chain));

@@ -55,6 +55,22 @@ pub fn cell_read_to_market(
     listing: &Agreement,
     cell: &CellRead,
 ) -> Result<view::Market, String> {
+    let (event, stamp, state, sequenced) = cell_read_to_snapshot(origin, listing, cell)?;
+    let mut market = view::Market::default();
+    market.apply_delivery(cell.receipt, stamp, &event, sequenced, None, |_| state);
+    Ok(market)
+}
+
+/// A cell's book as the full-book snapshot a fold applies, with the stamps of the receipt that
+/// changed it, the origin's state as the cell states it (its epoch, and not in maintenance: an
+/// origin's maintenance is its own cell's), and whether the venue sequences the book. The one
+/// conversion from a cell to the fold's market: [`cell_read_to_market`] applies it to a market of
+/// its own, [`crate::markets::Markets::overlay`] to a follower's.
+pub fn cell_read_to_snapshot(
+    origin: &str,
+    listing: &Agreement,
+    cell: &CellRead,
+) -> Result<(Event, Stamp, OriginState, bool), String> {
     if (cell.flags & NO_BOOK) != 0 {
         return Err("liquidity_authoritative_book_unestablished".to_owned());
     }
@@ -80,7 +96,6 @@ pub fn cell_read_to_market(
     } else {
         Some(cell.book_sequence)
     };
-    let mut market = view::Market::default();
     let event = Event::BookSnapshot {
         origin: origin.to_owned(),
         stream_id: cell.stream_id,
@@ -98,8 +113,7 @@ pub fn cell_read_to_market(
         epoch: cell.epoch,
         in_maintenance: false,
     };
-    market.apply_delivery(cell.receipt, stamp, &event, sequence.is_some(), None, |_| state);
-    Ok(market)
+    Ok((event, stamp, state, sequence.is_some()))
 }
 
 /// Convert a [`view::SocketBook`] replayed from tape into its exact [`CellRead`] representation:
@@ -456,13 +470,19 @@ fn project_decoded(
     }
     evidence.sort_unstable();
     evidence.dedup();
+    // The reservation cites all liquidity observations it consumes. A socket
+    // can have passed the ledger when it supplied those prices. Its evidence
+    // ends at the exclusive receipt frontier, independently of the decision.
+    let mut cut = view.cut_u64();
+    for used in &recorded {
+        let through = used.observation.cut.checked_add(1)
+            .ok_or("liquidity_record_sequence_overflow")?;
+        cut = cut.max(through);
+    }
     Ok((
         proposed,
         CheckedLiquidity {
-            reservation: RecordedLiquidityReservation {
-                cut: view.cut_u64(),
-                uses: recorded,
-            },
+            reservation: RecordedLiquidityReservation { cut, uses: recorded },
             evidence_seqs: evidence,
         },
     ))

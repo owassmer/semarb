@@ -32,7 +32,7 @@
       "rest/events_props": "catalog",
       "rest/events_closed": "catalog",
       "rest/markets": "catalog",
-      "rest/book": "market",
+      "rest/book": ["custody", "market", "catalog"],
       "rest/orders": "custody",
       "rest/order": "custody",
       "rest/positions": "custody",
@@ -42,8 +42,8 @@
     },
     "envelopes": {
       "ws/markets": [
-        {"place": "market", "json": {"tag": "marketData.state", "values": ["MARKET_STATE_OPEN", "INSTRUMENT_STATE_OPEN"]}},
-        {"place": ["market", "catalog"], "json": {"tag": "marketData.state", "values": ["MARKET_STATE_PREOPEN", "MARKET_STATE_SUSPENDED", "MARKET_STATE_HALTED", "MARKET_STATE_CLOSED", "MARKET_STATE_EXPIRED", "MARKET_STATE_TERMINATED", "MARKET_STATE_MATCH_AND_CLOSE_AUCTION", "INSTRUMENT_STATE_SUSPENDED", "INSTRUMENT_STATE_HALTED", "INSTRUMENT_STATE_CLOSED", "INSTRUMENT_STATE_PENDING", "INSTRUMENT_STATE_PREOPEN", "INSTRUMENT_STATE_MATCH_AND_CLOSE_AUCTION", "INSTRUMENT_STATE_EXPIRED", "INSTRUMENT_STATE_TERMINATED"]}},
+        {"place": "market", "json": {"tag": "marketData.state", "values": ["MARKET_STATE_OPEN", "INSTRUMENT_STATE_OPEN"]}, "restates_catalog": true},
+        {"place": ["custody", "market", "catalog"], "json": {"tag": "marketData.state", "values": ["MARKET_STATE_PREOPEN", "MARKET_STATE_SUSPENDED", "MARKET_STATE_HALTED", "MARKET_STATE_CLOSED", "MARKET_STATE_EXPIRED", "MARKET_STATE_TERMINATED", "MARKET_STATE_MATCH_AND_CLOSE_AUCTION", "INSTRUMENT_STATE_SUSPENDED", "INSTRUMENT_STATE_HALTED", "INSTRUMENT_STATE_CLOSED", "INSTRUMENT_STATE_PENDING", "INSTRUMENT_STATE_PREOPEN", "INSTRUMENT_STATE_MATCH_AND_CLOSE_AUCTION", "INSTRUMENT_STATE_EXPIRED", "INSTRUMENT_STATE_TERMINATED"]}},
         {"place": "market", "bodies": ["trade"]}
       ],
       "ws/private": [

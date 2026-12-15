@@ -1,0 +1,153 @@
+//! Custody and the sockets publish independently. The ledger chain names
+//! one prefix. Each market input keeps its own publication and both clocks.
+use super::{hex, Tally};
+use intake::{
+    bus::Follower,
+    markets::{Markets, Observed},
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::Path};
+use tape::shm::changes::Made;
+use view::{scoped_key, Stamp};
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Read {
+    run: u64,
+    begin: u64,
+    end: u64,
+    wall_ns: u64,
+    monotonic_ns: u64,
+    observations: String,
+    last_receipt: Option<u64>,
+    gaps: Vec<(u64, u64, u64)>,
+}
+
+impl Read {
+    pub(super) fn at(&self, custody: Stamp) -> Result<Stamp, String> {
+        if self.monotonic_ns < custody.monotonic_ns || self.wall_ns == 0 || self.end < self.begin {
+            return Err("valuation clock or market cursor regressed".into());
+        }
+        Ok(Stamp {
+            wall_ns: self.wall_ns,
+            monotonic_ns: self.monotonic_ns,
+        })
+    }
+}
+
+pub(super) struct Feed {
+    source: Markets,
+    begin: u64,
+    run: u64,
+    latest: Option<u64>,
+    last_ns: u64,
+    gaps: Vec<(u64, u64, u64)>,
+}
+
+impl Feed {
+    pub(super) fn open(ring: &Path) -> Result<Self, String> {
+        let source = Markets::open_oldest(ring).map_err(|e| format!("market changes: {e}"))?;
+        Ok(Self {
+            begin: source.position(),
+            run: source.run(),
+            source,
+            latest: None,
+            last_ns: 0,
+            gaps: Vec::new(),
+        })
+    }
+
+    pub(super) fn drain(
+        &mut self,
+        follower: &mut Follower,
+        tally: &mut Tally,
+    ) -> Result<(), String> {
+        let mut changed = BTreeMap::new();
+        let mut latest = self.latest;
+        let mut last_ns = self.last_ns;
+        let mut record = |made: Made| {
+            latest = latest.max(Some(made.receipt));
+            last_ns = last_ns.max(made.monotonic_ns);
+        };
+        let overlaid =
+            tally.obs.overlay(
+                follower.market_mut(),
+                &mut self.source,
+                |change| match change {
+                    Observed::Book {
+                        slot,
+                        origin,
+                        listing,
+                        made,
+                        ..
+                    } => {
+                        record(made);
+                        changed.insert(slot, (origin, listing));
+                    }
+                    Observed::Print {
+                        origin,
+                        listing,
+                        print,
+                        made,
+                    } => {
+                        record(made);
+                        let price = view::q_at(print.price, print.price_scale);
+                        let size = view::q_at(print.quantity, print.quantity_scale);
+                        tally
+                            .rewards
+                            .print(&origin, &scoped_key(listing.id()), &price, &size);
+                    }
+                    Observed::Series(tick) => record(tick.made),
+                    Observed::Origin { made, .. }
+                    | Observed::Ended { made, .. }
+                    | Observed::Lifecycle { made, .. } => record(made),
+                    Observed::Discontinuity { run, from, to } => {
+                        self.gaps.push((run, from, to));
+                        changed.clear();
+                        tally.rewards.interrupt();
+                        tally.fills.interrupt();
+                    }
+                },
+            )?;
+        if self.source.run() != self.run {
+            return Err("market run differs from exact follower".into());
+        }
+        self.latest = latest;
+        self.last_ns = last_ns;
+        let folded = follower.folded();
+        if overlaid.reread {
+            for cell in folded.market.cells() {
+                tally
+                    .rewards
+                    .observe_book(folded, &cell.origin, &cell.listing);
+            }
+        } else {
+            for (_, (origin, listing)) in changed {
+                tally.rewards.observe_book(folded, &origin, &listing);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(
+        &mut self,
+        follower: &mut Follower,
+        tally: &mut Tally,
+    ) -> Result<Read, String> {
+        self.drain(follower, tally)?;
+        let clock = tape::clock::now();
+        if self.last_ns > clock.monotonic_ns {
+            return Err("market evidence is in the future".into());
+        }
+        let end = self.source.position();
+        Ok(Read {
+            run: self.run,
+            begin: std::mem::replace(&mut self.begin, end),
+            end,
+            wall_ns: clock.wall_ns,
+            monotonic_ns: clock.monotonic_ns,
+            observations: hex(&tally.obs.digest()),
+            last_receipt: self.latest,
+            gaps: std::mem::take(&mut self.gaps),
+        })
+    }
+}

@@ -1,7 +1,7 @@
 //! Local mode-0600 Unix domain socket boundary between key-less `desk` and key-holding `capture`.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -283,28 +283,125 @@ impl Submitter {
         pending.finish()
     }
 
-    /// Submit a complete frame without waiting for venue feedback. A caller
-    /// may then wait on physical WAL order before submitting the next leg.
-    pub fn begin(&self, payload: &[u8]) -> io::Result<PendingReply> {
-        if payload.len() > self.max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "submission exceeds maximum size",
-            ));
-        }
-        let len = u32::try_from(payload.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "submission length overflow")
-        })?;
-        let mut stream = UnixStream::connect(&self.path)?;
+    fn connect(&self) -> io::Result<UnixStream> {
+        let stream = UnixStream::connect(&self.path)?;
         stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+        Ok(stream)
+    }
+
+    /// Prepare a single-use connection off the publication thread. The
+    /// client starts its expiry before connect, never later than accept.
+    pub fn prepare(&self) -> io::Result<PreparedSubmission> {
+        let expires = Instant::now() + IO_TIMEOUT;
+        let stream = self.connect()?;
+        stream.set_nonblocking(true)?;
+        Ok(PreparedSubmission { stream, expires, max_bytes: self.max_bytes })
+    }
+
+    /// Submit a complete frame without waiting for venue feedback.
+    pub fn begin(&self, payload: &[u8]) -> io::Result<PendingReply> {
+        let header = header(payload, self.max_bytes)?;
+        let mut stream = self.connect()?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
-        stream.write_all(&len.to_le_bytes())?;
-        stream.write_all(payload)?;
-        stream.flush()?;
-        Ok(PendingReply {
-            stream,
-            status: None,
-        })
+        let mut offset = 0;
+        while offset < header.len() + payload.len() {
+            match write_chunk(&mut stream, &header, payload, offset) {
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(PendingReply { stream, status: None })
+    }
+}
+
+fn header(payload: &[u8], limit: usize) -> io::Result<[u8; 4]> {
+    if payload.len() > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "submission exceeds maximum size"));
+    }
+    let size = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "submission length overflow"))?;
+    Ok(size.to_le_bytes())
+}
+
+/// A partial transmission must be reconciled and cannot be retried from byte zero.
+#[derive(Debug)]
+pub enum WriteFailure {
+    Unsent(io::Error),
+    Uncertain(io::Error),
+}
+
+fn write_chunk(
+    stream: &mut UnixStream,
+    header: &[u8; 4],
+    payload: &[u8],
+    written: usize,
+) -> io::Result<usize> {
+    let mut frame = [IoSlice::new(header), IoSlice::new(payload)];
+    let mut remaining = &mut frame[..];
+    IoSlice::advance_slices(&mut remaining, written);
+    match stream.write_vectored(remaining)? {
+        0 => Err(io::ErrorKind::WriteZero.into()),
+        n => Ok(n),
+    }
+}
+
+pub struct PreparedSubmission {
+    stream: UnixStream,
+    expires: Instant,
+    max_bytes: usize,
+}
+
+impl PreparedSubmission {
+    pub fn expired(&self) -> bool {
+        Instant::now() >= self.expires
+    }
+
+    /// Only one nonblocking write on the market thread. A partial frame
+    /// carries its exact bytes, position and socket to the submission worker.
+    pub fn start(self, payload: Vec<u8>, authorized: impl FnOnce() -> bool) -> Result<Writing, WriteFailure> {
+        let header = header(&payload, self.max_bytes).map_err(WriteFailure::Unsent)?;
+        let mut frame = Writing { connection: self, header, payload, written: 0 };
+        frame.advance(authorized)?;
+        Ok(frame)
+    }
+}
+
+pub struct Writing {
+    connection: PreparedSubmission,
+    header: [u8; 4],
+    payload: Vec<u8>,
+    written: usize,
+}
+
+impl Writing {
+    pub fn complete(&self) -> bool {
+        self.written == self.header.len() + self.payload.len()
+    }
+
+    fn advance(&mut self, authorized: impl FnOnce() -> bool) -> Result<(), WriteFailure> {
+        let failure = |e| if self.written > 0 { WriteFailure::Uncertain(e) } else { WriteFailure::Unsent(e) };
+        if self.connection.expired() {
+            return Err(failure(io::ErrorKind::TimedOut.into()));
+        }
+        if !authorized() {
+            return Err(failure(io::ErrorKind::PermissionDenied.into()));
+        }
+        match write_chunk(&mut self.connection.stream, &self.header, &self.payload, self.written) {
+            Ok(n) => self.written += n,
+            Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
+            Err(e) => return Err(failure(e)),
+        }
+        Ok(())
+    }
+
+    /// Recheck until the final byte. Once sent, a reply must be collected
+    /// even if a new grant superseded this one in the meantime.
+    pub fn finish(mut self, mut authorized: impl FnMut() -> bool) -> Result<PendingReply, WriteFailure> {
+        while !self.complete() {
+            self.advance(&mut authorized)?;
+        }
+        Ok(PendingReply { stream: self.connection.stream, status: None })
     }
 }
 
@@ -352,6 +449,7 @@ impl PendingReply {
     /// recorded.
     pub fn reply(self) -> Result<String, Unrecorded> {
         let mut stream = self.stream;
+        stream.set_nonblocking(false).map_err(Unrecorded::Unanswered)?;
         let mut status = [0u8; 1];
         if let Some(byte) = self.status {
             status[0] = byte;
@@ -406,6 +504,52 @@ pub enum Unrecorded {
 mod tests {
     use super::*;
     use crate::clock::now;
+
+    #[test]
+    fn revocation_prevents_the_first_byte_and_stops_a_partial_frame() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let connection = || PreparedSubmission {
+            stream: client.try_clone().unwrap(),
+            expires: Instant::now() + IO_TIMEOUT,
+            max_bytes: MAX_SUBMISSION_BYTES,
+        };
+        let bytes = vec![0x41; MAX_SUBMISSION_BYTES];
+        let length = header(&bytes, MAX_SUBMISSION_BYTES).unwrap();
+        assert!(matches!(connection().start(vec![1], || false), Err(WriteFailure::Unsent(_))));
+        let frame = connection().start(bytes.clone(), || true).unwrap();
+        assert!(!frame.complete());
+        assert!(matches!(frame.finish(|| false), Err(WriteFailure::Uncertain(_))));
+        drop(client);
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).unwrap();
+        assert_eq!(received[..4], length);
+        assert!(received.len() < length.len() + bytes.len());
+        assert_eq!(received[4..], bytes[..received.len() - 4]);
+    }
+
+    #[test]
+    fn a_short_write_resumes_on_its_original_socket_and_exact_offset() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let connection = PreparedSubmission {
+            stream: client,
+            expires: Instant::now() + IO_TIMEOUT,
+            max_bytes: MAX_SUBMISSION_BYTES,
+        };
+        let bytes = vec![0x41; MAX_SUBMISSION_BYTES];
+        let frame = connection.start(bytes.clone(), || true).unwrap();
+        assert!(!frame.complete());
+        let reader = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            server.read_to_end(&mut received).unwrap();
+            received
+        });
+        drop(frame.finish(|| true).unwrap());
+        let received = reader.join().unwrap();
+        assert_eq!(received[..4], header(&bytes, MAX_SUBMISSION_BYTES).unwrap());
+        assert_eq!(&received[4..], &bytes);
+    }
 
     #[test]
     fn incomplete_read_keeps_deadline_and_payload() {

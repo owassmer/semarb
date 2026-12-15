@@ -55,8 +55,10 @@ use wire::write::WriteProbe;
 pub mod audit;
 mod broker;
 pub mod catalog;
+mod pins;
 #[cfg(test)]
 mod drills;
+mod exercise;
 mod http;
 pub use catalog::CatalogClient;
 use crate::applier::{Ended, Ledger};
@@ -671,6 +673,7 @@ fn extract_reply_order_id(body: &[u8], path: &[String]) -> Option<String> {
 /// admitting orders strictly on Plane 1 Custody (`Ledger::as_custody`).
 #[derive(Clone, Debug, Default)]
 pub struct PlaneBoundaryConfig {
+    pub(crate) grants: crate::decisions::grants::Shared,
     /// Mode-`0600` Plane 3 `catalog` Unix socket path (`<tape_dir>/catalog`) for on-demand and
     /// reactive listing pinning (`CatalogRequest::Pin` -> `capture:custody/pin-listing`).
     pub catalog_socket: Option<PathBuf>,
@@ -679,18 +682,9 @@ pub struct PlaneBoundaryConfig {
     pub cells_path: Option<PathBuf>,
 }
 
-/// One durable `capture:custody/pin-listing` committed by this boundary whose receipt has not yet
-/// reached the custody fold (`seq >= cut`), overlaid onto `as_custody` so pre-admission pinning
-/// never stalls waiting for the fold.
-#[derive(Clone)]
-pub struct PendingPin {
-    pub seq: u64,
-    pub stamp: view::Stamp,
-    pub pin: view::PinListing,
-}
-
 #[derive(Default)]
 struct OrderInbox {
+    grants: crate::decisions::grants::Shared,
     broker: broker::Pool,
     partial: Vec<Incoming>,
     complete: VecDeque<PendingSubmission>,
@@ -706,18 +700,12 @@ struct OrderInbox {
     pending_guard_cancels: VecDeque<(Option<Instant>, CachedLiveOrder)>,
     /// Highest `reading.cut` stamped by this boundary so far, preserving monotone replay cuts.
     last_reading_cut: u64,
-    /// Durable `PinListing` records sequenced by this boundary and not yet folded into custody.
-    pending_pins: Vec<PendingPin>,
-    /// Plane 3 `catalog` Unix socket client for pre-admission and reactive pinning.
-    catalog: Option<CatalogClient>,
+    /// Deduplicated asynchronous catalog acquisition, independent of cancellation.
+    catalog: Option<pins::Lane>,
     /// Plane 2 shared-memory book cells path + reader for lock-free taking-order depth checks.
     cells_path: Option<PathBuf>,
-    cells: Option<tape::shm::cells::CellsReader>,
+    cells: Option<exercise::Reader>,
     cell_scratch: tape::shm::cells::CellRead,
-    /// Last custody cut scanned for `unpinned_account_listings()` (reactive restart pinning).
-    last_unpinned_scan_cut: u64,
-    /// Listings whose catalog pin was refused at a given cut, preventing hot retry loops.
-    pin_refused_at_cut: BTreeMap<(String, view::Key), u64>,
     /// Reusable target URL buffer for zero-allocation hot guard-cancel rendering.
     cancel_target_buf: String,
     /// Reusable wire JSON body buffer for zero-allocation hot guard-cancel rendering.
@@ -749,32 +737,14 @@ pub(crate) fn serve_records(
 }
 
 impl OrderInbox {
-    /// Fetch a validated [`view::PinListing`] from Plane 3's `catalog` Unix socket, commit it
-    /// durably to the permanent tape (`capture:custody/pin-listing`), and record it in
-    /// `self.pending_pins` for immediate zero-stall admission overlay.
-    fn pin_from_catalog(
-        &mut self,
-        writer: &Arc<TapeWriter>,
-        origin: &str,
-        listing: &exact::name::Agreement,
-    ) -> Result<u64, String> {
-        let Some(client) = self.catalog.as_mut() else {
-            return Err("listing_not_declared".to_owned());
-        };
-        let pin = client.pin(origin, listing)?;
-        let env = writer
-            .append_durable(intake::pin::encode_record(&pin))
-            .map_err(|err| format!("pin_listing_wal_failed:{err}"))?;
-        let seq = env.seq.0;
-        self.pending_pins.push(PendingPin {
-            seq,
-            stamp: view::Stamp {
-                wall_ns: env.stamp.wall_ns,
-                monotonic_ns: env.stamp.monotonic_ns,
-            },
-            pin,
-        });
-        Ok(seq)
+    fn cells_reader(&mut self) -> Option<exercise::Reader> {
+        if self.cells.is_none() {
+            let Ok(reader) = tape::shm::cells::CellsReader::open(self.cells_path.as_ref()?) else {
+                return None;
+            };
+            self.cells = Some(Arc::new(std::sync::Mutex::new(reader)));
+        }
+        self.cells.clone()
     }
 
     /// Lock-free read of `(slot, CellRead)` from Plane 2's shared-memory book cells file
@@ -784,13 +754,8 @@ impl OrderInbox {
         origin: &str,
         listing: &exact::name::Agreement,
     ) -> Option<(u32, tape::shm::cells::CellRead)> {
-        let path = self.cells_path.as_ref()?;
-        if self.cells.is_none() {
-            if let Ok(reader) = tape::shm::cells::CellsReader::open(path) {
-                self.cells = Some(reader);
-            }
-        }
-        let reader = self.cells.as_mut()?;
+        let cells = self.cells_reader()?;
+        let Ok(mut reader) = cells.try_lock() else { return None };
         let slot = reader.slot(origin, listing.id().registry(), listing.id().code())?;
         if reader.read(slot, &mut self.cell_scratch) {
             Some((slot, self.cell_scratch.clone()))
@@ -805,6 +770,7 @@ impl OrderInbox {
             .chain(self.deferred.iter().map(|v| &v.2))
             .chain(self.connecting.iter().map(|v| &v.3))
             .chain(self.broker.waiting.iter().map(|v| &v.2))
+            .chain(self.catalog.iter().flat_map(pins::Lane::pending))
             .map(|p| p.payload.len())
             .sum::<usize>()
     }
@@ -907,6 +873,7 @@ impl OrderInbox {
                         + self.deferred.len()
                         + self.connecting.len()
                         + self.broker.submit_count()
+                        + self.catalog.iter().flat_map(pins::Lane::pending).count()
                         >= self.limit
                     {
                         peer.reject("submission_overload");
@@ -1040,7 +1007,7 @@ pub fn serve_order_boundary(
 }
 
 /// Plane 1 Custody order boundary: reads custody state strictly through `ledger.as_custody(...)`
-/// overlaid with `pending_intents` + `pending_pins`, pins unpinned listings on demand and
+/// overlaid with `pending_intents`, pins unpinned listings on demand and
 /// reactively over Plane 3's `catalog` Unix socket (`planes.catalog_socket`), and checks taking-
 /// order displayed liquidity directly against Plane 2's shared-memory book cells
 /// (`planes.cells_path`). Resting `post_only` orders need no book read and `GuardBreach` cancels
@@ -1131,18 +1098,29 @@ pub fn serve_order_boundary_with_planes(
             return;
         }
     };
+    let limit = if slots == 0 {
+        usize::try_from(crate::raise_nofile_limit() / 3).expect("host descriptor count")
+    } else {
+        slots
+    };
+    let catalog = match planes.catalog_socket.map(|path| {
+        pins::Lane::open(path, writer.clone(), ledger.clone(), stop.clone(), broker_wake.clone(), limit)
+    }).transpose() {
+        Ok(lane) => lane,
+        Err(err) => {
+            eprintln!("capture: catalog worker: {err}");
+            stop.trigger("catalog_worker_launch_failed");
+            lane.join(&stop);
+            return;
+        }
+    };
     let mut inbox = OrderInbox {
-        limit: if slots == 0 {
-            usize::try_from(crate::raise_nofile_limit() / 3).expect("host descriptor count")
-        } else {
-            slots
-        },
-        catalog: planes.catalog_socket.map(CatalogClient::new),
+        grants: planes.grants,
+        limit,
+        catalog,
         cells_path: planes.cells_path,
         ..OrderInbox::default()
     };
-    // Reactive startup pin for any adopted held orders, positions, or fills discovered on restart.
-    pin_unpinned_account_listings(&ledger, &writer, &mut inbox);
     loop {
         while let Some((dispatch, done)) = lane.next() {
             if let Some((conn, guard)) = done.idle {
@@ -1218,14 +1196,23 @@ pub fn serve_order_boundary_with_planes(
                 inbox.complete.push_back(req);
             }
         }
+        if let Some(catalog) = &mut inbox.catalog {
+            if let Err(reason) = catalog.collect(&mut inbox.complete) {
+                stop.trigger(reason);
+                break;
+            }
+        }
         // A cancel is taken before any order waiting with it: it only reduces what is held.
         let next = match inbox.complete.iter().position(cancels) {
             Some(at) => inbox.complete.remove(at),
             None => inbox.complete.pop_front(),
         };
         let Some(pending) = next else {
-            if inbox.catalog.is_some() {
-                pin_unpinned_account_listings(&ledger, &writer, &mut inbox);
+            if let Some(catalog) = &mut inbox.catalog {
+                if let Err(reason) = catalog.adopt(&ledger, &inbox.grants) {
+                    stop.trigger(reason);
+                    break;
+                }
             }
             if let Err(err) = inbox.wait(&submissions, &poll) {
                 eprintln!("capture: order-boundary poll: {err}");
@@ -1524,6 +1511,7 @@ struct PreparedSubmission {
     decoded: Option<(DecodedOrderWire, Q, Q)>,
     cancel_client_order_id: Option<String>,
     cancel_order_ids: Vec<String>,
+    authorized: Option<Arc<view::Exercise>>,
     decision: Option<view::DecisionRef>,
 }
 
@@ -1647,6 +1635,13 @@ fn write_prepared_wal_bytes(
     if let Some(decision) = &prep.decision {
         out.extend_from_slice(b",\"decision\":");
         write_decision_json_bytes(&mut out, decision);
+    }
+    if let Some(request) = &prep.authorized {
+        use view::encoding::Encoded;
+        let mut bytes = Vec::new();
+        request.encode(&mut bytes);
+        out.extend_from_slice(b",\"authorized_request\":");
+        write_byte_array_json(&mut out, &bytes);
     }
     out.extend_from_slice(b",\"admitted\":");
     write_reading_json_bytes(
@@ -1790,6 +1785,7 @@ fn prepare_request_bytes(
                 decoded: Some((wire, debit, loss)),
                 cancel_client_order_id: None,
                 cancel_order_ids: Vec::new(),
+                authorized: None,
                 decision: request.decision.clone(),
             })
         }
@@ -1860,6 +1856,7 @@ fn prepare_request_bytes(
                 decoded: None,
                 cancel_client_order_id: Some(original_client_id.to_owned()),
                 cancel_order_ids: vec![order_id],
+                authorized: None,
                 decision: request.decision.clone(),
             })
         }
@@ -2322,7 +2319,7 @@ pub fn wire_request(folded: &view::Folded, request: &OrderRequest, local: &Local
 /// send the venue wire a request becomes, to put bodies no request can produce in front of
 /// [`admit`]; no other build reads one.
 enum Asked {
-    Request(Box<OrderRequest>),
+    Request(Arc<view::Exercise>),
     #[cfg(test)]
     Wire(Value),
 }
@@ -2331,14 +2328,15 @@ enum Asked {
 fn cancels(pending: &PendingSubmission) -> bool {
     matches!(
         Asked::read(&pending.payload),
-        Ok((Asked::Request(request), _, _)) if matches!(request.act, Act::Cancel { .. })
+        Ok((Asked::Request(exercise), _, _)) if matches!(exercise.request.act, Act::Cancel { .. })
     )
 }
 
 impl Asked {
     /// The submission, with the order id and origin it names.
     fn read(payload: &[u8]) -> Result<(Self, String, String), &'static str> {
-        if let Ok(request) = view::encoding::decode_all::<OrderRequest>(payload) {
+        if let Some(exercise) = exercise::decode(payload) {
+            let request = &exercise.request;
             if request.client_order_id.is_empty() {
                 return Err("missing_client_order_id");
             }
@@ -2346,7 +2344,7 @@ impl Asked {
                 return Err("missing_origin");
             }
             let (id, origin) = (request.client_order_id.clone(), request.origin.clone());
-            return Ok((Self::Request(Box::new(request)), id, origin));
+            return Ok((Self::Request(Arc::new(exercise)), id, origin));
         }
         #[cfg(test)]
         {
@@ -2759,50 +2757,6 @@ pub fn admit_with_overlay_and_cell(
     })
 }
 
-/// Reactive pinning for any account-referenced listing (`unpinned_account_listings()`) discovered
-/// on restart (adopted held orders, positions, fills) whose declaration is not yet in Plane 1
-/// Custody. Commits durable `capture:custody/pin-listing` records via Plane 3's `catalog` socket.
-fn pin_unpinned_account_listings(
-    ledger: &Ledger,
-    writer: &Arc<TapeWriter>,
-    inbox: &mut OrderInbox,
-) {
-    if !inbox.catalog.as_ref().is_some_and(|c| c.path().exists()) {
-        return;
-    }
-    let Ok((cut, missing)) = ledger.view_as_folded(|view| {
-        (view.cut_u64(), view.unpinned_account_listings())
-    }) else {
-        return;
-    };
-    inbox.pending_pins.retain(|p| p.seq >= cut);
-    if cut <= inbox.last_unpinned_scan_cut && missing.is_empty() {
-        return;
-    }
-    inbox.last_unpinned_scan_cut = cut;
-    for (origin, listing) in missing {
-        let key = view::scoped_key(listing.id());
-        if inbox
-            .pending_pins
-            .iter()
-            .any(|p| p.pin.origin == origin && p.pin.listing == listing)
-        {
-            continue;
-        }
-        if inbox.pin_refused_at_cut.get(&(origin.clone(), key.clone())) == Some(&cut) {
-            continue;
-        }
-        if let Err(err) = inbox.pin_from_catalog(writer, &origin, &listing) {
-            inbox.pin_refused_at_cut.insert((origin.clone(), key), cut);
-            eprintln!(
-                "capture: reactive pin {} {:?} deferred: {err}",
-                origin,
-                String::from_utf8_lossy(listing.id().code())
-            );
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn handle_order(
     pending: PendingSubmission,
@@ -2827,7 +2781,7 @@ fn handle_order(
         }
     };
     let request_guards = match &asked {
-        Asked::Request(request) => request.guards.clone(),
+        Asked::Request(exercise) => exercise.request.guards.clone(),
         #[cfg(test)]
         Asked::Wire(_) => Vec::new(),
     };
@@ -2849,43 +2803,38 @@ fn handle_order(
             .map(|(host, sess)| (host.clone(), (sess.account.clone(), sess.client_id)))
             .collect(),
     };
-    // Pre-admission pinning: if `Act::Enter` names a listing not yet pinned in Plane 1 Custody
-    // (or in `inbox.pending_pins`) and a Plane 3 `catalog` socket is configured, fetch its
-    // `PinListing`, commit durable `capture:custody/pin-listing` to tape, and overlay it so
-    // admission never stalls waiting for the custody fold.
+    // A first entry waits on the catalog lane. An adopted listing goes
+    // through the same admission path as every other entry.
     let enter_info = match &asked {
-        Asked::Request(request) => match &request.act {
+        Asked::Request(exercise) => match &exercise.request.act {
             Act::Enter {
                 listing, post_only, ..
             } => Some((listing.clone(), *post_only)),
             Act::Cancel { .. } => None,
         },
+        // A wire order names its listing as the typed one does once read against the state: a
+        // taking order's depth is then read from its book's cell, as production's is.
         #[cfg(test)]
-        Asked::Wire(_) => None,
-    };
-    if let Some((ref listing, _)) = enter_info {
-        if inbox.catalog.as_ref().is_some_and(|c| c.path().exists()) {
-            let listing_check = listing.clone();
-            let already_known = inbox
-                .pending_pins
-                .iter()
-                .any(|p| p.pin.origin == origin && p.pin.listing == *listing)
-                || match ledger.view_as_folded(move |view| view.listing(&listing_check).is_some()) {
-                    Ok(present) => present,
-                    Err(Ended) => {
-                        stop.trigger("order_boundary_ledger_ended");
-                        let _ = pending.reply(false, "ledger_ended");
-                        return;
-                    }
-                };
-            if !already_known {
-                if let Err(reason) = inbox.pin_from_catalog(writer, origin, listing) {
-                    let _ = pending.reply(false, &reason);
+        Asked::Wire(wire) => {
+            let (named_by, body) = (origin.to_owned(), wire.get("body").cloned());
+            match ledger.as_folded(move |folded| {
+                let decoded = codec::order_wire::decode_order_wire(&named_by, body.as_ref()?, folded);
+                let Ok(decoded) = decoded else { return None };
+                let listing = folded.view.resolved_listing_by_code(&named_by, &decoded.listing_code)?;
+                Some((listing.agreement.clone(), decoded.post_only))
+            }) {
+                Ok(named) => named,
+                Err(Ended) => {
+                    stop.trigger("order_boundary_ledger_ended");
+                    let _ = pending.reply(false, "ledger_ended");
                     return;
                 }
             }
         }
-    }
+    };
+    let pin_required = enter_info.as_ref().map(|(listing, _)| {
+        (origin.to_owned(), listing.clone())
+    });
 
     // Plane 2 SHM book cell read (lock-free seqlock copy, ~100 ns) performed strictly on the
     // boundary thread before reading `as_custody`. Passive `post_only` orders and cancels skip it.
@@ -2894,14 +2843,10 @@ fn handle_order(
         _ => None,
     };
 
-    // Every order — enter and cancel — is admitted on Plane 1 Custody (`ledger.as_custody`)
-    // overlaid with this thread's own uncommitted intents (`inbox.pending_intents`) and durable
-    // pre-admission pins (`inbox.pending_pins`), so no order ever stalls behind universe market
-    // or catalog folds.
+    // Admission reads the actual custody cut and its outstanding local intents.
     let admission = {
         let local = local.clone();
         let overlay = inbox.pending_intents.clone();
-        let pending_pins = inbox.pending_pins.clone();
         let cached_keys: Vec<(LiveOrderKey, u64)> = inbox
             .live_cancels
             .iter()
@@ -2921,37 +2866,27 @@ fn handle_order(
                 })
                 .map(|(key, _)| key)
                 .collect();
-            let active_pins: Vec<&PendingPin> = pending_pins
-                .iter()
-                .filter(|pin| pin.seq >= cut)
-                .collect();
-            let overlaid = if active_pins.is_empty() {
-                None
-            } else {
-                let mut scratch = folded.clone();
-                for p in active_pins {
-                    if let Err(reason) =
-                        intake::pin::apply_pin_overlay(&mut scratch, cut, p.stamp, &p.pin)
-                    {
-                        return (cut, closed, Err(Refusal::reply(reason)));
-                    }
+            if let Some((origin, listing)) = pin_required {
+                let key = view::scoped_key(listing.id());
+                if folded.view.is_custody_only()
+                    && folded.view.held_pin(&key).is_none_or(|pin| pin.origin != origin)
+                {
+                    return (cut, closed, Err(listing));
                 }
-                Some(scratch)
-            };
-            let eval_folded = match overlaid.as_ref() {
-                Some(scratch) => scratch,
-                None => folded,
-            };
-            let cell_ref = if eval_folded.market.is_apart() {
+            }
+            let cell_ref = if folded.market.is_apart() {
                 shm_cell.as_ref().map(|(slot, cell)| (*slot, cell))
             } else {
                 None
             };
             let result = (|| match asked {
-                Asked::Request(request) => {
-                    let prep = prepare_request_bytes(eval_folded, &request, &local)?;
+                Asked::Request(exercise) => {
+                    let mut prep = prepare_request_bytes(folded, &exercise.request, &local)?;
+                    if prep.decision.is_some() {
+                        prep.authorized = Some(exercise);
+                    }
                     let admitted = admit_prepared_with_overlay_and_cell(
-                        eval_folded,
+                        folded,
                         &overlay,
                         &prep,
                         &local,
@@ -2962,7 +2897,7 @@ fn handle_order(
                 #[cfg(test)]
                 Asked::Wire(wire) => {
                     let admitted = admit_with_overlay_and_cell(
-                        eval_folded,
+                        folded,
                         &overlay,
                         &wire,
                         &local,
@@ -2971,19 +2906,29 @@ fn handle_order(
                     Ok((HandledSubmission::Wire(wire), admitted))
                 }
             })();
-            (cut, closed, result)
+            (cut, closed, Ok(result))
         };
         ledger.as_custody(read)
     };
     let (handled, admitted) = match admission {
         Ok((cut, closed, result)) => {
             inbox.pending_intents.retain(|intent| intent.seq >= cut);
-            inbox.pending_pins.retain(|pin| pin.seq >= cut);
             inbox.last_reading_cut = inbox.last_reading_cut.max(cut);
             for key in closed {
                 inbox.live_cancels.remove(&key);
                 ledger.guards().release(&key.0, &key.2);
             }
+            let result = match result {
+                Ok(result) => result,
+                Err(listing) => {
+                    if let Some(catalog) = &mut inbox.catalog {
+                        catalog.request(origin, &listing, cut, Some(pending));
+                    } else {
+                        let _ = pending.reply(false, "catalog_lookup_unavailable");
+                    }
+                    return;
+                }
+            };
             match result {
                 Ok(admitted) => admitted,
                 Err(Refusal {
@@ -3210,15 +3155,37 @@ fn handle_order(
 
     // Collect explicit evidence dependencies cited by the caller (if any) so rolling retention
     // preserves the exact frames supporting this order decision verbatim.
-    #[cfg(not(test))]
-    let evidence_seqs: Vec<Seq> = match &liquidity {
-        Some(admission) => admission.evidence_seqs.clone(),
-        None => Vec::new(), // A cancel consumes no new displayed liquidity.
-    };
-    #[cfg(test)]
     let mut evidence_seqs: Vec<Seq> = match &liquidity {
         Some(admission) => admission.evidence_seqs.clone(),
         None => Vec::new(), // A cancel consumes no new displayed liquidity.
+    };
+    let conditional = match &handled {
+        HandledSubmission::Prepared(prep) => prep.authorized.clone().filter(|order| !order.reads.is_empty()),
+        #[cfg(test)]
+        HandledSubmission::Wire(_) => None,
+    };
+    let market_check = if let Some(order) = conditional {
+        let Some(cells) = inbox.cells_reader() else {
+            let _ = pending.reply(false, "missing_market_cells");
+            return;
+        };
+        if !exercise::target_matches(&order, cell_witness.as_ref()) {
+            let _ = pending.reply(false, "market_target_mismatch");
+            return;
+        }
+        if let Err(reason) = exercise::validate(&order, &cells, run_id, clock::now().monotonic_ns) {
+            let _ = pending.reply(false, reason);
+            return;
+        }
+        for read in &order.reads {
+            let seq = Seq(read.cut - 1);
+            if !evidence_seqs.contains(&seq) {
+                evidence_seqs.push(seq);
+            }
+        }
+        Some((order, cells))
+    } else {
+        None
     };
     #[cfg(test)]
     if let HandledSubmission::Wire(req) = &handled {
@@ -3379,17 +3346,40 @@ fn handle_order(
         deadline_monotonic_ns: deadline_mono,
         payload: intent_meta,
     };
-    // An intent that cites a decision is written like any other. What a citation must satisfy
-    // was settled in the reading that admitted the order.
-    let append = writer
-        .append_durable_with_deps(intent, &evidence_seqs)
-        .map(Some);
-    let intent_seq = match append {
-        Ok(Some(env)) => env.seq.0,
-        Ok(None) => {
-            let _ = pending.reply(false, "superseded_or_reused_decision");
-            return;
+    // Serialize the grant consumption and WAL with publication. No request
+    // spends a grant while waiting on a socket, a quota permit or the fold.
+    let mut publication = None;
+    let append = match &handled {
+        HandledSubmission::Prepared(prep) if prep.decision.is_some() => {
+            let Ok(mut current) = inbox.grants.try_lock() else {
+                let _ = pending.reply(false, "decision_publication_in_progress");
+                return;
+            };
+            let Some(request) = prep.authorized.as_ref() else {
+                let _ = pending.reply(false, "invalid_authorized_request");
+                return;
+            };
+            if let Err(reason) = current.consume(request, clock::now().monotonic_ns) {
+                let _ = pending.reply(false, reason);
+                return;
+            }
+            if !is_cancel {
+                publication = Some(current.validity());
+            }
+            writer.append_durable_with_deps(intent, &evidence_seqs)
         }
+        HandledSubmission::Prepared(_) => {
+            if !is_cancel && !matches!(inbox.grants.try_lock(), Ok(book) if !book.names(client_order_id)) {
+                let _ = pending.reply(false, "missing_decision_reference");
+                return;
+            }
+            writer.append_durable_with_deps(intent, &evidence_seqs)
+        }
+        #[cfg(test)]
+        HandledSubmission::Wire(_) => writer.append_durable_with_deps(intent, &evidence_seqs),
+    };
+    let intent_seq = match append {
+        Ok(env) => env.seq.0,
         Err(err) => {
             eprintln!("capture: WAL OrderIntent F_FULLFSYNC failed: {err}");
             stop.trigger("wal_fsync_failed");
@@ -3433,6 +3423,18 @@ fn handle_order(
         deadline_mono,
         deadline_instant,
     );
+    if let Some(active) = publication {
+        probe.before_write(move || {
+            if let Some((exercise, cells)) = &market_check {
+                exercise::validate(exercise, cells, run_id, clock::now().monotonic_ns)
+                    .map_err(io::Error::other)?;
+            }
+            if active.strong_count() == 0 {
+                return Err(io::Error::other("decision_superseded"));
+            }
+            Ok(())
+        });
+    }
     let (status, accepted, detail, ack_frames): (
         DispatchStatus,
         bool,

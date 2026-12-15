@@ -930,6 +930,15 @@ impl Market {
         }
     }
 
+    /// `listing` ended, as a market kept from the cells learns it (the lane's mark that the
+    /// listing's cells retired, [`Event::ends`] as the fold read it): its cell retires at once,
+    /// under every origin, and its later book frames change nothing.
+    pub fn retire_ended_listing(&mut self, listing: &Agreement) {
+        let key = scoped_key(listing.id());
+        self.retire_listing(&key);
+        self.ending.retired.insert(key);
+    }
+
     /// Whether `listing`'s cell retired: its book frames change nothing.
     pub fn is_retired(&self, listing: &Agreement) -> bool {
         self.ending.retired.contains(&scoped_key(listing.id()))
@@ -1402,9 +1411,9 @@ impl Folded {
             Op::Apply { event, sequenced, sending_wall_ns } => {
                 return self.apply_delivery(cut, stamp, event, *sequenced, *sending_wall_ns);
             }
-            Op::RetireSubscription { .. } => {}
-            Op::RetireStreamBooks { origin, stream_id } => self.view.retire_stream_keeper(origin, *stream_id),
-            Op::RetireSessionBooks => self.view.retire_session(),
+            Op::RetireSubscription { .. } | Op::RetireStreamBooks { .. } | Op::RetireSessionBooks => {
+                self.view.apply_op(cut, stamp, op);
+            }
             Op::Advance
             | Op::DesignateAccount { .. }
             | Op::Observation(_)

@@ -94,7 +94,7 @@ fn restart(records: &[Envelope], chains: &[[u8; 32]], tape: &Path) -> Restarted 
     let mut divergence = None;
     let mut published = Vec::new();
     for (position, env) in records.iter().enumerate().skip(next) {
-        let step = publisher.take(env).expect("fold and publish");
+        let step = publisher.take(env).expect("fold and publish").expect("a whole fold steps on every receipt");
         if divergence.is_none() && step.chain != chains[position] {
             divergence = Some(position);
         }
@@ -175,7 +175,7 @@ fn straight(records: &[Envelope], stops: &[Stop]) -> Straight {
     let total = records.len();
     let (mut steps, mut chains, mut counts) = (Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total));
     for (position, env) in records.iter().enumerate() {
-        let published = publisher.take(env).expect("fold and publish");
+        let published = publisher.take(env).expect("fold and publish").expect("a whole fold steps on every receipt");
         let count = Counted::of(publisher.fold().count(), &published.step.receipt);
         if stops.iter().any(|stop| stop.carries.contains(&position) || stop.checkpoints.contains(&position)) {
             at.insert(position, publisher.snapshot().expect("the fold holds its session"));
@@ -341,9 +341,13 @@ fn a_store_crashed_inside_a_run_restarts_from_its_carried_checkpoint() {
     // refuses it, naming the file, rather than take a carried state for another record.
     let path = store_dir(&stops[2].tape, &BUILD).join(&newest);
     let mut bytes = fs::read(&path).expect("the carried checkpoint");
-    let mut cut = Vec::new();
-    view::encoding::Encoded::encode(&records[FIRST_RUN + 200].seq.0, &mut cut);
-    bytes[cut.len()] ^= 0x01;
+    let cut = records[FIRST_RUN + 200].seq.0;
+    let mut header = Vec::new();
+    view::encoding::Encoded::encode(&cut, &mut header);
+    view::encoding::Encoded::encode(&(cut + 1), &mut header);
+    let chain = &folded.chains[FIRST_RUN + 200];
+    assert_eq!(&bytes[header.len()..header.len() + chain.len()], chain);
+    bytes[header.len()] ^= 0x01;
     fs::write(&path, &bytes).expect("rewrite the carried checkpoint");
     let tape_next = records[records.len() - 1].seq.0 + 1;
     let begins_run = |at: u64| -> std::io::Result<bool> {
@@ -708,12 +712,13 @@ fn a_live_store_keeps_only_what_a_restart_reads() {
     let records = records();
     let total = records.len();
     // Checkpoints the fold writes itself at 500 and 1,200 end the store's segments there, so it
-    // holds three of each stream; a carried checkpoint at 1,800 falls in the third.
+    // holds three ledger segments. The market can skip an entire ledger segment.
     let stops = [Stop { tape: scratch("pruned"), last: total - 2, checkpoints: vec![500, 1_200], carries: vec![1_800], from_store: false, keep: Keep::Newest }];
     let folded = straight(&records, &stops);
     let tape = &stops[0].tape;
     let dir = store_dir(tape, &BUILD);
     let held = segment_names(&dir, "ledger");
+    let market_before = segment_names(&dir, "market");
     assert!(held.len() >= 3, "the store holds {held:?}");
 
     // The checkpointer builds at 1,800 and removes the segments wholly before the one holding it.
@@ -722,7 +727,11 @@ fn a_live_store_keeps_only_what_a_restart_reads() {
     let kept = segment_names(&dir, "ledger");
     assert_eq!(kept, held[held.len() - 1..].to_vec(), "the ledger segments kept");
     let market = segment_names(&dir, "market");
-    assert!(market.len() <= 1, "the market segments kept: {market:?}");
+    // Restart verifies the chain at the last market record through the checkpoint
+    // and reads every later segment, even when the first one starts after the cut.
+    let checkpoint = format!("market_{:020}.zst", records[1_800].seq.0);
+    let first = market_before.iter().rposition(|name| name <= &checkpoint).expect("a market segment before the checkpoint");
+    assert_eq!(market, market_before[first..], "the market segments kept");
 
     // A reader of the store's start is refused, naming the pruning; one reading a tape's history
     // passes the store over, saying why.
@@ -786,7 +795,7 @@ fn each_plane_keeps_a_store_of_its_own_and_its_checkpoints_are_built_from_it() {
     let mut own = BTreeMap::new();
     let mut publisher = Publisher::new(Fold::new());
     for (position, env) in records.iter().enumerate().take(1_201) {
-        let published = publisher.take(env).expect("fold and publish");
+        let published = publisher.take(env).expect("fold and publish").expect("a whole fold steps on every receipt");
         let count = Counted::of(publisher.fold().count(), &published.step.receipt);
         let carries = [position == custody_last, catalog_carries.contains(&position)];
         let mut carried = Vec::new();
@@ -929,6 +938,46 @@ fn seeded(dir: &Path, records: &[Envelope]) -> Vec<Envelope> {
     read
 }
 
+/// With no full checkpoint, the only description of the publisher is in the first
+/// carry after the gap. Replay the missing run under exactly those reader bindings.
+#[test]
+fn a_gap_before_the_first_checkpoint_keeps_the_publishers_session() {
+    let tape = scratch("first-gap");
+    let envs = seeded(&tape, &records());
+    let last = envs.last().expect("recorded tape ends in a stop");
+    for (dir, fold) in [
+        (store_dir(&tape, &BUILD), Fold::new().exact()),
+        (plane_dir(&tape, &BUILD, Plane::Custody), Fold::custody().for_plane(Plane::Custody)),
+        (plane_dir(&tape, &BUILD, Plane::Catalog), Fold::new().for_plane(Plane::Catalog)),
+    ] {
+        let mut store = Store::open_dir(&dir, 0).expect("new store");
+        let mut publisher = Publisher::new(fold);
+        for env in &envs {
+            let Some(step) = publisher.take(env).expect("straight fold") else { continue };
+            if env.seq == last.seq {
+                store.resume_after_gap(env.seq.0).expect("resume at stop");
+            } else if env.seq.0 != 0 {
+                continue;
+            }
+            let count = Counted::of(publisher.fold().count(), &step.step.receipt);
+            store.append(&step, count).expect("store boundary step");
+        }
+        let mut carried = Vec::new();
+        publisher.fold().carried(&mut carried).expect("session");
+        store.carry(&publisher.chain(), &carried).expect("first carry");
+        store.flush().expect("flush");
+        drop(store);
+        let built = advance(&dir, None, NonZeroU64::MIN, Keep::Newest, &mut |_| {}).expect("cross gap");
+        assert_eq!(built.len(), 1);
+        assert_eq!(built[0].cut, last.seq.0);
+        let restored = restore_dir(&dir, None, publisher.taken(), |at| begins_run(&tape, at))
+            .expect("restore").expect("checkpoint");
+        assert!(restored.publisher.snapshot().expect("restart") == publisher.snapshot().expect("straight"),
+            "replayed a different session in {}", dir.display());
+    }
+    fs::remove_dir_all(tape).expect("remove first-gap tape");
+}
+
 /// A store that fell behind and resumed past a gap ([`Store::resume_after_gap`]) is read up to
 /// the gap and refused at it by name; a restart takes the store up to the gap alone (its
 /// checkpoint, and the carried checkpoint before the gap) and folds the tape from there into the
@@ -951,7 +1000,7 @@ fn a_store_resumes_past_a_gap_and_a_restart_and_the_checkpointer_fold_the_tape_a
     let mut publisher = Publisher::new(Fold::new());
     let mut snapshot_past = None;
     for (position, env) in envs.iter().enumerate() {
-        let published = publisher.take(env).expect("fold and publish");
+        let published = publisher.take(env).expect("fold and publish").expect("a whole fold steps on every receipt");
         let count = Counted::of(publisher.fold().count(), &published.step.receipt);
         if position > after && position < resumes {
             continue;

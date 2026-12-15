@@ -969,7 +969,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
 
     let mut feed_live = |rec: Record| {
         let env = writer.append(rec).expect("append");
-        let published = publisher.take(&env).expect("fold and publish");
+        let published = publisher.take(&env).expect("fold and publish").expect("a whole fold steps on every receipt");
         let step = &published.step;
         assert!(
             step.decode_error.is_none(),
@@ -1206,7 +1206,7 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
             let read = session.take(&env, false, for_session.wait());
             let taken_staged = staged.take_sessioned(&env, read).expect("publish staged");
             sessioned += 1;
-            let taken_plain = plain.take(&env).expect("publish plain");
+            let taken_plain = plain.take(&env).expect("publish plain").expect("a whole fold steps on every receipt");
             assert!(
                 taken_ahead.step.transition == taken_plain.step.transition,
                 "the transition at seq {} differs when its frame was decoded ahead",

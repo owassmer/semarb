@@ -3,8 +3,8 @@
 //! The files grow with the books.
 //!
 //! A slot is interned once per book by name (origin, registry, code) and keeps its number for the
-//! life of the file set. Each slot has one writer at a time: the socket that holds the book
-//! claims it ([`Cells::claim`]) and releases it when it no longer does. The writer publishes the
+//! life of the file set. Sockets publishing the same book share one writer per slot.
+//! The writer publishes the
 //! book's whole state under a seqlock: the slot's sequence is odd while the writer stores and
 //! even once it has, so a reader copies the slot, checks the sequence did not move and was even,
 //! and otherwise copies again. A reader never waits on the writer, and the writer never learns a
@@ -31,7 +31,7 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::changes::ChangesWriter;
 use super::{invalid, to_u64, Map};
@@ -87,6 +87,10 @@ const S_VALUE: usize = 8;
 const S_VALID: usize = 24;
 // classified(wire_fact): series slot word offset of the value's scale and flags
 const S_SCALE: usize = 40;
+// classified(wire_fact): series slot word offset of where its unit is, segment and length, in the names (a book's counts word, which a series has none of)
+const S_UNIT: usize = 48;
+// classified(wire_fact): series slot word offset of its unit's offset in its names segment (a book's region word)
+const S_UNIT_OFFSET: usize = 56;
 // classified(wire_fact): the first byte of a series' name, which begins no origin's name, so a series and a book never share a name
 const SERIES_NAME: u8 = 1;
 // classified(wire_fact): bytes of one level, a price word and a quantity word
@@ -119,6 +123,9 @@ pub const NO_VALID_TIME: u8 = 16;
 /// No socket's stream wrote the slot (an origin's mark, a value a step stated): its stream word is
 /// 0 and means nothing.
 pub const NO_STREAM: u8 = 32;
+// classified(wire_fact): flag bit for a series quantity encoded as an exact binary64
+/// The series value carries finite IEEE-754 bits. Its decimal scale is zero.
+pub const BINARY: u8 = 64;
 
 /// One book's state as its writer publishes it.
 pub struct CellBook<'a> {
@@ -161,6 +168,63 @@ pub struct CellRead {
     pub asks: Vec<(i64, i64)>,
 }
 
+/// The overlapping sockets of a listing share this slot. Each keeps its most
+/// recent ladder so closing the latest socket can restore the next freshest.
+#[derive(Default)]
+pub struct BookWriters {
+    books: Vec<CellRead>,
+}
+
+impl BookWriters {
+    /// Select the published book by source receipt, even when two sockets finish
+    /// decoding in the opposite order. Withdrawing a non-current book is silent.
+    pub fn update(&mut self, stream: u64, epoch: u64, held: bool, fill: impl FnOnce(&mut CellRead)) -> Option<&CellRead> {
+        let previous = self.books.iter().max_by_key(|b| b.receipt).map(|b| b.stream_id);
+        if !held {
+            self.books.retain(|b| b.stream_id != stream);
+            if previous != Some(stream) {
+                return None;
+            }
+            if let Some(index) = self.books.iter().enumerate()
+                .filter(|(_, b)| b.epoch == epoch)
+                .max_by_key(|(_, b)| b.receipt).map(|(i, _)| i)
+            {
+                return self.books.get(index);
+            }
+        }
+        self.books.retain(|b| b.epoch >= epoch && b.flags & NO_BOOK == 0);
+        let book = match self.books.iter().position(|b| b.stream_id == stream) {
+            Some(index) => &mut self.books[index],
+            None => {
+                self.books.push(CellRead::default());
+                self.books.last_mut().expect("inserted book")
+            }
+        };
+        fill(book);
+        let latest = self.books.iter().max_by_key(|b| (b.epoch, b.receipt))?;
+        (latest.stream_id == stream).then_some(latest)
+    }
+}
+
+impl CellRead {
+    /// Borrow the stored levels for publication with the original source stamps.
+    pub fn as_book(&self) -> CellBook<'_> {
+        CellBook {
+            book_sequence: self.book_sequence,
+            receipt: self.receipt,
+            epoch: self.epoch,
+            wall_ns: self.wall_ns,
+            monotonic_ns: self.monotonic_ns,
+            stream_id: self.stream_id,
+            bid_scales: self.bid_scales,
+            ask_scales: self.ask_scales,
+            flags: self.flags,
+            bids: &self.bids,
+            asks: &self.asks,
+        }
+    }
+}
+
 fn name_of(origin: &str, registry: &[u8], code: &[u8]) -> Vec<u8> {
     let mut name = Vec::with_capacity(origin.len() + registry.len() + code.len() + 2);
     name.extend_from_slice(origin.as_bytes());
@@ -197,6 +261,16 @@ struct Shared(Map);
 // SAFETY: as above; no reference into the mapping outlives a call.
 unsafe impl Sync for Shared {}
 
+/// A restart must never truncate a mapping still held by a reader. The path
+/// changes in one rename, after the entire new mapping is ready.
+fn fresh_mapping(path: &Path, len: usize) -> io::Result<(PathBuf, File, Map)> {
+    let staged = path.with_added_extension(format!("new-{}", std::process::id()));
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).mode(0o644).open(&staged)?;
+    file.set_len(to_u64(len))?;
+    let map = Map::of(&file, len, true)?;
+    Ok((staged, file, map))
+}
+
 /// The segment files of one kind, mapped as they are made, by index.
 struct Segments {
     base: PathBuf,
@@ -216,9 +290,8 @@ impl Segments {
             return Ok(&map.0);
         }
         let path = segment_path(&self.base, self.kind, index);
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).mode(0o644).open(&path)?;
-        file.set_len(to_u64(len))?;
-        let map = Map::of(&file, len, true)?;
+        let (staged, file, map) = fresh_mapping(&path, len)?;
+        std::fs::rename(staged, path)?;
         let made = slot.get_or_init(|| (file, Shared(map)));
         Ok(&made.1 .0)
     }
@@ -252,6 +325,9 @@ struct Alloc {
     /// Listings that have ended, so a slot named after the end starts ended.
     ended: HashSet<(Vec<u8>, Vec<u8>)>,
     owners: HashMap<u32, u64>,
+    writers: HashMap<u32, Arc<Mutex<BookWriters>>>,
+    /// Each series slot's unit, as its writer stated it when it named the series.
+    units: HashMap<u32, Vec<u8>>,
     next: u64,
     names: Cursor,
     levels: Cursor,
@@ -270,18 +346,43 @@ pub struct Cells {
     changes: ChangesWriter,
 }
 
+fn origin_mark(map: &Map, at: usize) -> (u64, u64, bool) {
+    let seq = map.atomic_u64(at + D_SEQ);
+    loop {
+        let before = seq.load(Ordering::Acquire);
+        if before & 1 == 1 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let epoch = map.atomic_u64(at + D_EPOCH).load(Ordering::Relaxed);
+        let flags = map.atomic_u64(at + D_SCALES).load(Ordering::Relaxed).to_le_bytes()[4];
+        fence(Ordering::Acquire);
+        if seq.load(Ordering::Relaxed) == before {
+            return (before, epoch, flags & NO_BOOK != 0);
+        }
+    }
+}
+
 impl Cells {
     /// A new set of book cells at `path` for the writer's run `run`, and their change feed beside
     /// them (the same name with the extension `changes`). Every file is sparse: a slot, a name, a
     /// level or an entry takes memory once it is written.
     pub fn create(path: &Path, run: u64) -> io::Result<Self> {
         let changes = ChangesWriter::create(&path.with_extension("changes"), CHANGES, run)?;
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).mode(0o644).open(path)?;
-        file.set_len(to_u64(B_HEADER))?;
-        let header = Map::of(&file, B_HEADER, true)?;
+        let (staged, file, header) = fresh_mapping(path, B_HEADER)?;
         header.atomic_u64(B_RUN).store(run, Ordering::Relaxed);
         header.atomic_u64(B_SLOTS).store(0, Ordering::Relaxed);
         header.atomic_u64(0).store(BOOKS_MAGIC, Ordering::Release);
+        match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(prior) if prior.metadata()?.len() >= to_u64(B_HEADER) => {
+                let old = Map::of(&prior, B_HEADER, true)?;
+                old.atomic_u64(0).store(0, Ordering::Release);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        std::fs::rename(staged, path)?;
         Ok(Self {
             header: Shared(header),
             _file: file,
@@ -326,7 +427,7 @@ impl Cells {
         Ok((index, 0))
     }
 
-    fn intern(&self, alloc: &mut Alloc, name: Vec<u8>, book: Option<(u32, &[u8], &[u8])>) -> io::Result<u32> {
+    fn intern(&self, alloc: &mut Alloc, name: Vec<u8>, book: Option<(u32, &[u8], &[u8])>, unit: Option<&[u8]>) -> io::Result<u32> {
         if let Some(slot) = alloc.by_name.get(&name) {
             return Ok(*slot);
         }
@@ -352,6 +453,13 @@ impl Cells {
             None => 0,
         };
         map.atomic_u64(base + D_ORIGIN).store(origin, Ordering::Relaxed);
+        if let Some(unit) = unit {
+            let (segment, offset) = Self::place(&self.names, &mut alloc.names, unit.len(), NAME_SEGMENT)?;
+            self.names.get(segment).copy_in(offset, unit);
+            map.atomic_u64(base + S_UNIT_OFFSET).store(to_u64(offset), Ordering::Relaxed);
+            map.atomic_u64(base + S_UNIT).store((to_u64(segment) << 32) | to_u64(unit.len()), Ordering::Relaxed);
+            alloc.units.insert(slot, unit.to_vec());
+        }
         alloc.next += 1;
         alloc.by_name.insert(name, slot);
         // The name and the slot's words are in place before the count that publishes them.
@@ -368,8 +476,14 @@ impl Cells {
             return Ok(*slot);
         }
         // The origin's own slot first, so the book's slot names it.
-        let origin_slot = self.intern(&mut alloc, name_of(origin, b"", b""), None)?;
-        self.intern(&mut alloc, name, Some((origin_slot, registry, code)))
+        let origin_slot = self.intern(&mut alloc, name_of(origin, b"", b""), None, None)?;
+        self.intern(&mut alloc, name, Some((origin_slot, registry, code)), None)
+    }
+
+    /// Intern the writer once when a socket first sees this listing.
+    /// Unrelated slots have independent writers.
+    pub fn writers(&self, slot: u32) -> Arc<Mutex<BookWriters>> {
+        Arc::clone(self.lock().writers.entry(slot).or_default())
     }
 
     /// Make `owner` the one writer of `slot`, if no other holds it. Whether `owner` now does.
@@ -459,14 +573,24 @@ impl Cells {
         ended
     }
 
+    /// Intern an origin once per socket. The lane is the sole writer of this
+    /// descriptor, even while several sockets are reading its current epoch.
+    pub fn origin_slot(&self, origin: &str) -> io::Result<u32> {
+        self.intern(&mut self.lock(), name_of(origin, b"", b""), None, None)
+    }
+
+    /// Read the epoch and maintenance mark together before decoding a frame.
+    pub fn origin_state(&self, slot: u32) -> (u64, bool) {
+        let (map, at) = self.desc(slot);
+        let (_, epoch, halted) = origin_mark(map, at);
+        (epoch, halted)
+    }
+
     /// Publish `origin`'s state: its epoch, and whether it is in maintenance, while which a
     /// reader shows no book of the origin. Only one thread publishes origins' states. The origin's
     /// slot, and its sequence after.
     pub fn origin(&self, origin: &str, epoch: u64, in_maintenance: bool) -> io::Result<(u32, u64)> {
-        let slot = {
-            let mut alloc = self.lock();
-            self.intern(&mut alloc, name_of(origin, b"", b""), None)?
-        };
+        let slot = self.origin_slot(origin)?;
         let flags = if in_maintenance { NO_BOOK | NO_STREAM } else { NO_STREAM };
         let seq = self.write(slot, &CellBook { book_sequence: 0, receipt: 0, epoch, wall_ns: 0, monotonic_ns: 0, stream_id: 0, bid_scales: (0, 0), ask_scales: (0, 0), flags, bids: &[], asks: &[] })?;
         Ok((slot, seq))
@@ -476,10 +600,22 @@ impl Cells {
     /// the same slot for the life of the files, interned and published to readers the first time
     /// the series is named. The label tells apart the series one party publishes of one quantity
     /// (a volatility's bid, ask and mark; one statistic over two windows).
-    pub fn series(&self, party: (&[u8], &[u8]), quantity: (&[u8], &[u8]), label: &[u8]) -> io::Result<u32> {
+    ///
+    /// `unit` is the series' unit as its writer encodes it: what one of its values is a quantity
+    /// of (its writer's unit at scale one, since a value is held as the quantity). It is stored
+    /// with the name, before readers can see the slot, and read back with it
+    /// ([`CellsReader::series_unit`]). One name is one series of one unit, so a call that states
+    /// another unit for a named series is refused.
+    pub fn series(&self, party: (&[u8], &[u8]), quantity: (&[u8], &[u8]), label: &[u8], unit: &[u8]) -> io::Result<u32> {
         let name = series_name(party, quantity, label);
         let mut alloc = self.lock();
-        self.intern(&mut alloc, name, None)
+        if let Some(slot) = alloc.by_name.get(&name).copied() {
+            return match alloc.units.get(&slot) {
+                Some(stated) if stated.as_slice() == unit => Ok(slot),
+                Some(_) | None => Err(invalid("the series is named with another unit")),
+            };
+        }
+        self.intern(&mut alloc, name, None, Some(unit))
     }
 
     /// Publish `value` as the latest of `slot`'s series, and say the slot's sequence after it.
@@ -505,21 +641,160 @@ impl Cells {
     }
 }
 
+/// One side of the exact image. The predicate consumes only the levels
+/// needed to decide the order. It cannot retain a reference after validation.
+pub struct Levels<'a> {
+    map: &'a Map,
+    at: usize,
+    remaining: usize,
+    pub scales: (u8, u8),
+}
+
+impl Iterator for Levels<'_> {
+    type Item = (i64, i64);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let at = self.at;
+        self.at += LEVEL;
+        self.remaining -= 1;
+        let get = |offset| self.map.atomic_u64(offset).load(Ordering::Relaxed).cast_signed();
+        Some((get(at), get(at + 8)))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+fn sides(map: &Map, depth: usize, offset: u64, counts: u64, scales: [u8; 8]) -> Option<(Levels<'_>, Levels<'_>)> {
+    let Ok(at) = usize::try_from(offset) else { return None };
+    let bids = usize::try_from(counts >> 32).expect("u32 fits usize");
+    let asks = usize::try_from(counts & 0xffff_ffff).expect("u32 fits usize");
+    if bids.max(asks) > depth || at.checked_add(depth.checked_mul(2 * LEVEL)?)? > map.len || !at.is_multiple_of(8) {
+        return None;
+    }
+    Some((
+        Levels { map, at, remaining: bids, scales: (scales[0], scales[1]) },
+        Levels { map, at: at + depth * LEVEL, remaining: asks, scales: (scales[2], scales[3]) },
+    ))
+}
+
+/// Immutable mappings shared with the naming reader. No file lookup, wait,
+/// retry, copying of the ladder or memory allocation on a publication.
+pub struct PreparedBook {
+    header: Arc<Shared>,
+    descriptor: Arc<Shared>,
+    at: usize,
+    origin: Arc<Shared>,
+    origin_at: usize,
+    origin_seq: u64,
+    epoch: u64,
+    levels: Arc<Shared>,
+    segment: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SweepError {
+    Replaced,
+    Retired,
+    Moved,
+}
+
+impl PreparedBook {
+    /// An origin transition (even a resume) requires fresh authority.
+    pub fn active(&self) -> bool {
+        self.header.0.atomic_u64(0).load(Ordering::Acquire) == BOOKS_MAGIC
+            && self.descriptor.0.atomic_u64(self.at + D_ENDED).load(Ordering::Acquire) == 0
+            && self.origin.0.atomic_u64(self.origin_at + D_SEQ).load(Ordering::Acquire) == self.origin_seq
+    }
+
+    /// Evaluate a pure predicate on a single publication. The result is
+    /// exposed only after the seqlock and origin have both survived the read.
+    pub fn sweep<T>(
+        &self,
+        sequence: u64,
+        made: super::changes::Made,
+        evaluate: impl FnOnce(Levels<'_>, Levels<'_>) -> T,
+    ) -> Result<T, SweepError> {
+        let desc = &self.descriptor.0;
+        let seq = desc.atomic_u64(self.at + D_SEQ);
+        if sequence == 0 || sequence & 1 != 0 || seq.load(Ordering::Acquire) != sequence {
+            return Err(SweepError::Replaced);
+        }
+        let word = |offset| desc.atomic_u64(self.at + offset).load(Ordering::Relaxed);
+        let scales = word(D_SCALES).to_le_bytes();
+        let region = word(D_REGION);
+        let result = if word(D_EPOCH) != self.epoch || word(D_RECEIPT) != made.receipt
+            || word(D_STREAM) != made.stream_id || word(D_MONOTONIC) != made.monotonic_ns
+            || word(D_WALL) != made.wall_ns || scales[4] & !NO_SEQUENCE != 0 {
+            Err(SweepError::Retired)
+        } else if region >> 32 != self.segment {
+            Err(SweepError::Moved)
+        } else {
+            let depth = usize::try_from(region & 0xffff_ffff).expect("u32 fits usize");
+            sides(&self.levels.0, depth, word(D_OFFSET), word(D_COUNTS), scales)
+                .map(|(bids, asks)| evaluate(bids, asks)).ok_or(SweepError::Moved)
+        };
+        fence(Ordering::Acquire);
+        if seq.load(Ordering::Relaxed) != sequence {
+            return Err(SweepError::Replaced);
+        }
+        if !self.active() {
+            return Err(SweepError::Retired);
+        }
+        result
+    }
+}
+
+type Pages = Vec<Option<(File, Arc<Shared>)>>;
+
 /// A reader of a capture's book cells, in any process.
 pub struct CellsReader {
     base: PathBuf,
-    header: Map,
+    header: Arc<Shared>,
     _file: File,
     run: u64,
-    slots: Vec<Option<(File, Map)>>,
-    names: Vec<Option<(File, Map)>>,
-    levels: Vec<Option<(File, Map)>>,
+    slots: Pages,
+    names: Pages,
+    levels: Pages,
     known: u64,
     by_name: HashMap<Vec<u8>, u32>,
+    /// Each published slot's name, by slot.
+    by_slot: Vec<Vec<u8>>,
+    /// Each series slot's unit, read once: a slot's unit never changes.
+    units: HashMap<u32, Vec<u8>>,
+}
+
+/// A book's name among the cells, read back: the origin that states it and its listing's registry
+/// and code (both empty for the slot of the origin's own state).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookName {
+    pub origin: String,
+    pub registry: Vec<u8>,
+    pub code: Vec<u8>,
+}
+
+impl BookName {
+    /// Whether this is the slot of the origin's own state, not of a listing's book.
+    pub fn is_origin(&self) -> bool {
+        self.registry.is_empty() && self.code.is_empty()
+    }
+}
+
+/// A series' name among the cells, read back: its party's and quantity's registry and code, and
+/// its label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeriesName {
+    pub party: (Vec<u8>, Vec<u8>),
+    pub quantity: (Vec<u8>, Vec<u8>),
+    pub label: Vec<u8>,
 }
 
 /// Map segment `index` of a kind for reading, once; `None` while its writer has not made it.
-fn segment_of<'a>(maps: &'a mut Vec<Option<(File, Map)>>, base: &Path, kind: char, index: usize) -> Option<&'a Map> {
+fn segment_of<'a>(maps: &'a mut Pages, base: &Path, kind: char, index: usize) -> Option<&'a Map> {
     if maps.len() <= index {
         maps.resize_with(index + 1, || None);
     }
@@ -527,14 +802,14 @@ fn segment_of<'a>(maps: &'a mut Vec<Option<(File, Map)>>, base: &Path, kind: cha
         let opened = File::open(segment_path(base, kind, index)).and_then(|file| {
             let len = usize::try_from(file.metadata()?.len()).map_err(|_| invalid("segment size"))?;
             let map = Map::of(&file, len, false)?;
-            Ok((file, map))
+            Ok((file, Arc::new(Shared(map))))
         });
         match opened {
             Ok(opened) => maps[index] = Some(opened),
             Err(_) => return None,
         }
     }
-    maps[index].as_ref().map(|(_, map)| map)
+    maps[index].as_ref().map(|(_, map)| &map.0)
 }
 
 impl CellsReader {
@@ -552,7 +827,7 @@ impl CellsReader {
         let run = header.atomic_u64(B_RUN).load(Ordering::Relaxed);
         Ok(Self {
             base: path.to_owned(),
-            header,
+            header: Arc::new(Shared(header)),
             _file: file,
             run,
             slots: Vec::new(),
@@ -560,6 +835,8 @@ impl CellsReader {
             levels: Vec::new(),
             known: 0,
             by_name: HashMap::new(),
+            by_slot: Vec::new(),
+            units: HashMap::new(),
         })
     }
 
@@ -568,9 +845,18 @@ impl CellsReader {
         self.run
     }
 
+    /// False as soon as another capture replaces the files. Cached slot
+    /// numbers, names and mapped levels are scoped to this one header.
+    pub fn current(&self) -> bool {
+        self.header.0.atomic_u64(0).load(Ordering::Acquire) == BOOKS_MAGIC
+    }
+
     /// Read the names of the slots published since the last call.
     fn refresh(&mut self) {
-        let published = self.header.atomic_u64(B_SLOTS).load(Ordering::Acquire);
+        if !self.current() {
+            return;
+        }
+        let published = self.header.0.atomic_u64(B_SLOTS).load(Ordering::Acquire);
         while self.known < published {
             let slot = usize::try_from(self.known).expect("a published slot fits usize");
             let Some(desc) = segment_of(&mut self.slots, &self.base, 'd', slot / SLOTS_PER_SEGMENT) else { return };
@@ -581,7 +867,8 @@ impl CellsReader {
             let Some(names) = segment_of(&mut self.names, &self.base, 'n', segment) else { return };
             let mut stated = vec![0; len];
             names.copy_out(offset, &mut stated);
-            self.by_name.insert(stated, u32::try_from(self.known).expect("a slot number fits u32"));
+            self.by_name.insert(stated.clone(), u32::try_from(self.known).expect("a slot number fits u32"));
+            self.by_slot.push(stated);
             self.known += 1;
         }
     }
@@ -594,6 +881,76 @@ impl CellsReader {
         }
         self.refresh();
         self.by_name.get(&name).copied()
+    }
+
+    /// How many slots the writers have named: every slot below it has its name.
+    pub fn named(&mut self) -> u32 {
+        self.refresh();
+        u32::try_from(self.known).expect("a slot number fits u32")
+    }
+
+    /// The book or origin the slot at `slot` is named for, once a writer has published it: `None`
+    /// for a series' slot. An origin's own slot (its state) names no listing: its registry and
+    /// code are empty.
+    pub fn book_name(&mut self, slot: u32) -> Option<BookName> {
+        let at = usize::try_from(slot).expect("u32 fits usize");
+        if at >= self.by_slot.len() {
+            self.refresh();
+        }
+        let name = self.by_slot.get(at)?;
+        if name.first() == Some(&SERIES_NAME) {
+            return None;
+        }
+        let mut parts = name.splitn(3, |byte| *byte == 0);
+        let origin = match String::from_utf8(parts.next()?.to_vec()) {
+            Ok(origin) => origin,
+            Err(_) => return None,
+        };
+        Some(BookName { origin, registry: parts.next()?.to_vec(), code: parts.next()?.to_vec() })
+    }
+
+    /// The name of the series at `slot`, once a writer has published it; `None` for a slot that is
+    /// no series'.
+    pub fn series_name(&mut self, slot: u32) -> Option<SeriesName> {
+        let at = usize::try_from(slot).expect("u32 fits usize");
+        if at >= self.by_slot.len() {
+            self.refresh();
+        }
+        let (marker, rest) = self.by_slot.get(at)?.split_first()?;
+        if *marker != SERIES_NAME {
+            return None;
+        }
+        let mut parts = rest.splitn(5, |byte| *byte == 0);
+        let mut next = || parts.next().map(<[u8]>::to_vec);
+        Some(SeriesName {
+            party: (next()?, next()?),
+            quantity: (next()?, next()?),
+            label: next()?,
+        })
+    }
+
+    /// The unit of the series at `slot` as its writer stated it when it named the series
+    /// ([`Cells::series`]): `None` for a slot that is no series' or not yet published.
+    pub fn series_unit(&mut self, slot: u32) -> Option<&[u8]> {
+        if !self.units.contains_key(&slot) {
+            let at = usize::try_from(slot).expect("u32 fits usize");
+            if at >= self.by_slot.len() {
+                self.refresh();
+            }
+            if self.by_slot.get(at)?.first() != Some(&SERIES_NAME) {
+                return None;
+            }
+            let desc = segment_of(&mut self.slots, &self.base, 'd', at / SLOTS_PER_SEGMENT)?;
+            let base = (at % SLOTS_PER_SEGMENT) * DESC;
+            let place = desc.atomic_u64(base + S_UNIT).load(Ordering::Relaxed);
+            let offset = usize::try_from(desc.atomic_u64(base + S_UNIT_OFFSET).load(Ordering::Relaxed)).expect("offset fits usize");
+            let (segment, len) = (usize::try_from(place >> 32).expect("fits"), usize::try_from(place & 0xffff_ffff).expect("fits"));
+            let names = segment_of(&mut self.names, &self.base, 'n', segment)?;
+            let mut unit = vec![0; len];
+            names.copy_out(offset, &mut unit);
+            self.units.insert(slot, unit);
+        }
+        self.units.get(&slot).map(Vec::as_slice)
     }
 
     /// The slot of a series, once a writer has named it.
@@ -609,6 +966,9 @@ impl CellsReader {
     /// Copy the value of `slot`'s series into `out`, consistent as of one publication. `false`
     /// when no writer has published it yet.
     pub fn read_series(&mut self, slot: u32, out: &mut SeriesValue) -> bool {
+        if !self.current() {
+            return false;
+        }
         if u64::from(slot) >= self.known {
             self.refresh();
             if u64::from(slot) >= self.known {
@@ -641,33 +1001,54 @@ impl CellsReader {
             fence(Ordering::Acquire);
             if desc.atomic_u64(at + D_SEQ).load(Ordering::Relaxed) == before {
                 out.seq = before;
-                return true;
+                return self.current();
             }
         }
     }
 
-    /// The flags of an origin's slot as last published.
-    fn origin_flags(&mut self, slot: usize) -> u8 {
-        let Some(desc) = segment_of(&mut self.slots, &self.base, 'd', slot / SLOTS_PER_SEGMENT) else { return 0 };
-        let at = (slot % SLOTS_PER_SEGMENT) * DESC;
-        loop {
-            let before = desc.atomic_u64(at + D_SEQ).load(Ordering::Acquire);
-            if before & 1 == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let flags = desc.atomic_u64(at + D_SCALES).load(Ordering::Relaxed).to_le_bytes()[4];
-            fence(Ordering::Acquire);
-            if desc.atomic_u64(at + D_SEQ).load(Ordering::Relaxed) == before {
-                return flags;
-            }
+    /// Resolve and pin the descriptor, origin and ladder mappings on the
+    /// snapshot thread, after it has read and verified this book by name.
+    pub fn prepare_book(&mut self, slot: u32, origin: u32, epoch: u64, sequence: u64) -> Option<PreparedBook> {
+        let descriptor = |slot: u32| {
+            let idx = usize::try_from(slot).expect("u32 fits usize");
+            let (_, page) = self.slots.get(idx / SLOTS_PER_SEGMENT)?.as_ref()?;
+            Some((page.clone(), (idx % SLOTS_PER_SEGMENT) * DESC))
+        };
+        let (page, at) = descriptor(slot)?;
+        let (owner, origin_at) = descriptor(origin)?;
+        let word = |offset| page.0.atomic_u64(at + offset).load(Ordering::Acquire);
+        let origin_seq = owner.0.atomic_u64(origin_at + D_SEQ).load(Ordering::Acquire);
+        if origin_seq & 1 != 0 || owner.0.atomic_u64(origin_at + D_SCALES).load(Ordering::Relaxed).to_le_bytes()[4] & NO_BOOK != 0
+            || (origin_seq != 0 && owner.0.atomic_u64(origin_at + D_EPOCH).load(Ordering::Relaxed) != epoch)
+            || word(D_ORIGIN) != u64::from(origin) + 1 || sequence == 0 || sequence & 1 != 0
+            || word(D_SEQ) != sequence || word(D_EPOCH) != epoch {
+            return None;
         }
+        let segment = word(D_REGION) >> 32;
+        let index = usize::try_from(segment.checked_sub(1)?).expect("u32 fits usize");
+        let (_, levels) = self.levels.get(index)?.as_ref()?;
+        let book = PreparedBook { header: Arc::clone(&self.header), descriptor: page.clone(), at, origin: owner, origin_at,
+            origin_seq, epoch, levels: levels.clone(), segment };
+        fence(Ordering::Acquire);
+        (word(D_SEQ) == sequence && book.active()).then_some(book)
+    }
+
+    /// An origin without a mark is in its initial session. After a halt,
+    /// resuming permits only a new snapshot in the current epoch.
+    fn origin_permits(&mut self, slot: usize, book_epoch: u64) -> bool {
+        let Some(desc) = segment_of(&mut self.slots, &self.base, 'd', slot / SLOTS_PER_SEGMENT) else { return false };
+        let at = (slot % SLOTS_PER_SEGMENT) * DESC;
+        let (sequence, epoch, halted) = origin_mark(desc, at);
+        sequence == 0 || (!halted && epoch == book_epoch)
     }
 
     /// Copy `slot`'s state into `out`, consistent as of one publication, with every level of
     /// it. A book that has ended, or whose origin is halted, reads as no book. `false` when no
     /// writer has published the slot yet.
     pub fn read(&mut self, slot: u32, out: &mut CellRead) -> bool {
+        if !self.current() {
+            return false;
+        }
         if u64::from(slot) >= self.known {
             self.refresh();
             if u64::from(slot) >= self.known {
@@ -681,7 +1062,8 @@ impl CellsReader {
             return false;
         }
         let (ended, origin) = loop {
-            let Some(Some((_, desc))) = self.slots.get(dseg) else { return false };
+            let Some(Some((_, page))) = self.slots.get(dseg) else { return false };
+            let desc = &page.0;
             let word = |offset: usize| desc.atomic_u64(at + offset).load(Ordering::Relaxed);
             let before = desc.atomic_u64(at + D_SEQ).load(Ordering::Acquire);
             if before == 0 {
@@ -710,26 +1092,20 @@ impl CellsReader {
                 None => true,
                 Some(lseg) => {
                     let depth = usize::try_from(region & 0xffff_ffff).expect("u32 fits usize");
-                    let bids = usize::try_from(counts >> 32).expect("u32 fits usize").min(depth);
-                    let asks = usize::try_from(counts & 0xffff_ffff).expect("u32 fits usize").min(depth);
                     let lseg = usize::try_from(lseg).expect("u32 fits usize");
-                    match (segment_of(&mut self.levels, &self.base, 'l', lseg), usize::try_from(offset)) {
-                        (Some(levels), Ok(start)) if start.checked_add(2 * depth * LEVEL).is_some_and(|end| end <= levels.len) => {
-                            for i in 0..bids {
-                                let level = start + i * LEVEL;
-                                out.bids.push((levels.atomic_u64(level).load(Ordering::Relaxed).cast_signed(), levels.atomic_u64(level + 8).load(Ordering::Relaxed).cast_signed()));
-                            }
-                            for i in 0..asks {
-                                let level = start + (depth + i) * LEVEL;
-                                out.asks.push((levels.atomic_u64(level).load(Ordering::Relaxed).cast_signed(), levels.atomic_u64(level + 8).load(Ordering::Relaxed).cast_signed()));
-                            }
+                    match segment_of(&mut self.levels, &self.base, 'l', lseg)
+                        .and_then(|map| sides(map, depth, offset, counts, scales)) {
+                        Some((bids, asks)) => {
+                            out.bids.extend(bids);
+                            out.asks.extend(asks);
                             true
                         }
-                        (Some(_), Ok(_)) | (Some(_), Err(_)) | (None, Ok(_)) | (None, Err(_)) => false,
+                        None => false,
                     }
                 }
             };
-            let Some(Some((_, desc))) = self.slots.get(dseg) else { return false };
+            let Some(Some((_, page))) = self.slots.get(dseg) else { return false };
+            let desc = &page.0;
             // Every word above was read before the sequence is read again.
             fence(Ordering::Acquire);
             let after = desc.atomic_u64(at + D_SEQ).load(Ordering::Relaxed);
@@ -751,7 +1127,7 @@ impl CellsReader {
             );
         };
         let halted = match origin.checked_sub(1) {
-            Some(origin) => self.origin_flags(usize::try_from(origin).expect("u32 fits usize")) & NO_BOOK != 0,
+            Some(origin) => !self.origin_permits(usize::try_from(origin).expect("u32 fits usize"), out.epoch),
             None => false,
         };
         if ended || halted {
@@ -759,7 +1135,7 @@ impl CellsReader {
             out.bids.clear();
             out.asks.clear();
         }
-        true
+        self.current()
     }
 }
 
@@ -826,6 +1202,39 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_is_bound_to_its_publication_and_origin_lifetime() {
+        let files = Files::new("sweep");
+        let cells = Cells::create(&files.0, 77).unwrap();
+        let (origin, _) = cells.origin("kalshi", 3, false).unwrap();
+        let slot = cells.slot("kalshi", b"kalshi market", b"MRUB").unwrap();
+        let image = book(&[(280, 142), (270, 10)], &[(300, 5)], 9);
+        let sequence = cells.write(slot, &image).unwrap();
+        let made = super::super::changes::Made { receipt: image.receipt, stream_id: image.stream_id, wall_ns: image.wall_ns, monotonic_ns: image.monotonic_ns };
+        let mut reader = CellsReader::open(&files.0).unwrap();
+        let mut full = CellRead::default();
+        assert!(reader.read(slot, &mut full));
+        assert!(reader.prepare_book(slot, slot, image.epoch, sequence).is_none());
+        assert!(reader.prepare_book(slot, origin, image.epoch + 1, sequence).is_none());
+        let bound = reader.prepare_book(slot, origin, image.epoch, sequence).unwrap();
+        drop(reader);
+        let result = bound.sweep(sequence, made, |bids, asks| {
+            assert_eq!(bids.scales, full.bid_scales);
+            assert_eq!(asks.scales, full.ask_scales);
+            bids.eq(full.bids.iter().copied()) && asks.eq(full.asks.iter().copied())
+        });
+        assert_eq!(result, Ok(true));
+        let incorrect = super::super::changes::Made { stream_id: 10, ..made };
+        assert_eq!(bound.sweep(sequence, incorrect, |_, _| ()), Err(SweepError::Retired));
+        let result = bound.sweep(sequence, made, |_, _| cells.write(slot, &image).unwrap());
+        assert_eq!(result, Err(SweepError::Replaced));
+        let new_seq = cells.write(slot, &image).unwrap();
+        cells.origin("kalshi", 4, true).unwrap();
+        assert_eq!(bound.sweep(new_seq, made, |_, _| ()), Err(SweepError::Retired));
+        cells.origin("kalshi", 5, false).unwrap();
+        assert!(!bound.active());
+    }
+
+    #[test]
     fn a_book_of_any_depth_is_kept_whole_and_moves_to_a_deeper_region_as_it_grows() {
         let files = Files::new("deep");
         let cells = Cells::create(&files.0, 1).expect("create");
@@ -859,6 +1268,30 @@ mod tests {
         let mut out = CellRead::default();
         assert!(reader.read(named, &mut out));
         assert_eq!((out.bids, out.asks, out.receipt), (vec![(5, 1)], vec![(6, 2)], 42));
+    }
+
+    #[test]
+    fn replacing_cells_retires_all_readers_and_prepared_levels_of_the_old_run() {
+        let files = Files::new("run-change");
+        let first = Cells::create(&files.0, 1).expect("first run");
+        let slot = first.slot("kalshi", b"kalshi market", b"A").expect("slot");
+        let (origin, _) = first.origin("kalshi", 3, false).expect("origin");
+        let seq = first.write(slot, &book(&[(5, 1)], &[(6, 1)], 1)).expect("write");
+        let mut old = CellsReader::open(&files.0).expect("reader");
+        let mut read = CellRead::default();
+        assert!(old.read(slot, &mut read));
+        let bound = old.prepare_book(slot, origin, 3, seq).expect("bind");
+        assert!(bound.active());
+        let second = Cells::create(&files.0, 2).expect("restart");
+        let reused = second.slot("kalshi", b"kalshi market", b"B").expect("new slot");
+        assert_eq!(slot, reused);
+        second.write(reused, &book(&[(7, 1)], &[(8, 1)], 2)).expect("write");
+        assert!(!old.current());
+        assert!(!bound.active());
+        assert!(!old.read(slot, &mut read));
+        let mut new = CellsReader::open(&files.0).expect("new reader");
+        assert!(new.read(reused, &mut read));
+        assert_eq!(read.bids, vec![(7, 1)]);
     }
 
     #[test]
@@ -896,7 +1329,13 @@ mod tests {
         cells.origin("kalshi", 4, true).expect("halt");
         assert!(reader.read(b, &mut out) && out.flags & NO_BOOK == NO_BOOK && out.asks.is_empty());
         assert!(reader.read(other, &mut out) && out.flags & NO_BOOK == 0, "a halt reaches its origin alone");
-        cells.origin("kalshi", 4, false).expect("resume");
+        let (origin, _) = cells.origin("kalshi", 4, false).expect("resume");
+        assert_eq!(cells.origin_state(origin), (4, false));
+        assert!(reader.read(b, &mut out) && out.flags & NO_BOOK != 0);
+        assert!(reader.prepare_book(b, origin, out.epoch, out.seq).is_none());
+        let fresh = CellBook { epoch: 4, ..book(&[(5, 1)], &[(6, 1)], 3) };
+        let seq = cells.write(b, &fresh).expect("new snapshot");
+        assert!(reader.prepare_book(b, origin, 4, seq).is_some());
         assert!(reader.read(b, &mut out) && out.flags & NO_BOOK == 0 && out.bids == vec![(5, 1)]);
     }
 
@@ -1002,9 +1441,9 @@ mod series_tests {
     fn a_series_value_is_a_cell_named_by_party_quantity_and_label() {
         let file = std::env::temp_dir().join(format!("semarb-series-cells-test-{}", std::process::id()));
         let cells = Cells::create(&file, 9).expect("create");
-        let brti = cells.series((b"party", b"cf benchmarks"), (b"quantity", b"BRTI"), b"BRTI").expect("slot");
-        let bid = cells.series((b"party", b"deribit"), (b"quantity", b"implied volatility"), b"BTC-20DEC26-100000-C bid").expect("slot");
-        let ask = cells.series((b"party", b"deribit"), (b"quantity", b"implied volatility"), b"BTC-20DEC26-100000-C ask").expect("slot");
+        let brti = cells.series((b"party", b"cf benchmarks"), (b"quantity", b"BRTI"), b"BRTI", b"USD").expect("slot");
+        let bid = cells.series((b"party", b"deribit"), (b"quantity", b"implied volatility"), b"BTC-20DEC26-100000-C bid", b"ratio").expect("slot");
+        let ask = cells.series((b"party", b"deribit"), (b"quantity", b"implied volatility"), b"BTC-20DEC26-100000-C ask", b"ratio").expect("slot");
         let book = cells.slot("kalshi", b"kalshi market", b"KXBTC").expect("slot");
         assert!(brti != bid && bid != ask && ask != book, "two names share a slot");
         let mut reader = CellsReader::open(&file).expect("open");
@@ -1026,10 +1465,28 @@ mod series_tests {
         assert!(reader.read_series(bid_read, &mut got) && got.value == 5_737, "the bid's value");
         assert!(reader.read_series(ask_read, &mut got) && got.value == 5_912, "the ask's value, not the bid's");
         assert!(reader.series((b"party", b"cf benchmarks"), (b"quantity", b"BRTI"), b"").is_none(), "a series with another label");
+        // Each series' unit reads back as its writer stated it, a book has none, and a named series
+        // is not named again with another unit.
+        assert_eq!(reader.series_unit(slot), Some(&b"USD"[..]));
+        assert_eq!(reader.series_unit(bid_read), Some(&b"ratio"[..]));
+        let book_read = reader.slot("kalshi", b"kalshi market", b"KXBTC").expect("the book is named");
+        assert_eq!(reader.series_unit(book_read), None, "a book has no unit");
+        assert_eq!(cells.series((b"party", b"cf benchmarks"), (b"quantity", b"BRTI"), b"BRTI", b"USD").expect("the same unit"), brti);
+        assert!(cells.series((b"party", b"cf benchmarks"), (b"quantity", b"BRTI"), b"BRTI", b"EUR").is_err(), "another unit for a named series");
+        assert_eq!(
+            reader.series_name(bid_read),
+            Some(SeriesName {
+                party: (b"party".to_vec(), b"deribit".to_vec()),
+                quantity: (b"quantity".to_vec(), b"implied volatility".to_vec()),
+                label: b"BTC-20DEC26-100000-C bid".to_vec(),
+            }),
+            "a series' name read back from its slot"
+        );
+        assert_eq!(reader.series_name(book), None, "a book's slot names no series");
         assert!(reader.slot("kalshi", b"kalshi market", b"KXBTC").is_some_and(|found| found == book));
         // Far past the 65,536 series a fixed file once held.
         for n in 0..70_000u32 {
-            let slot = cells.series((b"party", b"p"), (b"quantity", b"q"), n.to_string().as_bytes()).expect("a series past any fixed count");
+            let slot = cells.series((b"party", b"p"), (b"quantity", b"q"), n.to_string().as_bytes(), b"count").expect("a series past any fixed count");
             cells.write_series(slot, &SeriesValue { value: i64::from(n), ..value.clone() });
         }
         let last = reader.series((b"party", b"p"), (b"quantity", b"q"), b"69999").expect("the last series is named");

@@ -11,7 +11,8 @@
     "order/verifier": "capture.order_verifier",
     "order/transport": "capture.order_transport",
     "order/entry-receipt": "capture.order_entry_receipt",
-    "custody/pin-listing": "capture.custody_pin_listing"
+    "custody/pin-listing": "capture.custody_pin_listing",
+    "catalog/restatement": "capture.catalog_restatement"
   },
   "planes": {
     "frames": {
@@ -22,7 +23,8 @@
       "order/verifier": "custody",
       "order/transport": "custody",
       "order/entry-receipt": "custody",
-      "custody/pin-listing": ["custody", "catalog"]
+      "custody/pin-listing": ["custody", "catalog"],
+      "catalog/restatement": ["custody", "catalog"]
     },
     "named": {
       "session/environment": {"origin": "origin", "channel": "channel"},

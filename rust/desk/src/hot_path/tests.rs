@@ -67,6 +67,485 @@ fn region() -> Region {
 }
 
 #[test]
+fn recorded_ladder_projection_and_clock_witness() {
+    use market::{Cursor, Depth, Publication};
+    use tape::shm::cells::{CellRead, NO_BOOK};
+    let frame: Value = serde_json::from_slice(include_bytes!(
+        "../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
+    ))
+    .expect("book");
+    let payload = &frame["payload"];
+    let offers = payload["msg"]["no_dollars_fp"].as_array().expect("asks");
+    let mut total = exact::num::Q::zero();
+    let mut asks = Vec::new();
+    for pair in offers.iter().rev() {
+        let number =
+            |v: &Value| intake::forecast::number(v.as_str().expect("text")).expect("decimal");
+        let price = number(&pair[0]);
+        let qty = number(&pair[1]);
+        total = total.add(&qty);
+        let integer = |n: &exact::num::Q, factor| {
+            let (x, scale) = view::decimal_units(&n.mul(&exact::num::Q::from_u64(factor)))
+                .expect("scaled decimal");
+            assert_eq!(scale, 0);
+            x
+        };
+        asks.push((integer(&price, 10_000), integer(&qty, 100)));
+    }
+    let stamp_ns = payload["sending_ts_ms"].as_u64().expect("time") * 1_000_000;
+    let mut cell = CellRead {
+        seq: 2,
+        receipt: 1,
+        book_sequence: payload["seq"].as_u64().expect("seq"),
+        wall_ns: stamp_ns,
+        monotonic_ns: 42,
+        stream_id: 1,
+        epoch: 11,
+        flags: 0,
+        bids: Vec::new(),
+        bid_scales: (4, 2),
+        asks,
+        ask_scales: (4, 2),
+    };
+    let mut order = take();
+    let Act::Enter {
+        limit, quantity, ..
+    } = &mut order.act
+    else {
+        panic!()
+    };
+    *quantity = total;
+    *limit = intake::forecast::number(offers[0][0].as_str().unwrap()).unwrap();
+    let depth = Depth::compile(&order).expect("order");
+    let publication = Publication {
+        run: 7,
+        slot: 4,
+        stream_id: Some(1),
+        generation: 1,
+        version: Sha256::digest(payload.to_string()).into(),
+        cut: 2,
+        stamp: view::Stamp {
+            wall_ns: stamp_ns,
+            monotonic_ns: 42,
+        },
+    };
+    let cursor = || Cursor::new(10, 7, 4, 2);
+    let change = cursor().depth(publication, &cell, 11, &depth);
+    assert_eq!(change.value, Some(1));
+    assert_eq!(change.observed_ns, 42);
+    assert_eq!(change.cut, cell.receipt + 1);
+    assert_eq!(
+        cursor()
+            .depth(
+                Publication {
+                    cut: cell.receipt,
+                    ..publication
+                },
+                &cell,
+                11,
+                &depth
+            )
+            .value,
+        None
+    );
+    let mut wrong_clock = publication;
+    wrong_clock.stamp.monotonic_ns = wrong_clock.stamp.wall_ns;
+    assert_eq!(cursor().depth(wrong_clock, &cell, 11, &depth).value, None);
+    check_compiled_take(&cell, publication, &order);
+    assert_eq!(
+        cursor()
+            .depth(
+                Publication {
+                    run: 8,
+                    ..publication
+                },
+                &cell,
+                11,
+                &depth
+            )
+            .value,
+        None
+    );
+    assert_eq!(cursor().depth(publication, &cell, 12, &depth).value, None);
+    cell.asks.last_mut().unwrap().1 -= 1;
+    assert_eq!(
+        cursor().depth(publication, &cell, 11, &depth).value,
+        Some(0)
+    );
+    cell.flags = NO_BOOK;
+    assert_eq!(cursor().depth(publication, &cell, 11, &depth).value, None);
+}
+
+fn check_compiled_take(
+    cell: &tape::shm::cells::CellRead,
+    publication: market::Publication,
+    request: &OrderRequest,
+) {
+    use market::{Bindings, Dependency, Input, Update};
+    let mut order = request.clone();
+    let decision = order.decision.as_mut().unwrap();
+    decision.cut = publication.generation;
+    decision.menu = publication.version;
+    let Act::Enter { listing, limit, .. } = &order.act else {
+        panic!()
+    };
+    let source = view::GuardSource::Book {
+        origin: order.origin.clone(),
+        listing: listing.clone(),
+    };
+    order.guards.push(view::QuoteGuard {
+        source: source.clone(),
+        low: None,
+        high: Some(limit.clone()),
+    });
+    let dependency = Dependency {
+        source,
+        publication,
+        sequence: cell.seq,
+        input: Input::Book { epoch: cell.epoch },
+        max_age_ns: 12,
+    };
+    let compile = |drop_depth| {
+        let mut bindings = Bindings::new();
+        assert!(bindings.bind(&order, &[]).is_err());
+        let mut conditions = bindings
+            .bind(&order, std::slice::from_ref(&dependency))
+            .unwrap();
+        assert_eq!(conditions.len(), 2);
+        if drop_depth {
+            conditions.pop();
+        }
+        bindings.compile(vec![Region {
+            conditions,
+            orders: vec![(order.clone(), Authorization::new(&order, 100).unwrap())],
+            certificate: publication.version,
+            valid_from_ns: 1,
+        }])
+    };
+    assert!(compile(true).is_err());
+    let mut executor = compile(false).unwrap();
+    let mut short = cell.clone();
+    short.asks.pop();
+    executor
+        .apply(&[Update::Book(publication, &short)], 42, |_, _| {
+            panic!("insufficient size")
+        })
+        .unwrap();
+    let mut full = cell.clone();
+    full.receipt += 1;
+    full.seq += 2;
+    full.monotonic_ns += 1;
+    let next = market::Publication {
+        stamp: view::Stamp {
+            monotonic_ns: full.monotonic_ns,
+            ..publication.stamp
+        },
+        cut: publication.cut + 1,
+        ..publication
+    };
+    executor
+        .apply(&[Update::Book(next, &full)], 43, |trigger, reads| {
+            assert_eq!(trigger.reads.len(), 2);
+            assert_eq!(reads.len(), 2);
+            assert!(reads[0] == reads[1]);
+            assert_eq!(reads[1].cut, next.cut);
+            assert_eq!(reads[1].cell_sequence, full.seq);
+            assert_eq!(reads[1].epoch, Some(full.epoch));
+            assert!(reads[1].source == dependency.source);
+            assert_eq!(trigger.deadline_monotonic_ns, 55);
+            assert!(trigger.orders[0].0.act == order.act);
+        })
+        .unwrap();
+    assert_eq!(executor.state(0), Some(State::Offered));
+    let mut duplicate = compile(false).unwrap();
+    assert!(duplicate
+        .apply(
+            &[
+                Update::Book(publication, cell),
+                Update::Book(publication, cell)
+            ],
+            42,
+            |_, _| panic!()
+        )
+        .is_err());
+    assert_eq!(duplicate.state(0), Some(State::Withdrawn));
+    let mut lapped = compile(false).unwrap();
+    lapped.gap();
+    lapped
+        .apply(&[Update::Book(publication, cell)], 42, |_, _| panic!())
+        .unwrap();
+    assert_eq!(lapped.state(0), Some(State::Withdrawn));
+    let mut replaced = compile(false).unwrap();
+    let other = market::Publication {
+        stream_id: Some(2),
+        ..publication
+    };
+    replaced
+        .apply(&[Update::Book(other, cell)], 42, |_, _| panic!())
+        .unwrap();
+    assert_eq!(replaced.state(0), Some(State::Withdrawn));
+    let mut stale = compile(false).unwrap();
+    stale
+        .apply(&[Update::Book(publication, cell)], 54, |_, _| {
+            panic!("expired depth")
+        })
+        .unwrap();
+    stale
+        .apply(&[Update::WithdrawBook(next)], 55, |_, _| panic!())
+        .unwrap();
+    assert_eq!(stale.state(0), Some(State::Withdrawn));
+}
+
+#[test]
+fn stream_projection_values_each_publication_and_fires_at_the_first_recorded_crossing() {
+    use market::{Cursor, Publication};
+    use tape::shm::cells::{Cells, CellsReader, SeriesValue};
+    use tape::shm::changes::{Change as Published, ChangesReader, Made};
+    let csv = include_str!("../../../../rows/evidence/fixtures/kalshi/cfbenchmarks_brti_0436Z.csv");
+    let path = std::env::temp_dir().join(format!(
+        "udang-brti-{}-{}",
+        std::process::id(),
+        tape::clock::now().monotonic_ns
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let file = path.join("tape.cells");
+    let writer = Cells::create(&file, 1).expect("one recorded series");
+    let party: (&[u8], &[u8]) = (b"publisher", b"cf benchmarks");
+    let name: (&[u8], &[u8]) = (b"cf benchmarks", b"BRTI");
+    use exact::{
+        name::Asset,
+        num::PosQ,
+        unit::{Denominator, Dimension, UnitSpec},
+    };
+    let mut bytes = Vec::new();
+    UnitSpec::of(
+        Dimension::Asset {
+            asset: Asset::of(Scoped::of(b"asset", b"USD")),
+        },
+        Denominator::One,
+        PosQ::one(),
+    )
+    .encode(&mut bytes);
+    let slot = writer.series(party, name, b"BRTI", &bytes).unwrap();
+    let other = writer
+        .series(party, name, b"another statistic", &bytes)
+        .unwrap();
+    let mut reader = CellsReader::open(&file).unwrap();
+    let mut feed = ChangesReader::open(&file.with_extension("changes")).unwrap();
+    let mut changes = Vec::new();
+    assert_eq!(reader.series(party, name, b"BRTI"), Some(slot));
+    let run = reader.run();
+    let mut cursor = Cursor::new(2, run, slot, 2);
+    let mut r = region();
+    r.conditions.remove(0);
+    r.conditions[0].version = [5; 32];
+    // First recorded observation above 47,210; use the exact path as the independent oracle.
+    r.conditions[0].low = 4_721_000_000_000;
+    let mut reactor = Reactor::compile(vec![r]).unwrap();
+    let mut executor = None;
+    let mut offered = Vec::new();
+    let mut service_ns = Vec::with_capacity(csv.lines().count());
+    let mut observed = Vec::new();
+    let mut first = None;
+    let mut count = 0;
+    for line in csv
+        .lines()
+        .filter(|l| !l.as_bytes().first().is_some_and(|x| *x == b'#'))
+    {
+        let mut fields = line.split(',');
+        let valid_ns = fields.next().expect("time").parse::<u64>().unwrap() * 1_000_000;
+        let q = intake::forecast::number(fields.next().expect("value")).unwrap();
+        let (value, scale) = view::decimal_units(&q).unwrap();
+        count += 1;
+        let monotonic_ns = tape::clock::now().monotonic_ns;
+        let p = Publication {
+            run,
+            slot,
+            stream_id: Some(1),
+            generation: 7,
+            version: [5; 32],
+            cut: count + 1,
+            stamp: view::Stamp {
+                wall_ns: valid_ns,
+                monotonic_ns,
+            },
+        };
+        let s = SeriesValue {
+            value,
+            scale,
+            flags: 0,
+            valid_ns,
+            receipt: count,
+            wall_ns: valid_ns,
+            monotonic_ns,
+            stream_id: 1,
+            seq: 0,
+        };
+        let cell_seq = writer.write_series(slot, &s);
+        let made = Made {
+            receipt: count,
+            stream_id: s.stream_id,
+            wall_ns: valid_ns,
+            monotonic_ns,
+        };
+        writer
+            .changes()
+            .publish(
+                made,
+                &[Published::Series {
+                    slot,
+                    cell_seq,
+                    value: tape::shm::changes::Value {
+                        units: value,
+                        scale,
+                        flags: s.flags,
+                        valid_ns,
+                    },
+                }],
+            )
+            .unwrap();
+        let mut s = SeriesValue::default();
+        assert!(reader.read_series(slot, &mut s));
+        assert_eq!(s.seq, 2 * count);
+        let pos = feed.position();
+        if count == 1 {
+            let wrong = market::Publication { slot: other, ..p };
+            assert!(compiled_reprice(wrong, &s)
+                .attach(&mut reader, pos)
+                .is_err());
+        }
+        let compiled = executor
+            .get_or_insert_with(|| compiled_reprice(p, &s).attach(&mut reader, pos).unwrap());
+        let begin = tape::clock::now().monotonic_ns;
+        let consumed = compiled
+            .poll(&mut feed, |t, reads| {
+                offered.push(t.reads[0].cut);
+                assert_eq!(reads.len(), 1);
+                assert_eq!(reads[0].stream_label.as_deref(), Some("BRTI"));
+                assert_eq!(reads[0].stream_id, p.stream_id);
+                assert_eq!(reads[0].cell_sequence, s.seq);
+                assert_eq!(reads[0].valid_ns, Some(valid_ns));
+                assert_eq!(reads[0].stamp.monotonic_ns, monotonic_ns);
+                assert!(t.deadline_monotonic_ns <= monotonic_ns + reads[0].max_age_ns);
+                assert!(
+                    q.compare(&intake::forecast::number("14163001/300").unwrap())
+                        != exact::num::Cmp::Less
+                );
+                assert_eq!(t.reads[0].cut, count + 1);
+            })
+            .unwrap();
+        service_ns.push(tape::clock::now().monotonic_ns - begin);
+        assert!(consumed);
+        assert_eq!(feed.position(), count);
+        let mut change = cursor.series(p, &s, 8, Some(valid_ns..=valid_ns));
+        let actual = i64::try_from(change.value.expect("continuous")).unwrap();
+        assert!(intake::liquidity::scaled_i64_to_q(actual, 8).unwrap() == q);
+        if first.is_none() && q.compare(&exact::num::Q::from_u64(47_210)) != exact::num::Cmp::Less {
+            first = Some(count + 1);
+        }
+        // The second, independent oracle uses the receipt number as its logical clock.
+        change.observed_ns = count;
+        reactor
+            .apply(&[change], count, |t| observed.push(t.reads[0].cut))
+            .unwrap();
+        // A binary series must never be compared as a decimal mantissa.
+        let mut binary = s.clone();
+        binary.flags |= tape::shm::cells::BINARY;
+        let mut decimal_only = Cursor::new(2, run, slot, s.seq);
+        assert_eq!(decimal_only.series(p, &binary, 8, None).value, None);
+        let mut lost = Cursor::new(2, run, slot, s.seq);
+        let later = SeriesValue {
+            seq: s.seq + 2,
+            ..s.clone()
+        };
+        assert_eq!(lost.series(p, &later, 8, None).value, None);
+        assert_eq!(lost.series(p, &s, 8, None).value, None);
+    }
+    assert!(!feed.next(&mut changes).unwrap());
+    std::fs::remove_dir_all(path).unwrap();
+    assert_eq!(count, 3383);
+    assert_eq!(observed, vec![first.expect("crossing")]);
+    assert_eq!(offered, observed);
+    let executor = executor.unwrap();
+    assert_eq!(executor.state(0), Some(State::Offered));
+    assert_eq!(executor.state(1), Some(State::Armed));
+    service_ns.sort_unstable();
+    let quantile = |per_mille: usize| service_ns[(per_mille * service_ns.len()).div_ceil(1000) - 1];
+    eprintln!(
+        "BRTI publication read and predicate service ns n={} p50={} p99={} p99.9={} max={}",
+        service_ns.len(),
+        quantile(500usize),
+        quantile(990),
+        quantile(999),
+        quantile(1000)
+    );
+}
+
+fn compiled_reprice(
+    p: market::Publication,
+    cell: &tape::shm::cells::SeriesValue,
+) -> market::Executor {
+    use exact::name::{Party, Quantity};
+    use market::{Bindings, Dependency, Input};
+    let mut order = take();
+    let Act::Enter {
+        immediate,
+        post_only,
+        ..
+    } = &mut order.act
+    else {
+        panic!()
+    };
+    *immediate = false;
+    *post_only = true;
+    let expiry = p.stamp.monotonic_ns + 60_000_000_000;
+    order.deadline_monotonic_ns = expiry;
+    let decision = order.decision.as_mut().unwrap();
+    decision.cut = p.generation;
+    decision.menu = p.version;
+    let source = view::GuardSource::Stream {
+        party: Party::of(Scoped::of(b"publisher", b"cf benchmarks")),
+        quantity: Quantity::of(Scoped::of(b"cf benchmarks", b"BRTI")),
+    };
+    order.guards.push(view::QuoteGuard {
+        source: source.clone(),
+        low: Some(intake::forecast::number("14163001/300").unwrap()),
+        high: None,
+    });
+    let mut bindings = Bindings::new();
+    let inputs = [Dependency {
+        source,
+        publication: p,
+        sequence: cell.seq,
+        input: Input::Series {
+            stream_label: "BRTI".to_owned(),
+            valid: Some(cell.valid_ns..=u64::MAX),
+        },
+        max_age_ns: 60_000_000_000,
+    }];
+    // Keep a second quote live throughout the recording, so every tick
+    // exercises the full predicate even after the first quote was offered.
+    let mut adverse = order.clone();
+    adverse.client_order_id.push_str("-adverse");
+    adverse.guards[0].low = None;
+    adverse.guards[0].high = Some(exact::num::Q::zero());
+    let regions = [order, adverse]
+        .into_iter()
+        .map(|order| {
+            let conditions = bindings.bind(&order, &inputs).unwrap();
+            let authorization = Authorization::new(&order, expiry).unwrap();
+            Region {
+                conditions,
+                orders: vec![(order, authorization)],
+                certificate: p.version,
+                valid_from_ns: 1,
+            }
+        })
+        .collect();
+    bindings.compile(regions).unwrap()
+}
+
+#[test]
 fn coherent_updates_tighten_deadline_and_offer_once() {
     let r = region();
     let sample = Change {
@@ -133,6 +612,27 @@ fn coherent_updates_tighten_deadline_and_offer_once() {
         .expect("consumed");
     assert_eq!(hits, 1);
     assert_eq!(reactor.state(0), Some(State::Offered));
+    let mut overlapping = Reactor::compile(vec![region()]).unwrap();
+    overlapping
+        .apply(
+            &[Change {
+                key: 2,
+                cut: 2,
+                observed_ns: 12,
+                ..sample
+            }],
+            12,
+            |_| panic!(),
+        )
+        .unwrap();
+    overlapping
+        .apply(&[sample], 13, |t| {
+            assert_eq!(t.reads[0].cut, 1);
+            assert_eq!(t.reads[1].cut, 2);
+            assert_eq!(t.deadline_monotonic_ns, 22);
+        })
+        .unwrap();
+    assert_eq!(overlapping.state(0), Some(State::Offered));
 }
 
 #[test]

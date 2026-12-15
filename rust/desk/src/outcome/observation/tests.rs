@@ -435,6 +435,249 @@ fn first_publication_prices_and_leads_are_conditional_on_the_recorded_book() {
 }
 
 #[test]
+fn each_spot_publication_updates_the_lead_from_the_benchmark_instant() {
+    use intake::markets::Markets;
+    use tape::shm::{
+        cells::{CellBook, Cells, SeriesValue},
+        changes::{Change, Level, Made, Top, Value},
+    };
+    let ring = std::env::temp_dir().join(format!("semarb-anchor-{}.ring", std::process::id()));
+    let cells = Cells::create(&ring.with_extension("cells"), 7).unwrap();
+    let mut stream = Markets::open_oldest(&ring).unwrap();
+    let mut bytes = Vec::new();
+    usd().encode(&mut bytes);
+    let stream_slot = cells
+        .series(
+            (b"publisher", b"cf benchmarks"),
+            (b"cf benchmarks", b"BRTI"),
+            b"BRTI",
+            &bytes,
+        )
+        .unwrap();
+    let slot = cells
+        .slot("coinbase", b"coinbase product", b"BTC-USD")
+        .unwrap();
+    let data =
+        include_bytes!("../../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json");
+    let events = intake::declared_codecs()
+        .unwrap()
+        .decode("coinbase", "ws/advanced", "", 1, data)
+        .unwrap();
+    let (bids, asks) = events
+        .iter()
+        .find_map(|e| {
+            if let Event::BookSnapshot { bids, asks, .. } = e {
+                Some((bids, asks))
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let file = rows();
+    let sample = &file[0];
+    let ns = u64::try_from(sample.ms).unwrap() * 1_000_000;
+    let made = |receipt| Made {
+        receipt,
+        wall_ns: ns + receipt,
+        monotonic_ns: receipt,
+        stream_id: 1,
+    };
+    let book = |receipt, shift| {
+        let top_level = |price: &Q, quantity: &Q| {
+            let (price, price_scale) =
+                view::decimal_units(&price.add(&Q::from_u64(shift))).unwrap();
+            let (quantity, quantity_scale) = view::decimal_units(quantity).unwrap();
+            Level {
+                price,
+                price_scale,
+                quantity,
+                quantity_scale,
+            }
+        };
+        let bid = top_level(&bids[0].price, &bids[0].qty);
+        let ask = top_level(&asks[0].price, &asks[0].qty);
+        let book = CellBook {
+            receipt,
+            book_sequence: receipt,
+            epoch: 1,
+            stream_id: 1,
+            wall_ns: made(receipt).wall_ns,
+            monotonic_ns: receipt,
+            flags: 0,
+            bid_scales: (bid.price_scale, bid.quantity_scale),
+            ask_scales: (ask.price_scale, ask.quantity_scale),
+            bids: &[(bid.price, bid.quantity)],
+            asks: &[(ask.price, ask.quantity)],
+        };
+        let cell_seq = cells.write(slot, &book).unwrap();
+        let top = Top {
+            epoch: book.epoch,
+            held: true,
+            bid: Some(bid),
+            ask: Some(ask),
+        };
+        cells
+            .changes()
+            .publish(
+                made(receipt),
+                &[Change::Book {
+                    slot,
+                    cell_seq,
+                    top,
+                }],
+            )
+            .unwrap();
+    };
+    let mut head = Head::new(&risk());
+    let mut folded = view::Folded::default();
+    book(1, 0);
+    let applied = head
+        .overlay(&mut folded.market, &mut stream, |_| {})
+        .unwrap();
+    assert_eq!((applied.receipts, applied.books), (1, 1));
+    let (units, scale) = view::decimal_units(&sample.value).unwrap();
+    let cell_seq = cells.write_series(
+        stream_slot,
+        &SeriesValue {
+            value: units,
+            scale,
+            receipt: 2,
+            wall_ns: ns + 2,
+            monotonic_ns: 2,
+            stream_id: 1,
+            valid_ns: ns,
+            flags: 0,
+            seq: 0,
+        },
+    );
+    let value = Value {
+        units,
+        scale,
+        valid_ns: ns,
+        flags: 0,
+    };
+    cells
+        .changes()
+        .publish(
+            made(2),
+            &[Change::Series {
+                slot: stream_slot,
+                cell_seq,
+                value,
+            }],
+        )
+        .unwrap();
+    let applied = head
+        .overlay(&mut folded.market, &mut stream, |_| {})
+        .unwrap();
+    assert_eq!((applied.receipts, applied.books), (1, 0));
+    let law = head
+        .law(&fixing(sample.ms + 61_000), &instant(sample.ms))
+        .unwrap()
+        .law;
+    let at = (law.reference, law.reference);
+    book(3, 50);
+    let applied = head
+        .overlay(&mut folded.market, &mut stream, |_| {})
+        .unwrap();
+    assert_eq!((applied.receipts, applied.books), (1, 1));
+    let change = head.public.at(&folded).price(&brti(), &law, at);
+    assert!(change.engines.contains("coinbase lead"));
+    assert!(change.model.unwrap().cdf(law.reference).0 < law.band(law.reference).0);
+}
+
+#[test]
+fn real_market_overlay_values_each_benchmark_publication_on_arrival() {
+    use intake::markets::Markets;
+    use tape::shm::{
+        cells::{Cells, SeriesValue},
+        changes::{Change, Made, Value},
+    };
+    let ring = std::env::temp_dir().join(format!("semarb-observation-{}.ring", std::process::id()));
+    let cells = Cells::create(&ring.with_extension("cells"), 7).unwrap();
+    let mut bytes = Vec::new();
+    usd().encode(&mut bytes);
+    let slot = cells
+        .series(
+            (b"publisher", b"cf benchmarks"),
+            (b"cf benchmarks", b"BRTI"),
+            b"BRTI",
+            &bytes,
+        )
+        .unwrap();
+    let file = rows();
+    let mut observed = Markets::open_oldest(&ring).unwrap();
+    let mut head = Head::new(&risk());
+    let mut view = view::Market::default();
+    for (seq, row) in file.iter().enumerate() {
+        let receipt = u64::try_from(seq).unwrap();
+        let wall_ns = u64::try_from(row.ms).unwrap() * 1_000_000;
+        let (value, scale) = view::decimal_units(&row.value).unwrap();
+        let made = Made {
+            receipt,
+            wall_ns,
+            monotonic_ns: receipt + 1,
+            stream_id: 10,
+        };
+        let cell_seq = cells.write_series(
+            slot,
+            &SeriesValue {
+                receipt,
+                wall_ns,
+                monotonic_ns: made.monotonic_ns,
+                stream_id: made.stream_id,
+                value,
+                scale,
+                valid_ns: wall_ns,
+                flags: 0,
+                seq: 0,
+            },
+        );
+        cells
+            .changes()
+            .publish(
+                made,
+                &[Change::Series {
+                    slot,
+                    cell_seq,
+                    value: Value {
+                        units: value,
+                        scale,
+                        valid_ns: wall_ns,
+                        flags: 0,
+                    },
+                }],
+            )
+            .unwrap();
+        let summary = head.overlay(&mut view, &mut observed, |_| {}).unwrap();
+        assert_eq!(summary.receipts, 1);
+        let current = view.stream_ticks().values().next().unwrap();
+        assert!(current.value == row.value && current.unit == usd());
+        assert_eq!(current.cut, receipt);
+        assert!(head.paths[&brti()].value(row.ms) == Some(&row.value));
+    }
+    let path = &head.paths[&brti()];
+    assert_eq!(path.len(), file.len());
+    for row in &file {
+        assert!(path.value(row.ms) == Some(&row.value));
+    }
+    let latest = file.last().unwrap();
+    let current = view.stream_ticks().values().next().unwrap();
+    assert!(current.value == latest.value && current.unit == usd());
+    assert_eq!(
+        current.stamp.monotonic_ns,
+        u64::try_from(file.len()).unwrap()
+    );
+    let closed = fixing(latest.ms + 1000);
+    assert!(head
+        .law(&closed, &instant(latest.ms))
+        .unwrap()
+        .law
+        .exact_mean()
+        .is_some());
+}
+
+#[test]
 fn four_publications_before_the_first_whole_second_price_without_settling() {
     // 0343Z, receipts 18956, 23213, 27084, 31978, decision 35903, then 37496.
     let start=1_797_306_200_000_i64;
@@ -854,7 +1097,7 @@ fn real_deribit_ticker_joins_its_declared_instrument_once() {
             let mark=price.guards.iter().find(|guard|matches!(&guard.source,
                 view::GuardSource::Stream{quantity,..} if quantity.id().registry()==b"deribit mark iv"
             )).expect("IV guard");
-            assert!(mark.low==Some(intake::forecast::number("57.37").unwrap()));
+            assert!(mark.low==Some(intake::forecast::number("0.5737").unwrap()));
             let raw = folded.market.stream_ticks().values().find(|t|
                 t.quantity.id().registry()==b"deribit mark iv").unwrap();
             assert!(raw.unit.quantity(&raw.value)==intake::forecast::number("0.5737").unwrap());

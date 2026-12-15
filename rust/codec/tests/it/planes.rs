@@ -207,20 +207,37 @@ fn a_recorders_request_goes_where_the_channel_it_asks_goes() {
     let one = |plane: Plane| Place::one(plane);
     assert!(matches!(placed(request("kalshi", "rest/fills")), Ok(place) if place == one(Plane::Custody)));
     assert!(matches!(placed(request("kalshi", "rest/events_open")), Ok(place) if place == one(Plane::Catalog)));
-    assert!(matches!(placed(request("polymarket-us", "rest/book")), Ok(place) if place == one(Plane::Market)));
+    let every = Place::of(&[Plane::Custody, Plane::Market, Plane::Catalog]);
+    assert!(matches!(placed(request("polymarket-us", "rest/book")), Ok(place) if place == every));
     // A series that settles contracts is the market's and the catalog's.
     let weather = Place::of(&[Plane::Market, Plane::Catalog]);
     assert!(matches!(placed(request("kalshi", "rest/weather/{city}")), Ok(place) if place == weather));
     // A session on a socket that carries several planes' messages is each of those planes'.
     let session = serde_json::json!({"schema": 1, "origin": "kalshi", "account": "a", "host": "h",
         "tls_verified": true, "authenticated": true, "channel": "ws/v2"});
-    let every = Place::of(&[Plane::Custody, Plane::Market, Plane::Catalog]);
     assert!(matches!(
         codecs.plane("capture", "session/environment", session.to_string().as_bytes()),
         Ok(place) if place == every
     ));
     assert!(placed(request("kalshi", "rest/no_such_walk")).is_err());
     assert!(matches!(codecs.plane("kalshi", codec::DECLARATIONS, b"{}"), Ok(place) if place == every));
+}
+
+#[test]
+fn maintenance_and_restated_terms_reach_each_reader_of_the_contract() {
+    let codecs = declared().expect("declarations");
+    let all = |origin: &str, channel: &str, frame: &[u8]| {
+        let place = codecs.plane(origin, channel, frame).expect("declared frame");
+        assert!(place.has(Plane::Custody) && place.has(Plane::Market) && place.has(Plane::Catalog));
+    };
+    all("kalshi-margin", "rest/margin_exchange_status", b"{}");
+    all("kalshi-margin", "ws/margin", br#"{"type":"exchange_status"}"#);
+    all("polymarket-us", "rest/book", b"{}");
+    for kind in ["corporate_actions", "market_lifecycle_v2"] {
+        let frame = serde_json::to_vec(&serde_json::json!({"type":kind})).expect("frame");
+        let place = codecs.plane("kalshi-margin", "ws/margin", &frame).expect("declared frame");
+        assert!(place.has(Plane::Catalog) && !place.has(Plane::Market) && !place.has(Plane::Custody));
+    }
 }
 
 #[test]
@@ -232,7 +249,7 @@ fn recorded_market_close_reaches_catalog_and_market_without_settling_the_contrac
     let mut frame = fixture["payload"].clone();
     let payload = serde_json::to_vec(&frame).unwrap();
     let place = codecs.plane("polymarket-us", "ws/markets", &payload).unwrap();
-    assert_eq!(place, Place::of(&[Plane::Market, Plane::Catalog]));
+    assert_eq!(place, Place::of(&[Plane::Custody, Plane::Market, Plane::Catalog]));
     for channel in ["ws/markets", "rest/book"] {
         let events = codecs.decode("polymarket-us", channel, "", 1, &payload).unwrap();
         assert!(events.iter().any(|event| matches!(event,

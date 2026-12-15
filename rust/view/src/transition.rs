@@ -128,6 +128,17 @@ pub struct OrderRequest {
     pub guards: Vec<QuoteGuard>,
 }
 
+impl OrderRequest {
+    /// A grant can require a listing before the condition is exercised.
+    /// Preparing its evidence neither reserves cash nor consumes the grant.
+    pub fn pin_target(&self) -> Option<(String, crate::Key)> {
+        match &self.act {
+            Act::Enter { listing, .. } => Some((self.origin.clone(), crate::scoped_key(listing.id()))),
+            Act::Cancel { .. } => None,
+        }
+    }
+}
+
 /// What an [`OrderRequest`] asks the venue to do.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Act {
@@ -259,10 +270,11 @@ impl Op {
                 event,
                 Event::BookSnapshot { .. } | Event::BookUpdates { .. } | Event::TradePrint { .. }
             ),
-            Op::RetireSubscription { .. }
-            | Op::RetireStreamBooks { .. }
-            | Op::RetireSessionBooks => true,
-            Op::Advance
+            Op::RetireSubscription { .. } => true,
+            // Stream and session resets also retire ledger evidence.
+            Op::RetireStreamBooks { .. }
+            | Op::RetireSessionBooks
+            | Op::Advance
             | Op::DesignateAccount { .. }
             | Op::Observation(_)
             | Op::DecisionReceipt { .. }
@@ -302,9 +314,9 @@ impl View {
         match op {
             Op::Advance => self.advance(cut, stamp),
             Op::Apply { event, .. } => self.apply_ledger(cut, stamp, event),
-            Op::RetireSubscription { .. } | Op::RetireStreamBooks { .. } | Op::RetireSessionBooks => {
-                unreachable!("a market op applied to the ledger view")
-            }
+            Op::RetireSubscription { .. } => {}
+            Op::RetireStreamBooks { origin, stream_id } => self.retire_stream_keeper(origin, *stream_id, cut),
+            Op::RetireSessionBooks => self.retire_session(cut),
             Op::DesignateAccount { origin, account } => {
                 self.designate_account(origin, account, cut)
             }

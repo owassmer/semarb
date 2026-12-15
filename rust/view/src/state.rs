@@ -2051,7 +2051,13 @@ impl View {
         }
         referenced
             .into_iter()
-            .filter(|(_, key)| !key.1.is_empty() && !self.listings.contains_key(key))
+            .filter(|(origin, key)| {
+                !key.1.is_empty() && if self.is_custody_only() {
+                    self.held_pin(key).is_none_or(|pin| pin.origin != *origin)
+                } else {
+                    !self.listings.contains_key(key)
+                }
+            })
             .map(|(origin, (reg, code))| (origin, Agreement::of(Scoped::of(&reg, &code))))
             .collect()
     }
@@ -6795,9 +6801,10 @@ impl View {
     /// positions, reserves, determinations, and settlements) is strictly preserved.
     /// A run began or stopped: what the ledger held of the session goes. The market's half is
     /// [`crate::market::Market::retire_all`]; [`crate::Folded`] applies both.
-    pub(crate) fn retire_session(&mut self) {
+    pub(crate) fn retire_session(&mut self, cut: u64) {
         self.rfqs.clear();
-        self.session_start = self.cut;
+        // The previous ledger step can precede a run of market-only receipts.
+        self.session_start = cut;
         self.decision_receipt = None;
         self.account_terms
             .retain(|(_, _, (scope, _)), _| scope != b"capital_environment");
@@ -6807,8 +6814,8 @@ impl View {
 
     /// A socket closed or overflowed: the keeper reports it carried end at this cut. The books it
     /// carried are the market's ([`crate::market::Market::retire_stream_books`]).
-    pub(crate) fn retire_stream_keeper(&mut self, origin: &str, stream_id: u64) {
-        self.keeper_reports.retire(origin, stream_id, self.cut);
+    pub(crate) fn retire_stream_keeper(&mut self, origin: &str, stream_id: u64, cut: u64) {
+        self.keeper_reports.retire(origin, stream_id, cut);
     }
 
     /// What the fold knows of `origin` when it applies one of its market events.
@@ -10217,7 +10224,7 @@ mod tests {
             folded.unpinned_account_listings() == vec![("kalshi".to_owned(), m_unpinned.clone())],
             "expected m_unpinned in unpinned_account_listings"
         );
-        // Once declared, m_unpinned leaves `unpinned_account_listings()`.
+        // A declaration alone cannot replace the missing catalog snapshot.
         folded.apply(
             9,
             stamp(9),
@@ -10228,7 +10235,7 @@ mod tests {
                 legs: Vec::new(),
             },
         );
-        assert!(folded.unpinned_account_listings().is_empty());
+        assert!(folded.unpinned_account_listings() == vec![("kalshi".to_owned(), m_unpinned.clone())]);
 
         // Checkpoint round-trip preserves `custody_only == true` automatically.
         let mut bytes = Vec::new();

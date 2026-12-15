@@ -22,7 +22,7 @@ use exact::name::{Agreement, Quantity, Scoped, Source};
 use exact::num::{Mag, PosQ, Q};
 use exact::schema::{Param, ParamValue};
 use exact::unit::{Denominator, Dimension, UnitSpec};
-use intake::pin::{apply_pin, apply_pin_overlay, encode_record, FRAME_KIND_PIN_LISTING};
+use intake::pin::{apply_pin, encode_record, FRAME_KIND_PIN_LISTING};
 use intake::Fold;
 use tape::clock::Stamp as TapeStamp;
 use tape::record::{decode_body, Direction, Envelope, Record, Seq};
@@ -244,14 +244,6 @@ fn kalshi_market_event_series_and_coinbase_cde_pin_listing_cold_replay_matches_f
 
     // Exact parity between cold custody replay (zero catalog frames!) and full catalog fold.
     let at_k = full_k.view().current_utc().expect("utc");
-    let k_acct = full_k
-        .view()
-        .accounts()
-        .values()
-        .find(|l| l.origin == "kalshi")
-        .expect("kalshi account")
-        .account
-        .clone();
     for (key, full_l) in full_k.view().accounts() {
         let cust_l = cold
             .view()
@@ -276,30 +268,45 @@ fn kalshi_market_event_series_and_coinbase_cde_pin_listing_cold_replay_matches_f
                     .check_funded(&cust_l.origin, &cust_l.account, &cust_l.asset, &Q::zero())
         );
     }
+    // The first-fill recording also holds positions at other venues.
+    // Price every pin against every ledger at its own origin.
+    let mut kalshi_terms = 0;
     for pin in &k_pins {
-        let code = String::from_utf8_lossy(pin.listing.id().code()).into_owned();
-        let ft = full_k
-            .view()
-            .resolve_venue_terms("kalshi", &k_acct, &code, None, &[], &at_k)
-            .expect("full kalshi terms");
-        let ct = cold
-            .view()
-            .resolve_venue_terms("kalshi", &k_acct, &code, None, &[], &at_k)
-            .expect("cold custody kalshi terms");
-        assert_eq!(ft.term_ids_used, ct.term_ids_used);
-        assert!(ft.contract_size == ct.contract_size);
-        assert!(ft.full_payout == ct.full_payout);
-        assert!(ft.taker_fee == ct.taker_fee);
-        assert!(ft.maker_fee == ct.maker_fee);
-        assert_eq!(
-            full_k
-                .view()
-                .check_shard_funded("kalshi", &k_acct, &code, &dec("1")),
-            cold.view()
-                .check_shard_funded("kalshi", &k_acct, &code, &dec("1")),
-            "check_shard_funded parity on {code}"
-        );
+        let origin = pin.origin.as_str();
+        let code = std::str::from_utf8(pin.listing.id().code()).expect("listing code");
+        let accounts: BTreeSet<_> = full_k.view().accounts().values()
+            .filter(|ledger| ledger.origin == origin)
+            .map(|ledger| ledger.account.as_str())
+            .collect();
+        assert!(!accounts.is_empty(), "missing ledger for {origin} {code}");
+        for account in accounts {
+            let resolve = |fold: &Fold| fold.view()
+                .resolve_venue_terms(origin, account, code, None, &[], &at_k);
+            let full = resolve(&full_k);
+            let replayed = resolve(&cold);
+            if origin == "kalshi" {
+                assert!(full.is_ok(), "missing Kalshi terms for {code}");
+                kalshi_terms += 1;
+            }
+            match (full, replayed) {
+                (Ok(ft), Ok(ct)) => {
+                    assert_eq!(ft.term_ids_used, ct.term_ids_used);
+                    assert!(ft.contract_size == ct.contract_size);
+                    assert!(ft.full_payout == ct.full_payout);
+                    assert!(ft.taker_fee == ct.taker_fee);
+                    assert!(ft.maker_fee == ct.maker_fee);
+                }
+                (Err(a), Err(b)) => assert_eq!(a, b),
+                _ => panic!("terms disagree for {origin} {code}"),
+            }
+            assert_eq!(
+                full_k.view().check_shard_funded(origin, account, code, &dec("1")),
+                cold.view().check_shard_funded(origin, account, code, &dec("1")),
+                "check_shard_funded parity for {origin} {code}"
+            );
+        }
     }
+    assert!(kalshi_terms > 0);
 
     // --- Part B: Coinbase CDE PinListing parity ---
     let cb_records = load_records(COINBASE_FUTURES);
@@ -728,6 +735,24 @@ fn custody_takes_nothing_older_than_it_holds_from_a_pin_through_the_fold_or_the_
             .map(|held| held.catalog_cut)
     };
 
+    // The catalog has taken the watch. A halt reaches custody before
+    // the first snapshot is delivered. No entry can use the watch alone.
+    let mut watching = Fold::declared_custody().expect("custody declarations");
+    let watch = Envelope {
+        seq: tape::record::Seq(10),
+        stamp: tape::clock::Stamp { wall_ns: 10_000, monotonic_ns: 10_000 },
+        record: intake::pin::watch(&market),
+    };
+    let watched = watching.take(&watch);
+    assert!(watched.decode_error.is_none(), "{:?}", watched.decode_error);
+    assert_eq!(held_cut(watching.folded()), None);
+    assert!(watching.view().is_pinned(&market));
+    watching.folded_mut().apply_op(40, at(40), &direct_halt);
+    let first = pin(30, Some(stated(LifecycleKind::Activated, 25)), None);
+    apply_pin(watching.folded_mut(), &mut Vec::new(), 50, at(50), first).expect("first snapshot");
+    assert_eq!(held_cut(watching.folded()), Some(30));
+    assert!(halted(watching.folded()));
+
     // The fold's path, and a replica taking the same ops at the same cuts.
     let mut folded = Folded::custody();
     let mut replica = Folded::custody();
@@ -793,17 +818,16 @@ fn custody_takes_nothing_older_than_it_holds_from_a_pin_through_the_fold_or_the_
         "a final determination replaces a preliminary one"
     );
 
-    // The order boundary's overlay, on a scratch of custody's view holding the direct halt.
+    // Custody receives a pin extracted before the halt, then an older pin.
     let mut base = Folded::custody();
     apply_pin(&mut base, &mut Vec::new(), 11, at(11), pin(10, Some(stated(LifecycleKind::Activated, 5)), None))
         .expect("the first pin");
     base.apply_op(40, at(40), &direct_halt);
-    let mut scratch = base.clone();
-    apply_pin_overlay(&mut scratch, 50, at(50), &pin(30, Some(stated(LifecycleKind::Activated, 25)), None))
-        .expect("an overlaid pin extracted before the halt");
-    assert!(halted(&scratch), "an overlaid pin extracted before a halt does not reverse it");
-    apply_pin_overlay(&mut scratch, 51, at(51), &pin(10, Some(stated(LifecycleKind::Activated, 5)), None))
-        .expect("an older overlaid pin is no error");
-    assert_eq!(held_cut(&scratch), Some(30), "an older overlaid pin changes nothing");
-    assert!(halted(&scratch));
+    apply_pin(&mut base, &mut Vec::new(), 50, at(50), pin(30, Some(stated(LifecycleKind::Activated, 25)), None))
+        .expect("an pin extracted before the halt");
+    assert!(halted(&base), "an pin extracted before a halt does not reverse it");
+    apply_pin(&mut base, &mut Vec::new(), 51, at(51), pin(10, Some(stated(LifecycleKind::Activated, 5)), None))
+        .expect("an older pin is no error");
+    assert_eq!(held_cut(&base), Some(30), "an older pin changes nothing");
+    assert!(halted(&base));
 }

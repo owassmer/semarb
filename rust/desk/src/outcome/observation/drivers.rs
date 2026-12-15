@@ -97,9 +97,9 @@ struct Touch {
     wall_ns: u64,
 }
 
-fn touch(view: &Folded, origin: &str, instrument: &Agreement) -> Option<Touch> {
-    let book = view.market.book(origin, instrument);
-    let top = view.market.top(origin, instrument);
+fn touch(market: &view::Market, origin: &str, instrument: &Agreement) -> Option<Touch> {
+    let book = market.book(origin, instrument);
+    let top = market.top(origin, instrument);
     let (bid, ask, cut, stamp) = match (book, top) {
         (Some(b), t) if t.is_none_or(|q| q.cut <= b.cut) => {
             (b.bids.first()?, b.asks.first()?, b.cut, b.updated_at)
@@ -129,6 +129,76 @@ fn touch(view: &Folded, origin: &str, instrument: &Agreement) -> Option<Touch> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct Midpoint {
+    value: f64,
+    cut: u64,
+    wall_ns: u64,
+}
+
+impl Input {
+    fn midpoint(&self, market: &view::Market) -> Option<Midpoint> {
+        let t = touch(market, &self.origin, &self.instrument)?;
+        (t.bid > 0.0).then_some(Midpoint {
+            value: (t.bid + t.ask) * 0.5,
+            cut: t.cut,
+            wall_ns: t.wall_ns,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Anchor {
+    listing: &'static Agreement,
+    midpoint: Option<Midpoint>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Anchors(BTreeMap<&'static str, Vec<Anchor>>);
+
+impl Anchors {
+    pub(super) fn new(market: Option<&view::Market>) -> Self {
+        let mut out = Self::default();
+        for input in exposures().values().flat_map(|exposure| &exposure.books) {
+            out.0.entry(&input.origin).or_default().push(Anchor {
+                listing: &input.instrument,
+                midpoint: market.and_then(|m| input.midpoint(m)),
+            });
+        }
+        out
+    }
+
+    pub(super) fn book(
+        &mut self,
+        origin: &str,
+        listing: &Agreement,
+        top: tape::shm::changes::Top,
+        made: tape::shm::changes::Made,
+    ) {
+        let Some(entries) = self.0.get_mut(origin) else {
+            return;
+        };
+        for anchor in entries.iter_mut().filter(|a| a.listing == listing) {
+            anchor.midpoint = match (top.held, top.bid, top.ask) {
+                (true, Some(bid), Some(ask))
+                    if bid.quantity > 0 && ask.quantity > 0 && bid.price > 0 =>
+                {
+                    let price = |level: tape::shm::changes::Level| {
+                        super::fi(level.price) / 10.0_f64.powi(i32::from(level.price_scale))
+                    };
+                    let (bid, ask) = (price(bid), price(ask));
+                    (bid <= ask).then_some(Midpoint {
+                        value: (bid + ask) * 0.5,
+                        cut: made.receipt,
+                        wall_ns: made.wall_ns,
+                    })
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 struct Basis {
     reference_ms: i64,
@@ -142,14 +212,37 @@ struct Basis {
 
 #[derive(Default, Clone)]
 pub(super) struct Public {
-    basis: BTreeMap<(Series, Key), Basis>,
+    basis: BTreeMap<(Series, String, Key), Basis>,
 }
 
 impl Public {
+    pub(super) fn retire(
+        &mut self,
+        anchors: &mut Anchors,
+        origin: &str,
+        listing: Option<&Agreement>,
+    ) {
+        let applies = |who: &str, key: &Key| {
+            who == origin
+                && listing.is_none_or(|id| id.id().registry() == key.0 && id.id().code() == key.1)
+        };
+        if let Some(entries) = anchors.0.get_mut(origin) {
+            for a in entries
+                .iter_mut()
+                .filter(|a| listing.is_none_or(|id| id == a.listing))
+            {
+                a.midpoint = None;
+            }
+        }
+        self.basis.retain(|(_, who, key), _| !applies(who, key));
+    }
+
     pub(super) fn digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(include_bytes!("drivers/exposures.tsv"));
-        for ((series, key), b) in &self.basis {
+        for ((series, origin, key), b) in &self.basis {
+            h.update(origin.len().to_le_bytes());
+            h.update(origin.as_bytes());
             for field in [
                 &series.publisher.0,
                 &series.publisher.1,
@@ -177,6 +270,47 @@ impl Public {
     pub(super) fn record(
         &mut self,
         view: &Folded,
+        events: &[Event],
+        cut: u64,
+        stamp: view::Stamp,
+        paths: &BTreeMap<Series, Path>,
+    ) -> Result<(), String> {
+        self.record_at(
+            |input| input.midpoint(&view.market),
+            events,
+            cut,
+            stamp,
+            paths,
+        )
+    }
+
+    pub(super) fn publication(
+        &mut self,
+        anchors: &Anchors,
+        event: &Event,
+        cut: u64,
+        stamp: view::Stamp,
+        paths: &BTreeMap<Series, Path>,
+    ) -> Result<(), String> {
+        self.record_at(
+            |input| {
+                anchors
+                    .0
+                    .get(input.origin.as_str())?
+                    .iter()
+                    .find(|a| *a.listing == input.instrument)?
+                    .midpoint
+            },
+            std::slice::from_ref(event),
+            cut,
+            stamp,
+            paths,
+        )
+    }
+
+    fn record_at(
+        &mut self,
+        midpoint: impl Fn(&Input) -> Option<Midpoint>,
         events: &[Event],
         cut: u64,
         stamp: view::Stamp,
@@ -211,21 +345,24 @@ impl Public {
                 continue;
             }
             for input in &exposure.books {
-                let Some(t) = touch(view, &input.origin, &input.instrument) else {
+                let Some(t) = midpoint(input) else {
                     continue;
                 };
-                if t.bid <= 0.0 || t.cut > cut || t.wall_ns > stamp.wall_ns {
+                if t.cut > cut || t.wall_ns > stamp.wall_ns {
                     continue;
                 }
-                let mid = (t.bid + t.ask) * 0.5;
                 let basis = self
                     .basis
-                    .entry((series.clone(), view::scoped_key(input.instrument.id())))
+                    .entry((
+                        series.clone(),
+                        input.origin.clone(),
+                        view::scoped_key(input.instrument.id()),
+                    ))
                     .or_default();
                 if basis.cut != 0 && basis.reference_ms >= at_ms {
                     continue;
                 }
-                let ratio = mid / spot;
+                let ratio = t.value / spot;
                 if basis.price > 0.0 {
                     let residual = (ratio / basis.price).ln();
                     let unchanged = (spot / basis.reference).ln();
@@ -341,14 +478,14 @@ impl Market<'_> {
         let mut upper = 0.0;
         let mut weight = 0.0;
         for input in &exposure.books {
-            let Some(t) = touch(self.view, &input.origin, &input.instrument) else {
+            let Some(t) = touch(&self.view.market, &input.origin, &input.instrument) else {
                 continue;
             };
-            let Some(b) = self
-                .public
-                .basis
-                .get(&(series.clone(), view::scoped_key(input.instrument.id())))
-            else {
+            let Some(b) = self.public.basis.get(&(
+                series.clone(),
+                input.origin.clone(),
+                view::scoped_key(input.instrument.id()),
+            )) else {
                 continue;
             };
             if b.reference_ms != law.reference_ms || t.cut <= b.cut || t.bid <= 0.0 {

@@ -5,6 +5,7 @@
 //! `channel = "custody/pin-listing"`) and into [`crate::Fold`] and `capture::orders::audit::Auditor`
 //! for exact cold replay with zero live Plane 3 dependency.
 
+use exact::name::Agreement;
 use tape::record::{Direction, Envelope, Record};
 use view::encoding::{decode_all, Encoded};
 use view::{scoped_key, Event, Folded, Op, PinListing, Pinned, Stamp, PIN_LISTING_CHANNEL};
@@ -19,17 +20,32 @@ pub const CHANNEL: &str = PIN_LISTING_CHANNEL;
 /// Frame kind for durable `capture:custody/pin-listing` records.
 pub const FRAME_KIND_PIN_LISTING: u16 = 1;
 
+// classified(wire_fact): begin retaining events before the first catalog snapshot.
+pub const FRAME_KIND_WATCH: u16 = 2;
+
+/// Start retaining this agreement on every replica. This confers no
+/// trading authority and contains no assertion about lifecycle or terms.
+pub fn watch(listing: &Agreement) -> Record {
+    let mut payload = Vec::new();
+    listing.encode(&mut payload);
+    frame(FRAME_KIND_WATCH, payload)
+}
+
 /// Encode a [`PinListing`] as a permanent tape [`Record::Frame`] (`capture:custody/pin-listing`).
 pub fn encode_record(pin: &PinListing) -> Record {
     let mut payload = Vec::new();
     pin.encode(&mut payload);
+    frame(FRAME_KIND_PIN_LISTING, payload)
+}
+
+fn frame(kind: u16, payload: Vec<u8>) -> Record {
     Record::Frame {
         stream_id: 0,
         origin: ORIGIN.to_owned(),
         channel: CHANNEL.to_owned(),
         account: String::new(),
         direction: Direction::In,
-        kind: FRAME_KIND_PIN_LISTING,
+        kind,
         payload,
     }
 }
@@ -118,20 +134,6 @@ pub fn apply_pin(
     Ok(events)
 }
 
-/// Overlay a validated [`PinListing`] onto a cloned admission [`Folded`] without emitting ops
-/// (used by the order boundary after committing `capture:custody/pin-listing` durably to tape so
-/// admission never stalls waiting for the custody fold to catch up).
-pub fn apply_pin_overlay(
-    folded: &mut Folded,
-    cut: u64,
-    stamp: Stamp,
-    pin: &PinListing,
-) -> Result<(), String> {
-    let mut scratch_ops = Vec::new();
-    let _ = apply_pin(folded, &mut scratch_ops, cut, stamp, pin.clone())?;
-    Ok(())
-}
-
 /// Decode, validate, and apply a durable `capture:custody/pin-listing` envelope in [`crate::Fold`].
 pub(crate) fn accept(
     folded: &mut Folded,
@@ -140,7 +142,7 @@ pub(crate) fn accept(
 ) -> Result<Vec<Event>, String> {
     let Record::Frame {
         stream_id: 0,
-        kind: FRAME_KIND_PIN_LISTING,
+        kind,
         direction: Direction::In,
         payload,
         ..
@@ -148,10 +150,23 @@ pub(crate) fn accept(
     else {
         return Err("invalid custody pin_listing envelope".to_owned());
     };
-    let pin = decode_payload(payload)?;
     let stamp = Stamp {
         wall_ns: env.stamp.wall_ns,
         monotonic_ns: env.stamp.monotonic_ns,
     };
-    apply_pin(folded, ops, env.seq.0, stamp, pin)
+    match *kind {
+        FRAME_KIND_WATCH => {
+            let agreement: Agreement = decode_all(payload)
+                .map_err(|err| format!("malformed custody watch: {err}"))?;
+            if agreement.id().code().is_empty() {
+                return Err("empty custody watch".to_owned());
+            }
+            let op = Op::PinListing { agreement, held: None };
+            folded.apply_op(env.seq.0, stamp, &op);
+            ops.push(op);
+            Ok(Vec::new())
+        }
+        FRAME_KIND_PIN_LISTING => apply_pin(folded, ops, env.seq.0, stamp, decode_payload(payload)?),
+        other => Err(format!("unknown custody pin frame kind {other}")),
+    }
 }

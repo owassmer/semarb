@@ -319,11 +319,14 @@ view::encoded_record!(MarketEntry { cut, ops });
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Mark {
     cut: u64,
+    /// Exclusive receipt frontier proved by the session. Used only for scheduling.
+    /// Snapshot, chain, stream offsets and replay all end at the actual step `cut`.
+    through: u64,
     chain: [u8; 32],
     ledger: [u8; 32],
     market: [u8; 32],
 }
-view::encoded_record!(Mark { cut, chain, ledger, market });
+view::encoded_record!(Mark { cut, through, chain, ledger, market });
 
 fn link(before: &[u8; 32], bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -487,7 +490,9 @@ enum Framed {
     Record { body: Vec<u8>, chain: [u8; 32] },
     /// The segment's readable bytes end between two records.
     End,
-    /// The segment's readable bytes end inside a record, or hold what no record is.
+    /// EOF while the final compressed frame may still be growing.
+    Partial,
+    /// A sealed segment ended inside a record or a complete frame is malformed.
     Torn(&'static str),
 }
 
@@ -498,7 +503,10 @@ fn read_framed(reader: &mut SegmentReader) -> io::Result<Framed> {
         let Some(framed) = reader.next_raw_body()? else {
             // A segment ends where its readable bytes do; a record cut off there (or bytes left
             // that are not a whole frame) is a torn tail.
-            if frames > 0 || reader.has_incomplete_tail() {
+            if reader.has_incomplete_tail() {
+                return Ok(Framed::Partial);
+            }
+            if frames > 0 {
                 return Ok(Framed::Torn("a torn tail"));
             }
             return Ok(Framed::End);
@@ -529,6 +537,7 @@ struct Records {
     /// none before its first record, whose stated chain is then where the links start.
     chain: Option<[u8; 32]>,
     ended: Option<String>,
+    visible_end: bool,
 }
 
 impl Records {
@@ -551,6 +560,7 @@ impl Records {
             reader: None,
             chain: Some([0; 32]),
             ended: None,
+            visible_end: false,
         })
     }
 
@@ -570,6 +580,7 @@ impl Records {
             reader: None,
             chain,
             ended: None,
+            visible_end: false,
         })
     }
 
@@ -579,12 +590,20 @@ impl Records {
         }
         loop {
             if self.reader.is_none() {
-                let Some((_, path)) = self.segments.next() else { return Ok(None) };
+                let Some((_, path)) = self.segments.next() else {
+                    self.visible_end = true;
+                    return Ok(None);
+                };
                 self.reader = Some(SegmentReader::open(&path)?);
             }
             let reader = self.reader.as_mut().ok_or_else(|| invalid("no segment".into()))?;
             match read_framed(reader)? {
                 Framed::End => self.reader = None,
+                Framed::Partial => {
+                    self.visible_end = self.segments.len() == 0;
+                    self.ended = Some("a torn tail".into());
+                    return Ok(None);
+                }
                 Framed::Torn(why) => {
                     self.ended = Some(why.into());
                     return Ok(None);
@@ -629,6 +648,12 @@ impl LedgerReader {
         let Some((bytes, chain)) = self.records.next_record()? else { return Ok(None) };
         let entry: Entry = decode_all(&bytes).map_err(|err| invalid(format!("a ledger record: {err}")))?;
         Ok(Some((entry, chain)))
+    }
+
+    /// After next_entry yielded None, the last segment's visible end allows
+    /// a fresh reader to retry the very same cursor. Never skip a partial record.
+    pub fn at_visible_end(&self) -> bool {
+        self.records.visible_end
     }
 
     /// Why the stream stopped early, if it did: a torn tail or a broken link.
@@ -742,7 +767,7 @@ fn cut_stream(
         loop {
             match read_framed(&mut reader)? {
                 Framed::End => break,
-                Framed::Torn(_) => {
+                Framed::Partial | Framed::Torn(_) => {
                     whole = false;
                     break;
                 }
@@ -817,7 +842,7 @@ impl Store {
     /// `superseded/`, so the store ends at `from`, or at its last whole receipt where that is
     /// earlier ([`Self::next`]). It writes both streams: every reader of a store (a restart, the
     /// checkpointer, [`Steps`]) links each step back into the publisher's chain from both halves,
-    /// and every fold publishes market ops (a run's start and stop retire its session's books).
+    /// even when a session has no market-only ops and the market stream stays empty.
     pub fn open_at(tape_dir: &Path, build: &[u8; 32], from: u64) -> io::Result<Store> {
         Self::open_dir(&store_dir(tape_dir, build), from)
     }
@@ -976,6 +1001,7 @@ impl Store {
         self.market.close()?;
         let mark = Mark {
             cut,
+            through: self.next,
             chain: *chain,
             ledger: self.ledger.chain,
             market: self.market.chain,
@@ -1019,12 +1045,22 @@ impl Store {
     /// readable when it is; the older carried checkpoints are removed once it is in place, unless
     /// the store keeps every one ([`Keep::Every`]).
     pub fn carry(&mut self, chain: &[u8; 32], carried: &[u8]) -> io::Result<()> {
+        self.carry_through(chain, carried, self.next)
+    }
+
+    /// Carry at the last stored step after the publisher passed the remaining receipts
+    /// before `through` without a step. The checkpoint still resumes at the step.
+    pub fn carry_through(&mut self, chain: &[u8; 32], carried: &[u8], through: u64) -> io::Result<()> {
+        if through < self.next {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "carry frontier precedes the stored step"));
+        }
         let Some(cut) = self.next.checked_sub(1) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a carried checkpoint before any stored receipt"));
         };
         self.flush()?;
         let mark = Mark {
             cut,
+            through,
             chain: *chain,
             ledger: self.ledger.chain,
             market: self.market.chain,
@@ -1062,44 +1098,6 @@ const LANE_QUEUE: usize = 4096;
 pub struct Advanced {
     pub cut: u64,
     pub applied: u64,
-}
-
-/// Whether a checkpoint at `cut` is `every` receipts past the checkpoint at `last` (or, with
-/// none, holds `every` receipts).
-fn far_enough(cut: u64, last: Option<u64>, every: u64) -> bool {
-    match last {
-        Some(last) => cut.checked_sub(last).is_some_and(|gap| gap >= every),
-        None => cut.checked_add(1).is_some_and(|held| held >= every),
-    }
-}
-
-/// The carried checkpoints of the store `dir` a full checkpoint is due at, after the newest full
-/// one at `from`: each at least `every` receipts past the one before it, or under
-/// [`Keep::Newest`] the newest carried checkpoint alone, where it is. Under [`Keep::Newest`] the
-/// store's writer replaces a carried checkpoint with the next and removes it, so a caller reads
-/// it at once.
-fn due(dir: &Path, from: Option<u64>, every: u64, keep: Keep) -> io::Result<Vec<(u64, PathBuf)>> {
-    let carried = carried_checkpoints(dir)?;
-    let mut due = Vec::new();
-    match keep {
-        Keep::Newest => {
-            if let Some((cut, path)) = carried.into_iter().last() {
-                if far_enough(cut, from, every) {
-                    due.push((cut, path));
-                }
-            }
-        }
-        Keep::Every => {
-            let mut last = from;
-            for (cut, path) in carried {
-                if far_enough(cut, last, every) {
-                    last = Some(cut);
-                    due.push((cut, path));
-                }
-            }
-        }
-    }
-    Ok(due)
 }
 
 /// Write the store `dir`'s next full checkpoints from the store alone, in a process of its own,
@@ -1158,7 +1156,7 @@ pub fn advance(
         Some((_, path)) => Some(read_checkpoint(&path)?),
         None => None,
     };
-    let from = base.as_ref().map(|(checkpoint, _, _)| checkpoint.mark.cut);
+    let from = base.as_ref().map(|(checkpoint, _, _)| &checkpoint.mark);
     let Some(batch) = due_read(dir, from, every.get(), keep)? else { return Ok(written) };
 
     let (mark, mut replica) = match base {
@@ -1168,7 +1166,12 @@ pub fn advance(
             let folded = std::mem::take(publisher.fold_mut().folded_mut());
             (Some(checkpoint.mark.clone()), Replica::at(folded, blobs, checkpoint.mark.cut + 1, checkpoint.mark.chain))
         }
-        None => (None, Replica::new(blobs)),
+        None => {
+            let (_, file, at) = &batch.first;
+            let mut fold = Fold::start_from_carried(&file[*at..], blobs.clone())?;
+            let folded = std::mem::take(fold.folded_mut());
+            (None, Replica::at(folded, blobs, 0, [0; 32]))
+        }
     };
     let mut steps = Steps::after(dir, mark.as_ref())?;
     let lane = Arc::new(MarketLane::new(replica.take_market(), replica.view(), replica.next()));
@@ -1196,8 +1199,7 @@ pub fn advance(
         // The store's writer went on while these were built, into records and segments the
         // reader had not seen when it opened: what is due since is built on from the state here,
         // at the last checkpoint written, with the reader opened again at its mark.
-        let last = written.last().map(|built| built.cut);
-        match due_read(dir, last, every.get(), keep) {
+        match due_read(dir, Some(&stands), every.get(), keep) {
             Ok(Some(due)) => match Steps::after(dir, Some(&stands)) {
                 Ok(reopened) => {
                     steps = reopened;
@@ -1250,10 +1252,7 @@ fn cross_gap(dir: &Path, blobs: Option<BlobStore>, keep: Keep) -> Result<Option<
     let (light, bytes, at) = read_checkpoint(&path)?;
     let mut publisher = match restore_dir(dir, blobs.clone(), u64::MAX, |next| begins_run(tape, next))? {
         Some(restored) => restored.publisher,
-        None => match blobs {
-            Some(blobs) => Publisher::new(Fold::with_blob_store(blobs)),
-            None => Publisher::new(Fold::new()),
-        },
+        None => Publisher::new(Fold::start_from_carried(&bytes[at..], blobs)?),
     };
     let folded_from = publisher.taken();
     let mut reader = tape::store::TapeReader::open_at(tape, tape::record::Seq(folded_from))?;
@@ -1271,6 +1270,7 @@ fn cross_gap(dir: &Path, blobs: Option<BlobStore>, keep: Keep) -> Result<Option<
     }
     let stands = Mark {
         cut,
+        through: light.mark.through,
         chain: publisher.chain(),
         ledger: light.mark.ledger,
         market: light.mark.market,
@@ -1301,30 +1301,54 @@ fn cross_gap(dir: &Path, blobs: Option<BlobStore>, keep: Keep) -> Result<Option<
     }))
 }
 
-/// Carried checkpoints a full checkpoint is due at, oldest first, the first of them read.
+/// The first due carry and the remaining candidates in receipt order.
 struct Due {
     carried: Vec<(u64, PathBuf)>,
     first: (Checkpoint, Vec<u8>, usize),
+    every: u64,
 }
 
-/// The carried checkpoints due after the checkpoint at `from` ([`due`]), the first of them read:
-/// one listed and then replaced by the store's writer before it is read is listed again, once.
-/// `None` when none is due.
-fn due_read(dir: &Path, from: Option<u64>, every: u64, keep: Keep) -> Result<Option<Due>, RestoreError> {
-    let mut carried = due(dir, from, every, keep)?;
-    let Some((_, path)) = carried.first() else { return Ok(None) };
-    let first = match read_checkpoint(path) {
-        Ok(read) => read,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            carried = due(dir, from, every, keep)?;
-            match carried.first() {
-                Some((_, path)) => read_checkpoint(path)?,
-                None => return Ok(None),
+fn distance(through: u64, previous: u64) -> Result<u64, RestoreError> {
+    through.checked_sub(previous).ok_or_else(|| RestoreError::Diverged(format!(
+        "carried frontier regressed from {previous} to {through}"
+    )))
+}
+
+/// A sparse carry's filename identifies the step to resume, while its mark proves how
+/// many receipts the publisher has covered. Schedule both retention modes by that proof.
+fn due_read(dir: &Path, from: Option<&Mark>, every: u64, keep: Keep) -> Result<Option<Due>, RestoreError> {
+    let previous = match from {
+        Some(mark) => mark.through,
+        None => 0,
+    };
+    for attempt in 0..2 {
+        let mut carried = carried_checkpoints(dir)?;
+        if keep == Keep::Newest {
+            carried = carried.pop().into_iter().collect();
+        }
+        let mut retry = false;
+        for (index, (cut, path)) in carried.iter().enumerate() {
+            if from.is_some_and(|last| *cut <= last.cut) {
+                continue;
+            }
+            let first = match read_checkpoint(path) {
+                Ok(read) => read,
+                // A live writer can replace the newest carry between listing and reading.
+                Err(err) if attempt == 0 && err.kind() == io::ErrorKind::NotFound => {
+                    retry = true;
+                    break;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if distance(first.0.mark.through, previous)? >= every {
+                return Ok(Some(Due { carried: carried.split_off(index), first, every }));
             }
         }
-        Err(err) => return Err(err.into()),
-    };
-    Ok(Some(Due { carried, first }))
+        if !retry {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 /// [`advance`]'s walk: apply the stored steps through each carried checkpoint due, and write a
@@ -1340,15 +1364,20 @@ fn advance_to(
     due: Due,
     each: &mut dyn FnMut(&Advanced),
 ) -> Result<(Vec<Advanced>, Mark), RestoreError> {
-    let Due { carried, first } = due;
+    let Due { carried, first, every } = due;
     let mut written = Vec::new();
-    let mut last = None;
+    let mut last: Option<Mark> = None;
     let mut read = Some(first);
     for (cut, path) in carried {
         let (light, bytes, at) = match read.take() {
             Some(read) => read,
             None => read_checkpoint(&path)?,
         };
+        if let Some(mark) = &last {
+            if distance(light.mark.through, mark.through)? < every {
+                continue;
+            }
+        }
         let mut applied = 0u64;
         while replica.next() <= cut {
             let Some(published) = steps.next_step()? else {
@@ -1373,6 +1402,7 @@ fn advance_to(
         }
         let stands = Mark {
             cut: replica.next().wrapping_sub(1),
+            through: light.mark.through,
             chain: steps.chain,
             ledger: steps.ledger_chain,
             market: steps.market_chain,
@@ -1827,6 +1857,12 @@ impl Steps {
         &self.dir
     }
 
+    /// The ledger ran out of visible bytes. A gap or a failed market or
+    /// publisher link is never exhaustion, even at the last step.
+    pub fn at_visible_end(&self) -> bool {
+        self.ledger.at_visible_end()
+    }
+
     /// Why reading stopped before the store's end, if it did.
     pub fn ended(&self) -> Option<&str> {
         self.ended.as_deref()
@@ -2020,6 +2056,9 @@ fn read_checkpoint(path: &Path) -> io::Result<(Checkpoint, Vec<u8>, usize)> {
     let bytes = fs::read(path)?;
     let mut input = Input::new(&bytes);
     let mark = Mark::decode(&mut input).map_err(|err| invalid(format!("{}: {err}", path.display())))?;
+    if mark.through <= mark.cut {
+        return Err(invalid(format!("{}: checkpoint frontier precedes its step", path.display())));
+    }
     let at = bytes.len() - input.remaining();
     Ok((Checkpoint { mark, path: path.to_path_buf() }, bytes, at))
 }
@@ -2245,6 +2284,7 @@ pub fn restore_dir(
         if let Some((light, _, _)) = &carried {
             let stands = Mark {
                 cut: last,
+                through: light.mark.through,
                 chain: steps.chain,
                 ledger: steps.ledger_chain,
                 market: steps.market_chain,

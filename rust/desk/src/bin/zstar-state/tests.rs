@@ -99,7 +99,7 @@ fn stored(tape: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut publisher = Publisher::new(Intake::with_blob_store(reader.blob_store()));
     let mut store = intake::ops::Store::open(tape, &[0x5a; 32])?;
     while let Some(env) = reader.read_next()? {
-        let published = publisher.take(&env)?;
+        let published = publisher.take(&env)?.ok_or("a whole fold steps on every receipt")?;
         store.append(
             &published,
             intake::ops::Counted::of(publisher.fold().count(), &published.step.receipt),
@@ -122,7 +122,7 @@ fn stored_through(tape: &Path, checkpoint: u64, through: u64) -> Result<(), Box<
         if env.seq.0 > through {
             break;
         }
-        let published = publisher.take(&env)?;
+        let published = publisher.take(&env)?.ok_or("a whole fold steps on every receipt")?;
         store.append(
             &published,
             intake::ops::Counted::of(publisher.fold().count(), &published.step.receipt),
@@ -927,7 +927,7 @@ fn ring_holding(tape_dir: &Path) -> Result<u64, Box<dyn std::error::Error>> {
     let mut buf = Vec::new();
     let mut total = 0u64;
     while let Some(env) = reader.read_next()? {
-        let published = publisher.take(&env)?;
+        let published = publisher.take(&env)?.ok_or("a whole fold steps on every receipt")?;
         buf.clear();
         published.step.encode(&mut buf);
         let record = u64::try_from(buf.len())? + 32;
@@ -983,7 +983,7 @@ fn follow_options_and_bus_gap_resync_parity() -> Result<(), Box<dyn std::error::
     let mut expected_chains = Vec::new();
     let mut total_records = 0u64;
     while let Some(env) = reader.read_next()? {
-        let published = pub_full.take(&env)?;
+        let published = pub_full.take(&env)?.ok_or("a whole fold steps on every receipt")?;
         expected_chains.push((env.seq.0, published.chain));
         total_records += 1;
     }
@@ -996,6 +996,20 @@ fn follow_options_and_bus_gap_resync_parity() -> Result<(), Box<dyn std::error::
         latent::world::Architecture::default(),
     )?
     .learned()?;
+    // A chain that covers only exact steps is insufficient even before its first
+    // skipped frame: a mixed step can already have lost the market observations.
+    let exact_ring = root.join("exact.ring");
+    let mut exact = Publisher::new(Intake::new().exact());
+    exact.ring(&exact_ring, capacity, 3, 0)?;
+    let mut source = TapeReader::open(&tape_dir)?;
+    while let Some(env) = source.read_next()? {
+        exact.take(&env)?;
+    }
+    assert!(matches!(
+        follow::BusTracker::attach(tape_dir.clone(), &exact_ring, learned.clone(), None),
+        Err(why) if why == format!("{} omits market observations required by Z* history", exact_ring.display())
+    ));
+
     let mut tracker_full =
         follow::BusTracker::attach(tape_dir.clone(), &ring_full, learned.clone(), None)?;
     let mut seen_full = Vec::new();
@@ -1103,7 +1117,7 @@ fn follow_live_bus_matches_offline_serve() -> Result<(), Box<dyn std::error::Err
     publisher.ring(&ring, capacity, 1, 0)?;
     let mut expected_chain = None;
     while let Some(env) = tr.read_next()? {
-        let published = publisher.take(&env)?;
+        let published = publisher.take(&env)?.ok_or("a whole fold steps on every receipt")?;
         if env.seq.0 == offset + 2 {
             expected_chain = Some(published.chain);
         }

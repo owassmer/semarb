@@ -14,6 +14,8 @@
 //! fold publishes as capture's does ([`intake::bus::Publisher`]), so it has the tape's own chain
 //! at that cut, and a decision that cites another is a contradiction.
 
+mod market;
+
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -95,8 +97,10 @@ pub struct Auditor {
     // Dispatch outcomes already durable when the order was admitted, even if
     // the fold was still behind their sequence numbers.
     dispatch_gaps: Undecoded,
+    grants: crate::decisions::grants::Grants,
+    decisions: crate::decisions::grants::TapeChain,
+    markets: market::Replay,
     pending_tape: Vec<PendingIntent>,
-    pending_pins: Vec<(u64, view::Stamp, view::PinListing)>,
     last_non_guard_cut: u64,
     guard_cancel_jumped: bool,
     dir: PathBuf,
@@ -118,6 +122,15 @@ impl Auditor {
         Self::open_mode(dir, archive, blobs, true)
     }
 
+    fn audit_fold(custody_only: bool, blobs: BlobStore) -> Fold {
+        // As the boundary's fold: custody's, or capture's exact fold, whose market the cells hold.
+        if custody_only {
+            Fold::custody_with_blob_store(blobs).for_plane(codec::Plane::Custody)
+        } else {
+            Fold::exact_with_blob_store(blobs)
+        }
+    }
+
     fn open_mode(
         dir: &Path,
         archive: Option<&Path>,
@@ -128,11 +141,7 @@ impl Auditor {
             Some(archive) => TapeReader::open_with_archive(dir, archive),
             None => TapeReader::open(dir),
         };
-        let fold = if custody_only {
-            Fold::custody_with_blob_store(blobs.clone())
-        } else {
-            Fold::with_blob_store(blobs.clone())
-        };
+        let fold = Self::audit_fold(custody_only, blobs.clone());
         Ok(Self {
             scan: open()?,
             build: None,
@@ -142,8 +151,10 @@ impl Auditor {
             custody_only,
             undecoded: Undecoded::default(),
             dispatch_gaps: Undecoded::default(),
+            grants: crate::decisions::grants::Grants::default(),
+            decisions: crate::decisions::grants::TapeChain::default(),
+            markets: market::Replay::default(),
             pending_tape: Vec::new(),
-            pending_pins: Vec::new(),
             last_non_guard_cut: 0,
             guard_cancel_jumped: false,
             dir: dir.to_owned(),
@@ -168,171 +179,28 @@ impl Auditor {
                 .read_next()
                 .map_err(|err| format!("replay the tape at {at:?}: {err}"))?
                 .ok_or_else(|| format!("the tape ends at {at:?}, before cut {cut}"))?;
-            let published = if self.custody_only {
-                self.fold.take_for_plane(&before, codec::Plane::Custody)
-            } else {
-                self.fold.take(&before)
+            // The fold reads by its session's plane: custody's alone where the audit is custody's.
+            let step = self
+                .fold
+                .take(&before)
+                .map_err(|err| format!("fold {at:?}: {err}"))?;
+            if let Some(published) = step {
+                self.undecoded
+                    .note(&before, published.step.decode_error.as_ref());
             }
-            .map_err(|err| format!("fold {at:?}: {err}"))?;
-            self.undecoded
-                .note(&before, published.step.decode_error.as_ref());
         }
         Ok(())
     }
 
-    /// Reconstruct the single `(origin, listing)` book cell strictly from the tape up through
-    /// `receipt_seq` (replaying ONLY `Plane::Market` frames + `DECLARATIONS` + `Maintenance`
-    /// without folding the catalog or unrelated listings) so taking-order `CellWitness` admissions
-    /// are verified offline with zero live SHM file.
-    fn replay_cell_at(
-        &self,
-        origin: &str,
-        listing: &exact::name::Agreement,
-        receipt_seq: u64,
-    ) -> Result<Option<tape::shm::cells::CellRead>, String> {
-        let mut reader = match &self.archive {
-            Some(archive) => TapeReader::open_with_archive(&self.dir, archive),
-            None => TapeReader::open(&self.dir),
-        }
-        .map_err(|err| format!("open tape for cell replay at {receipt_seq}: {err}"))?;
-        let mut fold = Fold::with_blob_store(self.blobs.clone());
-        let mut market = view::Market::default();
-        let mut origin_state = view::OriginState {
-            epoch: 0,
-            in_maintenance: false,
-        };
-        while reader.next_seq().0 <= receipt_seq {
-            let at = reader.next_seq();
-            let Some(record) = reader
-                .read_next()
-                .map_err(|err| format!("cell replay read at {at:?}: {err}"))?
-            else {
-                return Err(format!(
-                    "the tape ends at {at:?}, before cell witness receipt {receipt_seq}"
-                ));
-            };
-            let out = match &record.record {
-                Record::Began { .. } | Record::Stopped { .. } => fold.take(&record),
-                Record::Frame {
-                    origin: frame_origin,
-                    channel,
-                    ..
-                } if channel == codec::DECLARATIONS || frame_origin == "capture" => {
-                    fold.take(&record)
-                }
-                Record::Frame {
-                    origin: frame_origin,
-                    ..
-                } if frame_origin == origin => fold.take_for_plane(&record, codec::Plane::Market),
-                Record::Frame { .. }
-                | Record::OrderIntent { .. }
-                | Record::OrderOutcome { .. }
-                | Record::Forecast { .. }
-                | Record::EconomicDecision { .. }
-                | Record::Word { .. } => continue,
-            };
-            let cut = out.transition.cut;
-            let stamp = out.transition.stamp;
-            for op in &out.transition.ops {
-                match op {
-                    view::Op::Apply {
-                        event: view::Event::Maintenance { origin: ev_origin, active },
-                        ..
-                    } if ev_origin == origin => {
-                        origin_state.in_maintenance = *active;
-                        if *active {
-                            if let Some(next) = origin_state.epoch.checked_add(1) {
-                                origin_state.epoch = next;
-                            }
-                            market.retire_origin(origin);
-                        }
-                    }
-                    view::Op::Apply {
-                        event:
-                            ev @ (view::Event::BookSnapshot {
-                                origin: ev_origin,
-                                listing: ev_listing,
-                                ..
-                            }
-                            | view::Event::BookUpdates {
-                                origin: ev_origin,
-                                listing: ev_listing,
-                                ..
-                            }),
-                        sequenced,
-                        sending_wall_ns,
-                    } if ev_origin == origin && ev_listing == listing => {
-                        market.apply_delivery(
-                            cut,
-                            stamp,
-                            ev,
-                            *sequenced,
-                            *sending_wall_ns,
-                            |_| origin_state,
-                        );
-                    }
-                    view::Op::RetireSubscription {
-                        origin: ev_origin,
-                        listing: ev_listing,
-                        ..
-                    } if ev_origin == origin && ev_listing == listing => {
-                        market.apply_op(cut, stamp, op, |_| origin_state);
-                    }
-                    view::Op::RetireStreamBooks { origin: ev_origin, .. }
-                        if ev_origin == origin =>
-                    {
-                        market.apply_op(cut, stamp, op, |_| origin_state);
-                    }
-                    view::Op::RetireSessionBooks => {
-                        market.apply_op(cut, stamp, op, |_| origin_state);
-                    }
-                    view::Op::Advance
-                    | view::Op::Apply { .. }
-                    | view::Op::RetireSubscription { .. }
-                    | view::Op::RetireStreamBooks { .. }
-                    | view::Op::DesignateAccount { .. }
-                    | view::Op::Observation(_)
-                    | view::Op::DecisionReceipt { .. }
-                    | view::Op::OrderEntered { .. }
-                    | view::Op::LiquidityReservation { .. }
-                    | view::Op::BindEntry { .. }
-                    | view::Op::RetireKeeperStream { .. }
-                    | view::Op::KeeperDelivery(_)
-                    | view::Op::HistoryRevision { .. }
-                    | view::Op::PinListing { .. } => {}
-                }
-            }
-        }
-        Ok(market
-            .cell_of(origin, listing)
-            .and_then(|cell| cell.book.as_ref())
-            .map(intake::liquidity::socket_book_to_cell_read))
-    }
-
-    /// The tape's chain through every receipt before `cut`: the replay's own where it has not
-    /// passed `cut`, else a fold of the tape from its first record to `cut`.
+    /// Reuse the ordinary exact replay until it has passed the cited cut.
+    /// A custody projection has a different digest, so it always reads
+    /// citations through its independent, forward-only exact publisher.
     fn chain_at(&mut self, cut: u64) -> Result<[u8; 32], String> {
-        if self.replay.next_seq().0 <= cut {
+        if !self.custody_only && self.replay.next_seq().0 <= cut {
             self.replay_to(cut)?;
             return Ok(self.fold.chain());
         }
-        let mut reader = match &self.archive {
-            Some(archive) => TapeReader::open_with_archive(&self.dir, archive),
-            None => TapeReader::open(&self.dir),
-        }
-        .map_err(|err| format!("open the tape again for cut {cut}: {err}"))?;
-        let mut publisher = Publisher::new(Fold::with_blob_store(self.blobs.clone()));
-        while reader.next_seq().0 < cut {
-            let at = reader.next_seq();
-            let record = reader
-                .read_next()
-                .map_err(|err| format!("refold the tape at {at:?}: {err}"))?
-                .ok_or_else(|| format!("the tape ends at {at:?}, before cut {cut}"))?;
-            publisher
-                .take(&record)
-                .map_err(|err| format!("refold {at:?}: {err}"))?;
-        }
-        Ok(publisher.chain())
+        self.decisions.at(&self.dir, self.archive.as_deref(), &self.blobs, cut)
     }
 
     /// The sequence the scan will read next: every intent before it has been judged.
@@ -351,6 +219,9 @@ impl Auditor {
             else {
                 return Ok(None);
             };
+            if matches!(env.record, Record::Began { .. }) {
+                self.grants = crate::decisions::grants::Grants::default();
+            }
             if matches!(env.record, Record::Began { .. } | Record::OrderOutcome { .. }) {
                 self.dispatch_gaps.note(&env, super::uncertain_dispatch(&env).as_ref());
             }
@@ -376,6 +247,9 @@ impl Auditor {
                 }
             }
             match &env.record {
+                Record::EconomicDecision { .. } => {
+                    self.grants = crate::decisions::grants::Grants::read(&env.record)?;
+                }
                 Record::OrderOutcome {
                     origin,
                     account,
@@ -391,27 +265,6 @@ impl Auditor {
                         *status,
                     );
                 }
-                Record::Frame {
-                    origin,
-                    channel,
-                    kind,
-                    payload,
-                    ..
-                } if origin == intake::pin::ORIGIN
-                    && channel == intake::pin::CHANNEL
-                    && *kind == intake::pin::FRAME_KIND_PIN_LISTING =>
-                {
-                    if let Ok(pin) = intake::pin::decode_payload(payload) {
-                        self.pending_pins.push((
-                            env.seq.0,
-                            view::Stamp {
-                                wall_ns: env.stamp.wall_ns,
-                                monotonic_ns: env.stamp.monotonic_ns,
-                            },
-                            pin,
-                        ));
-                    }
-                }
                 Record::OrderIntent { .. } => {
                     let finding = self.judge(&env)?;
                     self.record_pending_intent(&env);
@@ -421,7 +274,6 @@ impl Auditor {
                         self.replay.next_seq().0
                     };
                     self.pending_tape.retain(|intent| intent.seq >= retain_cut);
-                    self.pending_pins.retain(|(seq, _, _)| *seq >= retain_cut);
                     return Ok(Some(finding));
                 }
                 Record::Began { binary_sha256, .. } => {
@@ -429,7 +281,6 @@ impl Auditor {
                 }
                 Record::Frame { .. }
                 | Record::Forecast { .. }
-                | Record::EconomicDecision { .. }
                 | Record::Word { .. }
                 | Record::Stopped { .. } => {}
             }
@@ -548,6 +399,8 @@ impl Auditor {
             ))));
         }
         // The decision the order cites was made on the state the tape holds at its cut.
+        let mut authorized = None;
+        let mut target_book = None;
         if let Some(cited) = meta.get("decision").filter(|value| !value.is_null()) {
             let cited: Cited = match serde_json::from_value(cited.clone()) {
                 Ok(cited) => cited,
@@ -572,6 +425,38 @@ impl Auditor {
                     hex(&chain)
                 ))));
             }
+            let Ok(bytes) = serde_json::from_value::<Vec<u8>>(meta["authorized_request"].clone()) else {
+                return Ok(finding(Verdict::Contradicted("missing authorized request".into())));
+            };
+            let Ok(exercise) = view::encoding::decode_all::<view::Exercise>(&bytes) else {
+                return Ok(finding(Verdict::Contradicted("invalid authorized request".into())));
+            };
+            let order = &exercise.request;
+            if order.client_order_id != *client_order_id || order.origin != *origin
+                || order.deadline_monotonic_ns != *deadline_monotonic_ns
+                || order.decision.as_ref().is_none_or(|d| d.cut != cited.cut || d.menu != cited.menu
+                    || d.chain != cited.chain || d.alternative != cited.alternative)
+            {
+                return Ok(finding(Verdict::Contradicted("decision citation changed".into())));
+            }
+            if let Err(reason) = super::exercise::check(&exercise, env.stamp.monotonic_ns) {
+                return Ok(finding(Verdict::Contradicted(reason.into())));
+            }
+            if !super::exercise::target_matches(&exercise, reading.cell_witness.as_ref())
+                || exercise.reads.iter().any(|read| read.cut > env.seq.0)
+            {
+                return Ok(finding(Verdict::Contradicted("inconsistent market citation".into())));
+            }
+            if let Err(reason) = self.grants.consume(&exercise, env.stamp.monotonic_ns) {
+                return Ok(finding(Verdict::Contradicted(reason.into())));
+            }
+            target_book = match self.markets.verify(&self.dir, self.archive.as_deref(), &self.blobs, &exercise) {
+                Ok(book) => book,
+                Err(reason) => return Ok(finding(Verdict::Contradicted(reason))),
+            };
+            authorized = Some(exercise.request);
+        } else if meta.get("authorized_request").is_some() || self.grants.names(client_order_id) {
+            return Ok(finding(Verdict::Contradicted("missing decision citation".into())));
         }
         let temp_replay = if reading.cut < self.replay.next_seq().0 {
             let mut reader = match &self.archive {
@@ -579,11 +464,7 @@ impl Auditor {
                 None => TapeReader::open(&self.dir),
             }
             .map_err(|err| format!("open the tape again for cut {}: {err}", reading.cut))?;
-            let mut publisher = Publisher::new(if self.custody_only {
-                Fold::custody_with_blob_store(self.blobs.clone())
-            } else {
-                Fold::with_blob_store(self.blobs.clone())
-            });
+            let mut publisher = Publisher::new(Self::audit_fold(self.custody_only, self.blobs.clone()));
             let mut undecoded = Undecoded::default();
             while reader.next_seq().0 < reading.cut {
                 let at = reader.next_seq();
@@ -591,56 +472,33 @@ impl Auditor {
                     .read_next()
                     .map_err(|err| format!("refold the tape at {at:?}: {err}"))?
                     .ok_or_else(|| format!("the tape ends at {at:?}, before cut {}", reading.cut))?;
-                let published = if self.custody_only {
-                    publisher.take_for_plane(&record, codec::Plane::Custody)
-                } else {
-                    publisher.take(&record)
+                let step = publisher
+                    .take(&record)
+                    .map_err(|err| format!("refold {at:?}: {err}"))?;
+                if let Some(published) = step {
+                    undecoded.note(&record, published.step.decode_error.as_ref());
                 }
-                .map_err(|err| format!("refold {at:?}: {err}"))?;
-                undecoded.note(&record, published.step.decode_error.as_ref());
             }
             Some((publisher, undecoded))
         } else {
             self.replay_to(reading.cut)?;
             None
         };
-        let (base_folded, undecoded) = match temp_replay.as_ref() {
+        let (folded, undecoded) = match temp_replay.as_ref() {
             Some((publisher, undecoded)) => (publisher.folded(), undecoded),
             None => (self.fold.folded(), &self.undecoded),
         };
-        if base_folded.view.cut_u64() != reading.cut {
+        // Both replays above took every receipt below the admitted cut and none after it. Capture's
+        // exact fold publishes no step for a frame of the market alone, so the view stands one past
+        // the last receipt that had a step: at the admitted cut, or before it where the receipts
+        // between were the market's. Never past it.
+        if folded.view.cut_u64() > reading.cut {
             return Err(format!(
-                "the replay is at cut {}, not {}",
-                base_folded.view.cut_u64(),
+                "the replay is at cut {}, past the admitted cut {}",
+                folded.view.cut_u64(),
                 reading.cut
             ));
         }
-        // Overlay durable `capture:custody/pin-listing` records committed on the tape in
-        // `[reading.cut .. env.seq)` (matching the order boundary's zero-stall pre-admission pin).
-        let active_pins: Vec<&(u64, view::Stamp, view::PinListing)> = self
-            .pending_pins
-            .iter()
-            .filter(|(seq, _, _)| *seq >= reading.cut && *seq < env.seq.0)
-            .collect();
-        let overlaid = if active_pins.is_empty() {
-            None
-        } else {
-            let mut scratch = base_folded.clone();
-            for (seq, stamp, pin) in active_pins {
-                if let Err(reason) =
-                    intake::pin::apply_pin_overlay(&mut scratch, reading.cut, *stamp, pin)
-                {
-                    return Ok(finding(Verdict::Contradicted(format!(
-                        "pending pin overlay failed at seq {seq}: {reason}"
-                    ))));
-                }
-            }
-            Some(scratch)
-        };
-        let folded = match overlaid.as_ref() {
-            Some(scratch) => scratch,
-            None => base_folded,
-        };
         // The request as the intent holds it. The declared bounds, asset, deadline and wire
         // body are the intent's own fields; nothing here is taken from a later record.
         let mut request = json!({
@@ -676,6 +534,26 @@ impl Auditor {
                 .into_iter()
                 .collect(),
         };
+        if let Some(order) = authorized {
+            // The grant covers the request, not whatever a serializer happened
+            // to put in the WAL. Rebuild it on the original terms and account.
+            let prepared = match super::prepare_request_bytes(folded, &order, &local) {
+                Ok(prepared) => prepared,
+                Err(e) => return Ok(finding(Verdict::Contradicted(e.reason))),
+            };
+            let body: Value = if prepared.body_bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&prepared.body_bytes).map_err(|e| e.to_string())?
+            };
+            if meta["method"] != prepared.method || meta["target"] != prepared.target
+                || body != meta["body"] || prepared.worst_debit != *worst_debit
+                || prepared.worst_loss != *worst_loss || prepared.asset != *asset
+                || prepared.cancel_client_order_id.as_deref() != meta["cancel_client_order_id"].as_str()
+            {
+                return Ok(finding(Verdict::Contradicted("wire differs from granted request".into())));
+            }
+        }
         let overlay: Vec<PendingIntent> = self
             .pending_tape
             .iter()
@@ -705,8 +583,14 @@ impl Auditor {
                     "listing_not_declared".to_owned(),
                 )));
             };
-            let Some(cell) = self.replay_cell_at(origin, &listing.agreement, witness.receipt_seq)?
-            else {
+            let book = match target_book {
+                Some(cell) => Some(cell),
+                None => self.markets.book(
+                    &self.dir, self.archive.as_deref(), &self.blobs,
+                    origin, &listing.agreement, witness.receipt_seq,
+                )?,
+            };
+            let Some(cell) = book else {
                 return Ok(finding(Verdict::Contradicted(format!(
                     "cell_witness book absent or retired at receipt {}",
                     witness.receipt_seq

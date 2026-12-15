@@ -1,36 +1,24 @@
-//! The one fold of this capture's tape.
+//! Capture installs each reader's bounded tap before the run begins. The exact
+//! fold publishes the ring. A run accepting orders also has a custody fold,
+//! which owns maintenance epochs and answers the order boundary independently.
+//! Each reader restores its own checkpoint on its thread and follows the tape
+//! wherever the sequencer has outrun its tap. Reads wait for their requested cut.
 //!
-//! Every receipt the sequencer publishes is folded here, once, in the sequencer's order. What it
-//! did to the world state is published as a step on the shared ring, where any other process
-//! follows it without decoding a frame. Inside this process the state is read through a
-//! [`Ledger`]: a read names a cut and runs on this thread once the fold has reached it, so
-//! there is one world state in the process and no second fold to keep one.
-//!
-//! The fold takes its receipts from the sequencer in memory, not from the tape's files, so it
-//! is behind the wire by the time it takes to fold and by nothing else. What was already on the
-//! tape when this run began is read from the tape once, before the first live receipt.
-//!
-//! With an ops store ([`Ops`], [`intake::ops`]) the fold starts from the store's newest checkpoint
-//! instead, and reads the tape only from where the store leaves off. Every step the fold
-//! publishes is handed, with the fold's count after it, to the store's thread, which stores it.
-//! Every [`Ops::carry_every`] receipts, and at the run's end, the session stage hands over its
-//! session with a receipt, and the store's thread writes the fold's carried state there, about a
-//! megabyte: a carried checkpoint, so a restart after a crash decodes only the tape after it.
-//! Full checkpoints are not written here. Each is built from the store by a process of its own
-//! (`capture checkpoint`, [`intake::ops::advance`]) at a carried checkpoint, so this process
-//! holds one copy of the state.
+//! A stop behind the writer carries the last staged step. Receipts beyond it
+//! remain on tape for the next start. The external checkpointer builds full
+//! checkpoints from the stored steps and these session bytes.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use intake::bus::{Publication, Published, Publisher, Receipt};
 use intake::guards::{GuardBook, GuardBreach};
-use intake::lane::MarketLane;
+use intake::lane::{CellMarks, MarketLane};
 use tape::shm::cells::Cells;
 use intake::ops::{self, Counted, Store};
 use intake::predecode::{Pending, Pool};
@@ -51,6 +39,7 @@ use crate::StopSignal;
 pub const STAMP_TO_VIEW: &str = "stamp_to_view";
 
 struct Lag {
+    metric: &'static str,
     registry: Arc<LatencyRegistry>,
     series: BTreeMap<String, Arc<LatencySeries>>,
 }
@@ -77,7 +66,7 @@ impl Lag {
         if !self.series.contains_key(origin) {
             self.series.insert(
                 origin.to_owned(),
-                self.registry.series(origin, STAMP_TO_VIEW),
+                self.registry.series(origin, self.metric),
             );
         }
         if let Some(series) = self.series.get(origin) {
@@ -119,7 +108,7 @@ enum ToStore {
     Resumed(Arc<Published>, Counted),
     /// A carried checkpoint at the receipt of the step handed over last, with the fold's carried
     /// state there.
-    Carried { cut: u64, carried: Vec<u8> },
+    Carried { cut: u64, through: u64, carried: Vec<u8> },
 }
 
 /// One step the fold made, for the publication thread to publish in the fold's order, with what
@@ -166,14 +155,47 @@ pub struct Restart {
 /// How far the ops store has got behind the fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stored {
-    /// One past the last receipt the store holds.
+    /// One past the last receipt the store is current through: it holds every step the fold
+    /// published before this receipt, and the fold passed over the receipts it has no step for.
     pub next: u64,
 }
 
-/// What the fold's thread and the store's thread share: how far the store has got.
+/// What the fold's thread and the store's thread share: how far the store has got (`stored`,
+/// including proven passes), one past the last step the fold handed it
+/// (`handed`), and one past the last receipt the fold passed over (`passed`), the fold's. The
+/// fold writes `handed` before it passes a later receipt, so a reader that loads `passed`, then
+/// `handed`, then `stored` sees every step handed before the receipts it sees passed.
 #[derive(Clone)]
 struct Progress {
     stored: Arc<AtomicU64>,
+    handed: Arc<AtomicU64>,
+    passed: Arc<AtomicU64>,
+}
+
+impl Progress {
+    /// A store and a fold that both stand at `taken`.
+    fn at(taken: u64) -> Progress {
+        Progress {
+            stored: Arc::new(AtomicU64::new(taken)),
+            handed: Arc::new(AtomicU64::new(taken)),
+            passed: Arc::new(AtomicU64::new(taken)),
+        }
+    }
+
+    /// One past the last receipt the store is current through: past the receipts the fold passed
+    /// over once it holds every step handed before them, else one past its last step.
+    fn through(&self) -> u64 {
+        let passed = self.passed.load(Ordering::Acquire);
+        let handed = self.handed.load(Ordering::Acquire);
+        let stored = self.stored.load(Ordering::Acquire);
+        if passed > stored && stored >= handed {
+            // This prefix is proved even if a later step is enqueued before the next
+            // read. Never regress to the preceding step or overwrite a newer append.
+            self.stored.fetch_max(passed, Ordering::AcqRel).max(passed)
+        } else {
+            stored
+        }
+    }
 }
 
 // classified(estimated_band): about 7 KB a queued step (0536Z), so some 1.8 GB; ten times the 25,000 steps the store was seen behind at its worst, and about 10 s of a live tape's 27,000 receipts a second
@@ -226,14 +248,49 @@ enum Handed {
 /// checkpoint the fold is asked for when the store resumes after a gap.
 struct StoreFeed {
     sender: mpsc::SyncSender<ToStore>,
-    stored: Arc<AtomicU64>,
+    progress: Progress,
     carry_now: Arc<AtomicBool>,
     hand: StoreHand,
+    /// The step the last carried checkpoint was handed at.
+    carried_at: Option<u64>,
 }
 
 impl StoreFeed {
-    fn new(sender: mpsc::SyncSender<ToStore>, stored: Arc<AtomicU64>, carry_now: Arc<AtomicBool>) -> StoreFeed {
-        StoreFeed { sender, stored, carry_now, hand: StoreHand::Taking { last: None } }
+    fn new(sender: mpsc::SyncSender<ToStore>, progress: Progress, carry_now: Arc<AtomicBool>) -> StoreFeed {
+        StoreFeed { sender, progress, carry_now, hand: StoreHand::Taking { last: None }, carried_at: None }
+    }
+
+    /// A carried checkpoint that came due at a receipt the fold passed over, handed at the last
+    /// step the store took: the fold's state there is its state now, since a receipt passed over
+    /// changes nothing. A step is carried once; a store behind, or with no step yet, takes none.
+    fn carry_at_last(&mut self, carried: Vec<u8>, through: u64) -> Handed {
+        let StoreHand::Taking { last: Some(last) } = self.hand else {
+            return Handed::Skipped;
+        };
+        if self.carried_at == Some(last) {
+            return Handed::Skipped;
+        }
+        match self.sender.try_send(ToStore::Carried { cut: last, through, carried }) {
+            Ok(()) => {
+                self.carried_at = Some(last);
+                // The skipped prefix is stored only once its scheduled carry is visible.
+                self.progress.handed.store(through, Ordering::Release);
+                Handed::Taken
+            }
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.hand = StoreHand::Behind { since: Some(last) };
+                Handed::Stopped { since: Some(last) }
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => Handed::Ended,
+        }
+    }
+
+    /// The fold passed over receipts up to `through` (exclusive): it has no step for it, so the store is current
+    /// through it once it holds every step handed before it ([`Progress::through`]).
+    fn pass(&self, through: u64) {
+        if matches!(self.hand, StoreHand::Taking { .. }) {
+            self.progress.passed.store(through, Ordering::Release);
+        }
     }
 
     /// Hand the store what one published step at `cut` gives it, in order and without waiting:
@@ -247,7 +304,7 @@ impl StoreFeed {
         let (behind, before) = match self.hand {
             StoreHand::Taking { last } => (false, last),
             StoreHand::Behind { since } => {
-                let stored = self.stored.load(Ordering::Acquire);
+                let stored = self.progress.stored.load(Ordering::Acquire);
                 if since.is_some_and(|since| stored <= since) || step.is_none() {
                     return Handed::Skipped;
                 }
@@ -260,7 +317,10 @@ impl StoreFeed {
         if let Some((published, count)) = step {
             let message = if gap { ToStore::Resumed(published, count) } else { ToStore::Step(published, count) };
             match self.sender.try_send(message) {
-                Ok(()) => last = Some(cut),
+                Ok(()) => {
+                    last = Some(cut);
+                    self.progress.handed.store(cut + 1, Ordering::Release);
+                }
                 Err(mpsc::TrySendError::Full(_)) if behind => return Handed::Skipped,
                 Err(mpsc::TrySendError::Full(_)) => {
                     self.hand = StoreHand::Behind { since: before };
@@ -274,8 +334,8 @@ impl StoreFeed {
             self.carry_now.store(true, Ordering::Release);
         }
         if let Some(carried) = carried {
-            match self.sender.try_send(ToStore::Carried { cut, carried }) {
-                Ok(()) => {}
+            match self.sender.try_send(ToStore::Carried { cut, through: cut + 1, carried }) {
+                Ok(()) => self.carried_at = Some(cut),
                 Err(mpsc::TrySendError::Full(_)) => {
                     self.hand = StoreHand::Behind { since: last };
                     return Handed::Stopped { since: last };
@@ -291,6 +351,11 @@ impl StoreFeed {
     }
 }
 
+struct Started {
+    restart: Option<Restart>,
+    progress: Option<Progress>,
+}
+
 /// The world state the fold holds, for a reader on another thread of this process.
 #[derive(Clone)]
 pub struct Ledger {
@@ -298,8 +363,7 @@ pub struct Ledger {
     nudge: Nudge,
     writer: Arc<TapeWriter>,
     undecoded: Arc<Mutex<Undecoded>>,
-    restart: Option<Restart>,
-    progress: Option<Progress>,
+    started: Arc<OnceLock<Started>>,
     /// The resting orders' guards, which the market lane checks after each step it applies.
     guards: Arc<GuardBook>,
     /// The guards' breaches, for the one boundary that cancels from them; taken once.
@@ -513,18 +577,20 @@ impl Ledger {
         self.at(self.writer.committed_next(), read)
     }
 
+    pub(crate) fn restoring(&self) -> bool {
+        self.started.get().is_none()
+    }
+
     /// Where the fold started from its ops store, when it did: `None` for a fold that read the
-    /// tape from its first record.
+    /// tape from its first record or while the store is still opening.
     pub fn restart(&self) -> Option<Restart> {
-        self.restart
+        self.started.get()?.restart
     }
 
     /// How far the ops store has got, where the fold keeps one. It stores each step after the
     /// fold publishes it, so it trails the fold by the steps still on their way to it.
     pub fn stored(&self) -> Option<Stored> {
-        self.progress.as_ref().map(|progress| Stored {
-            next: progress.stored.load(Ordering::Acquire),
-        })
+        self.started.get()?.progress.as_ref().map(|progress| Stored { next: progress.through() })
     }
 
     /// The order boundary could not read `receipt`, a reply of its origin's: the origin is
@@ -552,15 +618,20 @@ fn restored(
     ops: &Ops,
     blobs: &BlobStore,
     first: u64,
+    plane: &Applier,
 ) -> Result<(Publisher, Store, Option<Restart>), String> {
-    let fresh = || Publisher::new(Fold::with_blob_store(blobs.clone()));
+    let fresh = || plane.fresh(blobs.clone());
+    let path = match plane {
+        Applier::Exact { .. } => ops::store_dir(dir, &ops.build),
+        Applier::Custody => ops::plane_dir(dir, &ops.build, codec::Plane::Custody),
+    };
     println!(
         "capture: ops store {} in forms {}",
-        ops::store_dir(dir, &ops.build).display(),
+        path.display(),
         ops::identity().iter().map(|b| format!("{b:02x}")).collect::<String>()
     );
     let started = std::time::Instant::now();
-    let restarted = ops::restore(dir, &ops.build, Some(blobs.clone()), first, |cut| {
+    let restarted = ops::restore_dir(&path, Some(blobs.clone()), first, |cut| {
         ops::begins_run(dir, cut)
     });
     let (publisher, restart) = match restarted {
@@ -590,12 +661,15 @@ fn restored(
             // fold is moved aside whole and the tape is folded from its first record.
             eprintln!(
                 "capture: the ops store {} cannot restart the fold ({why}); it is moved aside and the tape is folded from its first record",
-                ops::store_dir(dir, &ops.build).display()
+                path.display()
             );
             (fresh(), None)
         }
     };
-    let store = Store::open_at(dir, &ops.build, publisher.taken())
+    if publisher.fold().view().is_custody_only() != matches!(plane, Applier::Custody) {
+        return Err(format!("{} holds another plane's ledger", path.display()));
+    }
+    let store = Store::open_dir(&path, publisher.taken())
         .map_err(|err| format!("open the ops store: {err}"))?;
     if store.next() != publisher.taken() {
         return Err(format!(
@@ -617,8 +691,10 @@ fn keep(mut store: Store, steps: mpsc::Receiver<ToStore>, progress: Progress) {
                 let stored = store
                     .append(&published, count)
                     .map_err(|err| format!("store step {}: {err}", published.step.cut()));
-                progress.stored.store(store.next(), Ordering::Release);
-                chain = Some(published.chain);
+                if stored.is_ok() {
+                    progress.stored.store(store.next(), Ordering::Release);
+                    chain = Some(published.chain);
+                }
                 stored
             }
             ToStore::Resumed(published, count) => {
@@ -627,13 +703,18 @@ fn keep(mut store: Store, steps: mpsc::Receiver<ToStore>, progress: Progress) {
                     .resume_after_gap(cut)
                     .and_then(|()| store.append(&published, count))
                     .map_err(|err| format!("resume at step {cut}: {err}"));
-                progress.stored.store(store.next(), Ordering::Release);
-                chain = Some(published.chain);
+                if stored.is_ok() {
+                    progress.stored.store(store.next(), Ordering::Release);
+                    chain = Some(published.chain);
+                }
                 stored
             }
-            ToStore::Carried { cut, carried } => match chain {
+            ToStore::Carried { cut, through, carried } => match chain {
                 Some(chain) if store.next() == cut + 1 => store
-                    .carry(&chain, &carried)
+                    .carry_through(&chain, &carried, through)
+                    .map(|()| {
+                        progress.stored.fetch_max(through, Ordering::Release);
+                    })
                     .map_err(|err| format!("write a carried checkpoint at {cut}: {err}")),
                 Some(_) => Err(format!("a carried checkpoint asked at {cut} with the store at {}", store.next())),
                 None => Err(format!("a carried checkpoint asked at {cut} before any step was stored")),
@@ -675,6 +756,15 @@ fn report_hand(handed: Handed, store: &str) -> bool {
     }
 }
 
+/// Order admission always reads the current run's books. A standalone capture
+/// has no ring, so it publishes them beside its tape.
+pub(crate) fn cells_path(dir: &Path, bus: Option<&Bus>) -> PathBuf {
+    match bus {
+        Some(bus) => bus.ring.with_extension("cells"),
+        None => dir.join("market.cells"),
+    }
+}
+
 /// Start the fold. `tap` must have been made before this run's first record, so that the tape
 /// holds everything before `tap.first()` and the tap delivers everything from it.
 pub fn spawn(
@@ -686,202 +776,188 @@ pub fn spawn(
     latency: Arc<LatencyRegistry>,
     stop: StopSignal,
 ) -> Result<(JoinHandle<()>, Ledger), String> {
-    let blobs = writer.blob_store();
-    let (mut publisher, store, restart, progress) = match ops {
-        Some(ops) => {
-            let (publisher, store, restart) = restored(&writer.dir(), ops, &blobs, tap.first().0)?;
-            let (steps, taken) = mpsc::sync_channel(STORE_QUEUE);
-            let progress = Progress {
-                stored: Arc::new(AtomicU64::new(publisher.taken())),
-            };
-            let shared = progress.clone();
-            let keeping = thread::Builder::new()
-                .name("ops".to_owned())
-                .spawn(move || keep(store, taken, shared))
-                .map_err(|err| format!("spawn the ops store: {err}"))?;
-            let marks = Marks::new(ops.carry_every.get());
-            let feed = StoreFeed::new(steps, Arc::clone(&progress.stored), Arc::clone(&marks.carry_now));
-            (publisher, Some((feed, marks, keeping)), restart, Some(progress))
-        }
-        None => (Publisher::new(Fold::with_blob_store(blobs)), None, None, None),
-    };
-    if let Some(bus) = bus {
-        publisher
-            .ring(&bus.ring, bus.bytes, run_id, tap.first().0)
-            .map_err(|err| format!("create bus ring {}: {err}", bus.ring.display()))?;
-    }
-    let (reads, asked) = mpsc::channel();
-    let undecoded = Arc::new(Mutex::new(Undecoded::default()));
-    let (guards, breaches) = GuardBook::new();
-    // The books' cells, beside the ring, where the guards, the quoter and decide read them in
-    // shared memory: every socket that holds a book writes its cell as it reads the book, and
-    // the lane marks each origin's halt and each listing's end beside them.
-    let cells = match bus {
-        Some(bus) => {
-            let path = bus.ring.with_extension("cells");
-            Some(Arc::new(Cells::create(&path, run_id).map_err(|err| format!("create cells {}: {err}", path.display()))?))
-        }
-        None => None,
-    };
-    let ledger = Ledger {
-        reads,
-        nudge: tap.nudger(),
-        writer: Arc::clone(&writer),
-        undecoded: Arc::clone(&undecoded),
-        restart,
-        progress,
-        guards: Arc::clone(&guards),
-        breaches: Arc::new(Mutex::new(Some(breaches))),
-        cells: cells.as_ref().map(Arc::clone),
-    };
-    let handle = thread::Builder::new()
-        .name("applier".to_owned())
-        .spawn(move || {
-            let lag = Lag {
-                registry: latency,
-                series: BTreeMap::new(),
-            };
-            let (steps, marks, threads) = match store {
-                Some((steps, marks, threads)) => (Some(steps), Some(marks), Some(threads)),
-                None => (None, None, None),
-            };
-            if let Err(reason) = follow(&mut publisher, &writer, tap, &asked, lag, &undecoded, steps, marks, guards, cells) {
-                eprintln!("capture: applier: {reason}");
-                stop.trigger("applier_failed");
-            }
-            // The store has every step the fold published once its thread ends; its last
-            // carried checkpoint, at the run's end, is written before the fold is.
-            if let Some(thread) = threads {
-                if thread.join().is_err() {
-                    eprintln!("capture: the ops store's thread panicked");
-                }
-            }
-            // Reads still waiting are dropped with `asked`: their callers see `Ended`.
-        })
-        .map_err(|err| format!("spawn applier: {err}"))?;
-    Ok((handle, ledger))
+    spawn_exact(writer, tap, bus, ops, run_id, latency, stop, false)
 }
 
-/// Start a dedicated Plane 1 Custody fold (`Fold::custody_with_blob_store` + `Codecs::plane`
-/// filtering strictly to `codec::Plane::Custody`) with an optional per-plane ops store under
-/// `ops/<build>/custody/` (`intake::ops::plane_dir`).
-///
-/// Never decodes public market books or unpinned catalog frames, keeps resident state bounded
-/// (`< 100 MB`), and answers [`Ledger::as_custody`] / [`Ledger::now`] without waiting behind
-/// universe market traffic.
+/// Install every tap before Began. The order boundary has its own reader and
+/// progress, and shares the sockets' guard book and breach receiver.
+pub(crate) struct Running {
+    pub exact: (JoinHandle<()>, Ledger),
+    pub custody: Option<(JoinHandle<()>, Ledger)>,
+}
+
+pub(crate) fn spawn_run(
+    writer: &Arc<TapeWriter>,
+    bus: Option<&Bus>,
+    ops: Option<&Ops>,
+    run_id: u64,
+    latency: &Arc<LatencyRegistry>,
+    stop: &StopSignal,
+    orders: bool,
+) -> Result<Running, String> {
+    let tap = || writer.tap(TAP_WINDOW).map_err(|err| format!("tap the sequencer: {err}"));
+    let exact = spawn_exact(Arc::clone(writer), tap()?, bus, ops, run_id, Arc::clone(latency), stop.clone(), orders)?;
+    let custody = if orders {
+        Some(spawn_custody(Arc::clone(writer), tap()?, ops, Some(&exact.1), Arc::clone(latency), stop.clone())?)
+    } else {
+        None
+    };
+    Ok(Running { exact, custody })
+}
+
+enum Applier {
+    Exact { bus: Option<Bus>, run_id: u64, separate_custody: bool, cells: Arc<Cells> },
+    Custody,
+}
+
+impl Applier {
+    fn fresh(&self, blobs: BlobStore) -> Publisher {
+        Publisher::new(match self {
+            Self::Exact { .. } => Fold::exact_with_blob_store(blobs),
+            Self::Custody => Fold::custody_with_blob_store(blobs).for_plane(codec::Plane::Custody),
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_exact(
+    writer: Arc<TapeWriter>,
+    tap: Tap,
+    bus: Option<&Bus>,
+    ops: Option<&Ops>,
+    run_id: u64,
+    latency: Arc<LatencyRegistry>,
+    stop: StopSignal,
+    separate_custody: bool,
+) -> Result<(JoinHandle<()>, Ledger), String> {
+    let path = cells_path(&writer.dir(), bus);
+    let cells = Arc::new(Cells::create(&path, run_id)
+        .map_err(|err| format!("create cells {}: {err}", path.display()))?);
+    let exact = Applier::Exact { bus: bus.cloned(), run_id, separate_custody, cells };
+    launch(writer, tap, ops, latency, stop, exact, None)
+}
+
+/// Custody takes only its declared receipts and writes its own build-scoped store.
 pub fn spawn_custody(
     writer: Arc<TapeWriter>,
     tap: Tap,
     ops: Option<&Ops>,
-    guards: Option<(Arc<GuardBook>, mpsc::Receiver<GuardBreach>)>,
+    exact: Option<&Ledger>,
     latency: Arc<LatencyRegistry>,
     stop: StopSignal,
 ) -> Result<(JoinHandle<()>, Ledger), String> {
-    let blobs = writer.blob_store();
-    let (mut publisher, store, restart, progress) = match ops {
-        Some(ops) => {
-            let plane_dir = ops::plane_dir(&writer.dir(), &ops.build, codec::Plane::Custody);
-            let started = std::time::Instant::now();
-            let restarted = ops::restore_dir(
-                &plane_dir,
-                Some(blobs.clone()),
-                tap.first().0,
-                |cut| ops::begins_run(&writer.dir(), cut),
-            );
-            let (mut publisher, restart) = match restarted {
-                Ok(Some(restored)) => {
-                    println!(
-                        "capture: custody fold restarts from {} checkpoint at {} (+{} steps) in {} ms, tail from {}",
-                        plane_dir.display(),
-                        restored.checkpoint,
-                        restored.applied,
-                        started.elapsed().as_millis(),
-                        restored.next
-                    );
-                    let restart = Restart {
-                        checkpoint: restored.checkpoint,
-                        applied: restored.applied,
-                        next: restored.next,
-                        carried: restored.carried,
-                    };
-                    (restored.publisher, Some(restart))
-                }
-                Ok(None) => (Publisher::new(Fold::custody_with_blob_store(blobs.clone())), None),
-                Err(why) => {
-                    eprintln!(
-                        "capture: custody ops store {} cannot restart ({why}); folding custody plane from start",
-                        plane_dir.display()
-                    );
-                    (Publisher::new(Fold::custody_with_blob_store(blobs.clone())), None)
-                }
-            };
-            publisher.set_custody_only(true);
-            let store = Store::open_dir(&plane_dir, publisher.taken())
-                .map_err(|err| format!("open custody ops store: {err}"))?;
-            let (steps, taken) = mpsc::sync_channel(STORE_QUEUE);
-            let progress = Progress {
-                stored: Arc::new(AtomicU64::new(publisher.taken())),
-            };
-            let shared = progress.clone();
-            let keeping = thread::Builder::new()
-                .name("ops-custody".to_owned())
-                .spawn(move || keep(store, taken, shared))
-                .map_err(|err| format!("spawn custody ops store: {err}"))?;
-            let marks = Marks::new(ops.carry_every.get());
-            let feed = StoreFeed::new(steps, Arc::clone(&progress.stored), Arc::clone(&marks.carry_now));
-            (publisher, Some((feed, marks, keeping)), restart, Some(progress))
-        }
-        None => (
-            Publisher::new(Fold::custody_with_blob_store(blobs)),
-            None,
-            None,
-            None,
-        ),
-    };
+    launch(writer, tap, ops, latency, stop, Applier::Custody, exact)
+}
+
+fn launch(
+    writer: Arc<TapeWriter>,
+    tap: Tap,
+    ops: Option<&Ops>,
+    latency: Arc<LatencyRegistry>,
+    stop: StopSignal,
+    plane: Applier,
+    exact: Option<&Ledger>,
+) -> Result<(JoinHandle<()>, Ledger), String> {
     let (reads, asked) = mpsc::channel();
-    let undecoded = Arc::new(Mutex::new(Undecoded::default()));
-    let (guards, breaches) = if let Some((book, rx)) = guards {
-        (book, rx)
-    } else {
-        GuardBook::new()
+    let (guards, breaches) = match exact {
+        Some(parent) => (Arc::clone(&parent.guards), Arc::clone(&parent.breaches)),
+        None => {
+            let (guards, receiver) = GuardBook::new();
+            (guards, Arc::new(Mutex::new(Some(receiver))))
+        }
+    };
+    let (name, cells) = match &plane {
+        Applier::Exact { cells, .. } => ("applier", Some(Arc::clone(cells))),
+        Applier::Custody => ("applier-custody", exact.and_then(|ledger| ledger.cells.clone())),
     };
     let ledger = Ledger {
         reads,
         nudge: tap.nudger(),
         writer: Arc::clone(&writer),
-        undecoded: Arc::clone(&undecoded),
-        restart,
-        progress,
+        undecoded: Arc::new(Mutex::new(Undecoded::default())),
+        started: Arc::new(OnceLock::new()),
         guards,
-        breaches: Arc::new(Mutex::new(Some(breaches))),
-        // Custody's plane holds no market: no book of it has a cell.
-        cells: None,
+        breaches,
+        cells,
     };
-    let handle = thread::Builder::new()
-        .name("applier-custody".to_owned())
-        .spawn(move || {
-            let lag = Lag {
-                registry: latency,
-                series: BTreeMap::new(),
-            };
-            let (steps, marks, threads) = match store {
-                Some((steps, marks, threads)) => (Some(steps), Some(marks), Some(threads)),
-                None => (None, None, None),
-            };
-            if let Err(reason) =
-                follow_custody(&mut publisher, &writer, tap, &asked, lag, &undecoded, steps, marks)
-            {
-                eprintln!("capture: applier-custody: {reason}");
-                stop.trigger("applier_custody_failed");
-            }
-            if let Some(thread) = threads {
-                if thread.join().is_err() {
-                    eprintln!("capture: custody ops store thread panicked");
-                }
-            }
-        })
-        .map_err(|err| format!("spawn applier-custody: {err}"))?;
+    let ops = ops.cloned();
+    let running = ledger.clone();
+    let handle = thread::Builder::new().name(name.to_owned()).spawn(move || {
+        if let Err(reason) = apply(plane, running, tap, asked, ops, latency, &stop) {
+            eprintln!("capture: {name}: {reason}");
+            stop.trigger("applier_failed");
+        }
+    }).map_err(|err| format!("spawn {name}: {err}"))?;
     Ok((handle, ledger))
+}
+
+/// Restore on the reader thread. The tap is bounded and spills to the tape while
+/// this runs. A read queued during restore is answered only at its requested cut.
+fn apply(
+    plane: Applier,
+    ledger: Ledger,
+    tap: Tap,
+    asked: mpsc::Receiver<Read>,
+    ops: Option<Ops>,
+    latency: Arc<LatencyRegistry>,
+    stop: &StopSignal,
+) -> Result<(), String> {
+    let writer = &ledger.writer;
+    let blobs = writer.blob_store();
+    let (mut publisher, store, restart) = match ops {
+        Some(ops) => {
+            let (publisher, store, restart) = restored(&writer.dir(), &ops, &blobs, tap.first().0, &plane)?;
+            (publisher, Some((store, ops.carry_every)), restart)
+        }
+        None => (plane.fresh(blobs), None, None),
+    };
+    if let Applier::Exact { bus: Some(bus), run_id, .. } = &plane {
+        publisher.ring(&bus.ring, bus.bytes, *run_id, tap.first().0)
+            .map_err(|err| format!("create bus ring {}: {err}", bus.ring.display()))?;
+    }
+    if !matches!(plane, Applier::Exact { separate_custody: true, .. }) {
+        if let Some(cells) = ledger.cells() {
+            for (origin, state) in publisher.folded().view.origin_states() {
+                cells.origin(&origin, state.epoch, state.in_maintenance)
+                    .map_err(|error| format!("restore {origin} in market cells: {error}"))?;
+            }
+        }
+    }
+    let (steps, marks, keeping, progress) = match store {
+        Some((store, every)) => {
+            let (steps, taken) = mpsc::sync_channel(STORE_QUEUE);
+            let progress = Progress::at(publisher.taken());
+            let shared = progress.clone();
+            let keeping = thread::Builder::new().name("ops".to_owned())
+                .spawn(move || keep(store, taken, shared))
+                .map_err(|err| format!("spawn the ops store: {err}"))?;
+            let marks = Marks::new(every.get());
+            let feed = StoreFeed::new(steps, progress.clone(), Arc::clone(&marks.carry_now));
+            (Some(feed), Some(marks), Some(keeping), Some(progress))
+        }
+        None => (None, None, None, None),
+    };
+    let _ = ledger.started.set(Started { restart, progress });
+    let metric = match plane {
+        Applier::Exact { .. } => STAMP_TO_VIEW,
+        Applier::Custody => "stamp_to_custody",
+    };
+    let lag = Lag { metric, registry: latency, series: BTreeMap::new() };
+    let outcome = match plane {
+        Applier::Exact { separate_custody, cells, .. } => follow(
+            &mut publisher, writer, tap, &asked, lag, &ledger.undecoded, steps, marks,
+            ledger.guards, cells, !separate_custody, stop,
+        ),
+        Applier::Custody => follow_custody(
+            &mut publisher, writer, tap, &asked, lag, &ledger.undecoded, steps, marks,
+            ledger.cells.map(CellMarks::custody), stop,
+        ),
+    };
+    drop(asked);
+    if let Some(thread) = keeping {
+        thread.join().map_err(|_| "the ops store thread panicked".to_owned())?;
+    }
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -894,6 +970,8 @@ fn follow_custody(
     undecoded: &Mutex<Undecoded>,
     mut store: Option<StoreFeed>,
     mut marks: Option<Marks>,
+    mut origins: Option<CellMarks>,
+    stop: &StopSignal,
 ) -> Result<(), String> {
     let mut waiting: Vec<Read> = Vec::new();
     let answer_custody = |waiting: &mut Vec<Read>, publisher: &Publisher| {
@@ -914,16 +992,39 @@ fn follow_custody(
         }
     };
     let mut apply_one = |env: &Envelope, live: bool, publisher: &mut Publisher| -> Result<(), String> {
-        let published = publisher
-            .take_for_plane(env, codec::Plane::Custody)
+        let step = publisher
+            .take(env)
             .map_err(|err| format!("custody fold {:?}: {err}", env.seq))?;
+        if live {
+            lag.record(env);
+        }
+        // A receipt custody's plane does not read has no step: nothing to note, and the store is
+        // current through it once it holds the steps before it.
+        let Some(published) = step else {
+            if let Some(feed) = &mut store {
+                // A carried checkpoint due here goes in at the store's last step.
+                if let Some(ref mut m) = marks {
+                    if m.due(env) {
+                        let mut buf = Vec::new();
+                        if publisher.fold().carried(&mut buf).is_ok()
+                            && report_hand(feed.carry_at_last(buf, publisher.taken()), "custody's ops store")
+                        {
+                            store = None;
+                            return Ok(());
+                        }
+                    }
+                }
+                feed.pass(publisher.taken());
+            }
+            return Ok(());
+        };
+        if let Some(origins) = &mut origins {
+            origins.apply_custody(publisher.view(), &published.step.transition);
+        }
         undecoded
             .lock()
             .expect("undecoded poisoned")
             .note(env, published.step.decode_error.as_ref());
-        if live {
-            lag.record(env);
-        }
         if let Some(feed) = &mut store {
             let count = Counted::of(publisher.fold().count(), &published.step.receipt);
             let mut carried = None;
@@ -949,7 +1050,7 @@ fn follow_custody(
     if publisher.taken() < first {
         let mut reader = TapeReader::open_at(&writer.dir(), Seq(publisher.taken()))
             .map_err(|err| format!("open tape for custody catch-up: {err}"))?;
-        while publisher.taken() < first {
+        while publisher.taken() < first && !stop.is_stopped() {
             let Some(env) = reader
                 .read_next()
                 .map_err(|err| format!("read custody catch-up: {err}"))?
@@ -968,7 +1069,7 @@ fn follow_custody(
     answer_custody(&mut waiting, publisher);
 
     // 2. Follow live receipts from `tap` (reading from disk on `Taken::Spilled` and rejoining).
-    loop {
+    while !stop.is_stopped() {
         match tap.take() {
             Taken::Receipt(env) => {
                 apply_one(&env, true, publisher)?;
@@ -980,13 +1081,13 @@ fn follow_custody(
                 answer_custody(&mut waiting, publisher);
             }
             Taken::Spilled(at) => {
-                while matches!(writer.published_cut(), Ok(cut) if cut <= at) && !tap.ended() {
+                while matches!(writer.published_cut(), Ok(cut) if cut <= at) && !tap.ended() && !stop.is_stopped() {
                     thread::sleep(ARCHIVE_WAIT);
                 }
                 let mut reader = TapeReader::open_at(&writer.dir(), at)
                     .map_err(|err| format!("reopen custody tape after spill at {at:?}: {err}"))?;
                 let mut rejoin: Option<Seq> = None;
-                loop {
+                while !stop.is_stopped() {
                     if let Some(until) = rejoin {
                         if reader.next_seq() >= until {
                             break;
@@ -1018,6 +1119,11 @@ fn follow_custody(
     }
     waiting.extend(asked.try_iter());
     answer_custody(&mut waiting, publisher);
+    if let Some(mut feed) = store {
+        let mut bytes = Vec::new();
+        publisher.fold().carried(&mut bytes).map_err(|err| err.to_string())?;
+        report_hand(feed.carry_at_last(bytes, publisher.taken()), "custody's ops store");
+    }
     Ok(())
 }
 
@@ -1105,8 +1211,12 @@ enum Staged {
     },
     /// A read was asked: the fold collects it.
     Nudged,
-    /// The sequencer ended the tap: the tape is closed.
-    Ended,
+    /// Every receipt before this one has been read, and none since the last receipt handed on is
+    /// the fold's: each was a frame of the market alone ([`intake::split`]). Sent once the stage
+    /// has handed on everything it read before them, so the fold holds every receipt before it.
+    Passed(u64),
+    /// The session after the last receipt handed on, to carry at a partial stop.
+    Ended(Option<Vec<u8>>),
     /// The stage could not go on.
     Failed(String),
 }
@@ -1122,7 +1232,9 @@ fn follow(
     store: Option<StoreFeed>,
     marks: Option<Marks>,
     guards: Arc<GuardBook>,
-    cells: Option<Arc<Cells>>,
+    cells: Arc<Cells>,
+    origins: bool,
+    stop: &StopSignal,
 ) -> Result<(), String> {
     let note = |env: &Envelope, refused: Option<&codec::DecodeError>| {
         if refused.is_some() || matches!(env.record, Record::Began { .. }) {
@@ -1147,18 +1259,16 @@ fn follow(
     let from = Seq(publisher.taken());
     let lane = publisher.hand_market_to_lane();
     lane.guard_with(guards);
-    if let Some(cells) = cells {
-        lane.publish_cells(cells);
-    }
+    lane.publish_market_marks(cells, origins);
     let mut publication = publisher.publication();
     let to_lane = publication.local(STEP_QUEUE);
     let storing = store.is_some();
-    let (to_publish, publishing) = mpsc::sync_channel::<ToPublish>(STEP_QUEUE);
+    let (to_publish, publishing) = mpsc::sync_channel::<(u64, Option<ToPublish>)>(STEP_QUEUE);
     thread::scope(|scope| {
         let stage = thread::Builder::new()
             .name("session".to_owned())
             .spawn_scoped(scope, move || {
-                if let Err(reason) = read_ahead(session, &pool, writer, &dir, from, tap, &staged, marks) {
+                if let Err(reason) = read_ahead(session, &pool, writer, &dir, from, tap, &staged, marks, stop) {
                     // The fold is told why; if it is gone there is no one to tell.
                     let _ = staged.send(Staged::Failed(reason));
                 }
@@ -1176,9 +1286,15 @@ fn follow(
             .map_err(|err| format!("start the market lane: {err}"))?;
         let publish = thread::Builder::new()
             .name("publish".to_owned())
-            .spawn_scoped(scope, move || -> Result<Publication, String> {
+            .spawn_scoped(scope, move || -> Result<(Publication, Option<StoreFeed>), String> {
                 let mut store = store;
-                for ToPublish { receipt, outcome, counted, handed } in publishing {
+                for (through, step) in publishing {
+                    let Some(ToPublish { receipt, outcome, counted, handed }) = step else {
+                        if let Some(feed) = &store {
+                            feed.pass(through);
+                        }
+                        continue;
+                    };
                     let cut = outcome.transition.cut;
                     let published = publication
                         .publish(receipt, outcome)
@@ -1198,7 +1314,7 @@ fn follow(
                     }
                 }
                 publication.end_locals();
-                Ok(publication)
+                Ok((publication, store))
             })
             .map_err(|err| format!("start the publication: {err}"))?;
         let mut waiting = Vec::new();
@@ -1222,6 +1338,7 @@ fn follow(
                             match publisher.fold().carried_with(&session, &mut carried) {
                                 Ok(()) => Some(ToStore::Carried {
                                     cut: outcome.transition.cut,
+                                    through: env.seq.0 + 1,
                                     carried,
                                 }),
                                 Err(elsewhere) => {
@@ -1240,12 +1357,7 @@ fn follow(
                         eprintln!("capture: pool {line}");
                     }
                     if to_publish
-                        .send(ToPublish {
-                            receipt,
-                            outcome,
-                            counted,
-                            handed,
-                        })
+                        .send((env.seq.0 + 1, Some(ToPublish { receipt, outcome, counted, handed })))
                         .is_err()
                     {
                         break Err("the publication thread stopped".to_owned());
@@ -1262,7 +1374,16 @@ fn follow(
                     waiting.extend(asked.try_iter());
                     answer(&mut waiting, publisher, &lane);
                 }
-                Ok(Staged::Ended) => break Ok(()),
+                Ok(Staged::Passed(through)) => {
+                    publisher.pass(through);
+                    // A pass must follow the steps it covers on the publication queue.
+                    if storing && to_publish.send((through, None)).is_err() {
+                        break Err("the publication thread stopped".to_owned());
+                    }
+                    waiting.extend(asked.try_iter());
+                    answer(&mut waiting, publisher, &lane);
+                }
+                Ok(Staged::Ended(session)) => break Ok(session),
                 Ok(Staged::Failed(reason)) => break Err(reason),
                 Err(mpsc::RecvError) => break Err("the session stage ended unannounced".to_owned()),
             }
@@ -1278,10 +1399,16 @@ fn follow(
         };
         let laned = laning.join().map_err(|_| "the market lane panicked".to_owned());
         publisher.take_market_back();
-        publisher.rejoin(published?);
+        let (publication, store) = published?;
+        publisher.rejoin(publication);
         laned?;
         staged_end?;
-        ended
+        if let (Some(mut feed), Some(session)) = (store, ended?) {
+            let mut bytes = Vec::new();
+            publisher.fold().carried_with(&session, &mut bytes).map_err(|err| err.to_string())?;
+            report_hand(feed.carry_at_last(bytes, publisher.taken()), "the ops store");
+        }
+        Ok(())
     })
 }
 
@@ -1310,6 +1437,7 @@ fn read_ahead(
     mut tap: Tap,
     staged: &mpsc::SyncSender<Staged>,
     mut marks: Option<Marks>,
+    stop: &StopSignal,
 ) -> Result<(), String> {
     let mut window: VecDeque<(Arc<Envelope>, Pending, bool)> = VecDeque::new();
     let first = tap.first();
@@ -1328,6 +1456,10 @@ fn read_ahead(
         eprintln!("capture: the fold is a window behind the sequencer at {at:?}: it reads the tape from there");
         open(at)
     };
+    // A run without a checkpoint store publishes its close fence when the
+    // remaining steps fit the bounded publication queue. With a store the
+    // decoder window suffices, since the next run can resume a partial cut.
+    let drain = if marks.is_some() { pool.width() } else { STEP_QUEUE };
     let mut hand = |env: Arc<Envelope>, sessioned: Sessioned, live: bool, session: &Session| {
         let at = match &mut marks {
             Some(marks) => marks.at(&env, session),
@@ -1347,10 +1479,34 @@ fn read_ahead(
         until: Some(first),
     };
     let mut ended = false;
+    // One past the last receipt read and passed (a frame of the market alone) since the last
+    // receipt handed on: the fold is told once the stage has nothing left to hand it.
+    let mut passed: Option<u64> = None;
     loop {
+        if stop.is_stopped() {
+            let behind = match &source {
+                Source::Tape { reader, .. } => writer.next_seq().0.checked_sub(reader.next_seq().0)
+                    .ok_or_else(|| "tape reader is ahead of the sequencer".to_owned())?,
+                Source::Tap => u64::try_from(tap.behind()).expect("tap length fits u64"),
+            };
+            ended |= behind > u64::try_from(drain).expect("queue length fits u64");
+        }
         // Hand the decoders what the source has now, without waiting for more.
         let mut dry = false;
-        while window.len() < pool.width() && !ended && !dry {
+        // A continuous burst of market-only frames fills no decoder slots. Bound
+        // each read-ahead turn by receipts too, so waiting reads see that progress.
+        let mut remaining = pool.width();
+        while window.len() < pool.width() && remaining > 0 && !ended && !dry {
+            remaining -= 1;
+            // Drain through each change of reader bindings before placing or predecoding
+            // the next frame. A skipped frame cannot be recovered by the session decoder.
+            if let Some((last, _, _)) = window.back() {
+                if matches!(last.record, Record::Began { .. } | Record::Stopped { .. })
+                    || matches!(&last.record, Record::Frame { channel, .. } if channel == codec::DECLARATIONS)
+                {
+                    break;
+                }
+            }
             match &mut source {
                 Source::Tape { reader, until } => {
                     let at = reader.next_seq();
@@ -1363,6 +1519,11 @@ fn read_ahead(
                         .map_err(|err| format!("read the tape at {at:?}: {err}"))?
                     {
                         Some(env) => {
+                            // A frame placed on the market alone is its socket's, never the fold's.
+                            if !session.reads(&env) {
+                                passed = Some(env.seq.0 + 1);
+                                continue;
+                            }
                             let live = env.seq >= first;
                             let env = Arc::new(env);
                             let pending = pool.submit(Arc::clone(&env), session.codecs());
@@ -1382,8 +1543,12 @@ fn read_ahead(
                 }
                 Source::Tap => match tap.try_take() {
                     Some(Taken::Receipt(env)) => {
-                        let pending = pool.submit(Arc::clone(&env), session.codecs());
-                        window.push_back((env, pending, true));
+                        if session.reads(&env) {
+                            let pending = pool.submit(Arc::clone(&env), session.codecs());
+                            window.push_back((env, pending, true));
+                        } else {
+                            passed = Some(env.seq.0 + 1);
+                        }
                     }
                     Some(Taken::Nudged) => {
                         if staged.send(Staged::Nudged).is_err() {
@@ -1402,23 +1567,40 @@ fn read_ahead(
             }
         }
         if let Some((env, pending, live)) = window.pop_front() {
+            if passed.is_some_and(|through| through <= env.seq.0) {
+                passed = None;
+            }
             let sessioned = session.take(&env, false, pending.wait());
             if hand(env, sessioned, live, &session).is_err() {
                 return Ok(());
             }
             continue;
         }
+        // Everything read is handed on: the receipts passed since are none of the fold's.
+        if let Some(through) = passed.take() {
+            if staged.send(Staged::Passed(through)).is_err() {
+                return Ok(());
+            }
+        }
         if ended {
-            // The sequencer ends the tap when the tape closes.
-            let _ = staged.send(Staged::Ended);
+            let carry = marks.map(|_| {
+                let mut bytes = Vec::new();
+                session.encode(&mut bytes);
+                bytes
+            });
+            let _ = staged.send(Staged::Ended(carry));
             return Ok(());
         }
         // Nothing to hand on: wait for the source.
         match &mut source {
             Source::Tap => match tap.take() {
                 Taken::Receipt(env) => {
-                    let pending = pool.submit(Arc::clone(&env), session.codecs());
-                    window.push_back((env, pending, true));
+                    if session.reads(&env) {
+                        let pending = pool.submit(Arc::clone(&env), session.codecs());
+                        window.push_back((env, pending, true));
+                    } else {
+                        passed = Some(env.seq.0 + 1);
+                    }
                 }
                 Taken::Nudged => {
                     if staged.send(Staged::Nudged).is_err() {
@@ -1446,10 +1628,14 @@ fn read_ahead(
                             "the sequencer ended, and the tape holds only up to {at:?} of the {until:?} it published"
                         ));
                     };
-                    let live = env.seq >= first;
-                    let env = Arc::new(env);
-                    let pending = pool.submit(Arc::clone(&env), session.codecs());
-                    window.push_back((env, pending, live));
+                    if session.reads(&env) {
+                        let live = env.seq >= first;
+                        let env = Arc::new(env);
+                        let pending = pool.submit(Arc::clone(&env), session.codecs());
+                        window.push_back((env, pending, live));
+                    } else {
+                        passed = Some(env.seq.0 + 1);
+                    }
                 } else {
                     thread::sleep(ARCHIVE_WAIT);
                 }
@@ -1526,7 +1712,7 @@ mod tests {
                         binary_sha256: [0; 32],
                     },
                 };
-                let published = publisher.take(&env).expect("fold a run's start");
+                let published = publisher.take(&env).expect("fold a run's start").expect("every fold reads a run's start");
                 let count = Counted::of(publisher.fold().count(), &published.step.receipt);
                 (published, count)
             })
@@ -1538,29 +1724,73 @@ mod tests {
         };
 
         let (sender, taken) = mpsc::sync_channel(2);
-        let stored = Arc::new(AtomicU64::new(0));
+        let progress = Progress::at(0);
+        let stored = Arc::clone(&progress.stored);
         let carry_now = Arc::new(AtomicBool::new(false));
-        let mut feed = StoreFeed::new(sender, Arc::clone(&stored), Arc::clone(&carry_now));
+        let mut feed = StoreFeed::new(sender, progress.clone(), Arc::clone(&carry_now));
         assert_eq!(feed.hand(Some(steps[0].clone()), None, 0), Handed::Taken);
         assert_eq!(feed.hand(Some(steps[1].clone()), None, 1), Handed::Taken);
         assert_eq!(feed.hand(Some(steps[2].clone()), None, 2), Handed::Stopped { since: Some(1) });
         assert_eq!(feed.hand(Some(steps[3].clone()), None, 3), Handed::Skipped, "behind, before its thread stored what it took");
         assert_eq!(taken.try_iter().map(read).collect::<Vec<_>>(), vec![("step", 0), ("step", 1)]);
+        feed.pass(4);
         stored.store(2, Ordering::Release);
+        assert_eq!(feed.progress.through(), 2, "passing a receipt cannot bridge a dropped step");
         assert_eq!(feed.hand(Some(steps[4].clone()), Some(Vec::new()), 4), Handed::Resumed { at: 4, after: Some(1) });
         assert!(carry_now.load(Ordering::Acquire), "the fold is asked for a carried checkpoint past the gap");
         assert_eq!(taken.try_iter().map(read).collect::<Vec<_>>(), vec![("resumed", 4), ("carried", 4)]);
         assert_eq!(feed.hand(Some(steps[5].clone()), None, 5), Handed::Taken);
 
         let (sender, taken) = mpsc::sync_channel(1);
-        let stored = Arc::new(AtomicU64::new(0));
-        let mut feed = StoreFeed::new(sender, Arc::clone(&stored), Arc::new(AtomicBool::new(false)));
+        let progress = Progress::at(0);
+        let stored = Arc::clone(&progress.stored);
+        let mut feed = StoreFeed::new(sender, progress, Arc::new(AtomicBool::new(false)));
         assert_eq!(feed.hand(Some(steps[0].clone()), Some(Vec::new()), 0), Handed::Stopped { since: Some(0) });
         assert_eq!(taken.try_iter().map(read).collect::<Vec<_>>(), vec![("step", 0)]);
         stored.store(1, Ordering::Release);
         assert_eq!(feed.hand(Some(steps[1].clone()), None, 1), Handed::Taken, "no step was skipped, so no gap");
         drop(taken);
         assert_eq!(feed.hand(Some(steps[2].clone()), None, 2), Handed::Ended);
+    }
+
+    /// A store is current through the receipts its fold passed over only once it holds every
+    /// step the fold handed it before them; a step handed and not yet stored holds it at its last.
+    /// A carried checkpoint due at a passed receipt goes in at the last step taken, once.
+    #[test]
+    fn a_store_is_current_through_passed_receipts_once_it_holds_the_steps_before_them() {
+        let progress = Progress::at(0);
+        progress.handed.store(5, Ordering::Release);
+        progress.passed.store(9, Ordering::Release);
+        assert_eq!(progress.through(), 0, "the step at 4 is not stored yet");
+        progress.stored.store(5, Ordering::Release);
+        assert_eq!(progress.through(), 9, "holding the step at 4, it is current through the receipts passed after it");
+        progress.handed.store(11, Ordering::Release);
+        assert_eq!(progress.through(), 9, "a later pending step cannot revoke a proven prefix");
+
+        let mut publisher = Publisher::new(intake::Fold::new());
+        let began = Envelope {
+            seq: Seq(0),
+            stamp: Stamp { wall_ns: 0, monotonic_ns: 0 },
+            record: Record::Began { run_id: 0, monotonic_clock: tape::clock::MONOTONIC_CLOCK.to_owned(), binary_sha256: [0; 32] },
+        };
+        let published = publisher.take(&began).expect("fold a run's start").expect("every fold reads a run's start");
+        let count = Counted::of(publisher.fold().count(), &published.step.receipt);
+        let (sender, taken) = mpsc::sync_channel(4);
+        let mut feed = StoreFeed::new(sender, Progress::at(0), Arc::new(AtomicBool::new(false)));
+        assert_eq!(feed.carry_at_last(Vec::new(), 9), Handed::Skipped, "no step yet, so nothing to carry at");
+        assert_eq!(feed.hand(Some((published, count)), None, 0), Handed::Taken);
+        assert_eq!(feed.carry_at_last(Vec::new(), 9), Handed::Taken);
+        assert_eq!(feed.carry_at_last(Vec::new(), 9), Handed::Skipped, "a step is carried once");
+        let kinds: Vec<&str> = taken
+            .try_iter()
+            .map(|message| match message {
+                ToStore::Step(..) => "step",
+                ToStore::Resumed(..) => "resumed",
+                ToStore::Carried { cut: 0, .. } => "carried at 0",
+                ToStore::Carried { .. } => "carried elsewhere",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["step", "carried at 0"]);
     }
 
     /// A read of the view alone is answered on the fold as it stands while the market lane has
@@ -1578,7 +1808,7 @@ mod tests {
                 binary_sha256: [0; 32],
             },
         };
-        let published = publisher.take(&began).expect("fold the run's start");
+        let published = publisher.take(&began).expect("fold the run's start").expect("every fold reads a run's start");
         let lane = MarketLane::new(view::Market::apart(), &publisher.fold().folded().view, 0);
 
         let (viewed, view_answer) = mpsc::sync_channel(1);
@@ -1592,9 +1822,11 @@ mod tests {
         assert!(waiting.is_empty(), "the view read is still waiting");
         let cut = view_answer.try_recv().expect("the view read was answered with the lane behind");
 
+        // Nothing at the next receipt is for this plane. The lane will never see it.
+        publisher.pass(2);
         let (whole, whole_answer) = mpsc::sync_channel(1);
         waiting.push(Read {
-            through: 1,
+            through: 2,
             run: Run::Folded(Box::new(move |folded: &view::Folded| {
                 let _ = whole.send(folded.view.cut_u64());
             })),
@@ -1606,8 +1838,10 @@ mod tests {
                 "a read of the whole state ran before the lane held the fold's step"
             );
             lane.apply(&published.step.transition);
+            let result = whole_answer.recv_timeout(std::time::Duration::from_secs(2));
+            lane.end();
             answering.join().expect("the fold's answer");
+            assert_eq!(result, Ok(cut), "the lane need only hold the last published step");
         });
-        assert_eq!(whole_answer.try_recv(), Ok(cut), "the read of the whole state, once the lane held the step");
     }
 }

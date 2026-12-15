@@ -1,0 +1,364 @@
+use super::*;
+use exact::{
+    instant::{Precision, UtcInstant},
+    name::{Agreement, Asset, Clock, Party, Quantity, Scoped},
+    num::{Int, Mag, PosMag, PosQ, Sign, Q},
+    schema::{BookExtent, BookLevel},
+    unit::{Denominator, Dimension, UnitSpec},
+};
+use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
+use tape::{
+    shm::{
+        cells::{CellBook, Cells, SeriesValue},
+        changes::{Change, Level, Made, Top},
+    },
+    submission::{Incoming, PendingSubmission, Progress, Submissions},
+};
+use view::{
+    Act, DecisionRef, Event, GuardSource, Market, OrderIntent, OriginState, QuoteGuard, Stamp,
+};
+
+fn prewarmed(socket: &Submissions) -> Incoming {
+    let start = Instant::now();
+    let incoming = loop {
+        if let Some(x) = socket.try_begin().unwrap() {
+            break x;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "conditional order never arrived"
+        );
+        thread::yield_now();
+    };
+    match incoming.advance().unwrap() {
+        Progress::Partial(waiting) => {
+            assert_eq!(waiting.payload_bytes(), 0);
+            waiting
+        }
+        Progress::Complete(_) => panic!("order offered before the crossing"),
+    }
+}
+
+fn receive(mut incoming: Incoming) -> PendingSubmission {
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        match incoming.advance().unwrap() {
+            Progress::Complete(result) => return result,
+            Progress::Partial(next) => incoming = next,
+        }
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn recorded_crossing_reaches_the_order_socket_with_the_priced_guard_and_ioc_depth() {
+    exercise_crossing(false);
+}
+
+#[test]
+fn a_take_across_two_levels_fires_on_the_publication_restoring_the_second_level() {
+    exercise_crossing(true);
+}
+
+fn exercise_crossing(sweep: bool) {
+    let csv =
+        include_str!("../../../../../../rows/evidence/fixtures/kalshi/cfbenchmarks_brti_0436Z.csv");
+    let ticks: Vec<_> = csv
+        .lines()
+        .filter(|line| line.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        .take(3)
+        .map(|line| {
+            let mut fields = line.split(',');
+            let ns = fields.next().unwrap().parse::<u64>().unwrap() * 1_000_000;
+            (
+                ns,
+                intake::forecast::number(fields.next().unwrap()).unwrap(),
+            )
+        })
+        .collect();
+    let recorded = include_bytes!(
+        "../../../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
+    );
+    let frame: Value = serde_json::from_slice(recorded).unwrap();
+    let msg = &frame["payload"]["msg"];
+    let origin = frame["origin"].as_str().unwrap();
+    let listing = Agreement::of(Scoped::of(
+        origin.as_bytes(),
+        msg["market_ticker"].as_str().unwrap().as_bytes(),
+    ));
+    let named = |list: &str| -> Vec<BookLevel> {
+        msg[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pair| BookLevel {
+                price: intake::forecast::number(pair[0].as_str().unwrap()).unwrap(),
+                qty: intake::forecast::number(pair[1].as_str().unwrap()).unwrap(),
+            })
+            .collect()
+    };
+    let book_event = Event::BookSnapshot {
+        origin: origin.into(),
+        stream_id: 7,
+        listing: listing.clone(),
+        extent: BookExtent::Full,
+        bids: named("yes_dollars_fp"),
+        asks: named("no_dollars_fp"),
+        sequence: frame["payload"]["seq"].as_u64(),
+    };
+    let start = clock::now().monotonic_ns;
+    let dir = std::env::temp_dir().join(format!("react-{}-{start}", std::process::id()));
+    let socket = Submissions::bind(&dir).unwrap();
+    let ring = dir.join("tape.ring");
+    let writer = Cells::create(&ring.with_extension("cells"), start).unwrap();
+    let mut market = Market::default();
+    let state = |_: &str| OriginState {
+        epoch: 0,
+        in_maintenance: false,
+    };
+    let stamp = Stamp {
+        wall_ns: frame["payload"]["sending_ts_ms"].as_u64().unwrap() * 1_000_000,
+        monotonic_ns: start,
+    };
+    market.apply_delivery(1, stamp, &book_event, false, None, state);
+    let book = market.book(origin, &listing).unwrap();
+    let (bp, bq, bids) = book.bids.units().unwrap();
+    let (ap, aq, asks) = book.asks.units().unwrap();
+    let slot = writer
+        .slot(origin, listing.id().registry(), listing.id().code())
+        .unwrap();
+    let bids: Vec<_> = bids.collect();
+    let asks: Vec<_> = asks.collect();
+    let image = CellBook {
+        book_sequence: book.last_sequence.unwrap(),
+        receipt: book.cut,
+        epoch: book.epoch,
+        wall_ns: stamp.wall_ns,
+        monotonic_ns: start,
+        stream_id: book.stream_id,
+        bid_scales: (bp, bq),
+        ask_scales: (ap, aq),
+        flags: 0,
+        bids: &bids,
+        asks: &asks,
+    };
+    writer.write(slot, &image).unwrap();
+    let publish_depth = |receipt, count| {
+        let monotonic_ns = clock::now().monotonic_ns;
+        let update = CellBook {
+            book_sequence: image.book_sequence + receipt,
+            receipt,
+            monotonic_ns,
+            wall_ns: stamp.wall_ns + receipt,
+            asks: &asks[..count],
+            ..image
+        };
+        let cell_seq = writer.write(slot, &update).unwrap();
+        let level = |(price, quantity), (price_scale, quantity_scale)| {
+            Some(Level {
+                price,
+                quantity,
+                price_scale,
+                quantity_scale,
+            })
+        };
+        let top = Top {
+            held: true,
+            epoch: image.epoch,
+            bid: level(bids[0], image.bid_scales),
+            ask: level(asks[0], image.ask_scales),
+        };
+        writer
+            .changes()
+            .publish(
+                Made {
+                    receipt,
+                    stream_id: image.stream_id,
+                    wall_ns: update.wall_ns,
+                    monotonic_ns,
+                },
+                &[Change::Book {
+                    slot,
+                    cell_seq,
+                    top,
+                }],
+            )
+            .unwrap();
+    };
+    let top = book.asks.first().unwrap();
+    let (limit, size) = if sweep {
+        let next = book.asks.iter().nth(1).unwrap();
+        (next.price, top.qty.add(&next.qty))
+    } else {
+        (top.price, top.qty)
+    };
+    let depth = GuardSource::Book {
+        origin: origin.into(),
+        listing: listing.clone(),
+    };
+    let party = Party::of(Scoped::of(b"publisher", b"cf benchmarks"));
+    let quantity = Quantity::of(Scoped::of(b"cf benchmarks", b"BRTI"));
+    let stream = GuardSource::Stream {
+        party: party.clone(),
+        quantity: quantity.clone(),
+    };
+    let unit = UnitSpec::of(
+        Dimension::Asset {
+            asset: Asset::of(Scoped::of(b"asset", b"USD")),
+        },
+        Denominator::One,
+        PosQ::one(),
+    );
+    let mut bytes = Vec::new();
+    unit.encode(&mut bytes);
+    let series = writer
+        .series(
+            (party.id().registry(), party.id().code()),
+            (quantity.id().registry(), quantity.id().code()),
+            b"BRTI",
+            &bytes,
+        )
+        .unwrap();
+    let publish = |i: usize| {
+        let (ns, value) = &ticks[i];
+        let (value, scale) = view::decimal_units(value).unwrap();
+        let receipt = u64::try_from(i).unwrap() + 2 + u64::from(sweep && i == 2);
+        let monotonic_ns = clock::now().monotonic_ns;
+        let cell_seq = writer.write_series(
+            series,
+            &SeriesValue {
+                receipt,
+                wall_ns: *ns,
+                monotonic_ns,
+                stream_id: 9,
+                valid_ns: *ns,
+                value,
+                scale,
+                ..SeriesValue::default()
+            },
+        );
+        writer
+            .changes()
+            .publish(
+                Made {
+                    receipt,
+                    stream_id: 9,
+                    wall_ns: *ns,
+                    monotonic_ns,
+                },
+                &[Change::Series {
+                    slot: series,
+                    cell_seq,
+                    value: tape::shm::changes::Value {
+                        units: value,
+                        scale,
+                        flags: 0,
+                        valid_ns: *ns,
+                    },
+                }],
+            )
+            .unwrap();
+        Stamp {
+            wall_ns: *ns,
+            monotonic_ns,
+        }
+    };
+    let first = publish(0);
+    market.apply_delivery(
+        2,
+        first,
+        &Event::StreamTick {
+            party,
+            quantity,
+            stream_label: "BRTI".into(),
+            value: ticks[0].1.clone(),
+            unit,
+            valid_at: Some(UtcInstant::on(
+                Clock::of(Scoped::of(b"clock", b"cfbenchmarks")),
+                Int::of(Sign::Pos, Mag::from_u64(ticks[0].0)),
+                Precision::of(PosMag::one()),
+            )),
+        },
+        false,
+        None,
+        state,
+    );
+    let mut handle = Handle::start(&dir, &ring).unwrap();
+    let mut snapshot = handle.snapshot(&ring).unwrap();
+    let version = Sha256::digest(recorded).into();
+    let age = 30_000_000_000;
+    // The market writer has already published receipt 2 while the ledger
+    // decision covers [0, 2). Both source clocks must survive exercise.
+    let inputs = [&stream, &depth].map(|s| snapshot.read(&market, s, 2, version, age).unwrap());
+    let order = OrderRequest {
+        origin: origin.into(),
+        account: None,
+        client_order_id: msg["market_id"].as_str().unwrap().into(),
+        act: Act::Enter {
+            listing,
+            intent: OrderIntent::BuyLong,
+            limit,
+            quantity: size,
+            immediate: true,
+            post_only: false,
+        },
+        deadline_monotonic_ns: start + age,
+        decision: Some(DecisionRef {
+            cut: 2,
+            menu: version,
+            alternative: 0,
+            chain: Sha256::digest(csv.as_bytes()).into(),
+        }),
+        guards: vec![QuoteGuard {
+            source: stream.clone(),
+            low: Some(Q::from_u64(47210)),
+            high: None,
+        }],
+    };
+    let mut wrong = order.clone();
+    wrong.decision.as_mut().unwrap().cut = 3;
+    assert!(Plan::prepare(&mut snapshot, vec![wrong], &inputs).is_err());
+    let mut wrong = order.clone();
+    wrong.decision.as_mut().unwrap().menu[0] ^= 1;
+    assert!(Plan::prepare(&mut snapshot, vec![wrong], &inputs).is_err());
+    let plan = Plan::prepare(&mut snapshot, vec![order.clone()], &inputs).unwrap();
+    let grant = plan.authorizations()[0].clone();
+    // A tick between pricing and WAL acknowledgement must be included at activation.
+    publish(1);
+    assert!(snapshot.read(&market, &stream, 2, version, age).is_err());
+    if sweep {
+        publish_depth(4, 1);
+    }
+    handle.publish(2, Some(plan)).unwrap();
+    assert!(handle.publish(2, None).is_err());
+    let incoming = prewarmed(&socket);
+    publish(2);
+    if sweep {
+        publish_depth(6, asks.len());
+    }
+    let packet = receive(incoming);
+    let exercise = view::encoding::decode_all::<Exercise>(&packet.payload).unwrap();
+    assert!(exercise.request == order);
+    assert_eq!(exercise.reads.len(), 2);
+    assert!(exercise
+        .reads
+        .iter()
+        .all(|read| read.generation == 2 && read.version == version));
+    assert_eq!(exercise.reads[0].cut, if sweep { 6 } else { 5 });
+    assert_eq!(exercise.reads[0].valid_ns, Some(ticks[2].0));
+    assert_eq!(exercise.reads[0].cell_sequence, 6);
+    assert_eq!(exercise.reads[1].cell_sequence, if sweep { 6 } else { 2 });
+    assert!(exercise.reads[1].source == depth);
+    assert_eq!(
+        grant["market_sha256"],
+        json!(MarketRead::commitment(&exercise.reads))
+    );
+    packet.reply(false, "recorded control").unwrap();
+    handle.publish(4, None).unwrap();
+    drop(handle);
+    assert!(socket.try_begin().unwrap().is_none());
+    drop(socket);
+    std::fs::remove_dir_all(dir).unwrap();
+}

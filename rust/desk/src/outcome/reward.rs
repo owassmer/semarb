@@ -1169,6 +1169,23 @@ impl Rewards {
         }
     }
 
+    /// Score an actual cell publication at its own receipt time. A later
+    /// clock or an unrelated update cannot extend a resting trial.
+    pub fn observe_book(&mut self, view: &Folded, origin: &str, listing: &exact::name::Agreement) {
+        let key = scoped_key(listing.id());
+        if !self.of_market.contains_key(&key) {
+            return;
+        }
+        let Some(book) = view.market.book(origin, listing) else {
+            self.open.retain(|(venue, id, _), _| {
+                venue != origin || !self.programs.get(id).is_some_and(|p| p.market == key)
+            });
+            return;
+        };
+        let at = book.updated_at;
+        self.rescore(view, origin, &key, listing, at.monotonic_ns, &Q::from_u64(at.wall_ns));
+    }
+
     fn rescore(
         &mut self,
         view: &Folded,

@@ -123,7 +123,7 @@ impl Market<'_> {
             if !needed.contains(&key) {
                 continue;
             }
-            let Some(t) = touch(self.view, &cell.origin, &cell.listing) else {
+            let Some(t) = touch(&self.view.market, &cell.origin, &cell.listing) else {
                 continue;
             };
             quotes.entry(key).or_default().push(Indication {
@@ -181,7 +181,7 @@ impl Market<'_> {
                                 party: b.party.clone(),
                                 quantity: b.quantity.clone(),
                             },
-                            low: Some(b.value.clone()),
+                            low: Some(bid),
                             high: None,
                         },
                         QuoteGuard {
@@ -190,7 +190,7 @@ impl Market<'_> {
                                 quantity: a.quantity.clone(),
                             },
                             low: None,
-                            high: Some(a.value.clone()),
+                            high: Some(ask),
                         },
                     ],
                 });

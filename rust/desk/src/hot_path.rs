@@ -11,6 +11,7 @@ pub struct Authorization {
     decision: DecisionRef,
     client_order_id: String,
     request_sha256: [u8; 32],
+    pin: Option<(String, view::Key)>,
     expires_monotonic_ns: u64,
 }
 
@@ -31,6 +32,7 @@ impl Authorization {
         canonical.encode(&mut bytes);
         Ok(Self {
             decision,
+            pin: request.pin_target(),
             client_order_id: canonical.client_order_id,
             request_sha256: Sha256::digest(bytes).into(),
             expires_monotonic_ns,
@@ -45,11 +47,13 @@ impl Authorization {
             "cut": self.decision.cut,
             "client_order_id": self.client_order_id,
             "request_sha256": self.request_sha256,
+            "pin": self.pin,
             "expires_monotonic_ns": self.expires_monotonic_ns,
         })
     }
 }
 
+pub mod market;
 mod reactor;
 pub use reactor::{Change, Condition, Reactor, Region, State, Trigger};
 

@@ -98,11 +98,13 @@ impl CatalogClient {
         Ok(self.stream.as_mut().expect("connected catalog stream"))
     }
 
-    /// Fetch and fail-closed validate a [`PinListing`] for `(origin, listing)` from Plane 3.
-    pub fn pin(&mut self, origin: &str, listing: &Agreement) -> Result<PinListing, String> {
+    /// Fetch and fail-closed validate a [`PinListing`] for `(origin, listing)` from Plane 3, as the
+    /// catalog states it once its fold has taken every receipt below `at_least`.
+    pub fn pin(&mut self, origin: &str, listing: &Agreement, at_least: u64) -> Result<PinListing, String> {
         let req = CatalogRequest::Pin {
             origin: origin.to_owned(),
             listing: listing.clone(),
+            at_least,
         };
         let reply: CatalogReply = match self.send_once(&req) {
             Ok(reply) => reply,

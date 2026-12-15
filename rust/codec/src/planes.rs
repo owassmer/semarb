@@ -160,6 +160,12 @@ pub(crate) struct Placed {
     /// A JSON object that holds its body in one of these members.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bodies: Option<BTreeSet<String>>,
+    /// The frames this envelope places restate a listing's lifecycle state (PMUS's ws/markets
+    /// frames that state a market open, placed on the market alone while every other state is the
+    /// catalog's too). A change of that state is the catalog's wherever its frame goes, so the
+    /// socket's writer states each change as a record of its own (`intake::lifecycle`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) restates_catalog: bool,
 }
 
 /// A JSON object by the value of one of its members: a member of the object, or one within a
@@ -237,6 +243,12 @@ impl Planes {
         }
         let named = self.named.get(grammar)?;
         Some(named_by(named, payload))
+    }
+
+    /// Whether an envelope of the channel `grammar` binds places frames that restate a listing's
+    /// lifecycle state ([`Placed::restates_catalog`]).
+    pub(crate) fn restates_catalog(&self, grammar: &str) -> bool {
+        self.envelopes.get(grammar).is_some_and(|envelopes| envelopes.iter().any(|envelope| envelope.restates_catalog))
     }
 
     /// Where the frames of the channel `grammar` binds go, where that does not depend on the
@@ -423,7 +435,7 @@ view::encoded_choice!(Plane {
 });
 view::encoded_record!(Place { custody, market, catalog });
 view::encoded_record!(Planes { frames, envelopes, named });
-view::encoded_record!(Placed { place, json, sbe, id_u32_be, bodies });
+view::encoded_record!(Placed { place, json, sbe, id_u32_be, bodies, restates_catalog });
 view::encoded_record!(Tagged { tag, values });
 view::encoded_record!(Templates { schema, version, templates });
 view::encoded_record!(Named { origin, channel });

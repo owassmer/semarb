@@ -22,8 +22,8 @@ use std::sync::atomic::{fence, Ordering};
 
 use super::{invalid, sleep_until_changed, to_u64, wake_all, Map};
 
-// classified(wire_fact): the change feed's magic, "SMBCHNG1" read as a little-endian word
-const MAGIC: u64 = u64::from_le_bytes(*b"SMBCHNG1");
+// classified(wire_fact): the change feed's magic, "SMBCHNG2" read as a little-endian word
+const MAGIC: u64 = u64::from_le_bytes(*b"SMBCHNG2");
 // classified(wire_fact): header word offset of the magic
 const H_MAGIC: usize = 0;
 // classified(wire_fact): header word offset of the writer's run, so a reader sees a replaced file
@@ -56,10 +56,10 @@ const E_CELL_SEQ: usize = 48;
 const E_MONOTONIC: usize = 56;
 // classified(wire_fact): entry word offset of the receipt's wall-clock stamp
 const E_WALL: usize = 64;
-// classified(wire_fact): entry word offset of a print's price
-const E_PRICE: usize = 72;
-// classified(wire_fact): entry word offset of a print's quantity
-const E_QUANTITY: usize = 80;
+// classified(wire_fact): entry word offset of the first of its four value words
+const E_VALUES: usize = 72;
+// classified(wire_fact): entry word offset of the book epoch at publication
+const E_EPOCH: usize = 104;
 
 /// The side a print's taker took, as the venue states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,19 +84,55 @@ pub struct Print {
     pub side: Side,
 }
 
-/// One change, as its writer states it.
+/// One side's best level, in that side's decimal units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Level {
+    pub price: i64,
+    pub quantity: i64,
+    pub price_scale: u8,
+    pub quantity_scale: u8,
+}
+
+/// A book's top as one change left it: whether there is a book at all, and its best bid and ask
+/// where it has them. The whole book at that change is its socket's frames replayed through the
+/// socket's reader, which the entry's stream and receipt address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Top {
+    /// The exact descriptor epoch at this change, independent of later book writes.
+    pub epoch: u64,
+    pub held: bool,
+    pub bid: Option<Level>,
+    pub ask: Option<Level>,
+}
+
+/// A series' value as one change wrote it, as its cell states values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Value {
+    pub units: i64,
+    pub scale: u8,
+    pub flags: u8,
+    pub valid_ns: u64,
+}
+
+/// One change, as its writer states it: what changed, and what it changed to, so a reader that
+/// comes to the cell later still sees each change that was made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
     /// A book's cell changed; its sequence after the change is `cell_seq`.
-    Book { slot: u32, cell_seq: u64 },
-    /// A series' cell changed.
-    Series { slot: u32, cell_seq: u64 },
+    Book { slot: u32, cell_seq: u64, top: Top },
+    /// A series' cell changed to `value`.
+    Series { slot: u32, cell_seq: u64, value: Value },
     /// A print of the book at `slot`, carried whole by the entry: a print has no cell.
     Print { slot: u32, print: Print },
-    /// An origin's halt began or ended; `slot` is the origin's own.
-    Origin { slot: u32, cell_seq: u64 },
+    /// An origin's halt began (`halted`) or ended; `slot` is the origin's own.
+    Origin { slot: u32, cell_seq: u64, halted: bool },
     /// The listing of the book at `slot` ended: every origin's book of it reads as no book.
     Ended { slot: u32 },
+    /// The socket stating the book at `slot` stated its listing's lifecycle state, of the venue's
+    /// kind `kind` (`view::LifecycleKind`'s tag), where it differs from the last that socket
+    /// stated. The venue's whole event is the capture record (`capture:catalog/restatement`) the
+    /// writer appends beside it.
+    Lifecycle { slot: u32, kind: u8 },
 }
 
 /// The receipt that made a run of changes, as its writer states it.
@@ -143,46 +179,102 @@ fn side_of(byte: u8) -> Option<Side> {
     }
 }
 
-/// The kind byte, a print's side and scales, and the change's slot, cell sequence, price and
-/// quantity words.
-fn words_of(change: &Change) -> ([u8; 4], u32, u64, u64, u64) {
+/// An entry's words beside its receipt: its kind and three bytes, its slot and four more bytes,
+/// its cell's sequence, and four values.
+#[derive(Clone, Copy)]
+struct Words {
+    head: [u8; 4],
+    slot: u32,
+    extra: [u8; 4],
+    cell_seq: u64,
+    values: [u64; 4],
+}
+
+// classified(wire_fact): book entry flag bits: there is a book, it has a bid, it has an ask
+const HELD: u8 = 1;
+// classified(wire_fact): book entry flag bit, the book has a best bid
+const HAS_BID: u8 = 2;
+// classified(wire_fact): book entry flag bit, the book has a best ask
+const HAS_ASK: u8 = 4;
+
+fn words_of(change: &Change) -> Words {
+    let level = |level: Option<Level>| match level {
+        Some(level) => (level.price.cast_unsigned(), level.quantity.cast_unsigned(), level.price_scale, level.quantity_scale),
+        None => (0, 0, 0, 0),
+    };
     match *change {
-        Change::Book { slot, cell_seq } => ([1, 0, 0, 0], slot, cell_seq, 0, 0),
-        Change::Series { slot, cell_seq } => ([2, 0, 0, 0], slot, cell_seq, 0, 0),
-        Change::Print { slot, print } => (
-            [3, side_byte(print.side), print.price_scale, print.quantity_scale],
+        Change::Book { slot, cell_seq, top } => {
+            let flags = (u8::from(top.held) * HELD) | (u8::from(top.bid.is_some()) * HAS_BID) | (u8::from(top.ask.is_some()) * HAS_ASK);
+            let (bp, bq, bps, bqs) = level(top.bid);
+            let (ap, aq, aps, aqs) = level(top.ask);
+            Words { head: [1, flags, 0, 0], slot, extra: [bps, bqs, aps, aqs], cell_seq, values: [bp, bq, ap, aq] }
+        }
+        Change::Series { slot, cell_seq, value } => Words {
+            head: [2, value.scale, value.flags, 0],
             slot,
-            0,
-            print.price.cast_unsigned(),
-            print.quantity.cast_unsigned(),
-        ),
-        Change::Origin { slot, cell_seq } => ([4, 0, 0, 0], slot, cell_seq, 0, 0),
-        Change::Ended { slot } => ([5, 0, 0, 0], slot, 0, 0, 0),
+            extra: [0; 4],
+            cell_seq,
+            values: [value.units.cast_unsigned(), value.valid_ns, 0, 0],
+        },
+        Change::Print { slot, print } => Words {
+            head: [3, side_byte(print.side), print.price_scale, print.quantity_scale],
+            slot,
+            extra: [0; 4],
+            cell_seq: 0,
+            values: [print.price.cast_unsigned(), print.quantity.cast_unsigned(), 0, 0],
+        },
+        Change::Origin { slot, cell_seq, halted } => Words { head: [4, u8::from(halted), 0, 0], slot, extra: [0; 4], cell_seq, values: [0; 4] },
+        Change::Ended { slot } => Words { head: [5, 0, 0, 0], slot, extra: [0; 4], cell_seq: 0, values: [0; 4] },
+        Change::Lifecycle { slot, kind } => Words { head: [6, kind, 0, 0], slot, extra: [0; 4], cell_seq: 0, values: [0; 4] },
     }
 }
 
-fn change_of(shape: [u8; 4], slot: u32, cell_seq: u64, price: u64, quantity: u64) -> Option<Change> {
-    match shape[0] {
-        1 => Some(Change::Book { slot, cell_seq }),
-        2 => Some(Change::Series { slot, cell_seq }),
+fn change_of(words: &Words, epoch: u64) -> Option<Change> {
+    let Words { head, slot, extra, cell_seq, values } = *words;
+    match head[0] {
+        1 => {
+            let level = |present: bool, price: u64, quantity: u64, price_scale: u8, quantity_scale: u8| {
+                present.then_some(Level { price: price.cast_signed(), quantity: quantity.cast_signed(), price_scale, quantity_scale })
+            };
+            Some(Change::Book {
+                slot,
+                cell_seq,
+                top: Top {
+                    epoch,
+                    held: head[1] & HELD != 0,
+                    bid: level(head[1] & HAS_BID != 0, values[0], values[1], extra[0], extra[1]),
+                    ask: level(head[1] & HAS_ASK != 0, values[2], values[3], extra[2], extra[3]),
+                },
+            })
+        }
+        2 => Some(Change::Series {
+            slot,
+            cell_seq,
+            value: Value { units: values[0].cast_signed(), scale: head[1], flags: head[2], valid_ns: values[1] },
+        }),
         3 => Some(Change::Print {
             slot,
             print: Print {
-                price: price.cast_signed(),
-                quantity: quantity.cast_signed(),
-                price_scale: shape[2],
-                quantity_scale: shape[3],
-                side: side_of(shape[1])?,
+                price: values[0].cast_signed(),
+                quantity: values[1].cast_signed(),
+                price_scale: head[2],
+                quantity_scale: head[3],
+                side: side_of(head[1])?,
             },
         }),
-        4 => Some(Change::Origin { slot, cell_seq }),
+        4 => Some(Change::Origin { slot, cell_seq, halted: head[1] != 0 }),
         5 => Some(Change::Ended { slot }),
+        6 => Some(Change::Lifecycle { slot, kind: words.head[1] }),
         _ => None,
     }
 }
 
-fn shape_word(count: u32, kind: [u8; 4]) -> u64 {
-    u64::from(count) | (u64::from(u32::from_le_bytes(kind)) << 32)
+fn shape_word(count: u32, head: [u8; 4]) -> u64 {
+    u64::from(count) | (u64::from(u32::from_le_bytes(head)) << 32)
+}
+
+fn slot_word(slot: u32, extra: [u8; 4]) -> u64 {
+    u64::from(slot) | (u64::from(u32::from_le_bytes(extra)) << 32)
 }
 
 /// A mapping shared by the threads of one process: every word of it is accessed atomically, and
@@ -210,13 +302,30 @@ impl ChangesWriter {
             .checked_mul(ENTRY)
             .and_then(|entries| entries.checked_add(HEADER))
             .ok_or_else(|| invalid("a change feed larger than memory"))?;
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).mode(0o644).open(path)?;
+        // Never truncate a mapping under a running reader. Prepare the fresh
+        // ring on its own inode and retire the old run through its header.
+        let staging = path.with_added_extension(format!("new-{}", std::process::id()));
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).mode(0o644).open(&staging)?;
         file.set_len(to_u64(len))?;
         let map = Map::of(&file, len, true)?;
         map.atomic_u64(H_RUN).store(run, Ordering::Relaxed);
         map.atomic_u64(H_CAPACITY).store(to_u64(capacity), Ordering::Relaxed);
         map.atomic_u64(H_RESERVED).store(0, Ordering::Relaxed);
         map.atomic_u64(H_MAGIC).store(MAGIC, Ordering::Release);
+        match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(prior) if prior.metadata()?.len() >= to_u64(HEADER) => {
+                let old = Map::of(&prior, HEADER, true)?;
+                old.atomic_u64(H_MAGIC).store(0, Ordering::Release);
+                old.atomic_u64(H_RUN).store(run, Ordering::Release);
+                let wake = old.atomic_u32(H_WAKE);
+                wake.fetch_add(1, Ordering::Release);
+                wake_all(wake);
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        std::fs::rename(staging, path)?;
         Ok(Self {
             map: Shared(map),
             _file: file,
@@ -239,7 +348,10 @@ impl ChangesWriter {
         }
         let map = &self.map.0;
         let first = map.atomic_u64(H_RESERVED).fetch_add(u64::from(count), Ordering::AcqRel);
-        for (index, change) in changes.iter().enumerate() {
+        // Publish the first entry last. Seeing its release also acquires every
+        // sibling. A consumer can stage the receipt in one pass without a
+        // growable scratch vector, even when a frame changes thousands of slots.
+        for (index, change) in changes.iter().enumerate().rev() {
             let position = first + to_u64(index);
             let base = self.entry(position);
             let word = |offset: usize| map.atomic_u64(base + offset);
@@ -247,17 +359,21 @@ impl ChangesWriter {
             // position it held sees that position gone, never a mix of two entries.
             word(E_PUBLISHED).store(0, Ordering::Relaxed);
             fence(Ordering::Release);
-            let (kind, slot, cell_seq, price, quantity) = words_of(change);
+            let words = words_of(change);
             word(E_RECEIPT).store(made.receipt, Ordering::Relaxed);
             word(E_STREAM).store(made.stream_id, Ordering::Relaxed);
             word(E_FIRST).store(first, Ordering::Relaxed);
-            word(E_SHAPE).store(shape_word(count, kind), Ordering::Relaxed);
-            word(E_SLOT).store(u64::from(slot), Ordering::Relaxed);
-            word(E_CELL_SEQ).store(cell_seq, Ordering::Relaxed);
+            word(E_SHAPE).store(shape_word(count, words.head), Ordering::Relaxed);
+            word(E_SLOT).store(slot_word(words.slot, words.extra), Ordering::Relaxed);
+            word(E_CELL_SEQ).store(words.cell_seq, Ordering::Relaxed);
             word(E_MONOTONIC).store(made.monotonic_ns, Ordering::Relaxed);
             word(E_WALL).store(made.wall_ns, Ordering::Relaxed);
-            word(E_PRICE).store(price, Ordering::Relaxed);
-            word(E_QUANTITY).store(quantity, Ordering::Relaxed);
+            for (index, value) in words.values.iter().enumerate() {
+                word(E_VALUES + index * 8).store(*value, Ordering::Relaxed);
+            }
+            if let Change::Book { top, .. } = change {
+                word(E_EPOCH).store(top.epoch, Ordering::Relaxed);
+            }
             // Every word is in place before the position that publishes them.
             word(E_PUBLISHED).store(position + 1, Ordering::Release);
         }
@@ -266,6 +382,15 @@ impl ChangesWriter {
         wake_all(wake);
         Ok(())
     }
+}
+
+/// A rejected receipt never advances the transactional reader. A discontinuity
+/// makes every staged input invalid; the caller must abandon that publication.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VisitError<E> {
+    Gap(Gap),
+    WriterChanged { expected: u64, actual: u64 },
+    Rejected(E),
 }
 
 /// A reader of a capture's change feed, in any process.
@@ -334,6 +459,12 @@ impl ChangesReader {
         self.next
     }
 
+    /// One past the last position a writer has reserved. A reader that takes changes up to here
+    /// takes what was published before it asked, and no writer that keeps publishing holds it.
+    pub fn reserved(&self) -> u64 {
+        self.map.atomic_u64(H_RESERVED).load(Ordering::Acquire)
+    }
+
     /// From a position inside a run, the start of the run after it.
     fn skip_to_run_start(&mut self) {
         loop {
@@ -371,9 +502,15 @@ impl ChangesReader {
         let first = word(E_FIRST);
         let shape = word(E_SHAPE);
         let count = u32::try_from(shape & 0xffff_ffff).expect("a 32-bit field");
-        let kind = u32::try_from(shape >> 32).expect("a 32-bit field").to_le_bytes();
-        let slot = u32::try_from(word(E_SLOT) & 0xffff_ffff).expect("a 32-bit field");
-        let change = change_of(kind, slot, word(E_CELL_SEQ), word(E_PRICE), word(E_QUANTITY));
+        let slot_and_extra = word(E_SLOT);
+        let words = Words {
+            head: u32::try_from(shape >> 32).expect("a 32-bit field").to_le_bytes(),
+            slot: u32::try_from(slot_and_extra & 0xffff_ffff).expect("a 32-bit field"),
+            extra: u32::try_from(slot_and_extra >> 32).expect("a 32-bit field").to_le_bytes(),
+            cell_seq: word(E_CELL_SEQ),
+            values: [word(E_VALUES), word(E_VALUES + 8), word(E_VALUES + 16), word(E_VALUES + 24)],
+        };
+        let change = change_of(&words, word(E_EPOCH));
         // Every word above was read before the position is read again.
         fence(Ordering::Acquire);
         if self.map.atomic_u64(base + E_PUBLISHED).load(Ordering::Relaxed) != position + 1 {
@@ -391,41 +528,72 @@ impl ChangesReader {
         }
     }
 
-    /// The next receipt's run of changes, into `out` (cleared first): `Ok(true)` when a whole run
-    /// was taken, `Ok(false)` when none is whole yet. `Err` when entries this reader had not taken
-    /// were overwritten; the reader then goes on from the gap's end, at the next whole run.
+    fn check_writer<E>(&self) -> Result<(), VisitError<E>> {
+        let actual = self.map.atomic_u64(H_RUN).load(Ordering::Acquire);
+        if actual != self.run || self.map.atomic_u64(H_MAGIC).load(Ordering::Acquire) != MAGIC {
+            return Err(VisitError::WriterChanged { expected: self.run, actual });
+        }
+        Ok(())
+    }
+
+    /// Offer one whole receipt without allocating. Stage only until `last` is
+    /// true. Only that call can publish a result. On any error discard staged
+    /// state. A rejected consumer can retry from exactly the same cursor.
+    pub fn visit<E>(&mut self, mut stage: impl FnMut(Taken, bool) -> Result<(), E>) -> Result<bool, VisitError<E>> {
+        self.check_writer()?;
+        let start = self.next;
+        let (mut entry, count) = match self.at(start) {
+            At::Waiting => return Ok(false),
+            At::Gone { to } => return Err(VisitError::Gap(Gap { from: start, to })),
+            At::Whole(taken, first, count) if first == start && count > 0 && u64::from(count) <= self.mask + 1 => (taken, count),
+            At::Whole(_, first, count) => {
+                return Err(VisitError::Gap(Gap { from: start, to: (first + u64::from(count)).max(start + 1) }));
+            }
+        };
+        let end = start + u64::from(count);
+        let made = entry.made;
+        loop {
+            let position = entry.position + 1;
+            let last = position == end;
+            if last {
+                self.check_writer()?;
+            }
+            stage(entry, last).map_err(VisitError::Rejected)?;
+            if last {
+                self.next = end;
+                return Ok(true);
+            }
+            entry = match self.at(position) {
+                At::Whole(taken, first, length) if first == start && length == count && taken.made == made => taken,
+                At::Gone { to } => return Err(VisitError::Gap(Gap { from: start, to: to.max(end) })),
+                // The first entry's release covers all its siblings. An absent
+                // or different sibling here means that the run was overwritten.
+                At::Waiting | At::Whole(..) => return Err(VisitError::Gap(Gap { from: start, to: end })),
+            };
+        }
+    }
+
+    /// Materialize a whole run for consumers that retain the entries. Resume
+    /// after an overwrite at the next whole run. A new writer needs a new mapping.
     pub fn next(&mut self, out: &mut Vec<Taken>) -> Result<bool, Gap> {
         out.clear();
-        let start = self.next;
-        let (first, count) = match self.at(start) {
-            At::Whole(taken, first, count) => {
-                out.push(taken);
-                (first, count)
+        match self.visit(|entry, _| {
+            out.push(entry);
+            Ok::<_, std::convert::Infallible>(())
+        }) {
+            Ok(found) => Ok(found),
+            Err(VisitError::Rejected(never)) => match never {},
+            Err(VisitError::Gap(gap)) => {
+                out.clear();
+                Err(self.gap(gap.from, gap.to))
             }
-            At::Waiting => return Ok(false),
-            At::Gone { to } => return Err(self.gap(start, to)),
-        };
-        if first != start {
-            // Not a run's start: only a reader that came in mid-run is here, and it skips on.
-            out.clear();
-            self.next = first + u64::from(count);
-            return Ok(false);
-        }
-        for index in 1..u64::from(count) {
-            match self.at(start + index) {
-                At::Whole(taken, _, _) => out.push(taken),
-                At::Waiting => {
-                    out.clear();
-                    return Ok(false);
-                }
-                At::Gone { to } => {
-                    out.clear();
-                    return Err(self.gap(start, to));
-                }
+            Err(VisitError::WriterChanged { .. }) => {
+                out.clear();
+                let from = self.next;
+                self.next = self.reserved();
+                Err(Gap { from, to: self.next })
             }
         }
-        self.next = start + u64::from(count);
-        Ok(true)
     }
 
     fn gap(&mut self, from: u64, to: u64) -> Gap {
@@ -460,6 +628,13 @@ mod tests {
     fn file(name: &str) -> Feed {
         Feed(std::env::temp_dir().join(format!("semarb-changes-test-{name}-{}", std::process::id())))
     }
+    /// A book's top that states its receipt in every word, so a torn entry would show.
+    fn top_of(receipt: u64) -> Top {
+        let figure = i64::try_from(receipt).expect("small");
+        let level = Level { price: figure, quantity: -figure, price_scale: 2, quantity_scale: 3 };
+        Top { epoch: receipt, held: true, bid: Some(level), ask: Some(Level { price: figure + 1, ..level }) }
+    }
+
     fn made(receipt: u64, stream_id: u64) -> Made {
         Made { receipt, stream_id, wall_ns: receipt * 1_000, monotonic_ns: receipt * 10 }
     }
@@ -475,27 +650,59 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(reader.next(&mut out), Ok(false), "nothing published yet");
         let print = Print { price: 4_850, quantity: 120, price_scale: 4, quantity_scale: 0, side: Side::Sell };
+        let bid = Level { price: 4_840, quantity: 300, price_scale: 4, quantity_scale: 0 };
+        let ask = Level { price: 4_860, quantity: -1, price_scale: 4, quantity_scale: 2 };
         let changes = [
-            Change::Book { slot: 3, cell_seq: 8 },
+            Change::Book { slot: 3, cell_seq: 8, top: Top { epoch: 7, held: true, bid: Some(bid), ask: Some(ask) } },
             Change::Print { slot: 3, print },
-            Change::Book { slot: 9, cell_seq: 2 },
+            Change::Book { slot: 9, cell_seq: 2, top: Top { epoch: 7, held: false, bid: None, ask: None } },
         ];
+        let value = Value { units: -10_123_456, scale: 2, flags: 16, valid_ns: 1_734_000_000_000_000_000 };
         writer.publish(made(41, 5), &changes).expect("publish");
-        writer.publish(made(42, 6), &[Change::Series { slot: 11, cell_seq: 4 }]).expect("publish");
+        writer.publish(made(42, 6), &[Change::Series { slot: 11, cell_seq: 4, value }]).expect("publish");
         assert_eq!(reader.next(&mut out), Ok(true));
         assert_eq!(out.iter().map(|taken| taken.change).collect::<Vec<_>>(), changes.to_vec());
         assert!(out.iter().all(|taken| taken.made == made(41, 5)), "every entry states its receipt");
         assert_eq!(out.iter().map(|taken| taken.position).collect::<Vec<_>>(), vec![0, 1, 2]);
         assert_eq!(reader.next(&mut out), Ok(true));
-        assert_eq!(out, vec![Taken { position: 3, made: made(42, 6), change: Change::Series { slot: 11, cell_seq: 4 } }]);
+        assert_eq!(out, vec![Taken { position: 3, made: made(42, 6), change: Change::Series { slot: 11, cell_seq: 4, value } }]);
         assert_eq!(reader.next(&mut out), Ok(false));
         let mut later = ChangesReader::open(&at.0).expect("open");
-        writer.publish(made(43, 5), &[Change::Ended { slot: 3 }, Change::Origin { slot: 1, cell_seq: 6 }]).expect("publish");
+        writer.publish(made(43, 5), &[Change::Ended { slot: 3 }, Change::Origin { slot: 1, cell_seq: 6, halted: true }, Change::Lifecycle { slot: 3, kind: 3 }]).expect("publish");
         assert_eq!(later.next(&mut out), Ok(true));
-        assert_eq!(out.len(), 2, "a reader opened now reads what comes after");
+        assert_eq!(out.len(), 3, "a reader opened now reads what comes after");
+        assert_eq!(out[2].change, Change::Lifecycle { slot: 3, kind: 3 }, "a lifecycle change reads back as written");
         let mut oldest = ChangesReader::open_oldest(&at.0).expect("open");
         assert_eq!(oldest.next(&mut out), Ok(true));
         assert_eq!(out.len(), 3, "a reader of the oldest reads from the first run the feed holds");
+    }
+
+    #[test]
+    fn publication_is_committed_only_by_the_final_successful_visit() {
+        let path = file("commit");
+        let writer = ChangesWriter::create(&path.0, 8, 71).unwrap();
+        let mut reader = ChangesReader::open(&path.0).unwrap();
+        let changes = [
+            Change::Book { slot: 2, cell_seq: 4, top: top_of(88) },
+            Change::Book { slot: 3, cell_seq: 6, top: top_of(89) },
+        ];
+        writer.publish(made(88, 3), &changes).unwrap();
+        let attempt = reader.visit(|_, last| if last { Err("refused") } else { Ok(()) });
+        assert_eq!(attempt, Err(VisitError::Rejected("refused")));
+        assert_eq!(reader.position(), 0);
+        let mut n = 0;
+        assert_eq!(reader.visit(|entry, last| {
+            assert_eq!(entry.change, changes[n]);
+            assert_eq!(entry.made, made(88, 3));
+            n += 1;
+            assert_eq!(last, n == changes.len());
+            Ok::<_, ()>(())
+        }), Ok(true));
+        assert_eq!(n, changes.len());
+        assert_eq!(reader.position(), 2);
+        let _next = ChangesWriter::create(&path.0, 8, 72).unwrap();
+        assert_eq!(reader.visit(|_, _| Ok::<_, ()>(())), Err(VisitError::WriterChanged { expected: 71, actual: 72 }));
+        assert_eq!(reader.position(), 2);
     }
 
     /// A reader that falls behind by more than the ring holds is told the positions it missed,
@@ -506,7 +713,8 @@ mod tests {
         let writer = ChangesWriter::create(&at.0, 8, 1).expect("create");
         let mut reader = ChangesReader::open(&at.0).expect("open");
         for receipt in 0..10u64 {
-            let changes = [Change::Book { slot: 1, cell_seq: receipt * 2 + 2 }, Change::Book { slot: 2, cell_seq: receipt * 2 + 2 }];
+            let top = Top { epoch: 7, held: true, bid: None, ask: None };
+            let changes = [Change::Book { slot: 1, cell_seq: receipt * 2 + 2, top }, Change::Book { slot: 2, cell_seq: receipt * 2 + 2, top }];
             writer.publish(made(receipt, 3), &changes).expect("publish");
         }
         let mut out = Vec::new();
@@ -537,7 +745,7 @@ mod tests {
                     for receipt in 0..20_000u64 {
                         let len = usize::try_from(receipt % 5 + 1).expect("small");
                         let changes: Vec<Change> = (0..len)
-                            .map(|index| Change::Book { slot: u32::try_from(index).expect("small"), cell_seq: receipt })
+                            .map(|index| Change::Book { slot: u32::try_from(index).expect("small"), cell_seq: receipt, top: top_of(receipt) })
                             .collect();
                         writer.publish(made(receipt, stream), &changes).expect("publish");
                     }
@@ -559,7 +767,7 @@ mod tests {
                         assert_eq!(out.len(), len, "a run of its receipt's length");
                         for (index, taken) in out.iter().enumerate() {
                             assert_eq!(taken.made, first, "one receipt's run");
-                            assert_eq!(taken.change, Change::Book { slot: u32::try_from(index).expect("small"), cell_seq: first.receipt });
+                            assert_eq!(taken.change, Change::Book { slot: u32::try_from(index).expect("small"), cell_seq: first.receipt, top: top_of(first.receipt) });
                         }
                         let stream = usize::try_from(first.stream_id).expect("small");
                         if let Some(before) = last[stream] {

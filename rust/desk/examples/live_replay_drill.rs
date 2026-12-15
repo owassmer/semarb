@@ -199,7 +199,8 @@ fn run() -> Result<(), String> {
             .ok_or_else(|| format!("recording ends before requested span at {terminal}"))?;
         let row = publisher
             .take(&receipt)
-            .map_err(|e| format!("publish {terminal}: {e}"))?;
+            .map_err(|e| format!("publish {terminal}: {e}"))?
+            .ok_or_else(|| format!("the full recording omitted receipt {terminal}"))?;
         if row.step.cut() != terminal {
             return Err(format!("source gap at {terminal}"));
         }

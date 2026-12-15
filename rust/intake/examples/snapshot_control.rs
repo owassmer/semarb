@@ -254,7 +254,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut taken = 0usize;
     while taken < records {
         let Some(env) = reader1.read_next()? else { break };
-        let published = publisher.take(&env)?;
+        let published = publisher.take(&env)?.ok_or("a whole fold steps on every receipt")?;
         chains.push(published.chain);
         let cut = env.seq.0;
         let position = taken;
@@ -324,7 +324,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             let Some(expected) = chains.get(position - 1) else { break };
-            let published = resumed.take(&env)?;
+            let published = resumed.take(&env)?.ok_or("a whole fold steps on every receipt")?;
             steps += 1;
             if published.chain != *expected {
                 first_divergence = Some(seq);

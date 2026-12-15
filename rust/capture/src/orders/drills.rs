@@ -43,7 +43,7 @@ fn await_boundary(
     runner
 }
 
-fn run(cfg: CaptureConfig, stop: StopSignal) -> Result<String, String> {
+fn run(cfg: CaptureConfig, stop: StopSignal, ticker: Option<&str>) -> Result<String, String> {
     assert!(!cfg.enable_feeds && cfg.tws.is_none());
     assert!(cfg.host_overrides.values().all(|addr| addr
         .split_once(':')
@@ -60,7 +60,35 @@ fn run(cfg: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         word["tape"] = json!(tape::blob::sha256_bytes(&bytes).to_vec());
         fs::write(path, word.to_string()).expect("word for this tape");
     }
-    crate::run(cfg, stop)
+    // Drive the same promotion into custody as the desk's catalog publisher.
+    // The pin comes from these recorded declarations, including any halt.
+    let target = ticker.map(|code| {
+        let blobs = tape::blob::BlobStore::for_tape_dir(&cfg.directory);
+        let mut catalog = intake::bus::Publisher::new(
+            intake::Fold::with_blob_store(blobs).for_plane(codec::Plane::Catalog),
+        );
+        let mut reader = TapeReader::open(&cfg.directory).expect("drill catalog");
+        while let Some(env) = reader.read_next().expect("catalog frame") {
+            catalog.take(&env).expect("catalog step");
+        }
+        let view = &catalog.folded().view;
+        let listing = view.resolved_listing_by_code("kalshi", code).expect("seeded listing");
+        let pin = view.extract_pin_listing("kalshi", &listing.agreement, catalog.chain(), None)
+            .expect("read contract terms").expect("pin seeded listing");
+        (code, pin)
+    });
+    crate::run_with(cfg, stop, |sink, streams| {
+        if let Some((ticker, pin)) = target {
+            sink.writer.append_durable(intake::pin::encode_record(&pin)).expect("pin in custody");
+            // Each new connection states its own book after Began and the source declarations.
+            let stream = streams.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(sink.enqueue(
+                tape::clock::now(),
+                drill_book(stream, ticker),
+                tape::retention::StorageClass::Rolling,
+            ));
+        }
+    })
 }
 
 use tape::submission::Submitter;
@@ -205,13 +233,41 @@ fn seed_drill_account(writer: &TapeWriter, balance_payload: &[u8]) {
     }
 }
 
-fn seed_drill_book(writer: &TapeWriter, ticker: &str) {
-    writer.append(Record::Frame { stream_id: 11, origin: "kalshi".to_owned(), channel: "ws/v2".to_owned(),
+fn drill_book(stream_id: u64, ticker: &str) -> Record {
+    Record::Frame { stream_id, origin: "kalshi".to_owned(), channel: "ws/v2".to_owned(),
         account: String::new(), direction: tape::record::Direction::In, kind: 1,
         payload: serde_json::to_vec(&json!({"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{
             "market_ticker":ticker,"yes_dollars_fp":[["0.49","1000.00"]],"no_dollars_fp":[["0.50","1000.00"]]
         }})).expect("book JSON"),
-    }).expect("seed actual full liquidity");
+    }
+}
+
+/// The guard drills run the boundary themselves. Their single connection owns
+/// the book for its entire lifetime, with the same cells and guards as the ledger.
+fn drill_socket(
+    cells: &Arc<tape::shm::cells::Cells>,
+    guards: &Arc<intake::guards::GuardBook>,
+) -> intake::book_cells::SocketCells {
+    intake::book_cells::SocketCells::of(
+        Arc::clone(cells),
+        codec::declared().expect("declared codecs"),
+        Arc::clone(guards),
+        "kalshi",
+        "ws/v2",
+        "",
+        11,
+    ).expect("drill order book channel")
+}
+
+fn push_book(
+    socket: &mut intake::book_cells::SocketCells,
+    writer: &TapeWriter,
+    frame: Record,
+) {
+    let env = writer.append_with_class(frame, tape::retention::StorageClass::Rolling)
+        .expect("record snapshot");
+    let Record::Frame { payload, .. } = &env.record else { panic!("expected frame") };
+    socket.frame(payload, env.seq.0, env.stamp);
 }
 
 fn scratch(label: &str) -> PathBuf {
@@ -356,7 +412,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
         enable_feeds: false,
     };
     let stop = StopSignal::new();
-    let runner = thread::spawn(move || run(cfg, stop));
+    let runner = thread::spawn(move || run(cfg, stop, Some("KXTEST")));
 
     let sock = dir.join(SOCKET_NAME);
     let runner = await_boundary(&sock, runner);
@@ -716,7 +772,7 @@ fn loopback_order_boundary_fault_injection_drill() {
             payload: br#"{"events":[{"event_ticker":"KXDRILL-EV","series_ticker":"KXDRILL","markets":[{"ticker":"KXDRILL","event_ticker":"KXDRILL-EV","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}]}"#.to_vec(),
         })
         .expect("seed market terms");
-        seed_drill_book(&w, "KXDRILL");
+        w.append(drill_book(11, "KXDRILL")).expect("prior book");
         w.flush().expect("seed flush");
     }
 
@@ -850,7 +906,7 @@ fn loopback_order_boundary_fault_injection_drill() {
         ops: None,
         enable_feeds: false,
     };
-    let runner = thread::spawn(move || run(cfg, StopSignal::new()));
+    let runner = thread::spawn(move || run(cfg, StopSignal::new(), Some("KXDRILL")));
 
     let sock = dir.join(SOCKET_NAME);
     let runner = await_boundary(&sock, runner);
@@ -1340,7 +1396,7 @@ fn loopback_order_boundary_fault_injection_drill() {
         ops: None,
         enable_feeds: false,
     };
-    let runner2 = thread::spawn(move || run(cfg2, StopSignal::new()));
+    let runner2 = thread::spawn(move || run(cfg2, StopSignal::new(), Some("KXDRILL")));
     let runner2 = await_boundary(&sock, runner2);
 
     let r_over = submitter
@@ -1471,7 +1527,7 @@ fn seed_with(
                 payload: br#"{"events":[{"event_ticker":"EV-KA","series_ticker":"S-KA","markets":[{"ticker":"KXKA","event_ticker":"EV-KA","notional_value_dollars":"1.0000","fractional_trading_enabled":true,"price_ranges":[{"start":"0.0000","end":"1.0000","step":"0.0100"}]}]}]}"#.to_vec(),
             })
             .expect("seed market");
-        seed_drill_book(&writer, "KXKA");
+        writer.append(drill_book(11, "KXKA")).expect("prior book");
         then(&writer);
         writer.flush().expect("flush seed");
     }
@@ -1725,7 +1781,7 @@ fn leased_drill(dir: &std::path::Path, mode: &'static str) {
     });
     let stop = StopSignal::new();
     let signal = stop.clone();
-    let runner = await_boundary(&dir.join(SOCKET_NAME), thread::spawn(move || run(cfg, signal)));
+    let runner = await_boundary(&dir.join(SOCKET_NAME), thread::spawn(move || run(cfg, signal, Some("KXKA"))));
     let submitter = Submitter::new(dir);
     thread::scope(|scope| {
         let first = scope.spawn(|| submitter.send(&command("held", "30.00", 5_000_000_000)));
@@ -1878,7 +1934,7 @@ fn persistent_order_http_pool_reuses_live_socket_and_replaces_idle_closed_socket
         }
     });
 
-    let runner = thread::spawn(move || run(cfg, StopSignal::new()));
+    let runner = thread::spawn(move || run(cfg, StopSignal::new(), Some("KXKA")));
     let sock = dir.join(SOCKET_NAME);
     let runner = await_boundary(&sock, runner);
 
@@ -1987,7 +2043,7 @@ fn a_reply_the_decoder_refuses_closes_its_origin_to_new_orders_for_the_run() {
         }
     });
 
-    let runner = thread::spawn(move || run(cfg, StopSignal::new()));
+    let runner = thread::spawn(move || run(cfg, StopSignal::new(), Some("KXKA")));
     let runner = await_boundary(&dir.join(SOCKET_NAME), runner);
     let submitter = Submitter::new(&dir);
     let send_order = |cid: &str| submitter.send(&command(cid, "3.00", 5_000_000_000));
@@ -2151,13 +2207,13 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     // through them as a follower of capture's bus sees it.
     let (decided_at, chain) = {
         let mut reader = TapeReader::open(&dir).expect("reader");
-        let mut publisher = intake::bus::Publisher::new(intake::Fold::with_blob_store(
+        let mut publisher = intake::bus::Publisher::new(intake::Fold::exact_with_blob_store(
             tape::blob::BlobStore::for_tape_dir(&dir),
         ));
         while let Some(env) = reader.read_next().expect("read") {
             publisher.take(&env).expect("publish");
         }
-        (reader.next_seq().0, publisher.chain())
+        (publisher.folded().view.cut_u64(), publisher.chain())
     };
     let stop_file = dir.join("stop");
     let server_stop = Arc::new(AtomicBool::new(false));
@@ -2204,7 +2260,7 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         }
     });
 
-    let runner = thread::spawn(move || run(cfg, StopSignal::new()));
+    let runner = thread::spawn(move || run(cfg, StopSignal::new(), Some("KXKA")));
     let runner = await_boundary(&dir.join(SOCKET_NAME), runner);
     let submitter = Submitter::new(&dir);
     let send = |request: &view::OrderRequest| {
@@ -2251,11 +2307,39 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     );
     assert!(at_venue.try_recv().is_err());
 
-    // A listing the venue has not declared is not an order, and nothing is sent for it.
+    // Custody asks the catalog for an unpinned listing. Answer from the
+    // declarations on this tape and check the precise refusal at its cut.
+    let tape_dir = dir.clone();
+    let (missing, checked) = mpsc::channel();
+    let catalog = super::catalog::test_server::LoopbackCatalog::bind(dir.join("catalog"), move |req| {
+        let view::custody::CatalogRequest::Pin { origin, listing, at_least } = req else {
+            panic!("expected a pin request")
+        };
+        let mut reader = TapeReader::open(&tape_dir).expect("read catalog tape");
+        let mut publisher = intake::bus::Publisher::new(
+            intake::Fold::with_blob_store(tape::blob::BlobStore::for_tape_dir(&tape_dir)).for_plane(codec::Plane::Catalog),
+        );
+        while let Some(env) = reader.read_next().expect("catalog frame") {
+            publisher.take(&env).expect("catalog step");
+        }
+        let cut = publisher.taken();
+        assert!(cut >= at_least);
+        assert_eq!(listing.id().code(), b"KXNONE");
+        assert!(publisher.view().extract_pin_listing(&origin, &listing, publisher.chain(), None)
+            .expect("read declaration").is_none());
+        missing.send(cut).expect("reported cut");
+        view::custody::CatalogReply::Unknown {
+            why: "the catalog holds no declaration of this listing at its cut".into(),
+            cut,
+        }
+    }).expect("catalog socket");
+    let refused = send(&enter("undeclared", b"KXNONE")).expect_err("no such listing");
+    let cut = checked.try_recv().expect("catalog consulted");
     assert_eq!(
-        send(&enter("undeclared", b"KXNONE")).expect_err("no such listing").to_string(),
-        "submission refused: listing_not_declared"
+        refused.to_string(),
+        format!("submission refused: catalog_unknown@{cut}:the catalog holds no declaration of this listing at its cut")
     );
+    drop(catalog);
     // A cancel of an id this desk holds no open order under is refused the same way.
     let cancel = |id: &str, entered: &str| view::OrderRequest {
         client_order_id: id.to_owned(),
@@ -2279,19 +2363,50 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     // Kalshi routes a cancel to the order's shard by its market ticker, so the cancel states it.
     assert_eq!(target.rsplit('/').next(), Some("ex-typed?market_ticker=KXKA"));
 
-    // An order cites the decision it comes from by the state it was decided on. The gate holds
-    // the cut to the admitted one; the audit below holds the chain to the tape's own.
-    let decided = |id: &str, chain: [u8; 32]| {
-        let mut request = enter(id, b"KXKA");
-        request.decision = Some(view::DecisionRef { menu: [3; 32], alternative: 1, chain, cut: decided_at });
-        request
-    };
-    assert_eq!(send(&decided("decided", chain)).expect("decided"), "http 200");
-    at_venue.recv_timeout(Duration::from_secs(5)).expect("at venue");
+    // Column zero is a real decision. Only the recorded request can consume it.
+    let mut decided = enter("decided", b"KXKA");
+    let menu = [3u8; 32];
+    decided.decision = Some(view::DecisionRef { menu, alternative: 0, chain, cut: decided_at });
+    let mut canonical = decided.clone();
+    canonical.deadline_monotonic_ns = 0;
+    let mut bytes = Vec::new();
+    canonical.encode(&mut bytes);
+    let decision = |published: [u8; 32]| json!({
+        "kind": "economic_decision", "schema": tape::record::ECONOMIC_INLINE_SCHEMA,
+        "cut": decided_at, "evidence_seqs": [], "decision": {
+            "cut": decided_at, "menu": tape::blob::digest_hex(&menu),
+            "chain": tape::blob::digest_hex(&published), "acts": [{"column": 0}],
+            "orders": ["decided"], "authorizations": [{
+                "cut": decided_at, "menu": menu, "alternative": 0, "chain": published,
+                "pin": decided.pin_target(),
+                "client_order_id": "decided", "request_sha256": tape::blob::sha256_bytes(&bytes),
+                "expires_monotonic_ns": decided.deadline_monotonic_ns,
+            }],
+        }
+    }).to_string();
+    assert_eq!(send(&decided).expect_err("no publication").to_string(), "submission refused: unrecorded_decision_order");
+    let decisions = Submitter::decisions(&dir);
     let mut elsewhere = chain;
     elsewhere[0] ^= 1;
-    assert_eq!(send(&decided("decided-elsewhere", elsewhere)).expect("admitted"), "http 200");
+    assert_eq!(decisions.send(decision(elsewhere).as_bytes()).expect_err("foreign chain").to_string(), "submission refused: decision_chain_mismatch");
+    decisions.send(decision(chain).as_bytes()).expect("decision");
+    let mut changed = decided.clone();
+    changed.decision.as_mut().expect("reference").alternative = 1;
+    assert_eq!(send(&changed).expect_err("other column").to_string(), "submission refused: decision_reference_mismatch");
+    changed = decided.clone();
+    changed.deadline_monotonic_ns += 1;
+    assert_eq!(send(&changed).expect_err("extended").to_string(), "submission refused: decision_order_expired_or_extended");
+    changed = decided.clone();
+    if let view::Act::Enter { quantity, .. } = &mut changed.act {
+        *quantity = decimal("4");
+    }
+    assert_eq!(send(&changed).expect_err("other quantity").to_string(), "submission refused: decision_order_changed");
+    assert!(at_venue.try_recv().is_err());
+    decided.deadline_monotonic_ns -= 1;
+    assert_eq!(send(&decided).expect("decided"), "http 200");
     at_venue.recv_timeout(Duration::from_secs(5)).expect("at venue");
+    assert!(send(&decided).is_err());
+    assert!(at_venue.try_recv().is_err());
 
     fs::write(&stop_file, b"stop").expect("stop file");
     let _ = runner.join().expect("runner join").expect("clean exit");
@@ -2326,9 +2441,9 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         receive_ns: Some(receive_ns),
     }, intake::Route::OrderRoundTrip { client_order_id: cancelled, .. }, decided_trips @ ..] = trips.as_slice()
     else {
-        panic!("four orders reached the venue, found {} round trips", trips.len());
+        panic!("three orders reached the venue, found {} round trips", trips.len());
     };
-    assert_eq!(decided_trips.len(), 2);
+    assert_eq!(decided_trips.len(), 1);
     assert_eq!((origin.as_str(), client_order_id.as_str()), ("kalshi", "typed"));
     assert_eq!(Some(*intent_seq), entered_at);
     assert!(write_start_ns <= write_end_ns && write_end_ns <= receive_ns);
@@ -2351,19 +2466,21 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
             ("decided".to_owned(), Verdict::Supported),
         ]
     );
-    let [(id, Verdict::Contradicted(why))] = &findings[3..] else {
-        panic!("the order citing another chain is contradicted: {:?}", &findings[3..]);
-    };
-    assert_eq!(id, "decided-elsewhere");
-    let hex = |bytes: &[u8; 32]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    assert_eq!(
-        *why,
-        format!(
-            "the decision cites chain {} at cut {decided_at}; the tape's chain there is {}",
-            hex(&elsewhere),
-            hex(&chain)
-        )
-    );
+    assert_eq!(findings.len(), 3);
+    let forged = rewritten(&dir, "grant-tamper", |r| {
+        if let Record::OrderIntent { client_order_id, payload, .. } = r {
+            if client_order_id == "decided" {
+                let mut meta: serde_json::Value = serde_json::from_slice(payload).expect("meta");
+                meta["decision"]["chain"] = json!(elsewhere);
+                *payload = serde_json::to_vec(&meta).expect("meta");
+            }
+        }
+    });
+    assert_eq!(audited(&forged)[2].verdict, Verdict::Contradicted(format!(
+        "the decision cites chain {} at cut {decided_at}; the tape's chain there is {}",
+        tape::blob::digest_hex(&elsewhere), tape::blob::digest_hex(&chain)
+    )));
+    fs::remove_dir_all(forged).expect("tampered tape");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2392,7 +2509,7 @@ fn an_order_on_a_listing_its_venue_halted_is_refused_and_nothing_is_sent() {
     });
     listener.set_nonblocking(true).expect("nb");
     let stop_file = dir.join("stop");
-    let runner = thread::spawn(move || run(cfg, StopSignal::new()));
+    let runner = thread::spawn(move || run(cfg, StopSignal::new(), Some("KXKA")));
     let runner = await_boundary(&dir.join(SOCKET_NAME), runner);
     let request = view::OrderRequest {
         client_order_id: "on-halted".to_owned(),
@@ -2458,13 +2575,28 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
             })
             .expect("seed 120-contract ask");
     });
-    let mut fold = intake::Fold::with_blob_store(tape::blob::BlobStore::for_tape_dir(&dir));
+    let path = crate::applier::cells_path(&dir, None);
+    let cells = Arc::new(tape::shm::cells::Cells::create(&path, 1).expect("cells"));
+    let (guards, _breaches) = intake::guards::GuardBook::new();
+    let mut socket = drill_socket(&cells, &guards);
+    let mut publisher = intake::bus::Publisher::new(intake::Fold::exact_with_blob_store(
+        tape::blob::BlobStore::for_tape_dir(&dir),
+    ));
     let mut reader = TapeReader::open(&dir).expect("read seed");
     while let Some(env) = reader.read_next().expect("next") {
-        let out = fold.take(&env);
-        assert!(out.decode_error.is_none(), "{:?}", out.decode_error);
+        if let Record::Frame { stream_id: 11, payload, .. } = &env.record {
+            socket.frame(payload, env.seq.0, env.stamp);
+        }
+        if let Some(step) = publisher.take(&env).expect("publish") {
+            assert!(step.step.decode_error.is_none(), "{:?}", step.step.decode_error);
+        }
     }
-    let folded = fold.folded();
+    let mut reader = tape::shm::cells::CellsReader::open(&path).expect("open cells");
+    let slot = reader.slot("kalshi", b"kalshi market", b"KXKA").expect("KXKA");
+    let mut depth = tape::shm::cells::CellRead::default();
+    assert!(reader.read(slot, &mut depth));
+    let cell = Some((slot, &depth));
+    let folded = publisher.folded();
     let cut = folded.view.cut_u64();
     let now = tape::clock::now();
     let local = super::Local {
@@ -2514,11 +2646,25 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
                 monotonic_ns: local.monotonic_ns,
                 host: admitted.host.clone(),
                 broker_client: None,
-                cell_witness: None,
+                cell_witness: admitted.cell_witness,
             },
         });
         if let Some(ref liq) = admitted.liquidity {
             meta["liquidity"] = liq.encoded().expect("encode liquidity");
+        }
+        // The signed decision cites an exact step. Its later market receipt
+        // must still be legal evidence when the following intent replays.
+        let encoded = meta.to_string().into_bytes();
+        let restored = codec::liquidity::reservation_from_intent(&encoded, &folded.view, depth.receipt + 1)
+            .expect("replay the same reservation after a market-only tail")
+            .expect("reservation");
+        if !restored.uses.is_empty() {
+            assert_eq!(restored.cut, (depth.receipt + 1).max(cut));
+            let mut forged = meta.clone();
+            forged["liquidity"]["cut"] = json!(depth.receipt);
+            assert!(codec::liquidity::reservation_from_intent(
+                &forged.to_string().into_bytes(), &folded.view, depth.receipt + 1,
+            ).is_err());
         }
         let env = writer
             .append_durable(Record::OrderIntent {
@@ -2529,7 +2675,7 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
                 worst_debit: admitted.worst_debit.clone(),
                 worst_loss: admitted.worst_loss.clone(),
                 deadline_monotonic_ns: admitted.deadline_monotonic_ns,
-                payload: meta.to_string().into_bytes(),
+                payload: encoded,
             })
             .expect("append intent");
         overlay.push(super::PendingIntent {
@@ -2548,12 +2694,12 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
 
     // 1. Order 1 crosses 100 of 120 displayed ask depth at 0.50 ($52.00 worst debit).
     let req1 = make_req("ord-1", "100.00", "0.5000", "52.00");
-    let adm1 = super::admit_with_overlay(folded, &overlay, &req1, &local).expect("ord-1 admitted");
+    let adm1 = super::admit_with_overlay_and_cell(folded, &overlay, &req1, &local, cell).expect("ord-1 admitted");
     assert_eq!(adm1.cut, cut);
     commit_admitted(&writer, &mut overlay, &req1, adm1);
 
     // Duplicate ID against pending overlay is refused without waiting on the fold.
-    let Err(dup) = super::admit_with_overlay(folded, &overlay, &req1, &local) else {
+    let Err(dup) = super::admit_with_overlay_and_cell(folded, &overlay, &req1, &local, cell) else {
         panic!("duplicate must be refused");
     };
     assert_eq!(dup.reason, "duplicate_client_order_id");
@@ -2561,20 +2707,20 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
     // 2. Trying to cross 30 contracts at 0.50 (only 20 remain) fails liquidity even though $16
     //    fits inside the $48 remaining cash.
     let req_depth = make_req("ord-depth", "30.00", "0.5000", "16.00");
-    let Err(depth_err) = super::admit_with_overlay(folded, &overlay, &req_depth, &local) else {
+    let Err(depth_err) = super::admit_with_overlay_and_cell(folded, &overlay, &req_depth, &local, cell) else {
         panic!("depth exceeded");
     };
     assert_eq!(depth_err.reason, "liquidity_capacity_exceeded");
 
     // 3. Order 2 crosses the remaining 20 contracts at 0.50 ($11.00 debit; total $63 <= $100).
     let req2 = make_req("ord-2", "20.00", "0.5000", "11.00");
-    let adm2 = super::admit_with_overlay(folded, &overlay, &req2, &local).expect("ord-2 admitted");
+    let adm2 = super::admit_with_overlay_and_cell(folded, &overlay, &req2, &local, cell).expect("ord-2 admitted");
     assert_eq!(adm2.cut, cut);
     commit_admitted(&writer, &mut overlay, &req2, adm2);
 
     // 4. Passive bid at 0.48 ($40.00 debit; total $103 > $100) fails pool buying power.
     let req_over = make_req("ord-over", "80.00", "0.4800", "40.00");
-    let Err(cash_err) = super::admit_with_overlay(folded, &overlay, &req_over, &local) else {
+    let Err(cash_err) = super::admit_with_overlay_and_cell(folded, &overlay, &req_over, &local, cell) else {
         panic!("cash exceeded");
     };
     assert_eq!(cash_err.reason, "insufficient_buying_power");
@@ -2583,11 +2729,11 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
     //    until Order 3 receives VenueRejected.
     let req_rej = make_req("ord-rej", "60.00", "0.4800", "30.00");
     let adm_rej =
-        super::admit_with_overlay(folded, &overlay, &req_rej, &local).expect("ord-rej admitted");
+        super::admit_with_overlay_and_cell(folded, &overlay, &req_rej, &local, cell).expect("ord-rej admitted");
     commit_admitted(&writer, &mut overlay, &req_rej, adm_rej);
 
     let req4 = make_req("ord-after-rej", "20.00", "0.4800", "10.00");
-    let Err(blocked) = super::admit_with_overlay(folded, &overlay, &req4, &local) else {
+    let Err(blocked) = super::admit_with_overlay_and_cell(folded, &overlay, &req4, &local, cell) else {
         panic!("blocked while ord-rej is pending");
     };
     assert_eq!(blocked.reason, "insufficient_buying_power");
@@ -2610,13 +2756,13 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
     );
 
     // Rejected ID still cannot be reused, while its cash headroom is freed for ord-after-rej.
-    let Err(dup_rej) = super::admit_with_overlay(folded, &overlay, &req_rej, &local) else {
+    let Err(dup_rej) = super::admit_with_overlay_and_cell(folded, &overlay, &req_rej, &local, cell) else {
         panic!("rejected id cannot be reused");
     };
     assert_eq!(dup_rej.reason, "duplicate_client_order_id");
 
     let adm4 =
-        super::admit_with_overlay(folded, &overlay, &req4, &local).expect("ord-after-rej admitted");
+        super::admit_with_overlay_and_cell(folded, &overlay, &req4, &local, cell).expect("ord-after-rej admitted");
     commit_admitted(&writer, &mut overlay, &req4, adm4);
     writer.close("overlay-drill").expect("close");
 
@@ -2693,7 +2839,7 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
 #[cfg(test)]
 mod guard_cancel_drills {
     use super::*;
-    use crate::orders::{extract_reply_order_id, guard_channel, serve_order_boundary, GuardBreach};
+    use crate::orders::{extract_reply_order_id, guard_channel, serve_order_boundary_with_planes, GuardBreach, PlaneBoundaryConfig};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{mpsc, Barrier};
     use tape::retention::StorageClass;
@@ -2820,6 +2966,11 @@ mod guard_cancel_drills {
             })
             .expect("word");
         let _ = ledger.now(|folded| folded.view.cut_u64()).expect("synced");
+        // The drill's books as its sockets state them: the fold holds no market (intake::split), so
+        // the boundary reads a taking order's depth, and the guards their books, from these cells.
+        let mut market = drill_socket(ledger.cells().expect("ledger cells"), ledger.guards());
+        push_book(&mut market, &writer, drill_book(11, "KXKA"));
+        let cells_path = crate::applier::cells_path(&dir, None);
 
         // Loopback TLS server tracking accepted connections, cancel wire arrivals, and a hold gate
         // for testing the in-flight `cancel_on_ack` race on `ord-race`.
@@ -2916,7 +3067,7 @@ mod guard_cancel_drills {
         let boundary_gov = Arc::clone(&governor);
         let boundary_stop = stop.clone();
         let boundary = thread::spawn(move || {
-            serve_order_boundary(
+            serve_order_boundary_with_planes(
                 submissions,
                 boundary_writer,
                 boundary_ledger,
@@ -2928,6 +3079,7 @@ mod guard_cancel_drills {
                 boundary_stop,
                 run_id,
                 Some(guard_ch),
+                PlaneBoundaryConfig { cells_path: Some(cells_path), ..PlaneBoundaryConfig::default() },
                 codec::declared().expect("fixture bindings"),
             );
         });
@@ -3220,6 +3372,11 @@ mod guard_cancel_drills {
             })
             .expect("word");
         let _ = ledger.now(|folded| folded.view.cut_u64()).expect("synced");
+        // The drill's books as its sockets state them: the fold holds no market (intake::split), so
+        // the boundary reads a taking order's depth, and the guards their books, from these cells.
+        let mut market = drill_socket(ledger.cells().expect("ledger cells"), ledger.guards());
+        push_book(&mut market, &writer, drill_book(11, "KXKA"));
+        let cells_path = crate::applier::cells_path(&dir, None);
 
         let accepts = Arc::new(AtomicUsize::new(0));
         let server_stop = Arc::new(AtomicBool::new(false));
@@ -3293,7 +3450,7 @@ mod guard_cancel_drills {
         let boundary_gov = Arc::clone(&governor);
         let boundary_stop = stop.clone();
         let boundary = thread::spawn(move || {
-            serve_order_boundary(
+            serve_order_boundary_with_planes(
                 submissions,
                 boundary_writer,
                 boundary_ledger,
@@ -3305,6 +3462,7 @@ mod guard_cancel_drills {
                 boundary_stop,
                 run_id,
                 None,
+                PlaneBoundaryConfig { cells_path: Some(cells_path), ..PlaneBoundaryConfig::default() },
                 codec::declared().expect("fixture bindings"),
             );
         });
@@ -3355,27 +3513,27 @@ mod guard_cancel_drills {
             "http 201"
         );
 
-        // Push a live Kalshi orderbook_snapshot dropping best YES bid from 0.48 to 0.40 (< 0.46).
-        // MarketLane must detect the breach and wake `serve_order_boundary` to fire DELETE automatically!
+        // The socket that stated KXKA's book (stream 11, the seed's) states a snapshot dropping the
+        // best YES bid from 0.49 to 0.40 (< 0.46). Its writer checks the book's guards on its own
+        // thread as it writes the cell, and the breach wakes the boundary to fire the DELETE.
         let pushed = Instant::now();
-        writer
-            .append_with_class(
-                Record::Frame {
-                    stream_id: 1,
-                    origin: "kalshi".to_owned(),
-                    channel: "ws/v2".to_owned(),
-                    account: String::new(),
-                    direction: tape::record::Direction::In,
-                    kind: 1,
-                    payload: br#"{"type":"orderbook_snapshot","sid":1,"seq":2,"msg":{"market_ticker":"KXKA","yes_dollars_fp":[["0.4000","20.00"]],"no_dollars_fp":[["0.5000","20.00"]]}}"#.to_vec(),
-                },
-                StorageClass::Rolling,
-            )
-            .expect("push breaching snapshot");
+        push_book(
+            &mut market,
+            &writer,
+            Record::Frame {
+                stream_id: 11,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: String::new(),
+                direction: tape::record::Direction::In,
+                kind: 1,
+                payload: br#"{"type":"orderbook_snapshot","sid":1,"seq":2,"msg":{"market_ticker":"KXKA","yes_dollars_fp":[["0.4000","20.00"]],"no_dollars_fp":[["0.5000","20.00"]]}}"#.to_vec(),
+            },
+        );
 
         let (method, target, arrived) = cancel_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("MarketLane breach triggered automatic guard cancel");
+            .expect("the socket writer's guard breach fired the cancel");
         println!(
             "live MarketLane book-snapshot-to-wire guard cancel: {} us",
             arrived.duration_since(pushed).as_micros()
@@ -3753,7 +3911,7 @@ mod plane1_custody_drills {
             .slot("kalshi", kxka.id().registry(), kxka.id().code())
             .expect("kxka slot");
         assert!(cells_writer.claim(kxka_slot, 1), "the drill's writer holds the book");
-        cells_writer.write(
+        let cell_sequence = cells_writer.write(
             kxka_slot,
             &CellBook {
                 book_sequence: 1,
@@ -3793,15 +3951,20 @@ mod plane1_custody_drills {
         let kxka_srv = kxka.clone();
         let tampered_srv = tampered_market.clone();
         let catalog_srv = LoopbackCatalog::bind(catalog_path.clone(), move |req| match req {
-            CatalogRequest::Pin { origin, listing }
+            CatalogRequest::Pin { origin, listing, at_least }
                 if origin == "kalshi" && listing == kxka_srv =>
             {
-                CatalogReply::Pinned(Box::new(valid_pin_srv.clone()))
+                let mut pin = valid_pin_srv.clone();
+                assert!(at_least > pin.catalog_cut, "the catalog must cover the watch");
+                pin.catalog_cut = at_least;
+                CatalogReply::Pinned(Box::new(pin))
             }
-            CatalogRequest::Pin { origin, listing }
+            CatalogRequest::Pin { origin, listing, at_least }
                 if origin == "kalshi" && listing == tampered_srv =>
             {
-                CatalogReply::Pinned(Box::new(tampered_pin_srv.clone()))
+                let mut pin = tampered_pin_srv.clone();
+                pin.catalog_cut = at_least;
+                CatalogReply::Pinned(Box::new(pin))
             }
             CatalogRequest::Pin { .. } => CatalogReply::Unknown {
                 why: "not_in_catalog".to_owned(),
@@ -3901,6 +4064,8 @@ mod plane1_custody_drills {
         let (guard_tx, guard_ch) = guard_channel().expect("guard channel");
         let submissions = Submissions::bind(&dir).expect("bind submissions");
         let submitter = Submitter::new(&dir);
+        let mut publication = crate::decisions::grants::Publication::new(None);
+        let grants = publication.grants.clone();
         let boundary = {
             let writer = Arc::clone(&writer);
             let ledger = ledger.clone();
@@ -3910,6 +4075,7 @@ mod plane1_custody_drills {
             let governor = Arc::clone(&governor);
             let stop = stop.clone();
             let planes = PlaneBoundaryConfig {
+                grants,
                 catalog_socket: Some(catalog_path.clone()),
                 cells_path: Some(cells_path.clone()),
             };
@@ -3934,8 +4100,21 @@ mod plane1_custody_drills {
 
         let deadline = || clock::now().monotonic_ns + 15_000_000_000;
 
-        // A. Taking order on UNPINNED KXKA -> pins via Plane 3 catalog socket -> overlays & admits
-        //    on as_custody + Plane 2 SHM cell -> writes durable PinListing + OrderIntent with CellWitness!
+        // Exercise an IOC on the actual published book. The custody chain
+        // omits catalog and market evidence. The decision cites the full one.
+        // Price from the ledger prefix before the triggering publication.
+        let cut = snap_env.seq.0;
+        let menu = [17; 32];
+        let chain = crate::decisions::grants::TapeChain::default()
+            .at(&dir, None, &writer.blob_store(), cut)
+            .expect("decision cut");
+        let source = view::GuardSource::Book { origin: "kalshi".into(), listing: kxka.clone() };
+        let read = view::MarketRead {
+            source: source.clone(), run: run_id, slot: kxka_slot, cell_sequence, cut: snap_env.seq.0 + 1,
+            stamp: view::Stamp { wall_ns: snap_env.stamp.wall_ns, monotonic_ns: snap_env.stamp.monotonic_ns },
+            epoch: Some(0), stream_id: Some(7), stream_label: None, valid_ns: None,
+            generation: cut, version: menu, max_age_ns: deadline() - snap_env.stamp.monotonic_ns,
+        };
         let take_req = OrderRequest {
             client_order_id: "p1-take-1".to_owned(),
             origin: "kalshi".to_owned(),
@@ -3945,15 +4124,59 @@ mod plane1_custody_drills {
                 intent: OrderIntent::BuyLong,
                 quantity: ratio(5, 1),
                 limit: ratio(50, 100),
-                immediate: false,
+                immediate: true,
                 post_only: false,
             },
-            deadline_monotonic_ns: deadline(),
-            decision: None,
-            guards: Vec::new(),
+            deadline_monotonic_ns: snap_env.stamp.monotonic_ns + read.max_age_ns,
+            decision: Some(view::DecisionRef { menu, chain, alternative: 0, cut }),
+            guards: vec![view::QuoteGuard { source, low: Some(ratio(47, 100)), high: Some(ratio(51, 100)) }],
         };
+        let mut canonical = take_req.clone();
+        canonical.deadline_monotonic_ns = 0;
+        let exercise = view::Exercise { request: take_req, reads: vec![read.clone(), read] };
+        let order = &exercise.request;
+        let grant = json!({
+            "cut": cut, "menu": tape::blob::digest_hex(&menu),
+            "chain": tape::blob::digest_hex(&chain), "acts": [{"column": 0}],
+            "orders": [order.client_order_id], "authorizations": [{
+                "cut": cut, "menu": menu, "chain": chain, "alternative": 0,
+                "client_order_id": order.client_order_id,
+                "pin": order.pin_target(),
+                "request_sha256": tape::blob::sha256_bytes(&encode_order_req(&canonical)),
+                "market_sha256": view::MarketRead::commitment(&exercise.reads),
+                "expires_monotonic_ns": order.deadline_monotonic_ns,
+            }],
+        });
+        publication.record(&writer, Record::EconomicDecision {
+            cut: tape::record::Seq(cut), schema: tape::record::ECONOMIC_INLINE_SCHEMA,
+            payload: serde_json::to_vec(&grant).expect("grant bytes"),
+        }, &[snap_env.seq]).expect("publish decision");
+        let ready_by = Instant::now() + Duration::from_secs(5);
+        let key = view::scoped_key(kxka.id());
+        loop {
+            let target = key.clone();
+            if ledger.view_as_folded(move |v| v.held_pin(&target).is_some()).expect("custody") {
+                break;
+            }
+            assert!(Instant::now() < ready_by, "grant did not prepare its listing before the trigger");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut forged = exercise.clone();
+        forged.reads[0].generation += 1;
+        let mut bytes = Vec::new();
+        forged.encode(&mut bytes);
+        assert_eq!(submitter.send(&bytes).expect_err("changed generation").to_string(),
+            "submission refused: market_decision_mismatch");
+        let mut forged = exercise.clone();
+        forged.reads[0].max_age_ns += 1;
+        bytes.clear();
+        forged.encode(&mut bytes);
+        assert_eq!(submitter.send(&bytes).expect_err("extended authorization").to_string(),
+            "submission refused: decision_market_changed");
+        bytes.clear();
+        exercise.encode(&mut bytes);
         let take_ack = submitter
-            .send(&encode_order_req(&take_req))
+            .send(&bytes)
             .expect("taking order on unpinned KXKA must pin via catalog and admit via SHM cell");
         assert!(!take_ack.is_empty(), "take ack: {take_ack:?}");
 
@@ -4279,10 +4502,13 @@ mod plane1_custody_drills {
         let catalog_path = dir.join("catalog");
         let kxadopt_srv = kxadopt.clone();
         let catalog_srv = LoopbackCatalog::bind(catalog_path.clone(), move |req| match req {
-            CatalogRequest::Pin { origin, listing }
+            CatalogRequest::Pin { origin, listing, at_least }
                 if origin == "kalshi" && listing == kxadopt_srv =>
             {
-                CatalogReply::Pinned(Box::new(adopt_pin.clone()))
+                let mut pin = adopt_pin.clone();
+                assert!(at_least > pin.catalog_cut, "the catalog must cover the watch");
+                pin.catalog_cut = at_least;
+                CatalogReply::Pinned(Box::new(pin))
             }
             CatalogRequest::Pin { .. }
             | CatalogRequest::Search { .. }
@@ -4304,6 +4530,7 @@ mod plane1_custody_drills {
             let governor = Arc::clone(&governor);
             let stop = stop.clone();
             let planes = PlaneBoundaryConfig {
+                grants: Default::default(),
                 catalog_socket: Some(catalog_path),
                 cells_path: None,
             };
@@ -4376,15 +4603,11 @@ mod plane1_custody_drills {
             let writer =
                 Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
             let stop = StopSignal::new();
-            let (_fold_handle, ledger) = crate::applier::spawn_custody(
-                Arc::clone(&writer),
-                writer.tap(usize::MAX).expect("tap"),
-                Some(&ops_cfg),
-                None,
-                Arc::new(crate::latency::LatencyRegistry::new()),
-                stop.clone(),
-            )
-            .expect("spawn custody with ops");
+            let running = crate::applier::spawn_run(
+                &writer, None, Some(&ops_cfg), run_id,
+                &Arc::new(crate::latency::LatencyRegistry::new()), &stop, true,
+            ).expect("start both planes");
+            let (_fold_handle, ledger) = running.custody.expect("dedicated custody");
 
             writer
                 .append_durable(Record::Began {
@@ -4422,6 +4645,15 @@ mod plane1_custody_drills {
                     withdrawn_bound: None,
                 })
                 .expect("word");
+            writer.append_durable(Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: "rest/balance".to_owned(),
+                account: "drill".to_owned(),
+                direction: Direction::In,
+                kind: 200,
+                payload: evidence::read("20261205T073848Z/kalshi/portfolio_balance.json"),
+            }).expect("recorded account balance");
             for i in 0..2_500u32 {
                 let payload = json!({
                     "markets": [{
@@ -4522,23 +4754,40 @@ mod plane1_custody_drills {
             .expect("launch custody child");
         assert_eq!(child.signal(), Some(Signal::KILL.as_raw()));
 
-        // Include tape reopening, checkpoint recovery and tail catch-up in the first answer.
+        let fixture = scratch("kill9-endpoint");
+        let (cfg, _listener, _server) = seed(&fixture);
+        let bundle = codec::provenance::load_scoped_bundle(&loopback_sources(), |origin| origin == "kalshi")
+            .expect("loopback bundle");
+        let governor = Arc::new(crate::governor::RateGovernor::new());
+        let _ = governor.configure_from_term_events(&bundle.declarations);
+        // Include tape reopening, checkpoint recovery, tail catch-up and a socket round trip.
         let t_recover = Instant::now();
         let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("reopen"));
         let stop = StopSignal::new();
-        let (fold_handle, ledger) = crate::applier::spawn_custody(
-            Arc::clone(&writer),
-            writer.tap(usize::MAX).expect("tap"),
-            Some(&ops_cfg),
-            None,
-            Arc::new(crate::latency::LatencyRegistry::new()),
-            stop.clone(),
-        )
-        .expect("restart custody from checkpoint");
-        assert!(
-            ledger.restart().is_some(),
-            "custody fold must restart from ops/<build>/custody/ checkpoint"
-        );
+        let running = crate::applier::spawn_run(
+            &writer, None, Some(&ops_cfg), run_id,
+            &Arc::new(crate::latency::LatencyRegistry::new()), &stop, true,
+        ).expect("restart both planes");
+        let (fold_handle, ledger) = running.custody.expect("dedicated custody");
+        assert!(Arc::ptr_eq(ledger.guards(), running.exact.1.guards()));
+        let submissions = Submissions::bind(&dir).expect("bind order gate");
+        let boundary = {
+            let orders = ledger.clone();
+            let writer = Arc::clone(&writer);
+            let stop = stop.clone();
+            let planes = PlaneBoundaryConfig {
+                cells_path: Some(crate::applier::cells_path(&dir, None)),
+                ..Default::default()
+            };
+            thread::spawn(move || serve_order_boundary_with_planes(
+                submissions, writer, orders, cfg.credentials, cfg.trust, cfg.host_overrides,
+                None, governor, stop, run_id, None, planes, codec::declared().expect("bindings"),
+            ))
+        };
+        let reply = Submitter::new(&dir).record(b"{}");
+        assert!(matches!(reply, Err(tape::submission::Unrecorded::Refused(ref why))
+            if why == "missing_client_order_id"), "gate reply: {reply:?}");
+        assert!(ledger.restart().is_some(), "custody restored its own checkpoint");
         let (cut, listings, reserves) = ledger
             .now(|f| (f.view.cut_u64(), f.view.listings().len(), f.view.open_reserves().clone()))
             .expect("custody gate answered after restart");
@@ -4555,9 +4804,32 @@ mod plane1_custody_drills {
             "custody restart recovery took {recover_ms} ms (limit < 10,000 ms)"
         );
 
+        let recovered = ledger.now(|state| {
+            assert!(!state.view.accounts().is_empty(), "recorded balance missing from custody");
+            let mut bytes = Vec::new();
+            state.view.encode(&mut bytes);
+            state.market.encode(&mut bytes);
+            bytes
+        }).expect("custody bytes");
+        let mut reader = TapeReader::open(&dir).expect("cold tape");
+        let mut cold = intake::bus::Publisher::new(
+            intake::Fold::custody_with_blob_store(reader.blob_store()).for_plane(codec::Plane::Custody),
+        );
+        while let Some(receipt) = reader.read_next().expect("cold receipt") {
+            cold.take(&receipt).expect("cold custody fold");
+        }
+        let mut expected = Vec::new();
+        cold.folded().view.encode(&mut expected);
+        cold.folded().market.encode(&mut expected);
+        assert!(recovered == expected, "custody differs from straight replay");
+        eprintln!("recovered custody equals straight replay in all {} bytes", expected.len());
+
         stop.trigger("kill9_drill_done");
         let _ = writer.close("kill9_drill_done");
+        boundary.join().expect("boundary");
         fold_handle.join().expect("phase2 join");
+        running.exact.0.join().expect("exact fold");
+        fs::remove_dir_all(fixture).expect("clean endpoint");
         let _ = fs::remove_dir_all(&dir);
     }
 }

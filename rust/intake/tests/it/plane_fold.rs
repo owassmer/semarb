@@ -66,3 +66,163 @@ fn each_plane_reads_its_own_frames_and_only_advances_past_the_others() {
         assert!(listings(&custody).is_subset(&whole), "{corpus}: custody declares no listing the whole fold does not");
     }
 }
+
+/// A PMUS open is carried by a market-only book. Capture retains the venue's lifecycle
+/// independently so both the catalog and the exact ledger see it after a restart.
+#[test]
+fn a_market_only_open_reaches_the_catalog_through_its_retained_lifecycle() {
+    use intake::{bus::Publisher, lifecycle};
+    use tape::record::{Direction, Record, Seq};
+    use view::Event;
+
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/fixtures/polymarket-us/book_open_no_settlement.json"
+    )).expect("recorded PMUS book");
+    let payload = serde_json::to_vec(&fixture["payload"]).expect("market frame");
+    let origin = "polymarket-us";
+    let channel = "ws/markets";
+    let stream = 303;
+    let events = codec::declared_frame(origin, channel, "", stream, &payload).expect("decode market");
+    let event = events.iter().find(|event| matches!(event, Event::LifecycleSignal { .. }))
+        .expect("the recorded frame states its lifecycle");
+    let envelope = |seq, record| Envelope {
+        seq: Seq(seq),
+        stamp: tape::clock::Stamp { wall_ns: seq, monotonic_ns: seq },
+        record,
+    };
+    let book = envelope(0, Record::Frame {
+        stream_id: stream,
+        origin: origin.into(),
+        channel: channel.into(),
+        account: String::new(),
+        direction: Direction::In,
+        kind: 1,
+        payload,
+    });
+    let stated = envelope(1, lifecycle::encode_record(stream, book.seq.0, event));
+    let declared = || Fold::declared().expect("declared readers");
+    let mut market = Publisher::new(declared().for_plane(Plane::Market));
+    let book_step = market.take(&book).expect("book").expect("market step");
+    assert!(market.take(&stated).expect("ledger record").is_none());
+
+    // A stop resets the ledger at its own sequence even when every preceding
+    // receipt was market-only. Compare with a ledger that advanced at the book.
+    let mut sparse = Publisher::new(declared().exact());
+    assert!(sparse.take(&book).unwrap().is_none());
+    let stop = envelope(1, Record::Stopped { reason: "sigterm".into() });
+    let stopped = sparse.take(&stop).unwrap().unwrap();
+    let transition = &stopped.step.transition;
+    assert!(transition.ops.contains(&view::Op::RetireSessionBooks));
+    assert!(!view::Op::RetireStreamBooks { origin: origin.into(), stream_id: stream }.is_market());
+    let mut replay = view::Folded::default();
+    replay.view.advance(book.seq.0, book_step.step.transition.stamp);
+    replay.apply_transition(transition);
+    let mut expected = Vec::new();
+    let mut actual = Vec::new();
+    view::encoding::Encoded::encode(&replay.view, &mut expected);
+    view::encoding::Encoded::encode(sparse.view(), &mut actual);
+    assert_eq!(actual, expected);
+
+    // A forecast immediately after the skipped frame borrows the market inside
+    // its transition. No lane step can ever arrive for that frame.
+    let mut live = Publisher::new(declared().exact());
+    let lane = live.hand_market_to_lane();
+    assert!(live.take(&book).expect("pass the open book").is_none());
+    let forecast = envelope(1, Record::Forecast {
+        cut: Seq(1),
+        model_training_cut: Seq(0),
+        listing_registry: "polymarket-us market".into(),
+        listing_code: fixture["payload"]["marketData"]["marketSlug"].as_str().unwrap().into(),
+        probabilities: vec!["0.5".into(), "0.5".into()],
+        weights_sha256: [0; 32],
+        manifest_blob: None,
+    });
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let step = live.take(&forecast).expect("fold forecast");
+            done.send(step.is_some()).unwrap();
+        });
+        let result = finished.recv_timeout(std::time::Duration::from_secs(2));
+        lane.end();
+        assert_eq!(result, Ok(true), "a forecast can borrow the market across a skipped tail");
+    });
+
+    for fold in [declared().exact(), declared().for_plane(Plane::Catalog)] {
+        let mut straight = Publisher::new(fold);
+        let initial_chain = straight.chain();
+        assert!(straight.take(&book).expect("market only").is_none());
+        assert_eq!(straight.taken(), 1);
+        assert_eq!(straight.chain(), initial_chain);
+        let snapshot = straight.snapshot().expect("after the skipped frame");
+        let mut resumed = Publisher::resume(&snapshot, None).expect("resume sparse session");
+        assert_eq!(resumed.fold().market().is_apart(), straight.fold().market().is_apart());
+        assert!(!resumed.fold().reads(&book));
+        for publisher in [&mut straight, &mut resumed] {
+            let step = publisher.take(&stated).expect("fold lifecycle").expect("retained step");
+            assert!(step.step.decode_error.is_none(), "{:?}", step.step.decode_error);
+            assert!(step.step.transition.events().any(|applied| applied == event));
+            assert!(!step.step.transition.ops.iter().any(view::Op::is_market));
+            let invalid = envelope(2, lifecycle::encode_record(stream, 2, event));
+            let refused = publisher.take(&invalid).expect("fold refusal").expect("refusal step");
+            assert!(refused.step.decode_error.is_some());
+            assert!(!refused.step.transition.events().any(|applied| applied == event));
+        }
+        assert_eq!(straight.chain(), resumed.chain());
+        assert!(straight.snapshot().unwrap() == resumed.snapshot().unwrap());
+    }
+}
+
+/// Each interval contains one retained lifecycle followed by a burst of recorded books.
+/// The clock for scheduling passes the books, while the restart stays on the retained step.
+#[test]
+fn a_sparse_checkpoint_is_due_by_receipts_and_restarts_at_its_step() {
+    use intake::{bus::Publisher, lifecycle, ops};
+    use std::num::NonZeroU64;
+    use tape::record::{Direction, Record, Seq};
+    let data: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/fixtures/polymarket-us/book_open_no_settlement.json"
+    )).unwrap();
+    let payload = serde_json::to_vec(&data["payload"]).unwrap();
+    let event = codec::declared_frame("polymarket-us", "ws/markets", "", 303, &payload).unwrap()
+        .into_iter().find(|event| matches!(event, view::Event::LifecycleSignal { .. })).unwrap();
+    for keep in [ops::Keep::Every, ops::Keep::Newest] {
+        let dir = std::env::temp_dir().join(format!("sparse-carried-{}-{}", std::process::id(), tape::clock::now().monotonic_ns));
+        let mut store = ops::Store::open_dir(&dir, 0).unwrap();
+        store.keep(keep);
+        let mut publisher = Publisher::new(Fold::declared().unwrap().for_plane(Plane::Catalog));
+        let every = NonZeroU64::new(10).unwrap();
+        let advance = || ops::advance(&dir, None, every, keep, &mut |_| {}).unwrap();
+        for seq in 0..20 {
+            let record = if seq == 2 || seq == 11 {
+                lifecycle::encode_record(303, seq - 1, &event)
+            } else {
+                Record::Frame {
+                    stream_id: 303, origin: "polymarket-us".into(), channel: "ws/markets".into(),
+                    account: String::new(), direction: Direction::In, kind: 1, payload: payload.clone(),
+                }
+            };
+            let env = Envelope { seq: Seq(seq), stamp: tape::clock::Stamp { wall_ns: seq, monotonic_ns: seq }, record };
+            if let Some(step) = publisher.take(&env).unwrap() {
+                let count = ops::Counted::of(publisher.fold().count(), &step.step.receipt);
+                store.append(&step, count).unwrap();
+            }
+            if publisher.taken().is_multiple_of(every.get()) {
+                let mut carried = Vec::new();
+                publisher.fold().carried(&mut carried).unwrap();
+                let cut = store.next() - 1;
+                assert!(store.carry_through(&publisher.chain(), &carried, cut).is_err());
+                store.carry_through(&publisher.chain(), &carried, publisher.taken()).unwrap();
+                let built = advance();
+                assert_eq!(built.len(), 1);
+                assert_eq!(built[0].cut, if seq == 9 { 2 } else { 11 });
+                assert!(advance().is_empty());
+                let restored = ops::restore_dir(&dir, None, u64::MAX, |_| Ok(false)).unwrap().unwrap();
+                assert_eq!(restored.publisher.taken(), cut + 1);
+                assert_eq!(restored.publisher.chain(), publisher.chain());
+            }
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

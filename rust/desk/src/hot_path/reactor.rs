@@ -41,6 +41,7 @@ pub struct Region {
 /// Only an instruction for admission, never evidence of a reservation, fill or release.
 /// The borrowed read set is in predicate order. Revalidate at custody immediately pre-write.
 pub struct Trigger<'a> {
+    pub region: usize,
     pub certificate: [u8; 32],
     pub orders: &'a [(OrderRequest, Authorization)],
     pub reads: &'a [Change],
@@ -48,6 +49,7 @@ pub struct Trigger<'a> {
 }
 
 struct Plan {
+    index: usize,
     region: Region,
     expiry: u64,
     reads: Vec<Change>,
@@ -87,12 +89,9 @@ impl Plan {
                 deadline = deadline.min(by);
             }
         }
-        if now >= deadline
-            || !self
-                .reads
-                .iter()
-                .any(|r| r.cut >= self.region.orders[0].1.decision.cut)
-        {
+        // The valuation cut includes unrelated receipts. A still-current set
+        // of older, individually bound prices needs no invented extra tick.
+        if now >= deadline {
             return;
         }
         self.state = State::Offered;
@@ -100,6 +99,7 @@ impl Plan {
             request.deadline_monotonic_ns = deadline;
         }
         emit(Trigger {
+            region: self.index,
             certificate: self.region.certificate,
             orders: &self.region.orders,
             reads: &self.reads,
@@ -109,6 +109,7 @@ impl Plan {
 }
 
 pub struct Reactor {
+    enabled: bool,
     plans: Vec<Plan>,
     affected: BTreeMap<u64, Vec<(usize, usize)>>,
     dirty: Vec<usize>,
@@ -167,6 +168,7 @@ impl Reactor {
                 });
             }
             plans.push(Plan {
+                index: plans.len(),
                 region,
                 expiry,
                 reads,
@@ -176,6 +178,7 @@ impl Reactor {
             });
         }
         Ok(Self {
+            enabled: true,
             dirty: Vec::with_capacity(plans.len()),
             plans,
             affected,
@@ -185,6 +188,37 @@ impl Reactor {
 
     pub fn state(&self, index: usize) -> Option<State> {
         self.plans.get(index).map(|p| p.state)
+    }
+
+    /// A prepared policy tracks publications while custody records the grant.
+    /// Its first admissible state is the one at acknowledgement.
+    pub(super) fn prepare(&mut self) {
+        self.enabled = false;
+    }
+
+    pub(super) fn authorize(
+        &mut self,
+        now: u64,
+        mut emit: impl FnMut(Trigger<'_>),
+    ) -> Result<(), &'static str> {
+        if self.enabled || self.last_ns.is_some_and(|last| last > now) {
+            self.withdraw();
+            return Err("inconsistent authorization clock or repeated activation");
+        }
+        self.last_ns = Some(now);
+        self.enabled = true;
+        for plan in &mut self.plans {
+            plan.evaluate(now, &mut emit);
+        }
+        Ok(())
+    }
+
+    pub(super) fn withdraw(&mut self) {
+        for plan in &mut self.plans {
+            if plan.state == State::Armed {
+                plan.state = State::Withdrawn;
+            }
+        }
     }
 
     /// One atomic producer transition per call (including scheduled clock changes). Do not
@@ -198,11 +232,7 @@ impl Reactor {
         mut emit: impl FnMut(Trigger<'_>),
     ) -> Result<(), &'static str> {
         if self.last_ns.is_some_and(|last| last > now_ns) {
-            for p in &mut self.plans {
-                if p.state == State::Armed {
-                    p.state = State::Withdrawn;
-                }
-            }
+            self.withdraw();
             return Err("monotonic clock regression");
         }
         self.last_ns = Some(now_ns);
@@ -217,7 +247,9 @@ impl Reactor {
                 if plan.state != State::Armed {
                     continue;
                 }
-                if mixed || plan.last_cut.is_some_and(|cut| change.cut < cut) {
+                // Concurrent sockets publish in reservation order. A slow socket's
+                // receipt may precede another's, but never its own previous read.
+                if mixed {
                     plan.state = State::Withdrawn;
                     fault = Some("incoherent transition");
                     continue;
@@ -253,7 +285,9 @@ impl Reactor {
         for idx in self.dirty.drain(..) {
             let plan = &mut self.plans[idx];
             plan.dirty = false;
-            plan.evaluate(now_ns, &mut emit);
+            if self.enabled {
+                plan.evaluate(now_ns, &mut emit);
+            }
         }
         if let Some(reason) = fault {
             return Err(reason);

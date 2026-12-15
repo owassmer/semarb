@@ -71,6 +71,10 @@ pub enum CaptureRecord {
     OrderEntryReceipt,
     /// A durable Plane 1 Custody listing pin (`capture:custody/pin-listing`).
     CustodyPinListing,
+    /// A listing's lifecycle state a socket stated, where it differs from the last that socket
+    /// stated (`capture:catalog/restatement`): the venue's own decoded event, with the stream and
+    /// the receipt of the frame that stated it.
+    CatalogRestatement,
 }
 
 impl CaptureRecord {
@@ -86,6 +90,7 @@ impl CaptureRecord {
             "order_transport" => Self::OrderTransport,
             "order_entry_receipt" => Self::OrderEntryReceipt,
             "custody_pin_listing" => Self::CustodyPinListing,
+            "catalog_restatement" => Self::CatalogRestatement,
             _ => return None,
         })
     }
@@ -102,6 +107,7 @@ impl CaptureRecord {
             Self::OrderTransport => "order_transport",
             Self::OrderEntryReceipt => "order_entry_receipt",
             Self::CustodyPinListing => "custody_pin_listing",
+            Self::CatalogRestatement => "catalog_restatement",
         }
     }
 }
@@ -712,6 +718,13 @@ impl Codecs {
                 .of_channel(grammar)
                 .ok_or_else(|| format!("channel grammar {grammar:?} has no envelope"))
         })
+    }
+
+    /// A market envelope may restate the contract's terms or lifecycle.
+    /// Its socket records each changed declaration for custody and catalog.
+    pub fn restates_catalog(&self, origin: &str, channel: &str) -> Result<bool, DecodeError> {
+        let (grammar, _) = self.binding(origin, channel)?;
+        self.with_planes(origin, channel, |planes| Ok(planes.restates_catalog(grammar)))
     }
 
     /// Read the planes the declaration in force for `origin` states.

@@ -22,7 +22,6 @@
 
 mod accounts;
 pub mod applier;
-mod book_cells;
 pub mod decisions;
 pub mod feeds;
 pub mod governing;
@@ -335,10 +334,19 @@ pub struct AsyncTapeSink {
     /// every frame this sink takes is read.
     codecs: Arc<codec::Codecs>,
     stop: StopSignal,
+    /// The market writer of each stream and channel whose frames reach the market's cells through
+    /// this sink (REST polls, the brokerage's session): every one but a WebSocket's, whose thread
+    /// writes its own ([`Self::sequence_with_own_cells`]).
+    market: Mutex<MarketWriters>,
 }
+type MarketWriters = std::collections::HashMap<
+    (String, u64, String),
+    Arc<Mutex<intake::book_cells::SocketCells>>,
+>;
+
 impl AsyncTapeSink {
     pub fn spawn(writer:Arc<TapeWriter>,latency:Arc<latency::LatencyRegistry>,ledger:applier::Ledger,codecs:Arc<codec::Codecs>,stop:StopSignal)->Result<(Arc<Self>, JoinHandle<()>),String>{
-        let sink=Arc::new(Self{writer,latency,ledger,codecs,stop});
+        let sink=Arc::new(Self{writer,latency,ledger,codecs,stop,market:Mutex::new(std::collections::HashMap::new())});
         let weak=Arc::downgrade(&sink);
         // Also propagate asynchronous archive failures during a quiet market.
         let monitor=thread::Builder::new().name("archive-health".into()).spawn(move||{
@@ -360,6 +368,9 @@ impl AsyncTapeSink {
     /// is the same after a restart, and nothing here remembers pages. A page that cannot be
     /// judged (it is not all declarations, or the fold has ended) is news.
     pub(crate) fn page_is_news(&self,origin:&str,channel:&str,account:&str,stream_id:u64,body:&[u8])->bool {
+        if self.ledger.restoring() {
+            return true;
+        }
         let Some(declared)=feeds::page_declarations(&self.codecs,origin,channel,account,stream_id,body) else {return true;};
         // The view as the fold holds it, without waiting for the fold to reach the head and
         // without the market lane: a page the fold has not reached yet is recorded once more,
@@ -389,9 +400,71 @@ impl AsyncTapeSink {
     pub fn enqueue(&self, stamp:clock::Stamp,record:Record,class:StorageClass)->bool {
         self.sequence(stamp,record,class).is_some()
     }
-    /// Sequence one record and hand back its receipt, as the tape holds it. A record the
-    /// sequencer refuses stops the run, and there is no receipt.
+    /// Sequence one record and hand back its receipt, as the tape holds it, and give a frame the
+    /// declarations place on the market to its stream's writer of the market's cells, on this
+    /// thread. A record the sequencer refuses stops the run, and there is no receipt.
     pub(crate) fn sequence(&self, stamp:clock::Stamp,record:Record,class:StorageClass)->Option<Arc<tape::record::Envelope>> {
+        let receipt=self.sequence_with_own_cells(stamp,record,class)?;
+        self.market_frame(&receipt);
+        Some(receipt)
+    }
+    fn socket_cells(
+        &self, origin: &str, channel: &str, account: &str, stream_id: u64,
+    ) -> Option<intake::book_cells::SocketCells> {
+        intake::book_cells::SocketCells::of(
+            Arc::clone(self.cells()?), Arc::clone(self.codecs()), Arc::clone(self.guards()),
+            origin, channel, account, stream_id,
+        )
+    }
+
+    /// The market's cells of a frame this sink sequenced: its stream's writer reads it
+    /// ([`intake::book_cells::SocketCells::frame`]), made the first time the stream and channel
+    /// are seen.
+    fn market_frame(&self, receipt: &tape::record::Envelope) {
+        let Record::Frame { origin, channel, account, stream_id, direction, payload, .. } = &receipt.record else {
+            return;
+        };
+        if self.ledger.cells().is_none() || self.codecs.capture_record(origin, channel).is_some() {
+            return;
+        }
+        let socket = {
+            use std::collections::hash_map::Entry;
+            let mut writers = self.market.lock().expect("market writers poisoned");
+            match writers.entry((origin.clone(), *stream_id, channel.clone())) {
+                Entry::Occupied(entry) => Arc::clone(entry.get()),
+                Entry::Vacant(entry) => {
+                    let Some(socket) = self.socket_cells(origin, channel, account, *stream_id) else {
+                        return;
+                    };
+                    Arc::clone(entry.insert(Arc::new(Mutex::new(socket))))
+                }
+            }
+        };
+        // Decode outside the registry lock. A large REST page may not stall
+        // another connection or race the broker's request/session bindings.
+        let stated = {
+            let mut writer = socket.lock().expect("market socket poisoned");
+            match direction {
+                Direction::In => writer.frame(payload, receipt.seq.0, receipt.stamp),
+                Direction::Out => writer.outbound(payload, receipt.seq.0, receipt.stamp),
+            }
+            writer.take_stated()
+        };
+        for (source, event) in stated {
+            let record = intake::lifecycle::encode_record(*stream_id, source, &event);
+            if self.sequence_with_own_cells(clock::now(), record, StorageClass::Permanent).is_none() {
+                return;
+            }
+        }
+    }
+
+    fn close_market(&self, origin: &str, stream_id: u64) {
+        self.market.lock().expect("market writers poisoned")
+            .retain(|(name, id, _), _| name != origin || *id != stream_id);
+    }
+    /// Sequence one record whose thread writes its market cells itself (a WebSocket's, which
+    /// holds its socket's writer): [`Self::sequence`] without the sink's writer.
+    pub(crate) fn sequence_with_own_cells(&self, stamp:clock::Stamp,record:Record,class:StorageClass)->Option<Arc<tape::record::Envelope>> {
         let series=if let Record::Frame{origin,direction:Direction::In,..}=&record {
             Some(self.latency.series(origin,"stamp_to_sequence"))
         } else {None};
@@ -468,6 +541,14 @@ fn cleanup_on_startup_error(
 /// Run the custodian until `--stop-file`, `--floor`, a write error, or an external `StopSignal`
 /// triggers.
 pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
+    run_with(config, stop, |_, _| {})
+}
+
+fn run_with(
+    config: CaptureConfig,
+    stop: StopSignal,
+    start: impl FnOnce(&AsyncTapeSink, &AtomicU64),
+) -> Result<String, String> {
     let _ = raise_nofile_limit();
 
     fs::create_dir_all(&config.directory)
@@ -499,24 +580,12 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
 
     let run_id = clock::now().wall_ns;
     let ops = config.ops.map(|carry_every| applier::Ops { build, carry_every });
-    // The one fold of this tape starts before the run's first record, so it folds that record
-    // and everything after it from the sequencer, and everything before it from the tape.
     let latency_registry = Arc::new(latency::LatencyRegistry::new());
-    let started = writer
-        .tap(applier::TAP_WINDOW)
-        .map_err(|err| format!("tap the sequencer: {err}"))
-        .and_then(|tap| {
-            applier::spawn(
-                Arc::clone(&writer),
-                tap,
-                config.bus.as_ref(),
-                ops.as_ref(),
-                run_id,
-                Arc::clone(&latency_registry),
-                stop.clone(),
-            )
-        });
-    let (applier, ledger) = match started {
+    let started = applier::spawn_run(
+        &writer, config.bus.as_ref(), ops.as_ref(), run_id, &latency_registry, &stop,
+        config.word_path.is_some(),
+    );
+    let applier::Running { exact: (applier, ledger), custody } = match started {
         Ok(pair) => pair,
         Err(reason) => {
             let _ = writer.close("applier_start_error");
@@ -545,23 +614,8 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
             return Err(reason);
         }
     }
-    // The state holds the whole tape before a feed is connected. Whatever the feeds deliver
-    // while the fold reads the tape waits in memory for it, and on a long tape that is more than
-    // the machine holds; so nothing is taken from a feed until the fold has caught up. A
-    // deployment that must record through that time keeps the previous capture running until
-    // this one prints the line below.
-    let folding = std::time::Instant::now();
-    match ledger.now(|folded| folded.view.cut_u64()) {
-        Ok(cut) => println!(
-            "capture: the state holds the tape through cut {cut}, folded in {} ms",
-            folding.elapsed().as_millis()
-        ),
-        Err(applier::Ended) => {
-            let _ = writer.close("applier_ended_before_feeds");
-            return Err("the fold ended before it held the tape".to_owned());
-        }
-    }
-
+    // The taps spill to disk during replay. Only a reader requesting a
+    // particular cut waits for it, so recording can start immediately.
     // The source bundle is loaded before anything can take a frame: its declarations bind the
     // reader of every frame this run records, and the run writes them onto its tape first.
     let located = match &config.sources_dir {
@@ -726,6 +780,8 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         }
     }
 
+    start(&tape_sink, &stream_alloc);
+
     // Derived decisions use a separate read-only local lane. Slow witness persistence never
     // occupies the money-moving order admission queue and needs no order authorization.
     let decision_submissions =
@@ -742,12 +798,14 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 ))
             }
         };
+    let publication = decisions::grants::Publication::new(config.bus.as_ref().map(|bus| (bus.ring.clone(), run_id)));
+    let grants = Arc::clone(&publication.grants);
     let decision_writer = Arc::clone(&writer);
     let decision_stop = stop.clone();
     match thread::Builder::new()
         .name("decision-records".to_owned())
         .spawn(move || {
-            decisions::serve(decision_submissions, decision_writer, decision_stop);
+            decisions::serve(decision_submissions, decision_writer, decision_stop, publication);
         }) {
         Ok(handle) => handles.push(handle),
         Err(error) => {
@@ -798,7 +856,8 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     }
 
     // Optional money-moving `--word` order boundary (strictly disabled when word_path is None).
-    if let Some(word_path) = &config.word_path {
+    let (custody_thread, order_ledger) = custody.unzip();
+    if let (Some(word_path), Some(order_ledger)) = (&config.word_path, order_ledger) {
         let word = match orders::load_word(word_path) {
             Ok(w) => w,
             Err(err) => {
@@ -868,8 +927,9 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         let gov = Arc::clone(&rate_governor);
         let order_codecs = Arc::clone(tape_sink.codecs());
         let planes = orders::PlaneBoundaryConfig {
+            grants,
             catalog_socket: Some(config.directory.join("catalog")),
-            cells_path: config.bus.as_ref().map(|b| b.ring.with_extension("cells")),
+            cells_path: Some(applier::cells_path(&config.directory, config.bus.as_ref())),
         };
         match thread::Builder::new()
             .name("order-boundary".to_owned())
@@ -877,7 +937,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 orders::serve_order_boundary_with_planes(
                     submissions,
                     w,
-                    ledger,
+                    order_ledger,
                     c,
                     t,
                     host_overrides,
@@ -1592,7 +1652,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
 
     // What the close waits on, phase by phase, so a close that takes long says where: each
     // thread as it is joined, the disk taking what the feeds left, the tape's close, and the fold
-    // reaching the tape's end. Every time is since the stop was seen.
+    // finishing its last staged receipt. Every time is since the stop was seen.
     let stopping = Instant::now();
     let mut joined = Vec::with_capacity(handles.len());
     for h in handles {
@@ -1646,10 +1706,13 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         "capture: closing: tape closed at {}ms",
         stopping.elapsed().as_millis()
     );
-    // Closing the tape ends the fold's tap; it publishes what it still holds and returns.
-    let _ = applier.join();
+    // Closing wakes any tap still waiting for a live receipt.
+    if let Some(thread) = custody_thread {
+        thread.join().map_err(|_| "custody fold panicked".to_owned())?;
+    }
+    applier.join().map_err(|_| "exact fold panicked".to_owned())?;
     eprintln!(
-        "capture: closing: the fold reached the tape's end at {}ms",
+        "capture: closing: folds stopped at {}ms",
         stopping.elapsed().as_millis()
     );
     Ok(reason)

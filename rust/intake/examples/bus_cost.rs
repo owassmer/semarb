@@ -639,7 +639,7 @@ fn main() {
                     .expect("fold and publish");
                 (Some(decoded - began), decoded_cpu - began_cpu, published)
             }
-            None => (None, 0, publisher.take(&env).expect("fold and publish")),
+            None => (None, 0, publisher.take(&env).expect("fold and publish").expect("a whole fold steps on every receipt")),
         };
         let took = clock::now().monotonic_ns - began;
         let spent_cpu = clock::thread_cpu_ns() - began_cpu;

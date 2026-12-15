@@ -828,7 +828,7 @@ impl Encoded for Step {
 /// The one fold of a tape, and where its steps go.
 pub struct Publisher {
     fold: Fold,
-    /// One past the last receipt folded.
+    /// One past the last receipt taken: folded, or passed over where the fold does not read it.
     taken: u64,
     /// The chain's digest through the last receipt folded.
     chain: [u8; 32],
@@ -867,9 +867,20 @@ impl Publisher {
         std::mem::take(self.fold.folded_mut())
     }
 
-    /// One past the last receipt folded: the state holds every receipt before this one.
+    /// One past the last receipt taken: the state holds every receipt before this one, each
+    /// folded or, where the fold does not read it ([`Fold::reads`]), passed over unchanged.
     pub fn taken(&self) -> u64 {
         self.taken
+    }
+
+    /// Every receipt before `through` has been read, and none since the last one folded is this
+    /// publisher's: a fold that takes only some receipts ([`crate::split`]) passes the rest. The
+    /// state then holds every receipt before `through`, so a read due there is answered as it
+    /// stands, without waiting for the next receipt that is the fold's. Never moves back.
+    pub fn pass(&mut self, through: u64) {
+        if through > self.taken {
+            self.taken = through;
+        }
     }
 
     /// The chain's digest through the last receipt folded.
@@ -879,11 +890,6 @@ impl Publisher {
 
     pub fn fold(&self) -> &Fold {
         &self.fold
-    }
-
-    /// Ensure the underlying fold's view has Plane 1 Custody mode set.
-    pub fn set_custody_only(&mut self, custody_only: bool) {
-        self.fold.folded_mut().view.set_custody_only(custody_only);
     }
 
     pub(crate) fn fold_mut(&mut self) -> &mut Fold {
@@ -963,7 +969,7 @@ impl Publisher {
             ));
         }
         let mut preamble = Vec::new();
-        forms().encode(&mut preamble);
+        (forms(), self.fold.full_observations()).encode(&mut preamble);
         self.ring = Some(RingWriter::create(path, capacity, writer, first, &preamble)?);
         Ok(())
     }
@@ -977,23 +983,19 @@ impl Publisher {
         Local { rx }
     }
 
-    /// Fold one receipt and publish its step.
-    pub fn take(&mut self, env: &Envelope) -> io::Result<Arc<Published>> {
+    /// Take one receipt: fold it and publish its step, or, where the fold does not read it
+    /// ([`Fold::reads`]), pass over it. A receipt passed over changes nothing the fold holds, so
+    /// it has no step and the chain stands; a fold of one plane steps only on its plane's
+    /// receipts. The rule is the fold's session's, carried in its state, so a publisher resumed
+    /// from any snapshot or store of this one takes each later receipt as this one would.
+    pub fn take(&mut self, env: &Envelope) -> io::Result<Option<Arc<Published>>> {
+        if !self.fold.reads(env) {
+            self.taken = env.seq.0 + 1;
+            return Ok(None);
+        }
         let receipt = Receipt::of(&env.record);
         let outcome = self.fold.take(env);
-        self.publish(receipt, outcome)
-    }
-
-    /// Fold one receipt strictly for `plane` ([`Fold::take_for_plane`]), skipping non-matching
-    /// frame decodes in O(1), and publish its step.
-    pub fn take_for_plane(
-        &mut self,
-        env: &Envelope,
-        plane: codec::Plane,
-    ) -> io::Result<Arc<Published>> {
-        let receipt = Receipt::of(&env.record);
-        let outcome = self.fold.take_for_plane(env, plane);
-        self.publish(receipt, outcome)
+        self.publish(receipt, outcome).map(Some)
     }
 
     /// Fold one receipt whose frame was decoded off this thread, and publish its step: the
@@ -1095,7 +1097,8 @@ impl Publisher {
     /// Run `read` on the fold's state with `lane`'s market lent to it, once the lane holds every
     /// step the fold has taken.
     pub fn read_with_market<R>(&mut self, lane: &crate::lane::MarketLane, read: impl FnOnce(&Folded) -> R) -> R {
-        lane.lend(self.taken, self.fold.folded_mut(), read)
+        // Passed receipts advance taken but never reach the lane. The view advances once per step.
+        lane.lend(self.view().cut_u64(), self.fold.folded_mut(), read)
     }
 
     /// Hand publication to another thread: the chain, the ring and the followers in this process
@@ -1492,6 +1495,7 @@ fn gap_by_numbers(replica: &Replica, cut: u64) -> Option<(u64, u64)> {
 /// A replica in another process, fed from the ring.
 pub struct Follower {
     ring: RingReader,
+    full_observations: bool,
     replica: Replica,
     bytes: Vec<u8>,
     /// The chain through the last ring record read, once one has been.
@@ -1510,7 +1514,7 @@ impl Follower {
     /// type whose form differs.
     pub fn attach(path: &Path, replica: Replica) -> io::Result<Follower> {
         let ring = RingReader::open_retained(path)?;
-        let theirs: Forms = decode_all(&ring.preamble()).map_err(|malformed| {
+        let (theirs, full_observations): (Forms, bool) = decode_all(&ring.preamble()).map_err(|malformed| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("the ring {} states no forms of its steps ({malformed:?})", path.display()),
@@ -1525,6 +1529,7 @@ impl Follower {
         let gap = gap_by_numbers(&replica, ring.cut());
         Ok(Follower {
             ring,
+            full_observations,
             replica,
             bytes: Vec::new(),
             chain: None,
@@ -1540,6 +1545,20 @@ impl Follower {
     /// The ledger view and the market this follower holds.
     pub fn folded(&self) -> &Folded {
         self.replica.folded()
+    }
+
+    /// The market this follower holds, to be kept from the cells ([`crate::markets::Markets::overlay`]).
+    /// Capture's exact fold publishes no step of the market's ([`crate::split`]), so no step the
+    /// follower takes writes it: the cells are its one writer. The ledger view is the steps' alone,
+    /// and nothing else reaches it.
+    pub fn market_mut(&mut self) -> &mut view::Market {
+        &mut self.replica.folded.market
+    }
+
+    /// Whether the ring carries complete steps, including books and prints. A valid
+    /// chain alone proves continuity only for the planes the publisher selected.
+    pub fn full_observations(&self) -> bool {
+        self.full_observations
     }
 
     /// The run of the publisher this follower is attached to.

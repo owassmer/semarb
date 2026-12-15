@@ -61,6 +61,7 @@ mod regions;
 mod drivers;
 mod statistic;
 pub(super) type StatisticKey = (u64, Option<(bool, i64)>);
+mod overlay;
 pub use regions::{FixingRegion, Fixings, Forecast, CELL_PLACES};
 
 /// A published series: its publisher, by its key in the registry of publishers, and the
@@ -1167,6 +1168,7 @@ fn statistic(label: &str) -> Option<Statistic> {
 #[derive(Clone)]
 pub struct Head {
     public: drivers::Public,
+    anchors: drivers::Anchors,
     pub paths: BTreeMap<Series, Path>,
     /// Venue statements of a trailing mean awaiting their window's values: the series, the
     /// window (with the places the statement is rounded to) and the stated value.
@@ -1187,6 +1189,7 @@ impl Head {
     pub fn new(risk: &Q) -> Self {
         Self {
             public: drivers::Public::default(),
+            anchors: drivers::Anchors::default(),
             paths: BTreeMap::new(),
             pending: Vec::new(),
             agreement: BTreeMap::new(),
@@ -1362,6 +1365,7 @@ impl Head {
     pub fn snapshot(&self) -> Self {
         Self {
             public: self.public.clone(),
+            anchors: self.anchors.clone(),
             paths: self.paths.clone(),
             pending: self.pending.clone(),
             agreement: self.agreement.clone(),

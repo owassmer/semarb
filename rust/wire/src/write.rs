@@ -18,6 +18,7 @@ pub struct WriteProbe {
     deadline_ns: u64,
     pub(crate) deadline: Instant,
     attempt: Option<WriteAttempt>,
+    preflight: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
 }
 
 impl WriteProbe {
@@ -27,7 +28,14 @@ impl WriteProbe {
             deadline_ns,
             deadline,
             attempt: None,
+            preflight: None,
         }
+    }
+
+    /// Install a final check after signing and connection setup. A refusal
+    /// here proves the request never entered the transport.
+    pub fn before_write(&mut self, check: impl Fn() -> io::Result<()> + Send + 'static) {
+        self.preflight = Some(Box::new(check));
     }
 
     /// None means no call to write_all. A failed call can still be a partial write.
@@ -43,6 +51,9 @@ impl WriteProbe {
     ) -> io::Result<()> {
         if self.attempt.is_some() {
             return Err(io::Error::other("reused write probe"));
+        }
+        if let Some(check) = self.preflight.as_ref() {
+            check()?;
         }
         if stop.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
@@ -74,6 +85,13 @@ mod tests {
     fn pre_write_refusal_is_distinct_from_partial_write() {
         let deadline = Instant::now() + Duration::from_secs(2);
         let stop = AtomicBool::new(false);
+        let mut refused = WriteProbe::new(|| 10, 200, deadline);
+        refused.before_write(|| Err(io::Error::other("dependency changed")));
+        let mut untouched = Vec::new();
+        for _ in 0..2 {
+            assert!(refused.send(&mut untouched, b"order", &stop).is_err());
+            assert!(refused.attempt().is_none() && untouched.is_empty());
+        }
         let mut probe = WriteProbe::new(|| 200, 200, deadline);
         let mut bytes = [0u8; 2];
         assert_eq!(

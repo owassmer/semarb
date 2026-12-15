@@ -84,7 +84,7 @@ fn straight(records: &[Envelope], positions: &[usize]) -> (Vec<[u8; 32]>, std::c
 fn resume_window(records: &[Envelope], chains: &[[u8; 32]], snapshot: &[u8], cut: usize, window: usize) -> (Option<usize>, Vec<u8>) {
     let mut resumed = Publisher::resume(snapshot, None).expect("the snapshot reads back");
     for position in cut + 1..=cut + window {
-        if resumed.take(&records[position]).expect("fold and publish").chain != chains[position] {
+        if resumed.take(&records[position]).expect("fold and publish").expect("a whole fold steps on every receipt").chain != chains[position] {
             return (Some(position), Vec::new());
         }
     }

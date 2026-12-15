@@ -1,0 +1,10 @@
+[Unit]
+Description=SemArb custody store checkpoint, a minute after the last one ended
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

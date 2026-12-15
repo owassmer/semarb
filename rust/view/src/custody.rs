@@ -344,10 +344,14 @@ impl Pinned {
 /// ([`catalog_forms`]).
 #[derive(Clone, PartialEq, Eq)]
 pub enum CatalogRequest {
-    /// Request a complete [`PinListing`] for `(origin, listing)`.
+    /// Request a complete [`PinListing`] for `(origin, listing)`, answered once the catalog's
+    /// fold has taken every receipt below `at_least` (an exclusive bound: a custody watch record's
+    /// seq + 1, or the asker's next seq), so a pin never states the catalog short of the asker's
+    /// own cut.
     Pin {
         origin: String,
         listing: Agreement,
+        at_least: u64,
     },
     /// Search active/open catalog listings matching optional filters.
     Search {
@@ -443,7 +447,7 @@ record!(PinListing {
     catalog_chain
 });
 choice!(CatalogRequest {
-    0 => Pin { origin, listing },
+    0 => Pin { origin, listing, at_least },
     1 => Search { issuer, kind, parent, open_at, expiring_before },
     2 => Factors { claims },
     3 => FactorsSince { cut },
@@ -556,6 +560,7 @@ mod tests {
             CatalogRequest::Pin {
                 origin: "kalshi".to_owned(),
                 listing: pin.listing.clone(),
+                at_least: 7,
             },
             CatalogRequest::Search {
                 issuer: Some("kalshi".to_owned()),

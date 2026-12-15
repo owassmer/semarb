@@ -1,0 +1,326 @@
+//! A decision narrows what its caller may send. It never establishes funding.
+//! Publication is ordered with WAL reservation, not with network responses. The
+//! strategy lane checks the publisher chain and indexes grants before publication;
+//! neither the order thread nor an emergency cancel scans decision documents.
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::Deserialize;
+use tape::blob::{digest_hex, sha256_bytes};
+use tape::record::{Record, Seq, ECONOMIC_INLINE_SCHEMA};
+use tape::shm::{Next, RingReader};
+use tape::store::{TapeReader, TapeWriter};
+use view::{encoding::Encoded, Exercise, MarketRead};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authorization {
+    menu: [u8; 32],
+    alternative: u64,
+    chain: [u8; 32],
+    cut: u64,
+    client_order_id: String,
+    request_sha256: [u8; 32],
+    market_sha256: Option<[u8; 32]>,
+    pin: Option<(String, view::Key)>,
+    expires_monotonic_ns: u64,
+}
+
+#[derive(Deserialize)]
+struct Act {
+    column: u64,
+}
+
+#[derive(Deserialize)]
+struct Decision {
+    cut: u64,
+    chain: String,
+    menu: String,
+    orders: Vec<String>,
+    acts: Vec<Act>,
+    authorizations: Vec<Authorization>,
+}
+
+/// The current decision only. A consumed id stays present as a tombstone until
+/// supersession. The persistent custody ledger enforces uniqueness across decisions.
+#[derive(Debug, Default)]
+pub(crate) struct Grants {
+    // No writer or socket may keep a superseded publication alive.
+    active: Arc<()>,
+    pub(crate) targets: Arc<[(String, view::Key)]>,
+    entries: BTreeMap<String, Option<Authorization>>,
+}
+
+pub(crate) type Shared = Arc<Mutex<Grants>>;
+
+impl Grants {
+    pub(crate) fn read(record: &Record) -> Result<Self, String> {
+        let Record::EconomicDecision { cut, schema: ECONOMIC_INLINE_SCHEMA, payload } = record else {
+            // Archived witnesses cannot issue live orders.
+            return Ok(Self::default());
+        };
+        let value: serde_json::Value = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+        if value.get("authorizations").is_none() {
+            return Ok(Self::default());
+        }
+        let decision: Decision = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let mut orders: BTreeSet<_> = decision.orders.iter().collect();
+        let columns: BTreeSet<_> = decision.acts.iter().map(|a| a.column).collect();
+        if decision.cut != cut.0 || orders.len() != decision.orders.len()
+            || columns.len() != decision.acts.len() || orders.len() != decision.authorizations.len()
+        {
+            return Err("inconsistent_decision_membership".into());
+        }
+        let mut grants = BTreeMap::new();
+        let mut targets = BTreeSet::new();
+        for grant in decision.authorizations {
+            if grant.cut != cut.0 || grant.client_order_id.is_empty()
+                || !orders.remove(&grant.client_order_id) || !columns.contains(&grant.alternative)
+                || decision.menu != digest_hex(&grant.menu) || decision.chain != digest_hex(&grant.chain)
+                || grant.expires_monotonic_ns == 0
+            {
+                return Err("unbound_order_authorization".into());
+            }
+            if let Some((origin, key)) = &grant.pin {
+                if origin.is_empty() || key.0.is_empty() || key.1.is_empty() {
+                    return Err("invalid_grant_listing".into());
+                }
+                targets.insert((origin.clone(), key.clone()));
+            }
+            grants.insert(grant.client_order_id.clone(), Some(grant));
+        }
+        Ok(Self { active: Arc::new(()), entries: grants, targets: targets.into_iter().collect() })
+    }
+
+    pub(crate) fn names(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    pub(crate) fn validity(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.active)
+    }
+
+    /// Check the exact request bytes, including the guards and column zero.
+    /// The only mutable field is a deadline, which can only tighten expiry.
+    pub(crate) fn consume(&mut self, exercise: &Exercise, now: u64) -> Result<(), &'static str> {
+        let request = &exercise.request;
+        let cited = request.decision.as_ref().ok_or("missing_decision_reference")?;
+        let slot = self.entries.get_mut(&request.client_order_id).ok_or("unrecorded_decision_order")?;
+        let grant = slot.as_ref().ok_or("consumed_decision_order")?;
+        if grant.cut != cited.cut || grant.menu != cited.menu || grant.chain != cited.chain
+            || grant.alternative != cited.alternative
+        {
+            return Err("decision_reference_mismatch");
+        }
+        if request.deadline_monotonic_ns > grant.expires_monotonic_ns || now >= request.deadline_monotonic_ns {
+            return Err("decision_order_expired_or_extended");
+        }
+        let market = (!exercise.reads.is_empty()).then(|| MarketRead::commitment(&exercise.reads));
+        if grant.market_sha256 != market {
+            return Err("decision_market_changed");
+        }
+        let mut canonical = request.clone();
+        canonical.deadline_monotonic_ns = 0;
+        let mut bytes = Vec::new();
+        canonical.encode(&mut bytes);
+        if sha256_bytes(&bytes) != grant.request_sha256 || grant.pin != request.pin_target() {
+            return Err("decision_order_changed");
+        }
+        *slot = None;
+        Ok(())
+    }
+}
+
+/// Independent full publisher for the exclusive cuts in decision order.
+/// Never advance custody to read a decision digest. A rewind gets a separate
+/// reader, preserving the high-water cursor for subsequent orders.
+#[derive(Default)]
+pub(crate) struct TapeChain {
+    cursor: Option<(TapeReader, Box<intake::bus::Publisher>)>,
+}
+
+impl TapeChain {
+    pub(crate) fn at(
+        &mut self,
+        dir: &Path,
+        archive: Option<&Path>,
+        blobs: &tape::blob::BlobStore,
+        cut: u64,
+    ) -> Result<[u8; 32], String> {
+        let rewind = self.cursor.as_ref().is_some_and(|(r, _)| r.next_seq().0 > cut);
+        // A failed take can have advanced the reader without a matching
+        // digest. Restore the pair only after the complete prefix succeeds.
+        let current = if rewind { None } else { self.cursor.take() };
+        let (mut reader, mut publisher) = match current {
+            Some(pair) => pair,
+            None => {
+                let reader = match archive {
+                    Some(path) => TapeReader::open_with_archive(dir, path),
+                    None => TapeReader::open(dir),
+                }.map_err(|e| format!("open publisher for cut {cut}: {e}"))?;
+                let fold = intake::Fold::exact_with_blob_store(blobs.clone());
+                (reader, Box::new(intake::bus::Publisher::new(fold)))
+            }
+        };
+        while reader.next_seq().0 < cut {
+            let at = reader.next_seq();
+            let env = reader.read_next().map_err(|e| format!("read publisher at {at:?}: {e}"))?
+                .ok_or_else(|| format!("tape ends at {at:?} before decision cut {cut}"))?;
+            publisher.take(&env).map_err(|e| format!("publish at {at:?}: {e}"))?;
+        }
+        let chain = publisher.chain();
+        if !rewind {
+            self.cursor = Some((reader, publisher));
+        }
+        Ok(chain)
+    }
+}
+
+/// The exact publisher, not the projected custody chain, authenticates the
+/// decision's exclusive evidence cut. Only the decision recorder reads this.
+pub(crate) struct Publication {
+    pub(crate) grants: Shared,
+    ring: Option<(PathBuf, u64)>,
+    reader: Option<RingReader>,
+    standalone: TapeChain,
+    last: Option<(u64, [u8; 32])>,
+}
+
+impl Publication {
+    pub(crate) fn new(ring: Option<(PathBuf, u64)>) -> Self {
+        Self { grants: Shared::default(), ring, reader: None, standalone: TapeChain::default(), last: None }
+    }
+
+    fn chain(&mut self, writer: &TapeWriter, cut: u64) -> Result<[u8; 32], String> {
+        if let Some((at, chain)) = self.last {
+            if at == cut {
+                return Ok(chain);
+            }
+        }
+        if let Some((path, run)) = &self.ring {
+            let attach = || -> Result<RingReader, String> {
+                let reader = RingReader::open_retained(path).map_err(|e| e.to_string())?;
+                if reader.writer() != *run {
+                    return Err("foreign_decision_ring".into());
+                }
+                Ok(reader)
+            };
+            if self.reader.is_none() {
+                self.reader = Some(attach()?);
+            }
+            let reader = self.reader.as_mut().ok_or("missing_decision_ring")?;
+            let mut chain = [0; 32];
+            let mut reattached = false;
+            while reader.cut() < cut {
+                match reader.next_tail(&mut chain).map_err(|e| e.to_string())? {
+                    Next::Record { seq } if seq + 1 == cut => {
+                        self.last = Some((cut, chain));
+                        return Ok(chain);
+                    }
+                    Next::Record { .. } => {}
+                    Next::Idle => return Err("decision_not_yet_published".into()),
+                    // An idle recorder can be lapped while the cited record
+                    // itself is still present. Resume from the retained tail.
+                    Next::Overrun { .. } if !reattached => {
+                        *reader = attach()?;
+                        reattached = true;
+                    }
+                    Next::Overrun { .. } => {
+                        self.reader = None;
+                        return Err("decision_evidence_overrun".into());
+                    }
+                }
+            }
+            return Err("decision_outside_published_history".into());
+        }
+        // Standalone capture without a bus: the tape is the publisher.
+        self.standalone.at(&writer.dir(), None, &writer.blob_store(), cut)
+    }
+
+    pub(crate) fn record(&mut self, writer: &TapeWriter, record: Record, evidence: &[Seq]) -> Result<Seq, String> {
+        let grants = Grants::read(&record)?;
+        if let Some(Some(first)) = grants.entries.values().next() {
+            if self.chain(writer, first.cut)? != first.chain {
+                return Err("decision_chain_mismatch".into());
+            }
+        }
+        let mut current = self.grants.lock().map_err(|_| "decision_publication_lost")?;
+        let env = writer.append_durable_with_deps(record, evidence)
+            .map_err(|e| format!("decision_wal_failed:{:?}", e.kind()))?;
+        let Grants { active, entries, targets } = std::mem::replace(&mut *current, grants);
+        // Invalidate in-flight writes before a new grant can be consumed.
+        // Free the old decision outside the serialization point.
+        drop(active);
+        drop(current);
+        drop(entries);
+        drop(targets);
+        Ok(env.seq)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use intake::{bus::Publisher, Fold};
+    use tape::store::TapeConfig;
+
+    #[test]
+    fn live_chain_is_the_exact_publisher_at_the_exclusive_cut_of_this_run() {
+        let run = tape::clock::now().wall_ns;
+        let dir = std::env::temp_dir().join(format!("grant-chain-{run}"));
+        let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+        let path = dir.join("publisher.ring");
+        let mut publisher = Publisher::new(Fold::exact_with_blob_store(writer.blob_store()));
+        publisher.ring(&path, 65536, run, 0).expect("ring");
+        let mut publication = Publication::new(Some((path.clone(), run)));
+        let began = writer.append_durable(Record::Began {
+            run_id: run,
+            monotonic_clock: tape::clock::MONOTONIC_CLOCK.into(),
+            binary_sha256: [0; 32],
+        }).expect("begin");
+        let through = began.seq.0 + 1;
+        assert!(publication.chain(&writer, through).is_err());
+        let published = publisher.take(&began).expect("published").expect("run boundary");
+        assert_eq!(publication.chain(&writer, through), Ok(published.chain));
+        assert_eq!(publication.chain(&writer, through), Ok(published.chain));
+        let mut tape = TapeChain::default();
+        let blobs = writer.blob_store();
+        let first = tape.at(&dir, None, &blobs, through).expect("first cut");
+        assert_eq!(first, published.chain);
+        let cursor = tape.cursor.as_ref().map(|(_, p)| std::ptr::from_ref(p.as_ref()));
+        assert_eq!(tape.at(&dir, None, &blobs, through), Ok(first));
+        let next = writer.append_durable(Record::Began {
+            run_id: run + 1,
+            monotonic_clock: tape::clock::MONOTONIC_CLOCK.into(),
+            binary_sha256: [0; 32],
+        }).expect("second record");
+        let last = publisher.take(&next).expect("published next").expect("next exact step").chain;
+        assert_ne!(last, first);
+        assert_eq!(tape.at(&dir, None, &blobs, next.seq.0 + 1), Ok(last));
+        assert_eq!(tape.at(&dir, None, &blobs, through), Ok(first));
+        let (reader, retained) = tape.cursor.as_ref().expect("cached exact publisher");
+        assert_eq!(reader.next_seq().0, next.seq.0 + 1);
+        assert_eq!(cursor, Some(std::ptr::from_ref(retained.as_ref())));
+        assert!(tape.at(&dir, None, &blobs, next.seq.0 + 2).is_err());
+        assert_eq!(tape.at(&dir, None, &blobs, next.seq.0 + 1), Ok(last));
+        let mut foreign = Publication::new(Some((path, run ^ 1)));
+        assert_eq!(foreign.chain(&writer, through), Err("foreign_decision_ring".into()));
+        let pending = publication.grants.lock().expect("active grant").validity();
+        let hold = |orders: Vec<&str>| Record::EconomicDecision {
+            cut: next.seq,
+            schema: ECONOMIC_INLINE_SCHEMA,
+            payload: serde_json::to_vec(&serde_json::json!({
+                "cut": next.seq.0, "chain": digest_hex(&published.chain),
+                "menu": digest_hex(&[0; 32]), "acts": [],
+                "orders": orders, "authorizations": [],
+            })).expect("decision"),
+        };
+        assert!(publication.record(&writer, hold(vec!["ungranted"]), &[]).is_err());
+        assert_eq!(pending.strong_count(), 1, "a refusal cannot revoke an active decision");
+        publication.record(&writer, hold(Vec::new()), &[began.seq]).expect("publish hold");
+        assert_eq!(pending.strong_count(), 0, "superseded before the network write");
+        writer.close("done").expect("close");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+}

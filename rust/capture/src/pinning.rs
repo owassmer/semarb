@@ -249,6 +249,13 @@ mod tests {
         assert!(!refused.contains_key(&tid), "the placed probe is held as refused");
         ended.send(()).expect("the absent thread waits");
         absent.join().expect("the absent thread ends");
+        // Linux releases CLONE_CHILD_CLEARTID before removing the task from
+        // procfs. Even sched_getaffinity may succeed in that interval. Test
+        // the first placement pass with the thread absent from its input.
+        let task = std::path::PathBuf::from(format!("/proc/self/task/{absent_tid}"));
+        while task.try_exists().expect("read the kernel task list") {
+            std::thread::yield_now();
+        }
         place(&plan, &mut refused);
         assert!(!refused.contains_key(&absent_tid), "an ended thread's refusal stays held");
         drop(step);

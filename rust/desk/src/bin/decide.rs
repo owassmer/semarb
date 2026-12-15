@@ -79,6 +79,13 @@ use view::{
     QuoteGuard, View,
 };
 
+#[path = "decide/conditional.rs"]
+mod conditional;
+#[path = "decide/market.rs"]
+mod market;
+#[path = "decide/reaction.rs"]
+mod reaction;
+
 /// Match `capture`'s multi-threaded allocator so `decide live`'s 3 threads (Ring-Tip, Decider,
 /// Tally) free across threads without glibc arena retention (~40% lower RSS on live tapes).
 #[global_allocator]
@@ -238,6 +245,7 @@ fn menu_digest(scoped: &Scoped) -> [u8; 32] {
 
 /// One decision at a cut and what it sends.
 struct Made {
+    plan: Option<reaction::Plan>,
     record: Value,
     requests: Vec<OrderRequest>,
     sleeve_orders: Vec<SleeveOrderRecord>,
@@ -460,6 +468,7 @@ fn save_seed_evidence(path: &Path, seed: &SeedEvidence) -> Result<(), String> {
 /// Borrowed view of `Evidence` so `live()` and `shadow()` decide with zero deep-clones of
 /// `LoweredJointRelation` (40k+ factors), `Fills`, and `Rewards`.
 struct EvidenceRef<'a> {
+    market: Option<market::Read>,
     cut: u64,
     gaps: &'a [(u64, u64)],
     s1_deferred_mode: bool,
@@ -478,6 +487,7 @@ struct EvidenceRef<'a> {
 impl Evidence {
     fn as_ref(&self) -> EvidenceRef<'_> {
         EvidenceRef {
+            market: None,
             cut: self.cut,
             gaps: &self.gaps,
             s1_deferred_mode: self.s1_deferred_mode,
@@ -545,7 +555,12 @@ fn prepare_at(
         return Err("evidence read past the decision's cut".into());
     }
     let (lowered, fills, rewards) = (evidence.lowered, evidence.fills, evidence.rewards);
-    let now = view.current_utc().ok_or("the view has no clock")?;
+    let custody = view.last_stamp().ok_or("decision without a receipt stamp")?;
+    let issued = match evidence.market.as_ref() {
+        Some(read) => read.at(custody)?,
+        None => custody,
+    };
+    let now = view::terms::utc_from_wall_ns(issued.wall_ns);
     let at_ns = now.ticks_ns().to_q();
     let bankroll = BankrollState::from_view(view, compiler, numeraire())?;
     if bankroll.pools.is_empty() {
@@ -616,7 +631,6 @@ fn prepare_at(
     }).collect();
     credal = credal.with(reward_laws);
 
-    let issued = view.last_stamp().ok_or("decision without a receipt stamp")?;
     let issued_at = issued.monotonic_ns;
     let mut ev_obj = json!({
         "cut": evidence.cut,
@@ -626,6 +640,9 @@ fn prepare_at(
         "s1_deferred": evidence.s1_deferred,
         "seed": evidence.seed_digest.map(|d| hex(&d)),
     });
+    if let Some(read) = evidence.market {
+        ev_obj["market"] = serde_json::to_value(read).map_err(|e| e.to_string())?;
+    }
     let times = InputTimes::at(view);
     let system_one = lowered_summary(&evidence.census, lowered, &credal);
     let sleeves = evidence.sleeves.clone();
@@ -758,6 +775,7 @@ fn prepare_at(
             "laws": zstar_law_count,
         });
         Ok(Made {
+            plan: None,
             record,
             requests,
             sleeve_orders,
@@ -1689,6 +1707,7 @@ impl Tally {
         let (census, digest) = self.evidence_metadata();
         let lowered = self.kept.as_ref().ok_or("missing lowered relation")?;
         Ok(EvidenceRef {
+            market: None,
             cut: self.cut,
             gaps: &self.gaps,
             s1_deferred_mode: self.s1_deferred_mode,
@@ -1760,87 +1779,9 @@ fn path(fields: &mut BTreeMap<String, String>, name: &str) -> Result<PathBuf, St
         .ok_or_else(|| format!("missing {name}\n{USAGE}"))
 }
 
-/// A ring overrun is a change of transport. Continue the same replica, trials and compiler
-/// from a chain-checked store, feeding the missing receipts through the ordinary code path.
-fn advance_replica_forward(
-    tape: &Path,
-    mut replica: Replica,
-    target: u64,
-    tally: &mut Tally,
-    chain: &mut [u8; 32],
-) -> Result<Replica, String> {
-    let cur = replica.next();
-    if tally.cut != cur || target <= cur {
-        return Err(format!(
-            "gap cursor mismatch: evidence {}, replica {cur}, target {target}",
-            tally.cut
-        ));
-    }
-    let found = intake::ops::Steps::open(tape).map_err(|e| format!("open step store: {e}"))?;
-    let mut steps = match found.steps {
-        Some(store) => Some(
-            intake::ops::Steps::open_from(store.dir(), cur, *chain)
-                .map_err(|e| format!("recover verified cursor {cur}: {e}"))?,
-        ),
-        None => None,
-    };
-    // An original recording without a step store can be published from its opening.
-    // Never start a decoder in the middle of a session or assume a missing suffix.
-    let mut original = if steps.is_none() {
-        if cur != 0 || *chain != [0; 32] || !found.passed.is_empty() {
-            return Err(format!("no compatible store at {cur}: {:?}", found.passed));
-        }
-        let reader = TapeReader::open(tape).map_err(|e| format!("open tape: {e}"))?;
-        let publisher = intake::bus::Publisher::new(Intake::with_blob_store(reader.blob_store()));
-        Some((reader, publisher))
-    } else {
-        None
-    };
-    while replica.next() < target {
-        let next = replica.next();
-        let applied = if let Some(store) = &mut steps {
-            store
-                .next_applied(&mut replica)
-                .map_err(|e| format!("store at {next}: {e:?}"))?
-                .ok_or_else(|| {
-                    format!("store stops at {next}, need {target}: {:?}", store.ended())
-                })?
-        } else {
-            let (reader, publisher) = original.as_mut().ok_or("no recovery transport")?;
-            let env = reader
-                .read_next()
-                .map_err(|e| format!("read tape: {e}"))?
-                .ok_or_else(|| format!("history stops at {next}, need {target}"))?;
-            let row = publisher
-                .take(&env)
-                .map_err(|e| format!("republish: {e}"))?;
-            intake::bus::Applied {
-                receipt: row.step.receipt.clone(),
-                outcome: replica
-                    .apply(&row.step)
-                    .map_err(|e| format!("replica diverged: {e:?}"))?,
-                chain: row.chain,
-            }
-        };
-        if applied.outcome.cut != next {
-            return Err(format!("recovery skipped receipt {next}"));
-        }
-        if tally.s1_deferred_mode {
-            tally.step_published(&applied, replica.folded())?;
-        } else {
-            tally.step(&applied.receipt, replica.folded(), &applied.outcome)?;
-        }
-        *chain = applied.chain;
-    }
-    if let Some((reader, publisher)) = original {
-        if publisher.chain() != *chain {
-            return Err("republished history differs from recovery chain".into());
-        }
-        replica = Replica::at(replica.into_folded(), Some(reader.blob_store()), target, *chain);
-    }
-    tally.gaps.push((cur, target));
-    Ok(replica)
-}
+#[path = "decide/history.rs"]
+mod history;
+use history::advance_replica_forward;
 
 /// Lightweight decision/order submission payload handed off to the async submitter thread so
 /// IPC/socket writes and JSONL flushing never stall ring draining, without cloning `Folded`.
@@ -1862,6 +1803,7 @@ fn submitter_loop(
     tape: PathBuf,
     report: PathBuf,
     state_path: Option<PathBuf>,
+    mut reactor: reaction::Handle,
     slot: Arc<(Mutex<SubmitterSlot>, Condvar)>,
 ) -> Result<(), String> {
     let decisions = Submitter::decisions(&tape);
@@ -1897,6 +1839,7 @@ fn submitter_loop(
                     .map_err(|e| e.to_string());
                 let mut sent = Vec::new();
                 if recorded.is_ok() {
+                    reactor.publish(job.cut, made.plan)?;
                     for r in &made.requests {
                         let mut bytes = Vec::new();
                         r.encode(&mut bytes);
@@ -1944,7 +1887,7 @@ fn recover_live_gap(
     let target = follower.resumes_at();
     let replica = follower.take_replica();
     let repaired = advance_replica_forward(tape, replica, target, tally, chain)?;
-    if repaired.chain() != Some(*chain) || repaired.next() != target {
+    if repaired.chain() != Some(*chain) || repaired.next() > target {
         return Err("recovery did not join the publisher at the target".into());
     }
     follower.resume(repaired);
@@ -2076,6 +2019,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let blobs = TapeReader::open(&tape)
         .map_err(|e| format!("open tape: {e}"))?
         .blob_store();
+    // Start following publications before a potentially long checkpoint
+    // restore. Authority still comes exclusively from recorded decisions.
+    let reactor = reaction::Handle::start(&tape, &ring)?;
+    let mut snapshot = reactor.snapshot(&ring)?;
+    let mut market = market::Feed::open(&ring)?;
     let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
         .map_err(|e| format!("ring: {e}"))?;
     let mut tally = Tally::new_live()?;
@@ -2111,7 +2059,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         std::thread::Builder::new()
             .name("submitter".into())
             .spawn(move || {
-                if let Err(reason) = submitter_loop(tape, report, state_out, slot.clone()) {
+                if let Err(reason) = submitter_loop(tape, report, state_out, reactor, slot.clone()) {
                     let (lock, cvar) = &*slot;
                     if let Ok(mut guard) = lock.lock() {
                         guard.stopped = Some(reason);
@@ -2150,7 +2098,25 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if until.is_some_and(|end| frontier > end) {
             return Err("publisher passed its terminal cut".into());
         }
-        while tally.cut < frontier {
+        // An answer owns the cut that produced it. Inspect it between
+        // receipts, before any deferred catalog work or gap recovery.
+        let mut finished = None;
+        loop {
+            if searching.is_some() {
+                match answers.try_recv() {
+                    Ok(result) => {
+                        finished = Some(result);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        return Err("portfolio worker stopped".into());
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if tally.cut >= frontier {
+                break;
+            }
             match follower
                 .poll()
                 .map_err(|s| format!("ring stopped: {s:?}"))?
@@ -2168,14 +2134,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
         }
         let terminal = until == Some(tally.cut);
-        // At a finite recording's end every deferred observation must be applied
-        // before the one decision at that cut. Do not acknowledge just ring ingress.
-        if follower.view().cut_u64() > last_decided_cut && tally.has_s1_backlog() {
-            tally.drain_s1_budget(follower.view(), s1_slice)?;
-            if terminal && tally.has_s1_backlog() {
-                continue;
-            }
-        }
         let (lock, cvar) = &*slot;
         let submitter_idle = {
             let mut guard = lock.lock().map_err(|_| "the submitter lock is poisoned")?;
@@ -2188,17 +2146,15 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             guard.idle && guard.pending.is_none()
         };
         if let Some((cut, started)) = searching {
-            use std::sync::mpsc::TryRecvError;
-            let finished = match answers.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Disconnected) => return Err("portfolio worker stopped".into()),
-                Err(TryRecvError::Empty) if terminal => {
-                    Some(answers.recv().map_err(|_| "portfolio worker stopped")?)
-                }
-                Err(TryRecvError::Empty) => None,
-            };
+            if terminal && finished.is_none() {
+                finished = Some(answers.recv().map_err(|_| "portfolio worker stopped")?);
+            }
             if let Some(made) = finished {
                 searching = None;
+                let made = made.and_then(|mut decision| {
+                    conditional::prepare(&mut decision, &follower.folded().market, &mut snapshot)?;
+                    Ok(decision)
+                });
                 if let Ok(decision) = &made {
                     tally.register_sleeve_orders(&decision.sleeve_orders);
                     last_decided_cut = cut;
@@ -2217,6 +2173,17 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 cvar.notify_one();
                 continue;
             }
+        }
+        // Complete the finite recording's evidence before valuation at
+        // that cut. An earlier certified answer never waits for this.
+        market.drain(&mut follower, &mut tally)?;
+        if tally.cut > last_decided_cut && tally.has_s1_backlog() {
+            tally.drain_s1_budget(follower.view(), s1_slice)?;
+            if terminal && tally.has_s1_backlog() {
+                continue;
+            }
+        }
+        if searching.is_some() {
             if follower.published() == tally.cut {
                 std::thread::yield_now();
             }
@@ -2259,7 +2226,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 Some(t) => t.poll(cut),
                 None => &[],
             };
-            let prepared = tally.borrow_evidence(zstar_reads).and_then(|evidence| {
+            let read = market.read(&mut follower, &mut tally)?;
+            let prepared = tally.borrow_evidence(zstar_reads).and_then(|mut evidence| {
+                evidence.market = Some(read);
                 prepare_at(
                     follower.folded(),
                     &mut compiler,
@@ -2300,8 +2269,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         {
             continue;
         }
+        // A market-only publication can arrive without another custody
+        // step. Keep advancing the ordered feed even on a quiet ledger.
         match follower
-            .wait()
+            .poll()
             .map_err(|s| format!("ring stopped: {s:?}"))?
         {
             Followed::Step(applied) => {
@@ -2313,7 +2284,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 recover_live_gap(&tape, &mut follower, &mut tally, &mut chain)?;
                 moved = true;
             }
-            Followed::Level => {}
+            Followed::Level => std::thread::yield_now(),
         }
     }
 }
@@ -2692,7 +2663,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     "the evidence the decision at {cut} cites is not the tape's count"
                 ));
             }
-            let made = decide_at(
+            let mut made = decide_at(
                 fold.folded(),
                 &mut compiler,
                 evidence.as_ref(),
@@ -2704,6 +2675,9 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 *search_budget_hit,
             )?
             .ok_or_else(|| format!("a decision was recorded at cut {cut} with no funded pool"))?;
+            if let Some(cells) = recorded.get("market_cells") {
+                conditional::replay(&mut made, &fold.folded().market, cells)?;
+            }
             if made.record != recorded {
                 return Err(format!(
                     "the decision recorded at cut {cut} differs from its replay"
@@ -2806,7 +2780,7 @@ mod tests {
         let writer = TapeWriter::open(dir, TapeConfig::unbounded())
             .map_err(|e| format!("open tape writer: {e}"))?;
         let blobs = writer.blob_store();
-        let mut publisher = Publisher::new(Intake::with_blob_store(blobs.clone()));
+        let mut publisher = Publisher::new(Intake::exact_with_blob_store(blobs.clone()));
         publisher
             .ring(&ring, 128 << 20, 1, 0)
             .map_err(|e| format!("ring: {e}"))?;
@@ -2985,6 +2959,41 @@ mod tests {
             let first = rebuild(None)?;
             let restarted = rebuild(Some(first.clone()))?;
             assert_eq!(first.digest, restarted.digest);
+            // Exercise a cold restart across a pruned prefix, a gap and
+            // a writer still one receipt behind the ring. The empirical
+            // checkpoint is independent of the ops retention window.
+            let mut store = intake::ops::Store::open(dir, &intake::ops::identity())
+                .map_err(|e| e.to_string())?;
+            let mut raw = TapeReader::open(dir).map_err(|e| e.to_string())?;
+            let mut source = Publisher::new(Intake::exact_with_blob_store(blobs.clone()));
+            let mut append = |record: bool, store: &mut intake::ops::Store| -> Result<(), String> {
+                let env = raw.read_next().map_err(|e| e.to_string())?.ok_or("missing test row")?;
+                let Some(row) = source.take(&env).map_err(|e| e.to_string())? else { return Ok(()) };
+                if record {
+                    let count = intake::ops::Counted::of(source.fold().count(), &row.step.receipt);
+                    store.append(&row, count).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            };
+            for cut in 0..inc_seq {
+                if cut == 4 {
+                    store.resume_after_gap(cut).map_err(|e| e.to_string())?;
+                }
+                append(cut > 0 && cut != 3, &mut store)?;
+            }
+            store.flush().map_err(|e| e.to_string())?;
+            assert_eq!(first.digest, rebuild(Some(first.clone()))?.digest);
+            append(true, &mut store)?;
+            store.flush().map_err(|e| e.to_string())?;
+            assert_eq!(first.digest, rebuild(None)?.digest);
+            let mut partial = Tally::new_live()?;
+            let mut held = [0; 32];
+            let prefix = advance_replica_forward(
+                dir, Replica::new(Some(blobs.clone())), inc_seq, &mut partial, &mut held,
+            )?;
+            held[0] ^= 1;
+            let forged = Replica::at(prefix.into_folded(), Some(blobs.clone()), inc_seq, held);
+            assert!(advance_replica_forward(dir, forged, inc_seq + 1, &mut partial, &mut held).is_err());
             let mut wrong = first;
             wrong.source.chain[0] ^= 1;
             assert!(rebuild(Some(wrong)).is_err());

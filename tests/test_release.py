@@ -109,12 +109,19 @@ def test_capture_keeps_its_ops_store_and_a_oneshot_checkpoints_it_at_the_spacing
     host = json.loads((repo / "deploy/hosts/ashburn.json").read_text())
     assert host["ops"]["receipts"] > 0 and host["ops"]["states"]
     unit = (repo / "deploy/systemd/semarb-capture.service").read_text()
-    oneshot = (repo / "deploy/systemd/semarb-checkpoint.service").read_text().splitlines()
-    timer = (repo / "deploy/systemd/semarb-checkpoint.timer").read_text().splitlines()
     assert "--ops ${SEMARB_OPS}" not in unit
-    assert "ExecStart=/opt/semarb/current/capture checkpoint ${SEMARB_TAPE} --ops ${SEMARB_OPS}" in oneshot
-    assert "Type=oneshot" in oneshot and "OOMScoreAdjust=1000" in oneshot and "MemoryMax=25%" in oneshot
-    assert "OnUnitInactiveSec=1min" in timer and "WantedBy=timers.target" in timer
+    batch = next(plane["units"] for plane in host["cores"]["planes"] if plane.get("batch"))
+    for name, args in (
+        ("semarb-checkpoint", "--ops ${SEMARB_OPS}"),
+        ("semarb-custody-checkpoint", "--plane custody --ops ${SEMARB_OPS_CARRY} --keep newest"),
+    ):
+        oneshot = (repo / f"deploy/systemd/{name}.service").read_text().splitlines()
+        timer = (repo / f"deploy/systemd/{name}.timer").read_text().splitlines()
+        assert f"{name}.service" in batch
+        assert "EnvironmentFile=/data/operating/config/capture.env" in oneshot
+        assert "ExecStart=/opt/semarb/current/capture checkpoint ${SEMARB_TAPE} " + args in oneshot
+        assert "Type=oneshot" in oneshot and "OOMScoreAdjust=1000" in oneshot and "MemoryMax=25%" in oneshot
+        assert "OnUnitInactiveSec=1min" in timer and "WantedBy=timers.target" in timer
     assert "'SEMARB_OPS': host['ops']['receipts']," in release.START
     assert "env['SEMARB_OPS'] = str(host['ops']['receipts'])" in release.UPGRADE
     assert "'--ops', str(host['ops']['receipts'])" not in release.START
@@ -157,6 +164,8 @@ def test_each_plane_of_the_desk_holds_whole_cores_of_its_own():
     for i, plane in enumerate(planes):
         assert all(not plane & other for other in planes[i + 1 :])
         assert all(not group & plane or group <= plane for group in groups)
+    desk = next(cpulist(plane["cpus"]) for plane in cores["planes"] if "semarb-desk.service" in plane["units"])
+    assert len([group for group in groups if group <= desk]) >= 2, "reaction and strategy share a core"
     batch = [plane for plane in cores["planes"] if plane.get("batch")]
     assert len(batch) == 1 and "semarb-checkpoint.service" in batch[0]["units"]
     assert "thread_siblings_list" in release.PLACE and "the host file states sibling groups" in release.PLACE
