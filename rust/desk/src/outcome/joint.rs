@@ -1626,39 +1626,50 @@ fn build_funding(
             let slot = standing.entry(u.route_id).or_insert_with(Q::zero);
             *slot = slot.add(&u.quantity);
         }
+        // IDs are allocated as segments change. Live and replay may
+        // allocate them in different orders. Number rows by the first
+        // consuming column and leg, independent of those local addresses.
+        let mut order = Vec::new();
         let mut uses: BTreeMap<u64, Vec<(usize, Q)>> = BTreeMap::new();
         for (c, u) in depth.touches() {
             budget.check()?;
-            uses.entry(u.route_id)
-                .or_default()
-                .push((c, u.quantity.over(Sign::Pos, &positive(&columns[c].units)?)));
+            let users = uses.entry(u.route_id).or_insert_with(|| {
+                order.push(u.route_id);
+                Vec::new()
+            });
+            users.push((c, u.quantity.over(Sign::Pos, &positive(&columns[c].units)?)));
         }
-        // Every alias used by an outstanding or proposed order consumes its
-        // canonical resource once. Untouched routes add zero to every row.
+        let mut resources = Vec::new();
         let mut by_resource = BTreeMap::<u64, Vec<exact::liquidity::RouteCapacity>>::new();
-        for id in uses.keys().chain(standing.keys()).copied().collect::<std::collections::BTreeSet<_>>() {
+        for id in order {
             budget.check()?;
             let route = inventory.route_capacity(id).ok_or("missing portfolio route")?;
-            by_resource.entry(route.resource_id).or_default().push(route);
-        }
-        for (route_id, users) in &uses {
-            budget.check()?;
-            let route = inventory.route_capacity(*route_id).ok_or("missing portfolio route")?;
-            let held = match standing.get(route_id) {
+            let held = match standing.get(&id) {
                 Some(q) => q.clone(),
                 None => Q::zero(),
             };
-            let r = rows.row(route.capacity.sub(&held));
-            for (c, q) in users {
-                rows.add(r, *c, q.clone());
+            let row = rows.row(route.capacity.sub(&held));
+            for (c, quantity) in &uses[&id] {
+                rows.add(row, *c, quantity.clone());
+            }
+            by_resource.entry(route.resource_id).or_insert_with(|| {
+                resources.push(route.resource_id);
+                Vec::new()
+            }).push(route);
+        }
+        // Standing uses on aliases outside the proposed routes still draw
+        // on their shared resource. Count each alias once.
+        for id in standing.keys().filter(|id| !uses.contains_key(id)) {
+            budget.check()?;
+            let route = inventory.route_capacity(*id).ok_or("missing reserved route")?;
+            if let Some(routes) = by_resource.get_mut(&route.resource_id) {
+                routes.push(route);
             }
         }
-        for (id, routes) in &by_resource {
+        for id in resources {
             budget.check()?;
-            if !routes.iter().any(|route| uses.contains_key(&route.id)) {
-                continue;
-            }
-            let resource = inventory.resource_capacity(*id).ok_or("missing shared depth")?;
+            let routes = &by_resource[&id];
+            let resource = inventory.resource_capacity(id).ok_or("missing shared depth")?;
             let mut held = Q::zero();
             for route in routes {
                 if let Some(q) = standing.get(&route.id) {
