@@ -20,14 +20,14 @@
 //!   value as its mean;
 //! - the rounding the text declares. A threshold on the rounded value is a threshold on the raw
 //!   one at the rounding boundary, and the band there holds both readings of a tie;
-//! - its error, measured on the path. Every recorded window is a trial: at a lead the octave
-//!   states, the head states its band with what was published by then, and the window's recorded
+//! - its error, measured on the path. At each lead the head states its band
+//!   with what was published by then, and the window's recorded
 //!   values resolve it. The trials of one series and lead octave run one after another, each
 //!   stated after the last resolved, so how often the realized value fell at or below each level
 //!   of the band is a martingale count, bounded at every trial count at once. The law at a
 //!   decision is those bounds, at the band's levels;
-//! - how often the recorded series disagrees with what a venue computes of it from the same
-//!   publication (Kalshi's trailing average at each second), bounded the same way and added.
+//! - how often the recorded series disagrees with the venue statistic for that duration and
+//!   closure. Score every statement, and use disjoint windows for the measurement bound.
 //!
 //! The model's arithmetic is binary floating point: it states probabilities, and every
 //! probability it hands on is rounded outward to an exact rational.
@@ -1081,12 +1081,16 @@ impl Stratum {
     }
 }
 
-/// How often a series as recorded disagrees with what a venue computed of it, by series.
+/// All window comparisons remain observable. Only disjoint windows form trials
+/// for the measurement law. Select them by their clock alone, before scoring.
 #[derive(Clone, Default)]
 pub struct Agreement {
     pub first: u64,
     pub compared: u64,
     pub disagreed: u64,
+    pub trials: u64,
+    pub misses: u64,
+    last_sample_ms: Option<i64>,
     /// Statements whose label states no rounding: never compared.
     pub unstated: u64,
 }
@@ -1145,7 +1149,7 @@ pub struct Head {
     /// Venue statements of a trailing mean awaiting their window's values: the series, the
     /// window (with the places the statement is rounded to) and the stated value.
     pending: Vec<(Series, Program, Q)>,
-    pub agreement: BTreeMap<Series, Agreement>,
+    pub agreement: BTreeMap<(Series, i64, Closure), Agreement>,
     pub strata: BTreeMap<(Series, i64, Closure, u32, i64), Stratum>,
     evidence: sha2::Sha256,
     encoding: Vec<u8>,
@@ -1255,7 +1259,8 @@ impl Head {
             };
             let mean = sum.over(Sign::Pos, &PosQ::whole(n));
             let next = count(self.agreement.len());
-            let agreement = self.agreement.entry(series).or_insert_with(|| Agreement {
+            let key = (series, program.seconds, program.closure);
+            let agreement = self.agreement.entry(key).or_insert_with(|| Agreement {
                 first: next,
                 ..Agreement::default()
             });
@@ -1264,9 +1269,15 @@ impl Head {
                 agreement.unstated += 1;
                 continue;
             };
+            let (first, last) = program.window_bounds();
+            let trial = agreement.last_sample_ms.is_none_or(|through| first > through);
+            let miss = u64::from(!agrees(&mean, &stated, places));
             agreement.compared += 1;
-            if !agrees(&mean, &stated, places) {
-                agreement.disagreed += 1;
+            agreement.disagreed += miss;
+            if trial {
+                agreement.trials += 1;
+                agreement.misses += miss;
+                agreement.last_sample_ms = Some(last);
             }
         }
         self.pending = keep;
@@ -1303,7 +1314,7 @@ impl Head {
         };
         // A series no venue statement has been held against is measured by none: its
         // measurement bound is then the whole of the unit interval.
-        let agreement = match self.agreement.get(&series) {
+        let agreement = match self.agreement.get(&(series, program.seconds, program.closure)) {
             Some(a) => a.clone(),
             None => Agreement {
                 first: count(self.agreement.len()),
@@ -1336,7 +1347,7 @@ impl Head {
     /// A digest of the head's recorded paths and measurement counts for deterministic replay.
     pub fn digest(&self) -> [u8; 32] {
         let mut h = crate::markout::Sha256::new();
-        h.update(b"semarb:observation-head:v2");
+        h.update(b"semarb:observation-head:v3");
         h.update(self.evidence.clone().finalize());
         for (series, path) in &self.paths {
             crate::markout::field(&mut h, &series.publisher.0);
@@ -1348,12 +1359,16 @@ impl Head {
             }
             h.update(path.conflicts.to_le_bytes());
         }
-        for (series, a) in &self.agreement {
+        for ((series, seconds, closure), a) in &self.agreement {
             crate::markout::field(&mut h, &series.publisher.0);
             crate::markout::field(&mut h, &series.publisher.1);
             crate::markout::field(&mut h, &series.id);
+            h.update(seconds.to_le_bytes());
+            h.update([u8::from(*closure == Closure::StartOpenEndClosed)]);
             h.update(a.compared.to_le_bytes());
             h.update(a.disagreed.to_le_bytes());
+            h.update(a.trials.to_le_bytes());
+            h.update(a.misses.to_le_bytes());
         }
         h.finalize()
     }
@@ -1710,13 +1725,24 @@ impl Calibrated {
     /// from: its most, from the venue comparisons.
     pub fn measurement(&self) -> f64 {
         let a = &self.agreement;
-        let n = a.compared;
+        let n = a.trials;
+        if n == 0 {
+            return 1.0;
+        }
         let log_inv = self.log_inv(a.first) + (f(n) * (f(n) + 1.0)).ln();
-        kl_bounds(n, a.disagreed, log_inv).1
+        kl_bounds(n, a.misses, log_inv).1
     }
 
     /// Bounds on `P(fixing < k)` (`strict`) or `P(fixing <= k)`, as exact rationals.
     pub fn below(&self, k: &Q, strict: bool) -> Result<(Q, Q), Refusal> {
+        let (lo, hi) = self.recorded_below(k, strict)?;
+        let m = up(self.measurement());
+        Ok((lo.sub(&m).max(&Q::zero()), hi.add(&m).min(&Q::one())))
+    }
+
+    /// Push the recorded variable through a whole event before applying the chance
+    /// the publisher and settlement disagree. Every endpoint shares that event.
+    pub(super) fn recorded_below(&self, k: &Q, strict: bool) -> Result<(Q, Q), Refusal> {
         let c = self.law.boundary(k, strict)?;
         let (lo, hi) = if let Some(mean) = self.law.exact_mean() {
             // Every second published: the mean is exact, and so is which side of `c` it is.
@@ -1734,8 +1760,7 @@ impl Calibrated {
             self.stratum
                 .calibrated(model_lo, model_hi, self.log_inv(self.stratum.first))
         };
-        let m = self.measurement();
-        Ok((down(lo - m), up(hi + m)))
+        Ok((down(lo), up(hi)))
     }
 }
 

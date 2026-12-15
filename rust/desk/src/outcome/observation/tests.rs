@@ -215,10 +215,13 @@ fn every_recorded_window_mean_equals_kalshis_average() {
     assert_ne!(head.digest(),amended.digest());
     assert_eq!(head.digest(),head.snapshot().digest());
     let full: Vec<&Row> = rows.iter().filter(|r| r.ticks == 60).collect();
-    let agreement = head.agreement.get(&brti()).expect("compared");
+    let key = (brti(), program.seconds, program.closure);
+    let agreement = head.agreement.get(&key).expect("compared");
     assert_eq!(agreement.disagreed, 0);
     assert_eq!(agreement.compared, u64::try_from(full.len()).expect("count"));
     assert!(agreement.compared > 3300);
+    assert_eq!(agreement.trials, agreement.compared.div_ceil(60));
+    assert_eq!(agreement.misses, 0);
     for row in full {
         let program = Program::of(&fixing(row.ms)).expect("program");
         let law = Law::at(&program, path, row.ms).expect("a law");
@@ -253,8 +256,10 @@ fn a_missing_or_altered_second_is_seen() {
 
     let bumped = rows[2000].ms;
     let head = fed(&rows, None, Some(bumped));
-    let agreement = head.agreement.get(&brti()).expect("compared");
+    let key = (brti(), 60, Closure::StartClosedEndOpen);
+    let agreement = head.agreement.get(&key).expect("compared");
     assert_eq!(agreement.disagreed, 60, "each window holding the second, and only those");
+    assert_eq!(agreement.misses, 1);
 
     let mut head = Head::new(&risk());
     for row in &rows {
@@ -267,13 +272,37 @@ fn a_missing_or_altered_second_is_seen() {
             head.observe(&event).expect("a tick");
         }
     }
-    let agreement = head.agreement.get(&brti()).expect("held");
+    let agreement = head.agreement.get(&key).expect("held");
     assert_eq!(agreement.compared, 0);
     assert!(agreement.unstated > 3300);
 }
 
-/// Positive control on rounding: for every recorded window, the fixing's own value is its knot,
-/// and the head states it is not below it and is at or below it, to its measurement bound.
+#[test]
+fn partial_quarter_and_rolling_comparisons_have_separate_evidence() {
+    let rows = rows();
+    let t = 1_797_223_441_000;
+    let end = rows.iter().position(|r| r.ms == t).expect("recorded quarter");
+    let mut head = fed(&rows[end - 60..=end], None, None);
+    let rolling = (brti(), 60, Closure::StartClosedEndOpen);
+    let before = head.agreement[&rolling].compared;
+    let mut partial = kalshi_average(t, &rows[end].value);
+    if let Event::StreamTick { stream_label, .. } = &mut partial {
+        *stream_label = "trailing_mean 1 start_open_end_closed quarter_hour round 8".into();
+    }
+    head.observe(&partial).unwrap();
+    head.observe(&partial).unwrap();
+    let one = &head.agreement[&(brti(), 1, Closure::StartOpenEndClosed)];
+    assert_eq!((one.compared, one.trials, one.misses), (2, 1, 0));
+    if let Event::StreamTick { stream_label, .. } = &mut partial {
+        *stream_label = "trailing_mean 60 start_open_end_closed quarter_hour round 8".into();
+    }
+    head.observe(&partial).unwrap();
+    assert_eq!(head.agreement[&(brti(), 60, Closure::StartOpenEndClosed)].misses, 1);
+    assert_eq!(head.agreement[&rolling].compared, before);
+    assert_eq!(head.agreement[&rolling].disagreed, 0);
+}
+
+/// For every recorded window the measured interval includes the fixing on its own knot.
 #[test]
 fn the_realized_fixing_is_exactly_on_its_own_knot() {
     let rows = rows();
@@ -298,7 +327,11 @@ fn the_realized_fixing_is_exactly_on_its_own_knot() {
         };
         let fixing_value = cents.over(Sign::Pos, &hundred);
         let m = calibrated.measurement();
-        assert!(m < 0.01, "measured on thousands of agreements: {m}");
+        let a = &calibrated.agreement;
+        let n = f(a.trials);
+        // With zero misses the one-sided KL equation has this analytic solution.
+        let log_budget = calibrated.log_inv(a.first) + (n * (n + 1.0)).ln();
+        assert!((m - (1.0 - (-log_budget / n).exp())).abs() < 1e-12);
         let (lo, hi) = calibrated.below(&fixing_value, true).expect("bounds");
         assert!(lo.is_zero() && q_f64(&hi) <= m + 1e-9);
         let (lo, hi) = calibrated.below(&fixing_value, false).expect("bounds");
@@ -581,6 +614,10 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         .iter()
         .find(|(r, _)| *r == Resolution::Determined(Q::one()))
         .expect("yes range");
+    let (_, left_hi) = calibrated.recorded_below(&range_regions.knots[0], true).unwrap();
+    let (right_lo, _) = calibrated.recorded_below(&range_regions.knots[1], true).unwrap();
+    let measured = up(calibrated.measurement());
+    assert!(yes_range.1.0 == right_lo.sub(&left_hi).sub(&measured).max(&Q::zero()));
     assert!(
         q_f64(&yes_range.1 .0) > 0.5 && q_f64(&yes_range.1 .1) <= 1.0,
         "range bucket around spot should have strong lower bound: [{}, {}]",

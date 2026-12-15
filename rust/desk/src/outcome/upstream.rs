@@ -22,8 +22,8 @@ impl Distribution {
     fn of(knots: &[Q], calibrated: &Calibrated) -> Result<Self, Refusal> {
         let mut edges = vec![(Q::zero(), Q::zero())];
         for knot in knots {
-            edges.push(calibrated.below(knot, true)?);
-            edges.push(calibrated.below(knot, false)?);
+            edges.push(calibrated.recorded_below(knot, true)?);
+            edges.push(calibrated.recorded_below(knot, false)?);
         }
         edges.push((Q::one(), Q::one()));
         // Intersect with CDF monotonicity, never truncate a contradiction to zero width.
@@ -78,7 +78,9 @@ pub(super) fn marginal(
             distinct.push(outcome);
         }
     }
-    let error = up(error);
+    // On measurement failure the entire fixing can move. Its probability bounds
+    // lost mass once for any event, including both tails of a range.
+    let error = up(error).add(&up(calibrated.measurement()));
     Ok(distinct
         .into_iter()
         .map(|outcome| {
@@ -162,9 +164,9 @@ fn order(a: &Q, b: &Q) -> std::cmp::Ordering {
 
 impl Group {
     fn push_forward(self, laws: &mut Vec<Law>) -> Result<(), Refusal> {
-        let error = self.readings.iter().fold(Q::zero(), |e, r| e.add(&r.error));
+        let error = self.readings.iter().fold(up(self.calibrated.measurement()), |e, r| e.add(&r.error));
         if error.compare(&Q::one()) != Cmp::Less {
-            return Err("joint fixing authority error covers the unit interval");
+            return Err("joint fixing measurement and authority errors cover the unit interval");
         }
         let mut knots: Vec<Q> = self
             .readings
