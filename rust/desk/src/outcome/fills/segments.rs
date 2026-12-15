@@ -5,10 +5,7 @@ use crate::outcome::{
     joint::FillBlock,
     menu::{BatchId, Menu},
 };
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 type Name = (String, Key);
 type Counts = BTreeMap<String, u64>;
@@ -18,39 +15,130 @@ pub(super) struct Segment {
     pub refusals: Counts,
 }
 
+// The key directory survives repricing and changes in row counts. Offsets
+// belong to the current publication alone, so an older search can finish
+// against its own law order even as listing membership changes.
+#[derive(Default, Clone)]
+pub(super) struct Directory {
+    keys: Vec<Arc<Key>>,
+    positions: BTreeMap<Arc<Key>, Vec<usize>>,
+}
+
+impl Directory {
+    fn retire(&mut self, slot: usize) {
+        let key = self.keys.pop().expect("retiring last native slot");
+        let positions = self.positions.get_mut(&key).expect("published native key");
+        assert_eq!(positions.pop(), Some(slot));
+        if positions.is_empty() {
+            self.positions.remove(&key);
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        while self.keys.len() > len {
+            self.retire(self.keys.len() - 1);
+        }
+    }
+
+    fn bind(shared: &mut Arc<Self>, slot: usize, key: &Key) {
+        if shared.keys.get(slot).is_some_and(|old| old.as_ref() == key) {
+            return;
+        }
+        let directory = Arc::make_mut(shared);
+        let key = Arc::new(key.clone());
+        if let Some(old) = directory.keys.get_mut(slot) {
+            let positions = directory
+                .positions
+                .get_mut(old)
+                .expect("published native key");
+            positions.remove(positions.binary_search(&slot).expect("native slot"));
+            if positions.is_empty() {
+                directory.positions.remove(old);
+            }
+            *old = key.clone();
+        } else {
+            directory.keys.push(key.clone());
+        }
+        let positions = directory.positions.entry(key).or_default();
+        positions.insert(positions.partition_point(|&i| i < slot), slot);
+    }
+}
+
 #[derive(Default)]
 pub struct FillLaws {
-    segments: Vec<Arc<Segment>>,
+    segments: Vec<(usize, Arc<Segment>)>,
+    native: Vec<usize>,
+    other: Vec<usize>,
+    directory: Arc<Directory>,
     count: usize,
 }
 
 impl FillLaws {
+    pub(super) fn start(index: &mut super::FillIndex) -> Self {
+        Self {
+            directory: std::mem::take(&mut index.directory),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn publish(&mut self, index: &mut super::FillIndex) {
+        if self.directory.keys.len() > self.native.len() {
+            Arc::make_mut(&mut self.directory).truncate(self.native.len());
+        }
+        index.directory = self.directory.clone();
+    }
+
     pub fn law_count(&self) -> usize {
         self.count
     }
 
-    pub(in crate::outcome) fn blocks(&self) -> impl Iterator<Item = &FillBlock> {
-        self.segments.iter().map(|segment| &segment.laws)
+    fn block(&self, i: usize) -> (usize, &FillBlock) {
+        let (offset, segment) = &self.segments[i];
+        (*offset, &segment.laws)
+    }
+
+    pub(in crate::outcome) fn native(
+        &self,
+        key: &Key,
+    ) -> impl Iterator<Item = (usize, &FillBlock)> {
+        self.directory
+            .positions
+            .get(key)
+            .into_iter()
+            .flatten()
+            .map(|&slot| self.block(self.native[slot]))
+    }
+
+    pub(in crate::outcome) fn other(&self) -> impl Iterator<Item = (usize, &FillBlock)> {
+        self.other.iter().map(|&i| self.block(i))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Law> {
         self.segments
             .iter()
-            .flat_map(|segment| segment.laws.rows.iter())
+            .flat_map(|(_, segment)| segment.laws.rows.iter())
     }
 
     pub(super) fn push(&mut self, segment: &Arc<Segment>, totals: &mut Counts) {
         for (reason, count) in &segment.refusals {
             *totals.entry(reason.clone()).or_default() += count;
         }
-        if !segment.laws.rows.is_empty() {
-            self.count += segment.laws.rows.len();
-            self.segments.push(segment.clone());
+        if segment.laws.rows.is_empty() {
+            return;
         }
+        if let Some(key) = segment.laws.native_key() {
+            Directory::bind(&mut self.directory, self.native.len(), key);
+            self.native.push(self.segments.len());
+        } else {
+            self.other.push(self.segments.len());
+        }
+        self.segments.push((self.count, segment.clone()));
+        self.count += segment.laws.rows.len();
     }
 }
 
 pub(super) struct Cached {
+    pub seen: bool,
     inputs: Inputs,
     orders: BatchId,
     pub segment: Arc<Segment>,
@@ -85,9 +173,11 @@ impl Inputs {
         let prints = flow.tracks(&name);
         // A retained batch already established all legs have the same
         // native key. A newly tracked queue must still exclude passives.
-        if prints || !prior.get(&name).is_some_and(|old| {
-            old.orders.ptr_eq(&menu.alternatives.identity())
-        }) {
+        if prints
+            || !prior
+                .get(&name)
+                .is_some_and(|old| old.orders.ptr_eq(&menu.alternatives.identity()))
+        {
             for alt in &menu.alternatives[1..] {
                 let [leg] = alt.legs.as_slice() else {
                     return None;
@@ -109,11 +199,65 @@ impl Inputs {
         })
     }
 
-    pub fn bind(self, menu: &Menu, segment: Arc<Segment>) -> Cached {
+    pub fn bind(self, menu: &Menu, segment: Arc<Segment>, seen: bool) -> Cached {
         Cached {
+            seen,
             inputs: self,
             orders: menu.alternatives.identity(),
             segment,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outcome::{credal::OrderRef, tests::decision::one_take};
+
+    #[test]
+    fn native_offsets_follow_repricing_duplicates_replacement_and_retirement() {
+        let (_, _, leg) = one_take(10);
+        let order = OrderRef::of(&leg);
+        let mut other = order.clone();
+        other.listing.1.push(0);
+        let contact = |order: &OrderRef| Law::Contact {
+            order: Box::new(order.clone()),
+            upper: Q::one(),
+        };
+        let group = |rows| {
+            Arc::new(Segment {
+                laws: FillBlock::new(rows),
+                refusals: Counts::new(),
+            })
+        };
+        let a = group(vec![contact(&order)]);
+        let b = group(vec![contact(&other)]);
+        let pair = group(vec![contact(&order), contact(&other)]);
+        let mut index = super::super::FillIndex::default();
+        let mut publish = |blocks: &[&Arc<Segment>]| {
+            let mut output = FillLaws::start(&mut index);
+            for block in blocks {
+                output.push(block, &mut Counts::new());
+            }
+            output.publish(&mut index);
+            output
+        };
+        let offsets = |laws: &FillLaws, order: &OrderRef| {
+            laws.native(&order.listing)
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+        };
+        let first = publish(&[&a, &b, &a]);
+        let shifted = publish(&[&pair, &a, &b, &a]);
+        assert!(Arc::ptr_eq(&first.directory, &shifted.directory));
+        assert_eq!(offsets(&shifted, &order), [2, 4]);
+        assert_eq!(shifted.other().map(|(i, _)| i).collect::<Vec<_>>(), [0]);
+        let revised = publish(&[&b, &a]);
+        assert_eq!(offsets(&revised, &order), [1]);
+        assert_eq!(offsets(&revised, &other), [0]);
+        assert_eq!(offsets(&first, &order), [0, 2]);
+        let empty = publish(&[]);
+        assert!(empty.directory.positions.is_empty());
+        assert_eq!(offsets(&publish(&[&a]), &order), [0]);
     }
 }

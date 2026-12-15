@@ -12,7 +12,7 @@ use crate::outcome::{
     world::{PoolAccount, WorldGrid},
 };
 use exact::schema::Side;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -84,19 +84,26 @@ pub(super) struct Family<'a> {
     pub branches: &'a [ConditionalLaw],
 }
 
+pub(super) struct Rules<'a> {
+    active: &'a LawBook<'a>,
+    coupled: &'a BTreeSet<Key>,
+    conditional: BTreeSet<&'a Key>,
+}
+
 impl Family<'_> {
     pub fn index<'a>(
         &'a self,
+        coupled: &'a BTreeSet<Key>,
         budget: &Budget<'_>,
-    ) -> Result<BTreeMap<&'a Key, Requirements>, BuildError> {
-        let mut rows = self.active.requirements().clone();
+    ) -> Result<Rules<'a>, BuildError> {
+        let mut conditional = BTreeSet::new();
         for branch in self.branches {
             budget.check()?;
             for (_, key) in &branch.claims {
-                rows.entry(key).or_default().coupled = true;
+                conditional.insert(key);
             }
         }
-        Ok(rows)
+        Ok(Rules { active: self.active, coupled, conditional })
     }
 }
 
@@ -157,23 +164,23 @@ struct Cached {
     result: ResultKind,
 }
 
-pub(super) fn requirements(menu: &Menu, rules: &BTreeMap<&Key, Requirements>) -> Option<Requirements> {
+pub(super) fn requirements(menu: &Menu, rules: &Rules<'_>) -> Option<Requirements> {
     let [claim] = menu.domain.claims.as_slice() else {
         return None;
     };
     if !menu.holdings.is_empty() || !menu.working.is_empty() || !menu.reserved_uses.is_empty() {
         return None;
     }
-    let row = match rules.get(&claim.listing) {
-        Some(row) => *row,
-        None => Requirements::default(),
-    };
+    if rules.coupled.contains(&claim.listing) || rules.conditional.contains(&claim.listing) {
+        return None;
+    }
+    let row = rules.active.requirements(&claim.listing);
     (!row.coupled).then_some(row)
 }
 
 pub(super) fn reuse(
     menu: &Menu,
-    rules: &BTreeMap<&Key, Requirements>,
+    rules: &Rules<'_>,
     bankroll: &BankrollState,
     scale: &super::PosQ,
 ) -> Option<ResultKind> {
@@ -199,7 +206,7 @@ pub(super) fn reuse(
 
 pub(super) fn remember(
     menu: &Menu,
-    rules: &BTreeMap<&Key, Requirements>,
+    rules: &Rules<'_>,
     pools: &Arc<[PoolAccount]>,
     numeraire: &Key,
     scale: &super::PosQ,
@@ -225,7 +232,7 @@ pub(super) fn witness(
     menu: &Menu,
     columns: &[(usize, Column, Debits)],
     bankroll: &BankrollState,
-    rules: &BTreeMap<&Key, Requirements>,
+    rules: &Rules<'_>,
     budget: &Budget<'_>,
 ) -> Result<Option<Witness>, BuildError> {
     let Some(fills) = requirements(menu, rules) else {
@@ -343,13 +350,18 @@ mod tests {
         };
         let first = price(&scoped);
         assert_eq!(first.columns.len(), 1);
+        let rules = Rules {
+            active: &base,
+            coupled: &BTreeSet::new(),
+            conditional: BTreeSet::new(),
+        };
         assert!(matches!(
-            reuse(&scoped.menus[0], &BTreeMap::new(), &funds, &first.wealth_scale),
+            reuse(&scoped.menus[0], &rules, &funds, &first.wealth_scale),
             Some(ResultKind::Retain)
         ));
         assert!(first.shares_exposure(&price(&scoped)));
         scoped.menus[0].domain = original;
-        assert!(reuse(&scoped.menus[0], &BTreeMap::new(), &funds, &first.wealth_scale).is_none());
+        assert!(reuse(&scoped.menus[0], &rules, &funds, &first.wealth_scale).is_none());
         let revised = price(&scoped);
         assert_eq!(revised.projected_columns(), 1);
         assert!(revised.columns.is_empty());
@@ -367,7 +379,11 @@ mod tests {
             .assemble_bounded(&base, &BTreeMap::new(), None)
             .unwrap()
             .unwrap();
-        let rules = BTreeMap::new();
+        let rules = Rules {
+            active: &base,
+            coupled: &BTreeSet::new(),
+            conditional: BTreeSet::new(),
+        };
         let scale = &joint.wealth_scale;
         let menu = &scoped.menus[0];
         let Some(ResultKind::Project(proof, tick)) = reuse(menu, &rules, &funds, scale) else {
@@ -375,13 +391,7 @@ mod tests {
         };
         assert_eq!(Some(proof.world), joint.adverse_world(&leg.listing));
         assert!(tick == Some(joint.precision.clone()));
-        let coupled = BTreeMap::from([(
-            &leg.listing,
-            Requirements {
-                coupled: true,
-                ..Default::default()
-            },
-        )]);
+        let coupled = Rules { conditional: BTreeSet::from([&leg.listing]), ..rules };
         assert!(reuse(menu, &coupled, &funds, scale).is_none());
         let prior = funds.pools[0].available_cash.clone();
         funds.pools[0].available_cash = Q::zero();
