@@ -1648,7 +1648,12 @@ fn read_ahead(
                     } else {
                         passed = Some(env.seq.0 + 1);
                     }
-                } else {
+                } else if dry {
+                    // The archive has yet to write the next receipt. A turn that ended at its
+                    // bound of receipts, every one of them the market's alone, left the reader
+                    // with more to read, and reads on at once: a fold that waited here after
+                    // each such turn read a tape of market frames at the turn's bound a
+                    // millisecond and never came level with its sequencer.
                     thread::sleep(ARCHIVE_WAIT);
                 }
             }
