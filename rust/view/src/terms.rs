@@ -1352,16 +1352,16 @@ impl ResolvedVenueTerms {
         &self,
         role: Option<TermRole>,
     ) -> Vec<(&FeeSchedule, &Option<(Rounding, PosQ)>)> {
-        let taker = self.taker_fee.as_ref().ok()
+        let taker = self.taker_fee.iter()
             .map(|fee| (fee, &self.taker_trade_rounding));
         let maker = self
             .maker_fee
             .as_ref()
             .map(|fee| (fee, &self.maker_trade_rounding));
         match role {
-            Some(TermRole::Taker) => taker.into_iter().collect(),
+            Some(TermRole::Taker) => taker.collect(),
             Some(TermRole::Maker) => maker.into_iter().collect(),
-            None => taker.into_iter().chain(maker).collect(),
+            None => taker.chain(maker).collect(),
         }
     }
 
