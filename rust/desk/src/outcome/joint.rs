@@ -171,6 +171,7 @@ pub enum Tier {
 }
 
 /// The decision at one cut.
+#[derive(Clone)]
 pub struct Decision {
     /// `None` where holding is kept.
     pub tier: Option<Tier>,
@@ -180,8 +181,8 @@ pub struct Decision {
     pub changed: Vec<usize>,
     /// The worst cases of what is taken and of holding; `None` where the cut offers no act at
     /// all, so holding is all there is and nothing is compared.
-    pub chosen: Option<WorstCase>,
-    pub holding: Option<WorstCase>,
+    pub chosen: Option<Arc<WorstCase>>,
+    pub holding: Option<Arc<WorstCase>>,
     /// Exact certified same-law log-growth lower bound `inf_{P in K} E_P[log(W_chosen / W_hold)]`
     /// when `hold` varies across `Γ` and same-law dominance certified the act.
     pub same_law_lower: Option<Q>,
@@ -1412,7 +1413,18 @@ pub struct PricingCut<'a> {
 #[derive(Default)]
 pub struct FundingState(std::sync::Mutex<Option<Arc<Geometry>>>);
 
+/// The geometry owns this answer, so any native funding, depth or
+/// column edit invalidates it before a new problem can consult it.
+struct Comparison {
+    domain: Arc<FactoredDomain>,
+    precision: Q,
+    eligible: Vec<bool>,
+    goal: Goal,
+    decision: Decision,
+}
+
 struct Geometry {
+    comparison: std::sync::Mutex<Option<Comparison>>,
     capital: BankrollState,
     identities: Vec<std::sync::Weak<super::menu::Orders>>,
     exposure: Arc<ExposureIndex>,
@@ -1903,6 +1915,7 @@ fn compile_geometry(
         SparseMatrix { rows: n_rows, columns: native + n_rows, coefficients },
     );
     Ok(Geometry {
+        comparison: Default::default(),
         capital: bankroll.clone(),
         identities,
         exposure: Arc::new(exposure),
@@ -2319,7 +2332,7 @@ fn assemble_until(
                 scopes,
                 bounds: credal_rows.bounds,
                 columns: native,
-            },
+            }.into(),
             portfolio_a: funding.exposure.matrix.clone(),
             portfolio_b: funding.bounds.clone(),
         },
@@ -2694,9 +2707,47 @@ impl PricingCut<'_> {
             if budget.check().is_err() {
                 break;
             }
-            let decision = proposer::factored::with_interrupt(interrupt.clone(), || {
+            // Only the original active comparison is shared. Future laws,
+            // shadow repricing and residual reservations have their own K or rows.
+            let reusable = searches == 0 && self.state.is_some() && !joint.columns.is_empty()
+                && self.family.as_ref().is_some_and(|family| std::ptr::eq(family.active, credal));
+            let solve = || proposer::factored::with_interrupt(interrupt.clone(), || {
                 fast::decide_exact(&joint, sleeves, &col_sleeves, deadline, goal, None)
-            })?;
+            });
+            let decision = if reusable {
+                let funding = match self.funding(&budget) {
+                    Ok(value) => value,
+                    Err(BuildError::Interrupted) => break,
+                    Err(BuildError::Invalid(reason)) => return Err(reason),
+                };
+                let eligible: Vec<_> = col_sleeves.iter().map(|&s| sleeves.is_active(s)).collect();
+                let slot = || funding.comparison.lock().map_err(|_| "comparison state poisoned");
+                let prior = slot()?.take();
+                let matched = prior.filter(|saved| {
+                    saved.goal == goal && saved.precision == joint.precision
+                        && saved.eligible == eligible && saved.domain == joint.problem.domain
+                });
+                if let Some(saved) = matched {
+                    let mut decision = saved.decision.clone();
+                    decision.refusals.clone_from(&joint.refusals);
+                    *slot()? = Some(saved);
+                    decision
+                } else {
+                    let decision = solve()?;
+                    if !decision.timed_out {
+                        *slot()? = Some(Comparison {
+                            domain: joint.problem.domain.clone(),
+                            precision: joint.precision.clone(),
+                            eligible,
+                            goal,
+                            decision: decision.clone(),
+                        });
+                    }
+                    decision
+                }
+            } else {
+                solve()?
+            };
             if decision.timed_out {
                 break;
             }

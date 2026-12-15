@@ -102,7 +102,7 @@ fn problem(b_yes_floor: Q, extra: Option<(Q, usize)>) -> FactoredProblem {
             scopes: vec![a, b],
             bounds,
             columns: native,
-        },
+        }.into(),
         portfolio_a: SparseMatrix {
             rows,
             columns: native + rows,
