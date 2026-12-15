@@ -340,10 +340,14 @@ pub(super) fn solve(
     keys: &[FlowKey],
     points: &[Trial],
 ) -> Result<Vec<Vec<Term>>, String> {
-    let axes = points[0].history.keys().cloned().collect::<Vec<_>>();
-    if points.iter().any(|t| t.history.keys().ne(axes.iter())) {
-        return Err("misaligned history coordinates".into());
-    }
+    // A program must be defined on every history it explains. For example, a
+    // word determination can share the strike but supply no numeric difference.
+    let axes = points[0]
+        .history
+        .keys()
+        .filter(|axis| points.iter().all(|trial| trial.history.contains_key(*axis)))
+        .cloned()
+        .collect();
     let (guards, values) = scalars(source);
     let origins = source
         .fields

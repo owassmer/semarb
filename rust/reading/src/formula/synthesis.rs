@@ -493,6 +493,11 @@ impl VersionSpace {
         self.unexplained.as_deref()
     }
     fn admits(&self, g: &Graph, t: &Trial) -> Result<bool, String> {
+        // A missing input refutes this candidate as a total explanation. The
+        // trial then constrains the axes of every subsequent synthesis.
+        if !g.ports().iter().all(|port| t.history.contains_key(*port)) {
+            return Ok(false);
+        }
         Ok(g.evaluate(&t.history)? == t.awards)
     }
     /// The minimum-cost space over every seen trial, synthesised from the working set.
