@@ -436,6 +436,19 @@ pub(super) mod decision {
         CredalSet::from_reads(&[read], 1).unwrap()
     }
 
+    #[test]
+    fn passive_quote_coordinates_follow_the_admitted_batch() {
+        let (scoped, _, _) = one_quote(10);
+        let batch = &scoped.menus[0].alternatives;
+        assert_eq!(batch.passive_quotes(), &[1]);
+        let mut changed = batch.clone();
+        changed.insert(1, one_take(10).0.menus[0].alternatives[1].clone());
+        assert_eq!(changed.passive_quotes(), &[2]);
+        changed.pop();
+        assert!(changed.passive_quotes().is_empty());
+        assert_eq!(batch.passive_quotes(), &[1]);
+    }
+
     /// The market's menu with one more act: resting a bid of `lots` least fills at its yes bid.
     fn one_quote(lots: u64) -> (Scoped, BankrollState, Leg) {
         let (mut scoped, bankroll, take) = one_take(lots);

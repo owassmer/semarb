@@ -14,6 +14,7 @@ pub(super) struct IndexedBook {
 
 #[derive(Default)]
 pub struct BookIndex {
+    by_key: BTreeMap<Key, BTreeSet<usize>>,
     pub(super) books: BTreeMap<Name, IndexedBook>,
     pub clocks: Arc<view::market::MarketClocks>,
 }
@@ -27,6 +28,7 @@ impl BookIndex {
     fn build(market: &Market, clocks: Arc<view::market::MarketClocks>) -> Self {
         let mut index = Self {
             books: BTreeMap::new(),
+            by_key: BTreeMap::new(),
             clocks,
         };
         for (slot, cell) in market.cells().iter().enumerate() {
@@ -39,8 +41,15 @@ impl BookIndex {
         let name = (cell.origin.clone(), scoped_key(cell.listing.id()));
         if cell.book.is_none() && cell.top.is_none() {
             self.books.remove(&name);
+            if let Some(slots) = self.by_key.get_mut(&name.1) {
+                slots.remove(&slot);
+                if slots.is_empty() {
+                    self.by_key.remove(&name.1);
+                }
+            }
             return;
         }
+        self.by_key.entry(name.1.clone()).or_default().insert(slot);
         self.books.insert(
             name,
             IndexedBook {
@@ -49,6 +58,10 @@ impl BookIndex {
                 touch: OnceLock::new(),
             },
         );
+    }
+
+    pub(in crate::outcome) fn slots(&self, listing: &Key) -> impl Iterator<Item = usize> + '_ {
+        self.by_key.get(listing).into_iter().flatten().copied()
     }
 
     pub(in crate::outcome) fn touch(
@@ -586,6 +599,7 @@ impl MenuState {
         view: &view::Folded,
         bankroll: &super::BankrollState,
         issued: &UtcInstant,
+        index: &BookIndex,
     ) -> Result<(), String> {
         // Public payout selects schedules at the ledger clock. Execution
         // terms use the overlay clock. Either interval boundary matters.
@@ -629,7 +643,7 @@ impl MenuState {
         if let Some(changes) = view.menu_changes_since(self.cut) {
             self.pending_listings.extend(changes.listings.iter().cloned());
             for key in changes.lifecycle.iter().chain(&changes.listings) {
-                self.directory.invalidate(key);
+                self.directory.dirty.extend(index.slots(key));
             }
             for key in changes
                 .listings
@@ -734,7 +748,7 @@ mod tests {
         let delivery = intake::forecast::delivery(fold.view(), &listing).unwrap().unwrap();
         let asset = scoped_key(delivery.exchange.quote.id());
         let mut funds = BankrollState::new(asset.clone(), vec![], vec![], vec![]).unwrap();
-        state.advance(view, &funds, &now).unwrap();
+        state.advance(view, &funds, &now, &books).unwrap();
         let dirty = state.changed_books(view, &books, fold.view().last_stamp().unwrap());
         assert!(dirty.contains(&slot));
         let binding = state.courses[slot].bind(
@@ -744,13 +758,13 @@ mod tests {
         state.register(&view.market, vec![slot]);
         assert!(state.retry.is_empty());
         assert!(state.readers[&key].contains(&slot));
-        state.advance(view, &funds, &now).unwrap();
+        state.advance(view, &funds, &now, &books).unwrap();
         assert!(state.courses[slot].compiled());
         funds.pools.push(PoolAccount {
             origin: "coinbase".into(), account: "account".into(), asset,
             available_cash: Q::one(), maintenance_floor: Q::zero(), numeraire_rate: Q::one(),
         });
-        state.advance(view, &funds, &now).unwrap();
+        state.advance(view, &funds, &now, &books).unwrap();
         assert!(!state.courses[slot].compiled());
         let rebound = state.courses[slot].bind(
             fold.view(), "coinbase", &listing.agreement, &funds, &now, &mut compiler,
@@ -818,6 +832,8 @@ mod tests {
             let clock = clocks.freeze(market, cut, &changed);
             let frozen = changes.freeze(market, &mut menus, &changed, clock);
             let cold = view::market::MarketClocks::at(market, cut);
+            let rebuilt = BookIndex::build(market, frozen.clocks.clone());
+            assert_eq!(frozen.by_key, rebuilt.by_key);
             for key in frozen.books.keys() {
                 assert_eq!(frozen.observed(key), cold.observed(key));
             }

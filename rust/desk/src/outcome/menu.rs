@@ -265,8 +265,13 @@ pub struct Alternatives(Arc<Vec<Alternative>>, Arc<BatchMemo>);
 #[derive(Default)]
 struct BatchMemo {
     screening: super::joint::Screening,
-    digest: OnceLock<[u8; 32]>,
+    content: OnceLock<BatchContent>,
     inputs: OnceLock<admission::InputGroups>,
+}
+
+struct BatchContent {
+    digest: [u8; 32],
+    passive: Vec<usize>,
 }
 
 pub(super) type BatchId = std::sync::Weak<Vec<Alternative>>;
@@ -346,16 +351,26 @@ fn listing_active(view: &View, origin: &str, listing: &Agreement, now: &exact::i
 impl Alternatives {
     // This commitment survives only as long as the exact ordered batch.
     // The cut and authority chain are always rebound by compute_menu_id.
-    fn commitment(&self) -> [u8; 32] {
-        *self.1.digest.get_or_init(|| {
+    fn content(&self) -> &BatchContent {
+        self.1.content.get_or_init(|| {
             let mut h = Sha256::new();
             h.update(b"semarb:ordered-alternatives:v1");
             h.update(self.len().to_le_bytes());
-            for alternative in self.iter() {
+            let mut passive = Vec::new();
+            for (i, alternative) in self.iter().enumerate() {
                 h.update(alternative.id());
+                if alternative.kind == ActKind::PassiveQuote
+                    && matches!(alternative.legs.as_slice(), [leg] if !leg.mode.immediate())
+                {
+                    passive.push(i);
+                }
             }
-            h.finalize()
+            BatchContent { digest: h.finalize(), passive }
         })
+    }
+
+    pub(super) fn passive_quotes(&self) -> &[usize] {
+        &self.content().passive
     }
 }
 
@@ -371,7 +386,7 @@ fn compute_menu_id(
     h.update(chain);
     field(&mut h, &numeraire.0);
     field(&mut h, &numeraire.1);
-    h.update(alternatives.commitment());
+    h.update(alternatives.content().digest);
     h.finalize()
 }
 
@@ -1238,7 +1253,7 @@ impl Scoped {
         let acting: BTreeSet<&str> = bankroll.pools.iter().map(|p| p.origin.as_str()).collect();
         // A cell is unique by (origin, agreement). Preserve canonical ordering
         // and full-book precedence without decoding rejected or shadowed levels.
-        state.advance(view, bankroll, &now)?;
+        state.advance(view, bankroll, &now, index)?;
         let dirty = state.changed_books(view, index, at);
         let cells: Vec<_> = dirty.iter().filter_map(|&slot| {
             let cell = &view.market.cells()[slot];
@@ -2137,14 +2152,14 @@ mod tests {
         let mut shared = batch.clone();
         let id = |rows: &Alternatives| compute_menu_id(menu.cut, &menu.chain, &menu.numeraire, rows);
         assert_eq!(menu.id, id(&shared));
-        assert!(std::ptr::eq(batch.1.digest.get().unwrap(), shared.1.digest.get().unwrap()));
+        assert!(std::ptr::eq(batch.1.content.get().unwrap(), shared.1.content.get().unwrap()));
         assert_ne!(id(batch), compute_menu_id(menu.cut + 1, &menu.chain, &menu.numeraire, batch));
         assert_ne!(id(batch), compute_menu_id(menu.cut, &[1; 32], &menu.numeraire, batch));
         let mut other = menu.numeraire.clone();
         other.1.push(1);
         assert_ne!(id(batch), compute_menu_id(menu.cut, &menu.chain, &other, batch));
         shared[1].legs[0].quantity = shared[1].lots[0].to_q();
-        assert!(shared.1.digest.get().is_none());
+        assert!(shared.1.content.get().is_none());
         assert_ne!(id(batch), id(&shared));
         assert_eq!(id(&shared), id(&Alternatives::from(shared.to_vec())));
         let mut reversed = shared.clone();
