@@ -137,7 +137,12 @@ impl<'a> LawBook<'a> {
                     Law::ConditionalFill { order, .. } => !self
                         .withdrawn_fills
                         .contains(&(&order.origin, &order.listing)),
-                    _ => true,
+                    Law::World { .. }
+                    | Law::Rows { .. }
+                    | Law::Combination { .. }
+                    | Law::Event { .. }
+                    | Law::Contact { .. }
+                    | Law::Accrual(_) => true,
                 }
             })
     }
