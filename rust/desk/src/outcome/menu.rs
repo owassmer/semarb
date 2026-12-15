@@ -1541,7 +1541,7 @@ impl Scoped {
                 }
             }
         }
-        state.publish(&menus)?;
+        state.publish(&menus, at)?;
         state.worlds.retain_live()?;
         lap("scopes", &mut timing);
         Ok(Self {
