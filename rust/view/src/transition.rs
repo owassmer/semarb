@@ -80,6 +80,34 @@ pub struct MarketRead {
     pub max_age_ns: u64,
 }
 
+impl MarketRead {
+    /// Commit the ordered sources, epochs, versions and maximum ages.
+    /// Sequence, cut and observation times arrive when the grant is exercised.
+    pub fn commitment(reads: &[Self]) -> [u8; 32] {
+        use crate::encoding::Encoded;
+        use sha2::{Digest, Sha256};
+
+        let mut fixed = reads.to_vec();
+        for read in &mut fixed {
+            read.cell_sequence = 0;
+            read.cut = 0;
+            read.stamp = Stamp { wall_ns: 0, monotonic_ns: 0 };
+            read.valid_ns = None;
+        }
+        let mut bytes = Vec::new();
+        fixed.encode(&mut bytes);
+        Sha256::digest(bytes).into()
+    }
+}
+
+/// Exercise a conditional grant with one read per guard, then the
+/// target book for an immediate entry, in publication order.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Exercise {
+    pub request: OrderRequest,
+    pub reads: Vec<MarketRead>,
+}
+
 /// An order as its decider asks for it on capture's submission socket: what to do at a venue,
 /// by when, and the decision it comes from. It names no venue path and carries no venue body:
 /// capture writes the venue's wire from the venue's own declared terms, and reserves the worst

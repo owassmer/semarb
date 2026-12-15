@@ -114,7 +114,7 @@ use crate::terms::{WsNumbered, WsSubscribe};
 use crate::transition::Act;
 use crate::transition::DecisionRef;
 use crate::transition::GuardSource;
-use crate::transition::MarketRead;
+use crate::transition::{Exercise, MarketRead};
 use crate::transition::Op;
 use crate::transition::OrderRequest;
 use crate::transition::QuoteGuard;
@@ -1421,6 +1421,7 @@ record!(MarketRead {
     source, stream_label, run, slot, cell_sequence, epoch, stream_id, generation, version, cut, stamp,
     valid_ns, max_age_ns
 });
+record!(Exercise { request, reads });
 record!(OrderRequest { client_order_id, origin, account, act, deadline_monotonic_ns, decision, guards });
 choice!(Act {
     0 => Enter { listing, intent, quantity, limit, immediate, post_only },
@@ -2055,6 +2056,20 @@ mod tests {
         reads.encode(&mut observed);
         observed.pop();
         assert!(decode_all::<Vec<MarketRead>>(&observed).is_err());
+        let grant = MarketRead::commitment(&reads);
+        let exercise = Exercise { request: enter.clone(), reads };
+        let mut bytes = Vec::new();
+        exercise.encode(&mut bytes);
+        assert!(decode_all::<Exercise>(&bytes).expect("exercise") == exercise);
+        assert!(decode_all::<OrderRequest>(&bytes).is_err());
+        let mut fresh = exercise.reads;
+        fresh[0].cell_sequence += 2;
+        fresh[0].cut += 1;
+        fresh[0].stamp.monotonic_ns += 1;
+        fresh[0].valid_ns = None;
+        assert_eq!(grant, MarketRead::commitment(&fresh));
+        fresh[0].generation += 1;
+        assert_ne!(grant, MarketRead::commitment(&fresh));
         let mut bytes = Vec::new();
         enter.encode(&mut bytes);
         bytes.pop();
