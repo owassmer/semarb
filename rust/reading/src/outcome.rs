@@ -268,7 +268,7 @@ impl Compiler {
     }
 
     /// A retained body can become readable again without a change of edition.
-    pub(crate) fn compile_tracking(
+    pub fn compile_tracking(
         &mut self,
         view: &View,
         listing: &Listing,
