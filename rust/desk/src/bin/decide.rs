@@ -1336,7 +1336,9 @@ fn economics(
         (Some(a),Some(b)) => Some(a.max(b)),
         _ => None,
     };
-    for (j,(column,units)) in joint.columns.iter().zip(&decision.units).enumerate() {
+    for &j in &decision.changed {
+        let column = &joint.columns[j];
+        let units = &decision.units[j];
         let added = units.sub(&column.hold);
         if !added.is_positive() { continue; }
         let terms = column.unit.iter().find_map(|leg| {
@@ -1452,10 +1454,9 @@ fn record(
 
 fn decision_acts(joint: &Joint, decision: &Decision, scoped: &Scoped) -> Vec<Value> {
     let mut columns = Vec::new();
-    for (c, (column, units)) in joint.columns.iter().zip(&decision.units).enumerate() {
-        if *units == column.hold {
-            continue;
-        }
+    for &c in &decision.changed {
+        let column = &joint.columns[c];
+        let units = &decision.units[c];
         let source = match &column.source {
             Source::Menu { scope, alternative } => {
                 json!({"menu": hex(&scoped.menus[*scope].id), "alternative": alternative})

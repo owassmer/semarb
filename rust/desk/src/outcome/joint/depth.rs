@@ -83,19 +83,17 @@ impl Depth {
 
     /// Previously granted takes consume actual native prefixes, including
     /// levels below the touch. They cannot participate in a residual split.
-    pub(super) fn with_armed(&self, units: &[Q]) -> Result<Vec<RouteUse>, String> {
+    pub(super) fn with_armed(&self, units: &BTreeMap<usize, Q>) -> Result<Vec<RouteUse>, String> {
         let mut reserved = self.reserved.as_ref().clone();
-        for walk in &self.ladder {
-            if units[walk.column].is_positive() {
-                let quantity = walk.per_unit.mul(&units[walk.column]);
-                let mut covered = Q::zero();
-                for (before, usage) in walk.routes.prefix(&quantity) {
-                    covered = before.add(&usage.quantity);
-                    reserved.push(usage);
-                }
-                if covered != quantity {
-                    return Err("armed quantity exceeds native ladder".into());
-                }
+        for (walk, amount) in self.selected_walks(units) {
+            let quantity = walk.per_unit.mul(amount);
+            let mut covered = Q::zero();
+            for (before, usage) in walk.routes.prefix(&quantity) {
+                covered = before.add(&usage.quantity);
+                reserved.push(usage);
+            }
+            if covered != quantity {
+                return Err("armed quantity exceeds native ladder".into());
             }
         }
         Ok(reserved)
@@ -109,10 +107,34 @@ impl Depth {
     /// units. For m positive contributions at least one must decrease by
     /// e/m. Invert those staircase segments to cover every feasible child.
     pub(super) fn conflict_against(&self, x: &[Q], reserved: &[RouteUse]) -> Result<BTreeMap<usize, Q>, ProposerError> {
+        self.check_walks(self.ladder.iter().map(|walk| (walk, &x[walk.column])), reserved)
+    }
+
+    pub(super) fn conflict_sparse(&self, selected: &BTreeMap<usize, Q>) -> Result<bool, ProposerError> {
+        self.check_walks(self.selected_walks(selected), &self.reserved)
+            .map(|splits| !splits.is_empty())
+    }
+
+    fn selected_walks<'a>(
+        &'a self,
+        selected: &'a BTreeMap<usize, Q>,
+    ) -> impl Iterator<Item = (&'a Walk, &'a Q)> {
+        // bind_until appends every leg of a column contiguously, in column order.
+        selected.iter().flat_map(move |(&column, units)| {
+            let start = self.ladder.partition_point(|walk| walk.column < column);
+            self.ladder[start..].iter().take_while(move |walk| walk.column == column)
+                .map(move |walk| (walk, units))
+        })
+    }
+
+    fn check_walks<'a>(
+        &self,
+        walks: impl Iterator<Item = (&'a Walk, &'a Q)>,
+        reserved: &[RouteUse],
+    ) -> Result<BTreeMap<usize, Q>, ProposerError> {
         let mut proposed = Vec::new();
         let mut selected = Vec::new();
-        for walk in &self.ladder {
-            let units = &x[walk.column];
+        for (walk, units) in walks {
             if !units.is_positive() {
                 continue;
             }
@@ -248,7 +270,11 @@ mod tests {
         assert!(depth.conflict(&[Q::one(), Q::one()]).unwrap().is_empty());
         let split = depth.conflict(&[Q::one(), Q::from_u64(2)]).unwrap();
         assert!(split[&0] == Q::zero() && split[&1] == Q::one());
-        let armed = depth.with_armed(&[Q::one(), Q::zero()]).unwrap();
+        let both = BTreeMap::from([(0, Q::one()), (1, Q::one())]);
+        assert!(!depth.conflict_sparse(&both).unwrap());
+        let excess = BTreeMap::from([(0, Q::one()), (1, Q::from_u64(2))]);
+        assert!(depth.conflict_sparse(&excess).unwrap());
+        let armed = depth.with_armed(&BTreeMap::from([(0, Q::one())])).unwrap();
         let residual = depth.conflict_against(&[Q::zero(), Q::from_u64(2)], &armed).unwrap();
         assert!(residual.len() == 1 && residual[&1] == Q::one());
         assert!(depth.conflict_against(&[Q::zero(), Q::one()], &armed).unwrap().is_empty());
@@ -256,6 +282,7 @@ mod tests {
             route_id,
             quantity: half,
         }]);
+        assert!(depth.conflict_sparse(&both).unwrap());
         assert!(!depth.conflict(&[Q::one(), Q::one()]).unwrap().is_empty());
         assert!(depth.conflict(&[Q::one(), Q::zero()]).unwrap().is_empty());
     }

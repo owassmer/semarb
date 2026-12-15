@@ -28,6 +28,8 @@
 
 mod adverse;
 mod depth;
+mod exposure;
+use exposure::ExposureIndex;
 mod fast;
 
 use super::{
@@ -82,6 +84,7 @@ pub struct Column {
 
 /// A decision problem assembled from a cut's scopes, ready for the factored search.
 pub struct Joint {
+    exposure: Arc<ExposureIndex>,
     depth: Arc<depth::Depth>,
     projected: Arc<adverse::Projection>,
     pub problem: FactoredProblem,
@@ -1398,12 +1401,12 @@ pub struct PricingCut<'a> {
 }
 
 struct Funding {
+    exposure: Arc<ExposureIndex>,
     columns: Arc<Vec<Column>>,
     on_scope: Vec<Vec<usize>>,
     reserved: Arc<Vec<Debits>>,
     depth: Arc<depth::Depth>,
     projected: Arc<adverse::Projection>,
-    matrix: Arc<SparseMatrix>,
     bounds: Vec<Q>,
     pool_rows: Vec<Option<usize>>,
     free: Q,
@@ -1789,14 +1792,17 @@ fn build_funding(
             false
         }
     });
-    coefficients.retain(|e| !e.value.is_zero());
+    let exposure = ExposureIndex::new(
+        &columns,
+        SparseMatrix { rows: n_rows, columns: native + n_rows, coefficients },
+    );
     Ok(Funding {
+        exposure: Arc::new(exposure),
         columns: Arc::new(columns),
         on_scope,
         reserved: Arc::new(reserved),
         depth: Arc::new(depth),
         projected: Arc::new(projected),
-        matrix: Arc::new(SparseMatrix { rows: n_rows, columns: native + n_rows, coefficients }),
         bounds: rows.bounds,
         pool_rows,
         free: free.over(Sign::Pos, &scale),
@@ -2217,6 +2223,7 @@ fn assemble_until(
     }
     let hold = columns.iter().map(|c| c.hold.clone()).collect();
     Ok(Joint {
+        exposure: Arc::clone(&funding.exposure),
         depth: funding.depth.clone(),
         projected: funding.projected.clone(),
         problem: FactoredProblem {
@@ -2227,7 +2234,7 @@ fn assemble_until(
                 bounds: credal_rows.bounds,
                 columns: native,
             },
-            portfolio_a: funding.matrix.clone(),
+            portfolio_a: funding.exposure.matrix.clone(),
             portfolio_b: funding.bounds.clone(),
         },
         columns: columns.clone(),
