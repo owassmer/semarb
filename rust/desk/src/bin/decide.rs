@@ -544,7 +544,11 @@ fn decide_at(
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
     // source of the desk's risk (`source_risk(1)`).
     let mut obs = evidence.obs.clone();
-    let (obs_laws, obs_refused) = obs.laws(lowered, &scoped, &now, kinds, view)?;
+    let desk::outcome::observation::Forecast {
+        credal: obs_laws,
+        refusals: obs_refused,
+        regions: _,
+    } = obs.laws(lowered, &scoped, &now, kinds, view)?;
     for (reason, n) in obs_refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }

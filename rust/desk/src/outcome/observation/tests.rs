@@ -547,6 +547,35 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         .expect("eval range")
         .expect("piecewise constant");
     assert_eq!(range_regions.knots.len(), 2);
+    let at_ms = end - 12_000;
+    let path = &head.paths[&brti()];
+    let branches = regions::compile(path, &brti(), &calibrated.law, &range_regions, at_ms).unwrap();
+    assert_eq!(branches.len(), 3);
+    assert_eq!(branches[1].next_sample_ms, at_ms + 1000);
+    let paid = &branches[1];
+    assert!(paid.contains(&paid.reference));
+    assert!(paid.resolution == Resolution::Determined(Q::one()));
+    let sum = calibrated.law.program.window().into_iter().filter(|s| *s <= at_ms)
+        .fold(Q::zero(), |s, t| s.add(path.value(t).unwrap()));
+    let left = calibrated.law.n_window - calibrated.law.n_observed;
+    let edge = |k: &Q| calibrated.law.boundary(k, true).unwrap()
+        .mul(&Q::from_u64(calibrated.law.n_window)).sub(&sum)
+        .over(Sign::Pos, &PosQ::whole(PosMag::from_u64(left).unwrap()));
+    // A tie in nearest rounding could settle either way. Neither authorization owns it.
+    for cut in range_regions.knots.iter().map(edge) {
+        assert!(branches.iter().all(|b| !b.contains(&cut)));
+        let tick = intake::forecast::number("0.00000001").unwrap();
+        for x in [cut.add(&tick), cut.sub(&tick)] {
+            assert_eq!(branches.iter().filter(|b| b.contains(&x)).count(), 1);
+        }
+    }
+    let mut unrounded = calibrated.law.clone();
+    unrounded.program.places = None;
+    let raw = regions::compile(path, &brti(), &unrounded, &range_regions, at_ms).unwrap();
+    assert!(raw[1].contains(raw[1].guard.low.as_ref().unwrap()));
+    assert!(!raw[0].contains(raw[1].guard.low.as_ref().unwrap()));
+    assert!(!raw[1].contains(raw[2].guard.low.as_ref().unwrap()));
+    assert!(raw[2].contains(raw[2].guard.low.as_ref().unwrap()));
     let range_bounds = region_resolution_bounds(&range_regions, &calibrated, 0.0).expect("bounds");
     let yes_range = range_bounds
         .iter()

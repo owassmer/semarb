@@ -57,6 +57,8 @@ use view::encoding::Encoded;
 use view::{scoped_key, terms::Fixing, Event, Key};
 
 mod pricing;
+mod regions;
+pub use regions::{FixingRegion, Fixings, Forecast, CELL_PLACES};
 
 /// A published series: its publisher, by its key in the registry of publishers, and the
 /// publisher's own identifier of it. A fixing names its series this way, and so does a tick
@@ -1365,7 +1367,7 @@ impl Head {
         at: &UtcInstant,
         kinds: &mut BTreeMap<String, u64>,
         view: &view::Folded,
-    ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
+    ) -> Result<Forecast, String> {
         if view.cut_u64() != scoped.cut || view.current_utc().as_ref() != Some(at) {
             return Err("observation: market and menu disagree on decision cut or clock".into());
         }
@@ -1374,6 +1376,9 @@ impl Head {
             readings.entry(claim_key(&claim.claim)).or_default().push(claim);
         }
         let mut seen = std::collections::BTreeSet::new();
+        let mut fixings = Fixings::new();
+        let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
+            .map_err(|_| "observation: decision time out of range")?;
         let mut laws = Vec::new();
         let mut joint = Joint::default();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
@@ -1454,8 +1459,16 @@ impl Head {
                     continue;
                 }
             };
+            let series = Series::of_fixing(fixing);
+            let path = self.paths.get(&series).ok_or("observation: priced series missing")?;
+            match regions::compile(path, &series, &calibrated.law, &regions, at_ms) {
+                Ok(branches) => {
+                    fixings.insert((claim.origin.clone(), listing_key.clone()), branches);
+                }
+                Err(why) => refuse(why),
+            }
             joint.add(
-                Series::of_fixing(fixing), calibrated, std::slice::from_ref(&claim.origin),
+                series, calibrated, std::slice::from_ref(&claim.origin),
                 listing_key.clone(), regions, auth_err,
             );
             for (resolution, (lower, upper)) in bounds {
@@ -1471,7 +1484,7 @@ impl Head {
         }
         joint.extend(&mut laws, &mut refuse);
         super::upstream::cross::project(scoped, &mut laws, refuse);
-        Ok((CredalSet { laws }, refusals))
+        Ok(Forecast { credal: CredalSet { laws }, refusals, regions: fixings })
     }
 }
 
