@@ -1567,8 +1567,8 @@ def _land_worktree(tip: str, wt: Path | None = None) -> str:
 def replay_onto_tip(sha: str, tip: str, wt: Path | None = None, *, keep_ref: bool = True) -> dict[str, Any]:
     """The change `sha` makes, replayed onto `tip`: what landing it would make integration.
 
-    The commits `sha` has and the tip lacks are replayed in order onto the tip (`git rebase
-    --onto`), each keeping its author and message, with the merge queue as committer. A commit
+    The commits `sha` has and the tip lacks are replayed in order onto the tip,
+    each keeping its author and message, with the merge queue as committer. A commit
     whose patch the tip already has is dropped, as are merges, which the history does not keep.
     The result is one of: a candidate commit whose parent chain is the tip; nothing left to add
     (`empty`); or a conflict, naming the commit that did not apply and its conflicting files.
@@ -1581,7 +1581,9 @@ def replay_onto_tip(sha: str, tip: str, wt: Path | None = None, *, keep_ref: boo
     base = _git_bare("merge-base", tip, sha).stdout.strip()
     if not base:
         return {"ok": False, "error": f"{sha[:12]} shares no history with integration"}
-    rebased = _land_git("rebase", "--onto", tip, base, sha, wt=wt)
+    # Use the tip as upstream so Git compares both histories for equivalent patches.
+    # With the merge base as upstream, a picked patch can conflict with its own later edits.
+    rebased = _land_git("rebase", "--no-reapply-cherry-picks", tip, sha, wt=wt)
     if rebased.returncode != 0:
         conflicted = [f for f in _land_git("diff", "--name-only", "--diff-filter=U", wt=wt).stdout.splitlines() if f]
         stopped_at = _land_git("rev-parse", "--verify", "-q", "REBASE_HEAD", wt=wt).stdout.strip()

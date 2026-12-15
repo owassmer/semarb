@@ -836,6 +836,21 @@ def test_replay_onto_tip_drops_what_integration_has_and_keeps_authorship(tmp_pat
     assert runner.replay_onto_tip(w["first"], w["tip"]) == {"ok": True, "empty": True, "candidate": w["tip"], "replayed": 0}
 
 
+def test_replay_skips_a_picked_patch_after_integration_edits_it(tmp_path: Path, monkeypatch) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner, src, mirror = w["runner"], w["src"], w["mirror"]
+    (src / "b.txt").write_text("revised after landing\n", encoding="utf-8")
+    _git(src, "commit", "-q", "-am", "revise the picked change")
+    tip = _git(src, "rev-parse", "HEAD")
+    _git(src, "push", "-q", str(mirror), "integration/one-state")
+    replay = runner.replay_onto_tip(w["second"], tip)
+    assert replay["ok"] and replay["replayed"] == 1
+    candidate = replay["candidate"]
+    assert _git(mirror, "rev-parse", f"{candidate}^") == tip
+    assert _git(mirror, "show", f"{candidate}:b.txt") == "revised after landing"
+    assert _git(mirror, "show", f"{candidate}:c.txt") == "second"
+
+
 def test_replay_onto_tip_names_the_commit_and_files_that_conflict(tmp_path: Path, monkeypatch) -> None:
     w = _land_world(tmp_path, monkeypatch)
     runner, src, mirror = w["runner"], w["src"], w["mirror"]

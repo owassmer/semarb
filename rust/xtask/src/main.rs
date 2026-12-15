@@ -2128,26 +2128,9 @@ fn run_test_lane(
     gate_build: GateBuild,
 ) -> Result<TestLaneOut, String> {
     let t0 = Instant::now();
-    let build_jobs = cores.max(4).to_string();
-    // A land gate's clippy is incremental and its shipping build is gone, so less of the machine
-    // is taken by the other lanes when the tests run.
-    let test_threads = match gate_build {
-        GateBuild::Release => {
-            if cores > 4 {
-                cores - 4
-            } else {
-                4
-            }
-        }
-        GateBuild::Land => {
-            if cores > 6 {
-                cores - 2
-            } else {
-                4
-            }
-        }
-    }
-    .to_string();
+    // The test build and shipping binary checks finish before nextest starts. Let it
+    // use the same slots as the build instead of reserving CPUs for finished work.
+    let lane_jobs = cores.max(4).to_string();
     let nextest_config = nextest_config_file(paths, scratch)?;
     let binaries_metadata = scratch.join("nextest-binaries.json");
     let cargo_metadata = scratch.join("nextest-cargo-metadata.json");
@@ -2156,7 +2139,7 @@ fn run_test_lane(
     build
         .current_dir(&paths.rust_dir)
         .env("PATH", &paths.path_env)
-        .env("CARGO_BUILD_JOBS", &build_jobs);
+        .env("CARGO_BUILD_JOBS", &lane_jobs);
     gate_build.apply(&mut build);
     build
         .args([
@@ -2241,7 +2224,7 @@ fn run_test_lane(
     let release_binaries = if skip_repro_build || gate_build == GateBuild::Land {
         Value::Null
     } else {
-        build_release_binaries(paths, accel, &build_jobs)?
+        build_release_binaries(paths, accel, &lane_jobs)?
     };
     let bins_ms = t_bins.elapsed().as_millis();
 
@@ -2255,7 +2238,7 @@ fn run_test_lane(
             nextest
                 .current_dir(&paths.rust_dir)
                 .env("PATH", &paths.path_env)
-                .env("NEXTEST_TEST_THREADS", &test_threads)
+                .env("NEXTEST_TEST_THREADS", &lane_jobs)
                 .args(["nextest", "run", "--binaries-metadata"])
                 .arg(&run_metadata)
                 .arg("--cargo-metadata")
@@ -2281,7 +2264,7 @@ fn run_test_lane(
             doctests
                 .current_dir(&paths.rust_dir)
                 .env("PATH", &paths.path_env)
-                .env("CARGO_BUILD_JOBS", &build_jobs);
+                .env("CARGO_BUILD_JOBS", &lane_jobs);
             gate_build.apply(&mut doctests);
             doctests
                 .args([
