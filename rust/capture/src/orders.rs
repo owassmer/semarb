@@ -1345,7 +1345,7 @@ pub struct Local {
     /// Whether this process holds a credential for this origin.
     pub credentialed: bool,
     /// Open broker sessions by host: the managed account and client id each one authenticated as.
-    pub sessions: BTreeMap<String, (String, u32)>,
+    pub sessions: Arc<BTreeMap<String, (String, u32)>>,
 }
 
 /// An order the world state admits, with what the dispatch needs from that reading.
@@ -2395,6 +2395,7 @@ pub fn wire_request(folded: &view::Folded, request: &OrderRequest, local: &Local
 /// What arrives on the submission socket: an [`OrderRequest`]. This crate's own drills also
 /// send the venue wire a request becomes, to put bodies no request can produce in front of
 /// [`admit`]; no other build reads one.
+#[derive(Clone)]
 enum Asked {
     Request(Arc<view::Exercise>),
     #[cfg(test)]
@@ -2404,19 +2405,18 @@ enum Asked {
 /// Whether a submission asks to cancel an order.
 fn cancels(pending: &PendingSubmission, grants: &crate::decisions::grants::Shared) -> bool {
     if let Ok(Some(trigger)) = view::encoding::GrantTrigger::decode(&pending.payload) {
-        return grants.try_lock().is_ok_and(|book| {
-            book.slot(trigger.seq, trigger.slot).is_ok_and(|slot| matches!(slot.template.request.act, Act::Cancel { .. }))
-        });
+        let Ok(book) = grants.try_lock() else { return false };
+        return matches!(book.slot(trigger.seq, trigger.slot), Ok(slot) if slot.cancel);
     }
     matches!(
         Asked::read(&pending.payload),
-        Ok((Asked::Request(exercise), _, _)) if matches!(exercise.request.act, Act::Cancel { .. })
+        Ok(Asked::Request(exercise)) if matches!(exercise.request.act, Act::Cancel { .. })
     )
 }
 
 impl Asked {
     /// The submission, with the order id and origin it names.
-    fn read(payload: &[u8]) -> Result<(Self, String, String), &'static str> {
+    fn read(payload: &[u8]) -> Result<Self, &'static str> {
         if let Some(exercise) = exercise::decode(payload) {
             let request = &exercise.request;
             if request.client_order_id.is_empty() {
@@ -2425,28 +2425,23 @@ impl Asked {
             if request.origin.is_empty() {
                 return Err("missing_origin");
             }
-            let (id, origin) = (request.client_order_id.clone(), request.origin.clone());
-            return Ok((Self::Request(Arc::new(exercise)), id, origin));
+            return Ok(Self::Request(Arc::new(exercise)));
         }
         #[cfg(test)]
         {
             let Ok(wire) = serde_json::from_slice::<Value>(payload) else {
                 return Err("invalid_json");
             };
-            let Some(id) = wire["client_order_id"].as_str().map(str::to_owned) else {
+            let Some(id) = wire["client_order_id"].as_str() else {
                 return Err("missing_client_order_id");
             };
             if id.is_empty() {
                 return Err("empty_client_order_id");
             }
-            let Some(origin) = wire["origin"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-            else {
+            if wire["origin"].as_str().is_none_or(str::is_empty) {
                 return Err("missing_origin");
-            };
-            Ok((Self::Wire(wire), id, origin))
+            }
+            Ok(Self::Wire(wire))
         }
         #[cfg(not(test))]
         Err("malformed_order_request")
@@ -2830,25 +2825,29 @@ fn handle_order(
             active.slot(trigger.seq, trigger.slot)?.clone()
         };
         slot.check()?;
-        let mut exercise = slot.template.clone();
-        trigger.apply(&mut exercise)?;
-        let id = exercise.request.client_order_id.clone();
-        let venue = exercise.request.origin.clone();
-        Ok(((Asked::Request(Arc::new(exercise)), id, venue), Some(slot)))
+        Ok((Asked::Request(slot.exercise(&trigger)?), Some(slot)))
     };
-    let ((asked, client_order_id, origin), prepared) = match read() {
+    let (source, prepared) = match read() {
         Ok(value) => value,
         Err(reason) => {
             let _ = pending.reply(false, reason);
             return;
         }
     };
-    let request_guards = match &asked {
-        Asked::Request(exercise) => exercise.request.guards.clone(),
+    let (client_order_id, origin, guards) = match &source {
+        Asked::Request(exercise) => {
+            let request = &exercise.request;
+            (request.client_order_id.as_str(), request.origin.as_str(), request.guards.as_slice())
+        }
         #[cfg(test)]
-        Asked::Wire(_) => Vec::new(),
+        Asked::Wire(wire) => (
+            wire["client_order_id"].as_str().expect("validated order id"),
+            wire["origin"].as_str().expect("validated origin"),
+            &[][..],
+        ),
     };
-    let (client_order_id, origin) = (client_order_id.as_str(), origin.as_str());
+    let request_guards = guards.iter().cloned();
+    let asked = source.clone();
     // One reading of the world state, holding everything this process has committed to before
     // this moment, decides the order. It runs on the fold's thread between two receipts; nothing
     // here re-reads the tape, and nothing here waits for market data still to be folded.
@@ -2859,12 +2858,7 @@ fn handle_order(
         host: host_overrides.get(origin).cloned(),
         credential_account: creds.account_id(origin).to_owned(),
         credentialed: creds.get(origin).is_some(),
-        sessions: inbox
-            .broker
-            .live
-            .iter()
-            .map(|(host, sess)| (host.clone(), (sess.account.clone(), sess.client_id)))
-            .collect(),
+        sessions: Arc::clone(&inbox.broker.sessions),
     };
     // Only evidence already adopted by custody can enter admission.
     let enter_info = match &asked {
@@ -4984,7 +4978,7 @@ mod tests {
             host: None,
             credential_account: "primary".to_owned(),
             credentialed: true,
-            sessions: BTreeMap::new(),
+            sessions: Default::default(),
         };
         let written = wire_request(&view, &request, &local)
             .expect("typed quote to native wire");

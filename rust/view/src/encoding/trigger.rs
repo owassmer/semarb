@@ -94,6 +94,20 @@ impl<'a> GrantTrigger<'a> {
         }))
     }
 
+    /// A deferred attempt can return on the same slot, but a later tick
+    /// cannot change any witness of the pending attempt.
+    pub fn same_witness(&self, filled: &Exercise) -> bool {
+        self.deadline == filled.request.deadline_monotonic_ns
+            && filled.reads.len() == self.witnesses.len()
+            && filled.reads.iter().zip(self.witnesses).all(|(read, witness)| {
+                read.cell_sequence == word(witness, 0)
+                    && read.cut == word(witness, 1)
+                    && read.stamp.wall_ns == word(witness, 2)
+                    && read.stamp.monotonic_ns == word(witness, 3)
+                    && read.valid_ns == (word(witness, 4) == 1).then(|| word(witness, 5))
+            })
+    }
+
     /// Caller resolves (seq, slot) against the active, unconsumed custody grant.
     pub fn apply(&self, template: &mut Exercise) -> Result<(), &'static str> {
         if template.request.deadline_monotonic_ns != 0

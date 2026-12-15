@@ -134,7 +134,7 @@ fn coinbase_cde_future_routes_through_recourse_subaccount_and_enforces_bounds() 
         host: None,
         credential_account: spot_account.clone(),
         credentialed: true,
-        sessions: BTreeMap::new(),
+        sessions: Default::default(),
     };
     let deadline = last_mono + 60_000_000_000;
 
@@ -507,7 +507,7 @@ fn coinbase_cde_custody_mode_matches_full_fold_bounds_while_dropping_other_produ
         host: None,
         credential_account: spot_account,
         credentialed: true,
-        sessions: BTreeMap::new(),
+        sessions: Default::default(),
     };
 
     let req = OrderRequest {
