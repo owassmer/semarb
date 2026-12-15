@@ -1,4 +1,4 @@
-//! Local execution evidence. Only the live fold owns strong references.
+//! Local execution evidence. Only the live fold owns publishers.
 //! A restored or cloned view cannot prolong an outstanding authorization.
 use super::*;
 use std::sync::{Arc, Mutex, Weak};
@@ -15,14 +15,24 @@ enum Input {
 }
 
 #[derive(Default)]
-pub(super) struct Bindings(Mutex<BTreeMap<Input, Arc<Subscribers>>>);
+pub(super) struct Bindings(Mutex<BTreeMap<Input, Publisher>>);
 
-#[derive(Default)]
-struct Subscribers(Mutex<Vec<Weak<AtomicBool>>>);
+type Subscribers = Mutex<Option<Vec<Weak<AtomicBool>>>>;
 
-impl Drop for Subscribers {
+// A subscriber may temporarily hold a strong reference while registering.
+// Removal must revoke even then, before the ledger advances to the new cut.
+struct Publisher(Arc<Subscribers>);
+
+impl Default for Publisher {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Some(Vec::new()))))
+    }
+}
+
+impl Drop for Publisher {
     fn drop(&mut self) {
-        for ticket in self.0.get_mut().expect("custody subscriptions").drain(..) {
+        let subscribers = self.0.lock().expect("custody subscriptions").take();
+        for ticket in subscribers.into_iter().flatten() {
             if let Some(valid) = ticket.upgrade() {
                 valid.store(false, Ordering::Release);
             }
@@ -61,7 +71,12 @@ impl CustodyBinding {
                 valid.store(false, Ordering::Release);
                 break;
             };
-            publisher.0.lock().expect("custody subscriptions").push(Arc::downgrade(&valid));
+            let mut subscribers = publisher.lock().expect("custody subscriptions");
+            let Some(watchers) = subscribers.as_mut() else {
+                valid.store(false, Ordering::Release);
+                break;
+            };
+            watchers.push(Arc::downgrade(&valid));
         }
         CustodyValidity(valid)
     }
@@ -120,9 +135,10 @@ impl View {
     pub fn prune_custody_bindings(&self) {
         self.bindings.0.lock().expect("custody bindings")
             .retain(|_, token| {
-                let mut watchers = token.0.lock().expect("custody subscriptions");
+                let mut subscribers = token.0.lock().expect("custody subscriptions");
+                let watchers = subscribers.as_mut().expect("live publisher");
                 watchers.retain(|weak| weak.strong_count() != 0);
-                !watchers.is_empty() || Arc::weak_count(token) != 0
+                !watchers.is_empty() || Arc::weak_count(&token.0) != 0
             });
     }
 
@@ -180,7 +196,27 @@ impl View {
     fn binding(&self, deps: BTreeSet<Input>) -> CustodyBinding {
         let mut index = self.bindings.0.lock().expect("custody bindings");
         CustodyBinding(deps.into_iter().map(|dep| {
-            Arc::downgrade(index.entry(dep).or_default())
+            Arc::downgrade(&index.entry(dep).or_default().0)
         }).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn withdrawal_revokes_during_registration_and_replacement_cannot_rearm() {
+        let mut view = View::default();
+        let input = || BTreeSet::from([Input::Tender("venue".into(), "offer".into())]);
+        let old = view.binding(input());
+        let active = CustodyBinding::subscribe(std::iter::once(&old));
+        let registering = old.0[0].upgrade().expect("publisher during registration");
+        view.bindings.tender(&("venue".into(), "offer".into()));
+        let replacement = view.binding(input());
+        assert!(!active.current());
+        assert!(!CustodyBinding::subscribe(std::iter::once(&old)).current());
+        assert!(CustodyBinding::subscribe(std::iter::once(&replacement)).current());
+        drop(registering);
     }
 }

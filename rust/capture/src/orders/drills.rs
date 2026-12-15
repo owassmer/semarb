@@ -4184,7 +4184,7 @@ mod plane1_custody_drills {
         canonical.deadline_monotonic_ns = 0;
         let exercise = view::Exercise { request: take_req, reads: vec![read.clone(), read] };
         let order = &exercise.request;
-        let grant = json!({
+        let mut grant = json!({
             "cut": cut, "menu": tape::blob::digest_hex(&menu),
             "chain": tape::blob::digest_hex(&chain), "acts": [{"column": 0}],
             "orders": [order.client_order_id], "authorizations": [{
@@ -4196,6 +4196,33 @@ mod plane1_custody_drills {
                 "expires_monotonic_ns": order.deadline_monotonic_ns,
             }],
         });
+        // One bad pin must block its whole alternative, including the valid
+        // sibling sharing the first alternative's listing.
+        grant["acts"].as_array_mut().unwrap().push(json!({"column": 1}));
+        let mut siblings = Vec::new();
+        for (id, listing) in [
+            ("p1-sibling", kxka.clone()),
+            ("p1-missing", Agreement::of(Scoped::of(b"kalshi market", b"KXUNKNOWN"))),
+        ] {
+            let mut request = canonical.clone();
+            request.client_order_id = id.to_owned();
+            request.decision.as_mut().unwrap().alternative = 1;
+            request.guards.clear();
+            request.act = Act::Enter {
+                listing, intent: OrderIntent::BuyLong, quantity: ratio(1, 1),
+                limit: ratio(50, 100), immediate: false, post_only: true,
+            };
+            grant["orders"].as_array_mut().unwrap().push(json!(id));
+            grant["authorizations"].as_array_mut().unwrap().push(json!({
+                "cut": cut, "menu": menu, "chain": chain, "alternative": 1,
+                "client_order_id": id, "pin": request.pin_target(),
+                "request_sha256": tape::blob::sha256_bytes(&encode_order_req(&request)),
+                "expires_monotonic_ns": order.deadline_monotonic_ns,
+            }));
+            let mut bytes = Vec::new();
+            view::Exercise { request, reads: Vec::new() }.encode(&mut bytes);
+            siblings.push(bytes);
+        }
         let seq = publication.record(&writer, Record::EconomicDecision {
             cut: tape::record::Seq(cut), schema: tape::record::ECONOMIC_INLINE_SCHEMA,
             payload: serde_json::to_vec(&grant).expect("grant bytes"),
@@ -4210,8 +4237,22 @@ mod plane1_custody_drills {
         view::encoding::GrantTrigger::reset(&mut template);
         let mut encoded = Vec::new();
         template.encode(&mut encoded);
-        let prepare = super::super::prepare::Request::Prepare { seq: seq.0, requests: vec![encoded] };
-        let ready = preparation.prepare(&writer, &publication.grants, prepare).unwrap();
+        let mut requests = vec![encoded];
+        requests.extend(siblings);
+        let prepare = |requests| super::super::prepare::Request::Prepare { seq: seq.0, requests };
+        requests.swap(1, 2);
+        assert!(matches!(
+            preparation.prepare(&writer, &publication.grants, prepare(requests.clone())),
+            Err(reason) if reason == "grant_membership_mismatch"
+        ));
+        requests.swap(1, 2);
+        let ready = preparation.prepare(&writer, &publication.grants, prepare(requests)).unwrap();
+        assert_eq!(ready.orders, 3);
+        assert_eq!(ready.failed["p1-sibling"], "alternative_incomplete");
+        assert_eq!(ready.failed["p1-missing"], "catalog_unknown@3:not_in_catalog");
+        for index in [1, 2] {
+            assert!(matches!(publication.grants.lock().unwrap().slot(seq.0, index), Err("grant_not_prepared")));
+        }
         assert_eq!(ready.ready, vec![order.client_order_id.clone()]);
         assert!(ready.through > seq.0);
         let key = view::scoped_key(kxka.id());
