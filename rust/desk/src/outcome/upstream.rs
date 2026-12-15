@@ -16,7 +16,10 @@ use view::{encoding::Encoded, Key};
 
 /// One boundary of a CDF box. Entry i is the CDF immediately before elementary cell i.
 /// Separate left and right limits preserve atoms, including those introduced by rounding.
-struct Distribution(Vec<(Q, Q)>);
+struct Distribution {
+    edges: Vec<(Q, Q)>,
+    arbitrary: Q,
+}
 
 impl Distribution {
     fn of(knots: &[Q], calibrated: &Calibrated) -> Result<Self, Refusal> {
@@ -32,6 +35,7 @@ impl Distribution {
             floor = floor.max(low);
             *low = floor.clone();
         }
+        let mut arbitrary = calibrated.arbitrary_mass();
         let mut ceiling = Q::one();
         for (low, high) in edges.iter_mut().rev() {
             ceiling = ceiling.min(high);
@@ -39,8 +43,25 @@ impl Distribution {
                 return Err("inconsistent fixing CDF");
             }
             *high = ceiling.clone();
+            // Only reclaim the mass common to all unresolved CDF bands after
+            // rounding and monotonicity. A realized crossing has no such band.
+            if !high.is_zero() && *low != Q::one() {
+                arbitrary = arbitrary.min(&high.sub(low));
+            }
         }
-        Ok(Self(edges))
+        Ok(Self { edges, arbitrary })
+    }
+
+    /// The same arbitrary draw cannot be below L and above R. The structured
+    /// CDF at L is at most high(L) - arbitrary. A deterministic endpoint
+    /// already gives the one-sided bound with the uncertainty counted once.
+    fn interval(&self, start: usize, end: usize) -> Q {
+        let left = &self.edges[start].1;
+        let right = &self.edges[end].0;
+        if left.is_zero() || *right == Q::one() {
+            return right.sub(left);
+        }
+        right.sub(left).add(&self.arbitrary).max(&Q::zero())
     }
 
     /// Sweep the possible mass across consecutive runs. Disconnected intervals share a
@@ -50,17 +71,17 @@ impl Distribution {
     fn forced(&self, mut holds: impl FnMut(usize) -> bool) -> Q {
         let mut mass = Q::zero();
         let mut i = 0;
-        while i + 1 < self.0.len() {
+        while i + 1 < self.edges.len() {
             if !holds(i) {
                 i += 1;
                 continue;
             }
             let start = i;
             i += 1;
-            while i + 1 < self.0.len() && holds(i) {
+            while i + 1 < self.edges.len() && holds(i) {
                 i += 1;
             }
-            mass = mass.add(&self.0[i].0.sub(&self.0[start].1).max(&Q::zero()));
+            mass = mass.add(&self.interval(start, i));
         }
         mass
     }
@@ -194,8 +215,8 @@ impl Group {
         let mut start = 0;
         // Sweep the ordered cells. Coalesce adjacent equal outcomes before differencing;
         // splitting a run at someone else's strike can otherwise lose its entire lower bound.
-        for boundary in 0..distribution.0.len() {
-            let row = if boundary + 1 == distribution.0.len() {
+        for boundary in 0..distribution.edges.len() {
+            let row = if boundary + 1 == distribution.edges.len() {
                 None
             } else {
                 self.row(&knots, boundary)
@@ -205,10 +226,7 @@ impl Group {
                 continue;
             }
             if let Some(id) = previous.take() {
-                let forced = distribution.0[boundary]
-                    .0
-                    .sub(&distribution.0[start].1)
-                    .max(&Q::zero());
+                let forced = distribution.interval(start, boundary);
                 let (_, mass) = rows.get_mut(&id).ok_or("unindexed joint atom")?;
                 *mass = mass.add(&forced);
             }

@@ -1099,7 +1099,8 @@ impl Stratum {
         // A forecast in K, with explicit model mass from first contact. Shrink it
         // toward the empirical calibration envelope as disjoint trials accumulate.
         // The mixture itself is a predictive prior, not a confidence sequence.
-        drivers::calibrate((lo,hi), (lower,upper), n)
+        let (model, empirical, arbitrary) = drivers::mixture(n);
+        (model * lo + empirical * lower, model * hi + arbitrary + empirical * upper)
     }
 }
 
@@ -1800,6 +1801,15 @@ pub struct Calibrated {
 }
 
 impl Calibrated {
+    /// One arbitrary distribution shared by every boundary of this forecast.
+    pub(super) fn arbitrary_mass(&self) -> Q {
+        if self.law.n_observed == self.law.n_window {
+            return Q::zero();
+        }
+        let (_, _, arbitrary) = drivers::mixture(self.stratum.trials);
+        down(arbitrary)
+    }
+
     pub(super) fn schedule_risk(&self) -> Option<(&(String,Vec<u8>),Q)> {
         self.inferred_schedule.as_ref().map(|key|(key,up(drivers::CONTAMINATION)))
     }

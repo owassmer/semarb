@@ -1476,7 +1476,13 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
     let (_, left_hi) = calibrated.recorded_below(&range_regions.knots[0], true).unwrap();
     let (right_lo, _) = calibrated.recorded_below(&range_regions.knots[1], true).unwrap();
     let measured = up(calibrated.measurement());
-    assert!(yes_range.1.0 == right_lo.sub(&left_hi).sub(&measured).max(&Q::zero()));
+    let one_sided = Q::one().sub(&left_hi).sub(&measured).max(&Q::zero());
+    assert!(yes_bin.1.0 == one_sided);
+    let arbitrary = calibrated.arbitrary_mass();
+    assert!(arbitrary.is_positive());
+    let independent = right_lo.sub(&left_hi).sub(&measured);
+    assert!(yes_range.1.0 == independent.add(&arbitrary));
+    assert!(yes_range.1.0.compare(&yes_bin.1.0) != Cmp::Greater);
     assert!(
         q_f64(&yes_range.1 .0) > 0.5 && q_f64(&yes_range.1 .1) <= 1.0,
         "range bucket around spot should have strong lower bound: [{}, {}]",

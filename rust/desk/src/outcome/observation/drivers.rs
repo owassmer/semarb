@@ -24,13 +24,10 @@ const PRIOR_WINDOWS: f64 = 32.0;
 // classified(estimated_band): reserve 5% arbitrary jump or model-failure mass before calibration.
 pub(super) const CONTAMINATION: f64 = 0.05;
 
-pub(super) fn calibrate(model: (f64, f64), empirical: (f64, f64), n: u64) -> (f64, f64) {
+/// Weights of the structured forecast, empirical calibration and arbitrary outcomes.
+pub(super) fn mixture(n: u64) -> (f64, f64, f64) {
     let weight = PRIOR_WINDOWS / (PRIOR_WINDOWS + f(n));
-    let good = weight * (1.0 - CONTAMINATION);
-    (
-        good * model.0 + (1.0 - weight) * empirical.0,
-        good * model.1 + weight * CONTAMINATION + (1.0 - weight) * empirical.1,
-    )
+    (weight * (1.0 - CONTAMINATION), 1.0 - weight, weight * CONTAMINATION)
 }
 
 /// Beta(1,99) disagreement model on two readings of the same declared publisher.
