@@ -407,7 +407,7 @@ impl Surfaces {
         Some((((base, counter), expiry), node))
     }
 
-    pub fn at(&self, base: &str, counter: &str, law: &Law, level: f64) -> Option<Implied> {
+    pub(super) fn at(&self, base: &str, counter: &str, law: &Law, level: f64) -> Option<Implied> {
         // Match the required move in the fixing to the same relative move
         // from each option's own forward, then interpolate variance in time.
         let x = level.ln() - law.reference.ln();
