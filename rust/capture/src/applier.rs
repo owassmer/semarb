@@ -544,14 +544,6 @@ impl Ledger {
     }
 }
 
-/// Whether the tape's first record at or after `cut` begins a run.
-fn begins_run(dir: &Path, cut: u64) -> std::io::Result<bool> {
-    let mut reader = TapeReader::open_at(dir, Seq(cut))?;
-    Ok(reader
-        .read_next()?
-        .is_some_and(|env| matches!(env.record, Record::Began { .. })))
-}
-
 /// The fold this run starts from, and the store that continues from it: the store's newest
 /// checkpoint and what it holds after it, or an empty fold where the store has no checkpoint or
 /// cannot restart one. The store is cut where the fold stands, so it stores the fold's next step.
@@ -569,7 +561,7 @@ fn restored(
     );
     let started = std::time::Instant::now();
     let restarted = ops::restore(dir, &ops.build, Some(blobs.clone()), first, |cut| {
-        begins_run(dir, cut)
+        ops::begins_run(dir, cut)
     });
     let (publisher, restart) = match restarted {
         Ok(Some(restored)) => {
@@ -794,7 +786,7 @@ pub fn spawn_custody(
                 &plane_dir,
                 Some(blobs.clone()),
                 tap.first().0,
-                |cut| begins_run(&writer.dir(), cut),
+                |cut| ops::begins_run(&writer.dir(), cut),
             );
             let (mut publisher, restart) = match restarted {
                 Ok(Some(restored)) => {
