@@ -49,6 +49,7 @@ impl<K: Ord + Clone, V: Clone> Pages<K, V> {
     }
 
     pub(crate) fn insert(&mut self, key: K, value: V) {
+        // classified(estimated_band): split copy-on-write pages at 128 entries to bound copying per mutation.
         const PAGE: usize = 128;
         let pages = Arc::make_mut(&mut self.0);
         // Descending receipt order grows the leftmost page by moving its

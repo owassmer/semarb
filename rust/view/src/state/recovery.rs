@@ -1209,13 +1209,20 @@ impl View {
     pub fn capital_releases(&self) -> &[CapitalRelease] {
         &self.recoveries.history
     }
-    pub fn release_changes_from(&self, first: u64) -> impl Iterator<Item = &CapitalRelease> {
+    /// The previous decision consumed [0, cut). Its cut is the first unseen receipt.
+    /// Before the first decision the entire ordered release history applies.
+    pub fn release_changes_from(&self, first: Option<u64>) -> impl Iterator<Item = &CapitalRelease> {
+        use std::ops::Bound::{Included, Unbounded};
+        let start = match first {
+            Some(cut) => Included((cut, 0)),
+            None => Unbounded,
+        };
         let history = &self.recoveries.history;
         self.recoveries.changed.get_or_init(|| {
             history.iter().enumerate().map(|(index, row)| {
                 (match row.retracted_at { Some(cut) => cut, None => row.at }, index)
             }).collect()
-        }).range((first, 0)..).map(|(_, index)| &history[*index])
+        }).range((start, Unbounded)).map(|(_, index)| &history[*index])
     }
 
     pub fn capital_release(&self, key: &ReserveKey) -> Option<&CapitalRelease> {

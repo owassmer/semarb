@@ -489,10 +489,7 @@ impl SleeveLedger {
 
         // The previous valuation saw the half-open tape prefix [0, cut).
         // Include later changes even when several decisions were skipped.
-        let first = match view.decision_receipt() {
-            Some((_, cut)) => cut,
-            None => 0,
-        };
+        let first = view.decision_receipt().map(|(_, cut)| cut);
         view.release_changes_from(first).map(|release| {
             let (origin, account, asset) = release.pool();
             let recovered = self.release_wall_ns.get(&release.at).copied();
