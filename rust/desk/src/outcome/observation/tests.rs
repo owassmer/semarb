@@ -214,6 +214,17 @@ fn every_recorded_window_mean_equals_kalshis_average() {
     let amended = fed(&rows, None, Some(rows[100].ms));
     assert_ne!(head.digest(),amended.digest());
     assert_eq!(head.digest(),head.snapshot().digest());
+    for observed in [&head,&amended] {
+        let mut rebuilt = observed.snapshot();
+        rebuilt.commitment = commitment::Commitment::default();
+        for (key, agreement) in rebuilt.agreement.iter().rev() {
+            rebuilt.commitment.agreement(key,agreement);
+        }
+        for (series,path) in rebuilt.paths.iter().rev() {
+            rebuilt.commitment.path(series,path);
+        }
+        assert_eq!(rebuilt.digest(),observed.digest());
+    }
     let full: Vec<&Row> = rows.iter().filter(|r| r.ticks == 60).collect();
     let key = (brti(), program.seconds, program.closure);
     let agreement = head.agreement.get(&key).expect("compared");
@@ -574,6 +585,7 @@ fn first_publication_prices_and_leads_are_conditional_on_the_recorded_book() {
         folded.apply(3, t, event);
     }
     let price = derive(&folded);
+    head.public.check_commitment();
     assert!(price.engines.contains("coinbase lead"));
     assert_eq!(price.guards.len(), 1);
     let strike = calibrated.law.reference;
@@ -2279,6 +2291,15 @@ fn empirical_return_coherence_discovers_cde_futures_and_rejects_distinct_assets(
         head.public
             .at(&folded, &head.units)
             .price(&s, &law, (law.reference, law.reference));
+    head.public.check_commitment();
+    let retained = head.snapshot();
+    let mut revised = head.public.clone();
+    revised.retire(&mut drivers::Anchors::default(),"coinbase",Some(&cde_id));
+    revised.check_commitment();
+    assert_ne!(revised.digest(),retained.public.digest());
+    revised.reset_basis();
+    revised.check_commitment();
+    assert_eq!(retained.digest(),head.digest());
     assert!(price.engines.contains("coinbase empirical lead"));
     assert_eq!(price.guards.len(), 1);
     assert!(matches!(
@@ -2497,6 +2518,7 @@ fn non_linear_options_and_cross_numeraire_pairs_excluded_and_precision_weights_l
         .at(&folded, &head.units)
         .price(&brti(), &law, (45_000.0, 45_000.0));
     // Tight BTC-USD must be included; option, BTC-EUR, and 300 bp wide perp must all be excluded from guards!
+    head.public.check_commitment();
     assert!(price.engines.contains("coinbase lead"));
     assert!(!price.engines.contains("deribit lead"));
     assert_eq!(price.guards.len(), 1);

@@ -801,7 +801,9 @@ pub(super) fn check_replay(
                 )
                 .unwrap()
         };
+        let digest = head.digest();
         let live = issue(&mut retained, step == 0);
+        assert_eq!(digest, head.digest());
         let cold = issue(&mut State::default(), true);
         assert_eq!(live.delta.parent, prior);
         assert_eq!(live.delta.law_count(), cold.delta.law_count());
