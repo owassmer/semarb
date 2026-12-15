@@ -633,6 +633,41 @@ pub(super) mod decision {
     }
 
     #[test]
+    fn native_spans_survive_edits_before_between_and_after_unchanged_orders() {
+        use super::super::joint::{FundingState, LawBook, PricingCut};
+        let (mut scoped, funds, _) = one_take(10);
+        for size in [9, 8] {
+            scoped.menus.extend(one_take(size).0.menus);
+        }
+        let state = FundingState::default();
+        let evidence = CredalSet { laws: Vec::new() };
+        let rates = BTreeMap::new();
+        let laws = LawBook::new(&evidence.laws, &[]);
+        let warm = |scoped: &Scoped| PricingCut::new(scoped, &funds)
+            .maintain(&state)
+            .assemble_bounded(&laws, &rates, None).unwrap().unwrap();
+        let mut previous = warm(&scoped);
+        assert_eq!(previous.columns.len(), 3);
+        for edited in [1, 0, 2] {
+            let alt = &mut scoped.menus[edited].alternatives[1];
+            alt.legs[0].quantity = alt.lots[0].to_q();
+            let next = warm(&scoped);
+            let cold = assemble(&scoped, &funds, &evidence, &rates).unwrap();
+            assert!(!previous.shares_exposure(&next));
+            assert!(next.shares_exposure(&warm(&scoped)));
+            assert!(next.problem.domain == cold.problem.domain);
+            assert!(next.problem.portfolio_a == cold.problem.portfolio_a);
+            assert!(next.problem.portfolio_b == cold.problem.portfolio_b);
+            assert!(next.reserved == cold.reserved);
+            assert_eq!(next.columns.len(), 3);
+            for (a, b) in next.columns.iter().zip(cold.columns.iter()) {
+                assert!(a.source == b.source && a.units == b.units);
+            }
+            previous = next;
+        }
+    }
+
+    #[test]
     fn retained_matrix_survives_repricing_but_rotates_on_capital_or_order_changes() {
         use super::super::joint::{FundingState, LawBook, PricingCut};
         let (mut scoped, mut bankroll, leg) = one_take(10);

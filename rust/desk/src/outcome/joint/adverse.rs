@@ -134,7 +134,7 @@ pub(super) struct Cached {
     proof: Witness,
 }
 
-fn requirements(menu: &Menu, rules: &BTreeMap<&Key, Requirements>) -> Option<Requirements> {
+pub(super) fn requirements(menu: &Menu, rules: &BTreeMap<&Key, Requirements>) -> Option<Requirements> {
     let [claim] = menu.domain.claims.as_slice() else {
         return None;
     };
