@@ -27,6 +27,7 @@
 //! over the incumbent under the same joint law.
 
 mod adverse;
+mod incidence;
 pub(super) use adverse::Screening;
 mod laws;
 pub use laws::LawBook;
@@ -968,11 +969,11 @@ impl Credal {
 fn world_events(
     scoped: &Scoped,
     laws: Vec<&Law>,
-    funding: &Funding<'_>,
+    funding: &Funding,
     rows: &mut Credal,
     budget: &Budget<'_>,
 ) -> Result<(Vec<JointAtom>, BTreeSet<usize>), BuildError> {
-    let by_listing = &funding.claims;
+    let by_listing = &funding.claims.positions;
     let mut needed = funding.active.clone();
     let mut atoms = Vec::new();
     for &law in &laws {
@@ -1401,7 +1402,7 @@ impl Budget<'_> {
 pub struct PricingCut<'a> {
     scoped: &'a Scoped,
     bankroll: &'a BankrollState,
-    funding: std::sync::Mutex<Option<Arc<Funding<'a>>>>,
+    funding: std::sync::Mutex<Option<Arc<Funding>>>,
     family: Option<adverse::Family<'a>>,
     state: Option<&'a FundingState>,
 }
@@ -1409,7 +1410,10 @@ pub struct PricingCut<'a> {
 /// A completed matrix may outlive its evidence cut. No predictive law,
 /// rate, authorization or decision is inherited with it.
 #[derive(Default)]
-pub struct FundingState(std::sync::Mutex<Option<Arc<Geometry>>>);
+pub struct FundingState {
+    geometry: std::sync::Mutex<Option<Arc<Geometry>>>,
+    incidence: incidence::Cache,
+}
 
 /// The geometry owns this answer, so any native funding, depth or
 /// column edit invalidates it before a new problem can consult it.
@@ -1472,10 +1476,10 @@ impl Geometry {
     }
 }
 
-struct Funding<'a> {
+struct Funding {
     // One incidence index per immutable menu cut. Every scenario binds
     // through the same native coordinates, including duplicate listings.
-    claims: BTreeMap<&'a Key, Vec<(usize, usize)>>,
+    claims: Arc<incidence::Index>,
     active: BTreeSet<usize>,
     geometry: Arc<Geometry>,
     projected: Arc<adverse::Projection>,
@@ -1485,7 +1489,7 @@ struct Funding<'a> {
     refusals: BTreeMap<String, u64>,
 }
 
-impl std::ops::Deref for Funding<'_> {
+impl std::ops::Deref for Funding {
     type Target = Geometry;
     fn deref(&self) -> &Geometry {
         &self.geometry
@@ -1530,7 +1534,7 @@ impl<'a> PricingCut<'a> {
         }
     }
 
-    fn funding(&self, budget: &Budget<'_>) -> Result<Arc<Funding<'a>>, BuildError> {
+    fn funding(&self, budget: &Budget<'_>) -> Result<Arc<Funding>, BuildError> {
         let mut cache = self.funding.lock().map_err(|_| "funding construction failed")?;
         budget.check()?;
         if let Some(funding) = &*cache {
@@ -1542,13 +1546,13 @@ impl<'a> PricingCut<'a> {
     }
 }
 
-fn build_funding<'a>(
-    scoped: &'a Scoped,
+fn build_funding(
+    scoped: &Scoped,
     bankroll: &BankrollState,
     family: Option<&adverse::Family<'_>>,
     state: Option<&FundingState>,
     budget: &Budget<'_>,
-) -> Result<Funding<'a>, BuildError> {
+) -> Result<Funding, BuildError> {
     let total = bankroll.total_liquid_numeraire()?;
     let scale = power_of_two_scale(&total)?;
     let mut refusals: BTreeMap<String, u64> = scoped.refusals.clone();
@@ -1559,26 +1563,19 @@ fn build_funding<'a>(
     // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on small cuts
     let parallel_threshold = 64usize;
     let pools = Arc::from(bankroll.pools.as_slice());
-    let mut active = BTreeSet::new();
-    let mut claims = BTreeMap::<&Key, Vec<(usize, usize)>>::new();
+    let (claims, mut active) = match state {
+        Some(history) => history.incidence.bind(&scoped.menus, budget)?,
+        None => incidence::Cache::default().bind(&scoped.menus, budget)?,
+    };
     let mut restrictions = family.map(|f| f.index(budget)).transpose()?;
-    for (s, menu) in scoped.menus.iter().enumerate() {
-        budget.check()?;
-        if !menu.holdings.is_empty() {
-            active.insert(s);
-        }
-        for (i, claim) in menu.domain.claims.iter().enumerate() {
-            let locations = claims.entry(&claim.listing).or_default();
-            if locations.len() == 1 {
-                if let Some(rows) = &mut restrictions {
-                    rows.entry(&claim.listing).or_default().coupled = true;
-                }
-            }
-            locations.push((s, i));
+    if let Some(rows) = &mut restrictions {
+        for key in &claims.coupled {
+            budget.check()?;
+            rows.entry(key).or_default().coupled = true;
         }
     }
     let previous = match state {
-        Some(cache) => cache.0.lock().map_err(|_| "funding history poisoned")?.clone(),
+        Some(cache) => cache.geometry.lock().map_err(|_| "funding history poisoned")?.clone(),
         None => None,
     };
     let compatible = previous.as_ref().filter(|prior| prior.capital.same_funding(bankroll));
@@ -1755,7 +1752,7 @@ fn build_funding<'a>(
             _ => {
                 let geometry = Arc::new(compile_geometry(scoped, bankroll, columns, reserved, &scale, budget)?);
                 if let Some(cache) = state {
-                    *cache.0.lock().map_err(|_| "funding history poisoned")? = Some(geometry.clone());
+                    *cache.geometry.lock().map_err(|_| "funding history poisoned")? = Some(geometry.clone());
                 }
                 geometry
             }
