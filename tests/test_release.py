@@ -208,7 +208,11 @@ def test_a_decide_only_release_moves_decide_alone_and_switches_back_on_a_refused
     assert "sh('systemctl', 'is-active', 'semarb-capture', check=False)" in release.DESK
     assert "sh('systemctl', 'restart', 'semarb-desk')" in release.DESK
     rollback = release.DESK.split("if refused is not None:")[1]
-    assert rollback.index("point(before)") < rollback.index("restart_and_check(before)")
+    assert rollback.index("point(before)") < rollback.index("switch_and_check(before, False)")
+    assert "sh('systemctl', 'reload', 'semarb-desk')" in release.DESK
+    assert "old_pid == current_pid" in rollback
+    assert "NotifyAccess=all" in unit
+    assert any("handoff.py %n" in line for line in unit)
     assert "status['health'] == 'advancing'" in release.DESK
     assert "fcntl.flock(lock, fcntl.LOCK_EX)" in release.DESK
 
@@ -343,6 +347,18 @@ def test_release_score_uses_the_current_run_and_requires_recorded_progress(monke
     assert report["multiple_recorded_cuts"]
     assert len(report["cuts"]) == 2
     assert report["liquid_usd"] == 20.4919
+    first["decision"]["evidence"]["market"]["monotonic_ns"] = 1_000
+    first.update(recording_started_ns=1_300, recording_finished_ns=1_400,
+                 sent=[dict(id="order", submission_started_ns=1_600, capture_reply_ns=1_720,
+                            deadline_ns=1_700, reply={"Ok": "recorded"})])
+    cut = advance.summarize([first], 20)["cuts"][0]
+    assert cut["read_to_recording_ns"] == 300 and cut["recording_ns"] == 100
+    assert cut["direct_submissions"] == [dict(id="order", read_to_submission_ns=600,
+                                               capture_round_trip_ns=120, remaining_ns=100)]
+    first["sent"][0]["capture_reply_ns"] = 1_500
+    with pytest.raises(ValueError, match="submission clock"):
+        advance.summarize([first], 20)
+    first["sent"] = []
     with pytest.raises(ValueError, match="regressed"):
         advance.summarize([second, first], 20)
     with pytest.raises(ValueError, match="restarted"):

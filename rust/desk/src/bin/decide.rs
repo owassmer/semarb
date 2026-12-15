@@ -82,6 +82,8 @@ use view::{
 
 #[path = "decide/conditional.rs"]
 mod conditional;
+#[path = "decide/handoff.rs"]
+mod handoff;
 #[path = "decide/market.rs"]
 mod market;
 #[path = "decide/reaction.rs"]
@@ -92,7 +94,7 @@ mod reaction;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "decide live --ring RING --tape TAPE --report FILE [--state FILE] [--zstar-reads FILE]\n\
+const USAGE: &str = "decide live --ring RING --tape TAPE --report FILE [--standby SOCKET] [--state FILE] [--zstar-reads FILE]\n\
                      decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--state FILE] [--zstar-reads FILE]\n\
                      decide learn --tape TAPE --state-out FILE [--state FILE] [--until RECORD]\n\
                      decide replay --tape TAPE [--state FILE]";
@@ -2040,22 +2042,31 @@ fn submitter_loop(
             guard.idle = false;
             guard.pending.take().ok_or("missing submitter job")?
         };
+        let _publication = handoff::publishing(&tape)?;
         let mut recorded_ledger = None;
         match job.made {
             Ok(made) => {
                 let request = lane_request(job.cut, &made.record);
+                let recording_started = tape::clock::now().monotonic_ns;
                 let recorded = decisions
                     .send_within(request.to_string().as_bytes(), job.timeout)
                     .map_err(|e| e.to_string());
+                let recording_finished = tape::clock::now().monotonic_ns;
                 let mut sent = Vec::new();
                 if recorded.is_ok() {
                     reactor.publish(job.cut, made.plan)?;
                     for r in &made.requests {
                         let mut bytes = Vec::new();
                         r.encode(&mut bytes);
+                        let started = tape::clock::now().monotonic_ns;
+                        let reply = orders.send_within(&bytes, job.timeout).map_err(|e| e.to_string());
+                        let finished = tape::clock::now().monotonic_ns;
                         sent.push(json!({
                             "id": r.client_order_id,
-                            "reply": orders.send_within(&bytes, job.timeout).map_err(|e| e.to_string()),
+                            "deadline_ns": r.deadline_monotonic_ns,
+                            "submission_started_ns": started,
+                            "capture_reply_ns": finished,
+                            "reply": reply,
                         }));
                     }
                     recorded_ledger = Some((made.equity, made.at_ns));
@@ -2063,6 +2074,8 @@ fn submitter_loop(
                 let line = json!({
                     "decision": made.record,
                     "recorded": recorded,
+                    "recording_started_ns": recording_started,
+                    "recording_finished_ns": recording_finished,
                     "sent": sent,
                     "timing": made.timing,
                 });
@@ -2295,6 +2308,7 @@ fn authorize_requests(
 /// + JSONL flushing to a lightweight async submitter thread.
 fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let ring = path(&mut fields, "--ring")?;
+    let standby_socket = fields.remove("--standby").map(PathBuf::from);
     let tape = path(&mut fields, "--tape")?;
     let report = path(&mut fields, "--report")?;
     let until = fields
@@ -2310,6 +2324,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         .map(|p| ZStarTailer::new(PathBuf::from(p)));
     if !fields.is_empty() {
         return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
+    }
+    if standby_socket.is_none() {
+        handoff::own(&tape)?;
     }
     let blobs = TapeReader::open(&tape)
         .map_err(|e| format!("open tape: {e}"))?
@@ -2335,6 +2352,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             full_observations: follower.full_observations(),
         });
     }
+    let mut standby = handoff::start(
+        standby_socket,
+        &state_path,
+        tally.checkpoint.as_ref().map(|c| &c.seed),
+    )?;
     let previous_market = tally.checkpoint.as_ref()
         .filter(|c| !c.full_observations)
         .map(|c| c.seed.source.first_ns);
@@ -2470,6 +2492,13 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             None => market.insert(market::Feed::open(&ring, previous_market == Some(tally.first_ns))?),
         };
         market.drain(&mut follower, &mut tally)?;
+        if let Some(candidate) = standby.take() {
+            candidate.activate(&tape, tally.first_ns, tally.cut)?;
+            // The publisher may have advanced during the ownership change.
+            // Refresh the frontier before scheduling any valuation.
+            moved = true;
+            continue;
+        }
         if tally.cut > portfolio.last_decided_cut && tally.has_s1_backlog() {
             tally.drain_s1_budget(follower.view(), s1_slice)?;
             if terminal && tally.has_s1_backlog() {

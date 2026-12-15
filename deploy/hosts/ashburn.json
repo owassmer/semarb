@@ -54,6 +54,7 @@
   ],
   "files": {
     "start_capture.py": "deploy/start_capture.py",
+    "handoff.py": "deploy/handoff.py",
     "desk_health.py": "deploy/desk_health.py",
     "recorder.py": ".agents/tools/recorder.py",
     "first_contact.sh": "deploy/first_contact.sh"

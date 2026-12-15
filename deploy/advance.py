@@ -52,6 +52,25 @@ def summarize(rows, start_ns):
             "selected": len(decision["acts"]), "orders": len(decision["orders"]),
             "calls": len(row["sent"]), "economics": decision["economics"],
         })
+        if "recording_started_ns" in row:
+            read = market["monotonic_ns"]
+            started = row["recording_started_ns"]
+            finished = row["recording_finished_ns"]
+            if not read <= started <= finished:
+                raise ValueError("decision clock regressed")
+            cuts[-1]["read_to_recording_ns"] = started - read
+            cuts[-1]["recording_ns"] = finished - started
+            orders = []
+            for result in row["sent"]:
+                begin = result["submission_started_ns"]
+                end = result["capture_reply_ns"]
+                if not finished <= begin <= end:
+                    raise ValueError("submission clock regressed")
+                deadline = result["deadline_ns"]
+                orders.append({"id": result["id"], "read_to_submission_ns": begin - read,
+                               "capture_round_trip_ns": end - begin,
+                               "remaining_ns": deadline - begin if deadline else None})
+            cuts[-1]["direct_submissions"] = orders
         latest = decision
     report = {
         "cuts": cuts, "recording_failures": failures, "selected_actions": selected,
