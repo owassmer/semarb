@@ -98,6 +98,7 @@ enum Encoding {
     /// A value of any shape, kept as its tokens say under the declared name: each leaf under its
     /// path from it.
     Tree,
+    DecimalMap,
     /// The asset a figure is in, by its code, stated by the figure's token being there: the unit
     /// the venue's schema gives that field.
     Denomination(String),
@@ -124,6 +125,7 @@ fn encoding(stated: &Value) -> Result<Encoding, String> {
             "unix_millis" => Ok(Encoding::UnixMillis),
             "asset" => Ok(Encoding::Asset),
             "name" => Ok(Encoding::Name),
+            "decimal_map" => Ok(Encoding::DecimalMap),
             "tree" => Ok(Encoding::Tree),
             _ => Err(format!("unknown encoding {name:?}")),
         };
@@ -330,6 +332,7 @@ impl SlotType {
                 | Encoding::Asset
                 | Encoding::Name
                 | Encoding::Tree
+                | Encoding::DecimalMap
                 | Encoding::Denomination(_)
                 | Encoding::Text(_)
                 | Encoding::Agreement(_)
@@ -545,15 +548,21 @@ enum Declares {
 }
 
 #[derive(Debug)]
+enum Subject {
+    Member(String),
+    Fixed(String),
+}
+
+#[derive(Debug)]
 struct Record {
     binary: Option<String>,
     venue: String,
     name: String,
     function: String,
     declares: Declares,
-    /// The member that names the record's subject and the registry it names it in; a typed
-    /// event has none.
-    subject: Option<(String, String)>,
+    /// A member or fixed scope names the subject in a registry. Typed events have slots.
+    subject: Option<(Subject, String)>,
+    subaccount: Option<String>,
     /// Further members that name the subject with it, where the venue names it by several.
     subject_with: Vec<String>,
     shape: Shape,
@@ -623,6 +632,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
             "declares"
                 | "binary"
                 | "subject"
+                | "subaccount"
                 | "constituting_source"
                 | "whole"
                 | "slots"
@@ -690,7 +700,26 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         }
         None => None,
     };
+    let subaccount = match map.get("subaccount") {
+        Some(Value::String(at)) if matches!(kind, Some("balance" | "account_terms")) => {
+            let steps = path(at)?;
+            let [Step::Member(member)] = steps.as_slice() else {
+                return Err("a subaccount is named by one member".into());
+            };
+            Some(member.clone())
+        }
+        Some(_) => return Err("subaccount requires a balance or private terms and a path".into()),
+        None => None,
+    };
     let subject = match (event, subject_member) {
+        (None, Some(subject)) if subject.get("value").is_some() => {
+            if kind != Some("account_terms") || subject.get("at").is_some() || subject.get("with").is_some() {
+                return Err("only a single private scope may be named by a constant".into());
+            }
+            let code = text(subject, "value").ok_or("empty subject")?;
+            let registry = text(subject, "registry").ok_or("subject states no registry")?;
+            Some((Subject::Fixed(code), registry))
+        }
         (None, Some(subject)) => {
             let at = path(&text(subject, "at").ok_or("subject states no path")?)?;
             let [Step::Member(member)] = at.as_slice() else {
@@ -707,7 +736,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
                     subject_with.push(member.clone());
                 }
             }
-            Some((member.clone(), registry))
+            Some((Subject::Member(member.clone()), registry))
         }
         (None, None) => return Err("a record of terms states its subject".into()),
         (Some(_), Some(_)) => return Err("a typed event has slots, not a subject".into()),
@@ -1178,6 +1207,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         declares,
         subject,
         subject_with,
+        subaccount,
         shape,
         attached_constants,
         conditions,
@@ -1369,6 +1399,7 @@ fn read_field(out: &mut String, pad: &str, field: &Field, name: &str, var: &str)
         Encoding::Asset => format!("st.asset({name}, {var});"),
         // field() refuses a field encoded as a name; were one to reach here, the build stops.
         Encoding::Name => "compile_error!(\"a field is not encoded as a name\");".to_owned(),
+        Encoding::DecimalMap => format!("st.decimal_map({name}, {var})?;"),
         Encoding::Tree => format!("st.unlisted({name}, {var});"),
         Encoding::Denomination(code) => format!("st.denomination({name}, {}, {var});", lit(code)),
         Encoding::Text(registry) => format!("st.text({name}, {}, {var});", lit(registry)),
@@ -1428,6 +1459,7 @@ fn read_shape(
                 | Encoding::Asset
                 | Encoding::Name
                 | Encoding::Tree
+                | Encoding::DecimalMap
                 | Encoding::Denomination(_)
                 | Encoding::Text(_)
                 | Encoding::Agreement(_)
@@ -1446,6 +1478,7 @@ fn read_shape(
                 | Encoding::Asset
                 | Encoding::Name
                 | Encoding::Tree
+                | Encoding::DecimalMap
                 | Encoding::Denomination(_)
                 | Encoding::Text(_)
                 | Encoding::Agreement(_)
@@ -1501,6 +1534,7 @@ fn read_shape(
                 | Encoding::Flag
                 | Encoding::Asset
                 | Encoding::Tree
+                | Encoding::DecimalMap
                 | Encoding::Denomination(_)
                 | Encoding::Text(_)
                 | Encoding::Agreement(_)
@@ -1678,6 +1712,7 @@ fn slot_read(slot: &str, encoding: &Encoding, rank: &str, var: &str) -> String {
         Encoding::Flag
         | Encoding::Iso8601
         | Encoding::Tree
+        | Encoding::DecimalMap
         | Encoding::Denomination(_)
         | Encoding::Text(_)
         | Encoding::Quantity(_)
@@ -1699,7 +1734,11 @@ fn write_record(out: &mut String, record: &Record) {
         record.function
     );
     match &record.subject {
-        Some((member, registry)) => {
+        Some((Subject::Fixed(code), registry)) => {
+            let _ = writeln!(out, "    let mut st = Statement::of(frame, {}, {});", lit(&record.venue), lit(&record.name));
+            let _ = writeln!(out, "    st.subject = Some(({}, {}.to_owned()));", lit(registry), lit(code));
+        }
+        Some((Subject::Member(member), registry)) => {
             let _ = writeln!(
                 out,
                 "    let mut st = Statement::about(frame, {}, {}, {}, r.member({}))?;",
@@ -1745,6 +1784,16 @@ fn write_record(out: &mut String, record: &Record) {
     }
     if matches!(record.declares, Declares::Agreement) && reduces_alone(&record.shape) {
         let _ = writeln!(out, "    st.reduced_alone();");
+    }
+    if let Some(member) = &record.subaccount {
+        let _ = writeln!(out, "    st.subaccount(r.member({}))?;", lit(member));
+    }
+    let columns: Vec<_> = record.shape.members.iter()
+        .filter(|(_, shape)| shape.fields.iter().any(|field| field.encoding == Encoding::DecimalMap))
+        .map(|(member, _)| member)
+        .collect();
+    if !columns.is_empty() {
+        let _ = writeln!(out, "    st.require_columns(r, &{columns:?})?;");
     }
     read_shape(out, 1, &record.shape, "r", &[], 0);
     if let Some(fields) = &record.binary {

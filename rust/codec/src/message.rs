@@ -288,6 +288,14 @@ pub fn read(message: Message, frame: Frame<'_>, payload: &[u8]) -> Result<Stated
     Ok(stated)
 }
 
+pub(crate) fn subaccount_label(account: &str, sub: Option<i64>) -> Result<String, String> {
+    match sub {
+        None | Some(0) => Ok(account.to_owned()),
+        Some(n) if n > 0 => Ok(format!("{account}:sub:{n}")),
+        Some(neg) => Err(format!("negative subaccount {neg}")),
+    }
+}
+
 fn term(name: &str) -> Quantity {
     Quantity::of(Scoped::of(b"term", name.as_bytes()))
 }
@@ -324,6 +332,7 @@ pub struct Statement<'f> {
     record: &'static str,
     /// The registry the record names its subject in, and the subject; none for a typed event.
     subject: Option<(&'static str, String)>,
+    account: std::borrow::Cow<'f, str>,
     params: Vec<Param>,
     spans: Vec<Vec<Span>>,
     /// Each slot's value as the record fills it, with its token and its rank: a slot declared as
@@ -366,20 +375,8 @@ impl<'f> Statement<'f> {
             ));
         };
         Ok(Self {
-            frame,
-            venue,
-            record,
             subject: Some((registry, subject.into_owned())),
-            params: Vec::new(),
-            spans: Vec::new(),
-            slots: Vec::new(),
-            conditions: Vec::new(),
-            sums: Vec::new(),
-            reductions: Vec::new(),
-            ones: Vec::new(),
-            words: Vec::new(),
-            reduced_alone: false,
-            attached: Vec::new(),
+            ..Self::of(frame, venue, record)
         })
     }
 
@@ -391,6 +388,7 @@ impl<'f> Statement<'f> {
             venue,
             record,
             subject: None,
+            account: std::borrow::Cow::Borrowed(frame.account),
             params: Vec::new(),
             spans: Vec::new(),
             slots: Vec::new(),
@@ -1598,6 +1596,52 @@ impl<'f> Statement<'f> {
         Ok(())
     }
 
+    /// A numbered private account uses the same identity on REST and the binary socket.
+    pub fn subaccount(&mut self, value: Option<Value<'_>>) -> Result<(), DecodeError> {
+        let token = value.and_then(|v| v.number())
+            .ok_or_else(|| self.refused("lacks an integer subaccount".into()))?;
+        let number = token.parse().map_err(|why| self.refused(format!("invalid subaccount: {why}")))?;
+        let account = subaccount_label(self.frame.account, Some(number)).map_err(|why| self.refused(why))?;
+        self.account = std::borrow::Cow::Owned(account);
+        Ok(())
+    }
+
+    /// A whole schedule must state each column once. Extra members could otherwise
+    /// impersonate a named rate via an undeclared dotted path.
+    pub fn require_columns(&self, value: Value<'_>, columns: &[&str]) -> Result<(), DecodeError> {
+        let mut missing = columns.to_vec();
+        for member in value.members() {
+            let name = member.name().ok_or_else(|| self.refused("unnamed column".into()))?;
+            let Some(index) = missing.iter().position(|column| *column == name) else {
+                return Err(self.refused(format!("unexpected or repeated column {name}")));
+            };
+            missing.swap_remove(index);
+        }
+        if !missing.is_empty() {
+            return Err(self.refused(format!("missing columns {missing:?}")));
+        }
+        Ok(())
+    }
+
+    /// Named decimal observations, each cited to its own original token.
+    pub fn decimal_map(&mut self, name: &str, column: Value<'_>) -> Result<(), DecodeError> {
+        if column.kind() != Kind::Object {
+            return Err(self.refused(format!("{name} requires a map")));
+        }
+        let mut keys = std::collections::BTreeSet::new();
+        for member in column.members() {
+            let key = member.name().filter(|key| !key.is_empty())
+                .ok_or_else(|| self.refused(format!("{name} has an empty key")))?;
+            let field = format!("{name}.{key}");
+            if !keys.insert(key) {
+                return Err(self.refused(format!("repeats {field}")));
+            }
+            let value = decimal(member).ok_or_else(|| self.refused(format!("{field} requires a decimal")))?;
+            self.push(&field, ParamValue::Scalar { value }, member);
+        }
+        Ok(())
+    }
+
     /// End the statement as terms of the frame's account at the venue, scoped by the subject.
     /// `whole` where the record is the venue's whole statement of that scope, so that a
     /// quantity it no longer states is withdrawn.
@@ -1608,7 +1652,7 @@ impl<'f> Statement<'f> {
         out.events.push(Event::AccountTerms {
             replace_scope: whole,
             origin: self.venue.to_owned(),
-            account: self.frame.account.to_owned(),
+            account: self.account.into_owned(),
             scope,
             params: self.params,
         });
@@ -2126,10 +2170,17 @@ impl<'f> Statement<'f> {
                 return Err(self.refused("fills includes with another kind of value".into()))
             }
         };
+        // A restricted statement can omit the account-wide total and state only its
+        // numbered account balances. There is then no root attestation to retain.
+        if total_cash.is_none() && available.is_none() && hold.is_none() && net_liquidation.is_none()
+            && as_of.is_none() && includes.is_none() && self.params.is_empty()
+        {
+            return Ok(());
+        }
         out.cited.push(cited);
         out.events.push(Event::BalanceAttested {
             origin: self.venue.to_owned(),
-            account: self.frame.account.to_owned(),
+            account: self.account.into_owned(),
             asset,
             total_cash,
             available,

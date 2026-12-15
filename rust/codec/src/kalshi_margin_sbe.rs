@@ -36,13 +36,7 @@ fn margin_party() -> Party {
     Party::of(Scoped::of(b"venue", b"kalshi-margin"))
 }
 
-fn subaccount_label(account: &str, sub: Option<i64>) -> Result<String, String> {
-    match sub {
-        None | Some(0) => Ok(account.to_owned()),
-        Some(n) if n > 0 => Ok(format!("{account}:sub:{n}")),
-        Some(neg) => Err(format!("margin sbe negative subaccount {neg}")),
-    }
-}
+use crate::message::subaccount_label;
 
 fn q_scaled_i64(val: i64, denom: u64) -> Q {
     if val == 0 {

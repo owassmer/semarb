@@ -330,11 +330,8 @@ pub(crate) fn subaccount_identity(
     account: &str,
     subaccount: Option<i64>,
 ) -> Result<String, DecodeError> {
-    match subaccount {
-        Some(n) if n < 0 => Err(DecodeError::new(ORIGIN, channel, "negative subaccount")),
-        Some(n) if n > 0 => Ok(format!("{account}:sub:{n}")),
-        Some(_) | None => Ok(account.to_owned()),
-    }
+    crate::message::subaccount_label(account, subaccount)
+        .map_err(|why| DecodeError::new(ORIGIN, channel, why))
 }
 
 fn json_subaccount(channel: &str, account: &str, value: &Value) -> Result<String, DecodeError> {

@@ -1012,3 +1012,89 @@ fn created_and_updated_lifecycle_messages_bind_the_same_structured_bounds() {
         assert!(params.contains(&decimal("custom_strike.cap_strike", "0")));
     }
 }
+
+/// Signed 2026-12-15 07:50Z responses. The fee maps retain one FX market with the
+/// original decimal spelling. Zero settled cash and zero buying power are separate facts.
+#[test]
+fn margin_reads_private_account_snapshots_without_rounding_ticker_rates() {
+    let balance = br#"{"settled_funds":"0.000000","subaccount_balances":[{"account_equity":"0.000000","available_balance":"0.000000","initial_margin":"0.0000","maintenance_margin":"0.0000","position_value":"0.000000","resting_orders_margin":"0.0000","subaccount":0,"subaccount_type":"cross"}]}"#;
+    let risk = br#"{"positions":[],"total_maintenance_margin":"0.0000","total_position_notional":"0.0000"}"#;
+    let fees = br#"{"maker_fee_rates":{"KXAUDUSDPERP":0.000029999999999999997},"taker_fee_rates":{"KXAUDUSDPERP":0.00017999999999999998}}"#;
+    let codecs = codec::declared().expect("declarations");
+    let origin = "kalshi-margin";
+    let read = |channel: &str, payload: &[u8]| {
+        assert!(codecs.plane(origin, channel, payload).unwrap() == codec::Place::one(codec::Plane::Custody));
+        assert!(!codecs.broadcast(origin, channel, 1, payload).unwrap());
+        codecs.decode(origin, channel, "member", 1, payload).unwrap()
+    };
+    let enabled = read("rest/margin_enabled", br#"{"enabled":true}"#);
+    assert!(matches!(&enabled[..], [Event::AccountTerms { params, .. }]
+        if matches!(params[0].value, ParamValue::Flag { value: true })));
+    let balances = read("rest/margin_balance", balance);
+    let [Event::BalanceAttested { total_cash, available: None, .. },
+        Event::BalanceAttested { account, asset, total_cash: None, available, hold: None, net_liquidation, params, .. }]
+        = &balances[..2] else { panic!("one account total and one subaccount") };
+    assert!(matches!(balances[2], Event::AccountSourceServed { .. }));
+    let zero = codec::num::read_q(b"0");
+    assert!(*total_cash == zero && *available == zero && *net_liquidation == zero);
+    assert!(account == "member" && *asset == codec::num::asset("USD"));
+    assert!(params.contains(&decimal("resting_orders_margin", "0")));
+    let risks = read("rest/margin_risk", risk);
+    assert!(matches!(&risks[..], [Event::AccountTerms { scope, params, replace_scope: true, .. }]
+        if scope.id().code() == b"risk" && params.contains(&decimal("total_position_notional", "0"))));
+    let rates = read("rest/margin_fee_tiers", fees);
+    let [Event::AccountTerms { account, scope, params, replace_scope: true, .. }] = rates.as_slice()
+        else { panic!("one whole fee schedule") };
+    assert!(account == "member" && scope.id().registry() == b"account" && scope.id().code() == b"fee_tiers");
+    assert!(params.contains(&decimal("maker_rate.KXAUDUSDPERP", "0.000029999999999999997")));
+    assert!(params.contains(&decimal("taker_rate.KXAUDUSDPERP", "0.00017999999999999998")));
+    let frame = Frame { origin, channel: "rest/margin_fee_tiers", account: "member", stream_id: 1 };
+    let message = Message::named("kalshi-margin.fee_tiers").unwrap();
+    let cited = message::read(message, frame, fees).unwrap();
+    assert_eq!(each_parameter_cites_its_own_token(fees, &cited, frame), 2);
+    for broken in [
+        r#"{"maker_fee_rates":{"x":1,"x":0},"taker_fee_rates":{}}"#,
+        r#"{"maker_fee_rates":{"x":null},"taker_fee_rates":{}}"#,
+        r#"{"maker_fee_rates":{"x":"bad"},"taker_fee_rates":{}}"#,
+        r#"{"maker_fee_rates":[],"taker_fee_rates":{}}"#,
+        r#"{"maker_fee_rates":{},"taker_fee_rates":{},"maker_rate.x":0}"#,
+        r#"{"maker_fee_rates":{}}"#,
+    ] {
+        assert!(message::read(message, frame, broken.as_bytes()).is_err());
+    }
+
+    let mut folded = view::Folded::default();
+    let stamp = view::Stamp { monotonic_ns: 1, wall_ns: 1 };
+    folded.apply(0, stamp, &rates[0]);
+    let rate = |f: &view::Folded| f.view.account_term_scalar(origin, "member", scope, b"maker_rate.KXAUDUSDPERP");
+    assert!(rate(&folded) == codec::num::read_q(b"0.000029999999999999997"));
+    let withdrawn = read("rest/margin_fee_tiers", br#"{"maker_fee_rates":{},"taker_fee_rates":{}}"#);
+    folded.apply(1, stamp, &withdrawn[0]);
+    assert!(rate(&folded).is_none());
+
+    let mut positioned: Value = serde_json::from_slice(risk).unwrap();
+    positioned["positions"] = serde_json::json!([{
+        "subaccount":64,"subaccount_type":"isolated","market_ticker":"KXAUDUSDPERP",
+        "position":"-1.00","mark_price":"0.6100","position_notional":"0.6100",
+        "is_portfolio":true,"position_leverage":null
+    }]);
+    positioned["total_position_notional"] = "0.6100".into();
+    let exposure = read("rest/margin_risk", &serde_json::to_vec(&positioned).unwrap());
+    assert!(matches!(&exposure[1], Event::AccountTerms { account, scope, params, .. }
+        if account == "member:sub:64" && scope.id().code() == b"KXAUDUSDPERP"
+            && params.contains(&decimal("position", "-1")) && !params.iter().any(|p| name(p) == "position_leverage")));
+
+    let mut restricted: Value = serde_json::from_slice(balance).unwrap();
+    restricted.as_object_mut().unwrap().remove("settled_funds");
+    let sub = &mut restricted["subaccount_balances"][0];
+    sub["subaccount"] = 64.into();
+    sub["available_balance"] = "12.0351".into();
+    let restricted_events = read("rest/margin_balance", &serde_json::to_vec(&restricted).unwrap());
+    assert!(matches!(&restricted_events[..], [Event::BalanceAttested { total_cash: None, .. },
+        Event::AccountSourceServed { .. }, Event::AccountEvidence { .. }]));
+    assert!(restricted_events.iter().any(|event| matches!(event,
+        Event::BalanceAttested { account, available, .. }
+        if account == "member:sub:64" && *available == codec::num::read_q(b"12.0351"))));
+    restricted["subaccount_balances"][0]["subaccount"] = (-1).into();
+    assert!(codecs.decode(origin, "rest/margin_balance", "member", 1, &serde_json::to_vec(&restricted).unwrap()).is_err());
+}

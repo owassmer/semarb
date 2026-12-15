@@ -5,6 +5,10 @@
     {"package": "kalshi.margin.sbe", "doc_key": "kalshi_margin_sbe_xml", "sha256": "938985b8bee22c3a11a67f95eda90184ef5664fc95292ab75320fa2aa1bb6d6c", "file": "sources/938985b8bee22c3a11a67f95eda90184ef5664fc95292ab75320fa2aa1bb6d6c.xml"}
   ],
   "readers": {
+    "rest/margin_enabled": "kalshi-margin.enabled",
+    "rest/margin_balance": "kalshi-margin.balance",
+    "rest/margin_risk": "kalshi-margin.risk",
+    "rest/margin_fee_tiers": "kalshi-margin.fee_tiers",
     "ws/margin": "kalshi-margin.ws",
     "rest/margin_markets": "kalshi-margin.markets",
     "rest/margin_risk_parameters": "kalshi-margin.risk_parameters",
@@ -15,6 +19,10 @@
   },
   "planes": {
     "frames": {
+      "rest/margin_enabled": "custody",
+      "rest/margin_balance": "custody",
+      "rest/margin_risk": "custody",
+      "rest/margin_fee_tiers": "custody",
       "rest/margin_markets": ["market", "catalog"],
       "rest/margin_risk_parameters": "catalog",
       "rest/margin_corporate_actions": "catalog",
@@ -53,6 +61,144 @@
           ]
         }
       }
+    }
+  },
+  "venue": "kalshi-margin",
+  "records": {
+    "enabled": {
+      "declares": "account_terms",
+      "subject": {"registry": "account", "value": "enabled"},
+      "whole": true,
+      "provenance": [
+        {"doc_key": "kalshi_margin_openapi", "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab", "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml", "from": "    MarginEnabledResponse:", "through": "Indicates whether margin trading is enabled for the user"}
+      ],
+      "fields": [
+        {"at": "$.enabled", "states": "enabled", "as": "flag"}
+      ]
+    },
+    "settled": {
+      "declares": "balance",
+      "provenance": [
+        {"doc_key": "kalshi_margin_openapi", "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab", "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml", "from": "    MarginSubaccountBalance:", "through": "Omitted when access is restricted to a subaccount."}
+      ],
+      "slots": {
+        "asset": {"value": "USD", "as": "asset"},
+        "total_cash": {"at": "$.settled_funds", "as": "decimal"},
+        "available": "none",
+        "hold": "none",
+        "net_liquidation": "none",
+        "as_of": "none",
+        "includes": "none"
+      },
+      "fields": [],
+      "withheld": [
+        "$.subaccount_balances"
+      ]
+    },
+    "subaccount_balance": {
+      "declares": "balance",
+      "provenance": [
+        {"doc_key": "kalshi_margin_openapi", "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab", "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml", "from": "    MarginSubaccountBalance:", "through": "Omitted when access is restricted to a subaccount."}
+      ],
+      "slots": {
+        "asset": {"value": "USD", "as": "asset"},
+        "total_cash": "none",
+        "available": {"at": "$.available_balance", "as": "decimal"},
+        "hold": "none",
+        "net_liquidation": {"at": "$.account_equity", "as": "decimal"},
+        "as_of": "none",
+        "includes": "none"
+      },
+      "fields": [
+        {"at": "$.subaccount", "states": "subaccount", "as": "decimal"},
+        {"at": "$.subaccount_type", "states": "subaccount_type", "as": {"quantity": "subaccount type"}},
+        {"at": "$.initial_margin", "states": "initial_margin", "as": "decimal"},
+        {"at": "$.maintenance_margin", "states": "maintenance_margin", "as": "decimal"},
+        {"at": "$.position_value", "states": "position_value", "as": "decimal"},
+        {"at": "$.resting_orders_margin", "states": "resting_orders_margin", "as": "decimal"}
+      ],
+      "subaccount": "$.subaccount"
+    },
+    "risk": {
+      "declares": "account_terms",
+      "subject": {"registry": "account", "value": "risk"},
+      "whole": true,
+      "provenance": [
+        {"doc_key": "kalshi_margin_openapi", "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab", "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml", "from": "    MarginRiskPosition:", "through": "Per-position risk breakdown grouped by subaccount and market"}
+      ],
+      "fields": [
+        {"at": "$.account_leverage", "states": "account_leverage", "as": "decimal"},
+        {"at": "$.total_position_notional", "states": "total_position_notional", "as": "decimal"},
+        {"at": "$.total_maintenance_margin", "states": "total_maintenance_margin", "as": "decimal"},
+        {"at": "$.positions[*].market_ticker", "states": "market", "as": {"agreement": "kalshi-margin market"}},
+        {"at": "$.positions[*].subaccount", "states": "subaccount", "as": "decimal"}
+      ]
+    },
+    "position_risk": {
+      "declares": "account_terms",
+      "subject": {"registry": "kalshi-margin risk", "at": "$.market_ticker"},
+      "whole": true,
+      "provenance": [
+        {"doc_key": "kalshi_margin_openapi", "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab", "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml", "from": "    MarginRiskPosition:", "through": "Per-position risk breakdown grouped by subaccount and market"}
+      ],
+      "fields": [
+        {"at": "$.subaccount", "states": "subaccount", "as": "decimal"},
+        {"at": "$.subaccount_type", "states": "subaccount_type", "as": {"quantity": "subaccount type"}},
+        {"at": "$.is_portfolio", "states": "is_portfolio", "as": "flag"},
+        {"at": "$.position", "states": "position", "as": "decimal"},
+        {"at": "$.mark_price", "states": "mark_price", "as": "decimal"},
+        {"at": "$.position_notional", "states": "position_notional", "as": "decimal"},
+        {"at": "$.maintenance_margin_required", "states": "maintenance_margin_required", "as": "decimal"},
+        {"at": "$.position_leverage", "states": "position_leverage", "as": "decimal"},
+        {"at": "$.estimated_liquidation_price", "states": "estimated_liquidation_price", "as": "decimal"}
+      ],
+      "subaccount": "$.subaccount"
+    },
+    "fee_tiers": {
+      "declares": "account_terms",
+      "subject": {"registry": "account", "value": "fee_tiers"},
+      "whole": true,
+      "provenance": [
+        {"doc_key": "kalshi_margin_openapi", "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab", "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml", "from": "    GetMarginFeeTiersResponse:", "through": "    GetMarginFeeTierRatesResponse:"}
+      ],
+      "fields": [
+        {"at": "$.maker_fee_rates", "states": "maker_rate", "as": "decimal_map"},
+        {"at": "$.taker_fee_rates", "states": "taker_rate", "as": "decimal_map"}
+      ]
+    }
+  },
+  "messages": {
+    "kalshi-margin.enabled": {
+      "provenance": [
+        {"doc_key": "kalshi_margin_openapi", "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab", "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml", "from": "    MarginEnabledResponse:", "through": "Indicates whether margin trading is enabled for the user"}
+      ],
+      "places": [
+        {"each": "$", "record": "enabled"}
+      ]
+    },
+    "kalshi-margin.balance": {
+      "provenance": [
+        {"doc_key": "kalshi_margin_openapi", "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab", "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml", "from": "    MarginSubaccountBalance:", "through": "Omitted when access is restricted to a subaccount."}
+      ],
+      "places": [
+        {"each": "$", "record": "settled", "holds": [{"each": "$.subaccount_balances[*]", "record": "subaccount_balance"}]}
+      ]
+    },
+    "kalshi-margin.risk": {
+      "provenance": [
+        {"doc_key": "kalshi_margin_openapi", "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab", "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml", "from": "    MarginRiskPosition:", "through": "Per-position risk breakdown grouped by subaccount and market"}
+      ],
+      "places": [
+        {"each": "$", "record": "risk", "holds": [{"each": "$.positions[*]", "record": "position_risk"}]}
+      ]
+    },
+    "kalshi-margin.fee_tiers": {
+      "provenance": [
+        {"doc_key": "kalshi_margin_openapi", "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab", "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml", "from": "    GetMarginFeeTiersResponse:", "through": "    GetMarginFeeTierRatesResponse:"}
+      ],
+      "places": [
+        {"each": "$", "record": "fee_tiers"}
+      ]
     }
   },
   "terms": [
@@ -139,6 +285,62 @@
         "public_rest_host": null,
         "poll_interval_secs": 30,
         "rest_endpoints": [
+          {
+            "channel": "rest/margin_enabled",
+            "path": "/trade-api/v2/margin/enabled",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "pagination": {
+              "kind": "single"
+            },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "dedup_unchanged": false
+          },
+          {
+            "channel": "rest/margin_balance",
+            "path": "/trade-api/v2/margin/balance?compute_available_balance=true",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "pagination": {
+              "kind": "single"
+            },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "dedup_unchanged": false
+          },
+          {
+            "channel": "rest/margin_risk",
+            "path": "/trade-api/v2/margin/risk",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "pagination": {
+              "kind": "single"
+            },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "dedup_unchanged": false
+          },
+          {
+            "channel": "rest/margin_fee_tiers",
+            "path": "/trade-api/v2/margin/fee_tiers",
+            "host_kind": "primary",
+            "require_auth": true,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "pagination": {
+              "kind": "single"
+            },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "dedup_unchanged": false
+          },
           {
             "channel": "rest/margin_markets",
             "path": "/trade-api/v2/margin/markets",
