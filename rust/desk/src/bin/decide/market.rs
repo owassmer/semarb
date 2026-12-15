@@ -44,8 +44,12 @@ pub(super) struct Feed {
 }
 
 impl Feed {
-    pub(super) fn open(ring: &Path) -> Result<Self, String> {
-        let source = Markets::open_oldest(ring).map_err(|e| format!("market changes: {e}"))?;
+    pub(super) fn open(ring: &Path, resume: bool) -> Result<Self, String> {
+        let source = if resume {
+            Markets::open(ring)
+        } else {
+            Markets::open_oldest(ring)
+        }.map_err(|e| format!("market changes: {e}"))?;
         Ok(Self {
             begin: source.position(),
             run: source.run(),

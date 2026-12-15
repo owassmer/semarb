@@ -474,6 +474,13 @@ fn load_seed_evidence(path: &Path) -> Result<SeedEvidence, String> {
 }
 
 fn apply_seed_evidence(tally: &mut Tally, seed: &SeedEvidence) -> Result<[u8; 32], String> {
+    let computed = install_measurements(tally, seed)?;
+    tally.seed_digest = Some(computed);
+    tally.parent_through_ns = Some(seed.source.through_ns);
+    Ok(computed)
+}
+
+fn install_measurements(tally: &mut Tally, seed: &SeedEvidence) -> Result<[u8; 32], String> {
     let computed = seed_digest(&seed.source, &seed.fills, &seed.rewards, &seed.sleeves);
     if hex(&computed) != seed.digest {
         return Err("seed evidence digest mismatch".into());
@@ -512,11 +519,20 @@ fn apply_seed_evidence(tally: &mut Tally, seed: &SeedEvidence) -> Result<[u8; 32
     }) {
         return Err("short exposure without declared complementary payoff".into());
     }
+    let mut rewards = BTreeMap::new();
+    ranks.clear();
+    for (kind, count) in &seed.rewards {
+        if count.filled > count.windows
+            || !ranks.insert(count.first)
+            || count.first >= u64::try_from(seed.rewards.len()).map_err(|_| "reward count overflow")?
+            || rewards.insert(kind.clone(), count.clone()).is_some()
+        {
+            return Err("inconsistent measured reward counts".into());
+        }
+    }
     tally.fills.kinds = measured;
-    tally.rewards.kinds = seed.rewards.iter().cloned().collect();
+    tally.rewards.kinds = rewards;
     tally.sleeves = seed.sleeves.clone();
-    tally.seed_digest = Some(computed);
-    tally.parent_through_ns = Some(seed.source.through_ns);
     Ok(computed)
 }
 
@@ -1483,6 +1499,12 @@ impl S1Item {
     }
 }
 
+struct Checkpoint {
+    path: PathBuf,
+    seed: SeedEvidence,
+    full_observations: bool,
+}
+
 /// Everything that is counted beside the view: System One's incremental fold (`ce70fac7`, either
 /// synchronous for `shadow` or time-sliced off the ring-drain loop for `live`), the observation
 /// head over published fixing series, the markout fold (at measured arrival delays only), the
@@ -1504,7 +1526,7 @@ struct Tally {
     first_ns: u64,
     through_ns: u64,
     parent_through_ns: Option<u64>,
-    checkpoint: Option<(PathBuf, SeedEvidence)>,
+    checkpoint: Option<Checkpoint>,
     /// The next record to take.
     cut: u64,
 }
@@ -1593,42 +1615,56 @@ impl Tally {
         })
     }
 
-    /// A previous recording seeds the new one. Within a recording replay
-    /// from its original seed, including unresolved observations, then
-    /// verify the checkpoint against the publisher before trading again.
+    /// A previous recording seeds the new one. On restart verify the original
+    /// parent, recording span and publisher chain before accepting measurements.
     fn step_published(&mut self, applied: &intake::bus::Applied, view: &Folded) -> Result<(), String> {
         if self.cut == 0 {
-            if let Some((path, seed)) = self.checkpoint.take() {
+            if let Some(checkpoint) = self.checkpoint.take() {
+                let Checkpoint { path, seed, .. } = &checkpoint;
                 let first = applied.outcome.stamp.wall_ns;
                 if seed.source.first_ns == first {
                     if let Some(parent) = seed.source.parent {
-                        let prior = load_cited_seed(&path, &hex(&parent))?;
+                        let prior = load_cited_seed(path, &hex(&parent))?;
                         apply_seed_evidence(self, &prior)?;
                     }
-                    self.checkpoint = Some((path, seed));
+                    self.checkpoint = Some(checkpoint);
                 } else {
                     if seed.source.through_ns >= first {
                         return Err("checkpoint overlaps a different recording".into());
                     }
-                    apply_seed_evidence(self, &seed)?;
-                    let archive = seed_archive(&path, &seed.digest);
+                    apply_seed_evidence(self, seed)?;
+                    let archive = seed_archive(path, &seed.digest);
                     if archive.exists() {
-                        load_cited_seed(&path, &seed.digest)?;
+                        load_cited_seed(path, &seed.digest)?;
                     } else {
-                        std::fs::hard_link(&path, &archive)
+                        std::fs::hard_link(path, &archive)
                             .map_err(|e| format!("retain empirical seed {}: {e}", archive.display()))?;
                     }
                 }
             }
         }
         self.step_live(&applied.receipt, view, &applied.outcome)?;
-        if self.checkpoint.as_ref().is_some_and(|(_, seed)| seed.source.cut == self.cut) {
-            let (_, seed) = self.checkpoint.take().ok_or("missing checkpoint")?;
-            if applied.chain != seed.source.chain {
+        if self.checkpoint.as_ref().is_some_and(|c| c.seed.source.cut <= self.cut) {
+            let Checkpoint { seed, full_observations, .. } =
+                self.checkpoint.take().ok_or("missing checkpoint")?;
+            if self.cut != seed.source.cut || applied.chain != seed.source.chain {
                 return Err("different publisher chain at empirical checkpoint".into());
             }
-            // Registrations are made by the submitter, outside the market fold.
-            self.sleeves = seed.sleeves;
+            if self.first_ns != seed.source.first_ns || self.through_ns != seed.source.through_ns
+                || self.seed_digest != seed.source.parent
+            {
+                return Err("different recording span or parent at empirical checkpoint".into());
+            }
+            if full_observations {
+                // Only registrations are external to a full publisher.
+                self.sleeves = seed.sleeves;
+            } else {
+                // A custody prefix cannot reproduce the independent book and
+                // print reads. Keep closed trials and the original parent.
+                install_measurements(self, &seed)?;
+                self.fills.interrupt();
+                self.rewards.interrupt();
+            }
             if snapshot_seed_evidence(self, applied.chain).digest != seed.digest {
                 return Err("replayed counts differ from empirical checkpoint".into());
             }
@@ -2167,7 +2203,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     // restore. Authority still comes exclusively from recorded decisions.
     let reactor = reaction::Handle::start(&tape, &ring)?;
     let mut snapshot = reactor.snapshot(&ring)?;
-    let mut market = market::Feed::open(&ring)?;
+    let mut market = None;
     let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
         .map_err(|e| format!("ring: {e}"))?;
     let mut tally = Tally::new_live()?;
@@ -2178,8 +2214,15 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         eprintln!("decide live: verifying {} at {} ({} fill contexts, {} reward contexts)",
             seed.digest, seed.source.cut, seed.fills.len(), seed.rewards.len());
-        tally.checkpoint = Some((state_path.clone(), seed));
+        tally.checkpoint = Some(Checkpoint {
+            path: state_path.clone(),
+            seed,
+            full_observations: follower.full_observations(),
+        });
     }
+    let previous_market = tally.checkpoint.as_ref()
+        .filter(|c| !c.full_observations)
+        .map(|c| c.seed.source.first_ns);
     let mut chain = [0; 32];
     if follower.resumes_at() > 0 {
         recover_live_gap(&tape, &mut follower, &mut tally, &mut chain)?;
@@ -2318,8 +2361,20 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 continue;
             }
         }
-        // Complete the finite recording's evidence before valuation at
-        // that cut. An earlier certified answer never waits for this.
+        if tally.checkpoint.is_some() {
+            if terminal {
+                return Err("recording ended before empirical checkpoint".into());
+            }
+            std::thread::yield_now();
+            continue;
+        }
+        // The saved counts have no cursor into the independent market ring.
+        // On the same recording start with a declared gap and a cell reread,
+        // so retained prints cannot contribute a second time.
+        let market = match &mut market {
+            Some(feed) => feed,
+            None => market.insert(market::Feed::open(&ring, previous_market == Some(tally.first_ns))?),
+        };
         market.drain(&mut follower, &mut tally)?;
         if tally.cut > last_decided_cut && tally.has_s1_backlog() {
             tally.drain_s1_budget(follower.view(), s1_slice)?;
@@ -2354,12 +2409,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 tally.cut
             );
             return Ok(());
-        }
-        if terminal && tally.checkpoint.is_some() {
-            return Err("recording ended before empirical checkpoint".into());
-        }
-        if tally.checkpoint.is_some() {
-            moved = false;
         }
         if submitter_idle && moved {
             let started = Instant::now();
@@ -3087,9 +3136,13 @@ mod tests {
             chain = applied.chain;
         }
         if deferred_s1 && gap_before.is_none() {
-            let rebuild = |seed: Option<SeedEvidence>| -> Result<SeedEvidence, String> {
+            let rebuild = |seed: Option<SeedEvidence>, full_observations| -> Result<SeedEvidence, String> {
                 let mut restored = Tally::new_live()?;
-                restored.checkpoint = seed.map(|s| (dir.join("state.json"), s));
+                restored.checkpoint = seed.map(|seed| Checkpoint {
+                    path: dir.join("state.json"),
+                    seed,
+                    full_observations,
+                });
                 let mut replay_chain = [0; 32];
                 advance_replica_forward(
                     dir,
@@ -3101,9 +3154,39 @@ mod tests {
                 assert!(restored.checkpoint.is_none());
                 Ok(snapshot_seed_evidence(&restored, replay_chain))
             };
-            let first = rebuild(None)?;
-            let restarted = rebuild(Some(first.clone()))?;
+            let first = rebuild(None, true)?;
+            let restarted = rebuild(Some(first.clone()), true)?;
             assert_eq!(first.digest, restarted.digest);
+            // An independently observed window is absent from the exact
+            // steps. A full publisher must still reproduce every count.
+            let mut observed = first.clone();
+            observed.rewards.push((
+                desk::outcome::reward::Kind {
+                    origin: "kalshi".into(), buy: true, octave: 6,
+                    tail_price: true, spread_tier: Some(0),
+                },
+                desk::outcome::reward::Count {
+                    first: u64::try_from(observed.rewards.len()).unwrap(),
+                    windows: 1, filled: 1, retained: 0,
+                },
+            ));
+            observed.rewards.sort_by(|a, b| a.0.cmp(&b.0));
+            let sign = |s: &mut SeedEvidence| {
+                s.digest = hex(&seed_digest(&s.source, &s.fills, &s.rewards, &s.sleeves));
+            };
+            sign(&mut observed);
+            assert!(rebuild(Some(observed.clone()), true).is_err());
+            assert_eq!(observed.digest, rebuild(Some(observed.clone()), false)?.digest);
+            let mut forged = observed.clone();
+            forged.source.through_ns += 1;
+            sign(&mut forged);
+            assert!(rebuild(Some(forged), false).is_err());
+            let mut forged = observed.clone();
+            forged.source.chain[0] ^= 1;
+            sign(&mut forged);
+            assert!(rebuild(Some(forged), false).is_err());
+            observed.rewards[0].1.windows += 1;
+            assert!(rebuild(Some(observed), false).is_err());
             // Exercise a cold restart across a pruned prefix, a gap and
             // a writer still one receipt behind the ring. The empirical
             // checkpoint is independent of the ops retention window.
@@ -3127,10 +3210,10 @@ mod tests {
                 append(cut > 0 && cut != 3, &mut store)?;
             }
             store.flush().map_err(|e| e.to_string())?;
-            assert_eq!(first.digest, rebuild(Some(first.clone()))?.digest);
+            assert_eq!(first.digest, rebuild(Some(first.clone()), true)?.digest);
             append(true, &mut store)?;
             store.flush().map_err(|e| e.to_string())?;
-            assert_eq!(first.digest, rebuild(None)?.digest);
+            assert_eq!(first.digest, rebuild(None, true)?.digest);
             let mut partial = Tally::new_live()?;
             let mut held = [0; 32];
             let prefix = advance_replica_forward(
@@ -3141,7 +3224,7 @@ mod tests {
             assert!(advance_replica_forward(dir, forged, inc_seq + 1, &mut partial, &mut held).is_err());
             let mut wrong = first;
             wrong.source.chain[0] ^= 1;
-            assert!(rebuild(Some(wrong)).is_err());
+            assert!(rebuild(Some(wrong), true).is_err());
         }
         let mut tally = Tally::with_s1_mode(deferred_s1)?;
         if let Some(target) = gap_before {
