@@ -19,10 +19,8 @@
 //! to close before it, so it is not found. A listing's open instant is not among what the view
 //! states of a listing, so a search naming one is refused, saying why.
 //!
-//! System One's factors (`CatalogRequest::Factors`, `FactorsSince`) are not answered by this
-//! build. On 0536Z's opening walk System One took about 290 records/s against the tape's 17k/s,
-//! so it runs beside this fold and not on its thread; until it does, each such request is
-//! answered `Unknown`, saying so, and decide keeps its own.
+//! System One follows the exact ring on a separate thread. Its replies carry
+//! the exclusive frontier of the semantic fold, including across recovery.
 //!
 //! Re-pinning (#2957): custody admits orders on the pins capture records
 //! (`capture:custody/pin-listing`), and it does not fold the catalog, so a pinned listing's later
@@ -84,8 +82,8 @@ const IDLE: Duration = Duration::from_millis(5);
 // classified(estimated_band): how long a re-pin capture did not answer waits before it goes again
 const RETRY: Duration = Duration::from_secs(1);
 
-/// Why a request for System One's factors is not answered by this build.
-const FACTORS_ELSEWHERE: &str = "this catalog holds no System One yet: on an opening walk System One runs about 58 times slower than the tape, so it runs beside this fold and not on its thread, and until it does, its factors are decide's";
+#[path = "catalog/factors.rs"]
+mod factors;
 
 /// Why a search naming an open instant is refused.
 const NO_OPEN: &str = "a listing's open instant is not among what the view states of a listing; search by issuer, kind, parent and expiring_before";
@@ -194,6 +192,9 @@ fn serve(options: &Serve) -> Result<(), String> {
     let bodies = desk::tape_bodies(blobs.clone());
     let mut identity = ring_identity(&options.ring)?;
     let mut follower = attach(&options.ring, &blobs)?;
+    let semantics = factors::start(options.ring.clone(), History {
+        dir: dir.clone(), tape: tape.clone(), blobs: blobs.clone(), anchor: None,
+    })?;
     let mut history = History { dir, tape: tape.clone(), blobs, anchor: None };
     let listener = bind(tape)?;
     let (asks, asked) = mpsc::channel::<Asked>();
@@ -228,7 +229,19 @@ fn serve(options: &Serve) -> Result<(), String> {
         // Answer what was asked meanwhile, from the view as it stands, and what was held for a
         // receipt the fold has now taken.
         for Asked { request, stream, reply_to } in held.due(asked.try_iter(), follower.covered()) {
-            let reply = answer(&follower, request, Some(&*bodies));
+            let reply = match route(&follower, request, Some(&*bodies)) {
+                Ok(reply) => reply,
+                Err(request) => {
+                    if let Err(mpsc::SendError(asked)) = semantics.send(Asked { request, stream, reply_to }) {
+                        let reply = CatalogReply::Unknown {
+                            cut: follower.covered(),
+                            why: "the semantic follower stopped".into(),
+                        };
+                        let _ = asked.reply_to.send((asked.stream, reply));
+                    }
+                    continue;
+                }
+            };
             if reply_to.send((stream, reply)).is_err() {
                 eprintln!("catalog: a client left before its reply");
             }
@@ -439,6 +452,14 @@ struct History {
 
 impl History {
     fn recover(&mut self, follower: &mut Follower) -> Result<(), String> {
+        self.recover_with(follower, None)
+    }
+
+    fn recover_with(
+        &mut self,
+        follower: &mut Follower,
+        mut reader: Option<&mut reading::semantic::live::SystemOne>,
+    ) -> Result<(), String> {
         let target = follower.resumes_at();
         let mut replica = follower.take_replica();
         let start = replica.next();
@@ -455,7 +476,16 @@ impl History {
                 }
             }
         };
-        if steps.is_none() {
+        // Checkpoints contain the view, but no past trials or retired listings.
+        // A reader must see each transition between its cut and the ring.
+        if reader.is_some() && start == 0 {
+            match ops::Steps::open_store(&self.dir) {
+                Ok(open) if open.chain() == chain => steps = Some(open),
+                Ok(_) => eprintln!("catalog: semantic replay needs the tape prefix"),
+                Err(error) => eprintln!("catalog: semantic tape replay: {error}"),
+            }
+        }
+        if steps.is_none() && reader.is_none() {
             let at = target.checked_sub(1).ok_or("empty catalog gap")?;
             if let Some(resumed) = ops::resume_at(&self.dir, Some(self.blobs.clone()), at)
                 .map_err(|e| format!("read exact checkpoint: {e}"))?
@@ -486,6 +516,9 @@ impl History {
                     break;
                 }
                 replica.advance(&record.step).map_err(|e| format!("apply exact step at {next}: {e:?}"))?;
+                if let Some(one) = reader.as_deref_mut() {
+                    one.apply_transition(replica.view(), record.step.transition.events())?;
+                }
                 digest = record.chain;
                 next = replica.next();
             }
@@ -497,7 +530,7 @@ impl History {
             let next = replica.next();
             let expected = replica.chain().ok_or("unlinked exact history")?;
             drop(replica);
-            replica = self.bridge(next, expected, target)?;
+            replica = self.bridge(next, expected, target, reader)?;
         }
         follower.resume_verified(replica).map_err(|e| format!("join exact ring at {target}: {e:?}"))?;
         println!("catalog: recovered exact receipts from {start} through {target} exclusive");
@@ -510,7 +543,13 @@ impl History {
         Replica::at(publisher.into_folded(), Some(self.blobs.clone()), next, chain)
     }
 
-    fn bridge(&self, next: u64, chain: [u8; 32], target: u64) -> Result<Replica, String> {
+    fn bridge(
+        &self,
+        next: u64,
+        chain: [u8; 32],
+        target: u64,
+        mut semantic: Option<&mut reading::semantic::live::SystemOne>,
+    ) -> Result<Replica, String> {
         let checkpoint = match next.checked_sub(1) {
             Some(at) => ops::resume_at(&self.dir, Some(self.blobs.clone()), at)
                 .map_err(|e| format!("read bridge checkpoint: {e}"))?,
@@ -526,7 +565,12 @@ impl History {
             while publisher.taken() < end {
                 let env = reader.read_next().map_err(|e| format!("read bridge tape: {e}"))?
                     .ok_or_else(|| format!("bridge tape ended at {} before {end}", publisher.taken()))?;
-                publisher.take(&env).map_err(|e| format!("bridge receipt {}: {e}", env.seq.0))?;
+                let step = publisher.take(&env).map_err(|e| format!("bridge receipt {}: {e}", env.seq.0))?;
+                if env.seq.0 >= next {
+                    if let (Some(one), Some(step)) = (semantic.as_deref_mut(), step) {
+                        one.apply_transition(publisher.view(), step.step.transition.events())?;
+                    }
+                }
             }
             if publisher.taken() != end || (end == next && publisher.chain() != chain) {
                 return Err(format!("tape and exact history disagree at {end}"));
@@ -603,15 +647,15 @@ fn complete_issuers(view: &View) -> Vec<String> {
 
 /// A request answered from the catalog's view at its cut; `chain` is the publisher's chain
 /// through that cut, which a pin names.
-fn answer(publisher: &Follower, request: CatalogRequest, read: Option<BlobRead<'_>>) -> CatalogReply {
+fn route(publisher: &Follower, request: CatalogRequest, read: Option<BlobRead<'_>>) -> Result<CatalogReply, CatalogRequest> {
     let view = publisher.view();
     // The session has proved every receipt before this cut was folded or belonged
     // elsewhere. The latter advance the answer's coverage without changing the chain.
     let cut = publisher.covered();
     let Some(chain) = publisher.chain() else {
-        return CatalogReply::Unknown { why: "unlinked catalog history".to_owned(), cut };
+        return Ok(CatalogReply::Unknown { why: "unlinked catalog history".to_owned(), cut });
     };
-    match request {
+    Ok(match request {
         CatalogRequest::Pin { origin, listing, .. } => {
             match view.extract_pin_listing(&origin, &listing, chain, read) {
                 Err(why) => CatalogReply::Unknown {
@@ -642,10 +686,10 @@ fn answer(publisher: &Follower, request: CatalogRequest, read: Option<BlobRead<'
             expiring_before,
         } => {
             if open_at.is_some() {
-                return CatalogReply::Unknown {
+                return Ok(CatalogReply::Unknown {
                     why: NO_OPEN.to_owned(),
                     cut,
-                };
+                });
             }
             let listings = view
                 .resolved_listings()
@@ -672,11 +716,8 @@ fn answer(publisher: &Follower, request: CatalogRequest, read: Option<BlobRead<'
                 complete: complete_issuers(view),
             }
         }
-        CatalogRequest::Factors { .. } | CatalogRequest::FactorsSince { .. } => CatalogReply::Unknown {
-            why: FACTORS_ELSEWHERE.to_owned(),
-            cut,
-        },
-    }
+        CatalogRequest::Factors { .. } | CatalogRequest::FactorsSince { .. } => return Err(request),
+    })
 }
 
 /// The `catalog` socket in the tape's directory, published ready: bound under a staging name,
@@ -767,7 +808,7 @@ fn read_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, attach, bind, follow_slice, listen, read_frame, repin_lane, write_frame, Asked, History, Repins, FACTORS_ELSEWHERE, NO_OPEN};
+    use super::{attach, bind, follow_slice, listen, read_frame, repin_lane, write_frame, Asked, History, Repins, NO_OPEN};
     use exact::name::{Agreement, Scoped};
     use intake::{bus::{forms, Followed, Follower, Publisher}, ops, Fold};
     use serde_json::Value;
@@ -784,6 +825,13 @@ mod tests {
         encoding::{decode_all, Encoded, Forms},
         scoped_key, Event, Key, ScheduledTradingClose, View,
     };
+
+    fn answer(publisher: &Follower, request: CatalogRequest, read: Option<view::BlobRead<'_>>) -> CatalogReply {
+        match super::route(publisher, request, read) {
+            Ok(reply) => reply,
+            Err(_) => panic!("expected a metadata request"),
+        }
+    }
 
     /// The recording copied to `path` as capture would have written it with each `(index, record)`
     /// recorded just before the recording's record at that index; its envelopes as written.
@@ -1112,8 +1160,6 @@ mod tests {
                 CatalogRequest::Search { issuer: None, kind: None, parent: None, open_at: Some(Box::new(at(0)?)), expiring_before: None },
                 NO_OPEN,
             ),
-            (CatalogRequest::Factors { claims: declared.clone() }, FACTORS_ELSEWHERE),
-            (CatalogRequest::FactorsSince { cut: 0 }, FACTORS_ELSEWHERE),
         ];
         for (asked, said) in refusals {
             let CatalogReply::Unknown { why, cut: at } = answer(publisher, asked, Some(&*bodies)) else {
