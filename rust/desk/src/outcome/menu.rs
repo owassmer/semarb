@@ -1160,7 +1160,7 @@ impl Scoped {
         let mut clock = std::time::Instant::now();
         let mut lap = |name: &'static str, timing: &mut BTreeMap<&'static str, f64>| {
             let now = std::time::Instant::now();
-            timing.insert(name, (now - clock).as_secs_f64());
+            *timing.entry(name).or_default() += (now - clock).as_secs_f64();
             clock = now;
         };
         let acting: BTreeSet<&str> = bankroll.pools.iter().map(|p| p.origin.as_str()).collect();
@@ -1267,13 +1267,15 @@ impl Scoped {
         for (name, entry) in updates {
             state.directory.insert(name, entry);
         }
+        lap("books", &mut timing);
+        let inventory = state.inventory(view, &now, bankroll);
+        let reserved = Arc::new(inventory.reserved_uses(view).map_err(|e| format!("{e:?}"))?);
+        lap("inventory", &mut timing);
         let (mut markets, mut refusals) = state.directory.materialize();
+        let public = markets.len();
         // A bilateral solicitation has its own liquidity. Bind its listing
         // even when no public book exists, once per clearing account.
         let mut by_listing = BTreeMap::<_, Vec<usize>>::new();
-        for (i, market) in markets.iter().enumerate() {
-            by_listing.entry((market.origin.clone(), market.key.clone())).or_default().push(i);
-        }
         let empty = view::market::Ladder::default();
         for rfq in view.open_rfqs().values() {
             if !acting.contains(rfq.origin.as_str()) { continue; }
@@ -1283,7 +1285,14 @@ impl Scoped {
                     .and_then(|cfg| cfg.endpoints.iter().find_map(|rule| rule.quote.as_deref()))
                     .ok_or("undeclared quote endpoint")?;
                 let plan = super::rfq::price(view, rfq, form, index)?;
-                let indices = by_listing.entry(key).or_default();
+                // Public books are in canonical listing order. Only build
+                // an account range for listings requested by an RFQ.
+                let indices = by_listing.entry(key).or_insert_with_key(|name| {
+                    let target = (&name.0, &name.1);
+                    let first = markets[..public].partition_point(|m| (&m.origin, &m.key) < target);
+                    let end = markets[..public].partition_point(|m| (&m.origin, &m.key) <= target);
+                    (first..end).collect()
+                });
                 if indices.is_empty() {
                     for book in live_books(view, bankroll, compiler, (&rfq.origin, &rfq.listing), &books::Courses::default(), (&empty, &empty, &OnceLock::new()), (false, false), &now)? {
                         match book {
@@ -1310,10 +1319,6 @@ impl Scoped {
             }
         }
         lap("books", &mut timing);
-
-        let inventory = state.inventory(view, &now, bankroll, by_listing, &mut markets);
-        let reserved = Arc::new(inventory.reserved_uses(view).map_err(|e| format!("{e:?}"))?);
-        lap("inventory", &mut timing);
         // Claim nodes: books first, then held claims and working orders with no book.
         let mut nodes: Vec<Node> = (0..markets.len()).map(Node::Book).collect();
         let mut book_index: BTreeMap<view::state::AccountKey, usize> = BTreeMap::new();
