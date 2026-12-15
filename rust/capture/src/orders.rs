@@ -490,9 +490,6 @@ fn verify_cancel_targets(
 ) -> Result<(), &'static str> {
     let mut seen = std::collections::BTreeSet::new();
     for &id in targets {
-        if !seen.insert(id) {
-            return Err("duplicate_cancel_target");
-        }
         let mut clients = view.open_reserves().values().filter(|r| {
             r.origin == origin
                 && r.account == account
@@ -508,6 +505,10 @@ fn verify_cancel_targets(
         if clients.next().is_some() || specified.is_some_and(|v| v != r.client_order_id && v != id)
         {
             return Err("cancel_target_mismatch");
+        }
+        // The wire and client aliases of one order name one obligation.
+        if !seen.insert(&r.client_order_id) {
+            return Err("duplicate_cancel_target");
         }
         let relief = view
             .derived_post_cancel_encumbrance(origin, account, asset, &r.client_order_id)
@@ -1913,24 +1914,13 @@ fn check_pending_funding(
     debit: &Q,
     overlay: &[&PendingIntent],
 ) -> Result<(), Refusal> {
-    let mut total = debit.clone();
-    let groups = std::cell::LazyCell::new(|| view.collateral_groups());
-    for pending in overlay {
-        if pending.released || !pending.worst_debit.is_positive() {
-            continue;
+    let pending = overlay.iter().filter(|p| !p.released).map(|p| {
+        (p.origin.as_str(), p.account.as_str(), &p.asset, &p.worst_debit)
+    });
+    match view.check_funded_with_pending(origin, account, asset, debit, pending) {
+        Funded::Invalid { reason: exact::funding::FundingInvalid::ReserveMissing } => {
+            Err(Refusal::recorded(account, "pending_shared_collateral"))
         }
-        if pending.origin == origin && pending.account == account && pending.asset == *asset {
-            total = total.add(&pending.worst_debit);
-        } else if (pending.origin == origin && pending.account == account)
-            || groups.iter().any(|group| {
-                group.contains(&(origin, account))
-                    && group.contains(&(pending.origin.as_str(), pending.account.as_str()))
-            })
-        {
-            return Err(Refusal::recorded(account, "pending_shared_collateral"));
-        }
-    }
-    match view.check_funded(origin, account, asset, &total) {
         Funded::Admits { .. } => Ok(()),
         Funded::Short { .. } => Err(Refusal::recorded(account, "insufficient_buying_power")),
         Funded::Invalid { .. } => Err(Refusal::recorded(account, "balance_unproven")),

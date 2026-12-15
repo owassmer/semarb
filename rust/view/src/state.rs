@@ -3186,15 +3186,12 @@ impl View {
                     self.order_id_to_client
                         .entry((origin.clone(), account.clone(), order_id.clone()))
                         .or_insert(resolved_cid.clone());
-                    if ledger.orders.get(order_id).is_some_and(|o| o.terminal) {
-                        let rkey = (origin.clone(), account.clone(), resolved_cid);
+                    let terminal = ledger.orders.get(order_id).is_some_and(|o| o.terminal);
+                    let rkey = (origin.clone(), account.clone(), resolved_cid);
+                    self.restore_named_reserve(&rkey);
+                    if terminal {
                         if let Some(res) = self.open_reserves.get_mut(&rkey) {
-                            // Terminal order state closes executable quantity, not necessarily
-                            // posting obligations. Even a zero-fill status can precede a late
-                            // execution report; keep capacity until affirmative posting closure.
-                            if res.terminal_filled_cut.is_none() {
-                                res.terminal_filled_cut = Some(cut);
-                            }
+                            res.terminal_filled_cut.get_or_insert(cut);
                         }
                     }
                 }
@@ -3419,28 +3416,12 @@ impl View {
                     dispatches.push((cut, *outcome));
                 }
                 match outcome {
-                    DispatchOutcome::PreSendRefused => {
-                        // NEVER let a duplicate/stale PreSendRefused wipe an order that already
-                        // reached Accepted, WireUncertain, or a terminal fill!
-                        let safe_to_remove = matches!(
-                            self.open_reserves.get(&rkey),
-                            Some(res)
-                                if res.dispatch_status.is_none()
-                                    && res.terminal_filled_cut.is_none()
-                        );
-                        if safe_to_remove {
-                            self.open_reserves.remove(&rkey);
-                        }
-                    }
-                    DispatchOutcome::VenueRejected => {
-                        // Release ONLY if the order never reached Accepted/WireUncertain and has no
-                        // terminal fill (prevents duplicate/stale rejects wiping live/uncertain reserves).
-                        let safe_to_remove = matches!(
-                            self.open_reserves.get(&rkey),
-                            Some(res)
-                                if res.dispatch_status.is_none()
-                                    && res.terminal_filled_cut.is_none()
-                        );
+                    DispatchOutcome::PreSendRefused | DispatchOutcome::VenueRejected => {
+                        // A private order stream can identify the order before the
+                        // transport reports its outcome. Neither ordering can free it.
+                        let safe_to_remove = self.open_reserves.get(&rkey).is_some_and(|r| {
+                            r.dispatch_status.is_none() && r.terminal_filled_cut.is_none()
+                        }) && !self.names_any_order(&rkey);
                         if safe_to_remove {
                             self.open_reserves.remove(&rkey);
                         }
@@ -3527,11 +3508,14 @@ impl View {
         }
         | Event::OrderSubmitted {
             origin, account, ..
+        }
+        | Event::OrderDispatched {
+            origin, account, ..
         } = event
         {
             self.account_changes
                 .insert((origin.clone(), account.clone()), cut);
-            self.refresh_account_reserves(origin, account);
+            self.refresh_account_reserves(origin, account, cut);
             self.refresh_recovery(origin, account, cut);
         }
         if let Event::SourceServed { .. } = event {
@@ -3541,7 +3525,7 @@ impl View {
                 .map(|(origin, account, _)| (origin.clone(), account.clone()))
                 .collect();
             for (origin, account) in accounts {
-                self.refresh_account_reserves(&origin, &account);
+                self.refresh_account_reserves(&origin, &account, cut);
                 self.refresh_recovery(&origin, &account, cut);
             }
         }
@@ -5193,109 +5177,103 @@ impl View {
         }
     }
 
-    fn refresh_account_reserves(&mut self, origin: &str, account: &str) {
-        let closures: Vec<_> = self
-            .order_posting_closures
-            .iter()
+    fn refresh_account_reserves(&mut self, origin: &str, account: &str, cut: u64) {
+        let closures: Vec<_> = self.order_posting_closures.iter()
             .filter(|((o, a, _), _)| o == origin && a == account)
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        if closures.is_empty()
-            || !conservation_admits(&self.check_account_conservation(origin, account))
-        {
+        if closures.is_empty() {
             return;
         }
+        let mut reconciled = conservation_admits(&self.check_account_conservation(origin, account));
         for (rkey, closure) in closures {
-            let Some(reserve) = self.open_reserves.get(&rkey).cloned() else {
+            // Re-evaluate a previous closure from the durable intent. A late
+            // fee, missing term or new keeper residual invalidates its slack.
+            let committed = self.committed_filled_loss.contains_key(&rkey);
+            let Some(mut reserve) = self.open_reserves.get(&rkey).cloned().or_else(|| {
+                self.entry_intent(&rkey).filter(|_| committed).map(|(_, r)| r.clone())
+            }) else {
                 continue;
             };
-            if scoped_key(reserve.asset.id()) != scoped_key(closure.asset.id()) {
-                continue;
-            }
-            let Some(ledger) = self.account(origin, account, &closure.asset) else {
-                continue;
-            };
-            let declared: BTreeSet<_> = closure.posting_ids.iter().cloned().collect();
-            if declared.len() != closure.posting_ids.len() {
-                continue;
-            }
-            let Some(order_id) = self.posting_order(&rkey) else {
-                continue;
-            };
-            let mut linked: BTreeSet<_> = ledger
-                .posting_terms
-                .iter()
-                .filter_map(|(id, evidence)| {
-                    if evidence.order_id.as_deref() == Some(order_id) {
-                        Some(id.clone())
+            let mut due = reserve.original_debit.clone();
+            if reconciled && reserve.asset == closure.asset {
+                if let Some(debit) = self.closure_debit(&rkey, &closure) {
+                    let release = releasable_after_reconciliation(
+                        &reserve.original_debit, &debit, &closure.remaining_debit, true, true,
+                    );
+                    if conservation_admits(&release) {
+                        due = closure.remaining_debit;
                     } else {
-                        None
+                        reconciled = false;
+                        let key = (origin.to_owned(), account.to_owned(), scoped_key(reserve.asset.id()));
+                        if let Some(ledger) = self.accounts.get_mut(&key) {
+                            ledger.conflicts.push(format!("invalid continuation reserve for {}", rkey.2));
+                        }
                     }
-                })
-                .collect();
-            linked.extend(
-                ledger
-                    .order_fee_inputs
-                    .values()
-                    .filter(|inputs| inputs.order_id == order_id)
-                    .map(|inputs| inputs.posting_id.clone()),
-            );
-            linked.extend(
-                ledger
-                    .execution_postings
-                    .iter()
-                    .filter(|(_, (id, _))| id == order_id)
-                    .map(|(id, _)| id.clone()),
-            );
-            linked.extend(
-                ledger
-                    .posting_inputs
-                    .values()
-                    .filter(|p| p.order_id.as_deref() == Some(order_id))
-                    .map(|p| p.posting_id.clone()),
-            );
-            if declared != linked {
-                continue;
-            }
-            let amounts: Option<Vec<_>> = closure
-                .posting_ids
-                .iter()
-                .map(|id| ledger.postings.get(id).map(|p| p.amount.clone()))
-                .collect();
-            let Some(amounts) = amounts else {
-                continue;
-            };
-            let debit = sum_postings(&amounts).neg();
-            let release = releasable_after_reconciliation(
-                &reserve.original_debit,
-                &debit,
-                &closure.remaining_debit,
-                true,
-                true,
-            );
-            if !conservation_admits(&release) {
-                let key = (
-                    origin.to_owned(),
-                    account.to_owned(),
-                    scoped_key(closure.asset.id()),
-                );
-                if let Some(ledger) = self.accounts.get_mut(&key) {
-                    ledger
-                        .conflicts
-                        .push(format!("invalid continuation reserve for {}", rkey.2));
                 }
-                continue;
             }
-            if closure.remaining_debit.is_zero() {
-                if let Some(reserve) = self.open_reserves.remove(&rkey) {
-                    self.committed_filled_loss
-                        .entry(rkey)
-                        .or_insert((reserve.asset, reserve.worst_loss));
-                }
-            } else if let Some(reserve) = self.open_reserves.get_mut(&rkey) {
-                reserve.worst_debit = closure.remaining_debit.clone();
+            if due.is_zero() && !committed {
+                self.open_reserves.remove(&rkey);
+                self.committed_filled_loss.insert(rkey, (reserve.asset, reserve.worst_loss));
+                self.note_capital_change(cut);
+            } else if !due.is_zero() && (committed || due != reserve.worst_debit) {
+                self.committed_filled_loss.remove(&rkey);
+                reserve.worst_debit = due;
+                self.open_reserves.insert(rkey, reserve);
+                self.note_capital_change(cut);
             }
         }
+    }
+
+    fn closure_debit(&self, rkey: &ReserveKey, closure: &OrderPostingClosure) -> Option<Q> {
+        let ledger = self.account(&rkey.0, &rkey.1, &closure.asset)?;
+        let declared: BTreeSet<_> = closure.posting_ids.iter().cloned().collect();
+        if declared.len() != closure.posting_ids.len() {
+            return None;
+        }
+        let order_id = self.posting_order(rkey)?;
+        let mut linked: BTreeSet<_> = ledger
+            .posting_terms
+            .iter()
+            .filter_map(|(id, evidence)| {
+                if evidence.order_id.as_deref() == Some(order_id) {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        linked.extend(
+            ledger
+                .order_fee_inputs
+                .values()
+                .filter(|inputs| inputs.order_id == order_id)
+                .map(|inputs| inputs.posting_id.clone()),
+        );
+        linked.extend(
+            ledger
+                .execution_postings
+                .iter()
+                .filter(|(_, (id, _))| id == order_id)
+                .map(|(id, _)| id.clone()),
+        );
+        linked.extend(
+            ledger
+                .posting_inputs
+                .values()
+                .filter(|p| p.order_id.as_deref() == Some(order_id))
+                .map(|p| p.posting_id.clone()),
+        );
+        if declared != linked {
+            return None;
+        }
+        let amounts: Option<Vec<_>> = closure
+            .posting_ids
+            .iter()
+            .map(|id| ledger.postings.get(id).map(|p| p.amount.clone()))
+            .collect();
+
+        Some(sum_postings(&amounts?).neg())
     }
 
     /// Every account coordinate and every posted entry must have positive conservation evidence.
@@ -6519,12 +6497,11 @@ impl View {
         account: &str,
         client_order_id: &str,
     ) -> Option<String> {
-        for ((o, a, oid), cid) in &self.order_id_to_client {
-            if o == origin && a == account && cid == client_order_id {
-                return Some(oid.clone());
-            }
-        }
-        None
+        let mut matches = self.order_id_to_client.iter().filter_map(|((o, a, id), client)| {
+            (o == origin && a == account && client == client_order_id).then_some(id)
+        });
+        let id = matches.next()?;
+        matches.next().is_none().then(|| id.clone())
     }
 
     /// Look up the desk/custody `client_order_id` bound to `(origin, account, order_id)` (including
@@ -6706,6 +6683,20 @@ impl View {
         asset: &Asset,
         candidate_debit: &Q,
     ) -> Funded {
+        self.check_funded_with_pending(origin, account, asset, candidate_debit, std::iter::empty())
+    }
+
+    /// Apply the same collateral constraint on both sides of the WAL watermark.
+    /// Other coordinates in the clearing group cannot be subtracted in this
+    /// unit without a declared conversion and collateral allocation.
+    pub fn check_funded_with_pending<'a>(
+        &'a self,
+        origin: &str,
+        account: &str,
+        asset: &Asset,
+        candidate_debit: &Q,
+        pending: impl Iterator<Item = (&'a str, &'a str, &'a Asset, &'a Q)>,
+    ) -> Funded {
         let Ok(component) = self.funding_component(origin, account, asset) else {
             return Funded::Invalid {
                 reason: FundingInvalid::ConservationRefused,
@@ -6759,17 +6750,24 @@ impl View {
             },
             Some(_) | None=>Opt::None,
         };
-        let asset_key = scoped_key(asset.id());
-        let reserves: Vec<Opt<Q>> = self
-            .open_reserves
-            .values()
-            .filter(|r| {
-                r.origin == origin && r.account == account && scoped_key(r.asset.id()) == asset_key
-            })
-            .map(|r| Opt::Some {
-                value: r.worst_debit.clone(),
-            })
-            .collect();
+        let groups = std::cell::LazyCell::new(|| self.collateral_groups());
+        let mut reserves = Vec::new();
+        let folded = self.open_reserves.values().map(|r| {
+            (r.origin.as_str(), r.account.as_str(), &r.asset, &r.worst_debit)
+        });
+        for (venue, owner, unit, debit) in folded.chain(pending) {
+            if debit.is_zero() {
+                continue;
+            }
+            let same_account = (venue, owner) == (origin, account);
+            if same_account && unit == asset {
+                reserves.push(Opt::Some { value: debit.clone() });
+            } else if same_account || groups.iter().any(|group| {
+                group.contains(&(origin, account)) && group.contains(&(venue, owner))
+            }) {
+                return Funded::Invalid { reason: FundingInvalid::ReserveMissing };
+            }
+        }
         funded(
             &attested,
             &reserves,
@@ -6798,7 +6796,14 @@ impl View {
             account.to_owned(),
             target_id.to_owned(),
         )) {
-            Some(cid) => cid.as_str(),
+            Some(cid) => {
+                if cid != target_id && self.open_reserves.contains_key(&(
+                    origin.to_owned(), account.to_owned(), target_id.to_owned(),
+                )) {
+                    return None;
+                }
+                cid.as_str()
+            }
             None => target_id,
         };
         let rkey = (
@@ -8662,6 +8667,42 @@ mod tests {
                 reason: exact::certificate::RejectReason::CancelIncreasesExposure
             }
         ));
+    }
+
+    #[test]
+    fn native_working_order_dominates_transport_refusals_in_either_order() {
+        for refusal in [DispatchOutcome::PreSendRefused, DispatchOutcome::VenueRejected] {
+            for refused_first in [false, true] {
+                let mut fold = crate::Folded::default();
+                let key = ("venue".to_owned(), "account".to_owned(), "client".to_owned());
+                let submitted = Event::OrderSubmitted {
+                    origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+                    asset: usd(), worst_debit: Q::one(), worst_loss: Q::one(),
+                    listing: Some(mkt("open")), order_intent: Some(OrderIntent::BuyLong),
+                    body_sha256: None, body_bytes: 0, governing_term_sources: Vec::new(),
+                };
+                let working = Event::OrderState {
+                    origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+                    asset: usd(), listing: mkt("open"), order_id: "native".into(),
+                    side: Side::Buy, intent: OrderIntent::BuyLong, limit: Q::one(), qty: Q::one(),
+                    filled: Some(Q::zero()), terminal: false, status: "working".into(),
+                };
+                let rejected = Event::OrderDispatched {
+                    origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+                    outcome: refusal,
+                };
+                fold.apply(1, stamp(1), &submitted);
+                let (first, second) = if refused_first {
+                    (&rejected, &working)
+                } else {
+                    (&working, &rejected)
+                };
+                fold.apply(2, stamp(2), first);
+                fold.apply(3, stamp(3), second);
+                fold.apply(4, stamp(4), &rejected);
+                assert!(fold.open_reserves()[&key].worst_debit == Q::one());
+            }
+        }
     }
 
     #[test]

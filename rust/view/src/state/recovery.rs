@@ -277,6 +277,16 @@ pub struct CapitalRelease {
     reserves: Vec<(ReserveKey, Reserve)>,
 }
 
+impl CapitalRelease {
+    pub fn pool(&self) -> &AccountKey {
+        &self.pool
+    }
+
+    pub fn listing(&self) -> &Key {
+        &self.listing
+    }
+}
+
 enum Disposition<'a> {
     Orders(&'a BTreeSet<String>),
     DeletedTicket(&'a ReserveKey),
@@ -821,8 +831,17 @@ impl View {
         let Some((_, r)) = self.recoveries.submitted.get(key) else {
             return false;
         };
+        let quantity_agrees = if order.terminal {
+            self.final_quantity(ledger, order)
+        } else {
+            matches!(ledger.check_order_cumulative(id),
+                Some(Cumulative::OrderOpen { summed, .. })
+                    if order.filled.as_ref() == Some(&summed)
+                        && order.stated_filled_lower_bound.as_ref().is_some_and(|(q, _)| *q == summed)
+                        && conservation_admits(&remaining_commitment(qty, &summed)))
+        };
         if order.client_order_id != key.2
-            || !self.final_quantity(ledger, order)
+            || !quantity_agrees
             || ledger.order_cancellations.get(id).is_some_and(|rs| {
                 rs.iter().any(|r| {
                     !self.has_retained_source(&r.source)
@@ -1128,6 +1147,23 @@ impl View {
         }
         Ok(Some(sources))
     }
+    pub(super) fn note_capital_change(&mut self, cut: u64) {
+        self.recoveries.last_change = Some(cut);
+    }
+
+    pub(super) fn restore_named_reserve(&mut self, key: &ReserveKey) {
+        if self.open_reserves.contains_key(key)
+            || self.committed_filled_loss.contains_key(key)
+            || self.recoveries.active.contains_key(key)
+        {
+            return;
+        }
+        if let Some((_, reserve)) = self.recoveries.submitted.get(key) {
+            self.released_zero_fill_reserves.remove(key);
+            self.open_reserves.insert(key.clone(), reserve.clone());
+        }
+    }
+
     pub fn last_capital_change(&self) -> Option<u64> {
         self.recoveries.last_change
     }
@@ -1155,7 +1191,7 @@ impl View {
             .next()
             .is_some_and(|((o, a, _), _)| o == origin && a == account)
     }
-    fn names_any_order(&self, key: &ReserveKey) -> bool {
+    pub(super) fn names_any_order(&self, key: &ReserveKey) -> bool {
         self.order_id_to_client.iter().any(|((origin, account, _), client)| {
             origin == &key.0 && account == &key.1 && client == &key.2
         })
@@ -1180,8 +1216,9 @@ impl View {
         }
         // A direct client-scoped instruction has no separate venue namespace.
         id.or_else(|| {
-            self.open_reserves
+            self.recoveries.submitted
                 .get(key)
+                .map(|(_, reserve)| reserve)
                 .filter(|r| r.listing.is_none())
                 .map(|_| key.2.as_str())
         })
@@ -1189,18 +1226,15 @@ impl View {
 
     /// Check the native order, every fill and the signed amount it
     /// actually posted against the independently reserved continuation.
-    fn terminal_order(
+    fn covered_order(
         &self,
         ledger: &AccountLedger,
         cash: &ClaimCash,
         order_id: &str,
-    ) -> Option<(ReserveKey, &Reserve, u64)> {
+    ) -> Option<(ReserveKey, &Reserve, u64, Q)> {
         let origin = &ledger.origin;
         let account = &ledger.account;
         let order = ledger.orders.get(order_id)?;
-        if !order.terminal {
-            return None;
-        }
         let mut latest = order.cut;
         let client_id = match self.order_id_to_client.get(&(
             origin.clone(),
@@ -1279,28 +1313,26 @@ impl View {
                 return None;
             }
         }
-        if !conservation_admits(&releasable_after_reconciliation(
-            &reserve.original_debit,
-            &sum_postings(&signed).neg(),
-            &Q::zero(),
-            true,
-            true,
-        )) {
+        // Recompute from the cumulative signed postings, never by subtracting
+        // another delivery of a fill from the last observed remainder.
+        let debit = sum_postings(&signed).neg();
+        let Verdict::Established { checked } = remaining_commitment(&reserve.original_debit, &debit)
+        else {
             return None;
-        }
-        Some((key, reserve, latest))
+        };
+        let due = if order.terminal { Q::zero() } else { checked };
+        Some((key, reserve, latest, due))
     }
 
-    /// A completed order may have no further debit even while the
-    /// account owns other units of its claim. Keep the loss reservation
-    /// until both rights discharge. A new conflict restores the debit.
-    fn order_debit_paid(
+    /// A covered prefix consumes part of the order's cumulative debit cap.
+    /// The loss reservation stays until the claim itself is discharged.
+    fn covered_debit_remaining(
         &self,
         ledger: &AccountLedger,
         coverage: &KeeperCoverage,
         cash: &ClaimCash,
         key: &ReserveKey,
-    ) -> Option<()> {
+    ) -> Option<Q> {
         let order_id = self.posting_order(key)?;
         if self.held_order(key)
             || !cash.orders.contains_key(order_id)
@@ -1310,7 +1342,7 @@ impl View {
         {
             return None;
         }
-        let (client, reserve, latest) = self.terminal_order(ledger, cash, order_id)?;
+        let (client, reserve, latest, due) = self.covered_order(ledger, cash, order_id)?;
         let positions = self.account_positions(&ledger.origin, &ledger.account)?;
         let listing = scoped_key(reserve.listing.as_ref()?.id());
         let inventory = coverage.inventory?;
@@ -1324,7 +1356,7 @@ impl View {
         {
             return None;
         }
-        Some(())
+        Some(due)
     }
 
     fn closed_group(
@@ -1366,7 +1398,10 @@ impl View {
         match disposition {
             Disposition::Orders(order_ids) => {
                 for order_id in order_ids {
-                    let (key, reserve, through) = self.terminal_order(ledger, &cash, order_id)?;
+                    if !ledger.orders.get(order_id)?.terminal {
+                        return None;
+                    }
+                    let (key, reserve, through, _) = self.covered_order(ledger, &cash, order_id)?;
                     if !clients.insert(key.clone()) {
                         return None;
                     }
@@ -1403,7 +1438,7 @@ impl View {
                 latest = latest.max(ledger.fills.get(id)?.cut);
             }
         }
-        if inventory < latest || available < latest || available > cut || inventory > cut {
+        if inventory < latest || available < latest || total < latest || inventory > cut {
             return None;
         }
         let reserved = sum_postings(
@@ -1437,7 +1472,7 @@ impl View {
             return;
         }
         let mut new = Vec::new();
-        let mut paid = BTreeSet::new();
+        let mut remaining = BTreeMap::new();
         let mut revoked = BTreeSet::new();
 
         // A reserve is released only for an order the desk holds one for, and a release is
@@ -1501,7 +1536,8 @@ impl View {
                             return self.names_any_order(k);
                         }
                         self.posting_order(k).is_none_or(|o| {
-                            !self.matches_limit(k, ledger, o)
+                            !ledger.orders.get(o).is_some_and(|order| order.terminal)
+                                || !self.matches_limit(k, ledger, o)
                                 || self
                                     .order_posting_closures
                                     .get(k)
@@ -1582,10 +1618,10 @@ impl View {
                             continue;
                         };
                         let key = (origin.to_owned(), account.to_owned(), order.client_order_id.clone());
-                        if self.open_reserves.contains_key(&key)
-                            && self.order_debit_paid(ledger, &coverage, cash, &key).is_some()
-                        {
-                            paid.insert(key);
+                        if self.open_reserves.contains_key(&key) {
+                            if let Some(due) = self.covered_debit_remaining(ledger, &coverage, cash, &key) {
+                                remaining.insert(key, due);
+                            }
                         }
                     }
                     let ids = cash.orders.keys().cloned().collect();
@@ -1601,7 +1637,10 @@ impl View {
             if key.0 != origin || key.1 != account || self.order_posting_closures.contains_key(key) {
                 continue;
             }
-            let due = if paid.contains(key) { Q::zero() } else { reserve.original_debit.clone() };
+            let due = match remaining.remove(key) {
+                Some(covered) => covered,
+                None => reserve.original_debit.clone(),
+            };
             if reserve.worst_debit != due {
                 reserve.worst_debit = due;
                 self.recoveries.last_change = Some(cut);
