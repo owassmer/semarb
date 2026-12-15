@@ -51,6 +51,7 @@ pub struct MarketClocks {
     books: Pages<BookKey, Stamp>,
     latest: Pages<Socket, u64>,
     series: Pages<Series, (u64, u64)>,
+    changed_series: Arc<BTreeSet<Series>>,
 }
 
 impl MarketClocks {
@@ -87,6 +88,11 @@ impl MarketClocks {
             return None;
         }
         self.arrival(&key.0, stamp)
+    }
+
+    /// Includes newly ambiguous publications, even when no timestamp is usable.
+    pub fn changed_series(&self) -> &BTreeSet<Series> {
+        &self.changed_series
     }
 
     pub fn stream(&self, key: &Series) -> Option<u64> {
@@ -161,9 +167,14 @@ impl MarketClockIndex {
         let clocks = Arc::make_mut(&mut self.current);
         clocks.cut = cut;
         clocks.revision = 1;
+        let mut series = BTreeSet::new();
         for (party, quantity, _) in market.stream_ticks().keys() {
-            clocks.update_series(market, &(party.clone(), quantity.clone()));
+            series.insert((party.clone(), quantity.clone()));
         }
+        for key in &series {
+            clocks.update_series(market, key);
+        }
+        clocks.changed_series = Arc::new(series);
         for (slot, cell) in market.cells().iter().enumerate() {
             self.update(slot, cell);
         }
@@ -173,11 +184,11 @@ impl MarketClockIndex {
     /// as reaction. A new writer starts with a new index.
     pub fn freeze(
         &mut self,
-        market: &Market,
+        market: &mut Market,
         cut: u64,
         changed: &BTreeSet<usize>,
-        series: &BTreeSet<Series>,
     ) -> Arc<MarketClocks> {
+        let series = std::mem::take(&mut market.changed.series);
         if self.current.revision == 0 {
             self.bootstrap(market, cut);
         } else {
@@ -187,9 +198,10 @@ impl MarketClockIndex {
                 .revision
                 .checked_add(1)
                 .expect("clock revision exhausted");
-            for key in series {
+            for key in &series {
                 clocks.update_series(market, key);
             }
+            clocks.changed_series = Arc::new(series);
             for &slot in changed {
                 self.update(slot, &market.cells()[slot]);
             }

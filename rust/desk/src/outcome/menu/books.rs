@@ -91,6 +91,7 @@ impl BookChanges {
         slots: &BTreeSet<usize>,
         clocks: Arc<view::market::MarketClocks>,
     ) -> Arc<BookIndex> {
+        menus.pending_series.extend(clocks.changed_series().iter().cloned());
         if let Some(index) = self.index.as_mut().and_then(Arc::get_mut) {
             index.clocks = clocks;
             for &slot in slots {
@@ -229,6 +230,9 @@ pub struct MenuState {
     pub(super) worlds: super::super::world::WorldCache,
     pub(super) depth: view::liquidity::DepthIndex,
     pending: BTreeSet<usize>,
+    pending_series: BTreeSet<(Key, Key)>,
+    pending_listings: BTreeSet<Key>,
+    lost_parent: bool,
     roster: BTreeMap<Name, Roster>,
     depth_funding: Arc<[super::super::world::PoolAccount]>,
     prior: BTreeMap<Name, super::WorldDomain>,
@@ -252,6 +256,8 @@ pub struct MenuDelta {
     pub cut: u64,
     pub revision: u64,
     pub changed_slots: BTreeSet<usize>,
+    pub changed_series: BTreeSet<(Key, Key)>,
+    pub changed_listings: BTreeSet<Key>,
     pub changed_claims: BTreeSet<Name>,
 }
 
@@ -447,12 +453,15 @@ impl MenuState {
         }
         self.prior = next;
         self.delta = MenuDelta {
-            parent: (self.delta.revision != 0).then_some(self.delta.cut),
+            parent: (self.delta.revision != 0 && !self.lost_parent).then_some(self.delta.cut),
+            changed_series: std::mem::take(&mut self.pending_series),
+            changed_listings: std::mem::take(&mut self.pending_listings),
             cut: self.cut,
             revision,
             changed_slots: std::mem::take(&mut self.pending),
             changed_claims: changed,
         };
+        self.lost_parent = false;
         Ok(())
     }
 
@@ -539,6 +548,7 @@ impl MenuState {
         self.recourse = recourse;
         let mut invalid = std::mem::take(&mut self.retry);
         if let Some(changes) = view.menu_changes_since(self.cut) {
+            self.pending_listings.extend(changes.listings.iter().cloned());
             for key in changes
                 .listings
                 .iter()
@@ -583,6 +593,7 @@ impl MenuState {
                 self.retire(&view.market, slot);
             }
         } else {
+            self.lost_parent = true;
             self.courses.clear();
             self.readers.clear();
             self.by_origin.clear();
@@ -637,7 +648,7 @@ mod tests {
         let mut menus = MenuState::default();
         let mut freeze = |market: &mut Market, cut| {
             let changed = market.take_changed_slots();
-            let clock = clocks.freeze(market, cut, &changed, &BTreeSet::new());
+            let clock = clocks.freeze(market, cut, &changed);
             let frozen = changes.freeze(market, &mut menus, &changed, clock);
             let cold = view::market::MarketClocks::at(market, cut);
             for key in frozen.books.keys() {

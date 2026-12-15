@@ -63,7 +63,7 @@ impl Snapshot {
         &mut self,
         market: &Market,
         source: &mut Markets,
-        dirty: &mut Dirty,
+        clocks: &view::market::MarketClocks,
         changed: &BTreeSet<usize>,
     ) -> Result<(), String> {
         self.menu = None;
@@ -71,15 +71,11 @@ impl Snapshot {
         if self.run != source.run() {
             return Err("valuation and reaction use different writers".into());
         }
-        if dirty.reset {
+        if clocks.revision == 1 {
             self.prices.clear();
             for cell in market.cells() {
                 self.book(market, source, &cell.origin, &cell.listing);
             }
-            for (party, quantity, _) in market.stream_ticks().keys() {
-                dirty.series.insert((party.clone(), quantity.clone()));
-            }
-            dirty.reset = false;
         } else {
             for &slot in changed {
                 let cell = market
@@ -88,7 +84,7 @@ impl Snapshot {
                 self.book(market, source, &cell.origin, &cell.listing);
             }
         }
-        for (party, quantity) in std::mem::take(&mut dirty.series) {
+        for (party, quantity) in clocks.changed_series() {
             let guard = GuardSource::Stream {
                 party: Party::of(Name::of(&party.0, &party.1)),
                 quantity: Quantity::of(Name::of(&quantity.0, &quantity.1)),
@@ -248,24 +244,4 @@ fn revision(
         sequence,
         input,
     })
-}
-
-#[derive(Default)]
-pub(crate) struct Dirty {
-    pub(crate) reset: bool,
-    pub(crate) series: BTreeSet<(Key, Key)>,
-}
-
-impl Dirty {
-    pub(crate) fn step(&mut self, step: &intake::FoldOutcome) {
-        for event in &step.events {
-            if let view::Event::StreamTick {
-                party, quantity, ..
-            } = event
-            {
-                self.series
-                    .insert((scoped_key(party.id()), scoped_key(quantity.id())));
-            }
-        }
-    }
 }

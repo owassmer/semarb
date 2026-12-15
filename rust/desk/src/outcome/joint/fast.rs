@@ -46,7 +46,7 @@ fn unchanged(joint: &Joint) -> Decision {
 /// branches are open. A closed search takes the largest leaf bound.
 fn funded(
     joint: &Joint,
-    residual: Option<&Residual>,
+    residual: Option<&Residual<'_>>,
     upper: Vec<exact::num::Q>,
     goal: Goal,
     terms: u64,
@@ -99,8 +99,9 @@ fn funded(
     Ok((held, solution))
 }
 
-pub(super) struct Residual {
-    pub blocked: Vec<bool>,
+pub(super) struct Residual<'a> {
+    pub added: &'a std::collections::BTreeMap<usize, Q>,
+    pub unavailable: &'a dyn Fn(&super::Column) -> bool,
     pub reserved: Vec<exact::liquidity::RouteUse>,
 }
 
@@ -110,7 +111,7 @@ pub(super) fn decide_exact(
     column_sleeves: &[Sleeve],
     deadline: Option<Instant>,
     goal: Goal,
-    residual: Option<&Residual>,
+    residual: Option<&Residual<'_>>,
 ) -> Result<Decision, String> {
     if joint.columns.is_empty() {
         let mut decision = unchanged(joint);
@@ -144,7 +145,7 @@ pub(super) fn decide_exact(
         .iter()
         .enumerate()
         .map(|(j, col)| {
-            if residual.is_some_and(|plan| plan.blocked[j]) || column_sleeves
+            if residual.is_some_and(|plan| plan.added.contains_key(&j) || (plan.unavailable)(col)) || column_sleeves
                 .get(j)
                 .is_some_and(|&s| !sleeves.is_active(s))
                 && !structural.as_ref().is_some_and(|entries| entries[j])

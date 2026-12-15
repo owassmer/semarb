@@ -1361,7 +1361,8 @@ fn a_combination_is_a_certified_function_of_the_legs_it_declares() {
         let agreement = exact::name::Agreement::of(exact::name::Scoped::of(
             leg.registry.as_bytes(), leg.code.as_bytes(),
         ));
-        let component = one.factors(&[agreement]).expect("leg closure");
+        let scope = one.factor_scope(&[agreement]).expect("leg closure");
+        let component = one.lower_changed(&scope).expect("leg component");
         assert!(component.factors.iter().any(|other| other.claims == f.claims));
         // The legs, then the combination itself.
         assert!(f.claims.len() == 3 || f.claims.len() == 4, "{}", f.claims.len());
@@ -1423,7 +1424,7 @@ fn relayed(index: &str, ms: u64, value: &str) -> view::Event {
 
 /// The hour's ladder, with its governing documents, and the relayed values folded before its
 /// event reply, each value changed by `change` first.
-fn ladder_on_ticks(fixture: &Value, change: impl Fn(&str, u64, &str) -> String) -> SystemOne {
+fn ladder_on_ticks(fixture: &Value, change: impl Fn(&str, u64, &str) -> String) -> (view::Folded, SystemOne) {
     let series = serde_json::to_vec(&fixture["series"]).expect("the series reply");
     let event = serde_json::to_vec(&fixture["events_settled"]).expect("the event reply");
     let (mut view, mut one) = folded_on(&[("rest/series", &series)]);
@@ -1437,7 +1438,7 @@ fn ladder_on_ticks(fixture: &Value, change: impl Fn(&str, u64, &str) -> String) 
         .collect();
     one.apply_transition(&view, &events).expect("the fold takes the ticks");
     frame(&mut view, &mut one, "kalshi", "rest/events_settled", &event);
-    one
+    (view, one)
 }
 
 /// The 188 markets of the real KXBTCD hour closing at 06:00Z each state the value they settled
@@ -1454,7 +1455,7 @@ fn an_hours_markets_read_the_fixing_their_recorded_value_reproduces_from_the_rel
     use exact::num::{PosMag, PosQ, Sign};
     use exact::schema::ParamValue;
     let fixture: Value = serde_json::from_str(LADDER).expect("the fixture");
-    let one = ladder_on_ticks(&fixture, |_, _, value| value.to_owned());
+    let (mut view, mut one) = ladder_on_ticks(&fixture, |_, _, value| value.to_owned());
     let census = one.census();
     eprintln!("{:?}", census.observed);
     assert_eq!(census.observed.series, 23);
@@ -1531,10 +1532,25 @@ fn an_hours_markets_read_the_fixing_their_recorded_value_reproduces_from_the_rel
     assert!(matches!(cents.part, exact::num::Part::UnderHalf | exact::num::Part::Whole));
     assert!(low == stated);
 
+    // Disputing the awards also retracts the issuer-level forecast score.
+    let bytes = serde_json::to_vec(&fixture["events_settled"]).expect("event");
+    let mut awards = codec::declared_frame("kalshi", "rest/events_settled", "", 1, &bytes).expect("frame");
+    awards.retain(|event| matches!(event, view::Event::Determination { .. }));
+    let seq = view.cut_u64();
+    for event in &mut awards {
+        if let view::Event::Determination { value, .. } = event {
+            *value = if *value == Q::zero() { Q::one() } else { Q::zero() };
+        }
+        view.apply(seq, Stamp { monotonic_ns: seq, wall_ns: 1_797_134_400_000_000_000 }, event);
+    }
+    one.apply_transition(&view, &awards).expect("dispute");
+    assert_eq!(one.census().observed.determinations, 0);
+    assert!(one.census().observed.tick_zero_settled.is_empty());
+
     // Adversarial: one second of BRTI inside the window relayed a dollar higher. The mean moves
     // by a sixtieth of a dollar, past the stated value's rounding, so no window reproduces what
     // the markets state and none of them reads a fixing.
-    let one = ladder_on_ticks(&fixture, |index, ms, value| {
+    let (_, one) = ladder_on_ticks(&fixture, |index, ms, value| {
         if index == "BRTI" && ms == close_ms - 30_000 {
             let moved = reading::quantity::quantity(value).expect("a decimal").add(&Q::one());
             reading::semantic::determination::number_text(&moved)
@@ -1817,6 +1833,10 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
                 assert!(kept.delta().changed_claims.contains(&claim.claim));
             }
         }
+        let mut connected = scope.clone();
+        one.expand_scope(&mut connected);
+        same_relation(&kept.project(&connected), &one.lower_changed(&connected).expect("scope"))
+            .expect("indexed component equals an independent lowering");
         restated += kept.delta().lowered_claims;
         let whole = one.lowered().expect("lowered");
         same_relation(kept.snapshot(), &whole).expect("the kept relation is the whole lowering");

@@ -223,6 +223,9 @@ fn option_report_and_multiplier_belong_to_the_same_declared_series() -> Result<(
         let evidence = law.fixing.as_ref().ok_or("no published fixing")?;
         assert_eq!(law.cut, view.cut_u64());
         assert!(evidence.unit_registry.is_some());
+        let passages = law.passages();
+        assert!(law.witnesses.iter().flat_map(|w| &w.passages).all(|p| passages.contains(p)));
+        assert!(passages.len() > law.witnesses[0].passages.len());
         assert!(evidence.observation.provenance.iter()
             .chain(evidence.observation.operators.iter().flat_map(|op| &op.provenance))
             .all(|citation| law.witnesses.iter().any(|w| w.version == citation.version)));

@@ -2318,32 +2318,27 @@ pub fn decide_with_sleeves_bounded(
 /// certifies the complete selection against the original portfolio.
 pub fn decide_remaining(
     joint: &mut Joint,
-    reserved: &[Q],
+    added: &BTreeMap<usize, Q>,
     sleeves: &SleeveLedger,
     column_sleeves: &[Sleeve],
     unavailable: &dyn Fn(&Column) -> bool,
     deadline: Option<Instant>,
 ) -> Result<Decision, String> {
-    if reserved.len() != joint.columns.len() {
-        return Err("one reservation per native column required".into());
-    }
-    let mut added = Vec::with_capacity(reserved.len());
-    let mut blocked = Vec::with_capacity(reserved.len());
-    for ((used, held), column) in reserved.iter().zip(&joint.hold).zip(joint.columns.iter()) {
-        let amount = used.sub(held);
-        if amount.is_negative() || used.compare(&column.units) == Cmp::Greater {
-            return Err("invalid armed reservation or unacknowledged release".into());
-        }
-        blocked.push(amount.is_positive() || unavailable(column));
-        added.push(amount);
-    }
     if deadline.is_some_and(|end| Instant::now() >= end) {
         return Ok(fast::timed_out_decision(joint));
     }
-    let mut point = proposer::factored::hold_point(&joint.problem, &added)
-        .map_err(|error| error.to_string())?;
-    let residual = fast::Residual { blocked, reserved: joint.depth.with_armed(&added)? };
-    let remaining = point.split_off(joint.columns.len());
+    for (&index, amount) in added {
+        let column = joint.columns.get(index).ok_or("unknown armed column")?;
+        if !amount.is_positive() || column.hold.add(amount).compare(&column.units) == Cmp::Greater {
+            return Err("invalid armed reservation or unacknowledged release".into());
+        }
+    }
+    let remaining = joint.exposure.remaining(added, &joint.problem.portfolio_b)?;
+    let residual = fast::Residual {
+        added,
+        unavailable,
+        reserved: joint.depth.with_armed(added)?,
+    };
     let bounds = std::mem::replace(&mut joint.problem.portfolio_b, remaining);
     let decision = fast::decide_exact(
         joint, sleeves, column_sleeves, deadline, Goal::CloseGap, Some(&residual),

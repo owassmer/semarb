@@ -1548,7 +1548,7 @@ struct Checkpoint {
 /// head over published fixing series, the markout fold (at measured arrival delays only), the
 /// size-octave marginal + settlement-conditioned fill counts, and resting-quote reward counts.
 struct Tally {
-    dirty: reaction::Dirty,
+    reset_market: bool,
     one: SystemOne,
     kept: Option<Publication>,
     census: Option<Value>,
@@ -1576,7 +1576,7 @@ struct Tally {
 impl Tally {
     fn with_s1_mode(s1_deferred_mode: bool, bodies: reading::corpus::Bodies) -> Result<Self, String> {
         Ok(Self {
-            dirty: reaction::Dirty { reset: true, ..Default::default() },
+            reset_market: true,
             one: SystemOne::new(SYSTEM_ONE)?.with_bodies(bodies),
             kept: None,
             census: None,
@@ -1633,7 +1633,6 @@ impl Tally {
                 }
             }
         }
-        self.dirty.step(&applied.outcome);
         self.step_live(&applied.receipt, view, &mut applied.outcome)?;
         if self.checkpoint.as_ref().is_some_and(|c| c.seed.source.cut <= self.cut) {
             let Checkpoint { seed, full_observations, .. } =
@@ -1816,6 +1815,9 @@ impl Tally {
     }
 
     fn refresh_lowered(&mut self) -> Result<(), String> {
+        if let Some(receipt) = self.s1_queue.front() {
+            return Err(format!("semantic receipt {} still pending at valuation cut {}", receipt.seq, self.cut));
+        }
         match &mut self.kept {
             Some(kept) => {
                 if !kept.update(&mut self.one)?.is_empty() {
@@ -2119,7 +2121,7 @@ fn recover_live_gap(
     if repaired.chain() != Some(*chain) || repaired.next() > target {
         return Err("recovery did not join the publisher at the target".into());
     }
-    tally.dirty.reset = true;
+    tally.reset_market = true;
     follower.resume(repaired);
     Ok(())
 }
@@ -2423,8 +2425,17 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     loop {
         // An open-ended drain starves every decision if receipts arrive as fast as they
         // can be applied. Freeze the frontier now; new arrivals belong to the next turn.
-        let frontier = follower.published();
-        if until.is_some_and(|end| frontier > end) {
+        // Keep servicing the market feed and submitter between semantic slices.
+        // Once ready to value, finish this finite prefix before taking another.
+        let published = follower.published();
+        let frontier = if moved && portfolio.searching.is_none() && tally.has_s1_backlog()
+            && tally.checkpoint.is_none()
+        {
+            tally.cut
+        } else {
+            published
+        };
+        if until.is_some_and(|end| published > end) {
             return Err("publisher passed its terminal cut".into());
         }
         // A gap can span millions of receipts. Deliver on the same paired
@@ -2507,7 +2518,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         if tally.cut > portfolio.last_decided_cut && tally.has_s1_backlog() {
             tally.drain_s1_budget(follower.view(), s1_slice)?;
-            if terminal && tally.has_s1_backlog() {
+            if tally.has_s1_backlog() {
                 continue;
             }
         }
@@ -2552,14 +2563,14 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let read = market.read(&mut follower, &mut tally)?;
             let refreshing = Instant::now();
             let changed = follower.market_mut().take_changed_slots();
-            if tally.dirty.reset {
+            if std::mem::take(&mut tally.reset_market) {
                 clock_index = view::market::MarketClockIndex::default();
                 books = desk::outcome::menu::BookChanges::default();
                 economic = EconomicState::default();
             }
-            let clocks = clock_index.freeze(&follower.folded().market, cut, &changed, &tally.dirty.series);
+            let clocks = clock_index.freeze(follower.market_mut(), cut, &changed);
             let frozen_books = books.freeze(&follower.folded().market, &mut economic.menus, &changed, clocks);
-            snapshot.refresh(&follower.folded().market, &mut market.source, &mut tally.dirty, &changed)?;
+            snapshot.refresh(&follower.folded().market, &mut market.source, &frozen_books.clocks, &changed)?;
             let refresh = refreshing.elapsed();
             let prepared = tally.borrow_evidence(zstar_reads).and_then(|mut evidence| {
                 evidence.market = Some(read);
@@ -3460,7 +3471,12 @@ mod tests {
                 }
             }
             if deferred_s1 {
-                tally.drain_s1_budget(f.view(), Duration::from_secs(5))?;
+                if tally.has_s1_backlog() {
+                    assert!(tally.borrow_evidence(&[]).is_err());
+                }
+                while tally.has_s1_backlog() {
+                    tally.drain_s1_budget(f.view(), Duration::from_millis(1))?;
+                }
             }
         } else {
             let mut f = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
@@ -3476,7 +3492,12 @@ mod tests {
                 }
             }
             if deferred_s1 {
-                tally.drain_s1_budget(f.view(), Duration::from_secs(5))?;
+                if tally.has_s1_backlog() {
+                    assert!(tally.borrow_evidence(&[]).is_err());
+                }
+                while tally.has_s1_backlog() {
+                    tally.drain_s1_budget(f.view(), Duration::from_millis(1))?;
+                }
             }
         }
 
