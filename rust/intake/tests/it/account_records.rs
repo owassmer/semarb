@@ -722,3 +722,78 @@ fn plane1_custody_mode_matches_full_fold_on_all_four_venues_while_dropping_unpin
         "expected real multi-venue corpora to drop unpinned catalog listings in custody mode"
     );
 }
+
+/// One immediate close, four fractional executions. The activity statement
+/// names the automatic indicator but only the entry receipt proves API scope.
+#[test]
+fn private_entry_proves_the_same_fee_scope_to_the_pool_and_the_order() {
+    let records = load_records("tape-20261215T0343Z-pmus-unwind/records.bin");
+    let (origin, account, client) = records.iter().find_map(|receipt| {
+        if let tape::record::Record::OrderIntent {
+            origin, account, client_order_id, ..
+        } = &receipt.record {
+            Some((origin, account, client_order_id))
+        } else {
+            None
+        }
+    }).expect("the recorded sell");
+    let reply = records.iter().find_map(|receipt| {
+        if let tape::record::Record::Frame { channel, payload, .. } = &receipt.record {
+            if channel == intake::entry::CHANNEL {
+                return Some(serde_json::from_slice::<intake::entry::Reply>(payload).expect("native reply"));
+            }
+        }
+        None
+    }).expect("entry acknowledgement");
+    assert_eq!(&reply.client, client);
+    let native = intake::entry::submitted_id(&reply.body).expect("venue identity");
+    for include_reply in [true, false] {
+        let mut fold = Fold::declared().expect("declarations");
+        fold.load_default_venue_terms().expect("terms");
+        for receipt in &records {
+            if !include_reply && matches!(&receipt.record,
+                tape::record::Record::Frame { channel, .. } if channel == intake::entry::CHANNEL)
+            {
+                continue;
+            }
+            let out = fold.take(receipt);
+            assert!(out.decode_error.is_none(), "receipt {} refused", receipt.seq.0);
+        }
+        let view = fold.view();
+        let usd = codec::num::usd_asset();
+        let ledger = view.account(origin, account, &usd).expect("cash account");
+        let mut fees = 0;
+        let mut proceeds = Q::zero();
+        for (id, inputs) in &ledger.order_fee_inputs {
+            if inputs.order_id != native {
+                continue;
+            }
+            let Ok(application) = view.order_fee_application(origin, account, &usd, id) else {
+                panic!("missing fee prefix for {id}");
+            };
+            let posted = view.check_cash_posting(origin, account, &usd, id);
+            let principal = format!("trade_p:{}", inputs.record_id);
+            let Verdict::Established { checked } =
+                view.check_cash_posting(origin, account, &usd, &principal)
+            else {
+                panic!("unverified principal for {id}");
+            };
+            proceeds = proceeds.add(&checked);
+            if include_reply {
+                assert!(matches!(application.check(), Verdict::Established { checked } if checked.is_zero()));
+                assert!(matches!(posted, Verdict::Established { checked } if checked.is_zero()));
+            } else {
+                assert!(application.unresolved_scope.iter().any(|c| c.term == "order_entry"));
+                assert!(matches!(application.check(), Verdict::Rejected { .. }));
+                // Two keeper statements can still agree on an external
+                // posting. They cannot discharge the desk's original debit.
+                let key = (origin.clone(), account.clone(), client.clone());
+                assert!(view.open_reserves().contains_key(&key));
+                assert!(view.capital_release(&key).is_none());
+            }
+            fees += 1;
+        }
+        assert_eq!(fees, 4);
+        assert!(proceeds == q(1462, 10000));
+    }
+}

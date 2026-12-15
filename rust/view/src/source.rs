@@ -222,6 +222,33 @@ pub struct OrderFeeInputs {
     pub effective_at: Option<UtcInstant>,
 }
 
+impl OrderFeeInputs {
+    /// The desk's request and the venue's acknowledgement prove the entry
+    /// channel. Both schedule resolution and the cumulative prefix checker
+    /// must see that same evidence. A manual indicator cannot supply it.
+    fn fee_tags(
+        &self,
+        entry: Option<&[SourceVersion; 2]>,
+    ) -> Result<Vec<(String, String)>, exact::certificate::RejectReason> {
+        use exact::certificate::RejectReason;
+        let mut names = std::collections::BTreeSet::new();
+        for (name, value) in &self.context {
+            if name == "listing_code"
+                || !names.insert(name.as_str())
+                || (entry.is_some() && name == "order_entry" && value != "api")
+            {
+                return Err(RejectReason::AccountConflict);
+            }
+        }
+        let mut tags = self.context.clone();
+        if entry.is_some() && !names.contains("order_entry") {
+            tags.push(("order_entry".into(), "api".into()));
+        }
+        Ok(tags)
+    }
+}
+
+
 /// Inspectable application of an order fee law to retained native executions. This is a
 /// numerical witness at the current view, not an admission token: account admission rebuilds
 /// it so later records or competing governing terms cannot leave a stale fee acceptance.
@@ -584,10 +611,12 @@ impl crate::View {
             .effective_at
             .as_ref()
             .ok_or(RejectReason::PostingTermMissing)?;
+        let entry = self.api_entry(&ledger.origin, &ledger.account, inputs)?;
+        let tags = inputs.fee_tags(entry)?;
         // A listing or term the terms need and the view lacks is, for this posting, a term not
         // there to hold it to.
         let Ok(terms) =
-            self.resolve_venue_terms(&ledger.origin, &ledger.account, code, None, &inputs.context, at)
+            self.resolve_venue_terms(&ledger.origin, &ledger.account, code, None, &tags, at)
         else {
             return Err(RejectReason::PostingTermMissing);
         };
@@ -1261,26 +1290,10 @@ impl crate::View {
             .effective_at
             .as_ref()
             .ok_or(RejectReason::PostingTermMissing)?;
-        // These are the occurrence's native tags. Today's mutable listing or account state
-        // cannot retroactively turn a historical manual order into an API order.
-        let mut names = std::collections::BTreeSet::new();
-        if inputs
-            .context
-            .iter()
-            .any(|(name, _)| name == "listing_code" || !names.insert(name.as_str()))
-        {
-            return Err(RejectReason::AccountConflict);
-        }
         let code = String::from_utf8_lossy(inputs.listing.id().code());
-        let mut context = build_term_context(&code, None, &inputs.context);
         let entry = self.api_entry(origin, account, inputs)?;
-        if entry.is_some()
-            && context
-                .insert("order_entry".into(), "api".into())
-                .is_some_and(|v| v != "api")
-        {
-            return Err(RejectReason::AccountConflict);
-        }
+        let tags = inputs.fee_tags(entry)?;
+        let context = build_term_context(&code, None, &tags);
         let select = |role, applies: fn(&VenueTermRule) -> bool| {
             let mut candidates = Vec::new();
             for declaration in self.structural_venue_terms_for(origin) {
