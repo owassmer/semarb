@@ -590,15 +590,20 @@ fn recorded_book_capacity_survives_freezes_and_reach_changes_without_depth_dupli
     use tape::record::{Direction, Record, Seq};
     use view::liquidity::{DepthIndex, LiquidityInventory, NativeRouteKey, OrderReach};
 
-    let mut fold = Fold::new();
+    let mut fold = Fold::declared().expect("checked-in declarations");
+    let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    let declarations = intake::provenance::load_scoped_bundle(&sources, |name| name == "coinbase")
+        .expect("recorded Coinbase terms")
+        .frames;
     let product: serde_json::Value = serde_json::from_slice(include_bytes!(
         "../../../../rows/evidence/fixtures/coinbase/rest_product_spot.json"
     )).unwrap();
     let snapshot = include_bytes!("../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json");
-    for (channel, kind, payload) in [
-        ("rest/product", 200, serde_json::to_vec(&product["payload"]).unwrap()),
-        ("ws/advanced", 1, snapshot.to_vec()),
-    ] {
+    let frames = declarations.into_iter().map(|f| (f.origin, f.channel, 200, f.payload));
+    for (origin, channel, kind, payload) in frames.chain([
+        ("coinbase".into(), "rest/product".into(), 200, serde_json::to_vec(&product["payload"]).unwrap()),
+        ("coinbase".into(), "ws/advanced".into(), 1, snapshot.to_vec()),
+    ]) {
         let cut = fold.view().cut_u64();
         let step = fold.take(&Envelope {
             seq: Seq(cut),
@@ -608,15 +613,17 @@ fn recorded_book_capacity_survives_freezes_and_reach_changes_without_depth_dupli
             },
             record: Record::Frame {
                 stream_id: 1,
-                origin: "coinbase".into(),
-                channel: channel.into(),
+                origin,
+                channel,
                 account: String::new(),
                 direction: Direction::In,
                 kind,
                 payload,
             },
         });
-        assert!(step.decode_error.is_none());
+        if let Some(error) = step.decode_error {
+            panic!("receipt {cut}: {error}");
+        }
     }
     let folded = fold.folded_mut();
     let listing = folded.view.resolved_listing_by_code("coinbase", "BTC-USD").unwrap().agreement;
