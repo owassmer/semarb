@@ -1734,7 +1734,7 @@ choice!(PeriodStart {
     0 => LocalMidnight { zone },
     1 => BeforeEventStart { seconds },
 });
-record!(ConversionEndpointSpec { pairs, quote_path, trade_path, source_field, target_field, amount_field, scope_registry, quote_channel, commit_channel, status_channel });
+record!(ConversionEndpointSpec { pairs, quote_path, trade_path, source_field, target_field, amount_field, scope_registry, quote_status, quote_channel, commit_channel, status_channel });
 record!(TransferEndpointSpec { method, path, scope_registry, body, amount_per_unit, asset, reply_channel, history_stream });
 record!(CancelQuery { key, value });
 choice!(CancelValue {

@@ -1573,7 +1573,7 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
             ).map_err(|_| invalid())?;
             let safe = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
             let mut seen = std::collections::BTreeSet::new();
-            if obj.len() != 11 || pairs.is_empty() || pairs.iter().any(|(a, b)| {
+            if obj.len() != 12 || pairs.is_empty() || pairs.iter().any(|(a, b)| {
                 a == b || !safe(a) || !safe(b) || !seen.insert((a, b))
             }) {
                 return Err(invalid());
@@ -1586,6 +1586,7 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 target_field: text("target_field")?.to_owned(),
                 amount_field: text("amount_field")?.to_owned(),
                 scope_registry: text("scope_registry")?.to_owned(),
+                quote_status: text("quote_status")?.to_owned(),
                 quote_channel: text("quote_channel")?.to_owned(),
                 commit_channel: text("commit_channel")?.to_owned(),
                 status_channel: text("status_channel")?.to_owned(),

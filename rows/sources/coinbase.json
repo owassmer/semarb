@@ -284,6 +284,7 @@
         "target_field": "to_account",
         "amount_field": "amount",
         "scope_registry": "coinbase conversion",
+        "quote_status": "TRADE_STATUS_UNSPECIFIED",
         "quote_channel": "rest/convert/quote",
         "commit_channel": "rest/convert/commit",
         "status_channel": "rest/convert/status"

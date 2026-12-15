@@ -636,6 +636,7 @@ pub struct ConversionEndpointSpec {
     pub target_field: String,
     pub amount_field: String,
     pub scope_registry: String,
+    pub quote_status: String,
     pub quote_channel: String,
     pub commit_channel: String,
     pub status_channel: String,
