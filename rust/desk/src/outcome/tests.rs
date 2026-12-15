@@ -1806,11 +1806,37 @@ pub(super) mod decision {
         };
         let started = std::time::Instant::now();
         let joint = assemble(&scoped, &bankroll, &credal, &BTreeMap::new()).expect("assemble");
+        // Of the traded outputs and their inputs only the two outputs and
+        // the shared observed leg carry independent economic information.
+        assert_eq!(joint.problem.domain.scopes.len(), 3);
         let decision = decide(&joint).expect("decide overlapping combos");
         assert!(started.elapsed().as_millis() < 2_000, "took {:?}", started.elapsed());
         assert_eq!(decision.tier, Some(Tier::CredalGrowth));
         assert!(decision.units[0].is_positive(), "COMBO-A sell should act");
         assert!(decision.units[1].is_positive(), "COMBO-B sell should act");
+
+        // A two-of-three threshold has a free third input. The two
+        // observed legs remain priced, with an exact half on each bound.
+        let mut threshold = CredalSet { laws: vec![Law::Combination {
+            output: make_key("COMBO-A"),
+            legs: vec![(make_key("LEG-0"), true), (make_key("LEG-1"), false), (make_key("LEG-2"), true)],
+            allowed_misses: 1,
+        }] };
+        let observe = |name| Law::World {
+            at: vec![("kalshi".into(), make_key(name), Resolution::Determined(Q::one()))],
+            lower: Q::zero(),
+            upper: q(1, 2),
+        };
+        threshold.laws.extend([observe("LEG-0"), observe("LEG-1")]);
+        let partial = assemble(&scoped, &bankroll, &threshold, &BTreeMap::new()).unwrap();
+        assert_eq!(partial.problem.domain.scopes.len(), 4);
+        assert!(partial.problem.domain.bounds[2] == q(1, 2));
+        assert!(partial.problem.domain.bounds[3] == q(1, 2).neg());
+        threshold.laws.push(observe("LEG-2"));
+        let complete = assemble(&scoped, &bankroll, &threshold, &BTreeMap::new()).unwrap();
+        assert_eq!(complete.problem.domain.scopes.len(), 5);
+        assert!(complete.problem.domain.bounds[3] == Q::one());
+        assert!(complete.problem.domain.bounds[4].is_zero());
 
         // Adversarial: asserting P(COMBO-A = Yes) >= 0.25 while P(LEG-0 = Yes) <= 0.10 MUST be refused as infeasible.
         let mut incompatible = credal.clone();
