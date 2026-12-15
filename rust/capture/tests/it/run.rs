@@ -607,11 +607,63 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
     }
     assert!(reserve(&view, "limit_ioc", false).unwrap().0 == cb_buy);
 
+    // Replace the tier with maker evidence alone. Both size representations
+    // must reject every wire that can cross and preserve the exact maker debit.
+    let mut summary = tx_summary_fixture["payload"].clone();
+    summary["fee_tier"]["taker_fee_rate"] = serde_json::Value::Null;
+    let withdrawal = publish_tier(&mut view, &summary);
+    assert!(view.account_terms_changed_since("coinbase", "cb-acct", withdrawal));
+    let terms = view
+        .resolve_venue_terms(
+            "coinbase",
+            "cb-acct",
+            "BTC-USD",
+            None,
+            &[],
+            &view.current_utc().unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(terms.taker_fee, Err("missing_account_fee_tier")));
+    assert!(terms.role_schedules(Some(view::TermRole::Taker)).is_empty());
+    let maker_ids = terms.reachable_term_ids(false, true).unwrap();
+    assert!(maker_ids.iter().any(|id| id == "coinbase.maker_fee_account_tier"));
+    assert!(maker_ids.iter().all(|id| {
+        terms.fee_term_roles.get(id) != Some(&view::TermRole::Taker)
+    }));
+    for in_quote in [false, true] {
+        assert!(reserve(&view, "limit_post_only", in_quote).unwrap().0 == q_dec("1005"));
+        for condition in ["limit_ioc", "limit_gtc"] {
+            assert!(matches!(
+                reserve(&view, condition, in_quote),
+                Err("missing_account_fee_tier")
+            ));
+        }
+    }
+
     publish_tier(&mut view, &tx_summary_fixture["payload"]);
     let repeated = publish_tier(&mut view, &tx_summary_fixture["payload"]);
     assert!(!view.account_terms_changed_since("coinbase", "cb-acct", repeated));
     assert!(reserve(&view, "limit_post_only", false).unwrap().0 == q_dec("1005"));
     assert!(reserve(&view, "limit_gtc", false).unwrap().0 == cb_buy);
+
+    for id in ["pmus.taker_fee_api_straight", "pmus.api_taker_rebate"] {
+        let mut tied = view.clone();
+        let mut duplicate = view.venue_terms()[&("polymarket-us".into(), id.into())].clone();
+        duplicate.id.push_str(".duplicate");
+        tied.apply(cut, mk_stamp(cut), &view::Event::VenueTermDeclared(duplicate));
+        let terms = tied.resolve_venue_terms(
+            "polymarket-us",
+            "pmus-acct",
+            real_order["marketSlug"].as_str().unwrap(),
+            None,
+            &[("order_entry".into(), "api".into())],
+            &tied.current_utc().unwrap(),
+        ).unwrap();
+        assert_eq!(terms.require_fees(true, false), Err("ambiguous_venue_terms"));
+        assert_eq!(terms.require_fees(false, false), Err("ambiguous_venue_terms"));
+        assert_eq!(terms.reachable_term_ids(false, true), pmus.reachable_term_ids(false, true));
+        assert!(terms.maker_fee == pmus.maker_fee);
+    }
 
     // 4. IBKR (now declared in rows/sources/ibkr.json) refuses non-allowlisted endpoints;
     //    genuinely unlisted venues whose wire format isn't declared MUST be refused (zero bypass):
