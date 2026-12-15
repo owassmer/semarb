@@ -1937,6 +1937,52 @@ struct SubmitJob {
     timeout: Duration,
 }
 
+/// One valuation can be outstanding. Its answer belongs to the priced cut,
+/// while its checkpoint must name the paired evidence and chain at handoff.
+struct Portfolio {
+    answers: std::sync::mpsc::Receiver<Result<Made, String>>,
+    searching: Option<(u64, Instant)>,
+    last_decided_cut: u64,
+}
+
+impl Portfolio {
+    fn ready(
+        &mut self,
+        tally: &mut Tally,
+        chain: [u8; 32],
+        terminal: bool,
+        prepare: impl FnOnce(&mut Made) -> Result<(), String>,
+    ) -> Result<Option<SubmitJob>, String> {
+        let Some((cut, started)) = self.searching else {
+            return Ok(None);
+        };
+        let answer = if terminal {
+            self.answers.recv().map_err(|_| "portfolio worker stopped")?
+        } else {
+            match self.answers.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err("portfolio worker stopped".into());
+                }
+            }
+        };
+        self.searching = None;
+        let made = answer.and_then(|mut decision| {
+            prepare(&mut decision)?;
+            tally.register_sleeve_orders(&decision.sleeve_orders);
+            self.last_decided_cut = cut;
+            Ok(decision)
+        });
+        Ok(Some(SubmitJob {
+            cut,
+            made,
+            seed: Some(snapshot_seed_evidence(tally, chain)),
+            timeout: started.elapsed().max(Duration::from_secs(1)),
+        }))
+    }
+}
+
 struct SubmitterSlot {
     pending: Option<SubmitJob>,
     idle: bool,
@@ -2028,10 +2074,11 @@ fn recover_live_gap(
     follower: &mut Follower,
     tally: &mut Tally,
     chain: &mut [u8; 32],
+    deliver: impl FnMut(&mut Tally, [u8; 32]) -> Result<(), String>,
 ) -> Result<(), String> {
     let target = follower.resumes_at();
     let replica = follower.take_replica();
-    let repaired = advance_replica_forward(tape, replica, target, tally, chain)?;
+    let repaired = advance_replica_forward(tape, replica, target, tally, chain, deliver)?;
     if repaired.chain() != Some(*chain) || repaired.next() > target {
         return Err("recovery did not join the publisher at the target".into());
     }
@@ -2205,7 +2252,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         .map(|c| c.seed.source.first_ns);
     let mut chain = [0; 32];
     if follower.resumes_at() > 0 {
-        recover_live_gap(&tape, &mut follower, &mut tally, &mut chain)?;
+        recover_live_gap(&tape, &mut follower, &mut tally, &mut chain, |_, _| Ok(()))?;
     }
     let slot = Arc::new((
         Mutex::new(SubmitterSlot {
@@ -2243,7 +2290,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     // of stale valuations. The next job takes the newest coherent cut.
     let (schedule, jobs) = std::sync::mpsc::sync_channel::<Valuation>(1);
     let (send_result, answers) = std::sync::mpsc::sync_channel(1);
-    let mut searching: Option<(u64, Instant)> = None;
+    let mut portfolio = Portfolio { answers, searching: None, last_decided_cut: 0 };
     std::thread::Builder::new()
         .name("portfolio".into())
         .spawn(move || {
@@ -2257,7 +2304,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut moved = false;
     // classified(measured_machine): 50 ms SystemOne slice keeps ring drain >400x inside 20s 1 GiB ring capacity
     let s1_slice = Duration::from_millis(50);
-    let mut last_decided_cut = 0u64;
     loop {
         // An open-ended drain starves every decision if receipts arrive as fast as they
         // can be applied. Freeze the frontier now; new arrivals belong to the next turn.
@@ -2265,22 +2311,27 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if until.is_some_and(|end| frontier > end) {
             return Err("publisher passed its terminal cut".into());
         }
-        // An answer owns the cut that produced it. Inspect it between
-        // receipts, before any deferred catalog work or gap recovery.
-        let mut finished = None;
-        loop {
-            if searching.is_some() {
-                match answers.try_recv() {
-                    Ok(result) => {
-                        finished = Some(result);
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        return Err("portfolio worker stopped".into());
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        // A gap can span millions of receipts. Deliver on the same paired
+        // prefix inside recovery as on the ring, even during decoder warmup.
+        let (lock, cvar) = &*slot;
+        let mut deliver = |state: &mut Tally, link| -> Result<(), String> {
+            let terminal = until == Some(state.cut);
+            let job = portfolio.ready(state, link, terminal, |decision| {
+                let market = market.as_mut().ok_or("valuation missing market feed")?;
+                conditional::prepare(decision, &mut market.source, &mut snapshot)
+            })?;
+            if let Some(job) = job {
+                let mut guard = lock.lock().map_err(|_| "submitter lock poisoned")?;
+                if let Some(reason) = &guard.stopped {
+                    return Err(reason.clone());
                 }
+                guard.pending = Some(job);
+                cvar.notify_one();
             }
+            Ok(())
+        };
+        loop {
+            deliver(&mut tally, chain)?;
             if tally.cut >= frontier {
                 break;
             }
@@ -2294,14 +2345,13 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     moved = true;
                 }
                 Followed::Gap { .. } => {
-                    recover_live_gap(&tape, &mut follower, &mut tally, &mut chain)?;
+                    recover_live_gap(&tape, &mut follower, &mut tally, &mut chain, &mut deliver)?;
                     moved = true;
                 }
                 Followed::Level => break,
             }
         }
         let terminal = until == Some(tally.cut);
-        let (lock, cvar) = &*slot;
         let submitter_idle = {
             let mut guard = lock.lock().map_err(|_| "the submitter lock is poisoned")?;
             if let Some(reason) = &guard.stopped {
@@ -2312,36 +2362,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
             guard.idle && guard.pending.is_none()
         };
-        if let Some((cut, started)) = searching {
-            if terminal && finished.is_none() {
-                finished = Some(answers.recv().map_err(|_| "portfolio worker stopped")?);
-            }
-            if let Some(made) = finished {
-                searching = None;
-                let made = made.and_then(|mut decision| {
-                    let market = market.as_mut().ok_or("valuation missing market feed")?;
-                    conditional::prepare(&mut decision, &mut market.source, &mut snapshot)?;
-                    Ok(decision)
-                });
-                if let Ok(decision) = &made {
-                    tally.register_sleeve_orders(&decision.sleeve_orders);
-                    last_decided_cut = cut;
-                }
-                let job = SubmitJob {
-                    cut,
-                    made,
-                    seed: Some(snapshot_seed_evidence(&tally, chain)),
-                    timeout: started.elapsed().max(Duration::from_secs(1)),
-                };
-                let mut guard = lock.lock().map_err(|_| "submitter lock poisoned")?;
-                if let Some(reason) = &guard.stopped {
-                    return Err(reason.clone());
-                }
-                guard.pending = Some(job);
-                cvar.notify_one();
-                continue;
-            }
-        }
         if tally.checkpoint.is_some() {
             if terminal {
                 return Err("recording ended before empirical checkpoint".into());
@@ -2357,20 +2377,20 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             None => market.insert(market::Feed::open(&ring, previous_market == Some(tally.first_ns))?),
         };
         market.drain(&mut follower, &mut tally)?;
-        if tally.cut > last_decided_cut && tally.has_s1_backlog() {
+        if tally.cut > portfolio.last_decided_cut && tally.has_s1_backlog() {
             tally.drain_s1_budget(follower.view(), s1_slice)?;
             if terminal && tally.has_s1_backlog() {
                 continue;
             }
         }
-        if searching.is_some() {
+        if portfolio.searching.is_some() {
             if follower.published() == tally.cut {
                 std::thread::yield_now();
             }
             continue;
         }
         if terminal && !moved {
-            if last_decided_cut != tally.cut || tally.has_s1_backlog() {
+            if portfolio.last_decided_cut != tally.cut || tally.has_s1_backlog() {
                 return Err("terminal input not evaluated".into());
             }
             let mut state = lock.lock().map_err(|_| "submitter lock poisoned")?;
@@ -2385,9 +2405,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
             load_seed_evidence(&state_path)?;
             eprintln!(
-                "decide live: terminal applied={} evidence={} recorded={last_decided_cut}",
+                "decide live: terminal applied={} evidence={} recorded={}",
                 follower.view().cut_u64(),
-                tally.cut
+                tally.cut,
+                portfolio.last_decided_cut
             );
             return Ok(());
         }
@@ -2421,7 +2442,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     schedule
                         .send(work)
                         .map_err(|_| "portfolio worker stopped")?;
-                    searching = Some((cut, started));
+                    portfolio.searching = Some((cut, started));
                 }
                 Ok(None) => {}
                 Err(reason) => {
@@ -2440,7 +2461,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         if terminal
             || moved
-            || (tally.has_s1_backlog() && follower.view().cut_u64() > last_decided_cut)
+            || (tally.has_s1_backlog() && follower.view().cut_u64() > portfolio.last_decided_cut)
         {
             continue;
         }
@@ -2456,7 +2477,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 moved = true;
             }
             Followed::Gap { .. } => {
-                recover_live_gap(&tape, &mut follower, &mut tally, &mut chain)?;
+                recover_live_gap(&tape, &mut follower, &mut tally, &mut chain, |_, _| Ok(()))?;
                 moved = true;
             }
             Followed::Level => std::thread::yield_now(),
@@ -3131,6 +3152,7 @@ mod tests {
                     inc_seq + 1,
                     &mut restored,
                     &mut replay_chain,
+                    |_, _| Ok(()),
                 )?;
                 assert!(restored.checkpoint.is_none());
                 Ok(snapshot_seed_evidence(&restored, replay_chain))
@@ -3199,10 +3221,11 @@ mod tests {
             let mut held = [0; 32];
             let prefix = advance_replica_forward(
                 dir, Replica::new(Some(blobs.clone())), inc_seq, &mut partial, &mut held,
+                |_, _| Ok(()),
             )?;
             held[0] ^= 1;
             let forged = Replica::at(prefix.into_folded(), Some(blobs.clone()), inc_seq, held);
-            assert!(advance_replica_forward(dir, forged, inc_seq + 1, &mut partial, &mut held).is_err());
+            assert!(advance_replica_forward(dir, forged, inc_seq + 1, &mut partial, &mut held, |_, _| Ok(())).is_err());
             let mut wrong = first;
             wrong.source.chain[0] ^= 1;
             assert!(rebuild(Some(wrong), true).is_err());
@@ -3216,6 +3239,7 @@ mod tests {
                 target,
                 &mut tally,
                 &mut repaired_chain,
+                |_, _| Ok(()),
             )?;
             if target == inc_seq + 1 {
                 assert_eq!(repaired_chain, chain);
@@ -3366,6 +3390,39 @@ mod tests {
             })
             .map_err(|e| format!("append decision: {e}"))?;
         writer.flush().map_err(|e| format!("flush decision: {e}"))?;
+        if gap_mode.is_none() && !tamper_digest && !deferred_s1 {
+            // Start a raw bridge at a nonzero cursor. Make the funded answer
+            // available after replay starts, before it reaches the next step.
+            let (tx, answers) = std::sync::mpsc::sync_channel(1);
+            let mut portfolio = Portfolio {
+                answers,
+                searching: Some((cut, Instant::now())),
+                last_decided_cut: 0,
+            };
+            let mut answer = Some(made);
+            let mut delivered = None;
+            let mut prefix = chain;
+            advance_replica_forward(
+                dir, follower.take_replica(), cut + 1, &mut tally, &mut prefix,
+                |state, link| {
+                    if let Some(job) = portfolio.ready(state, link, false, |_| Ok(()))? {
+                        assert_eq!(job.cut, cut);
+                        assert_eq!(job.made?.record["cut"], cut);
+                        let seed = job.seed.ok_or("missing handoff seed")?;
+                        assert_eq!(seed.source.chain, chain);
+                        assert_eq!(seed.source.cut, cut);
+                        assert!(delivered.replace(seed.digest).is_none());
+                    }
+                    if let Some(made) = answer.take() {
+                        tx.send(Ok(made)).map_err(|_| "answer receiver lost")?;
+                    }
+                    Ok(())
+                },
+            )?;
+            assert!(delivered.is_some());
+            assert_eq!(portfolio.last_decided_cut, cut);
+            assert!(portfolio.searching.is_none());
+        }
         let _ = std::fs::remove_file(&ring);
         Ok(cut)
     }

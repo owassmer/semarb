@@ -26,11 +26,14 @@ fn stores(tape: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(compatible)
 }
 
+type Deliver<'a> = dyn FnMut(&mut Tally, [u8; 32]) -> Result<(), String> + 'a;
+
 struct History<'a> {
     tape: &'a Path,
     replica: Replica,
     tally: &'a mut Tally,
     chain: &'a mut [u8; 32],
+    deliver: &'a mut Deliver<'a>,
 }
 
 impl History<'_> {
@@ -74,6 +77,7 @@ impl History<'_> {
             Publisher::new(Intake::exact_with_blob_store(reader.blob_store()))
         };
         for cut in reader.next_seq().0..until {
+            (self.deliver)(self.tally, *self.chain)?;
             if cut == next && publisher.chain() != *self.chain {
                 return Err(format!("unlinked publisher before receipt {cut}"));
             }
@@ -106,6 +110,7 @@ impl History<'_> {
     // on this plane. Leave a step at or beyond the ring boundary to the ring.
     fn drain(&mut self, steps: &mut Steps, target: u64) -> io::Result<bool> {
         while self.replica.next() < target {
+            (self.deliver)(self.tally, *self.chain).map_err(io::Error::other)?;
             let Some(row) = steps.next_step()? else {
                 if steps.at_visible_end() {
                     return Ok(false);
@@ -238,6 +243,7 @@ pub(super) fn advance_replica_forward(
     target: u64,
     tally: &mut Tally,
     chain: &mut [u8; 32],
+    mut deliver: impl FnMut(&mut Tally, [u8; 32]) -> Result<(), String>,
 ) -> Result<Replica, String> {
     let start = replica.next();
     if tally.cut != start || target <= start || replica.chain() != Some(*chain) {
@@ -251,6 +257,7 @@ pub(super) fn advance_replica_forward(
         replica,
         tally,
         chain,
+        deliver: &mut deliver,
     };
     history.advance(target)?;
     let next = history.replica.next();
