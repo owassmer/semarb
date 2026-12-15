@@ -1407,7 +1407,8 @@ fn push_book_state(events: &mut Vec<Event>, md: &Value, slug: &str) {
             | "INSTRUMENT_STATE_PENDING"
             | "INSTRUMENT_STATE_PREOPEN"
             | "INSTRUMENT_STATE_MATCH_AND_CLOSE_AUCTION" => Some(LifecycleKind::Halted),
-            "MARKET_STATE_EXPIRED"
+            "MARKET_STATE_CLOSED"
+            | "MARKET_STATE_EXPIRED"
             | "MARKET_STATE_TERMINATED"
             | "INSTRUMENT_STATE_EXPIRED"
             | "INSTRUMENT_STATE_TERMINATED" => Some(LifecycleKind::Closed),

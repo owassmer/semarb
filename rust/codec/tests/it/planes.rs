@@ -222,3 +222,26 @@ fn a_recorders_request_goes_where_the_channel_it_asks_goes() {
     assert!(placed(request("kalshi", "rest/no_such_walk")).is_err());
     assert!(matches!(codecs.plane("kalshi", codec::DECLARATIONS, b"{}"), Ok(place) if place == every));
 }
+
+#[test]
+fn recorded_market_close_reaches_catalog_and_market_without_settling_the_contract() {
+    let codecs = declared().expect("checked-in declarations");
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/fixtures/polymarket-us/book_closed_tier1.json"
+    )).unwrap();
+    let mut frame = fixture["payload"].clone();
+    let payload = serde_json::to_vec(&frame).unwrap();
+    let place = codecs.plane("polymarket-us", "ws/markets", &payload).unwrap();
+    assert_eq!(place, Place::of(&[Plane::Market, Plane::Catalog]));
+    for channel in ["ws/markets", "rest/book"] {
+        let events = codecs.decode("polymarket-us", channel, "", 1, &payload).unwrap();
+        assert!(events.iter().any(|event| matches!(event,
+            Event::LifecycleSignal { kind: view::LifecycleKind::Closed, target, .. }
+                if target.id().code() == b"cpc-btc-above-hr-2026-12-06-0900z-40300"
+        )));
+        assert!(!events.iter().any(|event| matches!(event, Event::Determination { .. })));
+    }
+    frame["marketData"]["state"] = "MARKET_STATE_UNRECOGNIZED".into();
+    let unknown = serde_json::to_vec(&frame).unwrap();
+    assert!(codecs.plane("polymarket-us", "ws/markets", &unknown).is_err());
+}
