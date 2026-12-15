@@ -701,14 +701,13 @@ fn prepare_at(
     let t1 = Instant::now();
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
     // source of the desk's risk (`source_risk(1)`).
-    let mut obs = evidence.obs.clone();
     let Forecast {
         credal: obs_laws,
         refusals: obs_refused,
         regions: fixings,
         dependencies,
         by_engine,
-    } = obs.laws_incremental(
+    } = evidence.obs.laws_incremental(
         lowered, &scoped, issued, kinds, view, state.menus.delta(), evidence.semantic_delta,
     )?;
     for (reason, n) in obs_refused {
@@ -780,7 +779,7 @@ fn prepare_at(
     let system_one = lowered_summary(&evidence.census, &evidence.totals, lowered, &credal);
     let sleeves = evidence.sleeves.clone();
     let realized_cash = sleeves.realized_cash(&view.view);
-    let series = obs.paths.len();
+    let series = evidence.obs.paths.len();
     let fill_kinds = fills.kinds.len();
     let unmeasured = fills.unmeasured;
     let programs = rewards.programs();
