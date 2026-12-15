@@ -663,6 +663,7 @@ pub struct LoweredWall {
 
 /// One claim's reading as lowered: collapsed to one program where every admissible world shows
 /// its alternatives equal, or kept whole with the world that separates two of them.
+#[derive(Clone)]
 pub enum LoweredReading {
     Collapsed {
         program: Program,
@@ -675,6 +676,7 @@ pub enum LoweredReading {
 
 /// One claim as the desk reads it: its reading, the certified class of the observation it pays
 /// on (its programs' `underlying`), and what its own texts write in each slot (`slot{k}`).
+#[derive(Clone)]
 pub struct LoweredClaim {
     pub claim: ClaimKey,
     pub clause: ClauseId,
@@ -728,6 +730,7 @@ pub enum Unlowered {
 
 /// The exact-core seam: the certified coordinate classes, every claim's reading, the joint
 /// factors over claims in `Γ` and in `K`, and the walls stated over coordinates.
+#[derive(Clone, Default)]
 pub struct LoweredJointRelation {
     /// Coordinate classes the venue's declarations and the compiled corpus establish.
     pub coordinate_classes: BTreeMap<CoordSpan, BTreeSet<CoordSpan>>,
@@ -1906,6 +1909,31 @@ impl CredalEGraph {
             }
         }
         clauses
+    }
+
+    pub(super) fn restore_changed(&mut self, scope: BTreeSet<ClauseId>) {
+        self.changed_clauses.extend(scope);
+    }
+
+    /// Clauses incident on the same coordinates, including inferred joins.
+    /// Reaching another clause also reaches each coordinate its program needs.
+    pub(super) fn connected(&self, scope: &mut BTreeSet<ClauseId>) {
+        let mut pending: Vec<_> = scope.iter().cloned().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(clause) = pending.pop() {
+            for edge in self.clauses.get(&clause).into_iter().flatten() {
+                for coord in edge.touched_coords() {
+                    if !seen.insert(coord) {
+                        continue;
+                    }
+                    for (other, _) in self.touching.get(coord).into_iter().flatten() {
+                        if scope.insert(other.clone()) {
+                            pending.push(other.clone());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The lowering of `scope`'s clauses alone, as [`Self::lower_joint_relation`] states them

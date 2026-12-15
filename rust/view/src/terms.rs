@@ -1271,6 +1271,21 @@ pub struct VenueTermRecord {
     pub rule: VenueTermRule,
 }
 
+impl VenueTermRecord {
+    /// The contract and each independently cited step from publisher to fixing.
+    pub fn contract_citations(&self) -> impl Iterator<Item = &TermCitation> {
+        let observation = if let VenueTermRule::ContractSpec(spec) = &self.rule {
+            spec.measured.as_ref()
+                .and_then(|rule| rule.observation.as_ref())
+        } else {
+            None
+        };
+        self.provenance.iter().chain(observation.into_iter().flat_map(|term| {
+            term.provenance.iter().chain(term.operators.iter().flat_map(|op| &op.provenance))
+        }))
+    }
+}
+
 /// Result of checking a `(method, target)` against a venue's active `OrderEndpoints` terms in `View`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointDecision {

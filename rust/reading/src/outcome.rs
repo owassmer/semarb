@@ -12,7 +12,7 @@ use exact::{
     conservation::claim_value,
     funding::{spot_exchange, AwardFunding, SpotExchange},
     name::Asset,
-    num::{Cmp, Mag, Q},
+    num::{Cmp, Mag, PosQ, Q},
     opt::Opt,
     schema::{FixBasis, ParamValue, Side, SourceVersion},
     unit::{Denominator, Dimension},
@@ -88,8 +88,19 @@ pub struct Settlement {
     pub asset: Asset,
     pub law: Law,
     pub schedule: Schedule,
+    pub fixing: Option<FixingEvidence>,
     /// Price points per lot convert using this multiplier, not the award cap.
     pub quotation_multiplier: Option<Q>,
+}
+
+/// A declared observation at the settlement's evidence cut. The bound coordinate
+/// is the award's PaysOn::Observation. The declaration retains the citations for
+/// each operator, including any vintage, window and rounding requirements.
+#[derive(Clone)]
+pub struct FixingEvidence {
+    pub observation: view::terms::ObservationTerm,
+    pub unit_registry: Option<String>,
+    pub scale: PosQ,
 }
 
 /// A publisher grade is per contract, even if the reported number already
@@ -177,8 +188,14 @@ impl Compiler {
             return Err("uncited settlement terms".into());
         }
         let name = (term.origin.clone(), term.id.clone());
-        let mut editions = Vec::with_capacity(term.provenance.len());
-        for c in &term.provenance {
+        let mut citations = Vec::new();
+        for citation in term.contract_citations() {
+            if !citations.contains(&citation) {
+                citations.push(citation);
+            }
+        }
+        let mut editions = Vec::with_capacity(citations.len());
+        for &c in &citations {
             if let Some(revision) = view.term_publication(c) {
                 editions.push((
                     Some(revision),
@@ -196,7 +213,7 @@ impl Compiler {
             editions.push((None, Provenance::Archived(prior.pin().clone())));
         }
         if let Some(old) = self.checked.get(&name).filter(|old| {
-            old.citations == term.provenance
+            old.citations.iter().eq(citations.iter().copied())
                 && old
                     .witnesses
                     .iter()
@@ -206,7 +223,7 @@ impl Compiler {
             return Ok(old.witnesses.clone());
         }
         let mut proofs = Vec::with_capacity(editions.len());
-        for (c, (recorded, provenance)) in term.provenance.iter().zip(editions) {
+        for (c, (recorded, provenance)) in citations.iter().copied().zip(editions) {
             let doc = if let Some(r) = recorded {
                 let retained = r.body.as_ref().ok_or("missing retained publication")?;
                 let load = crate::corpus::blob_read(&self.bodies);
@@ -228,7 +245,7 @@ impl Compiler {
         self.checked.insert(
             name,
             Cached {
-                citations: term.provenance.clone(),
+                citations: citations.into_iter().cloned().collect(),
                 witnesses: witnesses.clone(),
             },
         );
@@ -263,6 +280,7 @@ impl Compiler {
             return Err("settlement evidence is after the cut".into());
         }
         let mut schedule = Schedule::default();
+        let mut fixing = None;
         let (asset, law) = if let Some(exchange) = spec.exchange(listing)? {
             if spec.measured.is_some() {
                 return Err("competing delivery and measured claim".into());
@@ -302,6 +320,13 @@ impl Compiler {
             if let Some(m) = &measured {
                 view.check_contract_listing(listing)?;
                 schedule.payment_business_days = m.payment_business_days;
+                if let Some(rule) = &spec.measured {
+                    fixing = rule.observation.as_ref().map(|observation| FixingEvidence {
+                        observation: observation.clone(),
+                        unit_registry: rule.unit_registry.clone(),
+                        scale: rule.scale.clone(),
+                    });
+                }
             }
             let mut full = spec.full_payout.as_ref();
             for name in [
@@ -351,6 +376,7 @@ impl Compiler {
             asset,
             law,
             schedule,
+            fixing,
             quotation_multiplier: spec.contract_size.clone(),
         })
     }

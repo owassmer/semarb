@@ -227,6 +227,7 @@ struct Read {
     numerals: Vec<(Q, Range<usize>)>,
     /// The governing documents it names, by registry and code.
     sources: Vec<(String, String)>,
+    dependencies: Vec<(String, String)>,
     /// The legs it declares it is a combination of, in the venue's order: each leg's listing,
     /// and whether the combination takes its paying side.
     legs: Vec<(ClaimKey, bool)>,
@@ -375,6 +376,7 @@ pub enum Unread {
 /// Why a determination is not a trial.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Untried {
+    Preliminary,
     Disputed,
     /// A combination whose payout its venue declares as a function of its legs: read exactly by
     /// that function, so its determination is no trial of a program over its text.
@@ -418,6 +420,7 @@ fn intern(
 /// Read a listing's declaration, its declared parameters and values held under their ids by
 /// `intern`.
 fn read(
+    view: &View,
     listing: &Listing,
     intern: &mut dyn FnMut(String, Vec<Declared>) -> (usize, usize),
 ) -> Result<Read, Unread> {
@@ -496,6 +499,16 @@ fn read(
             terms.push((name, format!("{r} {c}")));
         }
     }
+    let mut dependencies = sources.clone();
+    // A cited schedule or payout rule can change independently of the listing's
+    // own URLs. Index its source even when its publication has yet to arrive.
+    for term in view.contract_field_terms(listing) {
+        for citation in term.contract_citations() {
+            dependencies.push(scoped(citation.version.source.id())?);
+        }
+    }
+    dependencies.sort();
+    dependencies.dedup();
     sources.sort();
     sources.dedup();
     let mut legs = Vec::with_capacity(listing.legs.len());
@@ -553,6 +566,7 @@ fn read(
         scalars,
         numerals,
         sources,
+        dependencies,
         legs,
         fields: Arc::new(
             fields
@@ -640,6 +654,9 @@ fn payout_key(asset: &exact::name::Asset) -> Result<FlowKey, Unread> {
 fn trial(written: &[Written], fix: &PayoutFix) -> Result<Result<(Trial, String), Untried>, String> {
     if fix.disputed {
         return Ok(Err(Untried::Disputed));
+    }
+    if fix.preliminary {
+        return Ok(Err(Untried::Preliminary));
     }
     let asset = match (fix.unit.numerator(), fix.unit.denominator()) {
         (
@@ -867,7 +884,7 @@ struct Listed {
     /// The program its declared terms compile, with the term as its authority.
     declared: Option<(Program, WallAuthority)>,
     /// Every page of each governing document it names that the view holds: layer and text.
-    governing: Vec<(String, String)>,
+    governing: Vec<(String, Arc<str>)>,
     /// The latest record its declaration and governing documents were stated at.
     evidence: Mag,
     /// What it pays as a function of the legs it declares, where it declares any and its terms
@@ -904,7 +921,7 @@ impl Listed {
         let mut out = BTreeMap::new();
         out.insert(self.read.layer(), self.read.text.clone());
         for (layer, text) in &self.governing {
-            out.insert(layer.clone(), text.clone());
+            out.insert(layer.clone(), text.to_string());
         }
         out
     }
@@ -977,7 +994,10 @@ impl Listed {
     }
 }
 
-/// The kind of inferred reading a tick-zero reading among an issuer's programs is.
+fn parent_kind(pool: &str, parent: &str) -> String {
+    format!("listings of {pool} under one {parent} read one observation")
+}
+
 fn tick_zero_kind(pool: &str) -> String {
     format!("tick-zero reading among the programs of {pool}")
 }
@@ -1141,6 +1161,7 @@ pub struct SystemOne {
     verbatim: BTreeMap<String, ClaimKey>,
     /// The first listing read on each fixing.
     fixed_on: BTreeMap<String, ClaimKey>,
+    fixing_of: BTreeMap<ClaimKey, String>,
     /// The verbatim observation each listing was last read with: a change to one of its families
     /// restates it only where it moves that.
     verbatim_of: BTreeMap<ClaimKey, String>,
@@ -1151,6 +1172,8 @@ pub struct SystemOne {
     /// For each issuer and kind of agreement: settled pairs under one agreement, and how many
     /// stated two values.
     counts: BTreeMap<(String, String), (u64, u64)>,
+    changed_parents: BTreeSet<(String, String)>,
+    changed_pools: BTreeSet<String>,
     /// Under each (issuer, agreement): how many of its listings are settled, and how many stated
     /// each value.
     stated_under: BTreeMap<(String, Parent), (u64, BTreeMap<String, u64>)>,
@@ -1180,8 +1203,9 @@ pub struct SystemOne {
     programs: Programs,
     /// The pages of each governing document version the view holds, by digest: each page's
     /// layer name and text.
-    pages: BTreeMap<String, Vec<(String, String)>>,
-    unreadable_governing: BTreeMap<String, usize>,
+    pages: BTreeMap<[u8; 32], Vec<(String, Arc<str>)>>,
+    /// Failures are scoped to one digest and retried on its next publication.
+    unreadable_governing: BTreeMap<[u8; 32], String>,
     /// The tape's blob read, for the governing bodies the view retains by digest.
     bodies: Option<crate::corpus::Bodies>,
     /// The listings that name each governing document.
@@ -1371,10 +1395,13 @@ impl SystemOne {
             under: BTreeMap::new(),
             verbatim: BTreeMap::new(),
             fixed_on: BTreeMap::new(),
+            fixing_of: BTreeMap::new(),
             verbatim_of: BTreeMap::new(),
             verbatim_signed: BTreeMap::new(),
             anchors: BTreeMap::new(),
             counts: BTreeMap::new(),
+            changed_parents: BTreeSet::new(),
+            changed_pools: BTreeSet::new(),
             stated_under: BTreeMap::new(),
             kinds: BTreeMap::new(),
             untried: BTreeMap::new(),
@@ -1513,12 +1540,59 @@ impl SystemOne {
         Ok(lowered)
     }
 
+    /// A catalog query carries every connected reading, including the underlying
+    /// claims of combinations. Empty scope requests the entire relation.
+    pub fn factors(&self, claims: &[exact::name::Agreement]) -> Result<LoweredJointRelation, String> {
+        if claims.is_empty() {
+            return self.lowered();
+        }
+        let mut scope = BTreeSet::new();
+        let mut pending = Vec::new();
+        for claim in claims {
+            let (registry, code) = scoped(claim.id()).map_err(|e| format!("claim identity: {e:?}"))?;
+            let key = ClaimKey { registry, code };
+            if !self.listings.contains_key(&key) {
+                return Err(format!("no reading for {key:?} at this cut: {:?}", self.unread.get(&key)));
+            }
+            pending.push(key);
+        }
+        let mut expanded = BTreeSet::new();
+        while !pending.is_empty() {
+            for key in pending.drain(..) {
+                if let Some(listed) = self.listings.get(&key) {
+                    scope.insert(listed.read.clause()?);
+                }
+            }
+            self.graph.connected(&mut scope);
+            for clause in &scope {
+                if expanded.insert(clause.clone()) {
+                    for key in self.by_clause.get(clause).into_iter().flatten() {
+                        if let Some(listed) = self.listings.get(key) {
+                            pending.extend(listed.read.legs.iter().map(|(leg, _)| leg.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        self.lower_changed(&scope)
+    }
+
     /// State on a lowering what the fold keeps beside the graph: each tick-zero kind's counts as
     /// they stand (they move with every settlement of a listing read under the kind, and each
     /// reading carries the counts it was last stated with), and each claim's fixing. A relation
     /// kept up to date by [`Self::take_changed`] has these current on what each take restated;
     /// this states them on all of it.
     pub fn state_current(&self, lowered: &mut LoweredJointRelation) {
+        if lowered.claims.is_empty() && lowered.factors.is_empty() && lowered.credal_factors.is_empty() {
+            return;
+        }
+        let mut evidence = BTreeMap::new();
+        for (pool, counts) in &self.tick_zero {
+            evidence.insert(tick_zero_kind(pool), *counts);
+        }
+        for ((pool, parent), counts) in &self.counts {
+            evidence.insert(parent_kind(pool, parent), *counts);
+        }
         let current = |authority: &mut WallAuthority| {
             if let WallAuthority::Inferred {
                 kind,
@@ -1527,11 +1601,9 @@ impl SystemOne {
                 ..
             } = authority
             {
-                for (pool, counts) in &self.tick_zero {
-                    if *kind == tick_zero_kind(pool) {
-                        *pairs = counts.0;
-                        *disagreements = counts.1;
-                    }
+                if let Some(counts) = evidence.get(kind) {
+                    *pairs = counts.0;
+                    *disagreements = counts.1;
                 }
             }
         };
@@ -1554,6 +1626,8 @@ impl SystemOne {
     /// from its first transition; otherwise they are recorded from the first take.
     pub fn track_changes(&mut self) {
         self.graph.track_changes();
+        self.changed_parents.clear();
+        self.changed_pools.clear();
     }
 
     /// What changed in the lowered relation since the last take: the clauses whose lowering may
@@ -1562,15 +1636,37 @@ impl SystemOne {
     /// changed and not for every claim. A tick-zero kind's counts are stated as they stand at
     /// the take, on the claims and factors it restates.
     pub fn take_changed(&mut self) -> Result<(BTreeSet<ClauseId>, LoweredJointRelation), String> {
-        let scope = self.graph.take_changed();
-        let changed = self.lower_changed(&scope)?;
-        Ok((scope, changed))
+        let mut scope = BTreeSet::new();
+        for pool in &self.changed_pools {
+            scope.extend(self.tick_zero_clauses(pool)?);
+        }
+        for kind in &self.changed_parents {
+            for member in self.kinds.get(kind).into_iter().flatten() {
+                if let Some(listed) = self.listings.get(member) {
+                    scope.insert(listed.read.clause()?);
+                }
+            }
+        }
+        self.changed_parents.clear();
+        self.changed_pools.clear();
+        scope.extend(self.graph.take_changed());
+        self.graph.connected(&mut scope);
+        match self.lower_changed(&scope) {
+            Ok(changed) => Ok((scope, changed)),
+            Err(reason) => {
+                self.graph.restore_changed(scope);
+                Err(reason)
+            }
+        }
     }
 
     /// The lowering of `scope`'s clauses as they stand now, with what the fold keeps beside the
     /// graph stated on it: what a catalog sends a client for the clauses changed since its cut
     /// ([`crate::semantic::wire::ChangeLog::since`]).
     pub fn lower_changed(&self, scope: &BTreeSet<ClauseId>) -> Result<LoweredJointRelation, String> {
+        if scope.is_empty() {
+            return Ok(LoweredJointRelation::default());
+        }
         let mut changed = self.graph.lower_changed(scope)?;
         self.state_current(&mut changed);
         Ok(changed)
@@ -1642,7 +1738,7 @@ impl SystemOne {
             return Ok(());
         }
         if let Event::ListingDeclared { listing, .. } = event {
-            return self.declared(view, listing);
+            return self.declared(view, listing, false);
         }
         if let Event::AgreementTerms { agreement, .. } = event {
             let parent = match scoped(agreement.id()) {
@@ -1658,7 +1754,7 @@ impl SystemOne {
                 .collect();
             for claim in under {
                 if let Some(agreement) = self.agreement_of(view, &claim) {
-                    self.declared(view, &agreement)?;
+                    self.declared(view, &agreement, false)?;
                 }
             }
             return Ok(());
@@ -1666,7 +1762,10 @@ impl SystemOne {
         if let Event::Determination { listing, .. } | Event::SettlementFinalized { listing } = event {
             return self.determined(view, listing);
         }
-        if let Event::SourceServed { source, .. } = event {
+        if let Event::SourceServed { digest, .. } = event {
+            self.unreadable_governing.remove(digest.bytes());
+        }
+        if let Event::SourceServed { source, .. } | Event::SourceUnavailable { source, .. } = event {
             // A governing document's bytes arrived: every listing naming it is read again, with
             // its pages, and compiled again, since a listing it completes may now bind its
             // declared program.
@@ -1679,11 +1778,7 @@ impl SystemOne {
                 let Some(agreement) = self.agreement_of(view, &claim) else {
                     continue;
                 };
-                let fresh = self
-                    .listings
-                    .get(&claim)
-                    .map(|l| (l.read.clone(), l.written.clone()));
-                self.restate_listing(view, &agreement, &claim, fresh, None)?;
+                self.declared(view, &agreement, true)?;
             }
         }
         Ok(())
@@ -1692,8 +1787,9 @@ impl SystemOne {
     /// The text pages of every governing document a listing names whose bytes the view holds,
     /// each a layer named by its text's digest. A document whose bytes yield no text is counted
     /// by why.
-    fn governing_pages(&mut self, view: &View, read: &Read) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = Vec::new();
+    fn governing_pages(&mut self, view: &View, read: &Read) -> Vec<(String, Arc<str>)> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
         for (registry, code) in &read.sources {
             let source = exact::name::Source::of(exact::name::Scoped::of(
                 registry.as_bytes(),
@@ -1713,7 +1809,10 @@ impl SystemOne {
             let Ok(bytes) = <[u8; 32]>::try_from(version.digest.bytes()) else {
                 continue;
             };
-            let key = hex(&bytes);
+            let key = bytes;
+            if self.unreadable_governing.contains_key(&key) {
+                continue;
+            }
             if !self.pages.contains_key(&key) {
                 let Some(retained) = view.retained_governing_document(&version) else {
                     continue;
@@ -1728,17 +1827,17 @@ impl SystemOne {
                     Ok(text) => (1..=text.page_count())
                         .filter_map(|n| text.page(n))
                         .filter(|page| !page.trim().is_empty())
-                        .map(|page| (digest(page.as_bytes()), page.to_owned()))
+                        .map(|page| (digest(page.as_bytes()), Arc::from(page)))
                         .collect(),
                     Err(why) => {
-                        *self.unreadable_governing.entry(why).or_default() += 1;
-                        Vec::new()
+                        self.unreadable_governing.insert(key, why);
+                        continue;
                     }
                 };
-                self.pages.insert(key.clone(), pages);
+                self.pages.insert(key, pages);
             }
             for page in self.pages.get(&key).into_iter().flatten() {
-                if !out.iter().any(|(layer, _)| *layer == page.0) {
+                if seen.insert(page.0.clone()) {
                     out.push(page.clone());
                 }
             }
@@ -1898,7 +1997,7 @@ impl SystemOne {
         });
         for (_, kind, agreement) in order {
             if kind == 0 {
-                self.declared(view, &agreement)?;
+                self.declared(view, &agreement, false)?;
             } else {
                 self.determined(view, &agreement)?;
             }
@@ -1918,7 +2017,12 @@ impl SystemOne {
 
     /// Update the pairings on declaration, amendment and withdrawal. Restate siblings when
     /// the supported places or independent words change.
-    fn declared(&mut self, view: &View, agreement: &exact::name::Agreement) -> Result<(), String> {
+    fn declared(
+        &mut self,
+        view: &View,
+        agreement: &exact::name::Agreement,
+        publication_changed: bool,
+    ) -> Result<(), String> {
         let claim = match scoped(agreement.id()) {
             Ok((registry, code)) => ClaimKey { registry, code },
             Err(why) => {
@@ -1928,7 +2032,7 @@ impl SystemOne {
         // The listing as the view holds it, made once: read here, and restated with it below.
         let held = view.listing(agreement);
         let fresh = match &held {
-            Some(listing) => match read(listing, &mut |name, value| {
+            Some(listing) => match read(view, listing, &mut |name, value| {
                 intern(&mut self.names, &mut self.values, name, value)
             }) {
                 Ok(r) => Some(r),
@@ -1948,8 +2052,14 @@ impl SystemOne {
                 None
             }
         };
-        if self.listings.get(&claim).map(|l| &l.read) == fresh.as_ref() && fresh.is_some() {
-            return Ok(());
+        if let Some(previous) = self.listings.get(&claim) {
+            if Some(&previous.read) == fresh.as_ref() {
+                if publication_changed {
+                    let same = Some((previous.read.clone(), previous.written.clone()));
+                    return self.restate_listing(view, agreement, &claim, same, held);
+                }
+                return Ok(());
+            }
         }
         // The family learns what this listing declares, in place of what it declared before.
         let mut moved: Vec<(String, Vec<(String, String)>)> = Vec::new();
@@ -2031,7 +2141,14 @@ impl SystemOne {
         let mut touched: BTreeSet<ClauseId> = BTreeSet::new();
         let mut rebuild: BTreeSet<String> = BTreeSet::new();
         if let Some(previous) = self.listings.remove(claim) {
-            self.verbatim_of.remove(claim);
+            if let Some((_, _, stated)) = &previous.determined {
+                self.pair_evidence(&previous.read, stated, false, &mut touched)?;
+            }
+            if self.detach_anchor(claim) {
+                let mut incident = BTreeSet::from([previous.read.clause()?]);
+                self.graph.connected(&mut incident);
+                touched.extend(incident);
+            }
             self.verbatim_signed.remove(claim);
             let clause = previous.read.clause()?;
             if let Some(set) = self.by_clause.get_mut(&clause) {
@@ -2043,6 +2160,18 @@ impl SystemOne {
                 touched.extend(self.realigned(&key, &delta)?);
             }
             for p in &previous.read.parents {
+                let anchor = (previous.read.pool.clone(), p.clone());
+                if self.anchors.get(&anchor) == Some(claim) {
+                    self.anchors.remove(&anchor);
+                    for other in self.under.get(p).into_iter().flatten() {
+                        if let Some(sibling) = self.listings.get(other) {
+                            if sibling.read.pool == previous.read.pool {
+                                self.anchors.entry(anchor.clone()).or_insert_with(|| other.clone());
+                                touched.insert(sibling.read.clause()?);
+                            }
+                        }
+                    }
+                }
                 if let Some(set) = self.under.get_mut(p) {
                     set.remove(claim);
                 }
@@ -2050,7 +2179,7 @@ impl SystemOne {
                     set.remove(claim);
                 }
             }
-            for source in &previous.read.sources {
+            for source in &previous.read.dependencies {
                 if let Some(set) = self.naming.get_mut(source) {
                     set.remove(claim);
                 }
@@ -2106,11 +2235,11 @@ impl SystemOne {
                 .entry(read.pool.clone())
                 .or_default()
                 .insert(construction.clone());
-            for source in &read.sources {
+            for source in &read.dependencies {
                 self.naming.entry(source.clone()).or_default().insert(claim.clone());
             }
             let governing = self.governing_pages(view, &read);
-            let evidence = match &held {
+            let mut evidence = match &held {
                 Some(listing) => match listing.records.iter().max_by(|a, b| by_mag(a, b)) {
                     Some(r) => r.clone(),
                     None => return Err("a listing the view holds by no record".into()),
@@ -2174,6 +2303,13 @@ impl SystemOne {
                     .map_err(|why| format!("its terms do not compile: {why}")),
                 None => Err("retired".into()),
             };
+            if let Ok(law) = &settlement {
+                for record in &law.records {
+                    if by_mag(&evidence, record) == Ordering::Less {
+                        evidence = record.clone();
+                    }
+                }
+            }
             let compiled = match &settlement {
                 Ok(settled) => declared_program(settled)?,
                 Err(why) => Err(why.clone()),
@@ -2259,7 +2395,7 @@ impl SystemOne {
         if !self.listings.contains_key(&claim) {
             // Declared before this fold began, or never: read what the view holds now.
             if view.holds_listing(agreement) && !self.unread.contains_key(&claim) {
-                return self.declared(view, agreement);
+                return self.declared(view, agreement, false);
             }
             return Ok(());
         }
@@ -2303,12 +2439,16 @@ impl SystemOne {
             Ok(t) => t,
             Err(why) => {
                 self.untried.insert(claim.clone(), why);
-                if let Some((record, _, _)) = previous {
+                if let Some((record, _, stated)) = previous {
+                    self.pair_evidence(&read, &stated, false, &mut touched)?;
+                    self.observed.retract(&claim);
+                    touched.insert(read.clause()?);
                     if let Some(l) = self.listings.get_mut(&claim) {
                         l.determined = None;
                     }
                     if let Some(c) = self.constructions.get_mut(&construction) {
                         c.trials.remove(&(Record(record), claim.clone()));
+                        c.contradicted.remove(&claim);
                     }
                     rebuild.insert(construction);
                 }
@@ -2322,6 +2462,10 @@ impl SystemOne {
                 self.rebuild_all(rebuild, &mut touched)?;
                 return self.restate(&touched);
             }
+        }
+        if let Some((_, _, old_stated)) = &previous {
+            self.pair_evidence(&read, old_stated, false, &mut touched)?;
+            self.observed.retract(&claim);
         }
         if let Some(l) = self.listings.get_mut(&claim) {
             l.determined = Some((fix.record.clone(), new_trial.clone(), stated.clone()));
@@ -2464,6 +2608,7 @@ impl SystemOne {
             if let Some(read_as) = self.at_tick_zero.remove(&claim) {
                 let paid = read_as.iter().any(|g| pays(g, &new_trial));
                 let entry = self.tick_zero.entry(read.pool.clone()).or_insert((0, 0));
+                self.changed_pools.insert(read.pool.clone());
                 let first = entry.0 == 0;
                 entry.0 += 1;
                 if !paid {
@@ -2477,43 +2622,57 @@ impl SystemOne {
             }
         }
         self.rebuild_all(rebuild, &mut touched)?;
-        // Every agreement it is under: its stated value against each sibling's already settled,
-        // as the tally of what the settled siblings under it stated.
-        for p in &read.parents {
-            if previous.is_some() {
-                continue;
+        self.pair_evidence(&read, &stated, true, &mut touched)?;
+        touched.insert(read.clause()?);
+        self.restate(&touched)
+    }
+
+    /// Each settled sibling contributes exactly one comparison. Remove the old
+    /// comparisons before changing a reading, a parent, or a determination.
+    fn pair_evidence(
+        &mut self,
+        read: &Read,
+        stated: &str,
+        add: bool,
+        touched: &mut BTreeSet<ClauseId>,
+    ) -> Result<(), String> {
+        for parent in &read.parents {
+            let kind = (read.pool.clone(), parent.0.clone());
+            let key = (read.pool.clone(), parent.clone());
+            let (total, values) = self.stated_under.entry(key.clone()).or_default();
+            let same = values.entry(stated.to_owned()).or_default();
+            let counts = self.counts.entry(kind.clone()).or_default();
+            let supported = |(pairs, disagreements)| pairs > 0 && disagreements == 0;
+            let before = *counts;
+            if add {
+                counts.0 += *total;
+                counts.1 += *total - *same;
+                *total += 1;
+                *same += 1;
+            } else {
+                *total = total.checked_sub(1).ok_or("missing settled sibling")?;
+                *same = same.checked_sub(1).ok_or("missing sibling value")?;
+                counts.0 = counts.0.checked_sub(*total).ok_or("missing settlement pairs")?;
+                counts.1 = counts.1.checked_sub(*total - *same).ok_or("missing conflicting pairs")?;
+                if *same == 0 {
+                    values.remove(stated);
+                }
+                if *total == 0 {
+                    self.stated_under.remove(&key);
+                }
             }
-            let kind = (read.pool.clone(), p.0.clone());
-            let tally = self
-                .stated_under
-                .entry((read.pool.clone(), p.clone()))
-                .or_default();
-            let siblings = tally.0;
-            let same: u64 = tally.1.get(&stated).into_iter().copied().sum();
-            tally.0 += 1;
-            *tally.1.entry(stated.clone()).or_default() += 1;
-            if siblings == 0 {
-                continue;
+            if before != *counts {
+                self.changed_parents.insert(kind.clone());
             }
-            let entry = self.counts.entry(kind.clone()).or_insert((0, 0));
-            let was = *entry;
-            entry.0 += siblings;
-            entry.1 += siblings - same;
-            let now = *entry;
-            let supported = |c: (u64, u64)| c.0 > 0 && c.1 == 0;
-            if supported(was) != supported(now) {
-                // The kind is newly supported or newly refuted: restate every listing of it.
-                for member in self.kinds.get(&kind).cloned().into_iter().flatten() {
-                    if let Some(l) = self.listings.get(&member) {
-                        touched.insert(l.read.clause()?);
+            if supported(before) != supported(*counts) {
+                for member in self.kinds.get(&kind).into_iter().flatten() {
+                    if let Some(listed) = self.listings.get(member) {
+                        touched.insert(listed.read.clause()?);
                     }
                 }
             }
         }
-        if let Some(l) = self.listings.get(&claim) {
-            touched.insert(l.read.clause()?);
-        }
-        self.restate(&touched)
+        Ok(())
     }
 
     /// Search each of these constructions' programs again: now, or once at the end of the
@@ -2877,6 +3036,24 @@ impl SystemOne {
         hex(&d)
     }
 
+    /// An anchor leaving its class invalidates every edge to the old span.
+    fn detach_anchor(&mut self, claim: &ClaimKey) -> bool {
+        let mut removed = false;
+        if let Some(key) = self.verbatim_of.remove(claim) {
+            if self.verbatim.get(&key) == Some(claim) {
+                self.verbatim.remove(&key);
+                removed = true;
+            }
+        }
+        if let Some(key) = self.fixing_of.remove(claim) {
+            if self.fixed_on.get(&key) == Some(claim) {
+                self.fixed_on.remove(&key);
+                removed = true;
+            }
+        }
+        removed
+    }
+
     /// State again every listing of each clause: its reading, the numbers its text writes, and
     /// its unifications.
     fn restate(&mut self, clauses: &BTreeSet<ClauseId>) -> Result<(), String> {
@@ -2892,6 +3069,28 @@ impl SystemOne {
                 settled.insert(l.read.clause()?);
             }
         }
+        // Re-index changed keys before emitting any edges. Otherwise the
+        // first sibling can still see yesterday's anchor during a revision.
+        let mut moved = Vec::new();
+        for clause in &settled {
+            for claim in self.by_clause.get(clause).into_iter().flatten() {
+                let Some(listed) = self.listings.get(claim) else { continue };
+                let changed = self.verbatim_of.get(claim)
+                    .is_some_and(|old| *old != self.verbatim_key(claim, listed));
+                let fixing = self.observed.own_fixing(claim).map(|(key, _)| key);
+                if changed || self.fixing_of.get(claim) != fixing.as_ref() {
+                    moved.push((claim.clone(), clause.clone()));
+                }
+            }
+        }
+        let mut incident = BTreeSet::new();
+        for (claim, clause) in moved {
+            if self.detach_anchor(&claim) {
+                incident.insert(clause);
+            }
+        }
+        self.graph.connected(&mut incident);
+        settled.extend(incident);
         let clauses = &settled;
         // Every clause's edges, then one delta: the graph walks each component they touch once.
         let mut deltas = Vec::with_capacity(clauses.len());
@@ -3100,6 +3299,7 @@ impl SystemOne {
         // whatever their constructions; the fixing is induced, so the join is credal, counted
         // on the trials this listing's term was held to.
         if let Some((fixing, pairs)) = self.observed.own_fixing(claim) {
+            self.fixing_of.insert(claim.clone(), fixing.clone());
             let anchor = self.fixed_on.entry(fixing).or_insert_with(|| claim.clone()).clone();
             if anchor != *claim && pairs > 0 {
                 if let Some(a) = self.listings.get(&anchor) {
@@ -3158,7 +3358,7 @@ impl SystemOne {
                     right: observation.clone(),
                     authority: WallAuthority::Inferred {
                         reader_version: self.version.clone(),
-                        kind: format!("listings of {} under one {} read one observation", listed.read.pool, p.0),
+                        kind: parent_kind(&listed.read.pool, &p.0),
                         pairs,
                         disagreements,
                     },
@@ -3206,7 +3406,9 @@ impl SystemOne {
             }
         }
         c.without_candidates = self.without_candidates.len();
-        c.unreadable_governing = self.unreadable_governing.clone();
+        for why in self.unreadable_governing.values() {
+            *c.unreadable_governing.entry(why.clone()).or_default() += 1;
+        }
         c.tick_zero_settled = self.tick_zero.clone();
         c.lessons = self.taught.clone();
         for k in self.constructions.values() {

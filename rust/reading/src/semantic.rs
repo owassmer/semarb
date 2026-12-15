@@ -33,6 +33,7 @@ pub mod live;
 pub mod observed;
 #[cfg(feature = "encoder")]
 pub mod model;
+pub mod publication;
 pub mod relation;
 pub mod shard;
 pub mod wire;
