@@ -1986,6 +1986,32 @@ fn parse_feed_manifest(
             let pg_kind = pg.get("kind").and_then(Value::as_str).ok_or_else(|| {
                 DecodeError::new(origin, "venue/terms", "pagination missing kind")
             })?;
+            let reads: &[&str] = match pg_kind {
+                "single" => &[],
+                "cursor" => &["cursor_param", "cursor_field", "limit", "eof_field", "has_next_field", "end_cursor", "full_walk_once", "stamp_complete"],
+                "offset" => &["limit", "array_field", "full_walk_once"],
+                "page_token" => &["token_param", "token_field"],
+                "per_account_wallet" => &["path_template", "cursor_param", "cursor_path", "limit", "stamp_complete"],
+                other => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        format!("unsupported pagination kind {other:?}"),
+                    ))
+                }
+            };
+            // A pagination states only what its kind reads: a member it would leave unread (one
+            // renamed, misspelled, or of another kind) is refused, never passed over.
+            if let Some(member) = pg
+                .as_object()
+                .and_then(|stated| stated.keys().find(|member| member.as_str() != "kind" && !reads.contains(&member.as_str())))
+            {
+                return Err(DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    format!("{pg_kind} pagination states {member:?}, which it does not read"),
+                ));
+            }
             let pagination = match pg_kind {
                 "single" => PaginationSpec::Single,
                 "cursor" => {

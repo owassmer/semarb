@@ -916,3 +916,26 @@ fn a_kalshi_transfer_reply_states_the_transfers_id() {
     assert!(scope.id().code() == b"3f2b7c0e-5d1a-4c8e-9b6f-0a1d2e3f4a5b");
     assert!(codec::declared_frame("kalshi", "rest/intra_exchange_instance_transfer", "kalshi-member", 1, br#"{"error":{"code":"insufficient_balance"}}"#).is_err());
 }
+
+/// A pagination states only the members its kind reads: one more, as a renamed or misspelled
+/// member would be, is refused rather than left unread.
+#[test]
+fn a_pagination_member_its_kind_does_not_read_is_refused() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources/polymarket-intl.json");
+    let mut stated: serde_json::Value = serde_json::from_slice(&std::fs::read(path).expect("declaration")).expect("json");
+    let read = |stated: &serde_json::Value| codec::terms::decode_venue_terms(&serde_json::to_vec(stated).expect("bytes"));
+    assert!(read(&stated).is_ok());
+    let pagination = stated["terms"]
+        .as_array_mut()
+        .expect("terms")
+        .iter_mut()
+        .find(|term| term["rule"]["kind"] == "feed_manifest")
+        .expect("a feed manifest")["rule"]["rest_endpoints"][0]["pagination"]
+        .as_object_mut()
+        .expect("a pagination");
+    pagination.insert("stamp_genesis".to_owned(), serde_json::Value::Bool(true));
+    match read(&stated) {
+        Ok(_) => panic!("a pagination member its kind does not read was read"),
+        Err(why) => assert_eq!(why.detail, "cursor pagination states \"stamp_genesis\", which it does not read"),
+    }
+}
