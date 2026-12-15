@@ -1964,7 +1964,7 @@ fn assemble_until(
                             )?;
                             cash.push(
                                 discounted(&value, release.as_ref(), rate, &clock.precision)?
-                                    .over(Sign::Pos, &scale),
+                                    .over(Sign::Pos, scale),
                             );
                         }
                         accruals.push((l, FactoredLeg { column: *c, cash }, lower.clone()));
