@@ -641,7 +641,7 @@ fn decide_at(
         search_budget,
         replay_after,
         &mut EconomicState::default(),
-        Arc::new(BookIndex::at(&view.market)),
+        Arc::new(BookIndex::at(view)),
         None,
     )?
     .map(|work| work())
@@ -719,9 +719,10 @@ fn prepare_at(
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let issued_at = issued.monotonic_ns;
-    let (mut times, refresh) = match &reaction {
-        Some((snapshot, elapsed)) => (InputTimes::from_clocks(Arc::clone(&snapshot.clocks)), *elapsed),
-        None => (InputTimes::at(view), Duration::ZERO),
+    let mut times = InputTimes::from_clocks(Arc::clone(&books.clocks));
+    let refresh = match &reaction {
+        Some((_, elapsed)) => *elapsed,
+        None => Duration::ZERO,
     };
     let mut replacements = BTreeMap::<_, Vec<_>>::new();
     for law in &conditional {
@@ -2165,17 +2166,17 @@ struct InputTimes {
     // A fresh native order can still lack a current observation branch.
     // Only a replacement covering that claim may make it executable.
     conditional_only: std::collections::BTreeSet<(String, Key, bool)>,
-    clocks: Arc<reaction::Clocks>,
+    clocks: Arc<view::market::MarketClocks>,
     makers: BTreeMap<(String, Key), MakerTouch>,
 }
 
 impl InputTimes {
     #[cfg(test)]
     fn at(view: &Folded) -> Self {
-        Self::from_clocks(Arc::new(reaction::Clocks::at(&view.market)))
+        Self::from_clocks(Arc::new(view::market::MarketClocks::at(&view.market, view.cut_u64())))
     }
 
-    fn from_clocks(clocks: Arc<reaction::Clocks>) -> Self {
+    fn from_clocks(clocks: Arc<view::market::MarketClocks>) -> Self {
         Self { clocks, makers: BTreeMap::new(), conditional_only: Default::default() }
     }
 
@@ -2192,9 +2193,7 @@ impl InputTimes {
             let observed = match &guard.source {
                 GuardSource::Book { origin, listing } => self.book(origin, listing)?,
                 GuardSource::Stream { party, quantity } => self
-                    .clocks.streams
-                    .get(&(scoped_key(party.id()), scoped_key(quantity.id())))
-                    .copied()
+                    .clocks.stream(&(scoped_key(party.id()), scoped_key(quantity.id())))
                     .ok_or("guard lacks a unique publisher observation")?,
             };
             if observed > at {
@@ -2328,6 +2327,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut snapshot = reactor.snapshot(&ring)?;
     let mut economic = EconomicState::default();
     let mut books = desk::outcome::menu::BookChanges::default();
+    let mut clock_index = view::market::MarketClockIndex::default();
     let mut market: Option<market::Feed> = None;
     let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
         .map_err(|e| format!("ring: {e}"))?;
@@ -2540,7 +2540,13 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let read = market.read(&mut follower, &mut tally)?;
             let refreshing = Instant::now();
             let changed = follower.market_mut().take_changed_slots();
-            let frozen_books = books.freeze(&follower.folded().market, &mut economic.menus, &changed);
+            if tally.dirty.reset {
+                clock_index = view::market::MarketClockIndex::default();
+                books = desk::outcome::menu::BookChanges::default();
+                economic = EconomicState::default();
+            }
+            let clocks = clock_index.freeze(&follower.folded().market, cut, &changed, &tally.dirty.series);
+            let frozen_books = books.freeze(&follower.folded().market, &mut economic.menus, &changed, clocks);
             snapshot.refresh(&follower.folded().market, &mut market.source, &mut tally.dirty, &changed)?;
             let refresh = refreshing.elapsed();
             let prepared = tally.borrow_evidence(zstar_reads).and_then(|mut evidence| {
