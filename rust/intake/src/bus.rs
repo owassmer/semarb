@@ -1480,6 +1480,15 @@ pub enum Stopped {
     Joined { cut: u64 },
 }
 
+/// Whether a replica attached where the ring delivers `cut` next has missed steps, by numbers
+/// alone. Numbers skip (a receipt the exact fold never reads has no step), so a replica whose
+/// chain is known is judged by the chain at the first record it reads instead, and never here;
+/// a replica of unknown history is judged by numbers, as the ring once numbered every receipt.
+fn gap_by_numbers(replica: &Replica, cut: u64) -> Option<(u64, u64)> {
+    let held = replica.next();
+    (replica.chain().is_none() && cut > held).then_some((held, cut))
+}
+
 /// A replica in another process, fed from the ring.
 pub struct Follower {
     ring: RingReader,
@@ -1513,8 +1522,7 @@ impl Follower {
                 format!("the ring {} carries steps in forms this build does not read: {why}", path.display()),
             )
         })?;
-        let held = replica.next();
-        let gap = (ring.cut() > held).then(|| (held, ring.cut()));
+        let gap = gap_by_numbers(&replica, ring.cut());
         Ok(Follower {
             ring,
             replica,
@@ -1549,8 +1557,7 @@ impl Follower {
     /// states its history ([`Replica::chain`]), the first step it takes from the ring must continue
     /// that history, or following stops ([`Stopped::Joined`]).
     pub fn resume(&mut self, replica: Replica) {
-        let held = replica.next();
-        self.gap = (self.ring.cut() > held).then(|| (held, self.ring.cut()));
+        self.gap = gap_by_numbers(&replica, self.ring.cut());
         self.reported = false;
         self.replica = replica;
     }
@@ -1628,8 +1635,19 @@ impl Follower {
                             Some(before) => before == held,
                             None => link(&held, bytes) == chain,
                         };
-                        if !continues {
-                            return Err(Stopped::Joined { cut: seq });
+                        match (continues, before) {
+                            (true, _) => {}
+                            // The first record read does not link from the replica's last step:
+                            // the steps between were not seen (numbers skip, so only the chain
+                            // can say so). The replica is repaired from elsewhere, or rebuilt.
+                            (false, None) => {
+                                self.gap = Some((self.replica.next(), seq));
+                                self.reported = false;
+                                continue;
+                            }
+                            // The ring's step before this one is not the replica's last: the
+                            // replica holds another history.
+                            (false, Some(_)) => return Err(Stopped::Joined { cut: seq }),
                         }
                     }
                     let step: Step = decode_all(bytes).map_err(|malformed| Stopped::Bytes {

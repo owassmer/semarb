@@ -1,7 +1,8 @@
 //! Shared memory between the one process that writes the world and the processes that read it.
 //!
 //! [`RingWriter`] publishes each sequenced record once, in order, into a file-backed circular
-//! region. Any number of [`RingReader`]s in other processes map the same file read-only and
+//! region. Sequence numbers increase from record to record and may skip: the exact fold's steps
+//! carry their receipts' numbers, and a receipt the fold never reads has no step. Any number of [`RingReader`]s in other processes map the same file read-only and
 //! follow it at their own pace. The writer never waits for a reader and never learns that one
 //! exists. A reader that falls further behind than the region holds is told exactly which
 //! sequence numbers it did not see ([`Next::Overrun`]) and continues from the present; nothing is
@@ -178,7 +179,6 @@ pub struct RingWriter {
     head: u64,
     next: u64,
     tail: u64,
-    tail_seq: u64,
 }
 
 impl RingWriter {
@@ -230,11 +230,10 @@ impl RingWriter {
             head: 0,
             next: first,
             tail: 0,
-            tail_seq: first,
         })
     }
 
-    /// The sequence number the next published record must carry.
+    /// The least sequence number the next published record may carry: one past the last one's.
     pub fn next_seq(&self) -> u64 {
         self.next
     }
@@ -253,29 +252,42 @@ impl RingWriter {
         Ok(())
     }
 
-    /// Where the oldest whole record starts once the region has been written up to `head`.
-    fn tail_after(&self, head: u64) -> io::Result<(u64, u64)> {
-        let (mut tail, mut tail_seq) = (self.tail, self.tail_seq);
-        while head - tail > self.capacity {
-            let mut prefix = [0u8; 16];
-            let start = to_usize(tail % self.capacity)?;
-            let room = to_usize(self.capacity)? - start;
-            let first = prefix.len().min(room);
-            let (a, b) = prefix.split_at_mut(first);
-            self.map.copy_out(self.start + start, a);
-            self.map.copy_out(self.start, b);
-            let len = u64::from(u32::from_le_bytes(prefix[..4].try_into().expect("four bytes")));
-            let size = PREFIX + pad8(len).ok_or_else(|| invalid("record size overflow"))?;
-            tail += size;
-            tail_seq += 1;
-        }
-        Ok((tail, tail_seq))
+    /// The 16-byte prefix of the record at `at`: its length and its sequence number.
+    fn prefix_at(&self, at: u64) -> io::Result<(u64, u64)> {
+        let mut prefix = [0u8; 16];
+        let start = to_usize(at % self.capacity)?;
+        let room = to_usize(self.capacity)? - start;
+        let first = prefix.len().min(room);
+        let (a, b) = prefix.split_at_mut(first);
+        self.map.copy_out(self.start + start, a);
+        self.map.copy_out(self.start, b);
+        let len = u64::from(u32::from_le_bytes(prefix[..4].try_into().expect("four bytes")));
+        let seq = u64::from_le_bytes(prefix[8..].try_into().expect("eight bytes"));
+        Ok((len, seq))
     }
 
-    /// Publish one record. `seq` must be exactly [`Self::next_seq`].
+    /// Where the oldest whole record starts once the region has been written up to `head` by a
+    /// record numbered `seq`, and that record's number: read from its own prefix, since numbers
+    /// may skip.
+    fn tail_after(&self, head: u64, seq: u64) -> io::Result<(u64, u64)> {
+        let mut tail = self.tail;
+        while head - tail > self.capacity {
+            let (len, _) = self.prefix_at(tail)?;
+            tail += PREFIX + pad8(len).ok_or_else(|| invalid("record size overflow"))?;
+        }
+        // The oldest whole record is one already written, or else the one being published.
+        if tail < self.head {
+            Ok((tail, self.prefix_at(tail)?.1))
+        } else {
+            Ok((tail, seq))
+        }
+    }
+
+    /// Publish one record. `seq` must be at least [`Self::next_seq`]: numbers increase, and may
+    /// skip.
     pub fn publish(&mut self, seq: u64, payload: &[u8]) -> io::Result<()> {
-        if seq != self.next {
-            return Err(invalid("ring records are published in sequence"));
+        if seq < self.next {
+            return Err(invalid("ring records are published in increasing sequence"));
         }
         let len = to_u64(payload.len());
         if len > self.max_payload() {
@@ -299,7 +311,7 @@ impl RingWriter {
         // First say what is about to stop being a record: the front moves to where this record
         // will end, and the oldest whole record becomes the first one its bytes do not reach.
         // (Their lengths are read from the region before anything is written over them.)
-        let (tail, tail_seq) = self.tail_after(head)?;
+        let (tail, tail_seq) = self.tail_after(head, seq)?;
         let lock = self.map.atomic_u64(H_LOCK);
         let version = lock.load(Ordering::Relaxed);
         lock.store(version.wrapping_add(1), Ordering::Release);
@@ -319,7 +331,6 @@ impl RingWriter {
         self.head = head;
         self.next = next;
         self.tail = tail;
-        self.tail_seq = tail_seq;
         let wake = self.map.atomic_u32(H_WAKE);
         wake.fetch_add(1, Ordering::Release);
         wake_all(wake);
@@ -425,7 +436,8 @@ impl RingReader {
         preamble
     }
 
-    /// The sequence number of the next record this reader will deliver.
+    /// One past the sequence number of the last record this reader delivered (or of where it
+    /// attached): the next record it delivers carries this number or a later one.
     pub fn cut(&self) -> u64 {
         self.expect
     }
@@ -511,7 +523,7 @@ impl RingReader {
         if size == 0 || size > behind {
             return Err(invalid("malformed ring record"));
         }
-        if seq != self.expect {
+        if seq < self.expect {
             return Err(invalid("ring record out of sequence"));
         }
         self.pos += size;
@@ -564,7 +576,43 @@ mod tests {
         assert_eq!(reader.next(&mut buf).expect("idle"), Next::Idle);
         assert_eq!(reader.cut(), 700);
         assert_eq!(reader.publisher_cut(), 700);
-        assert!(writer.publish(702, b"gap").is_err(), "a skipped sequence number is refused");
+        assert!(writer.publish(699, b"back").is_err(), "a number below the next is refused");
+        writer.publish(702, b"skips").expect("a number may skip");
+        assert_eq!(reader.next(&mut buf).expect("record"), Next::Record { seq: 702 });
+        assert_eq!((reader.cut(), reader.publisher_cut()), (703, 703));
+    }
+
+    /// Numbers that skip, as the exact fold's steps carry their receipts': a reader takes each
+    /// record with its own number, across the wrap, and a reader attached at the oldest record
+    /// the ring holds is told that record's own number, not one counted from the first.
+    #[test]
+    fn records_whose_numbers_skip_are_read_with_their_own_numbers_and_the_oldest_is_stated() {
+        let path = scratch("sparse");
+        let mut writer = RingWriter::create(&path, 4096, 7, 3, &[]).expect("create");
+        let mut reader = RingReader::open(&path).expect("open");
+        let mut buf = Vec::new();
+        let mut seq = 3u64;
+        let mut published = Vec::new();
+        for i in 0..400u64 {
+            let payload = vec![u8::try_from(i % 251).expect("byte"); usize::try_from(i % 37 + 1).expect("small")];
+            writer.publish(seq, &payload).expect("publish");
+            published.push(seq);
+            assert_eq!(reader.next(&mut buf).expect("record"), Next::Record { seq });
+            assert_eq!(buf, payload);
+            seq += i % 5 + 1;
+        }
+        let last = *published.last().expect("published");
+        assert_eq!(reader.cut(), last + 1);
+        let mut oldest = RingReader::open_retained(&path).expect("open at the oldest");
+        let first = oldest.cut();
+        assert!(published.contains(&first), "the oldest record's number {first} is one a record carries");
+        assert!(first > 3, "the ring wrapped past its first record");
+        let mut seen = Vec::new();
+        while let Next::Record { seq } = oldest.next(&mut buf).expect("a record") {
+            seen.push(seq);
+        }
+        let from = published.iter().position(|seq| *seq == first).expect("published");
+        assert_eq!(seen, published[from..].to_vec(), "every record the ring holds, with its own number");
     }
 
     #[test]
