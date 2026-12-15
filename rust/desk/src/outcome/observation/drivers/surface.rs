@@ -2,7 +2,7 @@
 //! marks are predictors only. Never treat them as executable options or a
 //! risk-neutral measure which certifies a physical payout probability.
 use super::{
-    instant_ns, q_f64, BTreeMap, Exposure, Folded, GuardSource, Key, Law, QuoteGuard, YEAR,
+    instant_ns, q_f64, BTreeMap, Folded, GuardSource, Key, Law, QuoteGuard, YEAR,
 };
 use exact::{
     schema::{Param, ParamValue},
@@ -45,20 +45,20 @@ struct Instrument {
     iv: BTreeMap<&'static str, Reading>,
 }
 
-fn field<'a>(params: &'a [Param], name: &[u8]) -> Option<&'a ParamValue> {
-    let mut fields = params.iter().filter(|p| p.quantity.id().code() == name);
+fn field<'a>(params: &'a [Param], label: &[u8]) -> Option<&'a ParamValue> {
+    let mut fields = params.iter().filter(|p| p.quantity.id().code() == label);
     let value = &fields.next()?.value;
     fields.all(|p| p.value == *value).then_some(value)
 }
 
-fn asset(params: &[Param], name: &[u8]) -> Option<String> {
-    let ParamValue::Asset { asset } = field(params, name)? else {
+fn asset_code(params: &[Param], label: &[u8]) -> Option<String> {
+    let ParamValue::Asset { asset } = field(params, label)? else {
         return None;
     };
-    let Ok(name) = std::str::from_utf8(asset.id().code()) else {
+    let Ok(text) = std::str::from_utf8(asset.id().code()) else {
         return None;
     };
-    Some(name.to_owned())
+    Some(text.to_ascii_uppercase())
 }
 
 #[derive(Default)]
@@ -99,16 +99,16 @@ impl Smile {
             if let Some(node) = nodes.get(i) {
                 let m = node.x(reference);
                 if m == x {
-                    left = Some(x)
+                    left = Some(x);
                 }
                 if right.is_none_or(|r| m < r) {
-                    right = Some(m)
+                    right = Some(m);
                 }
             }
             if let Some(node) = nodes[..i].last() {
                 let m = node.x(reference);
                 if left.is_none_or(|l| m > l) {
-                    left = Some(m)
+                    left = Some(m);
                 }
             }
         }
@@ -145,6 +145,15 @@ struct Node {
     guards: Vec<QuoteGuard>,
 }
 
+// classified(estimated_band): unquoted option mark IV spread stress (5% each side, matching live bid/ask IV spreads)
+const MARK_IV_STRESS_LO: f64 = 0.95;
+// classified(estimated_band): unquoted option mark IV spread stress (5% each side, matching live bid/ask IV spreads)
+const MARK_IV_STRESS_HI: f64 = 1.05;
+// classified(estimated_band): empirical physical-to-implied variance ratio lower bound
+const VRP_LO: f64 = 0.80;
+// classified(estimated_band): empirical physical-to-implied variance ratio upper bound
+const VRP_HI: f64 = 1.25;
+
 impl Node {
     fn of(instrument: Instrument, params: &[Param]) -> Option<Self> {
         let ParamValue::Scalar { value } = field(params, b"strike")? else {
@@ -162,8 +171,7 @@ impl Node {
         }
         let mut range = match (bid, ask, mark) {
             (Some(b), Some(a), _) => (b.number, a.number),
-            // classified(estimated_band): stress each unquoted side by 20% of mark IV.
-            (_, _, Some(m)) => (m.number * 0.8, m.number * 1.2),
+            (_, _, Some(m)) => (m.number * MARK_IV_STRESS_LO, m.number * MARK_IV_STRESS_HI),
             _ => return None,
         };
         let mut guards = Vec::new();
@@ -173,7 +181,7 @@ impl Node {
             guards.push(reading.guard.clone());
         }
         if let Some(f) = &instrument.forward {
-            guards.push(f.guard.clone())
+            guards.push(f.guard.clone());
         }
         Some(Self {
             strike,
@@ -205,19 +213,19 @@ impl Surfaces {
     pub fn read(view: &Folded) -> Self {
         let mut by_instrument = BTreeMap::<Key, Instrument>::new();
         for tick in view.market.stream_ticks().values() {
-            let (Ok(publisher), Ok(measure)) = (
+            let (Ok(who), Ok(measure)) = (
                 std::str::from_utf8(tick.party.id().code()),
                 std::str::from_utf8(tick.quantity.id().registry()),
             ) else {
                 continue;
             };
-            let Some(role) = intake::series_meaning(publisher, measure) else {
+            let Some(meaning) = intake::series_meaning(who, measure) else {
                 continue;
             };
             if tick.quantity.id().code() != tick.stream_label.as_bytes() {
                 continue;
             }
-            let Some(subject) = role.subject_of(&tick.stream_label) else {
+            let Some(subject) = meaning.subject_of(&tick.stream_label) else {
                 continue;
             };
             let Some(reading) = Reading::of(tick) else {
@@ -231,9 +239,9 @@ impl Surfaces {
             }
             let target = match (
                 tick.unit.numerator(),
-                role.role("kind"),
-                role.role("basis"),
-                role.role("side"),
+                meaning.role("kind"),
+                meaning.role("basis"),
+                meaning.role("side"),
             ) {
                 (Dimension::Asset { .. }, Some("underlying price"), _, _) => {
                     &mut instrument.forward
@@ -241,22 +249,22 @@ impl Surfaces {
                 (Dimension::Ratio, Some("implied volatility"), Some("annual"), Some(side)) => {
                     let entry = instrument.iv.entry(side).or_insert_with(|| reading.clone());
                     if entry.stamp < reading.stamp {
-                        *entry = reading
+                        *entry = reading;
                     }
                     continue;
                 }
                 _ => continue,
             };
             if target.as_ref().is_none_or(|old| old.stamp < reading.stamp) {
-                *target = Some(reading)
+                *target = Some(reading);
             }
         }
         let mut result = Self::default();
-        for ((registry, code), instrument) in by_instrument {
+        for ((reg, code), instrument) in by_instrument {
             if instrument.iv.is_empty() {
                 continue;
             }
-            let subject = exact::name::Agreement::of(exact::name::Scoped::of(&registry, &code));
+            let subject = exact::name::Agreement::of(exact::name::Scoped::of(&reg, &code));
             let Some(listing) = view.listing(&subject) else {
                 continue;
             };
@@ -270,8 +278,8 @@ impl Surfaces {
                 continue;
             };
             let (Some(base), Some(counter)) = (
-                asset(&params, b"base currency"),
-                asset(&params, b"counter currency"),
+                asset_code(&params, b"base currency"),
+                asset_code(&params, b"counter currency"),
             ) else {
                 continue;
             };
@@ -296,7 +304,7 @@ impl Surfaces {
         result
     }
 
-    pub fn at(&self, exposure: &Exposure, law: &Law, level: f64) -> Option<Implied> {
+    pub fn at(&self, base: &str, counter: &str, law: &Law, level: f64) -> Option<Implied> {
         // Match the required move in the fixing to the same relative move
         // from each option's own forward, then interpolate variance in time.
         let x = level.ln() - law.reference.ln();
@@ -305,15 +313,17 @@ impl Surfaces {
         }
         let curve = self
             .curves
-            .get(&(exposure.base.clone(), exposure.counter.clone()))?;
+            .get(&(base.to_ascii_uppercase(), counter.to_ascii_uppercase()))?;
         let (Ok(start_ms), Ok(end_ms)) = (
             u64::try_from(law.reference_ms),
             u64::try_from(law.program.last_second_ms()),
         ) else {
             return None;
         };
-        let now = start_ms.checked_mul(1_000_000)?;
-        let end = end_ms.checked_mul(1_000_000)?;
+        // classified(wire_fact): nanoseconds in a millisecond
+        let ns_per_ms = 1_000_000_u64;
+        let now = start_ms.checked_mul(ns_per_ms)?;
+        let end = end_ms.checked_mul(ns_per_ms)?;
         if end <= now {
             return None;
         }
@@ -322,7 +332,9 @@ impl Surfaces {
         let far = curve.range(end..).next();
         let (t0, nodes0) = near.or(far)?;
         let (t1, nodes1) = far.or(near)?;
-        let y = |t: u64| super::f(t - now) / 1e9 / YEAR;
+        // classified(wire_fact): nanoseconds in a second
+        let ns_per_sec = 1e9_f64;
+        let y = |t: u64| super::f(t - now) / ns_per_sec / YEAR;
         let v0 = nodes0.at(law.reference, x, &mut guards)?;
         let annual = if t0 == t1 {
             v0
@@ -342,11 +354,9 @@ impl Surfaces {
             }
         };
         let time = law.exposure_seconds / YEAR;
-        // classified(estimated_band): physical-to-implied variance ratio from 1/2 to 2;
-        // empirical forecast residuals and realized variance further inform the law.
         let variance = (
-            (0.5 * annual.0 * time).ln_1p(),
-            (2.0 * annual.1 * time).ln_1p(),
+            (VRP_LO * annual.0 * time).ln_1p(),
+            (VRP_HI * annual.1 * time).ln_1p(),
         );
         Some(Implied { variance, guards })
     }

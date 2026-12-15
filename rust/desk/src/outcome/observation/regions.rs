@@ -8,8 +8,16 @@ use exact::{
 use std::collections::BTreeMap;
 use view::{GuardSource, Key, QuoteGuard};
 
+pub struct ConditionalLaw {
+    pub claims: Vec<(String, Key)>,
+    pub guards: Vec<QuoteGuard>,
+    pub valid_until_ns: u64,
+    pub credal: CredalSet,
+}
+
 pub struct Forecast {
     pub credal: CredalSet,
+    pub conditional: Vec<ConditionalLaw>,
     pub refusals: BTreeMap<String, u64>,
     pub regions: Fixings,
     pub dependencies: BTreeMap<(String, Key), Vec<QuoteGuard>>,
