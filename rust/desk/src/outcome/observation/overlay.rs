@@ -1,10 +1,7 @@
 //! One consumer of ordered market changes, shared with the decision tally.
 //! Every published value contributes to its own fixing, even if the latest
 //! cell has already advanced by the time this process reads the batch.
-use super::{
-    drivers::{Anchors, Public},
-    Head,
-};
+use super::{drivers::Anchors, Head};
 use exact::{
     instant::{Precision, UtcInstant},
     name::{Clock, Party, Quantity, Scoped},
@@ -83,7 +80,7 @@ impl Head {
                         // already established on tape are retained. Never fill a missing
                         // second with a neighboring tick.
                         anchors = Anchors::new(None);
-                        self.public = Public::default();
+                        self.public.reset_basis();
                     }
                     Observed::Origin { origin, .. } => {
                         self.public.retire(&mut anchors, origin, None)
@@ -120,7 +117,7 @@ impl Head {
         let (event, cut, stamp) = publication(tick)?;
         self.observe(&event)?;
         self.public
-            .publication(anchors, &event, cut, stamp, &self.paths)?;
+            .publication(anchors, &event, cut, stamp, &self.paths, &self.units)?;
         Ok((event, cut, stamp))
     }
 

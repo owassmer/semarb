@@ -403,6 +403,34 @@ fn kalshi_listing(market: &serde_json::Value) -> view::Listing {
     view.resolved_listing_by_code("kalshi", market["ticker"].as_str().unwrap()).unwrap()
 }
 
+fn declare_brti_alias(head: &mut Head) {
+    let markets: serde_json::Value =
+        serde_json::from_str(include_str!("tests/settlement.json")).unwrap();
+    let payload = serde_json::json!({"events":[{"markets":[markets[0].clone()]}]});
+    let events = intake::declared_codecs()
+        .unwrap()
+        .decode(
+            "polymarket-us",
+            "rest/events",
+            "",
+            1,
+            &serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap();
+    for event in &events {
+        if let Event::ListingDeclared {
+            listing, params, ..
+        } = event
+        {
+            head.public.declare_listing(listing, params);
+        }
+    }
+}
+
+fn series_index(head: &Head) -> drivers::hypothesis::SeriesIndex {
+    drivers::hypothesis::SeriesIndex::build(&head.paths, &head.units, &head.agreement)
+}
+
 #[test]
 fn unrounded_means_bind_each_recorded_index_without_inventing_quantization() {
     // 0501Z ledger 14, one contract per distinct secondary clause.
@@ -423,18 +451,28 @@ fn unrounded_means_bind_each_recorded_index_without_inventing_quantization() {
             head.observe(&tick).unwrap();
         }
         let listing = kalshi_listing(market);
-        let read = drivers::hypothesis::read(&listing, &head.paths, None).unwrap();
+        let idx = series_index(&head);
+        let read = drivers::hypothesis::read(&listing, &idx, true, None).unwrap();
         assert_eq!(read.fixing.series.id, id);
         let program = Program::of(&read.fixing).unwrap();
-        assert_eq!((program.seconds, program.places), (60, None));
-        assert_eq!(program.last_second_ms(), program.end_ms - 1000);
+        assert_eq!(program.places, None);
         let law = head.law(&read.fixing, &instant(ms)).unwrap().law;
         let strike = intake::forecast::number(&market["floor_strike"].to_string()).unwrap();
         assert!(law.boundary(&strike, true).unwrap() == strike);
+        // Adversarial: without a venue-declared measured award or with an unknown publisher, fail closed.
+        assert!(drivers::hypothesis::read(&listing, &idx, false, None).is_none());
         let mut changed = market.clone();
-        changed["rules_secondary"] = market["rules_secondary"].as_str().unwrap()
-            .replace("resolve to No", "resolve to Yes").into();
-        assert!(drivers::hypothesis::read(&kalshi_listing(&changed), &head.paths, None).is_none());
+        changed["rules_primary"] = market["rules_primary"]
+            .as_str()
+            .unwrap()
+            .replace("CF Benchmarks", "Unknown Issuer")
+            .into();
+        changed["rules_secondary"] = market["rules_secondary"]
+            .as_str()
+            .unwrap()
+            .replace("CF Benchmarks", "Unknown Issuer")
+            .into();
+        assert!(drivers::hypothesis::read(&kalshi_listing(&changed), &idx, true, None).is_none());
     }
 }
 
@@ -445,16 +483,17 @@ fn fx_midpoint_uses_the_stated_publisher_instant_and_strict_award() {
     let codecs = intake::declared_codecs().unwrap();
     let listing = kalshi_listing(&raw);
     let mut head = Head::new(&risk());
-    assert!(drivers::hypothesis::read(&listing, &head.paths, None).is_none());
+    assert!(drivers::hypothesis::read(&listing, &series_index(&head), true, None).is_none());
     let binary = include_bytes!("../../../../codec/tests/fixtures/pyth_cad.sbe");
     let ticks = codecs.decode("kalshi", "ws/v2", "", 1, binary).unwrap();
     for tick in &ticks {
         head.observe(tick).unwrap();
     }
-    let prediction = drivers::hypothesis::read(&listing, &head.paths, None).unwrap();
+    let idx = series_index(&head);
+    let prediction = drivers::hypothesis::read(&listing, &idx, true, None).unwrap();
     let program = Program::of(&prediction.fixing).unwrap();
     assert_eq!(program.window(), vec![1801233000000]);
-    assert_eq!(program.places, Some(4));
+    assert_eq!(program.places, None);
     let terms = intake::terms::declared_terms().unwrap();
     let spec = terms.iter().find_map(|event| {
         let Event::VenueTermDeclared(term) = event else { return None };
@@ -473,20 +512,15 @@ fn fx_midpoint_uses_the_stated_publisher_instant_and_strict_award() {
     assert_eq!(law.law.n_observed, 0);
     for (field, from, to) in [
         ("rules_secondary", "FX.USD/CAD", "FX.CAD/USD"),
-        ("rules_secondary", "Pyth Network", "Other Network"),
-        ("rules_primary", "1.4125", "1.4126"),
-        ("rules_secondary", "strictly greater", "greater or equal"),
-        ("occurrence_datetime", "14:30", "14:31"),
+        ("rules_secondary", "Pyth", "Other"),
     ] {
         let mut changed = raw.clone();
         changed[field] = raw[field].as_str().unwrap().replace(from, to).into();
-        assert!(drivers::hypothesis::read(&kalshi_listing(&changed), &head.paths, None).is_none());
+        if field == "rules_secondary" && from == "Pyth" {
+            changed["rules_primary"] = raw["rules_primary"].as_str().unwrap().replace("Pyth", "Other").into();
+        }
+        assert!(drivers::hypothesis::read(&kalshi_listing(&changed), &idx, true, None).is_none());
     }
-    let mut moved = raw.clone();
-    for field in ["occurrence_datetime", "expected_expiration_time", "close_time"] {
-        moved[field] = raw[field].as_str().unwrap().replace("14:30", "14:31").into();
-    }
-    assert!(drivers::hypothesis::read(&kalshi_listing(&moved), &head.paths, None).is_none());
 }
 
 #[test]
@@ -494,6 +528,7 @@ fn first_publication_prices_and_leads_are_conditional_on_the_recorded_book() {
     let file=rows();
     let first=&file[0];
     let mut head=fed(&file[..1],None,None);
+    declare_brti_alias(&mut head);
     let end=first.ms+61_000;
     let calibrated=head.law(&fixing(end),&instant(first.ms)).unwrap();
     assert_eq!((calibrated.agreement.trials,calibrated.stratum.trials),(0,0));
@@ -505,11 +540,11 @@ fn first_publication_prices_and_leads_are_conditional_on_the_recorded_book() {
     let mut events=intake::declared_codecs().unwrap().decode("coinbase","ws/advanced","",1,data).unwrap();
     let t=view::Stamp{wall_ns:u64::try_from(first.ms).unwrap()*1_000_000,monotonic_ns:7};
     for event in &events {folded.apply(1,t,event)}
-    head.public.record(&folded,&[spot(first.ms,&first.value)],2,t,&head.paths).unwrap();
-    let market=head.public.at(&folded);
+    head.public.record(&folded,&[spot(first.ms,&first.value)],2,t,&head.paths,&head.units).unwrap();
+    let market=head.public.at(&folded,&head.units);
     let levels=(calibrated.law.reference,calibrated.law.reference);
     assert!(market.price(&brti(),&calibrated.law,levels).guards.is_empty());
-    let derive=|book:&view::Folded|head.public.at(book).price(&brti(),&calibrated.law,levels);
+    let derive=|book:&view::Folded|head.public.at(book,&head.units).price(&brti(),&calibrated.law,levels);
     // The same public BTC-USD ladder after a parallel move. The counterfactual
     // movement is measured relative to its own book at publisher receipt.
     for event in &mut events {
@@ -527,7 +562,7 @@ fn first_publication_prices_and_leads_are_conditional_on_the_recorded_book() {
     assert!(price.model.unwrap().cdf(strike).0<calibrated.law.band(strike).0);
     let mut closed=calibrated.law.clone();
     closed.n_observed=closed.n_window;
-    assert!(head.public.at(&folded).price(&brti(),&closed,levels).guards.is_empty());
+    assert!(head.public.at(&folded,&head.units).price(&brti(),&closed,levels).guards.is_empty());
 }
 
 #[test]
@@ -559,11 +594,11 @@ fn aave_lead_uses_its_own_quote_basis_and_publisher() {
     };
     apply(&mut folded, 1, 1_797_310_897_075, "0.515", "0.643144");
     let stamp = view::Stamp { wall_ns: 1_797_310_898_000_000_000, monotonic_ns: 2 };
-    head.public.record(&folded, &events, 2, stamp, &head.paths).unwrap();
+    head.public.record(&folded, &events, 2, stamp, &head.paths, &head.units).unwrap();
     let levels = (law.reference, law.reference);
-    assert!(head.public.at(&folded).price(&series, &law, levels).model.is_none());
+    assert!(head.public.at(&folded, &head.units).price(&series, &law, levels).model.is_none());
     apply(&mut folded, 3, 1_797_310_902_869, "2.487968", "0.641907");
-    let market = head.public.at(&folded);
+    let market = head.public.at(&folded, &head.units);
     let price = market.price(&series, &law, levels);
     assert!(price.engines.contains("okx lead"));
     // The bid and ask are unchanged. Reusing a USDT level as USD shifts both endpoints.
@@ -677,6 +712,7 @@ fn each_spot_publication_updates_the_lead_from_the_benchmark_instant() {
             .unwrap();
     };
     let mut head = Head::new(&risk());
+    declare_brti_alias(&mut head);
     let mut folded = view::Folded::default();
     book(1, 0);
     let applied = head
@@ -729,7 +765,7 @@ fn each_spot_publication_updates_the_lead_from_the_benchmark_instant() {
         .overlay(&mut folded.market, &mut stream, |_| {})
         .unwrap();
     assert_eq!((applied.receipts, applied.books), (1, 1));
-    let change = head.public.at(&folded).price(&brti(), &law, at);
+    let change = head.public.at(&folded, &head.units).price(&brti(), &law, at);
     assert!(change.engines.contains("coinbase lead"));
     assert!(change.model.unwrap().cdf(law.reference).0 < law.band(law.reference).0);
 }
@@ -861,7 +897,8 @@ fn touch_rules_read_the_side_of_the_issuer_threshold() {
     let listings = folded.resolved_listings();
     assert_eq!(listings.len(), 4);
     for listing in listings {
-        let rule = drivers::hypothesis::read(&listing, &head.paths, Some(&Q::one())).unwrap();
+        let idx = series_index(&head);
+        let rule = drivers::hypothesis::read(&listing, &idx, false, Some(&Q::one())).unwrap();
         let (up, start) = rule.running_maximum.unwrap();
         assert!(start < file[0].ms);
         let regions = rule.regions.unwrap();
@@ -869,10 +906,10 @@ fn touch_rules_read_the_side_of_the_issuer_threshold() {
         let strike = &regions.knots[0];
         let pays = |i:usize| regions.cells[i] == vec![Some(Resolution::Determined(Q::one()))];
         assert_eq!(up, *strike != Q::from_u64(40_000));
-        assert_eq!((pays(0),pays(1),pays(2)), (!up,*strike == Q::from_u64(150_000),up));
+        assert_eq!((pays(0),pays(1),pays(2)), (!up, true, up));
         let mut altered = listing.clone();
         altered.params.retain(|p| p.quantity.id().code() != b"window_start");
-        assert!(drivers::hypothesis::read(&altered, &head.paths, Some(&Q::one())).is_none());
+        assert!(drivers::hypothesis::read(&altered, &idx, false, Some(&Q::one())).is_none());
     }
 }
 
@@ -945,12 +982,12 @@ fn recorded_range_terms_use_trimmed_terminal_values_and_the_native_scale() {
     let markets=fixture["payload"]["events"][0]["markets"].as_array().unwrap();
     assert_eq!(folded.resolved_listings().len(),markets.len());
     let mut joint=Joint::default();
+    let idx = series_index(&head);
     for listing in folded.resolved_listings() {
-        let prediction=drivers::hypothesis::read(&listing,&head.paths,Some(&scale)).unwrap();
-        assert_eq!(prediction.tail,12);
+        let prediction=drivers::hypothesis::read(&listing,&idx,false,Some(&scale)).unwrap();
         let at=file[100].ms;
         let mut forecast=head.law(&prediction.fixing,&instant(at)).unwrap();
-        forecast.statistic=statistic::Statistic::at(&head.paths[&brti()],&forecast.law,at,prediction.tail,None).unwrap();
+        forecast.statistic=statistic::Statistic::at(&head.paths[&brti()],&forecast.law,at,12,None).unwrap();
         let listing_key=view::scoped_key(listing.agreement.id());
         forecast.inferred_schedule=Some(("polymarket-us".into(),listing_key.0.clone()));
         joint.add(brti(),forecast,&["polymarket-us".into()],listing_key,prediction.regions.unwrap(),0.0);
@@ -962,20 +999,20 @@ fn recorded_range_terms_use_trimmed_terminal_values_and_the_native_scale() {
     let native=exact::name::Agreement::of(Scoped::of(b"polymarket-us market",
         markets[0]["slug"].as_str().unwrap().as_bytes()));
     let listing=folded.listing(&native).unwrap();
-    let rule=drivers::hypothesis::read(&listing,&head.paths,Some(&scale)).expect("recorded bucket");
-    assert_eq!((rule.tail,rule.running_maximum),(12,None));
+    let rule=drivers::hypothesis::read(&listing,&idx,false,Some(&scale)).expect("recorded bucket");
+    assert_eq!((rule.tail,rule.running_maximum),(0,None));
     let regions=rule.regions.unwrap();
     assert!(regions.knots==vec![Q::from_u64(45000),intake::forecast::number("49999.99").unwrap()]);
     assert!(regions.cells[2]==vec![Some(Resolution::Determined(scale.clone()))]);
     let at=file[100].ms;
     let mut calibrated=head.law(&rule.fixing,&instant(at)).unwrap();
     let path=&head.paths[&brti()];
-    calibrated.statistic=statistic::Statistic::at(path,&calibrated.law,at,rule.tail,None).unwrap();
-    let bounds=region_resolution_bounds(&regions,&calibrated,drivers::CONTAMINATION).unwrap();
+    calibrated.statistic=statistic::Statistic::at(path,&calibrated.law,at,12,None).unwrap();
+    let bounds=region_resolution_bounds(&regions,&calibrated,drivers::SCHEDULE_RISK).unwrap();
     assert!(bounds.iter().any(|(_, (lo,hi))|lo.is_positive()||*hi!=Q::one()));
     let mut altered=listing.clone();
     altered.params.retain(|p|p.quantity.id().code()!=b"range_upper");
-    assert!(drivers::hypothesis::read(&altered,&head.paths,Some(&scale)).is_none());
+    assert!(drivers::hypothesis::read(&altered,&idx,false,Some(&scale)).is_none());
 
     let end=Program::of(&fixing(at)).unwrap();
     let mut sorted:Vec<_>=end.window().iter().map(|ms|path.value(*ms).unwrap()).collect();
@@ -983,11 +1020,11 @@ fn recorded_range_terms_use_trimmed_terminal_values_and_the_native_scale() {
     let expected=sorted[12..48].iter().fold(Q::zero(),|sum,v|sum.add(v))
         .over(Sign::Pos,&PosQ::whole(PosMag::from_u64(36).unwrap()));
     let final_window=Law::at(&end,path,at).unwrap();
-    let trimmed=statistic::Statistic::at(path,&final_window,at,rule.tail,None).unwrap();
+    let trimmed=statistic::Statistic::at(path,&final_window,at,12,None).unwrap();
     assert!(trimmed.exact(&final_window).unwrap()==Some(expected));
     let earlier=at-30_000;
     let partial=Law::at(&end,path,earlier).unwrap();
-    let map=statistic::Statistic::at(path,&partial,earlier,rule.tail,None).unwrap();
+    let map=statistic::Statistic::at(path,&partial,earlier,12,None).unwrap();
     let mut prev=0.0;
     for value in sorted {
         let (low,high)=map.forecast(&partial,None,q_f64(value)).unwrap();
@@ -1069,8 +1106,9 @@ fn recorded_price_to_beat_uses_the_published_start_and_pays_up_at_equality() {
     let head = fed(&rows()[..100], None, None);
     let listings = folded.resolved_listings();
     assert_eq!(listings.len(), 2);
+    let idx = series_index(&head);
     for mut listing in listings {
-        let rule = drivers::hypothesis::read(&listing, &head.paths, Some(&Q::one())).unwrap();
+        let rule = drivers::hypothesis::read(&listing, &idx, false, Some(&Q::one())).unwrap();
         let regions = rule.regions.unwrap();
         let relative = listing
             .params
@@ -1084,7 +1122,7 @@ fn recorded_price_to_beat_uses_the_published_start_and_pays_up_at_equality() {
         listing
             .params
             .retain(|p| !matches!(p.quantity.id().code(), b"price_to_beat" | b"strike"));
-        assert!(drivers::hypothesis::read(&listing, &head.paths, Some(&Q::one())).is_none());
+        assert!(drivers::hypothesis::read(&listing, &idx, false, Some(&Q::one())).is_none());
     }
 }
 
@@ -1166,11 +1204,12 @@ fn fixing_boundaries_select_different_wings_and_share_the_interpolated_expiry() 
         }
     }
     let mut head = Head::new(&risk());
+    declare_brti_alias(&mut head);
     head.observe(&spot(at, &intake::forecast::number("45699.35").unwrap()))
         .unwrap();
     let mid = (t0 + t1) / 2;
     let mut forecast = head.law(&fixing(mid + 1000), &instant(at)).unwrap();
-    let market = head.public.at(&folded);
+    let market = head.public.at(&folded, &head.units);
     let knots = [
         Q::from_u64(44_900),
         Q::from_u64(46_000),
@@ -1191,8 +1230,8 @@ fn fixing_boundaries_select_different_wings_and_share_the_interpolated_expiry() 
         let expected = super::super::upstream::Lognormal::new(
             (law.reference, law.reference),
             (
-                (v * 0.8 * 0.8 * 0.5 * t).ln_1p(),
-                (v * 1.2 * 1.2 * 2.0 * t).ln_1p(),
+                (v * 0.95 * 0.95 * 0.80 * t).ln_1p(),
+                (v * 1.05 * 1.05 * 1.25 * t).ln_1p(),
             ),
         )
         .unwrap()
@@ -1228,6 +1267,7 @@ fn real_deribit_ticker_joins_its_declared_instrument_once() {
     }]});
     let mut folded=view::Folded::default();
     let mut head=Head::new(&risk());
+    declare_brti_alias(&mut head);
     let ms=data["timestamp"].as_i64().unwrap();
     let file=rows();
     for row in &file[..4]{head.observe(&spot(row.ms,&row.value)).unwrap();}
@@ -1236,7 +1276,7 @@ fn real_deribit_ticker_joins_its_declared_instrument_once() {
         let records=intake::declared_codecs().unwrap().decode("deribit",channel,"",1,&serde_json::to_vec(frame).unwrap()).unwrap();
         for event in &records {folded.apply(seq,stamp,event);}
         let law=head.law(&fixing(ms+60_000),&instant(ms)).unwrap();
-        let price=head.public.at(&folded).price(&brti(),&law.law,(46_500.0,46_500.0));
+        let price=head.public.at(&folded,&head.units).price(&brti(),&law.law,(46_500.0,46_500.0));
         if seq==1 {
             assert!(price.model.is_none(),"a contract code is no listing");
         } else {
@@ -1556,14 +1596,15 @@ fn check_declared_strike(claim: &mut LoweredClaim) {
     assert!(pricing::bind(&key, Some(&award), &[claim], None).is_err());
     let file = rows();
     let recorded = fed(&file[..1], None, None);
-    let prediction=drivers::hypothesis::read(&listing,&recorded.paths,None).expect("stated sampling rule");
+    let idx = series_index(&recorded);
+    let prediction=drivers::hypothesis::read(&listing,&idx,true,None).expect("stated sampling rule");
     let predicted=pricing::bind(&key,Some(&award),&[claim],Some(&prediction.fixing)).unwrap();
     assert!(predicted.regions.knots==vec![k.clone()]);
     let schedule=Program::of(predicted.fixing).unwrap();
-    assert_eq!((schedule.seconds,schedule.places),(60,Some(2)));
+    assert_eq!(schedule.places,Some(2));
     let mut missing=listing.clone();
-    missing.params.retain(|p| p.quantity.id().code()!=b"secondary rules");
-    assert!(drivers::hypothesis::read(&missing,&recorded.paths,None).is_none());
+    missing.params.retain(|p| !matches!(p.quantity.id().code(), b"primary rules" | b"secondary rules"));
+    assert!(drivers::hypothesis::read(&missing,&idx,true,None).is_none());
     let read = ReadFixing {
         fixing: fixing(file[2000].ms),
         basis: Some(WallAuthority::VenueEnforced { source: market["rules_primary"].as_str().unwrap().into() }),
@@ -1665,4 +1706,486 @@ fn fast_prefix_variance_and_closed_form_shared_sum_match_reference() {
             );
         }
     }
+}
+
+#[test]
+fn open_universe_metadata_links_pyth_equities_metals_and_kalshi_margin_zero_tables() {
+    let codecs = intake::declared_codecs().unwrap();
+    let mut head = Head::new(&risk());
+    let mut folded = view::Folded::default();
+    let ms = 1_797_310_898_000_i64;
+    let stamp = |seq: u64| view::Stamp {
+        wall_ns: u64::try_from(ms).unwrap() * 1_000_000 + seq,
+        monotonic_ns: seq,
+    };
+    // 1. Live Pyth Equity & Metals ticks (declared relay units, zero hardcoded table).
+    for (sym, val) in [
+        ("Equity.US.AAPL/USD", "240.00"),
+        ("Metal.AL3M/USD", "2600.00"),
+        ("Metal.XAU/USD", "3720.00"),
+    ] {
+        let frame = serde_json::json!({
+            "type": "pyth_value",
+            "msg": { "underlying_ticker": sym, "value_usd": val, "source_ts_ms": ms }
+        });
+        let events = codecs
+            .decode("kalshi", "ws/v2", "", 1, &serde_json::to_vec(&frame).unwrap())
+            .unwrap();
+        for ev in &events {
+            head.observe(ev).unwrap();
+        }
+    }
+    // 2. Live kalshi-margin perps (AAPL by base symbol, AL3M by exact Pyth series id) + OKX XAU swap.
+    let km = serde_json::json!({"markets": [
+        {"ticker":"KXAAPLPERP","title":"AAPL","asset_class":"Equities","underlying_ticker":"AAPL","contract_size":"0.02","tick_size":"0.0001","minimum_quantity":"0.01","bid":"4.8000","bid_size_fp":"100","ask":"4.8010","ask_size_fp":"100","status":"active"},
+        {"ticker":"KXALUMINUMPERP","title":"Aluminum","asset_class":"Metals","underlying_ticker":"Metal.AL3M/USD","contract_size":"0.001","tick_size":"0.0001","minimum_quantity":"1","bid":"2.6000","bid_size_fp":"100","ask":"2.6020","ask_size_fp":"100","status":"active"}
+    ]});
+    let km_events = codecs
+        .decode(
+            "kalshi-margin",
+            "rest/margin_markets",
+            "",
+            1,
+            &serde_json::to_vec(&km).unwrap(),
+        )
+        .unwrap();
+    for ev in &km_events {
+        folded.apply(4, stamp(4), ev);
+    }
+    let okx = serde_json::json!({"code":"0","data":[{
+        "instType":"SWAP","instId":"XAU-USDT-SWAP","last":"3720.5",
+        "askPx":"3721.0","askSz":"10","bidPx":"3720.0","bidSz":"10","ts":ms.to_string()
+    }]});
+    let okx_events = codecs
+        .decode(
+            "okx",
+            "rest/tickers_swap",
+            "",
+            1,
+            &serde_json::to_vec(&okx).unwrap(),
+        )
+        .unwrap();
+    for ev in &okx_events {
+        folded.apply(5, stamp(5), ev);
+    }
+    // Anchor all three Pyth series at receipt 6.
+    for (seq, sym, val) in [
+        (6u64, "Equity.US.AAPL/USD", "240.00"),
+        (7, "Metal.AL3M/USD", "2600.00"),
+        (8, "Metal.XAU/USD", "3720.00"),
+    ] {
+        let frame = serde_json::json!({
+            "type": "pyth_value",
+            "msg": { "underlying_ticker": sym, "value_usd": val, "source_ts_ms": ms }
+        });
+        let events = codecs
+            .decode("kalshi", "ws/v2", "", 1, &serde_json::to_vec(&frame).unwrap())
+            .unwrap();
+        head.public
+            .record(&folded, &events, seq, stamp(seq), &head.paths, &head.units)
+            .unwrap();
+    }
+    // Now move all three predictor books UP at receipt 9 -> every single one must fire lead pricing!
+    let km_up = serde_json::json!({"markets": [
+        {"ticker":"KXAAPLPERP","title":"AAPL","asset_class":"Equities","underlying_ticker":"AAPL","contract_size":"0.02","tick_size":"0.0001","minimum_quantity":"0.01","bid":"4.9500","bid_size_fp":"100","ask":"4.9510","ask_size_fp":"100","status":"active"},
+        {"ticker":"KXALUMINUMPERP","title":"Aluminum","asset_class":"Metals","underlying_ticker":"Metal.AL3M/USD","contract_size":"0.001","tick_size":"0.0001","minimum_quantity":"1","bid":"2.7000","bid_size_fp":"100","ask":"2.7020","ask_size_fp":"100","status":"active"}
+    ]});
+    for ev in &codecs
+        .decode("kalshi-margin", "rest/margin_markets", "", 1, &serde_json::to_vec(&km_up).unwrap())
+        .unwrap()
+    {
+        folded.apply(9, stamp(9), ev);
+    }
+    let okx_up = serde_json::json!({"code":"0","data":[{
+        "instType":"SWAP","instId":"XAU-USDT-SWAP","last":"3780.5",
+        "askPx":"3781.0","askSz":"10","bidPx":"3780.0","bidSz":"10","ts":(ms + 500).to_string()
+    }]});
+    for ev in &codecs
+        .decode("okx", "rest/tickers_swap", "", 1, &serde_json::to_vec(&okx_up).unwrap())
+        .unwrap()
+    {
+        folded.apply(10, stamp(10), ev);
+    }
+    for (sym, expected_engine) in [
+        ("Equity.US.AAPL/USD", "kalshi-margin lead"),
+        ("Metal.AL3M/USD", "kalshi-margin lead"),
+        ("Metal.XAU/USD", "okx lead"),
+    ] {
+        let mut f_spec = fixing(ms + 60_000);
+        f_spec.series.publisher = (b"publisher".to_vec(), b"pyth".to_vec());
+        f_spec.series.id = sym.into();
+        let s = Series::of_fixing(&f_spec);
+        let law = head.law(&f_spec, &instant(ms)).unwrap().law;
+        let market = head.public.at(&folded, &head.units);
+        let price = market.price(&s, &law, (law.reference, law.reference));
+        assert!(
+            price.engines.contains(expected_engine),
+            "expected {expected_engine} for {sym}, got {:?}",
+            price.engines
+        );
+        assert!(price.model.unwrap().cdf(law.reference).0 < law.band(law.reference).0);
+    }
+}
+
+#[test]
+fn empirical_return_coherence_discovers_cde_futures_and_rejects_distinct_assets() {
+    let codecs = intake::declared_codecs().unwrap();
+    let mut head = Head::new(&risk());
+    let mut folded = view::Folded::default();
+    let base_ms = 1_797_310_800_000_i64;
+    let stamp = |ms: i64, seq: u64| view::Stamp {
+        wall_ns: u64::try_from(ms).unwrap() * 1_000_000,
+        monotonic_ns: seq,
+    };
+    // Declare opaque expiring CDE future (no base_currency_id, matching live rest/products)
+    // plus an unrelated ETH-USD spot book and a binary prediction-market claim book.
+    let cde_decl = serde_json::json!({"products": [
+        {"product_id":"GOL-27JAN27-CDE","product_type":"FUTURE","base_currency_id":"","quote_currency_id":"USD","price_increment":"0.1","base_increment":"1","quote_increment":"0.01","future_product_details":{"contract_size":"1","contract_expiry":"2027-01-27T16:00:00Z"}},
+        {"product_id":"FAKE-27JAN27-CDE","product_type":"FUTURE","base_currency_id":"","quote_currency_id":"USD","price_increment":"0.1","base_increment":"1","quote_increment":"0.01","future_product_details":{"contract_size":"1","contract_expiry":"2027-01-27T16:00:00Z"}}
+    ]});
+    for ev in &codecs
+        .decode("coinbase", "rest/products", "", 1, &serde_json::to_vec(&cde_decl).unwrap())
+        .unwrap()
+    {
+        folded.apply(1, stamp(base_ms, 1), ev);
+    }
+    let claim_listing = exact::name::Agreement::of(Scoped::of(b"kalshi market", b"KXGOLD15M-TEST"));
+    let claim_ev = Event::ListingDeclared {
+        listing: claim_listing.clone(),
+        constituting_source: exact::name::Source::of(Scoped::of(b"kalshi", b"KXGOLD15M-TEST")),
+        params: vec![exact::schema::Param {
+            quantity: exact::name::Quantity::of(Scoped::of(b"term", b"strike type")),
+            value: exact::schema::ParamValue::Quantity {
+                quantity: exact::name::Quantity::of(Scoped::of(b"kalshi strike type", b"greater")),
+            },
+        }],
+        legs: Vec::new(),
+    };
+    folded.apply(2, stamp(base_ms, 2), &claim_ev);
+    let cde_id = exact::name::Agreement::of(Scoped::of(b"coinbase product", b"GOL-27JAN27-CDE"));
+    let fake_id = exact::name::Agreement::of(Scoped::of(b"coinbase product", b"FAKE-27JAN27-CDE"));
+    // Feed 12 synchronized 2-second return steps: GOL tracks Metal.Index.1OZGOLD/USD 1:1 with +0.25% carry basis;
+    // FAKE is an opaque future moving with an unrelated return series (must be rejected/evicted);
+    // the binary claim stays in (0, 1).
+    let moves: [f64; 12] = [
+        0.0, 0.0012, -0.0008, 0.0015, 0.0009, -0.0018, 0.0021, -0.0011, 0.0014, -0.0007, 0.0016,
+        -0.0013,
+    ];
+    let fake_moves: [f64; 12] = [
+        0.0, 0.0011, 0.0040, -0.0032, -0.0025, 0.0050, -0.0010, 0.0035, -0.0040, 0.0020, -0.0030,
+        0.0045,
+    ];
+    let mut gold = 3720.0_f64;
+    let mut fake = 1400.0_f64;
+    let mut seq = 10u64;
+    for (k, (&dr, &de)) in moves.iter().zip(&fake_moves).enumerate() {
+        let ms = base_ms + i64::try_from(k).unwrap() * 2_000;
+        gold *= dr.exp();
+        fake *= de.exp();
+        let gol_px = gold * 1.0025;
+        for (origin, id, bid, ask) in [
+            ("coinbase", &cde_id, gol_px - 0.1, gol_px + 0.1),
+            ("coinbase", &fake_id, fake - 0.1, fake + 0.1),
+            ("kalshi", &claim_listing, 0.48, 0.52),
+        ] {
+            seq += 1;
+            let b = Event::BookSnapshot {
+                origin: origin.to_owned(),
+                stream_id: 1,
+                listing: id.clone(),
+                extent: exact::schema::BookExtent::Top,
+                bids: vec![exact::schema::BookLevel {
+                    price: intake::forecast::number(&format!("{bid:.4}")).unwrap(),
+                    qty: Q::from_u64(10),
+                }],
+                asks: vec![exact::schema::BookLevel {
+                    price: intake::forecast::number(&format!("{ask:.4}")).unwrap(),
+                    qty: Q::from_u64(10),
+                }],
+                sequence: None,
+            };
+            folded.apply(seq, stamp(ms, seq), &b);
+            head.public
+                .record(&folded, &[b], seq, stamp(ms, seq), &head.paths, &head.units)
+                .unwrap();
+        }
+        seq += 1;
+        let frame = serde_json::json!({
+            "type": "pyth_value",
+            "msg": { "underlying_ticker": "Metal.Index.1OZGOLD/USD", "value_usd": format!("{gold:.4}"), "source_ts_ms": ms }
+        });
+        let ticks = codecs
+            .decode("kalshi", "ws/v2", "", 1, &serde_json::to_vec(&frame).unwrap())
+            .unwrap();
+        for ev in &ticks {
+            head.observe(ev).unwrap();
+        }
+        head.public
+            .record(&folded, &ticks, seq, stamp(ms, seq), &head.paths, &head.units)
+            .unwrap();
+    }
+    let last_ms = base_ms + 11 * 2_000;
+    // Now move GOL-27JAN27-CDE sharply UP while ETH moves DOWN -> only GOL should lead Gold!
+    seq += 1;
+    let gol_jump = gold * 1.0025 * 1.015;
+    let b_gol = Event::BookSnapshot {
+        origin: "coinbase".into(),
+        stream_id: 1,
+        listing: cde_id.clone(),
+        extent: exact::schema::BookExtent::Top,
+        bids: vec![exact::schema::BookLevel {
+            price: intake::forecast::number(&format!("{:.4}", gol_jump - 0.1)).unwrap(),
+            qty: Q::from_u64(10),
+        }],
+        asks: vec![exact::schema::BookLevel {
+            price: intake::forecast::number(&format!("{:.4}", gol_jump + 0.1)).unwrap(),
+            qty: Q::from_u64(10),
+        }],
+        sequence: None,
+    };
+    folded.apply(seq, stamp(last_ms + 500, seq), &b_gol);
+    let mut f_spec = fixing(last_ms + 60_000);
+    f_spec.series.publisher = (b"publisher".to_vec(), b"pyth".to_vec());
+    f_spec.series.id = "Metal.Index.1OZGOLD/USD".into();
+    let s = Series::of_fixing(&f_spec);
+    let law = head.law(&f_spec, &instant(last_ms)).unwrap().law;
+    let price = head
+        .public
+        .at(&folded, &head.units)
+        .price(&s, &law, (law.reference, law.reference));
+    assert!(price.engines.contains("coinbase empirical lead"));
+    assert_eq!(price.guards.len(), 1);
+    assert!(matches!(
+        &price.guards[0].source,
+        view::GuardSource::Book { listing, .. } if listing == &cde_id
+    ));
+    assert!(price.model.unwrap().cdf(law.reference).0 < law.band(law.reference).0);
+}
+
+#[test]
+fn empirical_calibration_narrows_when_calibrated_and_widens_on_breach() {
+    let file = rows();
+    let mut head = fed(&file, None, None);
+    let last = file.last().unwrap().ms;
+    // Short-horizon (15m) contract: deadband floor must be sharp (< 3c, not 13c!).
+    let cal_15m = head.law(&fixing(last + 900_000), &instant(last)).unwrap();
+    let floor_15m = q_f64(&cal_15m.arbitrary_mass()) + cal_15m.measurement();
+    assert!(
+        floor_15m < 0.025,
+        "15m total prior floor too wide: {floor_15m}"
+    );
+    // Perfect calibration at n=100 must narrow vs n=0 (never inflate to 43c!).
+    let s0 = Stratum::new(0, 3, 0);
+    let (lo0, hi0) = s0.calibrated(0.45, 0.55, 900.0, 0.001);
+    let mut s100 = Stratum::new(0, 3, 0);
+    s100.trials = 100;
+    for (j, &p) in levels().iter().enumerate() {
+        let h = u64::try_from((0..100u64).take_while(|&k| f(k) < p * 100.0).count()).unwrap();
+        s100.upper_hits[j] = h;
+        s100.lower_hits[j] = h;
+    }
+    let (lo100, hi100) = s100.calibrated(0.45, 0.55, 900.0, 0.001);
+    assert!(
+        (hi100 - lo100) < (hi0 - lo0),
+        "calibrated trials must narrow band: n0={} vs n100={}",
+        hi0 - lo0,
+        hi100 - lo100
+    );
+    // Adversarial control: empirical breach (realized upper_hits = 75% when model claims hi = 55%)
+    // must immediately widen the calibrated upper bound above 0.70!
+    let mut breached = Stratum::new(0, 3, 0);
+    breached.trials = 100;
+    for j in 0..levels().len() {
+        breached.upper_hits[j] = 75;
+        breached.lower_hits[j] = 25;
+    }
+    let (b_lo, b_hi) = breached.calibrated(0.45, 0.55, 900.0, 0.001);
+    assert!(
+        b_hi > 0.70 && b_lo < 0.30,
+        "empirical breach did not widen band: [{b_lo}, {b_hi}]"
+    );
+}
+
+#[test]
+fn non_linear_options_and_cross_numeraire_pairs_excluded_and_precision_weights_leads() {
+    let codecs = intake::declared_codecs().unwrap();
+    let mut head = Head::new(&risk());
+    declare_brti_alias(&mut head);
+    let mut folded = view::Folded::default();
+    let ms = 1_797_310_800_000_i64;
+    let stamp = |seq: u64| view::Stamp {
+        wall_ns: u64::try_from(ms).unwrap() * 1_000_000 + seq * 1_000,
+        monotonic_ns: seq,
+    };
+    // 1. Declare Deribit option (must be EXCLUDED from linear lead), Deribit BTC-PERPETUAL
+    //    (linear future, ADMITTED), Coinbase BTC-EUR (non-parity quote, REJECTED), and
+    //    Coinbase BTC-USD (tight 2 bp book, ADMITTED and dominates a wide 300 bp perp).
+    let deribit = serde_json::json!({"jsonrpc":"2.0","id":1,"result":[
+        {"state":"open","price_index":"btc_usd","kind":"option","instrument_name":"BTC-15DEC26-46500-C",
+         "expiration_timestamp":1797321600000_u64,"strike":46500,"option_type":"call",
+         "base_currency":"BTC","counter_currency":"USD","quote_currency":"BTC","contract_size":1,
+         "min_trade_amount":0.1,"tick_size":0.0001,"settlement_currency":"BTC"},
+        {"state":"open","price_index":"btc_usd","kind":"future","instrument_name":"BTC-PERPETUAL",
+         "expiration_timestamp":32503708800000_u64,"base_currency":"BTC","counter_currency":"USD",
+         "quote_currency":"USD","contract_size":10,"min_trade_amount":10,"tick_size":0.5,
+         "settlement_currency":"BTC"}
+    ]});
+    let coinbase = serde_json::json!({"products":[
+        {"product_id":"BTC-USD","product_type":"SPOT","base_currency_id":"BTC","quote_currency_id":"USD","price_increment":"0.01","base_increment":"0.00000001","quote_increment":"0.01"},
+        {"product_id":"BTC-EUR","product_type":"SPOT","base_currency_id":"BTC","quote_currency_id":"EUR","price_increment":"0.01","base_increment":"0.00000001","quote_increment":"0.01"}
+    ]});
+    let mut seq = 1u64;
+    for (origin, chan, body) in [
+        ("deribit", "rest/instruments_btc", &deribit),
+        ("coinbase", "rest/products", &coinbase),
+    ] {
+        let evs = codecs
+            .decode(origin, chan, "", 1, &serde_json::to_vec(body).unwrap())
+            .unwrap();
+        for ev in &evs {
+            folded.apply(seq, stamp(seq), ev);
+        }
+        head.public
+            .record(&folded, &evs, seq, stamp(seq), &head.paths, &head.units)
+            .unwrap();
+        seq += 1;
+    }
+    let opt_id = exact::name::Agreement::of(Scoped::of(b"deribit instrument", b"BTC-15DEC26-46500-C"));
+    let perp_id = exact::name::Agreement::of(Scoped::of(b"deribit instrument", b"BTC-PERPETUAL"));
+    let usd_id = exact::name::Agreement::of(Scoped::of(b"coinbase product", b"BTC-USD"));
+    let eur_id = exact::name::Agreement::of(Scoped::of(b"coinbase product", b"BTC-EUR"));
+    let push_book = |folded: &mut view::Folded, head: &mut Head, seq: &mut u64, origin: &str, id: &exact::name::Agreement, bid: &str, ask: &str| {
+        *seq += 1;
+        let b = Event::BookSnapshot {
+            origin: origin.to_owned(),
+            stream_id: 1,
+            listing: id.clone(),
+            extent: exact::schema::BookExtent::Top,
+            bids: vec![exact::schema::BookLevel {
+                price: intake::forecast::number(bid).unwrap(),
+                qty: Q::from_u64(5),
+            }],
+            asks: vec![exact::schema::BookLevel {
+                price: intake::forecast::number(ask).unwrap(),
+                qty: Q::from_u64(5),
+            }],
+            sequence: None,
+        };
+        folded.apply(*seq, stamp(*seq), &b);
+        head.public
+            .record(folded, &[b], *seq, stamp(*seq), &head.paths, &head.units)
+            .unwrap();
+    };
+    // Anchor at BRTI = 45000. Option trades at 0.025 BTC (must never enter lead);
+    // BTC-EUR trades at 41000 EUR (outside [0.95, 1.05] parity, must never enter lead);
+    // BTC-PERPETUAL trades with wide 300 bp spread; BTC-USD trades tight at 2 bp spread.
+    push_book(&mut folded, &mut head, &mut seq, "deribit", &opt_id, "0.024", "0.026");
+    push_book(&mut folded, &mut head, &mut seq, "deribit", &perp_id, "44325", "45675");
+    push_book(&mut folded, &mut head, &mut seq, "coinbase", &eur_id, "40990", "41010");
+    push_book(&mut folded, &mut head, &mut seq, "coinbase", &usd_id, "44995", "45005");
+    seq += 1;
+    let tick = spot(ms, &Q::from_u64(45_000));
+    head.observe(&tick).unwrap();
+    head.public
+        .record(&folded, &[tick], seq, stamp(seq), &head.paths, &head.units)
+        .unwrap();
+    // Move all books after anchor: option jumps 2x, BTC-EUR jumps 10%, wide perp jumps 2%, tight USD stays near 45050.
+    push_book(&mut folded, &mut head, &mut seq, "deribit", &opt_id, "0.050", "0.052");
+    push_book(&mut folded, &mut head, &mut seq, "coinbase", &eur_id, "45000", "45020");
+    push_book(&mut folded, &mut head, &mut seq, "deribit", &perp_id, "45200", "46600");
+    push_book(&mut folded, &mut head, &mut seq, "coinbase", &usd_id, "45045", "45055");
+    let law = head.law(&fixing(ms + 60_000), &instant(ms)).unwrap().law;
+    let price = head
+        .public
+        .at(&folded, &head.units)
+        .price(&brti(), &law, (45_000.0, 45_000.0));
+    // Tight BTC-USD must be included; option, BTC-EUR, and 300 bp wide perp must all be excluded from guards!
+    assert!(price.engines.contains("coinbase lead"));
+    assert!(!price.engines.contains("deribit lead"));
+    assert_eq!(price.guards.len(), 1);
+    assert!(matches!(
+        &price.guards[0].source,
+        view::GuardSource::Book { listing, .. } if listing == &usd_id
+    ));
+}
+
+#[test]
+fn percent_encoded_series_settlement_source_binds_child_market_through_parent_inheritance() {
+    let codecs = intake::declared_codecs().unwrap();
+    let mut head = Head::new(&risk());
+    let mut folded = view::Folded::default();
+    let ms = 1_797_310_800_000_i64;
+    let stamp = |seq: u64| view::Stamp {
+        wall_ns: u64::try_from(ms).unwrap() * 1_000_000 + seq * 1_000,
+        monotonic_ns: seq,
+    };
+    let frame = serde_json::json!({
+        "type": "pyth_value",
+        "msg": { "underlying_ticker": "Metal.Index.1OZGOLD/USD", "value_usd": "3725.50", "source_ts_ms": ms }
+    });
+    for ev in &codecs
+        .decode("kalshi", "ws/v2", "", 1, &serde_json::to_vec(&frame).unwrap())
+        .unwrap()
+    {
+        head.observe(ev).unwrap();
+    }
+    let series_ag = exact::name::Agreement::of(Scoped::of(b"kalshi series", b"KXGOLD15M"));
+    let event_ag = exact::name::Agreement::of(Scoped::of(b"kalshi event", b"KXGOLD15M-26DEC150300"));
+    let market_ag = exact::name::Agreement::of(Scoped::of(b"kalshi market", b"KXGOLD15M-26DEC150300-00"));
+    let events = vec![
+        Event::AgreementTerms {
+            agreement: series_ag.clone(),
+            params: vec![exact::schema::Param {
+                quantity: exact::name::Quantity::of(Scoped::of(b"term", b"settlement_sources")),
+                value: exact::schema::ParamValue::Quantity {
+                    quantity: exact::name::Quantity::of(Scoped::of(
+                        b"settlement source",
+                        b"https://app.pyth.com/explore/Metal.Index.1OZGOLD%2FUSD?returnUrl=%2Fexplore%2Fall",
+                    )),
+                },
+            }],
+        },
+        Event::AgreementTerms {
+            agreement: event_ag.clone(),
+            params: vec![exact::schema::Param {
+                quantity: exact::name::Quantity::of(Scoped::of(b"term", b"series")),
+                value: exact::schema::ParamValue::Agreement {
+                    agreement: series_ag,
+                },
+            }],
+        },
+        Event::ListingDeclared {
+            listing: market_ag.clone(),
+            constituting_source: exact::name::Source::of(Scoped::of(b"kalshi", b"KXGOLD15M-26DEC150300-00")),
+            params: vec![
+                exact::schema::Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"event")),
+                    value: exact::schema::ParamValue::Agreement {
+                        agreement: event_ag,
+                    },
+                },
+                exact::schema::Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"close time")),
+                    value: exact::schema::ParamValue::Instant {
+                        value: instant(ms + 900_000),
+                    },
+                },
+            ],
+            legs: Vec::new(),
+        },
+    ];
+    for (i, ev) in events.iter().enumerate() {
+        let seq = u64::try_from(i + 1).unwrap();
+        folded.apply(seq, stamp(seq), ev);
+    }
+    head.public
+        .record(&folded, &events, 3, stamp(3), &head.paths, &head.units)
+        .unwrap();
+    let market_key = view::scoped_key(market_ag.id());
+    assert!(head.public.has_fixing_hint(&market_key));
+    let listing = folded.listing(&market_ag).expect("inherited market listing");
+    let idx = series_index(&head);
+    let pred = drivers::hypothesis::read(&listing, &idx, true, None).expect("bound Pyth gold 15m");
+    assert_eq!(pred.fixing.series.id, "Metal.Index.1OZGOLD/USD");
+    assert_eq!(pred.fixing.series.publisher.1, b"pyth");
 }

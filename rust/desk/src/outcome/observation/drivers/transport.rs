@@ -8,9 +8,12 @@ use crate::outcome::{
     observation::{down, q_f64, up},
     Resolution,
 };
-use exact::num::{Cmp, Q};
+use exact::{
+    name::{Agreement, Scoped as ScopedName},
+    num::{Cmp, Q},
+};
 use reading::semantic::egraph::{Allowed, LoweredJointRelation, NormativeOutcome, WallAuthority};
-use view::scoped_key;
+use view::{scoped_key, StreamTickState};
 
 type Target = (String, Key);
 type Guards = BTreeMap<Target, Vec<QuoteGuard>>;
@@ -35,9 +38,9 @@ impl Indication {
         }
         let lo = self.bid / scale;
         let hi = self.ask / scale;
-        // Quote bias, loss of priority and settlement disagreement are model
-        // uncertainty. Neither touch states a frequency or executable fill.
-        let ambiguity = super::CONTAMINATION + error;
+        // Source spread already bounds touch width; add only execution/priority
+        // staleness and the System One relation's measured disagreement error.
+        let ambiguity = super::QUOTE_EXECUTION_BUFFER + error;
         Some(((lo - ambiguity).max(0.0), (hi + ambiguity).min(1.0)))
     }
 }
@@ -59,16 +62,16 @@ fn project(
         let dst = row.get(j).ok_or("short target row")?;
         if let NormativeOutcome::Cash(q) = src {
             if q.is_zero() {
-                zero = true
+                zero = true;
             } else if q.is_positive() && full.is_none_or(|prior| prior == q) {
-                full = Some(q)
+                full = Some(q);
             } else {
                 return Err("market quote requires declared conversion for graded cash");
             }
         }
         if let Some(outcome) = resolution_of(dst) {
             if !targets.contains(&outcome) {
-                targets.push(outcome)
+                targets.push(outcome);
             }
         }
     }
@@ -87,7 +90,7 @@ fn project(
             let possible = dest.as_ref().is_none_or(|q| *q == outcome);
             let other = dest.as_ref().is_none_or(|q| *q != outcome);
             for (index, paid) in [false, true].into_iter().enumerate() {
-                if matches!(&row[i],NormativeOutcome::Cash(q) if q.is_positive()!=paid) {
+                if matches!(&row[i], NormativeOutcome::Cash(q) if q.is_positive() != paid) {
                     continue;
                 }
                 if matches!(&row[i], NormativeOutcome::Void) {
@@ -101,15 +104,28 @@ fn project(
             [true, true] => 0.0,
             [false, true] => 1.0 - hi,
             [true, false] => lo,
-            [false, false] => 1.0 - super::CONTAMINATION - error,
+            [false, false] => 1.0 - super::QUOTE_EXECUTION_BUFFER - error,
         };
         let lower = down(floor(excluded).max(0.0));
         let upper = up((1.0 - floor(allowed)).min(1.0));
         if lower.is_positive() || upper != Q::one() {
-            projected.push((outcome, lower, upper))
+            projected.push((outcome, lower, upper));
         }
     }
     Ok(projected)
+}
+
+/// Classify a `:`-delimited quote stream field into bid (`false`) or ask (`true`).
+fn quote_side(qcode: &str, label: &str) -> Option<bool> {
+    let (lhs, tag) = qcode.rsplit_once(':')?;
+    if lhs != label {
+        return None;
+    }
+    match tag {
+        "bestBid" | "bid" => Some(false),
+        "bestAsk" | "ask" => Some(true),
+        _ => None,
+    }
 }
 
 impl Market<'_> {
@@ -133,68 +149,86 @@ impl Market<'_> {
                 engine: cell.origin.clone(),
             });
         }
-        let ticks = self.view.market.stream_ticks();
-        // Native Gamma quotes refer to the listed market, not to its title,
-        // event, or a token which happens to have a similar name.
+        // Discover indicative bid/ask quote streams generically from View listings and
+        // stream_ticks without any static venue or field-name lookup table.
+        let mut needed_by_code = BTreeMap::<&[u8], Vec<(&Key, Vec<u8>)>>::new();
         for key in needed {
-            let Ok(code) = std::str::from_utf8(&key.1) else {
+            let id = Agreement::of(ScopedName::of(&key.0, &key.1));
+            let Some(listing) = self.view.listing(&id) else {
                 continue;
             };
-            for row in include_str!("quotes.tsv")
-                .lines()
-                .filter(|r| r.as_bytes().first() != Some(&b'#'))
-            {
-                let fields: Vec<_> = row.split('\t').collect();
-                let [registry, issuer, origin, measure, bid_key, ask_key] = fields.as_slice()
-                else {
-                    panic!("invalid quote declaration")
-                };
-                if key.0 != registry.as_bytes() {
+            needed_by_code
+                .entry(key.1.as_slice())
+                .or_default()
+                .push((key, listing.constituting_source.id().registry().to_vec()));
+        }
+        if needed_by_code.is_empty() {
+            return quotes;
+        }
+        type StreamPairKey<'a> = (&'a Key, Key, Vec<u8>, u64);
+        let mut pairs =
+            BTreeMap::<StreamPairKey<'_>, (Option<&StreamTickState>, Option<&StreamTickState>)>::new();
+        for tick in self.view.market.stream_ticks().values() {
+            let Some(targets) = needed_by_code.get(tick.stream_label.as_bytes()) else {
+                continue;
+            };
+            let Ok(qcode) = std::str::from_utf8(tick.quantity.id().code()) else {
+                continue;
+            };
+            let Some(is_ask) = quote_side(qcode, &tick.stream_label) else {
+                continue;
+            };
+            let party_key = scoped_key(tick.party.id());
+            let qty_space = tick.quantity.id().registry().to_vec();
+            for (key, source_space) in targets {
+                if source_space.as_slice() != tick.party.id().code() {
                     continue;
                 }
-                let get = |name: &str| {
-                    let identity = (
-                        (issuer.as_bytes().to_vec(), origin.as_bytes().to_vec()),
-                        (
-                            measure.as_bytes().to_vec(),
-                            format!("{code}:{name}").into_bytes(),
-                        ),
-                        code.to_owned(),
-                    );
-                    ticks.get(&identity)
-                };
-                let (Some(b), Some(a)) = (get(bid_key), get(ask_key)) else {
-                    continue;
-                };
-                if a.cut != b.cut || a.unit != b.unit {
-                    continue;
+                let slot = pairs
+                    .entry((*key, party_key.clone(), qty_space.clone(), tick.cut))
+                    .or_default();
+                if is_ask {
+                    slot.1 = Some(tick);
+                } else {
+                    slot.0 = Some(tick);
                 }
-                let bid = b.unit.quantity(&b.value);
-                let ask = a.unit.quantity(&a.value);
-                quotes.entry(key.clone()).or_default().push(Indication {
-                    bid: q_f64(&bid),
-                    ask: q_f64(&ask),
-                    engine: origin.to_string(),
-                    guards: vec![
-                        QuoteGuard {
-                            source: GuardSource::Stream {
-                                party: b.party.clone(),
-                                quantity: b.quantity.clone(),
-                            },
-                            low: Some(bid),
-                            high: None,
-                        },
-                        QuoteGuard {
-                            source: GuardSource::Stream {
-                                party: a.party.clone(),
-                                quantity: a.quantity.clone(),
-                            },
-                            low: None,
-                            high: Some(ask),
-                        },
-                    ],
-                });
             }
+        }
+        for ((key, party_key, _, _), (bid_tick, ask_tick)) in pairs {
+            let (Some(b), Some(a)) = (bid_tick, ask_tick) else {
+                continue;
+            };
+            if a.cut != b.cut || a.unit != b.unit {
+                continue;
+            }
+            let bid = b.unit.quantity(&b.value);
+            let ask = a.unit.quantity(&a.value);
+            let Ok(engine) = String::from_utf8(party_key.1) else {
+                continue;
+            };
+            quotes.entry(key.clone()).or_default().push(Indication {
+                bid: q_f64(&bid),
+                ask: q_f64(&ask),
+                engine,
+                guards: vec![
+                    QuoteGuard {
+                        source: GuardSource::Stream {
+                            party: b.party.clone(),
+                            quantity: b.quantity.clone(),
+                        },
+                        low: Some(bid),
+                        high: None,
+                    },
+                    QuoteGuard {
+                        source: GuardSource::Stream {
+                            party: a.party.clone(),
+                            quantity: a.quantity.clone(),
+                        },
+                        low: None,
+                        high: Some(ask),
+                    },
+                ],
+            });
         }
         quotes
     }
@@ -209,11 +243,7 @@ impl Market<'_> {
         refuse: &mut impl FnMut(&str),
     ) {
         let mut active = BTreeMap::<Key, BTreeSet<String>>::new();
-        let mut scales = BTreeMap::new();
         for claim in scoped.menus.iter().flat_map(|m| &m.domain.claims) {
-            if let reading::outcome::Law::Complement { full, .. } = &claim.settlement.law {
-                scales.insert((claim.origin.clone(), claim.listing.clone()), full.clone());
-            }
             active
                 .entry(claim.listing.clone())
                 .or_default()
@@ -231,26 +261,6 @@ impl Market<'_> {
             .collect();
         let sources = self.quotes(&needed);
         let mut unique = BTreeSet::new();
-        for price in self.contests(&scales) {
-            let (origin, listing) = &price.target;
-            let (lower, upper) = price.bounds;
-            let guards = dependencies.entry(price.target.clone()).or_default();
-            for guard in price.guards {
-                if !guards.contains(&guard) {
-                    guards.push(guard)
-                }
-            }
-            laws.push(Law::World {
-                at: vec![(
-                    origin.clone(),
-                    listing.clone(),
-                    Resolution::Determined(price.full),
-                )],
-                lower,
-                upper,
-            });
-            unique.insert((price.engine, price.target));
-        }
         for factor in factors() {
             let Allowed::Rows(rows) = &factor.allowed else {
                 continue;
@@ -305,7 +315,7 @@ impl Market<'_> {
                                 let guards = dependencies.entry(target).or_default();
                                 for guard in &quote.guards {
                                     if !guards.contains(guard) {
-                                        guards.push(guard.clone())
+                                        guards.push(guard.clone());
                                     }
                                 }
                                 laws.push(Law::World {
@@ -361,7 +371,7 @@ mod tests {
         }
         let key = (b"polymarket-intl market".to_vec(), slug.as_bytes().to_vec());
         let prices = Public::default()
-            .at(&folded)
+            .at(&folded, &BTreeMap::new())
             .quotes(&BTreeSet::from([key.clone()]));
         let quote = &prices[&key][0];
         assert_eq!((quote.bid, quote.ask), (0.38, 0.39));
@@ -376,7 +386,7 @@ mod tests {
                 .find(|(r, _, _)| *r == Resolution::Determined(Q::one()))
         };
         let (_, lo, hi) = high(&rows).expect("complement");
-        assert!(q_f64(&lo) > 0.55 && q_f64(&hi) < 0.68);
+        assert!(q_f64(&lo) > 0.60 && q_f64(&hi) < 0.63);
         rows.push(vec![no, NormativeOutcome::Review]);
         assert!(high(&rows).unwrap().1.is_zero());
         rows.push(vec![yes, NormativeOutcome::Review]);

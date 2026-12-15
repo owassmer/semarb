@@ -23,6 +23,8 @@ impl Lognormal {
     pub(crate) fn passage_ceiling(&self, k:f64, upward:bool, time_ratio:f64)->f64 {
         let start = if upward {self.mean.1} else {self.mean.0};
         if k<=0.0 {return if upward {1.0} else {0.0}}
+        if upward && start.is_infinite() {return 1.0}
+        if !upward && start <= 0.0 {return 1.0}
         let sign = if upward {1.0} else {-1.0};
         let distance = sign*(k.ln()-start.ln());
         if distance<=0.0 {return 1.0}
@@ -48,6 +50,40 @@ impl Lognormal {
         Ok(Self { mean, variance })
     }
 
+    /// One-sided envelope for an unbounded upper half-line `E[X] >= min_mean` (`mean.1 = +inf`).
+    pub fn above(min_mean: f64, variance: (f64, f64)) -> Result<Self, Refusal> {
+        if ![min_mean, variance.0, variance.1]
+            .into_iter()
+            .all(f64::is_finite)
+            || min_mean <= 0.0
+            || variance.0 < 0.0
+            || variance.0 > variance.1
+        {
+            return Err("invalid half-line lower mean or log variance domain");
+        }
+        Ok(Self {
+            mean: (min_mean, f64::INFINITY),
+            variance,
+        })
+    }
+
+    /// One-sided envelope for a lower half-line `0 < E[X] <= max_mean` (`mean.0 = 0`).
+    pub fn below(max_mean: f64, variance: (f64, f64)) -> Result<Self, Refusal> {
+        if ![max_mean, variance.0, variance.1]
+            .into_iter()
+            .all(f64::is_finite)
+            || max_mean <= 0.0
+            || variance.0 < 0.0
+            || variance.0 > variance.1
+        {
+            return Err("invalid half-line upper mean or log variance domain");
+        }
+        Ok(Self {
+            mean: (0.0, max_mean),
+            variance,
+        })
+    }
+
     /// For all positive s, the normal argument is log(k/m)/s + s/2. It decreases in m,
     /// and has at most one interior minimum in s. At s=0 include both sides of an atom
     /// when no comparator is specified (the calibration grid is not a tie-break rule).
@@ -60,6 +96,12 @@ impl Lognormal {
         }
         let (lo, hi) = (self.variance.0.sqrt(), self.variance.1.sqrt());
         let log_ratio = |m: f64| {
+            if m.is_infinite() {
+                return f64::NEG_INFINITY;
+            }
+            if m <= 0.0 {
+                return f64::INFINITY;
+            }
             let ratio = k / m;
             if ratio > 0.0 && ratio.is_finite() {
                 ratio.ln()
@@ -68,6 +110,9 @@ impl Lognormal {
             }
         };
         let g = |a: f64, s: f64, upper: bool| {
+            if a.is_infinite() {
+                return a;
+            }
             // classified(wire_fact): drift of a mean-preserving lognormal is -s²/2
             if s > 0.0 {
                 a / s + 0.5 * s
@@ -80,7 +125,7 @@ impl Lognormal {
         let a = log_ratio(self.mean.1);
         let b = log_ratio(self.mean.0);
         // classified(wire_fact): set the derivative -a/s² + 1/2 to zero
-        let least = if a > 0.0 {
+        let least = if a.is_finite() && a > 0.0 {
             (2.0 * a).sqrt().clamp(lo, hi)
         } else {
             lo
