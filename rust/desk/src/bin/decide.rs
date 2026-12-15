@@ -2071,11 +2071,13 @@ fn submitter_loop(
 /// Advance from the exact paired evidence and replica cursor, not the catalog's genesis.
 fn recover_live_gap(
     tape: &Path,
+    anchors: &mut Vec<intake::ops::ReadAnchor>,
     follower: &mut Follower,
     tally: &mut Tally,
     chain: &mut [u8; 32],
     deliver: impl FnMut(&mut Tally, [u8; 32]) -> Result<(), String>,
 ) -> Result<(), String> {
+    *anchors = history::hold(tape, tally.cut).map_err(|e| format!("hold replay segments: {e}"))?;
     let target = follower.resumes_at();
     let replica = follower.take_replica();
     let repaired = advance_replica_forward(tape, replica, target, tally, chain, deliver)?;
@@ -2251,8 +2253,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         .filter(|c| !c.full_observations)
         .map(|c| c.seed.source.first_ns);
     let mut chain = [0; 32];
+    let mut anchors = Vec::new();
     if follower.resumes_at() > 0 {
-        recover_live_gap(&tape, &mut follower, &mut tally, &mut chain, |_, _| Ok(()))?;
+        recover_live_gap(&tape, &mut anchors, &mut follower, &mut tally, &mut chain, |_, _| Ok(()))?;
     }
     let slot = Arc::new((
         Mutex::new(SubmitterSlot {
@@ -2341,14 +2344,18 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             {
                 Followed::Step(applied) => {
                     tally.step_published(&applied, follower.folded())?;
+                    anchors.clear();
                     chain = applied.chain;
                     moved = true;
                 }
                 Followed::Gap { .. } => {
-                    recover_live_gap(&tape, &mut follower, &mut tally, &mut chain, &mut deliver)?;
+                    recover_live_gap(&tape, &mut anchors, &mut follower, &mut tally, &mut chain, &mut deliver)?;
                     moved = true;
                 }
-                Followed::Level => break,
+                Followed::Level => {
+                    anchors.clear();
+                    break;
+                }
             }
         }
         let terminal = until == Some(tally.cut);
@@ -2473,14 +2480,18 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         {
             Followed::Step(applied) => {
                 tally.step_published(&applied, follower.folded())?;
+                anchors.clear();
                 chain = applied.chain;
                 moved = true;
             }
             Followed::Gap { .. } => {
-                recover_live_gap(&tape, &mut follower, &mut tally, &mut chain, |_, _| Ok(()))?;
+                recover_live_gap(&tape, &mut anchors, &mut follower, &mut tally, &mut chain, |_, _| Ok(()))?;
                 moved = true;
             }
-            Followed::Level => std::thread::yield_now(),
+            Followed::Level => {
+                anchors.clear();
+                std::thread::yield_now();
+            }
         }
     }
 }

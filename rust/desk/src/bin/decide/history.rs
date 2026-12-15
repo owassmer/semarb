@@ -26,6 +26,19 @@ fn stores(tape: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(compatible)
 }
 
+/// Acquire the new anchors before the caller drops the preceding set.
+/// An advancing ring can require several consecutive repairs before it
+/// delivers a single joined step.
+pub(super) fn hold(tape: &Path, next: u64) -> io::Result<Vec<ops::ReadAnchor>> {
+    let mut anchors = Vec::new();
+    for dir in stores(tape)? {
+        if let Some(anchor) = ops::ReadAnchor::hold(&dir, next)? {
+            anchors.push(anchor);
+        }
+    }
+    Ok(anchors)
+}
+
 type Deliver<'a> = dyn FnMut(&mut Tally, [u8; 32]) -> Result<(), String> + 'a;
 
 struct History<'a> {

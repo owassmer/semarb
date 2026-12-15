@@ -1442,34 +1442,95 @@ fn advance_to(
     }
 }
 
-/// Remove the segments of the store `dir` that hold only records before the segment holding
-/// receipt `cut`, its newest full checkpoint's: a restart reads from that segment on, and a store
-/// that keeps only its newest checkpoint ([`Keep::Newest`]) keeps only what a restart reads. Its
-/// size is then about one checkpoint's spacing of records, however long the tape runs; the store
-/// holds the steps decoded, about 2.5 times the tape's own bytes on tape 2002Z. The [`PRUNED`]
-/// mark is written first, so a reader that asks for the store's start is refused by name.
+/// Keep the two stream predecessors of a recovering replica and their
+/// successors readable across checkpoint rotation. The ledger segment's
+/// first receipt is a common lower bound, even for a sparse market stream.
+pub struct ReadAnchor {
+    _segment: fs::File,
+}
+
+impl ReadAnchor {
+    /// Hold the segment containing the last applied step. If it is already
+    /// gone, protect the first retained link while the tape bridges to it.
+    pub fn hold(dir: &Path, next: u64) -> io::Result<Option<Self>> {
+        use std::os::unix::fs::MetadataExt;
+        loop {
+            let segments = Stream::segments(dir, "ledger")?;
+            let Some((_, path)) = segments.iter().rev().find(|(first, _)| *first < next)
+                .or_else(|| segments.first()) else { return Ok(None) };
+            let file = match fs::File::open(path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            file.lock_shared()?;
+            // The pruner may have unlinked the file between open and lock.
+            // A lock on an unlinked inode would protect nothing.
+            let named = match fs::metadata(path) {
+                Ok(named) => named,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let opened = file.metadata()?;
+            if (named.dev(), named.ino()) == (opened.dev(), opened.ino()) {
+                return Ok(Some(Self { _segment: file }));
+            }
+        }
+    }
+}
+
+/// Remove only the prefix before both the newest checkpoint and the
+/// earliest active reader. A checkpoint writer never waits on a reader.
+/// Keep the market predecessor and gap markers for that same prefix.
 fn prune_before(dir: &Path, cut: u64) -> io::Result<()> {
-    // A gap wholly before the checkpoint is never read again: a restart starts at the checkpoint.
-    for (after, path) in marked(dir, GAP, GAP)? {
-        if after < cut {
-            fs::remove_file(&path)?;
+    let ledger = Stream::segments(dir, "ledger")?;
+    let Some(holding) = ledger.iter().rposition(|(first, _)| *first <= cut) else {
+        return Ok(());
+    };
+    let mut removed = false;
+    let mut remove_segment = |path: &Path| -> io::Result<()> {
+        if !removed && !pruned(dir) {
+            write_whole(dir, PRUNED, &[], |_| Ok(Vec::new()), cut, Keep::Every)?;
         }
-    }
-    let mut removed = Vec::new();
-    for name in ["ledger", "market"] {
-        let segments = Stream::segments(dir, name)?;
-        if let Some(holding) = segments.iter().rposition(|(first, _)| *first <= cut) {
-            removed.extend(segments.into_iter().take(holding).map(|(_, path)| path));
-        }
-    }
-    let Some(last) = removed.last().cloned() else { return Ok(()) };
-    if !pruned(dir) {
-        write_whole(dir, PRUNED, &[], |_| Ok(Vec::new()), cut, Keep::Every)?;
-    }
-    for path in &removed {
         fs::remove_file(path)?;
+        removed = true;
+        Ok(())
+    };
+    let mut before = cut;
+    let mut boundary = None;
+    for (index, (first, path)) in ledger.iter().take(holding + 1).enumerate() {
+        let file = fs::File::open(path)?;
+        match file.try_lock() {
+            Ok(()) if index == holding => {
+                // Exclude a reader opening this segment until the paired
+                // market stream and the gap markers have been pruned.
+                boundary = Some(file);
+            }
+            Ok(()) => remove_segment(path)?,
+            Err(fs::TryLockError::WouldBlock) => {
+                before = *first;
+                break;
+            }
+            Err(fs::TryLockError::Error(err)) => return Err(err),
+        }
     }
-    sync_parent_dir(&last)
+    let market = Stream::segments(dir, "market")?;
+    if let Some(holding) = market.iter().rposition(|(first, _)| *first <= before) {
+        for (_, path) in market.iter().take(holding) {
+            remove_segment(path)?;
+        }
+    }
+    for (after, path) in marked(dir, GAP, GAP)? {
+        if after < before {
+            fs::remove_file(path)?;
+            removed = true;
+        }
+    }
+    drop(boundary);
+    if removed {
+        sync_parent_dir(&dir.join(PRUNED))?;
+    }
+    Ok(())
 }
 
 /// Sync the segment of each stream of the store `dir` that holds receipt `cut`: the segments

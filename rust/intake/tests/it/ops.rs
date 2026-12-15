@@ -708,6 +708,77 @@ fn segment_names(dir: &Path, stream: &str) -> Vec<String> {
 }
 
 #[test]
+fn a_rejoining_reader_keeps_both_streams_across_successive_checkpoint_rotations() {
+    use intake::bus::Published;
+    use intake::ops::ReadAnchor;
+
+    let records = records();
+    let stop = Stop {
+        tape: scratch("rejoining"),
+        last: 1_600,
+        checkpoints: vec![500, 1_200],
+        carries: vec![1_600, 1_700, 1_800],
+        from_store: false,
+        keep: Keep::Newest,
+    };
+    let folded = straight(&records, std::slice::from_ref(&stop));
+    let dir = store_dir(&stop.tape, &BUILD);
+    let ledger = segment_names(&dir, "ledger");
+    let market = segment_names(&dir, "market");
+    assert!(ledger.len() >= 3 && !market.is_empty());
+    let hold = |position: usize| {
+        ReadAnchor::hold(&dir, records[position].seq.0).expect("lock").expect("retained segment")
+    };
+    let check = |start: usize, end: usize| {
+        let mut steps = Steps::open_from(&dir, records[start].seq.0, folded.chains[start - 1])
+            .expect("same publisher");
+        for i in start..=end {
+            let published = steps.next_step().expect("step").expect("retained suffix");
+            assert_eq!(published.chain, folded.chains[i]);
+            assert!(published.step == folded.steps[i]);
+        }
+    };
+    let rotate = |at: usize| {
+        let built = advance(&dir, None, NonZeroU64::MIN, Keep::Newest, &mut |_| {}).expect("advance");
+        assert_eq!(built.last().expect("new checkpoint").cut, records[at].seq.0);
+    };
+
+    let first = hold(501);
+    rotate(1_600);
+    assert_eq!(segment_names(&dir, "ledger"), ledger);
+    assert_eq!(segment_names(&dir, "market"), market);
+    check(501, 899);
+
+    // The ring has moved again. Acquire the next anchor while the first
+    // is still live, then let the checkpointer reclaim the earlier prefix.
+    let second = hold(900);
+    drop(first);
+    let mut store = Store::open_at(&stop.tape, &BUILD, records[1_601].seq.0).expect("continue");
+    let mut extend = |start: usize, last: usize| {
+        for i in start..=last {
+            let row = Published { step: folded.steps[i].clone(), chain: folded.chains[i] };
+            store.append_owned(row, folded.counts[i].clone()).expect("append");
+        }
+        store.carry(&folded.chains[last], &folded.carried[&last]).expect("carry");
+        rotate(last);
+    };
+    extend(1_601, 1_700);
+    assert!(!segment_names(&dir, "ledger").contains(&ledger[0]));
+    check(900, 1_700);
+    let mut forged = folded.chains[899];
+    forged[0] ^= 1;
+    assert!(Steps::open_from(&dir, records[900].seq.0, forged).is_err());
+
+    drop(second);
+    extend(1_701, 1_800);
+    assert!(Steps::open_from(&dir, records[900].seq.0, folded.chains[899]).is_err());
+    let late = hold(900);
+    drop(late);
+    drop(store);
+    fs::remove_dir_all(&stop.tape).expect("cleanup");
+}
+
+#[test]
 fn a_live_store_keeps_only_what_a_restart_reads() {
     let records = records();
     let total = records.len();
