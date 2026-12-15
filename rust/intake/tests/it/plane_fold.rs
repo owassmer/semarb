@@ -105,6 +105,38 @@ fn a_market_only_open_reaches_the_catalog_through_its_retained_lifecycle() {
     let book_step = market.take(&book).expect("book").expect("market step");
     assert!(market.take(&stated).expect("ledger record").is_none());
 
+    // A catalog following the exact ring can answer at a market-only
+    // suffix, but only once the publisher has delivered the lifecycle.
+    let path = std::env::temp_dir().join(format!("exact-coverage-{}.ring", std::process::id()));
+    let mut exact = Publisher::new(declared().exact());
+    exact.ring(&path, 1 << 16, 1, 0).unwrap();
+    let mut reader = tape::shm::RingReader::open_retained(&path).unwrap();
+    let mut bytes = Vec::new();
+    assert!(exact.take(&book).unwrap().is_none());
+    assert_eq!(reader.next(&mut bytes).unwrap(), tape::shm::Next::Idle);
+    assert_eq!((reader.cut(), reader.covered()), (0, 1));
+
+    let mut publication = exact.publication();
+    let (receipt, outcome) = exact.take_predecoded_unpublished(&stated, None);
+    let mut later = book.clone();
+    later.seq = Seq(2);
+    assert!(exact.take(&later).unwrap().is_none());
+    assert_eq!(reader.next(&mut bytes).unwrap(), tape::shm::Next::Idle);
+    assert_eq!(reader.covered(), 1, "the fold is ahead of publication");
+    let published = publication.publish(receipt, outcome).unwrap();
+    publication.pass(exact.taken());
+    assert_eq!(reader.covered(), 1);
+    assert_eq!(reader.next(&mut bytes).unwrap(), tape::shm::Next::Record { seq: 1 });
+    let mut encoded = Vec::new();
+    view::encoding::Encoded::encode(&published.step, &mut encoded);
+    encoded.extend_from_slice(&published.chain);
+    assert_eq!(bytes, encoded);
+    assert_eq!(reader.next(&mut bytes).unwrap(), tape::shm::Next::Idle);
+    assert_eq!((reader.cut(), reader.covered()), (2, 3));
+    exact.rejoin(publication);
+    assert_eq!(exact.chain(), published.chain);
+    std::fs::remove_file(path).unwrap();
+
     // A stop resets the ledger at its own sequence even when every preceding
     // receipt was market-only. Compare with a ledger that advanced at the book.
     let mut sparse = Publisher::new(declared().exact());

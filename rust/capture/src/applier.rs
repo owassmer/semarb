@@ -1290,6 +1290,7 @@ fn follow(
                 let mut store = store;
                 for (through, step) in publishing {
                     let Some(ToPublish { receipt, outcome, counted, handed }) = step else {
+                        publication.pass(through);
                         if let Some(feed) = &store {
                             feed.pass(through);
                         }
@@ -1377,7 +1378,7 @@ fn follow(
                 Ok(Staged::Passed(through)) => {
                     publisher.pass(through);
                     // A pass must follow the steps it covers on the publication queue.
-                    if storing && to_publish.send((through, None)).is_err() {
+                    if to_publish.send((through, None)).is_err() {
                         break Err("the publication thread stopped".to_owned());
                     }
                     waiting.extend(asked.try_iter());

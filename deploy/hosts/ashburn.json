@@ -76,7 +76,7 @@
     "carry_states": "how many receipts apart the store writes the fold's carried state (about 1 MB, no snapshot), so a restart after a crash inside a run decodes at most this many receipts of tape after the stored records; lionrock's figure, 4 to 6 s of tape at the 1855Z rates"
   },
   "cores": {
-    "states": "probe-2 (n2-custom-24-163840) has 12 physical cores of two hyperthreads each; CPU k and k+12 are one core's (each CPU's thread_siblings_list, read at boot; the start refuses a plan drawn on other groups). Each plane holds whole cores, so no two planes share a core's execution units: capture's fold, feeds, archive and order boundary get 7, decide 2 (reaction on core 7 and strategy on core 8), the IB gateway 1, and the batch plane (checkpoints, audit, recorders, archive, and the catalog plane's service and checkpointer) 2, at the lowest CPU and I/O priority. The catalog shares the batch cores until capture's own fold sheds the catalog's frames: a catalog that trails delays only a first order on a listing custody has not pinned. Owen's plan of 2026-12-14 on 8 cores, redrawn for 12 when Owen moved probe-2 to 24 vCPU at 2026-12-15T00:25Z.",
+    "states": "probe-2 (n2-custom-24-163840) has 12 physical cores of two hyperthreads each; CPU k and k+12 are one core's (each CPU's thread_siblings_list, read at boot; the start refuses a plan drawn on other groups). Each plane holds whole cores, so no two planes share a core's execution units: capture's fold, feeds, archive and order boundary get 7, decide 2 (reaction on core 7 and strategy on core 8), the IB gateway 1, and the batch plane (checkpoints, audit, recorders, archive, and the catalog service) 2, at the lowest CPU and I/O priority. The catalog follows capture's exact ring and shares its checkpoint history. Lag delays a first order on a listing custody has not pinned. Owen's plan of 2026-12-14 on 8 cores, redrawn for 12 when Owen moved probe-2 to 24 vCPU at 2026-12-15T00:25Z.",
     "siblings": [
       "0,12",
       "1,13",
@@ -132,7 +132,6 @@
           "semarb-checkpoint.service",
           "semarb-custody-checkpoint.service",
           "semarb-catalog.service",
-          "semarb-catalog-checkpoint.service",
           "semarb-order-audit.service",
           "semarb-recorder@.service",
           "semarb-archive.service"

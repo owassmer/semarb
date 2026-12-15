@@ -1,20 +1,7 @@
-//! The catalog service: plane 3 of the desk's fold, a process of its own.
-//!
-//! The desk's fold splits into planes by what each declared record states (codec's
-//! `Codecs::plane`): custody, the market, the catalog. This process folds the catalog's. It
-//! follows the tape with a fold of that plane alone (`Fold::for_plane`), which steps on the
-//! receipts the declarations place on the catalog and passes over every other (`Fold::reads`), so
-//! its work, its store and how far it trails the tape follow the catalog's receipts, not the
-//! tape's. It keeps the plane's own ops store beside its build's others (`ops::plane_dir`) with a
-//! carried checkpoint every `--carry-every` receipts, taken at its last step, restarts from that
-//! store as capture restarts from its own (the plane, and so the rule, is in the state restored),
-//! and
-//! answers the `catalog` socket in the tape's directory from the view it holds: a listing's pin
-//! (`CatalogRequest::Pin`, the `view::custody::PinListing` custody admits orders on) and the
-//! listings a search names, each at the cut its fold stands at. So the catalog's size and its
-//! bursts never sit on the order path: custody holds only the listings it pins, and an opening
-//! walk (0536Z: a million records in its first 59 s) lags here, where a pin asked of a listing
-//! not yet folded is answered `Unknown` with the cut the fold has reached.
+//! Serve the catalog from capture's exact publication. Each listing, lifecycle and
+//! custody watch reaches this process in the same order and under the same digest
+//! as the desk. A lapped reader repairs its replica from capture's verified history.
+//! A pin waits for its requested frontier, including a proven market-only tail.
 //!
 //! The socket is mode 0600, named `catalog`, and published ready: bound under a staging name,
 //! given its mode, then renamed into place, as `tape::submission` publishes the order socket. A
@@ -40,7 +27,7 @@
 //! Re-pinning (#2957): custody admits orders on the pins capture records
 //! (`capture:custody/pin-listing`), and it does not fold the catalog, so a pinned listing's later
 //! life reaches it only as a fresh pin. What custody holds of each pinned listing is what the
-//! newest pin record of it states, which the catalog plane's fold keeps (`View::pinned`) and its
+//! newest pin record of it states, which capture's exact fold keeps (`View::pinned`) and its
 //! checkpoints carry. Where the life the catalog states for a pinned listing (its lifecycle,
 //! determination and settlement finality, as the venue stated them: `PinListing::life`) differs
 //! from the life custody holds, the catalog sends the listing's pin as it stands to capture's
@@ -50,30 +37,26 @@
 //! order, so the fold never waits on capture: a pin capture does not answer goes again until
 //! capture records it, and a pin capture refuses leaves the difference standing, so the next
 //! comparison sends again.
-//!
-//! `catalog checkpoint` builds the full checkpoints of the plane's store from the store alone
-//! (`ops::advance`), under this binary's build, as `capture checkpoint` does for capture's.
 
-use intake::{bus::Publisher, ops, Fold};
+use intake::{bus::{Followed, Follower, Publisher, Replica}, ops, Fold};
 use mimalloc::MiMalloc;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Write},
-    num::NonZeroU64,
     os::unix::{
-        fs::PermissionsExt,
+        fs::{MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
+    sync::mpsc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tape::{
     blob::BlobStore,
-    record::{Envelope, Record, Seq},
+    record::Seq,
     store::TapeReader,
     submission::{Submitter, Unrecorded},
 };
@@ -135,7 +118,7 @@ impl Asked {
     }
 }
 
-const USAGE: &str = "catalog serve --tape DIR --carry-every N [--blob-dir DIR] | catalog checkpoint --tape DIR --every N --keep newest|every [--blob-dir DIR]";
+const USAGE: &str = "catalog serve --tape DIR --ring FILE --capture FILE [--blob-dir DIR]";
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -143,7 +126,6 @@ fn main() -> Result<(), String> {
     let rest: Vec<String> = args.collect();
     match command.as_deref() {
         Some("serve") => serve(&Serve::parse(&rest)?),
-        Some("checkpoint") => checkpoint(&Checkpoint::parse(&rest)?),
         Some(other) => Err(format!("unknown command {other}: {USAGE}")),
         None => Err(USAGE.to_owned()),
     }
@@ -162,15 +144,6 @@ fn flags(args: &[String]) -> Result<BTreeMap<String, String>, String> {
     Ok(fields)
 }
 
-/// A positive count of receipts, as `flag` states it.
-fn receipts(fields: &mut BTreeMap<String, String>, flag: &str) -> Result<NonZeroU64, String> {
-    let stated = fields.remove(flag).ok_or_else(|| format!("missing {flag}"))?;
-    let count: u64 = stated
-        .parse()
-        .map_err(|_| format!("{flag} is a positive count of receipts, not {stated}"))?;
-    NonZeroU64::new(count).ok_or_else(|| format!("{flag} is a positive count of receipts, not 0"))
-}
-
 fn none_left(fields: &BTreeMap<String, String>) -> Result<(), String> {
     if fields.is_empty() {
         return Ok(());
@@ -180,7 +153,8 @@ fn none_left(fields: &BTreeMap<String, String>) -> Result<(), String> {
 
 struct Serve {
     tape: PathBuf,
-    carry_every: NonZeroU64,
+    ring: PathBuf,
+    capture: PathBuf,
     blob_dir: Option<PathBuf>,
 }
 
@@ -188,22 +162,17 @@ impl Serve {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut fields = flags(args)?;
         let tape = PathBuf::from(fields.remove("--tape").ok_or("missing --tape")?);
-        let carry_every = receipts(&mut fields, "--carry-every")?;
+        let ring = PathBuf::from(fields.remove("--ring").ok_or("missing --ring")?);
+        let capture = PathBuf::from(fields.remove("--capture").ok_or("missing --capture")?);
         let blob_dir = fields.remove("--blob-dir").map(PathBuf::from);
         none_left(&fields)?;
         Ok(Self {
             tape,
-            carry_every,
+            ring,
+            capture,
             blob_dir,
         })
     }
-}
-
-struct Checkpoint {
-    tape: PathBuf,
-    every: NonZeroU64,
-    keep: ops::Keep,
-    blob_dir: Option<PathBuf>,
 }
 
 /// The store the tape's governing bodies are read from: the tape's own, or `--blob-dir` where
@@ -216,87 +185,23 @@ fn blob_store(tape: &Path, blob_dir: Option<&PathBuf>) -> Result<BlobStore, Stri
     })
 }
 
-impl Checkpoint {
-    fn parse(args: &[String]) -> Result<Self, String> {
-        let mut fields = flags(args)?;
-        let tape = PathBuf::from(fields.remove("--tape").ok_or("missing --tape")?);
-        let every = receipts(&mut fields, "--every")?;
-        let keep = match fields.remove("--keep").as_deref() {
-            Some("newest") => ops::Keep::Newest,
-            Some("every") => ops::Keep::Every,
-            Some(other) => return Err(format!("--keep is newest or every, not {other}")),
-            None => return Err("missing --keep (newest or every)".to_owned()),
-        };
-        let blob_dir = fields.remove("--blob-dir").map(PathBuf::from);
-        none_left(&fields)?;
-        Ok(Self {
-            tape,
-            every,
-            keep,
-            blob_dir,
-        })
-    }
-}
-
-/// The SHA-256 of this binary: the build the plane's store is keyed by, so only this build
-/// writes it and builds its checkpoints.
-fn own_build() -> Result<[u8; 32], String> {
-    let exe = std::env::current_exe().map_err(|e| format!("this binary's path: {e}"))?;
-    let bytes = fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-    Ok(Sha256::digest(&bytes).into())
-}
-
 fn serve(options: &Serve) -> Result<(), String> {
     let tape = &options.tape;
-    let build = own_build()?;
-    let plane = ops::plane_named("catalog").ok_or("this build names no catalog plane")?;
-    let dir = ops::plane_dir(tape, &build, plane);
+    let bytes = fs::read(&options.capture).map_err(|e| format!("{}: {e}", options.capture.display()))?;
+    let build = Sha256::digest(bytes).into();
+    let dir = ops::store_dir(tape, &build);
     let blobs = blob_store(tape, options.blob_dir.as_ref())?;
-    // A pin carries the governing documents its listing cites, which the view keeps by digest.
     let bodies = desk::tape_bodies(blobs.clone());
-    // The fold restarts from the plane's store as capture restarts from its own: its newest
-    // checkpoint and the steps stored after it as far as the fold's session is known, then the
-    // tape from there; or from the empty catalog fold where the store holds no checkpoint yet.
-    // The tape is live, so it is taken to go on past the store (`u64::MAX`).
-    let restored = ops::restore_dir(&dir, Some(blobs.clone()), u64::MAX, |cut| {
-        ops::begins_run(tape, cut)
-    })
-    .map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut publisher = match restored {
-        Some(restored) => {
-            println!(
-                "catalog: the fold restarts from {}'s checkpoint at {} with {} stored receipts after it, and folds the tape from {}",
-                dir.display(),
-                restored.checkpoint,
-                restored.applied,
-                restored.next
-            );
-            restored.publisher
-        }
-        None => Publisher::new(Fold::with_blob_store(blobs).for_plane(plane)),
-    };
-    let mut store = ops::Store::open_dir(&dir, publisher.taken())
-        .map_err(|e| format!("open the store {}: {e}", dir.display()))?;
+    let mut identity = ring_identity(&options.ring)?;
+    let mut follower = attach(&options.ring, &blobs)?;
+    let mut history = History { dir, tape: tape.clone(), blobs, anchor: None };
     let listener = bind(tape)?;
     let (asks, asked) = mpsc::channel::<Asked>();
     thread::Builder::new()
         .name("catalog-listen".to_owned())
         .spawn(move || listen(&listener, &asks))
         .map_err(|e| format!("the listening thread: {e}"))?;
-    println!(
-        "catalog: serving {} from receipt {} in {}",
-        tape.join(SOCKET).display(),
-        publisher.taken(),
-        dir.display()
-    );
-    let mut reader = TapeReader::open_at(tape, Seq(publisher.taken()))
-        .map_err(|e| format!("open the tape at {}: {e}", publisher.taken()))?;
-    let mut carry = Carry {
-        every: options.carry_every.get(),
-        since: 0,
-        bytes: Vec::new(),
-        at: None,
-    };
+    println!("catalog: serving {} from exact ring {}", tape.join(SOCKET).display(), options.ring.display());
     let (send, sending) = mpsc::channel::<(Key, Vec<u8>)>();
     let (refuse, refused) = mpsc::channel::<Key>();
     let pins_to = Submitter::pins(tape);
@@ -310,19 +215,20 @@ fn serve(options: &Serve) -> Result<(), String> {
         refused,
         bodies: bodies.clone(),
     };
-    // Custody may lack a life the tape stated before this start, or a pin sent before it that
-    // capture never recorded: every pinned listing is compared once, on the view as restored.
-    repins.all(publisher.view(), publisher.chain())?;
     let mut held = Held::default();
+    let mut reported = Instant::now();
     loop {
-        let caught_up = fold_slice(&mut reader, &mut publisher, &mut store, &mut carry, &mut repins)?;
-        if caught_up {
-            store.flush().map_err(|e| format!("flush the store: {e}"))?;
+        let current = ring_identity(&options.ring)?;
+        if current != identity {
+            follower = attach(&options.ring, &history.blobs)?;
+            identity = current;
+            println!("catalog: attached to new capture run {}", follower.writer());
         }
+        let caught_up = follow_slice(&mut follower, &mut history, &mut repins, &mut reported)?;
         // Answer what was asked meanwhile, from the view as it stands, and what was held for a
         // receipt the fold has now taken.
-        for Asked { request, stream, reply_to } in held.due(asked.try_iter(), publisher.taken()) {
-            let reply = answer(&publisher, request, Some(&*bodies));
+        for Asked { request, stream, reply_to } in held.due(asked.try_iter(), follower.covered()) {
+            let reply = answer(&follower, request, Some(&*bodies));
             if reply_to.send((stream, reply)).is_err() {
                 eprintln!("catalog: a client left before its reply");
             }
@@ -358,17 +264,6 @@ impl Held {
         }
         due
     }
-}
-
-/// When the fold's carried state is next written to the store: every `every` receipts, and at a
-/// run's stop. It is written where the store stands, at the fold's last step: a receipt the fold
-/// passed over since changes nothing, so its carried state there is its state now. `at` is the
-/// step it was last written at, so a step is carried once.
-struct Carry {
-    every: u64,
-    since: u64,
-    bytes: Vec<u8>,
-    at: Option<u64>,
 }
 
 /// Custody's pins, kept current. What custody holds of a pinned listing is what the tape's pin
@@ -516,79 +411,164 @@ fn repin_lane(
     }
 }
 
-/// Fold the tape for one slice, or until it is read through ([`take`] for each receipt); whether
-/// the tape was read through.
-fn fold_slice(
-    reader: &mut TapeReader,
-    publisher: &mut Publisher,
-    store: &mut ops::Store,
-    carry: &mut Carry,
-    repins: &mut Repins,
-) -> Result<bool, String> {
-    let began = Instant::now();
-    while began.elapsed() < SLICE {
-        let Some(env) = reader.read_next().map_err(|e| format!("read the tape: {e}"))? else {
-            return Ok(true);
-        };
-        take(&env, publisher, store, carry, repins)?;
-    }
-    Ok(false)
+// Capture replaces the ring by rename. A mapping of the old inode can
+// stay readable and idle indefinitely, even while the new run is publishing.
+fn ring_identity(path: &Path) -> Result<(u64, u64), String> {
+    let file = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    Ok((file.dev(), file.ino()))
 }
 
-/// One receipt: folded, its step stored, the fold's state carried when due, and pinned listings
-/// it changes re-pinned.
-fn take(
-    env: &Envelope,
-    publisher: &mut Publisher,
-    store: &mut ops::Store,
-    carry: &mut Carry,
-    repins: &mut Repins,
-) -> Result<(), String> {
-    let seq = env.seq.0;
-    // A receipt the catalog's plane does not read changes nothing: no step, nothing stored,
-    // nothing to re-pin.
-    let published = publisher
-        .take(env)
-        .map_err(|e| format!("fold receipt {seq}: {e}"))?;
-    // Keep only the keys needed after storage. Re-pins must follow a successful write.
-    let named = if let Some(published) = published {
-        let named = Repins::named(&published.step.transition);
-        let count = ops::Counted::of(publisher.fold().count(), &published.step.receipt);
-        store
-            .append_owned(Arc::unwrap_or_clone(published), count)
-            .map_err(|e| format!("store receipt {seq}: {e}"))?;
-        Some(named)
-    } else {
-        None
-    };
-    carry.since += 1;
-    if carry.since >= carry.every || matches!(env.record, Record::Stopped { .. }) {
-        carry.since = 0;
-        let at = store.next().checked_sub(1);
-        if at.is_some() && at != carry.at {
-            carry.bytes.clear();
-            publisher
-                .fold()
-                .carried(&mut carry.bytes)
-                .map_err(|e| format!("the fold's carried state at {seq}: {e:?}"))?;
-            store
-                .carry_through(&publisher.chain(), &carry.bytes, publisher.taken())
-                .map_err(|e| format!("carry at {seq}: {e}"))?;
-            carry.at = at;
-        }
-        // Where the fold stands against the clock, which live is how stale its answers are.
-        match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(now) => println!(
-                "catalog: read through receipt {seq}, whose record is stamped {} ns, at {} ns",
-                env.stamp.wall_ns,
-                now.as_nanos()
-            ),
-            Err(e) => eprintln!("catalog: read through receipt {seq}, with the clock before the epoch: {e}"),
-        }
+fn attach(ring: &Path, blobs: &BlobStore) -> Result<Follower, String> {
+    let folded = view::Folded { view: View::default(), market: view::Market::apart() };
+    let replica = Replica::at(folded, Some(blobs.clone()), 0, [0; 32]);
+    let follower = Follower::attach(ring, replica).map_err(|e| format!("attach {}: {e}", ring.display()))?;
+    if follower.full_observations() {
+        return Err(format!("{} is a whole-market ring", ring.display()));
     }
-    match named {
-        Some(keys) => repins.after(publisher.view(), publisher.chain(), keys),
-        None => Ok(()),
+    Ok(follower)
+}
+
+/// A follower can be lapped repeatedly during recovery. Keep both streams
+/// readable until the next anchor is locked, or the follower reaches live.
+struct History {
+    dir: PathBuf,
+    tape: PathBuf,
+    blobs: BlobStore,
+    anchor: Option<ops::ReadAnchor>,
+}
+
+impl History {
+    fn recover(&mut self, follower: &mut Follower) -> Result<(), String> {
+        let target = follower.resumes_at();
+        let mut replica = follower.take_replica();
+        let start = replica.next();
+        let chain = replica.chain().ok_or("catalog recovery needs a linked prefix")?;
+        self.anchor = ops::ReadAnchor::hold(&self.dir, start).map_err(|e| format!("anchor at {start}: {e}"))?;
+        let mut steps = if start == 0 {
+            None
+        } else {
+            match ops::Steps::open_from(&self.dir, start, chain) {
+                Ok(steps) => Some(steps),
+                Err(error) => {
+                    eprintln!("catalog: cannot continue at {start}: {error}; rebuilding from checkpoint");
+                    None
+                }
+            }
+        };
+        if steps.is_none() {
+            let at = target.checked_sub(1).ok_or("empty catalog gap")?;
+            if let Some(resumed) = ops::resume_at(&self.dir, Some(self.blobs.clone()), at)
+                .map_err(|e| format!("read exact checkpoint: {e}"))?
+            {
+                replica = self.replica(resumed.publisher);
+                steps = Some(resumed.steps);
+            } else if start == 0 {
+                steps = Some(ops::Steps::open_store(&self.dir).map_err(|e| format!("open exact steps: {e}"))?);
+            }
+        }
+        if let Some(mut steps) = steps {
+            let mut digest = steps.chain();
+            if replica.chain() != Some(digest) {
+                return Err(format!("unlinked exact store at {}", replica.next()));
+            }
+            let mut next = replica.next();
+            while next < target {
+                let Some(record) = steps.next_step().map_err(|e| e.to_string())? else {
+                    if let Some(why) = steps.ended() {
+                        eprintln!("catalog: exact steps end at {next}: {why}");
+                    }
+                    break;
+                };
+                // The store may already include the next run. A verified
+                // link across the requested boundary proves a skipped tail.
+                if record.step.cut() >= target {
+                    next = target;
+                    break;
+                }
+                replica.advance(&record.step).map_err(|e| format!("apply exact step at {next}: {e:?}"))?;
+                digest = record.chain;
+                next = replica.next();
+            }
+            replica = Replica::at(replica.into_folded(), Some(self.blobs.clone()), next, digest);
+        }
+        if replica.next() < target {
+            // Publication can outrun storage or cross a recorded storage gap.
+            // Rebuild the session at the checkpoint and verify the prefix join.
+            let next = replica.next();
+            let expected = replica.chain().ok_or("unlinked exact history")?;
+            drop(replica);
+            replica = self.bridge(next, expected, target)?;
+        }
+        follower.resume_verified(replica).map_err(|e| format!("join exact ring at {target}: {e:?}"))?;
+        println!("catalog: recovered exact receipts from {start} through {target} exclusive");
+        Ok(())
+    }
+
+    fn replica(&self, publisher: Publisher) -> Replica {
+        let next = publisher.taken();
+        let chain = publisher.chain();
+        Replica::at(publisher.into_folded(), Some(self.blobs.clone()), next, chain)
+    }
+
+    fn bridge(&self, next: u64, chain: [u8; 32], target: u64) -> Result<Replica, String> {
+        let checkpoint = match next.checked_sub(1) {
+            Some(at) => ops::resume_at(&self.dir, Some(self.blobs.clone()), at)
+                .map_err(|e| format!("read bridge checkpoint: {e}"))?,
+            None => None,
+        };
+        let mut publisher = match checkpoint {
+            Some(resumed) => resumed.publisher,
+            None => Publisher::new(Fold::exact_with_blob_store(self.blobs.clone())),
+        };
+        let mut reader = TapeReader::open_at(&self.tape, Seq(publisher.taken()))
+            .map_err(|e| format!("open bridge tape: {e}"))?;
+        for end in [next, target] {
+            while publisher.taken() < end {
+                let env = reader.read_next().map_err(|e| format!("read bridge tape: {e}"))?
+                    .ok_or_else(|| format!("bridge tape ended at {} before {end}", publisher.taken()))?;
+                publisher.take(&env).map_err(|e| format!("bridge receipt {}: {e}", env.seq.0))?;
+            }
+            if publisher.taken() != end || (end == next && publisher.chain() != chain) {
+                return Err(format!("tape and exact history disagree at {end}"));
+            }
+        }
+        Ok(self.replica(publisher))
+    }
+}
+
+fn follow_slice(
+    follower: &mut Follower,
+    history: &mut History,
+    repins: &mut Repins,
+    reported: &mut Instant,
+) -> Result<bool, String> {
+    let began = Instant::now();
+    loop {
+        match follower.poll_transition().map_err(|e| format!("follow exact ring: {e:?}"))? {
+            Followed::Step((transition, chain)) => {
+                history.anchor = None;
+                repins.after(follower.view(), chain, Repins::named(&transition))?;
+                if reported.elapsed() >= Duration::from_secs(1) {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?;
+                    println!("catalog: read through receipt {}, whose record is stamped {} ns, at {} ns",
+                        transition.cut, transition.stamp.wall_ns, now.as_nanos());
+                    *reported = Instant::now();
+                }
+            }
+            Followed::Level if follower.covered() >= follower.resumes_at() => {
+                history.anchor = None;
+                return Ok(true);
+            }
+            // A restarted publisher can be idle at a nonzero initial cut
+            // before any record exists to expose the missing prefix.
+            Followed::Level | Followed::Gap { .. } => {
+                history.recover(follower)?;
+                repins.all(follower.view(), follower.chain().ok_or("missing recovered chain")?)?;
+            }
+        }
+        if began.elapsed() >= SLICE {
+            return Ok(false);
+        }
     }
 }
 
@@ -623,14 +603,17 @@ fn complete_issuers(view: &View) -> Vec<String> {
 
 /// A request answered from the catalog's view at its cut; `chain` is the publisher's chain
 /// through that cut, which a pin names.
-fn answer(publisher: &Publisher, request: CatalogRequest, read: Option<BlobRead<'_>>) -> CatalogReply {
+fn answer(publisher: &Follower, request: CatalogRequest, read: Option<BlobRead<'_>>) -> CatalogReply {
     let view = publisher.view();
     // The session has proved every receipt before this cut was folded or belonged
     // elsewhere. The latter advance the answer's coverage without changing the chain.
-    let cut = publisher.taken();
+    let cut = publisher.covered();
+    let Some(chain) = publisher.chain() else {
+        return CatalogReply::Unknown { why: "unlinked catalog history".to_owned(), cut };
+    };
     match request {
         CatalogRequest::Pin { origin, listing, .. } => {
-            match view.extract_pin_listing(&origin, &listing, publisher.chain(), read) {
+            match view.extract_pin_listing(&origin, &listing, chain, read) {
                 Err(why) => CatalogReply::Unknown {
                     why: format!("its pin cannot be read whole: {why}"),
                     cut,
@@ -782,35 +765,16 @@ fn read_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// The plane store's full checkpoints, built from the store alone, under this binary's build.
-fn checkpoint(options: &Checkpoint) -> Result<(), String> {
-    let build = own_build()?;
-    let plane = ops::plane_named("catalog").ok_or("this build names no catalog plane")?;
-    let dir = ops::plane_dir(&options.tape, &build, plane);
-    let blobs = blob_store(&options.tape, options.blob_dir.as_ref())?;
-    let written = ops::advance(&dir, Some(blobs), options.every, options.keep, &mut |advanced| {
-        println!(
-            "catalog: checkpoint at {} from {} stored receipts",
-            advanced.cut, advanced.applied
-        );
-    })
-    .map_err(|e| format!("{}: {e}", dir.display()))?;
-    if written.is_empty() {
-        println!("catalog: no checkpoint is due in {}", dir.display());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{answer, bind, fold_slice, listen, read_frame, repin_lane, take, write_frame, Asked, Carry, Repins, FACTORS_ELSEWHERE, NO_OPEN};
+    use super::{answer, attach, bind, follow_slice, listen, read_frame, repin_lane, write_frame, Asked, History, Repins, FACTORS_ELSEWHERE, NO_OPEN};
     use exact::name::{Agreement, Scoped};
-    use intake::{bus::Publisher, ops, Fold};
+    use intake::{bus::{forms, Followed, Follower, Publisher}, ops, Fold};
     use serde_json::Value;
     use std::{collections::{BTreeMap, BTreeSet}, os::unix::net::UnixStream, path::Path, sync::mpsc, thread};
     use tape::{
         clock::Stamp,
-        record::{Direction, Record, Seq},
+        record::{Direction, Record},
         retention::StorageClass,
         store::{TapeConfig, TapeReader, TapeWriter},
         submission::Unrecorded,
@@ -943,6 +907,94 @@ mod tests {
         Ok(())
     }
 
+    /// Drive the production follower with the exact publisher and its own stored steps.
+    struct Capture {
+        publisher: Publisher,
+        follower: Follower,
+        store: ops::Store,
+        history: History,
+        ring: std::path::PathBuf,
+    }
+
+    impl Capture {
+        fn start(tape: &Path, blobs: tape::blob::BlobStore) -> Result<Self, Box<dyn std::error::Error>> {
+            let dir = ops::store_dir(tape, &[0xca; 32]);
+            let store = ops::Store::open_dir(&dir, 0)?;
+            let ring = tape.join("test.ring");
+            let mut publisher = Publisher::new(Fold::exact_with_blob_store(blobs.clone()));
+            publisher.ring(&ring, 64 << 20, 1, 0)?;
+            let follower = attach(&ring, &blobs)?;
+            let history = History { tape: tape.to_owned(), dir, blobs, anchor: None };
+            Ok(Self { publisher, follower, store, history, ring })
+        }
+
+        fn step(&mut self, env: &tape::record::Envelope, repins: &mut Repins) -> Result<(), Box<dyn std::error::Error>> {
+            if let Some(step) = self.publisher.take(env)? {
+                let count = ops::Counted::of(self.publisher.fold().count(), &step.step.receipt);
+                self.store.append(&step, count)?;
+            }
+            let mut reported = std::time::Instant::now();
+            while !follow_slice(&mut self.follower, &mut self.history, repins, &mut reported)? {}
+            assert_eq!(self.follower.chain(), Some(self.publisher.chain()));
+            assert_eq!(self.follower.covered(), self.publisher.taken());
+            Ok(())
+        }
+
+        fn check_overwrite(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+            self.store.flush()?;
+            let mut steps = ops::Steps::open_store(&self.history.dir)?;
+            let mut records = Vec::new();
+            let mut capacity = 4096;
+            while let Some(record) = steps.next_step()? {
+                let mut bytes = Vec::new();
+                record.step.encode(&mut bytes);
+                bytes.extend_from_slice(&record.chain);
+                capacity = capacity.max((u64::try_from(bytes.len())? + 16).next_multiple_of(8));
+                records.push((record.step.cut(), bytes));
+            }
+            let mut preamble = Vec::new();
+            (forms(), false).encode(&mut preamble);
+            let mut writer = tape::shm::RingWriter::create(&self.ring, capacity, 3, 0, &preamble)?;
+            let mut lapped = attach(&self.ring, &self.history.blobs)?;
+            for (cut, bytes) in &records {
+                writer.publish(*cut, bytes)?;
+            }
+            writer.pass(self.publisher.taken());
+            assert!(matches!(lapped.poll_transition(), Ok(Followed::Gap { .. })));
+            self.history.recover(&mut lapped)?;
+            assert!(matches!(lapped.poll_transition(), Ok(Followed::Level)));
+            assert_eq!(lapped.covered(), self.publisher.taken());
+            assert_eq!(lapped.chain(), Some(self.publisher.chain()));
+
+            // A late attachment consumes the first retained record when it
+            // discovers the missing prefix. Reject a different digest there.
+            let (cut, mut bytes) = records.pop().ok_or("empty exact store")?;
+            *bytes.last_mut().ok_or("missing digest")? ^= 1;
+            let mut writer = tape::shm::RingWriter::create(&self.ring, capacity, 4, cut, &preamble)?;
+            writer.publish(cut, &bytes)?;
+            let mut late = attach(&self.ring, &self.history.blobs)?;
+            assert!(matches!(late.poll_transition(), Ok(Followed::Gap { .. })));
+            let error = self.history.recover(&mut late).expect_err("different digest");
+            let next = late.resumes_at();
+            let mismatch = intake::bus::Stopped::Joined { cut: next };
+            assert_eq!(error, format!("join exact ring at {next}: {mismatch:?}"));
+            Ok(())
+        }
+
+        fn restart(&mut self, repins: &mut Repins) -> Result<(), Box<dyn std::error::Error>> {
+            self.store.flush()?;
+            let next = self.publisher.taken();
+            self.publisher.ring(&self.ring, 64 << 20, 2, next)?;
+            self.follower = attach(&self.ring, &self.history.blobs)?;
+            let mut reported = std::time::Instant::now();
+            while !follow_slice(&mut self.follower, &mut self.history, repins, &mut reported)? {}
+            assert_eq!(self.follower.chain(), Some(self.publisher.chain()));
+            assert_eq!(self.follower.covered(), next);
+
+            Ok(())
+        }
+    }
+
     /// A listing's name, for a failure's message: exact's names state no `Debug`.
     fn named(listing: &Agreement) -> String {
         String::from_utf8_lossy(listing.id().code()).into_owned()
@@ -975,43 +1027,51 @@ mod tests {
             records += 1;
         }
 
-        // The catalog plane's fold, through the service's own slices, into the plane's store,
-        // carrying its state at every receipt, which is at every step.
-        let plane = ops::plane_named("catalog").ok_or("a catalog plane")?;
-        let dir = ops::plane_dir(&tape, &[0xca; 32], plane);
-        let mut publisher = Publisher::new(Fold::with_blob_store(blobs.clone()).for_plane(plane));
-        let mut store = ops::Store::open_dir(&dir, 0)?;
-        let mut carry = Carry { every: 1, since: 0, bytes: Vec::new(), at: None };
+        let mut exact = Capture::start(&tape, blobs.clone())?;
         let (send, _sent) = mpsc::channel();
         let (_refuse, refused) = mpsc::channel();
         let mut repins = Repins { queued: BTreeMap::new(), send, refused, bodies: bodies.clone() };
         let mut reader = TapeReader::open(&tape)?;
-        while !fold_slice(&mut reader, &mut publisher, &mut store, &mut carry, &mut repins)? {}
-        store.flush()?;
-        assert_eq!(publisher.taken(), records, "the catalog has taken every receipt of the tape");
-        let folded = publisher.fold().count().records;
-        assert!(
-            folded > 0 && folded < records,
-            "the catalog folds its plane's receipts and passes over the rest: {folded} of {records}"
-        );
+        let mut checked_tail = false;
+        while let Some(env) = reader.read_next()? {
+            let before = exact.publisher.chain();
+            exact.step(&env, &mut repins)?;
+            if exact.follower.view().cut_u64() < exact.follower.covered() {
+                assert_eq!(exact.publisher.chain(), before);
+                let listing = exact.follower.view().resolved_listings().next().ok_or("a recorded listing")?.agreement;
+                let asked = CatalogRequest::Pin { origin: "kalshi".to_owned(), listing, at_least: env.seq.0 + 1 };
+                let CatalogReply::Pinned(pin) = answer(&exact.follower, asked, Some(&*bodies)) else {
+                    return Err("no pin after a market-only receipt".into());
+                };
+                assert_eq!(pin.catalog_cut, env.seq.0 + 1);
+                assert_eq!(pin.catalog_chain, before);
+                assert_eq!(pin.validate(), Ok(()));
+                checked_tail = true;
+            }
+        }
+        assert!(checked_tail, "the recording includes a market-only tail");
+        assert_eq!(exact.follower.covered(), records);
+        exact.check_overwrite()?;
+        exact.restart(&mut repins)?;
+        let publisher = &exact.follower;
 
         // Every listing the whole fold declares, the catalog pins as the whole fold holds it.
         let declared: Vec<Agreement> = whole.view().resolved_listings().map(|listing| listing.agreement).collect();
         assert!(!declared.is_empty(), "the recording declares listings");
         for listing in &declared {
             let asked = CatalogRequest::Pin { origin: "kalshi".to_owned(), listing: listing.clone(), at_least: 0 };
-            let CatalogReply::Pinned(pin) = answer(&publisher, asked, Some(&*bodies)) else {
+            let CatalogReply::Pinned(pin) = answer(publisher, asked, Some(&*bodies)) else {
                 return Err(format!("the catalog does not pin {}", named(listing)).into());
             };
             assert_eq!(pin.validate(), Ok(()));
-            assert_eq!(pin.catalog_chain, publisher.chain(), "a pin names the catalog's chain");
+            assert_eq!(Some(pin.catalog_chain), publisher.chain(), "a pin names the catalog's chain");
             let expected = whole.view().extract_pin_listing("kalshi", listing, [0; 32], Some(&*bodies))?.ok_or("the whole fold's pin")?;
             assert!(unchained(*pin) == unchained(expected), "the catalog's pin of {} is the whole fold's", named(listing));
         }
 
         // A search by issuer names them all; by kind, those under that registry.
         let found = answer(
-            &publisher,
+            publisher,
             CatalogRequest::Search { issuer: Some("kalshi".to_owned()), kind: None, parent: None, open_at: None, expiring_before: None },
             Some(&*bodies),
         );
@@ -1022,7 +1082,7 @@ mod tests {
         // the epoch, none.
         let closing = |before: exact::instant::UtcInstant| {
             answer(
-                &publisher,
+                publisher,
                 CatalogRequest::Search { issuer: None, kind: None, parent: None, open_at: None, expiring_before: Some(Box::new(before)) },
                 Some(&*bodies),
             )
@@ -1045,7 +1105,7 @@ mod tests {
 
         // What it cannot say, it refuses, saying why.
         let undeclared = Agreement::of(Scoped::of(b"kalshi market", b"KX-NEVER-DECLARED"));
-        let cut = publisher.taken();
+        let cut = publisher.covered();
         let refusals = [
             (CatalogRequest::Pin { origin: "kalshi".to_owned(), listing: undeclared, at_least: 0 }, "the catalog holds no declaration of this listing at its cut"),
             (
@@ -1056,27 +1116,12 @@ mod tests {
             (CatalogRequest::FactorsSince { cut: 0 }, FACTORS_ELSEWHERE),
         ];
         for (asked, said) in refusals {
-            let CatalogReply::Unknown { why, cut: at } = answer(&publisher, asked, Some(&*bodies)) else {
+            let CatalogReply::Unknown { why, cut: at } = answer(publisher, asked, Some(&*bodies)) else {
                 return Err("a refusal is answered Unknown".into());
             };
             assert_eq!(why, said);
             assert_eq!(at, cut, "a refusal states the catalog's cut");
         }
-
-        // The plane's full checkpoints, built from its store as `catalog checkpoint` builds them;
-        // a restart from them stands where the straight fold stands.
-        let every = std::num::NonZeroU64::new(records / 2).ok_or("a recording of more than one record")?;
-        let built = ops::advance(&dir, Some(blobs.clone()), every, ops::Keep::Every, &mut |_| ())?;
-        assert!(!built.is_empty(), "the checkpointer builds the plane's checkpoints");
-        let restored = ops::restore_dir(&dir, Some(blobs), records, |at| ops::begins_run(&tape, at))?
-            .ok_or("the plane's store restarts")?;
-        let mut restarted = restored.publisher;
-        let mut tail = TapeReader::open_at(&tape, Seq(restored.next))?;
-        while let Some(env) = tail.read_next()? {
-            restarted.take(&env)?;
-        }
-        assert_eq!(restarted.taken(), publisher.taken());
-        assert_eq!(restarted.chain(), publisher.chain(), "the restart's chain is the straight fold's");
 
         // Re-pinning, on the recording with pin records in it where capture would record them: the
         // first listing the recording determines after declaring it, pinned as the catalog states
@@ -1089,32 +1134,6 @@ mod tests {
             }
             records
         };
-        // Stop immediately after a real market-only frame. A pin due here must cover
-        // that receipt even if no further catalog fact arrives.
-        let mut tail = Publisher::new(Fold::with_blob_store(blobs_for_repin.clone()).for_plane(plane));
-        let mut checked_tail = false;
-        for env in &records {
-            let before = tail.chain();
-            if tail.take(env)?.is_none() {
-                assert_eq!(tail.chain(), before);
-                assert!(tail.view().cut_u64() < tail.taken());
-                let asked = CatalogRequest::Pin {
-                    origin: "kalshi".to_owned(),
-                    listing: declared.first().ok_or("a recorded listing")?.clone(),
-                    at_least: tail.taken(),
-                };
-                let CatalogReply::Pinned(pin) = answer(&tail, asked, Some(&*bodies)) else {
-                    return Err("no pin after a market-only receipt".into());
-                };
-                assert_eq!(pin.catalog_cut, env.seq.0 + 1);
-                assert_eq!(pin.catalog_chain, before);
-                assert_eq!(pin.validate(), Ok(()));
-                checked_tail = true;
-                break;
-            }
-        }
-        assert!(checked_tail, "the recording includes a market-only tail");
-
         let mut scan = Fold::with_blob_store(blobs_for_repin.clone());
         let mut seen: BTreeSet<Key> = BTreeSet::new();
         let mut determined: Option<(usize, Agreement)> = None;
@@ -1138,7 +1157,7 @@ mod tests {
         }
         let (at, listing) = determined.ok_or("the recording determines a listing it declared earlier")?;
         let key = scoped_key(listing.id());
-        let mut ahead = Publisher::new(Fold::with_blob_store(blobs_for_repin.clone()).for_plane(plane));
+        let mut ahead = Publisher::new(Fold::exact_with_blob_store(blobs_for_repin.clone()));
         for env in records.iter().take(at) {
             ahead.take(env)?;
         }
@@ -1150,47 +1169,33 @@ mod tests {
 
         // Through the pin record: the catalog holds what custody now holds, states none of the
         // pin's facts again, and sends nothing, since the pin states the life the catalog states.
-        let repin_dir = ops::plane_dir(&pinned_tape, &[0xcb; 32], plane);
-        let mut catalog = Publisher::new(Fold::with_blob_store(blobs_for_repin.clone()).for_plane(plane));
-        let mut repin_store = ops::Store::open_dir(&repin_dir, 0)?;
-        // Carried at every receipt, so the checkpointer can build the plane's checkpoint at any step.
-        let mut repin_carry = Carry { every: 1, since: 0, bytes: Vec::new(), at: None };
+        let mut capture = Capture::start(&pinned_tape, blobs_for_repin.clone())?;
         let (send, sent) = mpsc::channel::<(Key, Vec<u8>)>();
         let (refuse, refused) = mpsc::channel::<Key>();
         let mut repins = Repins { queued: BTreeMap::new(), send, refused, bodies: bodies.clone() };
         for env in pinned.iter().take(pin_at) {
-            take(env, &mut catalog, &mut repin_store, &mut repin_carry, &mut repins)?;
+            capture.step(env, &mut repins)?;
         }
-        let before = stated(catalog.view());
-        take(pinned.get(pin_at).ok_or("the pin record")?, &mut catalog, &mut repin_store, &mut repin_carry, &mut repins)?;
-        let after = stated(catalog.view());
+        let before = stated(capture.follower.view());
+        capture.step(pinned.get(pin_at).ok_or("the pin record")?, &mut repins)?;
+        let after = stated(capture.follower.view());
         assert!(
             after == before,
             "a pin states nothing again to a plane that holds what it states: {:?}",
             after.iter().zip(&before).filter(|(now, then)| now != then).collect::<Vec<_>>()
         );
-        assert!(catalog.view().held_pin(&key).is_some_and(|held| held.life() == pin.life()), "custody holds the life the pin record states");
+        assert!(capture.follower.view().held_pin(&key).is_some_and(|held| held.life() == pin.life()), "custody holds the life the pin record states");
         assert_eq!(sent.try_iter().count(), 0, "a pin that comes back stating the life the catalog states sends nothing");
 
         // A restart between the pin record and the determination: the checkpoint carries what
         // custody holds, and comparing every pinned listing on the view as restored sends nothing.
-        repin_store.flush()?;
-        drop(repin_store);
-        let every = std::num::NonZeroU64::new(catalog.taken()).ok_or("a store holding the pin record")?;
-        let built = ops::advance(&repin_dir, Some(blobs_for_repin.clone()), every, ops::Keep::Every, &mut |_| ())?;
-        assert!(!built.is_empty(), "a checkpoint after the pin record");
-        let restored = ops::restore_dir(&repin_dir, Some(blobs_for_repin.clone()), u64::MAX, |cut| ops::begins_run(&pinned_tape, cut))?
-            .ok_or("the plane's store restarts")?;
-        assert_eq!(restored.next, catalog.taken(), "the restart stands just after the pin record");
-        let mut catalog = restored.publisher;
-        assert!(catalog.view().held_pin(&key).is_some_and(|held| held.life() == pin.life()), "a restart restores what custody holds");
-        repins.all(catalog.view(), catalog.chain())?;
+        capture.store.checkpoint(&capture.publisher.chain(), &capture.publisher.snapshot()?)?;
+        capture.restart(&mut repins)?;
+        assert!(capture.follower.view().held_pin(&key).is_some_and(|held| held.life() == pin.life()));
         assert_eq!(sent.try_iter().count(), 0, "after a restart, what custody already holds is not sent");
 
-        // The determination re-pins the listing with it, and nothing else is re-pinned.
-        let mut repin_store = ops::Store::open_dir(&repin_dir, catalog.taken())?;
         for env in pinned.iter().skip(pin_at + 1) {
-            take(env, &mut catalog, &mut repin_store, &mut repin_carry, &mut repins)?;
+            capture.step(env, &mut repins)?;
         }
         let mut pins: Vec<PinListing> = Vec::new();
         for (sent_key, bytes) in sent.try_iter() {
@@ -1209,10 +1214,10 @@ mod tests {
 
         // A pin on its way is not sent twice; refused, the difference stands, so the next
         // comparison sends it again.
-        repins.all(catalog.view(), catalog.chain())?;
+        repins.all(capture.follower.view(), capture.publisher.chain())?;
         assert_eq!(sent.try_iter().count(), 0, "a pin on its way is not sent again");
         refuse.send(key.clone()).map_err(|_| "a refusal named back")?;
-        repins.all(catalog.view(), catalog.chain())?;
+        repins.all(capture.follower.view(), capture.publisher.chain())?;
         let again: Vec<(Key, Vec<u8>)> = sent.try_iter().collect();
         assert!(again.len() == 1 && again.iter().all(|(sent_key, _)| *sent_key == key), "a refused pin goes again at the next comparison");
 
@@ -1225,19 +1230,16 @@ mod tests {
             &repinned_tape,
             &[(at, intake::pin::encode_record(&pin)), (at + 1, intake::pin::encode_record(first_repin))],
         )?;
-        let third_dir = ops::plane_dir(&repinned_tape, &[0xcc; 32], plane);
-        let mut third = Publisher::new(Fold::with_blob_store(blobs_for_repin.clone()).for_plane(plane));
-        let mut third_store = ops::Store::open_dir(&third_dir, 0)?;
-        let mut third_carry = Carry { every: u64::MAX, since: 0, bytes: Vec::new(), at: None };
+        let mut third = Capture::start(&repinned_tape, blobs_for_repin.clone())?;
         let (send, sent) = mpsc::channel::<(Key, Vec<u8>)>();
         let (_refuse, refused) = mpsc::channel::<Key>();
         let mut repins = Repins { queued: BTreeMap::new(), send, refused, bodies: bodies.clone() };
         let mut sends = 0usize;
         let mut came_back = false;
         for env in &repinned {
-            take(env, &mut third, &mut third_store, &mut third_carry, &mut repins)?;
+            third.step(env, &mut repins)?;
             let now = sent.try_iter().count();
-            if is_pin_record(env) && third.view().held_pin(&key).is_some_and(|held| held.life() == first_repin.life()) {
+            if is_pin_record(env) && third.follower.view().held_pin(&key).is_some_and(|held| held.life() == first_repin.life()) {
                 assert_eq!(now, 0, "a re-pin that comes back as what custody holds sends nothing");
                 came_back = true;
             }
@@ -1260,7 +1262,7 @@ mod tests {
         CatalogRequest::Pin { origin: "kalshi".to_owned(), listing: listing.clone(), at_least: 0 }.encode(&mut bytes);
         write_frame(&mut client, &bytes)?;
         let Asked { request, stream, reply_to } = asked.recv()?;
-        reply_to.send((stream, answer(&publisher, request, Some(&*bodies)))).map_err(|_| "the client's reply")?;
+        reply_to.send((stream, answer(publisher, request, Some(&*bodies)))).map_err(|_| "the client's reply")?;
         let reply: CatalogReply = decode_all(&read_frame(&mut client)?.ok_or("the reply frame")?).map_err(|m| format!("{m:?}"))?;
         assert!(matches!(reply, CatalogReply::Pinned(_)), "the socket's reply is the pin");
         // Request a real listing beyond the frontier. Closing only the write
@@ -1270,12 +1272,12 @@ mod tests {
         CatalogRequest::Pin { origin: "kalshi".to_owned(), listing, at_least: u64::MAX }.encode(&mut bytes);
         write_frame(&mut client, &bytes)?;
         let pending = asked.recv()?;
-        assert!(held.due([pending], publisher.taken()).is_empty());
+        assert!(held.due([pending], publisher.covered()).is_empty());
         client.shutdown(std::net::Shutdown::Write)?;
-        assert!(held.due([], publisher.taken()).is_empty());
+        assert!(held.due([], publisher.covered()).is_empty());
         assert_eq!(held.asked.len(), 1);
         drop(client);
-        assert!(held.due([], publisher.taken()).is_empty());
+        assert!(held.due([], publisher.covered()).is_empty());
         assert!(held.asked.is_empty(), "a dead client left a held pin");
 
         std::fs::remove_dir_all(root)?;

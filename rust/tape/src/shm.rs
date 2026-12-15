@@ -140,6 +140,9 @@ const H_TAIL_SEQ: usize = 64;
 const H_FRONT: usize = 72;
 /// The preamble's length in bytes. It starts at `HEADER`.
 const H_PREAMBLE: usize = H_FRONT + std::mem::size_of::<u64>();
+/// Exclusive receipt bound of the last run the writer passed without a record.
+/// Published after all earlier records, independently of the material cursor.
+const H_PASSED: usize = H_PREAMBLE + std::mem::size_of::<u64>();
 
 /// Where the records' region starts behind a preamble of `len` bytes: the first page boundary at
 /// or after its end.
@@ -177,6 +180,7 @@ pub struct RingWriter {
     start: usize,
     capacity: u64,
     head: u64,
+    first: u64,
     next: u64,
     tail: u64,
 }
@@ -220,6 +224,7 @@ impl RingWriter {
         map.atomic_u64(H_TAIL).store(0, Ordering::Release);
         map.atomic_u64(H_TAIL_SEQ).store(first, Ordering::Release);
         map.atomic_u64(H_FRONT).store(0, Ordering::Release);
+        map.atomic_u64(H_PASSED).store(first, Ordering::Release);
         map.atomic_u64(H_MAGIC).store(MAGIC, Ordering::Release);
         // Readers open by name: the complete header is in place before the name exists.
         std::fs::rename(&staging, path)?;
@@ -228,12 +233,26 @@ impl RingWriter {
             start,
             capacity,
             head: 0,
+            first,
             next: first,
             tail: 0,
         })
     }
 
-    /// The least sequence number the next published record may carry: one past the last one's.
+    /// Records before the start of this run belong to the publisher's replay.
+    pub fn first_seq(&self) -> u64 {
+        self.first
+    }
+
+    /// All receipts below this bound have been published or passed.
+    pub fn pass(&mut self, through: u64) {
+        if through > self.next {
+            self.next = through;
+            self.map.atomic_u64(H_PASSED).store(through, Ordering::Release);
+        }
+    }
+
+    /// The least sequence number the next published record may carry.
     pub fn next_seq(&self) -> u64 {
         self.next
     }
@@ -286,7 +305,7 @@ impl RingWriter {
     /// Publish one record. `seq` must be at least [`Self::next_seq`]: numbers increase, and may
     /// skip.
     pub fn publish(&mut self, seq: u64, payload: &[u8]) -> io::Result<()> {
-        if seq < self.next {
+        if seq < self.next_seq() {
             return Err(invalid("ring records are published in increasing sequence"));
         }
         let len = to_u64(payload.len());
@@ -361,6 +380,7 @@ pub struct RingReader {
     writer: u64,
     pos: u64,
     expect: u64,
+    passed: u64,
 }
 
 impl RingReader {
@@ -417,6 +437,7 @@ impl RingReader {
             writer,
             pos: 0,
             expect: 0,
+            passed: 0,
         };
         let (head, next) = reader.published();
         reader.pos = head;
@@ -440,6 +461,12 @@ impl RingReader {
     /// attached): the next record it delivers carries this number or a later one.
     pub fn cut(&self) -> u64 {
         self.expect
+    }
+
+    /// This reader's cut including a record-free suffix witnessed at an
+    /// idle poll. A pass never changes the cursor used to join a step chain.
+    pub fn covered(&self) -> u64 {
+        self.expect.max(self.passed)
     }
 
     /// The writer's exclusive cut: one past the last sequence number published.
@@ -511,11 +538,16 @@ impl RingReader {
         &mut self,
         copy: impl FnOnce(&Self, u64, u64) -> io::Result<()>,
     ) -> io::Result<Next> {
+        // Acquire the pass first. Every record before it is then visible
+        // to the head check. Sampling in reverse order could let a new
+        // record and a pass race between the two loads and hide the record.
+        let passed = self.map.atomic_u64(H_PASSED).load(Ordering::Acquire);
         let (head, _) = self.published();
         let behind = head
             .checked_sub(self.pos)
             .ok_or_else(|| invalid("ring head moved backwards"))?;
         if behind == 0 {
+            self.passed = passed;
             return Ok(Next::Idle);
         }
         if !self.intact() {
@@ -542,7 +574,7 @@ impl RingReader {
             return Ok(self.overrun());
         }
         copied?;
-        if seq < self.expect {
+        if seq < self.covered() {
             return Err(invalid("ring record out of sequence"));
         }
         self.pos += size;
@@ -658,6 +690,35 @@ mod tests {
         }
         let from = published.iter().position(|seq| *seq == first).expect("published");
         assert_eq!(seen, published[from..].to_vec(), "every record the ring holds, with its own number");
+    }
+
+    #[test]
+    fn a_pass_extends_only_a_reader_that_has_taken_the_preceding_records() {
+        let path = scratch("pass");
+        let mut writer = RingWriter::create(&path, 4096, 7, 10, &[]).unwrap();
+        let mut reader = RingReader::open_retained(&path).unwrap();
+        let mut buf = Vec::new();
+        writer.pass(13);
+        assert_eq!(reader.next(&mut buf).unwrap(), Next::Idle);
+        assert_eq!((reader.cut(), reader.covered(), reader.publisher_cut()), (10, 13, 10));
+        assert!(writer.publish(12, b"already passed").is_err());
+        writer.publish(13, b"retained").unwrap();
+        writer.pass(17);
+        writer.pass(15);
+        assert_eq!(reader.covered(), 13);
+        assert_eq!(reader.next_tail(&mut [0; 2]).unwrap(), Next::Record { seq: 13 });
+        assert_eq!(reader.covered(), 14);
+        assert_eq!(reader.next(&mut buf).unwrap(), Next::Idle);
+        assert_eq!((reader.cut(), reader.covered(), reader.publisher_cut()), (14, 17, 14));
+
+        for i in 17..22 {
+            writer.publish(i, &[0; 2048]).unwrap();
+        }
+        writer.pass(25);
+        assert_eq!(reader.next(&mut buf).unwrap(), Next::Overrun { from: 14, to: 22 });
+        assert_eq!(reader.covered(), 22);
+        assert_eq!(reader.next(&mut buf).unwrap(), Next::Idle);
+        assert_eq!((reader.cut(), reader.covered()), (22, 25));
     }
 
     #[test]

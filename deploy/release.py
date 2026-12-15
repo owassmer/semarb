@@ -172,6 +172,23 @@ with tempfile.TemporaryDirectory(dir=releases) as scratch:
 print(json.dumps({'release': str(final), 'files': len(named)}))
 '''
 
+# Stop and disable obsolete timers before replacing the release link. The
+# previous release manifest limits retirement to jobs installed by this desk.
+RETIRE_TIMERS = r"""
+previous_units = Path(desk['current']) / 'systemd'
+for old in sorted(previous_units.glob('*.timer')):
+    if (release / 'systemd' / old.name).exists():
+        continue
+    timer = units / old.name
+    service = timer.with_suffix('.service')
+    if timer.exists() or timer.is_symlink():
+        sh('systemctl', 'disable', '--now', timer.name)
+        timer.unlink(missing_ok=True)
+    if not (release / 'systemd' / service.name).exists() and (service.exists() or service.is_symlink()):
+        sh('systemctl', 'stop', service.name)
+        service.unlink(missing_ok=True)
+"""
+
 # Runs on the desk as root: a new tape, its configuration, the launcher's check, the units.
 START = r"""
 import hashlib, json, os, re, shutil, subprocess, sys, time
@@ -243,6 +260,7 @@ def environment(mandate_args):
 (config / 'capture.env').write_text(environment(''))
 (config / 'recorder.env').write_text(
     f"SEMARB_TAPES_ARCHIVE={host['bucket']['tapes']}\nSEMARB_BLOB_ARCHIVE={host['bucket']['blobs']}\n")
+""" + RETIRE_TIMERS + r"""
 current = Path(desk['current'])
 staged = current.with_name(current.name + '.next')
 if staged.is_symlink():
@@ -400,6 +418,7 @@ env['SEMARB_OPS'] = str(host['ops']['receipts'])
 env['SEMARB_OPS_CARRY'] = str(host['ops']['carry'])
 env['SEMARB_THREAD_CPUS'] = ';'.join(f'{role}={cpus}' for role, cpus in host['cores']['threads']['roles'].items()) if 'cores' in host else ''
 env_path.write_text(''.join(f'{k}={v}\n' for k, v in env.items()))
+""" + RETIRE_TIMERS + r"""
 current = Path(desk['current'])
 staged = current.with_name(current.name + '.next')
 if staged.is_symlink():
