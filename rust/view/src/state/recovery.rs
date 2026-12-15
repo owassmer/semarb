@@ -1667,6 +1667,7 @@ impl View {
                 self.recoveries.active.remove(&key);
                 // The original order was terminal. Reopening the claim is
                 // never a return to pre-send, even if the ACK was lost.
+                self.reserve_notices.changed(&key);
                 reserve.terminal_filled_cut = Some(r.at);
                 if let Some((_, submission)) = self.recoveries.submitted.get(&key) {
                     reserve.dispatch_status = submission.dispatch_status;
@@ -1676,7 +1677,7 @@ impl View {
         }
         for r in new {
             for key in &r.clients {
-                self.open_reserves.remove(key);
+                self.remove_reserve(key);
                 self.committed_filled_loss.remove(key);
                 self.recoveries
                     .active

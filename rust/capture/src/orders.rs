@@ -698,6 +698,7 @@ struct OrderInbox {
     /// Boundary-local cancel cache for live resting orders entered by this boundary, enabling
     /// zero-fold-read guard cancels.
     live_cancels: BTreeMap<LiveOrderKey, CachedLiveOrder>,
+    reserve_cursor: view::state::ReserveCursor,
     /// Breached cached orders ready to cancel immediately (or waiting for a cancel socket /
     /// rate-governor permit without touching the fold).
     pending_guard_cancels: VecDeque<(Option<Instant>, CachedLiveOrder)>,
@@ -2915,33 +2916,25 @@ fn handle_order(
     // Admission reads the actual custody cut and its outstanding local intents.
     let admission = {
         let local = local.clone();
-        let overlay = inbox.pending_intents.clone();
-        let cached_keys: Vec<(LiveOrderKey, u64)> = inbox
-            .live_cancels
-            .iter()
-            .map(|(k, entry)| (k.clone(), entry.enter_intent_seq))
-            .collect();
+        // The boundary is the only writer and waits for this custody read.
+        // Move its exact overlay to the fold and back without copying entries.
+        let overlay = std::mem::take(&mut inbox.pending_intents);
+        let mut cursor = std::mem::take(&mut inbox.reserve_cursor);
+        let live = std::mem::take(&mut inbox.live_cancels);
         let bound = prepared.clone();
         let read = move |folded: &view::Folded| {
             let cut = folded.view.cut_u64();
-            let closed: Vec<LiveOrderKey> = cached_keys
-                .into_iter()
-                .filter(|(key, enter_seq)| {
-                    *enter_seq < cut
-                        && folded
-                            .view
-                            .open_reserves()
-                            .get(key)
-                            .is_none_or(|r| r.terminal_filled_cut.is_some())
-                })
-                .map(|(key, _)| key)
-                .collect();
+            let closed = cursor.closed(
+                &folded.view,
+                live.iter().map(|(key, order)| (key, order.enter_intent_seq)),
+            );
+            let state = (overlay, cursor, live);
             if let Some((origin, listing)) = pin_required {
                 let key = view::scoped_key(listing.id());
                 if folded.view.is_custody_only()
                     && folded.view.held_pin(&key).is_none_or(|pin| pin.origin != origin)
                 {
-                    return (cut, closed, Err(listing));
+                    return (cut, closed, state, Err(listing));
                 }
             }
             let cell_ref = if folded.market.is_apart() {
@@ -2949,6 +2942,7 @@ fn handle_order(
             } else {
                 None
             };
+            let overlay = &state.0;
             let result = (|| match asked {
                 Asked::Request(exercise) => {
                     let mut prep = if let Some(slot) = &bound {
@@ -2964,7 +2958,7 @@ fn handle_order(
                     }
                     let admitted = admit_prepared_with_overlay_and_cell(
                         folded,
-                        &overlay,
+                        overlay,
                         &prep,
                         &local,
                         cell_ref,
@@ -2978,7 +2972,7 @@ fn handle_order(
                 Asked::Wire(wire) => {
                     let admitted = admit_with_overlay_and_cell(
                         folded,
-                        &overlay,
+                        overlay,
                         &wire,
                         &local,
                         cell_ref,
@@ -2986,17 +2980,22 @@ fn handle_order(
                     Ok((HandledSubmission::Wire(wire), admitted))
                 }
             })();
-            (cut, closed, Ok(result))
+            (cut, closed, state, Ok(result))
         };
         ledger.as_custody(read)
     };
     let (handled, admitted) = match admission {
-        Ok((cut, closed, result)) => {
-            inbox.pending_intents.retain(|intent| intent.seq >= cut);
+        Ok((cut, closed, state, result)) => {
+            (inbox.pending_intents, inbox.reserve_cursor, inbox.live_cancels) = state;
+            // Both submission paths append in durable WAL sequence order.
+            let folded = inbox.pending_intents.partition_point(|intent| intent.seq < cut);
+            inbox.pending_intents.drain(..folded);
             inbox.last_reading_cut = inbox.last_reading_cut.max(cut);
             for key in closed {
-                inbox.live_cancels.remove(&key);
-                ledger.guards().release(&key.0, &key.2);
+                if inbox.live_cancels.get(&key).is_some_and(|order| order.enter_intent_seq < cut) {
+                    inbox.live_cancels.remove(&key);
+                    ledger.guards().release(&key.0, &key.2);
+                }
             }
             let result = match result {
                 Ok(result) => result,
@@ -3598,8 +3597,10 @@ fn handle_order(
                                 None
                             }
                         });
+                        let key = (origin.to_owned(), account.to_owned(), client_order_id.to_owned());
+                        inbox.reserve_cursor.register(intent_seq, key.clone());
                         inbox.live_cancels.insert(
-                            (origin.to_owned(), account.to_owned(), client_order_id.to_owned()),
+                            key,
                             CachedLiveOrder {
                                 origin: origin.to_owned(),
                                 account: account.to_owned(),
@@ -3810,8 +3811,10 @@ fn handle_order(
                                 None
                             }
                         };
+                        let key = (origin.to_owned(), account.to_owned(), client_order_id.to_owned());
+                        inbox.reserve_cursor.register(intent_seq, key.clone());
                         inbox.live_cancels.insert(
-                            (origin.to_owned(), account.to_owned(), client_order_id.to_owned()),
+                            key,
                             CachedLiveOrder {
                                 origin: origin.to_owned(),
                                 account: account.to_owned(),

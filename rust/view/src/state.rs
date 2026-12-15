@@ -1586,6 +1586,79 @@ impl Listing {
     }
 }
 
+/// Derived subscription of the order boundary. A clone or a restored
+/// checkpoint must rebuild its own subscription from the live orders.
+#[derive(Default)]
+struct ReserveNotices(std::sync::Mutex<ReserveWatch>);
+
+impl Clone for ReserveNotices {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Default)]
+struct ReserveWatch {
+    owner: std::sync::Weak<()>,
+    watching: BTreeSet<ReserveKey>,
+    changed: BTreeSet<ReserveKey>,
+}
+
+impl ReserveNotices {
+    fn changed(&mut self, key: &ReserveKey) {
+        let watch = self.0.get_mut().expect("reserve notices");
+        if let Some(key) = watch.watching.take(key) {
+            watch.changed.insert(key);
+        }
+    }
+}
+
+/// One cursor follows one live custody fold. A boundary switch, clone or
+/// restore causes a cold rebind. New intents wait for their exclusive cut.
+#[derive(Default)]
+pub struct ReserveCursor {
+    owner: std::sync::Arc<()>,
+    pending: BTreeSet<(u64, ReserveKey)>,
+}
+
+impl ReserveCursor {
+    pub fn register(&mut self, seq: u64, key: ReserveKey) {
+        self.pending.insert((seq, key));
+    }
+
+    pub fn closed<'a>(
+        &mut self,
+        view: &View,
+        live: impl Iterator<Item = (&'a ReserveKey, u64)>,
+    ) -> Vec<ReserveKey> {
+        let mut watch = view.reserve_notices.0.lock().expect("reserve notices");
+        let owner = std::sync::Arc::downgrade(&self.owner);
+        if !watch.owner.ptr_eq(&owner) {
+            self.owner = std::sync::Arc::new(());
+            *watch = ReserveWatch {
+                owner: std::sync::Arc::downgrade(&self.owner),
+                ..ReserveWatch::default()
+            };
+            self.pending = live.map(|(key, seq)| (seq, key.clone())).collect();
+        }
+        while self.pending.first().is_some_and(|(seq, _)| *seq < view.cut_u64()) {
+            let (_, key) = self.pending.pop_first().expect("pending intent");
+            watch.changed.insert(key);
+        }
+        let mut closed = Vec::new();
+        // Removal and reappearance can occur between two reads. Only the
+        // final reserve at this cut determines whether a guard can retire.
+        for key in std::mem::take(&mut watch.changed) {
+            if view.open_reserves.get(&key).is_none_or(|r| r.terminal_filled_cut.is_some()) {
+                closed.push(key);
+            } else {
+                watch.watching.insert(key);
+            }
+        }
+        closed
+    }
+}
+
 /// One canonical world view folded from events.
 #[derive(Default, Clone)]
 pub struct View {
@@ -1635,6 +1708,7 @@ pub struct View {
     accounts: BTreeMap<AccountKey, AccountLedger>,
     funding_index: funding::FundingIndex,
     bindings: readiness::Bindings,
+    reserve_notices: ReserveNotices,
     deliveries: std::sync::OnceLock<physical::Deliveries>,
     pub(crate) depth_events: crate::liquidity::DepthEvents,
     account_positions: BTreeMap<(String, String), AccountPositions>,
@@ -3027,6 +3101,7 @@ impl View {
                                     if let Some(res) = self.open_reserves.get_mut(&rkey) {
                                         if order_is_terminal && res.terminal_filled_cut.is_none() {
                                             res.terminal_filled_cut = Some(cut);
+                                            self.reserve_notices.changed(&rkey);
                                         }
                                     } else if let Some(saved) =
                                         self.released_zero_fill_reserves.remove(&rkey)
@@ -3213,6 +3288,7 @@ impl View {
                     if terminal {
                         if let Some(res) = self.open_reserves.get_mut(&rkey) {
                             res.terminal_filled_cut.get_or_insert(cut);
+                            self.reserve_notices.changed(&rkey);
                         }
                     }
                 }
@@ -3445,7 +3521,7 @@ impl View {
                             r.dispatch_status.is_none() && r.terminal_filled_cut.is_none()
                         }) && !self.names_any_order(&rkey);
                         if safe_to_remove {
-                            self.open_reserves.remove(&rkey);
+                            self.remove_reserve(&rkey);
                         }
                     }
                     DispatchOutcome::Accepted => {
@@ -3454,7 +3530,7 @@ impl View {
                             Some(res) if res.worst_debit.is_zero() && res.worst_loss.is_zero()
                         );
                         if zero_reserve {
-                            if let Some(res) = self.open_reserves.remove(&rkey) {
+                            if let Some(res) = self.remove_reserve(&rkey) {
                                 self.released_zero_fill_reserves
                                     .insert(rkey, (res.asset, res.worst_loss));
                             }
@@ -4561,11 +4637,10 @@ impl View {
                     order.status = "canceled".to_owned();
                 }
                 if let Some(client) = resolved_client {
-                    if let Some(reserve) =
-                        self.open_reserves
-                            .get_mut(&(origin.to_owned(), account.to_owned(), client))
-                    {
+                    let key = (origin.to_owned(), account.to_owned(), client);
+                    if let Some(reserve) = self.open_reserves.get_mut(&key) {
                         reserve.terminal_filled_cut.get_or_insert(cut);
+                        self.reserve_notices.changed(&key);
                     }
                 }
             }
@@ -5235,7 +5310,7 @@ impl View {
                 }
             }
             if due.is_zero() && !committed {
-                self.open_reserves.remove(&rkey);
+                self.remove_reserve(&rkey);
                 self.committed_filled_loss.insert(rkey, (reserve.asset, reserve.worst_loss));
                 self.note_capital_change(cut);
             } else if !due.is_zero() && (committed || due != reserve.worst_debit) {
@@ -6689,6 +6764,11 @@ impl View {
         if terminal {
             self.apply_exercise(&quote_key, cut);
         }
+    }
+
+    fn remove_reserve(&mut self, key: &ReserveKey) -> Option<Reserve> {
+        self.reserve_notices.changed(key);
+        self.open_reserves.remove(key)
     }
 
     pub fn open_reserves(&self) -> &BTreeMap<ReserveKey, Reserve> {
@@ -8802,6 +8882,19 @@ mod tests {
                 governing_term_sources: Vec::new(),
             },
         );
+        let key = ("kalshi".to_owned(), "a".to_owned(), "cid-late-fill".to_owned());
+        let mut cursor = ReserveCursor::default();
+        let live = || std::iter::once((&key, 10));
+        assert!(cursor.closed(&view.view, live()).is_empty());
+        let mut fork = view.clone();
+        fork.view.remove_reserve(&key);
+        let untouched = || live().inspect(|_| panic!("unchanged custody rescanned the cache"));
+        assert!(cursor.closed(&view.view, untouched()).is_empty());
+        // Corrected evidence can reinstate a reservation before the next
+        // admission. The final state decides and the watch must be renewed.
+        let saved = view.view.remove_reserve(&key).expect("submitted reserve");
+        view.view.open_reserves.insert(key.clone(), saved);
+        assert!(cursor.closed(&view.view, untouched()).is_empty());
         view.apply(
             11,
             Stamp {
@@ -8824,6 +8917,10 @@ mod tests {
                 status: "canceled".to_owned(),
             },
         );
+        assert_eq!(cursor.closed(&view.view, untouched()), vec![key.clone()]);
+        assert!(cursor.closed(&view.view, untouched()).is_empty());
+        assert_eq!(cursor.closed(&fork.view, live()), vec![key.clone()]);
+        assert_eq!(cursor.closed(&view.view, live()), vec![key.clone()]);
         // Late exchange fill arrives AFTER terminal zero-fill status!
         view.apply(
             12,
@@ -8845,7 +8942,6 @@ mod tests {
                 fee: Q::zero(),
             },
         );
-        let key = ("kalshi".to_owned(), "a".to_owned(), "cid-late-fill".to_owned());
         let reserve = view.open_reserves().get(&key).expect("reserve still held");
         assert!(reserve.worst_debit == Q::from_u64(10));
         assert!(reserve.terminal_filled_cut.is_some());
@@ -10862,5 +10958,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index, depth_events, deliveries, bindings });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index, depth_events, deliveries, bindings, reserve_notices });
 crate::encoding::record!(OpenSet { members, completed, closed });
