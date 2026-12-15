@@ -318,3 +318,31 @@ def test_catalog_follows_capture_and_retires_only_removed_timer_jobs(tmp_path):
     assert {item.name for item in units.iterdir()} == {
         f"{name}.{ext}" for name in ("semarb-checkpoint", "unrelated") for ext in ("timer", "service")
     }
+
+
+def test_release_score_uses_the_current_run_and_requires_recorded_progress(monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "release", release)
+    advance = load(ROOT / "deploy" / "advance.py", "advance")
+    # Cut and receipt numbers from the first two valuations of the 163330Z run.
+    def row(cut, receipt, at, run=1):
+        return {
+            "decision": {"cut": cut, "evidence": {"market": {"run": run, "wall_ns": at, "gaps": []}},
+                         "columns_total": 0, "search_interrupted": False, "acts": [], "orders": [],
+                         "economics": {}, "sleeves": {}, "cash": "204919/10000",
+                         "capital": {"ledgers": []}},
+            "recorded": {"Ok": f"recorded:{receipt}"}, "sent": [],
+            "timing": {"menus": 0.0, "credal": 0.0, "searches": 0.0},
+        }
+
+    first, second = row(1988, 21299, 20), row(11499, 45835, 30)
+    report = advance.summarize([row(5103018, 13644102, 10, 0), first, second], 20)
+    assert report["multiple_recorded_cuts"]
+    assert len(report["cuts"]) == 2
+    assert report["liquid_usd"] == 20.4919
+    with pytest.raises(ValueError, match="regressed"):
+        advance.summarize([second, first], 20)
+    with pytest.raises(ValueError, match="restarted"):
+        advance.summarize([first, row(11499, 45835, 30, 2)], 20)
+    second["recorded"] = {"Err": "closed"}
+    assert not advance.summarize([first, second], 20)["multiple_recorded_cuts"]

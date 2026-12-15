@@ -2070,6 +2070,18 @@ def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
             if job_payload.get("merge") and mode_key == "release-gate":
                 verdict = merge_onto_cached_verdict(verdict_path, sha)
             return {"state": "cached", "verdict": verdict}
+    if mode_key == "release-gate" and not force:
+        # All clients read the verdict keyed by mode and SHA. A second submitter
+        # can join an active gate only if it already includes every requested action.
+        for active_path in IN_PROGRESS_DIR.glob("*.json"):
+            try:
+                active = json.loads(active_path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                continue
+            if active.get("sha") != sha or verdict_mode_key(active) != mode_key:
+                continue
+            if all(not job_payload.get(flag) or active.get(flag) for flag in ("merge", "all_lanes")):
+                return {"state": "running", "job_id": active_path.stem, "sha": sha, "mode": mode_key}
     if verdict_path.is_file() and (force or job_payload.get("all_lanes")):
         verdict_path.unlink(missing_ok=True)
     dropped_record_path(mode_key, sha).unlink(missing_ok=True)
@@ -2113,6 +2125,9 @@ def queue_rank(data: dict[str, Any]) -> tuple[int, int]:
     on 14 Dec while every new land entered ahead of them (room #2622)."""
     if is_next_land(data):
         return (-2, 0)
+    # A speculative workspace snapshot cannot be staged ahead of a shipping candidate.
+    if data.get("mode") == "release-gate" and str(data.get("ref", "")).startswith("refs/ci/wip-"):
+        return (int(data.get("priority", 2)), 1)
     # A release gate without `--merge` is asked for by `release.py stage`, for the commit a
     # release is staged from, and the builds of its binaries follow it at the same rank. A merge
     # queue candidate's release gate (`--release-gate --merge`) keeps its priority.

@@ -642,7 +642,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.detach:
         out = {
-            "state": "queued",
+            "state": info["state"],
             "sha": sha,
             "mode": status_mode,
             "push_s": round(dt_push, 2),

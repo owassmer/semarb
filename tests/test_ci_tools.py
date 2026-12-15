@@ -1650,3 +1650,23 @@ def test_failed_example_blocks_publication(tmp_path, monkeypatch):
     assert verdict["red_lanes"] == ["examples"]
     assert verdict["status"] == "FAIL"
     assert published == []
+
+
+def test_release_submissions_join_only_a_gate_covering_their_request(tmp_path, monkeypatch):
+    runner = _load("ci_runner")
+    for name in ("IN_PROGRESS_DIR", "QUEUE_DIR", "DROPPED_DIR", "VERDICTS_DIR"):
+        monkeypatch.setattr(runner, name, tmp_path / name)
+    runner.IN_PROGRESS_DIR.mkdir()
+    job = {"sha": "351d6ef4b3a95047911df6671e1c56dfdc5af0d1", "mode": "release-gate",
+           "priority": -1, "merge": True, "submitted_by": "work/pili-wave1@maasym-queue-speed"}
+    active = runner.IN_PROGRESS_DIR / "shipping.json"
+    active.write_text(json.dumps(job))
+    other = dict(job, priority=0, submitted_by="work/pili-wave1@semarb-integration")
+    assert runner.enqueue_job(other)["state"] == "running"
+    assert not runner.QUEUE_DIR.exists()
+    for option in ("force", "all_lanes"):
+        assert runner.enqueue_job(dict(other, **{option: True}))["state"] == "queued"
+    active.write_text(json.dumps(dict(job, merge=False)))
+    assert runner.enqueue_job(other)["state"] == "queued"
+    wip = dict(job, ref="refs/ci/wip-20079593507e", merge=False, priority=2)
+    assert runner.queue_rank(other) < runner.queue_rank(wip)

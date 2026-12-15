@@ -83,11 +83,14 @@ def ci(*args: str) -> str:
 
 # Runs on the gate: lay the release out from the runner's mirror and its built binaries.
 ASSEMBLE = r'''
-import hashlib, json, os, shutil, subprocess, sys, tarfile, io
+import fcntl, hashlib, json, os, shutil, subprocess, sys, tarfile, io
 from pathlib import Path
 host, sha, digests = json.loads(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3])
 gate = host['gate']
 out = Path(gate['staging']) / sha
+out.parent.mkdir(parents=True, exist_ok=True)
+lock = (out.parent / (sha + '.lock')).open('a')
+fcntl.flock(lock, fcntl.LOCK_EX)
 shutil.rmtree(out, ignore_errors=True)
 out.mkdir(parents=True)
 def show(path):
@@ -131,12 +134,14 @@ print(json.dumps({'manifest': hashlib.sha256(lines).hexdigest(), 'files': len(fi
 
 # Runs on the desk as root: unpack under the commit and hold every file to the manifest.
 UNPACK = r'''
-import hashlib, json, os, shutil, subprocess, sys, tarfile, tempfile
+import fcntl, hashlib, json, os, subprocess, sys, tarfile, tempfile
 from pathlib import Path
 host, sha, digest = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
 os.umask(0o077)
 releases = Path(host['desk']['releases'])
 final = releases / sha
+lock = (releases / (sha + '.lock')).open('a')
+fcntl.flock(lock, fcntl.LOCK_EX)
 with tempfile.TemporaryDirectory(dir=releases) as scratch:
     archive = Path(scratch) / 'release.tar'
     subprocess.run(['gcloud', 'storage', 'cp', '--quiet', f"{host['bucket']['staging']}/{sha}.tar", str(archive)],
@@ -167,8 +172,12 @@ with tempfile.TemporaryDirectory(dir=releases) as scratch:
     for name in named:
         (root / name).chmod(0o700 if name in executable else 0o600)
     if final.exists():
-        shutil.rmtree(final)
-    os.rename(root, final)
+        # A concurrent promotion may already be executing this directory.
+        if final.is_symlink() or (final / 'binaries.sha256').read_bytes() != lines:
+            raise SystemExit('installed release has another manifest')
+        subprocess.run(['sha256sum', '--quiet', '-c', 'binaries.sha256'], cwd=final, check=True)
+    else:
+        os.rename(root, final)
 print(json.dumps({'release': str(final), 'files': len(named)}))
 '''
 
@@ -392,7 +401,7 @@ print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'word'
 
 # Runs on the desk as root: the tape capture records moves to another staged release.
 UPGRADE = r"""
-import hashlib, json, os, re, subprocess, sys, time
+import fcntl, hashlib, json, os, re, subprocess, sys, time
 from pathlib import Path
 host, sha, digest = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
 desk = host['desk']
@@ -403,6 +412,11 @@ def sh(*argv, check=True):
     return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=check).stdout.decode()
 if hashlib.sha256((release / 'binaries.sha256').read_bytes()).hexdigest() != digest:
     raise SystemExit('the staged release is not the one named')
+lock = (root / 'release.lock').open('a')
+fcntl.flock(lock, fcntl.LOCK_EX)
+if len(sys.argv) > 4 and any(Path(desk[name]).resolve().name != sys.argv[4] for name in ('current', 'decide')):
+    raise SystemExit('release changed during staging')
+subprocess.run(['sha256sum', '--quiet', '-c', 'binaries.sha256'], cwd=release, check=True)
 env_path = config / 'capture.env'
 env = dict(line.split('=', 1) for line in env_path.read_text().splitlines() if line)
 tape = env['SEMARB_TAPE']
