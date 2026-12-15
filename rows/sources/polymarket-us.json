@@ -31,7 +31,7 @@
       "rest/events_totals": "catalog",
       "rest/events_props": "catalog",
       "rest/events_closed": "catalog",
-      "rest/markets": "catalog",
+      "rest/markets": ["custody", "catalog"],
       "rest/book": ["custody", "market", "catalog"],
       "rest/orders": "custody",
       "rest/order": "custody",
@@ -869,10 +869,11 @@
           "from": "wss://api.polymarket.us/v1/ws/private",
           "through": "SUBSCRIPTION_TYPE_RFQ"
         },
+        {"doc_key": "pmus_market_slug_openapi", "sha256": "183c268c6313ec3e1f918433f845e82c76f672ac7de64e80d33717f434196682", "file": "sources/183c268c6313ec3e1f918433f845e82c76f672ac7de64e80d33717f434196682.json", "from": "Get Market By Slug", "through": "MarketService_GetMarketBySlug"},
         {"doc_key": "pmus_rfqs_openapi", "sha256": "1fc9a29648d8b601e2a688381f94a283092112d4aedca457817df2f7d8f98619", "file": "sources/1fc9a29648d8b601e2a688381f94a283092112d4aedca457817df2f7d8f98619.json", "from": "\"operationId\": \"RFQAPI_GetRFQs\",", "through": "\"RFQ_STATUS_OPEN\","},
         {"doc_key": "pmus_combos_guide", "sha256": "8f76a7ccb13f1545e5119233efccbb3803ac46a4d0cd4cf398a9306cab13ac8b", "file": "sources/8f76a7ccb13f1545e5119233efccbb3803ac46a4d0cd4cf398a9306cab13ac8b.md", "from": "Load open RFQs with `GetRFQs { status: RFQ_STATUS_OPEN }`.", "through": "Load open RFQs with `GetRFQs { status: RFQ_STATUS_OPEN }`."}
       ],
-      "why": "Complete declarative Polymarket US REST discovery (open/closed events, incentives, balances, orders, positions, genesis activities), 4-shard diff-chunked /v1/ws/markets (<=100 slugs/sub), and authenticated /v1/ws/private. GET /v1/events nests only an event's primary markets: it states marketCounts.numSpreadsAndTotalsMarkets and nests none of them, and it nests one market type alone when asked for it (marketTypes, an exploded array of strings in the events OpenAPI). So the open events are walked four times: as they come (the primary markets), for their spreads, for their totals and for their props, each market declared under the event that nests it. The first three subscribe the books of what they nest. The props walk subscribes none: no props market has an incentive program, and a props book is subscribed when something prices it.",
+      "why": "Complete declarative Polymarket US REST discovery (open/closed events, incentives, balances, orders, positions, genesis activities), 4-shard diff-chunked /v1/ws/markets (<=100 slugs/sub), and authenticated /v1/ws/private. GET /v1/events nests only an event's primary markets: it states marketCounts.numSpreadsAndTotalsMarkets and nests none of them, and it nests one market type alone when asked for it (marketTypes, an exploded array of strings in the events OpenAPI). Each distinct open order marketSlug also requests its own market, since a resting obligation can survive omission from the event walks. So the open events are walked four times: as they come (the primary markets), for their spreads, for their totals and for their props, each market declared under the event that nests it. The first three subscribe the books of what they nest. The props walk subscribes none: no props market has an incentive program, and a props book is subscribed when something prices it.",
       "scope": {
         "role": null,
         "when": []
@@ -905,6 +906,24 @@
             "every_n_cycles": 1,
             "phase_offset": 0,
             "states_whole_set": "open order"
+          },
+          {
+            "channel": "rest/markets",
+            "path": "/v1/market/slug/{slug}",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": true,
+            "priority": "live_discovery",
+            "key_query": {
+              "parameter": "slug",
+              "batch_size": 1,
+              "inputs": [{"channel": "rest/orders", "array": "orders", "fields": ["marketSlug"]}]
+            },
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
           },
           {
             "channel": "rest/positions",
