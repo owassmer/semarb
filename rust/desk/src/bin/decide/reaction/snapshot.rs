@@ -63,13 +63,13 @@ impl Snapshot {
         })
     }
 
-    pub(crate) fn freeze(
+    pub(crate) fn freeze<'a>(
         &mut self,
         market: &Market,
         source: &mut Markets,
         scoped: &Scoped,
         fixings: &Fixings,
-        dependencies: &BTreeMap<(String, Key), Vec<QuoteGuard>>,
+        guards: impl Iterator<Item = &'a QuoteGuard>,
         menu: [u8; 32],
     ) -> Result<(), String> {
         self.prices.clear();
@@ -99,7 +99,7 @@ impl Snapshot {
                 listing: Agreement::of(Name::of(&listing.0, &listing.1)),
             });
         }
-        for guard in dependencies.values().flatten() {
+        for guard in guards {
             capture(&guard.source);
         }
         for branch in fixings.values().flatten() {

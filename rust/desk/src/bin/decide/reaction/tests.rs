@@ -349,7 +349,7 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
             &mut source,
             &priced,
             &Default::default(),
-            &guards,
+            guards.values().flatten(),
             version,
         )
         .unwrap();

@@ -568,6 +568,7 @@ fn save_seed_evidence(path: &Path, seed: &SeedEvidence) -> Result<(), String> {
 /// Borrowed view of `Evidence` so `live()` and `shadow()` decide with zero deep-clones of
 /// `LoweredJointRelation` (40k+ factors), `Fills`, and `Rewards`.
 struct EvidenceRef<'a> {
+    interrupted_branch: Option<usize>,
     market: Option<market::Read>,
     cut: u64,
     gaps: &'a [(u64, u64)],
@@ -587,6 +588,7 @@ struct EvidenceRef<'a> {
 impl Evidence {
     fn as_ref(&self) -> EvidenceRef<'_> {
         EvidenceRef {
+            interrupted_branch: None,
             market: None,
             cut: self.cut,
             gaps: &self.gaps,
@@ -690,6 +692,7 @@ fn prepare_at(
         refusals: obs_refused,
         regions: fixings,
         dependencies,
+        conditional,
         by_engine,
     } = obs.laws(lowered, &scoped, issued, kinds, view)?;
     for (reason, n) in obs_refused {
@@ -703,7 +706,9 @@ fn prepare_at(
     let menu = menu_digest(&scoped);
     let obs_law_count = obs_laws.laws.len();
     if let Some((snapshot, source)) = reaction {
-        snapshot.freeze(&view.market, source, &scoped, &fixings, &dependencies, menu)?;
+        let guards = dependencies.values().flatten()
+            .chain(conditional.iter().flat_map(|law| &law.guards));
+        snapshot.freeze(&view.market, source, &scoped, &fixings, guards, menu)?;
     }
     // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
     let (credal, refused) = CredalSet::from_system_one(lowered, &source_risk(2), kinds)?;
@@ -718,6 +723,9 @@ fn prepare_at(
     }
     let fill_law_count = fill_laws.laws.len();
     credal = credal.with(fill_laws);
+    // Latent reads and incentives are contemporaneous. Only the settlement
+    // and fill prefix can be conditioned on a future observation.
+    let branch_laws = credal.laws.len();
     // Optional live Z* `JointRead`s (strictly opt-in via `--zstar-reads`, zero auto-discover).
     let mut zstar_law_count = 0usize;
     let mut predicted_orders = Vec::new();
@@ -745,6 +753,7 @@ fn prepare_at(
     }).collect();
     credal = credal.with(reward_laws);
 
+    let interrupted_branch = evidence.interrupted_branch;
     let mut ev_obj = json!({
         "cut": evidence.cut,
         "gaps": evidence.gaps,
@@ -794,22 +803,25 @@ fn prepare_at(
                 ActKind::UnwindPosition | ActKind::Hold | ActKind::CancelOrder => Sleeve::SpreadMm,
             }
         };
-        let Priced {
-            joint,
-            decision,
-            rates: priced,
-            searches,
-        } = decide_priced_with_sleeves(
-            &scoped,
-            &bankroll,
-            &credal,
-            &rates,
-            proposer::factored::envelope::Goal::Publish,
-            &sleeves,
-            Some(&sleeve_of),
-            search_budget,
-            force_budget_hit,
-        )?;
+        let conditional::Bundle { priced, mut requests, sleeve_orders, branches, acts, active, interrupted } =
+            conditional::price(conditional::Pricing {
+                scoped: &scoped,
+                bankroll: &bankroll,
+                credal: &credal,
+                contingent: &conditional,
+                branch_base: &credal.laws[..branch_laws],
+                interrupted_branch,
+                rates: &rates,
+                sleeves: &sleeves,
+                sleeve_of: &sleeve_of,
+                search_budget,
+                force_budget_hit,
+                times: &times,
+                fixings: &fixings,
+                dependencies: &dependencies,
+                issued, menu, chain, cut, deadline_monotonic_ns,
+            })?;
+        let Priced { joint, decision, rates: priced, searches } = priced;
         let t2 = Instant::now();
         let t3 = t2;
         let timing = json!({
@@ -821,26 +833,19 @@ fn prepare_at(
             "scopes_kept": joint.problem.domain.scopes.len(),
             "menu_stages": scoped.timing,
         });
-        let (mut requests, sleeve_orders) = requests_with_sleeves(
-            &joint,
-            &decision,
-            &bankroll,
-            &times,
-            &fixings,
-            &dependencies,
-            issued,
-            menu,
-            chain,
-            cut,
-            deadline_monotonic_ns,
-            &sleeve_of,
-        )?;
         let authorizations =
             authorize_requests(&mut requests, |request| times.observed(request, issued_at))?;
         let mut record = record(
             &joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests,
         );
-        record["economics"] = economics(&joint, &decision, &bankroll, &requests, &incentives, &by_engine)?;
+        record["economics"] = economics(&joint, &decision, &bankroll, &requests[..active], &incentives, &by_engine)?;
+        if let Some(index) = interrupted {
+            ev_obj["interrupted_branch"] = json!(index);
+        }
+        if !branches.is_empty() {
+            record["branches"] = Value::Array(branches);
+            record["acts"].as_array_mut().ok_or("missing decision acts")?.extend(acts);
+        }
         record["authorizations"] = Value::Array(authorizations);
         if !sleeve_orders.is_empty() {
             record["order_attribution"] = json!(sleeve_orders);
@@ -1037,7 +1042,7 @@ fn parse_zstar_joint_read(val: &Value, max_cut: u64) -> Option<JointRead> {
 fn order_guards(
     leg: &desk::outcome::Leg,
     times: &InputTimes,
-    fixings: &Fixings,
+    regions: Option<&[desk::outcome::observation::FixingRegion]>,
     issued: view::Stamp,
     mut deadline: u64,
 ) -> Result<(Vec<QuoteGuard>, u64), String> {
@@ -1050,7 +1055,7 @@ fn order_guards(
             .ok_or("maker lacks priced book")?;
         guards.push(touch.guard(&leg.origin, listing, leg.side, &leg.limit)?);
     }
-    if let Some(regions) = fixings.get(&(leg.origin.clone(), leg.listing.clone())) {
+    if let Some(regions) = regions {
         let mut active = regions.iter().filter(|r| r.contains(&r.reference));
         let branch = active.next().ok_or("reference outside certified fixing regions")?;
         if active.next().is_some() {
@@ -1116,6 +1121,7 @@ fn requests_with_sleeves(
     cut: u64,
     deadline_monotonic_ns: u64,
     sleeve_of: &dyn Fn(&Column) -> Sleeve,
+    branch: Option<&desk::outcome::observation::ConditionalLaw>,
 ) -> Result<(Vec<OrderRequest>, Vec<SleeveOrderRecord>), String> {
     let (send, cancel) = orders(joint, decision)?;
     let pred_return = decision_predicted_return(joint, decision);
@@ -1157,10 +1163,17 @@ fn requests_with_sleeves(
         if leg.quote.is_some() && leg_index != 0 {
             continue;
         }
-        let (mut guards, mut deadline_monotonic_ns) =
-            order_guards(&leg, times, fixings, issued, deadline_monotonic_ns)?;
-        if let Some(inputs) = dependencies.get(&(leg.origin.clone(), leg.listing.clone())) {
+        let claim = (leg.origin.clone(), leg.listing.clone());
+        let replaced = branch.is_some_and(|b| b.claims.contains(&claim));
+        let (mut guards, mut deadline_monotonic_ns) = order_guards(
+            &leg, times, if replaced { None } else { fixings.get(&claim).map(Vec::as_slice) },
+            issued, deadline_monotonic_ns,
+        )?;
+        if let Some(inputs) = dependencies.get(&claim).filter(|_| !replaced) {
             guards.extend_from_slice(inputs);
+        }
+        if let Some(branch) = branch {
+            guards.extend_from_slice(&branch.guards);
         }
         let listing = Agreement::of(Name::of(&leg.listing.0, &leg.listing.1));
         let act = match &leg.quote {
@@ -1331,27 +1344,7 @@ fn record(
         Some(Tier::CertifiedSurplus) => json!("certified_surplus"),
         Some(Tier::CredalGrowth) => json!("credal_growth"),
     };
-    let mut columns = Vec::new();
-    for (c, (column, units)) in joint.columns.iter().zip(&decision.units).enumerate() {
-        if *units == column.hold {
-            continue;
-        }
-        let source = match &column.source {
-            Source::Menu { scope, alternative } => {
-                json!({"menu": hex(&scoped.menus[*scope].id), "alternative": alternative})
-            }
-            Source::Working { scope, order } => {
-                json!({"menu": hex(&scoped.menus[*scope].id), "working": order})
-            }
-        };
-        columns.push(json!({
-            "column": c,
-            "kind": format!("{:?}", column.kind),
-            "source": source,
-            "units": ratio(units),
-            "hold": ratio(&column.hold),
-        }));
-    }
+    let columns = decision_acts(joint, decision, scoped);
     let refusals: BTreeMap<&String, &u64> = decision.refusals.iter().collect();
     json!({
         "cut": cut,
@@ -1376,6 +1369,31 @@ fn record(
         "orders": requests.iter().map(|r| r.client_order_id.clone()).collect::<Vec<_>>(),
         "refusals": refusals,
     })
+}
+
+fn decision_acts(joint: &Joint, decision: &Decision, scoped: &Scoped) -> Vec<Value> {
+    let mut columns = Vec::new();
+    for (c, (column, units)) in joint.columns.iter().zip(&decision.units).enumerate() {
+        if *units == column.hold {
+            continue;
+        }
+        let source = match &column.source {
+            Source::Menu { scope, alternative } => {
+                json!({"menu": hex(&scoped.menus[*scope].id), "alternative": alternative})
+            }
+            Source::Working { scope, order } => {
+                json!({"menu": hex(&scoped.menus[*scope].id), "working": order})
+            }
+        };
+        columns.push(json!({
+            "column": c,
+            "kind": format!("{:?}", column.kind),
+            "source": source,
+            "units": ratio(units),
+            "hold": ratio(&column.hold),
+        }));
+    }
+    columns
 }
 
 /// What System One stated at the cut, as the decision used it: its claims and readings, its
@@ -1872,6 +1890,7 @@ impl Tally {
         let (census, digest) = self.evidence_metadata();
         let lowered = self.kept.as_ref().ok_or("missing lowered relation")?;
         Ok(EvidenceRef {
+            interrupted_branch: None,
             market: None,
             cut: self.cut,
             gaps: &self.gaps,
@@ -2256,8 +2275,8 @@ impl InputTimes {
             };
             touch.own(leg.side)?;
         }
-        if fixings.contains_key(&key) {
-            let (guards, deadline) = order_guards(leg, self, fixings, issued, 0)?;
+        if let Some(regions) = fixings.get(&key) {
+            let (guards, deadline) = order_guards(leg, self, Some(regions), issued, 0)?;
             first = self.oldest(first, &guards, at)?;
             if deadline <= at {
                 return Err("fixing expired at decision cut".into());
@@ -2983,6 +3002,8 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 ));
             }
             let mut priced_evidence = evidence.as_ref();
+            priced_evidence.interrupted_branch = recorded["evidence"].get("interrupted_branch")
+                .map(|n| serde_json::from_value(n.clone())).transpose().map_err(|e| e.to_string())?;
             priced_evidence.market = market.clone().map(serde_json::from_value)
                 .transpose().map_err(|e| format!("market evidence at {cut}: {e}"))?;
             let mut made = decide_at(
@@ -3874,7 +3895,7 @@ mod tests {
         ])]);
         let mut times = InputTimes::at(&Folded::default());
         times.makers.insert(key.clone(), MakerTouch { bid: Some(q(45, 100)), ask: None });
-        let (taking, deadline) = order_guards(&ioc, &times, &fixings, issued, 0).unwrap();
+        let (taking, deadline) = order_guards(&ioc, &times, fixings.get(&key).map(Vec::as_slice), issued, 0).unwrap();
         assert_eq!(deadline, 1_000_000_016);
         assert!(matches!(
             taking.as_slice(),
@@ -3882,18 +3903,18 @@ mod tests {
                 if *low == q(4_999_970, 100)
         ));
         let sell = make_leg(Side::Sell, LimitMode::IOC, q(45, 100));
-        let (against, deadline) = order_guards(&sell, &times, &fixings, issued, 800).unwrap();
+        let (against, deadline) = order_guards(&sell, &times, fixings.get(&key).map(Vec::as_slice), issued, 800).unwrap();
         assert_eq!(deadline, 800);
         assert!(taking == against);
 
         // 2. Resting buy at 0.45 gets BOTH own-book guard (low=0.45) AND exact BRTI stream guard
         //    (low = 60 * 49999.995 - 59 * 50000 = 49999.70).
         let resting_buy = make_leg(Side::Buy, LimitMode::POST_ONLY, q(45, 100));
-        let (guards, _) = order_guards(&resting_buy, &times, &fixings, issued, 0).unwrap();
+        let (guards, _) = order_guards(&resting_buy, &times, fixings.get(&key).map(Vec::as_slice), issued, 0).unwrap();
         fixings.get_mut(&key).unwrap().push(region(None, None));
-        assert!(order_guards(&ioc, &times, &fixings, issued, 0).is_err());
+        assert!(order_guards(&ioc, &times, fixings.get(&key).map(Vec::as_slice), issued, 0).is_err());
         fixings.get_mut(&key).unwrap().truncate(1);
-        assert!(order_guards(&ioc, &times, &fixings, issued, 0).is_err());
+        assert!(order_guards(&ioc, &times, fixings.get(&key).map(Vec::as_slice), issued, 0).is_err());
         assert_eq!(guards.len(), 2);
         assert!(matches!(
             &guards[0],
@@ -4071,7 +4092,7 @@ mod tests {
         let book_event = view::Event::BookSnapshot {
             origin: "polymarket-us".into(),
             stream_id: 1,
-            listing: listing_ag,
+            listing: listing_ag.clone(),
             extent: exact::schema::BookExtent::Full,
             bids: vec![exact::schema::BookLevel {
                 price: q(52, 100),
@@ -4099,10 +4120,11 @@ mod tests {
         let unpriced = desk::outcome::joint::decide_priced(&scoped, &bankroll, &fill_laws, &rates)
             .expect("unpriced exit");
         assert!(unpriced.decision.tier.is_none());
+        let prior = fill_laws.clone();
         fill_laws.laws.push(desk::outcome::credal::Law::World {
             at: vec![(
                 "polymarket-us".into(),
-                listing_key,
+                listing_key.clone(),
                 desk::outcome::Resolution::Determined(Q::zero()),
             )],
             lower: q(9, 10),
@@ -4123,6 +4145,7 @@ mod tests {
             1,
             0,
             &|_| Sleeve::CertifiedSurplus,
+            None,
         )
         .expect("requests");
         assert_eq!(reqs.len(), 1, "expected 1 unwind order, got {}", reqs.len());
@@ -4138,6 +4161,53 @@ mod tests {
             reqs[0].guards.is_empty(),
             "IOC unwind must emit no resting guards"
         );
+
+        // A future book band supplies the missing settlement law. Even a
+        // second qualifying crossing cannot sell the same inventory twice.
+        let claim = ("polymarket-us".to_string(), listing_key);
+        let branch = |low| desk::outcome::observation::ConditionalLaw {
+            claims: vec![claim.clone()],
+            guards: vec![QuoteGuard {
+                source: GuardSource::Book { origin: claim.0.clone(), listing: listing_ag.clone() },
+                low: Some(low),
+                high: None,
+            }],
+            valid_until_ns: stamp.monotonic_ns + 1000,
+            credal: CredalSet { laws: vec![fill_laws.laws.last().unwrap().clone()] },
+        };
+        let contingent = [branch(q(55, 100)), branch(q(56, 100))];
+        let times = InputTimes::at(&folded);
+        let price = |interrupted_branch| conditional::price(conditional::Pricing {
+            scoped: &scoped,
+            bankroll: &bankroll,
+            credal: &prior,
+            rates: &rates,
+            contingent: &contingent,
+            branch_base: &prior.laws,
+            interrupted_branch,
+            sleeves: &SleeveLedger::new(),
+            sleeve_of: &|_| Sleeve::CertifiedSurplus,
+            search_budget: None,
+            force_budget_hit: false,
+            times: &times,
+            fixings: &Fixings::new(),
+            dependencies: &BTreeMap::from([(claim.clone(), contingent[1].guards.clone())]),
+            issued: stamp,
+            menu: [0; 32],
+            chain: [0; 32],
+            cut: 1,
+            deadline_monotonic_ns: 0,
+        }).expect("price the guarded unwind");
+        let armed = price(None);
+        assert_eq!(armed.active, 0);
+        assert_eq!(armed.requests.len(), 1);
+        assert_eq!(armed.acts.len(), 1);
+        assert_eq!(armed.sleeve_orders.len(), 1);
+        assert!(armed.requests[0].guards == contingent[0].guards);
+        assert_eq!(armed.requests[0].deadline_monotonic_ns, contingent[0].valid_until_ns);
+        assert_eq!(armed.branches[1]["refusal"], "shared exposure or depth");
+        assert!(price(Some(0)).requests.is_empty());
+        assert!(price(Some(1)).requests == armed.requests);
     }
 
     #[test]

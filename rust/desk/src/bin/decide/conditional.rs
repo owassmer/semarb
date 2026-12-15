@@ -1,13 +1,262 @@
 //! Bind conditional entries to the exact market snapshot used to fund them.
 //! Replay restores only the physical cell address from the WAL. The price,
 //! epoch, source, clock and dependency order come from the replayed market.
-use super::{reaction, validity_ns, Made};
+use super::{
+    decide_priced_with_sleeves, reaction, requests_with_sleeves, validity_ns, BankrollState,
+    Column, CredalSet, Fixings, InputTimes, Key, Made, Priced, QuoteGuard, Scoped, Sleeve,
+    SleeveLedger, SleeveOrderRecord, Q,
+};
+use std::time::{Duration, Instant};
+use desk::outcome::{credal::Law, joint::Joint, observation::ConditionalLaw};
+use exact::{certificate::Verdict, sparse::check_sparse_primal};
 use desk::hot_path::market::{Bindings, Dependency, Input, Publication};
 use desk::outcome::menu::{book_liveness_map, book_observed_ns};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use view::{Act, DecisionRef, GuardSource, Market, OrderRequest};
+
+pub(super) struct Pricing<'a> {
+    pub scoped: &'a Scoped,
+    pub bankroll: &'a BankrollState,
+    pub credal: &'a CredalSet,
+    pub contingent: &'a [ConditionalLaw],
+    pub branch_base: &'a [Law],
+    pub rates: &'a BTreeMap<view::state::AccountKey, Q>,
+    pub sleeves: &'a SleeveLedger,
+    pub sleeve_of: &'a dyn Fn(&Column) -> Sleeve,
+    pub search_budget: Option<Duration>,
+    pub force_budget_hit: bool,
+    pub interrupted_branch: Option<usize>,
+    pub times: &'a InputTimes,
+    pub fixings: &'a Fixings,
+    pub dependencies: &'a BTreeMap<(String, Key), Vec<QuoteGuard>>,
+    pub issued: view::Stamp,
+    pub menu: [u8; 32],
+    pub chain: [u8; 32],
+    pub cut: u64,
+    pub deadline_monotonic_ns: u64,
+}
+
+pub(super) struct Bundle {
+    pub priced: Priced,
+    pub requests: Vec<OrderRequest>,
+    pub sleeve_orders: Vec<SleeveOrderRecord>,
+    pub active: usize,
+    pub interrupted: Option<usize>,
+    pub branches: Vec<Value>,
+    pub acts: Vec<Value>,
+}
+
+impl Pricing<'_> {
+    fn solve(&self, credal: &CredalSet, budget: Option<Duration>) -> Result<Priced, String> {
+        decide_priced_with_sleeves(
+            self.scoped, self.bankroll, credal, self.rates,
+            proposer::factored::envelope::Goal::Publish, self.sleeves,
+            Some(self.sleeve_of), budget, self.force_budget_hit,
+        )
+    }
+
+    fn requests(
+        &self,
+        priced: &Priced,
+        branch: Option<&ConditionalLaw>,
+    ) -> Result<(Vec<OrderRequest>, Vec<SleeveOrderRecord>), String> {
+        let deadline = match (self.deadline_monotonic_ns, branch) {
+            (0, Some(law)) => law.valid_until_ns,
+            (limit, Some(law)) => limit.min(law.valid_until_ns),
+            (limit, None) => limit,
+        };
+        requests_with_sleeves(
+            &priced.joint, &priced.decision, self.bankroll, self.times,
+            self.fixings, self.dependencies, self.issued, self.menu, self.chain,
+            self.cut, deadline, self.sleeve_of, branch,
+        )
+    }
+}
+
+// A crossing replaces the old observation, even if the new bound is vacuous.
+// A joint event mentioning any replaced claim cannot be kept in part.
+fn replace(base: &[Law], branch: &ConditionalLaw) -> CredalSet {
+    let affected = |origin: &String, listing: &Key| {
+        branch.claims.iter().any(|(o, k)| o == origin && k == listing)
+    };
+    let retained = base.iter().filter(|law| match law {
+        Law::World { at, .. } => !at.iter().any(|(o, k, _)| affected(o, k)),
+        Law::ConditionalFill { order, .. } => {
+            !affected(&order.origin, &order.listing) || branch.credal.laws.iter().any(|bound| {
+                matches!(bound, Law::World { at, .. } if at.iter().any(|(o, k, _)| *o == order.origin && *k == order.listing))
+            })
+        }
+        // Settlement identities and measured marginal contacts remain
+        // binding when an observation changes.
+        Law::Rows { .. } | Law::Combination { .. } | Law::Contact { .. }
+        | Law::Event { .. } | Law::Accrual(_) => true,
+    });
+    CredalSet { laws: retained.chain(&branch.credal.laws).cloned().collect() }
+}
+
+// A repriced leg can move every combination above it, including nested
+// combinations. Walk the settlement graph even when the leg has no book.
+fn dependents(laws: &[Law]) -> BTreeMap<&Key, Vec<&Key>> {
+    let mut outputs = BTreeMap::<_, Vec<_>>::new();
+    for law in laws {
+        if let Law::Combination { output, legs, .. } = law {
+            for (leg, _) in legs {
+                outputs.entry(leg).or_default().push(output);
+            }
+        }
+    }
+    outputs
+}
+
+fn affected_claims<'a>(
+    law: &'a ConditionalLaw,
+    outputs: &BTreeMap<&'a Key, Vec<&'a Key>>,
+) -> BTreeSet<(&'a String, &'a Key)> {
+    let mut pending: Vec<_> = law.claims.iter().map(|(o, k)| (o, k)).collect();
+    let mut affected = BTreeSet::new();
+    while let Some((origin, key)) = pending.pop() {
+        if affected.insert((origin, key)) {
+            if let Some(next) = outputs.get(key) {
+                pending.extend(next.iter().map(|output| (origin, *output)));
+            }
+        }
+    }
+    affected
+}
+
+// Exercise is one-shot per native column. Never spend the proceeds of a
+// pending cancellation, nor assume that two disjoint price bands are OCO.
+fn combined(joint: &Joint, reserved: &[Q], next: &Priced) -> Result<Option<Vec<Q>>, String> {
+    if joint.hold != next.joint.hold
+        || joint.columns.len() != next.joint.columns.len()
+        || joint.columns.iter().zip(&next.joint.columns).any(|(a, b)| {
+            a.source != b.source || a.units != b.units
+        })
+        || joint.reserved != next.joint.reserved
+        || reserved.len() != joint.columns.len()
+        || next.decision.units.len() != reserved.len()
+    {
+        return Err("contingent portfolio changed its funding coordinates".into());
+    }
+    let mut total = reserved.to_vec();
+    for ((used, selected), held) in total.iter_mut().zip(&next.decision.units).zip(&joint.hold) {
+        if selected == held {
+            continue;
+        }
+        if used != held || selected.sub(held).is_negative() {
+            return Ok(None);
+        }
+        *used = selected.clone();
+    }
+    let problem = &joint.problem;
+    let Ok(point) = proposer::factored::hold_point(problem, &total) else {
+        return Ok(None);
+    };
+    match check_sparse_primal(&problem.portfolio_a, &problem.portfolio_b, &point) {
+        Verdict::Established { checked: true } => {}
+        Verdict::Rejected { .. } => return Err("invalid contingent funding certificate".into()),
+        Verdict::Refuted { .. } | Verdict::Established { checked: false } => return Ok(None),
+    }
+    Ok(joint.shared_depth_available(&total)?.then_some(total))
+}
+
+pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
+    let start = Instant::now();
+    let priced = input.solve(input.credal, input.search_budget)?;
+    let (requests, sleeve_orders) = input.requests(&priced, None)?;
+    let mut out = Bundle {
+        priced, active: requests.len(), requests, sleeve_orders,
+        branches: Vec::new(), acts: Vec::new(), interrupted: None,
+    };
+    if input.contingent.is_empty() || out.priced.decision.timed_out {
+        return Ok(out);
+    }
+    let joint = &out.priced.joint;
+    // Only a native column can turn a forecast into an order. Index those
+    // coordinates once, before running any additional portfolio searches.
+    let outputs = dependents(input.branch_base);
+    let listings: BTreeSet<_> = joint.columns.iter()
+        .flat_map(|column| &column.unit)
+        .map(|leg| (&leg.origin, &leg.listing))
+        .collect();
+    let mut reserved: Vec<_> = joint.hold.iter().zip(&out.priced.decision.units)
+        .map(|(held, chosen)| held.max(chosen)).collect();
+    for (index, law) in input.contingent.iter().enumerate() {
+        if input.interrupted_branch == Some(index) {
+            out.interrupted = Some(index);
+            break;
+        }
+        let at = input.issued.monotonic_ns;
+        if law.claims.is_empty() || law.guards.is_empty() || law.valid_until_ns <= at {
+            return Err("invalid contingent observation horizon or coverage".into());
+        }
+        let affected = affected_claims(law, &outputs);
+        if affected.is_disjoint(&listings) {
+            out.branches.push(json!({"index": index, "refusal": "no executable claim"}));
+            continue;
+        }
+        if let Err(reason) = input.times.oldest(at, &law.guards, at) {
+            out.branches.push(json!({"index": index, "refusal": reason}));
+            continue;
+        }
+        let budget = match input.search_budget {
+            Some(limit) => {
+                let Some(left) = limit.checked_sub(start.elapsed()) else {
+                    out.interrupted = Some(index);
+                    break;
+                };
+                Some(left)
+            }
+            None => None,
+        };
+        let priced = input.solve(&replace(input.branch_base, law), budget)?;
+        if priced.decision.timed_out {
+            out.interrupted = Some(index);
+            break;
+        }
+        if priced.decision.tier.is_none() {
+            out.branches.push(json!({"index": index, "hold": true}));
+            continue;
+        }
+        let Some(total) = combined(joint, &reserved, &priced)? else {
+            out.branches.push(json!({"index": index, "refusal": "shared exposure or depth"}));
+            continue;
+        };
+        let (orders, attribution) = input.requests(&priced, Some(law))?;
+        if orders.is_empty() || !attribution.iter().any(|leg| {
+            affected.contains(&(&leg.origin, &leg.listing))
+        }) {
+            out.branches.push(json!({"index": index, "refusal": "no affected entry"}));
+            continue;
+        }
+        if let Err(reason) = orders.iter().try_for_each(|order| {
+            let immediate = !matches!(order.act, Act::Enter { immediate: false, .. });
+            input.times.observed(order, at).and_then(|ns| {
+                desk::outcome::menu::current_at(ns, at, immediate)
+            })
+        }) {
+            out.branches.push(json!({"index": index, "refusal": reason}));
+            continue;
+        }
+        let economics = super::economics(
+            &priced.joint, &priced.decision, input.bankroll, &orders, &[], &BTreeMap::new(),
+        )?;
+        reserved = total;
+        out.branches.push(json!({
+            "index": index,
+            "valid_until_ns": law.valid_until_ns,
+            "economics": economics,
+            "orders": orders.iter().map(|o| &o.client_order_id).collect::<Vec<_>>(),
+            "same_law_lower": priced.decision.same_law_lower.as_ref().map(super::ratio),
+        }));
+        out.acts.extend(super::decision_acts(&priced.joint, &priced.decision, input.scoped));
+        out.requests.extend(orders);
+        out.sleeve_orders.extend(attribution);
+    }
+    Ok(out)
+}
 
 #[derive(Serialize, Deserialize)]
 struct Address {
