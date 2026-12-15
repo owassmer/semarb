@@ -1,12 +1,9 @@
-//! Slow catalog reads and pin persistence never run on the cancel thread. Orders
-//! waiting for the same listing share one lookup, not an admission: each goes
-//! through the ordinary deadline, liquidity, funding and reservation checks anew.
-use super::{CatalogClient, Ledger, PendingSubmission, StopSignal, TapeWriter, WakeHandle};
+//! Background acquisition for held exposures. No order can queue on a pin.
+use super::{CatalogClient, Ledger, StopSignal, TapeWriter, WakeHandle};
 use exact::name::Agreement;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
 use tape::record::Seq;
 
 type Key = (String, view::Key);
@@ -26,7 +23,7 @@ struct Answer {
 pub(super) struct Lane {
     send: mpsc::SyncSender<(Lookup, Option<u64>)>,
     done: mpsc::Receiver<Answer>,
-    waiting: BTreeMap<Key, Vec<(u64, PendingSubmission)>>,
+    waiting: BTreeSet<Key>,
     watched: BTreeMap<Key, u64>,
     scan: Option<mpsc::Receiver<Scan>>,
     last_scan: Option<u64>,
@@ -150,7 +147,7 @@ impl Lane {
             }
         })?;
         Ok(Self {
-            send, done, waiting: BTreeMap::new(), watched: BTreeMap::new(),
+            send, done, waiting: BTreeSet::new(), watched: BTreeMap::new(),
             scan: None, last_scan: None, path,
         })
     }
@@ -159,77 +156,34 @@ impl Lane {
         self.path.exists()
     }
 
-    pub(super) fn pending(&self) -> impl Iterator<Item = &PendingSubmission> {
-        self.waiting.values().flatten().map(|(_, order)| order)
-    }
-
-    /// A listing watch belongs to custody. Each order waiting on it has
-    /// its own deadline, even when the catalog has yet to reach the watch.
-    pub(super) fn expire(&mut self, now: u64, mut idle: Duration) -> Duration {
-        for orders in self.waiting.values_mut() {
-            for (_, order) in orders.extract_if(.., |(until, _)| *until <= now) {
-                let _ = order.reply(false, "deadline_expired");
-            }
-            for (until, _) in orders {
-                idle = idle.min(Duration::from_nanos(*until - now));
-            }
-        }
-        idle
-    }
-
-    pub(super) fn request(
-        &mut self,
-        origin: &str,
-        listing: &Agreement,
-        through: u64,
-        pending: Option<(u64, PendingSubmission)>,
-    ) -> bool {
+    pub(super) fn request(&mut self, origin: &str, listing: &Agreement, through: u64) -> bool {
         let key = (origin.to_owned(), view::scoped_key(listing.id()));
-        let queue = match self.waiting.entry(key) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let job = Lookup { origin: origin.into(), listing: listing.clone(), through };
-                let previous = self.watched.get(entry.key()).copied();
-                if self.send.try_send((job, previous)).is_err() {
-                    if let Some((_, order)) = pending {
-                        let _ = order.reply(false, "catalog_lookup_unavailable");
-                    }
-                    return false;
-                }
-                entry.insert(Vec::new())
-            }
-        };
-        if let Some(pending) = pending {
-            queue.push(pending);
+        if self.waiting.contains(&key) {
+            return true;
         }
+        let job = Lookup { origin: origin.into(), listing: listing.clone(), through };
+        if self.send.try_send((job, self.watched.get(&key).copied())).is_err() {
+            return false;
+        }
+        self.waiting.insert(key);
         true
     }
 
-    pub(super) fn collect(
-        &mut self,
-        ready: &mut VecDeque<PendingSubmission>,
-    ) -> Result<(), &'static str> {
+    pub(super) fn collect(&mut self) -> Result<(), &'static str> {
         loop {
             let Answer { key, through, result } = match self.done.try_recv() {
                 Ok(completion) => completion,
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("catalog_worker_lost"),
             };
-            let queue = self.waiting.remove(&key).ok_or("catalog_unknown_completion")?;
-            match result {
-                Ok(()) => {
-                    self.watched.remove(&key);
-                    ready.extend(queue.into_iter().map(|(_, order)| order));
-                }
-                Err(reason) => {
-                    self.watched.insert(key, through);
-                    if queue.is_empty() {
-                        eprintln!("capture: adopted listing pin refused: {reason}");
-                    }
-                    for (_, waiter) in queue {
-                        let _ = waiter.reply(false, &reason);
-                    }
-                }
+            if !self.waiting.remove(&key) {
+                return Err("catalog_unknown_completion");
+            }
+            if let Err(reason) = result {
+                self.watched.insert(key, through);
+                eprintln!("capture: adopted listing pin refused: {reason}");
+            } else {
+                self.watched.remove(&key);
             }
         }
     }
@@ -250,7 +204,7 @@ impl Lane {
             if self.last_scan != Some(cut) {
                 self.last_scan = Some(cut);
                 for (origin, listing) in missing {
-                    if !self.request(&origin, &listing, cut, None) {
+                    if !self.request(&origin, &listing, cut) {
                         self.last_scan = None;
                         break;
                     }

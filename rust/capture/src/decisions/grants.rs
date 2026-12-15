@@ -92,11 +92,8 @@ impl Grants {
             }
             grants.insert(grant.client_order_id.clone(), Some(grant));
         }
-        Ok(Self { entries: grants, ..Self::default() })
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        let slots = decision.orders.into_iter().enumerate().map(|(i, id)| (id, i)).collect();
+        Ok(Self { entries: grants, slots, ..Self::default() })
     }
 
     pub(crate) fn consumed(&self) -> bool {
@@ -143,7 +140,7 @@ impl Grants {
             return Err("decision_order_expired_or_extended");
         }
         let index = *self.slots.get(id).ok_or("grant_not_prepared")?;
-        let slot = self.prepared[index].as_ref().ok_or("grant_not_prepared")?;
+        let slot = self.prepared.get(index).and_then(Option::as_ref).ok_or("grant_not_prepared")?;
         if prepared.is_some_and(|bound| !Arc::ptr_eq(bound, slot)) {
             return Err("decision_superseded");
         }
