@@ -1001,11 +1001,6 @@ impl CashLaw {
                 .all(|(order, desk)| *desk == view.desk_submitted(ledger, order))
     }
 
-    /// The cut the ledger's latest posting was received at.
-    pub fn latest_received(&self) -> Option<u64> {
-        self.received.iter().next_back().map(|(cut, _)| *cut)
-    }
-
     /// The postings received after `cut`, in posting-id order.
     pub(super) fn received_after<'a>(
         &self,

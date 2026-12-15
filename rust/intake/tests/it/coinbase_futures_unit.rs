@@ -118,11 +118,40 @@ fn without_the_futures_accounts_stated_positions_nothing_funds() {
 }
 
 #[test]
-fn a_buying_power_stated_before_a_posting_elsewhere_in_the_component_funds_nothing() {
-    // As the tape went: the first balance summary (cut 250) precedes the spot units'
-    // transactions (cuts 268 to 9,447). Until the second summary (cut 593,458) restates it, the
-    // futures account's buying power is a figure those postings postdate, and it funds nothing,
-    // while the USDC unit, whose own balance was stated after them (cut 498,303), funds.
+fn a_late_history_page_does_not_invalidate_already_booked_collateral() {
+    // All bookings on the first walk predate custody. The spot statement
+    // and the first futures statement already reflect those bookings.
+    let mut tape = records();
+    check_buying_power(&tape, true);
+
+    // Remove the booking instant from one real transfer. It is delivered
+    // after statement 250. Only the spot account restates its balance by
+    // 498303. The first futures statement can no longer place that debit.
+    let mut altered_id = None;
+    for envelope in &mut tape {
+        let Record::Frame { channel, payload, .. } = &mut envelope.record else { continue };
+        if channel != "rest/transactions" {
+            continue;
+        }
+        let mut page: serde_json::Value = serde_json::from_slice(payload).expect("transactions");
+        let Some(debit) = page["data"].as_array_mut().expect("transactions").iter_mut().find(|tx| {
+            altered_id.as_deref().is_none_or(|id: &str| tx["id"] == id)
+                && tx["type"] == "send" && tx["status"] == "completed"
+                && tx["amount"]["currency"] == "USDC"
+                && tx["amount"]["amount"].as_str()
+                    .and_then(|s| exact::decimal::read(s.as_bytes(), exact::decimal::Exponents::None))
+                    .is_some_and(|amount| amount.is_negative())
+        }) else { continue };
+        assert!(debit["created_at"].is_string());
+        altered_id = Some(debit["id"].as_str().expect("transfer id").to_owned());
+        debit["created_at"] = serde_json::Value::Null;
+        *payload = serde_json::to_vec(&page).expect("receipt");
+    }
+    assert!(altered_id.is_some());
+    check_buying_power(&tape, false);
+}
+
+fn check_buying_power(tape: &[Envelope], reflected: bool) {
     let mut fold = Fold::declared().expect("checked-in declarations");
     fold.load_default_venue_terms()
         .expect("published declarations and their documents");
@@ -149,7 +178,8 @@ fn a_buying_power_stated_before_a_posting_elsewhere_in_the_component_funds_nothi
     };
     let mut summaries = 0;
     let mut restated = None;
-    for envelope in &records() {
+    let mut opening_usd = None;
+    for envelope in tape {
         let summary = matches!(&envelope.record, Record::Frame { channel, .. } if channel == "rest/balance_summary");
         if summary {
             summaries += 1;
@@ -160,12 +190,24 @@ fn a_buying_power_stated_before_a_posting_elsewhere_in_the_component_funds_nothi
         if let Err(behind) = fold.view().check_laws() {
             panic!("at record {}: {behind}", envelope.seq.0);
         }
+        if reflected && envelope.seq.0 == 9_447 {
+            // In the opening reply the USD wallet was updated before a
+            // $100 USDC purchase, the USDC wallet immediately after it.
+            let view = fold.view();
+            let usd = view.accounts().values().find(|ledger| {
+                ledger.origin == "coinbase" && ledger.attested_available == Some(q(16_029, 100_000))
+            }).expect("spot USD");
+            opening_usd = Some(view.check_funded("coinbase", &usd.account, &usd.asset, &Q::zero()));
+        }
         if summary && summaries == 2 {
             restated = Some((before, funds(&fold)));
             break;
         }
     }
+    if reflected {
+        assert!(matches!(opening_usd, Some(Funded::Admits { left }) if left == q(16_029, 100_000)));
+    }
     let (before, after) = restated.expect("the second balance summary");
-    assert!(before == Some((true, false)), "USDC funds; the stale buying power does not: {before:?}");
+    assert_eq!(before, Some((true, reflected)), "before second futures statement");
     assert!(after == Some((true, true)), "restated, the buying power funds");
 }

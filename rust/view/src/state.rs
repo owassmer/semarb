@@ -5896,40 +5896,47 @@ impl View {
         self.cash_law(ledger).after(ledger)
     }
 
-    /// The debits a statement received at `cut` cannot reflect: every posting it does not
-    /// place within it.
-    fn unreflected(&self, ledger: &AccountLedger, cut: u64) -> Vec<Q> {
+    /// Place postings on this unit against the statement whose available
+    /// figure we are spending. A delayed history page may contain bookings
+    /// already reflected in a different unit's shared collateral.
+    fn unreflected(
+        &self,
+        ledger: &AccountLedger,
+        reporting: &AccountLedger,
+        cut: u64,
+    ) -> Vec<Q> {
         let law = self.cash_law(ledger);
         let own = &law.own;
         let (_, clock) = self.law_basis(&ledger.origin);
-        let received_wall_ns = match (ledger.cash_attestations.get(&cut), ledger.available_stamp) {
+        // A single reply can state several wallets with distinct last-update
+        // instants. Place each booking against its wallet's own row when
+        // present. A separate buying-power reply only states the pool.
+        let attestation = ledger.cash_attestations.get(&cut)
+            .or_else(|| reporting.cash_attestations.get(&cut));
+        let received_wall_ns = match (attestation, reporting.available_stamp) {
             (Some(attested), _) => attested.received_wall_ns,
-            (None, Some(stamp)) if ledger.available_cut == Some(cut) => stamp.wall_ns,
+            (None, Some(stamp)) if reporting.available_cut == Some(cut) => stamp.wall_ns,
             (None, Some(_) | None) => {
-                return law
-                    .received_after(ledger, cut)
-                    .into_iter()
-                    .map(|(_, posting)| posting.amount.clone())
-                    .collect()
+                return law.received_after(ledger, cut).into_iter()
+                    .map(|(_, posting)| posting.amount.clone()).collect();
             }
         };
         let stated = Stated {
             cut,
             received_wall_ns,
-            as_of: ledger
-                .cash_attestations
-                .get(&cut)
-                .and_then(|attested| attested.as_of.as_ref()),
+            as_of: attestation.and_then(|a| a.as_of.as_ref()),
         };
-        // A statement that states no instant reflects every posting received at or before it
-        // ([`place`]): only the postings received after it are read against it.
-        let read: Vec<(&String, &PostingRecord)> = match stated.as_of {
+        let bounds = ClockBounds::of(&stated, clock);
+        // With no venue instant, place already knows that receipts up to
+        // the statement are within it. Only the later receipts need a test.
+        let read = match stated.as_of {
             Some(_) => ledger.postings.iter().collect(),
             None => law.received_after(ledger, cut),
         };
         read.into_iter()
             .filter(|(id, posting)| {
-                place(&ledger.placeable(id, posting, own), &stated, clock) != Placement::Within
+                place_bounded(&ledger.placeable(id, posting, own), &stated, &bounds).0
+                    != Placement::Within
             })
             .map(|(_, posting)| posting.amount.clone())
             .collect()
@@ -6464,10 +6471,9 @@ impl View {
         let coverage=self.keeper_coverage(origin,account,asset);
         // A unit's available figure can count cash other units hold: the units it is liable to
         // (its component), and the units liable for it with the rest of their accounts (a futures
-        // account's buying power counts the spot cash that backs it). A figure stated before a
-        // posting in any of them cannot reflect it, and an order open on one of them holds cash
-        // the figure may count: either way it funds nothing until the venue states it again
-        // with those orders closed.
+        // account's buying power counts the spot cash that backs it). Every
+        // posting in those units must be placed within the statement. An
+        // open order on a backer may encumber the same cash.
         let root = (origin.to_owned(), account.to_owned(), scoped_key(asset.id()));
         let backers: BTreeSet<(&str, &str)> = self
             .accounts
@@ -6475,15 +6481,12 @@ impl View {
             .filter(|unit| unit.recourse.contains(&root))
             .map(|unit| (unit.origin.as_str(), unit.account.as_str()))
             .collect();
-        let restated = |cut: u64| {
+        let restated = |reporting: &AccountLedger, cut: u64| {
             let own = |unit: &AccountLedger| {
-                unit.account == account && scoped_key(unit.asset.id()) == root.2
+                unit.origin == origin && unit.account == account && unit.asset == *asset
             };
-            // No posting of the unit was received after `cut`.
             let none_since = |unit: &AccountLedger| {
-                self.cash_law(unit)
-                    .latest_received()
-                    .is_none_or(|latest| latest <= cut)
+                self.unreflected(unit, reporting, cut).is_empty()
             };
             component.iter().all(|unit| own(unit) || none_since(unit)) && self
                 .accounts
@@ -6496,7 +6499,7 @@ impl View {
         let attested = match self.account(origin,account,asset) {
             Some(ledger) if ledger.holds_covered(&coverage) => match coverage
                 .available
-                .filter(|cut| restated(*cut))
+                .filter(|cut| restated(ledger, *cut))
                 .and_then(|cut| ledger.available_at(cut).map(|held| (cut, held)))
             {
                 Some((cut, held)) => {
@@ -6505,7 +6508,7 @@ impl View {
                         None => Opt::None,
                     };
                     established_or_lower(
-                        &less_debits(&Opt::Some { value: held.clone() }, &self.unreflected(ledger, cut)),
+                        &less_debits(&Opt::Some { value: held.clone() }, &self.unreflected(ledger, ledger, cut)),
                         &latest,
                     )
                 }
