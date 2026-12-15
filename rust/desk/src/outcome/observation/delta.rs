@@ -261,11 +261,24 @@ impl Publisher {
                     .iter()
                     .zip(&next.branches)
                     .all(|(a, b)| same_branch(a, b));
-            let changed = price_change
-                || branch_change
-                || old.as_ref().is_none_or(|prior| {
-                    prior.block.guards != next.guards || prior.block.regions != next.regions
-                });
+            let changed = price_change || branch_change;
+            // A dependency edit does not reprice siblings in a joint segment.
+            if !changed {
+                if let Some(prior) = &old {
+                    for claim in prior.block.guards.keys().chain(next.guards.keys()) {
+                        if prior.block.guards.get(claim) != next.guards.get(claim) {
+                            affected.insert(claim.clone());
+                        }
+                    }
+                    for claim in prior.block.regions.keys().chain(next.regions.keys()) {
+                        if prior.block.regions.get(claim) != next.regions.get(claim) {
+                            affected.insert(claim.clone());
+                        }
+                    }
+                } else {
+                    affected.extend(next.guards.keys().chain(next.regions.keys()).cloned());
+                }
+            }
             if let Some(old) = old.filter(|_| changed || !existed) {
                 affected.extend(old.rows.into_keys());
             }
