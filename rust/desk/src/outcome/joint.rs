@@ -680,6 +680,7 @@ fn bind_account(bankroll: &BankrollState, leg: &mut Leg) -> Result<(), String> {
 /// ordinal of a world, which can change when factors join or split.
 #[derive(Default)]
 pub(super) struct CompiledOrder {
+    projection: OnceLock<Box<adverse::Cached>>,
     unit: OnceLock<(Q, Option<Q>)>,
     cash: OnceLock<BTreeMap<Resolution, Q>>,
 }
@@ -1479,6 +1480,7 @@ fn build_funding(
     };
     // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on small cuts
     let parallel_threshold = 64usize;
+    let pools = Arc::from(bankroll.pools.as_slice());
     let restrictions = family.map(|f| f.index(scoped, budget)).transpose()?;
     type ScopeBuiltCols = Result<(Vec<(usize, Column, Debits)>, BTreeMap<String, u64>, adverse::Projection, Option<Q>), BuildError>;
     let build_scope_cols = |range: std::ops::Range<usize>| -> ScopeBuiltCols {
@@ -1489,6 +1491,15 @@ fn build_funding(
         for s in range {
             budget.check()?;
             let menu = &scoped.menus[s];
+            if let Some((proof, precision)) = restrictions.as_ref()
+                .and_then(|rules| adverse::reuse(menu, rules, bankroll, &scale))
+            {
+                if let Some(value) = precision {
+                    tick = Some(match tick { Some(old) => old.min(&value), None => value });
+                }
+                projected.insert(menu.domain.claims[0].listing.clone(), proof);
+                continue;
+            }
             let start = local_cols.len();
             for (a, alt) in menu.alternatives.iter().enumerate() {
                 budget.check()?;
@@ -1520,10 +1531,12 @@ fn build_funding(
             if let Some(rules) = &restrictions {
                 let added = &local_cols[start..];
                 if let Some(proof) = adverse::witness(menu, added, bankroll, rules, budget)? {
-                    for (_, column, _) in added {
-                        if let Some(value) = tick_value(bankroll, &scale, &column.unit[0]) {
-                            tick = Some(match tick { Some(old) => old.min(&value), None => value });
-                        }
+                    let precision = added.iter()
+                        .filter_map(|(_, column, _)| tick_value(bankroll, &scale, &column.unit[0]))
+                        .reduce(|a, b| a.min(&b));
+                    adverse::remember(menu, rules, &pools, &bankroll.numeraire, &scale, &proof, &precision);
+                    if let Some(value) = precision {
+                        tick = Some(match tick { Some(old) => old.min(&value), None => value });
                     }
                     projected.insert(menu.domain.claims[0].listing.clone(), proof);
                     local_cols.truncate(start);

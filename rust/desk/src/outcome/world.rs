@@ -246,6 +246,10 @@ impl WorldCache {
 }
 
 impl WorldDomain {
+    pub(super) fn grid_identity(&self) -> std::sync::Weak<WorldGrid> {
+        Arc::downgrade(&self.grid)
+    }
+
     pub(super) fn same_grid(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.grid, &other.grid)
     }

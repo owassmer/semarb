@@ -216,6 +216,10 @@ impl Alternative {
         *self.0.id.get_or_init(|| self.compute_id())
     }
 
+    pub(super) fn identity(&self) -> std::sync::Weak<Orders> {
+        Arc::downgrade(&self.0)
+    }
+
     pub(super) fn compiled(&self) -> Option<&super::joint::CompiledOrder> {
         self.0.compiled.as_ref()
     }
