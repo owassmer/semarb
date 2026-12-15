@@ -1674,13 +1674,14 @@ def test_release_submissions_join_only_a_gate_covering_their_request(tmp_path, m
     assert runner.queue_rank(other) < runner.queue_rank(wip)
 
 
-def test_shipping_job_reclaims_the_slot_from_a_running_branch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["release", "release-gate"])
+def test_shipping_job_reclaims_the_slot_from_a_running_branch(tmp_path, monkeypatch, mode):
     runner = _load("ci_runner")
     monkeypatch.setattr(runner, "QUEUE_DIR", tmp_path)
     monkeypatch.setattr(runner, "HOLDS_DIR", tmp_path / "holds")
     release = {"sha": "b" * 40, "mode": "release-gate", "priority": -1, "merge": True}
     runner.atomic_write_json(tmp_path / "release.json", release)
-    branch = {"sha": "a" * 40, "mode": "release", "priority": 2}
+    branch = {"sha": "a" * 40, "mode": mode, "priority": 2}
     stop = runner.LaneStop(enabled=True)
     with ThreadPoolExecutor(max_workers=1) as pool:
         lane = pool.submit(runner.run_step, _sh("sleep 20"), cwd=tmp_path, env=os.environ.copy(),
