@@ -105,20 +105,29 @@ impl Links {
                 }
             }
         }
-        for menu in &cut.scoped.menus {
+        let positions: BTreeSet<_> = cut
+            .changes
+            .into_iter()
+            .filter(|_| !reset)
+            .flat_map(|change| {
+                change
+                    .names
+                    .iter()
+                    .flat_map(|name| change.menu.positions(name))
+            })
+            .map(|&(scope, _)| scope)
+            .collect();
+        let all = cut
+            .scoped
+            .menus
+            .iter()
+            .take(if reset { cut.scoped.menus.len() } else { 0 });
+        for menu in all.chain(positions.into_iter().map(|i| &cut.scoped.menus[i])) {
             let domain = &menu.domain;
             if domain.claims.len() <= 1 {
                 continue;
             }
             let key = |c: &crate::outcome::world::ClaimEntry| (c.origin.clone(), c.listing.clone());
-            if !reset
-                && !domain
-                    .claims
-                    .iter()
-                    .any(|c| names.is_some_and(|set| set.contains(&key(c))))
-            {
-                continue;
-            }
             let id = key(&domain.claims[0]);
             for claim in &domain.claims {
                 self.incident

@@ -1556,6 +1556,18 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         .expect("piecewise constant");
     assert_eq!(range_regions.knots.len(), 2);
     let at_ms = end - 12_000;
+    let mut tape_view = view::Folded::default();
+    let stamp = view::Stamp {wall_ns: u64::try_from(at_ms).unwrap()*1_000_000, monotonic_ns: 1_000_000};
+    let sample = rows.iter().find(|row| row.ms == at_ms).unwrap();
+    tape_view.apply(1, stamp, &spot(at_ms, &sample.value));
+    tape_view.apply(2, stamp, &Event::ClockReading {
+        authority: Party::of(Scoped::of(b"publisher", b"cf benchmarks")),
+        server_utc: instant(at_ms), offset_ns: Some(0), uncertainty_ns: Some(123),
+    });
+    maintenance::check_replay(&head, &tape_view, stamp, fixing(end), [
+        (claim_key(&range_claim.claim), range_regions.clone()),
+        (claim_key(&bin_claim.claim), evaluate_claim_regions(&bin_claim).unwrap().unwrap()),
+    ]);
     let path = &head.paths[&brti()];
     let branches = regions::compile(
         path,
@@ -1863,7 +1875,10 @@ fn check_declared_strike(claim: &mut LoweredClaim) {
     let slots = Default::default();
     let streams = Default::default();
     let declarations = Default::default();
+    let menu_delta = Default::default();
+    let semantic = Default::default();
     let change = |menu, semantics, changed| plans::Changes {
+        menu: &menu_delta, semantic: &semantic,
         slots: &slots, streams: &streams, declarations: &declarations,
         current: plans::Revision { cut: 7, menu, semantics },
         parent_cut: Some(7),

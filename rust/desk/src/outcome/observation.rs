@@ -1633,6 +1633,7 @@ impl Head {
         semantic: &reading::semantic::publication::Delta,
     ) -> Result<Forecast, String> {
         let changes = plans::Changes {
+            menu: delta, semantic,
             current: plans::Revision {
                 cut: delta.cut,
                 menu: delta.revision,

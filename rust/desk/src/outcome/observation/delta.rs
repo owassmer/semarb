@@ -102,7 +102,7 @@ pub(super) struct Publisher {
     regions: Arc<Fixings>,
     engines: Counts,
     refusals: Counts,
-    branch_count: usize,
+    conditional: super::regions::Branches,
 }
 
 fn count(total: &mut Counts, counts: &Counts, add: bool) {
@@ -126,7 +126,7 @@ pub(super) fn same_world(left: &CredalLaw, right: &CredalLaw) -> bool {
         if at == a && lower == l && upper == u)
 }
 
-fn same_branch(left: &ConditionalLaw, right: &ConditionalLaw) -> bool {
+pub(super) fn same_branch(left: &ConditionalLaw, right: &ConditionalLaw) -> bool {
     left.valid_until_ns == right.valid_until_ns
         && left.claims == right.claims
         && left.guards == right.guards
@@ -183,7 +183,10 @@ fn incidence(
 
 impl Publisher {
     pub fn reset(&mut self) {
-        *self = Self {revision: self.revision, ..Self::default()};
+        *self = Self {
+            revision: self.revision,
+            ..Self::default()
+        };
     }
 
     pub fn block(&self, id: &SegmentId) -> Option<&Block> {
@@ -214,6 +217,7 @@ impl Publisher {
         let mut replacements = Segments::new();
         let mut removed = BTreeSet::new();
         let mut shift = None;
+        let mut branch_edits = Vec::new();
         for (id, update) in updates {
             let old = self.locations.remove(&id);
             let mut loc = Location::default();
@@ -261,6 +265,16 @@ impl Publisher {
                     .iter()
                     .zip(&next.branches)
                     .all(|(a, b)| same_branch(a, b));
+            if branch_change {
+                let start = match &old {
+                    Some(prior) => prior.trigger,
+                    None => match self.locations.range(id.clone()..).next() {
+                        Some((_, following)) => following.trigger,
+                        None => self.conditional.len(),
+                    },
+                };
+                branch_edits.push((start, old_branches.len(), next.branches.clone()));
+            }
             let changed = price_change || branch_change;
             // A dependency edit does not reprice siblings in a joint segment.
             if !changed {
@@ -313,6 +327,11 @@ impl Publisher {
             }
         }
 
+        // All offsets refer to the parent. Apply edits back to front so
+        // insertions and withdrawals never move a pending edit.
+        for (start, len, rows) in branch_edits.into_iter().rev() {
+            Arc::make_mut(&mut self.conditional.0).splice(start..start + len, rows);
+        }
         if let Some(start) = shift {
             let (mut first, mut trigger) = match self.locations.range(..start.clone()).next_back() {
                 Some((id, prior)) => (
@@ -332,7 +351,7 @@ impl Publisher {
                 }
                 trigger += loc.block.branches.len();
             }
-            self.branch_count = trigger;
+            debug_assert_eq!(self.conditional.len(), trigger);
             self.law_count = first;
         }
         let mut changed = Incidence::new();
@@ -386,18 +405,9 @@ impl Publisher {
             segments: self.segments.clone(),
             law_count: self.law_count,
         };
-        let mut conditional = Vec::with_capacity(self.branch_count);
-        for (_, loc) in self.locations.range(
-            SegmentId::Triggers(super::Series {
-                publisher: (Vec::new(), Vec::new()),
-                id: Vec::new(),
-            })..,
-        ) {
-            conditional.extend_from_slice(&loc.block.branches);
-        }
         Ok(Forecast {
             delta,
-            conditional,
+            conditional: self.conditional.clone(),
             regions: self.regions.clone(),
             dependencies: self.guards.clone(),
             refusals,

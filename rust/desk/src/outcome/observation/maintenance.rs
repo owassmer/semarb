@@ -4,10 +4,13 @@ use super::{
     delta::{Block, Publisher, SegmentId},
     drivers::{Market, Surfaces},
     plans::{Changes, Plan, Revision, Snapshot},
-    region_resolution_bounds, regions, Calibrated, ConditionalLaw, CredalLaw, Fixings, Forecast,
-    Head, Joint, Key, LoweredJointRelation, Program, Refusal, Scoped, Series, PUBLISHER,
+    region_resolution_bounds, regions, Calibrated, CredalLaw, Fixings, Forecast, Head, Joint, Key,
+    LoweredJointRelation, Program, Refusal, Scoped, Series, PUBLISHER,
 };
-use crate::outcome::upstream::{conditional::deadline, Partitions};
+use crate::outcome::upstream::{
+    conditional::{deadline, Template},
+    Partitions,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -49,6 +52,8 @@ pub(super) struct Engine(Arc<Mutex<State>>);
 
 #[derive(Default)]
 struct State {
+    #[cfg(test)]
+    evaluated: usize,
     previous: Option<Revision>,
     wall_ms: Option<i64>,
     signals: u64,
@@ -63,6 +68,7 @@ struct State {
     publisher: Publisher,
     kinds: BTreeMap<String, usize>,
     scheduled: BTreeSet<Series>,
+    expirations: BTreeSet<(u64, Series)>,
     offset: Option<i128>,
 }
 
@@ -73,7 +79,7 @@ struct Stream {
     pair: Option<Pair>,
     partitions: Partitions,
     programs: BTreeSet<Program>,
-    templates: Vec<(i64, ConditionalLaw)>,
+    templates: Vec<Template>,
     expires: Option<u64>,
     refusals: BTreeMap<String, u64>,
 }
@@ -304,6 +310,10 @@ impl State {
         }
         let mut strata = BTreeMap::new();
         let at = view::terms::utc_from_wall_ns(cut.issued.wall_ns);
+        #[cfg(test)]
+        {
+            self.evaluated = dirty.len();
+        }
         for name in &dirty {
             let price = self.prices.get_mut(name).ok_or("orphan forecast timer")?;
             let mut output = Block::default();
@@ -369,13 +379,13 @@ impl State {
             triggers.extend(self.scheduled.iter().cloned());
             self.offset = offset;
         }
-        for series in &self.scheduled {
-            if self.streams[series]
-                .expires
-                .is_some_and(|t| t <= cut.issued.monotonic_ns)
-            {
-                triggers.insert(series.clone());
-            }
+        while self
+            .expirations
+            .first()
+            .is_some_and(|(t, _)| *t <= cut.issued.monotonic_ns)
+        {
+            let (_, series) = self.expirations.pop_first().expect("due branch deadline");
+            triggers.insert(series);
         }
         for series in triggers {
             let id = SegmentId::Triggers(series.clone());
@@ -389,21 +399,25 @@ impl State {
             };
             let mut output = Block::default();
             output.refusals.clone_from(&stream.refusals);
-            stream.expires = None;
+            if let Some(t) = stream.expires.take() {
+                self.expirations.remove(&(t, series.clone()));
+            }
             if let Some(bound) = bound {
-                for (next, template) in &stream.templates {
-                    let Some(t) = deadline(*next, cut.issued, bound) else {
+                for template in &stream.templates {
+                    let Some(t) = deadline(template.next, cut.issued, bound) else {
                         output.refuse("conditional fixing overlaps the next sample");
                         break;
                     };
                     stream.expires = Some(t);
-                    let mut branch = template.clone();
-                    branch.valid_until_ns = t;
+                    let mut branch = template.issue(t);
                     self.links.cover(&mut branch);
                     output.branches.push(branch);
                 }
             } else {
                 output.refuse("conditional fixing lacks a measured clock bound");
+            }
+            if let Some(t) = stream.expires {
+                self.expirations.insert((t, series));
             }
             updates.insert(id, Some(output));
         }
@@ -545,6 +559,9 @@ impl State {
             unlink(&mut self.pairs, pair, series);
         }
         self.scheduled.remove(series);
+        if let Some(t) = stream.expires.take() {
+            self.expirations.remove(&(t, series.clone()));
+        }
         let previous = std::mem::take(&mut stream.programs);
         if stream.members.is_empty() {
             for program in previous {
@@ -611,5 +628,149 @@ impl State {
             self.scheduled.insert(series.clone());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn check_replay(
+    head: &Head,
+    view: &Folded,
+    issued: Stamp,
+    fixing: view::terms::Fixing,
+    claims: [(Key, super::ClaimRegions); 2],
+) {
+    let lowered = LoweredJointRelation::default();
+    let scoped = Scoped {
+        cut: view.cut_u64(),
+        chain: [0; 32],
+        menus: Vec::new(),
+        refusals: BTreeMap::new(),
+        timing: BTreeMap::new(),
+    };
+    let plans: BTreeMap<_, _> = claims
+        .into_iter()
+        .map(|(key, regions)| {
+            (
+                (String::from("recorded"), key),
+                Arc::new(Plan {
+                    fixing: fixing.clone(),
+                    regions,
+                    kinds: Vec::new(),
+                    error: 0.0,
+                }),
+            )
+        })
+        .collect();
+    let mut retained = State::default();
+    let mut prior = None;
+    let mut last_size: usize = 0;
+    for (step, (elapsed, size)) in [
+        (0, 2),
+        (0, 2),
+        (1_000_000, 2),
+        (2_000_000, 2),
+        (2_000_000, 1),
+        (2_000_000, 2),
+        (999_999_876, 2),
+        (1_000_000_000, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stamp = Stamp {
+            wall_ns: issued.wall_ns + elapsed,
+            monotonic_ns: issued.monotonic_ns + elapsed,
+        };
+        let cut = Cut {
+            lowered: &lowered,
+            scoped: &scoped,
+            view,
+            issued: stamp,
+            changes: None,
+        };
+        let at = i64::try_from(stamp.wall_ns / 1_000_000).unwrap();
+        let issue = |state: &mut State, reset: bool| {
+            let active: BTreeMap<_, _> = plans
+                .iter()
+                .take(size)
+                .map(|(n, p)| (n.clone(), p.clone()))
+                .collect();
+            let touched = if reset {
+                active.keys().cloned().collect()
+            } else {
+                plans
+                    .keys()
+                    .skip(last_size.min(size))
+                    .take(last_size.abs_diff(size))
+                    .cloned()
+                    .collect()
+            };
+            state
+                .update(
+                    head,
+                    &cut,
+                    Snapshot {
+                        active: Arc::new(active),
+                        touched,
+                        projection: Default::default(),
+                        refusals: BTreeMap::new(),
+                    },
+                    at,
+                    reset,
+                    &mut BTreeMap::new(),
+                )
+                .unwrap()
+        };
+        let live = issue(&mut retained, step == 0);
+        let cold = issue(&mut State::default(), true);
+        assert_eq!(live.delta.parent, prior);
+        assert_eq!(live.delta.law_count(), cold.delta.law_count());
+        assert!(live.delta.incidence() == cold.delta.incidence());
+        assert!(live.regions == cold.regions && live.dependencies == cold.dependencies);
+        assert_eq!(live.refusals, cold.refusals);
+        assert_eq!(live.by_engine, cold.by_engine);
+        assert!(live
+            .delta
+            .segments()
+            .keys()
+            .eq(cold.delta.segments().keys()));
+        for (key, rows) in live.delta.segments() {
+            let other = &cold.delta.segments()[key];
+            assert_eq!(rows.len(), other.len());
+            assert!(rows
+                .iter()
+                .zip(other.iter())
+                .all(|(a, b)| super::delta::same_world(a, b)));
+        }
+        assert_eq!(live.conditional.len(), cold.conditional.len());
+        assert!(live
+            .conditional
+            .iter()
+            .zip(&cold.conditional)
+            .all(|(a, b)| super::delta::same_branch(a, b)));
+        if step == 0 {
+            assert!(
+                live.delta.law_count() > 0 && !live.conditional.is_empty(),
+                "{:?}",
+                live.refusals
+            );
+        }
+        if matches!(step, 1 | 3 | 4 | 6) {
+            assert_eq!(retained.evaluated, 0);
+        }
+        if matches!(step, 1 | 3) {
+            assert!(live.delta.changed.is_empty());
+        }
+        if step == 4 {
+            assert_eq!(live.delta.withdrawn.len(), 1);
+        }
+        if step == 5 {
+            assert_eq!(retained.evaluated, 1);
+        }
+        if step == 6 {
+            assert!(live.conditional.is_empty());
+        }
+        prior = Some(live.delta.revision);
+        last_size = size;
     }
 }
