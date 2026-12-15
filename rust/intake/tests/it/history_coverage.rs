@@ -229,11 +229,35 @@ fn complete_native_empty_portfolio_and_history_establish_a_whole_account() {
     };
     // Another account's recourse to this one leaves it funded; this account's recourse to one
     // whose cash is not established leaves it unfunded.
+    assert!(linked.collateral_groups().is_empty());
     linked.apply(8, stamp, &recourse("independent", "coverage-control"));
+    let shared = linked.collateral_groups();
+    assert_eq!(shared.len(), 1);
+    assert!(shared[0].contains(&("polymarket-us", "independent")));
+    assert!(shared[0].contains(&("polymarket-us", "coverage-control")));
     assert!(matches!(
         linked.check_funded("polymarket-us", "coverage-control", &asset, &exact::num::Q::zero()),
         exact::funding::Funded::Admits { .. }
     ));
+    let mut blocked = linked.clone();
+    blocked.apply(9, stamp, &view::Event::OrderSubmitted {
+        origin: "polymarket-us".into(), account: "independent".into(),
+        client_order_id: "backer-hold".into(), asset: asset.clone(),
+        worst_debit: exact::num::Q::one(), worst_loss: exact::num::Q::one(),
+        order_intent: None, listing: None, body_sha256: None, body_bytes: 0,
+        governing_term_sources: Vec::new(),
+    });
+    let funded = |state: &view::View| state.check_funded(
+        "polymarket-us", "coverage-control", &asset, &exact::num::Q::zero(),
+    );
+    assert!(matches!(funded(&blocked.view), exact::funding::Funded::Invalid {
+        reason: exact::funding::FundingInvalid::ReserveMissing,
+    }));
+    blocked.apply(10, stamp, &view::Event::OrderDispatched {
+        origin: "polymarket-us".into(), account: "independent".into(),
+        client_order_id: "backer-hold".into(), outcome: view::DispatchOutcome::PreSendRefused,
+    });
+    assert!(funded(&blocked.view) == funded(&linked.view));
     linked.apply(9, stamp, &recourse("coverage-control", "independent"));
     assert!(matches!(
         linked.check_funded(

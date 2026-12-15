@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod funding;
 mod readiness;
-pub use readiness::CustodyBinding;
+pub use readiness::{CustodyBinding, CustodyValidity};
 mod orders;
 pub use orders::Executions;
 pub mod keeper;
@@ -322,6 +322,17 @@ pub struct Listing {
 }
 
 impl Listing {
+    fn scalar(&self, param_code: &[u8]) -> Option<&Q> {
+        for p in &self.params {
+            if p.quantity.id().code() == param_code {
+                if let ParamValue::Scalar { value } = &p.value {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
     /// Origin qualification is part of the agreement registry, not a
     /// search for a first listing with matching display text.
     pub fn belongs_to(&self, origin: &str) -> bool {
@@ -1586,6 +1597,79 @@ impl Listing {
     }
 }
 
+/// Derived subscription of the order boundary. A clone or a restored
+/// checkpoint must rebuild its own subscription from the live orders.
+#[derive(Default)]
+struct ReserveNotices(std::sync::Mutex<ReserveWatch>);
+
+impl Clone for ReserveNotices {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Default)]
+struct ReserveWatch {
+    owner: std::sync::Weak<()>,
+    watching: BTreeSet<ReserveKey>,
+    changed: BTreeSet<ReserveKey>,
+}
+
+impl ReserveNotices {
+    fn changed(&mut self, key: &ReserveKey) {
+        let watch = self.0.get_mut().expect("reserve notices");
+        if let Some(key) = watch.watching.take(key) {
+            watch.changed.insert(key);
+        }
+    }
+}
+
+/// One cursor follows one live custody fold. A boundary switch, clone or
+/// restore causes a cold rebind. New intents wait for their exclusive cut.
+#[derive(Default)]
+pub struct ReserveCursor {
+    owner: std::sync::Arc<()>,
+    pending: BTreeSet<(u64, ReserveKey)>,
+}
+
+impl ReserveCursor {
+    pub fn register(&mut self, seq: u64, key: ReserveKey) {
+        self.pending.insert((seq, key));
+    }
+
+    pub fn closed<'a>(
+        &mut self,
+        view: &View,
+        live: impl Iterator<Item = (&'a ReserveKey, u64)>,
+    ) -> Vec<ReserveKey> {
+        let mut watch = view.reserve_notices.0.lock().expect("reserve notices");
+        let owner = std::sync::Arc::downgrade(&self.owner);
+        if !watch.owner.ptr_eq(&owner) {
+            self.owner = std::sync::Arc::new(());
+            *watch = ReserveWatch {
+                owner: std::sync::Arc::downgrade(&self.owner),
+                ..ReserveWatch::default()
+            };
+            self.pending = live.map(|(key, seq)| (seq, key.clone())).collect();
+        }
+        while self.pending.first().is_some_and(|(seq, _)| *seq < view.cut_u64()) {
+            let (_, key) = self.pending.pop_first().expect("pending intent");
+            watch.changed.insert(key);
+        }
+        let mut closed = Vec::new();
+        // Removal and reappearance can occur between two reads. Only the
+        // final reserve at this cut determines whether a guard can retire.
+        for key in std::mem::take(&mut watch.changed) {
+            if view.open_reserves.get(&key).is_none_or(|r| r.terminal_filled_cut.is_some()) {
+                closed.push(key);
+            } else {
+                watch.watching.insert(key);
+            }
+        }
+        closed
+    }
+}
+
 /// One canonical world view folded from events.
 #[derive(Default, Clone)]
 pub struct View {
@@ -1635,6 +1719,8 @@ pub struct View {
     accounts: BTreeMap<AccountKey, AccountLedger>,
     funding_index: funding::FundingIndex,
     bindings: readiness::Bindings,
+    adoption: readiness::Adoption,
+    reserve_notices: ReserveNotices,
     deliveries: std::sync::OnceLock<physical::Deliveries>,
     pub(crate) depth_events: crate::liquidity::DepthEvents,
     account_positions: BTreeMap<(String, String), AccountPositions>,
@@ -1827,6 +1913,9 @@ impl View {
 
     /// Switch Plane 1 Custody mode on or off.
     pub fn set_custody_only(&mut self, custody_only: bool) {
+        if self.custody_only != custody_only {
+            self.adoption = Default::default();
+        }
         self.custody_only = custody_only;
     }
 
@@ -1958,6 +2047,7 @@ impl View {
             self.take_pinned_life(held);
         }
         self.bindings.repin(&key);
+        self.adoption.adopted(&self.pinned, &key, &held.origin);
         self.pinned.insert(key, held.clone());
     }
 
@@ -2187,61 +2277,74 @@ impl View {
     /// Custody uses this to trigger immediate Plane 3 pinning for adopted held orders, fills, or
     /// positions on restart so no listing rests unpinned.
     pub fn unpinned_account_listings(&self) -> Vec<(String, Agreement)> {
-        let mut referenced: BTreeSet<(String, Key)> = BTreeSet::new();
+        let catalog;
+        let missing = if self.custody_only {
+            self.adoption.0.get_or_init(|| self.missing_references())
+        } else {
+            catalog = self.missing_references();
+            &catalog
+        };
+        missing.keys().map(|(origin, (reg, code))| {
+            (origin.clone(), Agreement::of(Scoped::of(reg, code)))
+        }).collect()
+    }
+
+    fn missing_references(&self) -> BTreeMap<(String, Key), usize> {
+        let mut missing = BTreeMap::new();
+        let mut reference = |(origin, key): (String, Key)| {
+            let held = if self.custody_only {
+                self.held_pin(&key).is_some_and(|pin| pin.origin == origin)
+            } else {
+                self.listings.contains_key(&key)
+            };
+            if !held && !key.1.is_empty() {
+                *missing.entry((origin, key)).or_default() += 1;
+            }
+        };
         for ledger in self.accounts.values() {
             for fill in ledger.fills.values() {
-                referenced.insert((ledger.origin.clone(), scoped_key(fill.listing.id())));
+                reference((ledger.origin.clone(), scoped_key(fill.listing.id())));
             }
             for order in ledger.orders.values() {
-                referenced.insert((ledger.origin.clone(), scoped_key(order.listing.id())));
+                reference((ledger.origin.clone(), scoped_key(order.listing.id())));
             }
             for inputs in ledger.order_fee_inputs.values() {
-                referenced.insert((ledger.origin.clone(), scoped_key(inputs.listing.id())));
+                reference((ledger.origin.clone(), scoped_key(inputs.listing.id())));
             }
             for claim in ledger.settlement_claims.values() {
-                referenced.insert((ledger.origin.clone(), scoped_key(claim.listing.id())));
+                reference((ledger.origin.clone(), scoped_key(claim.listing.id())));
             }
             for leg in ledger.wallet_legs.values() {
-                referenced.insert((ledger.origin.clone(), scoped_key(leg.listing.id())));
+                reference((ledger.origin.clone(), scoped_key(leg.listing.id())));
             }
         }
         for ((origin, _), positions) in &self.account_positions {
             for key in positions.positions.keys() {
-                referenced.insert((origin.clone(), key.clone()));
+                reference((origin.clone(), key.clone()));
             }
             if let Some(inventory) = &positions.inventory {
                 for key in inventory.keys() {
-                    referenced.insert((origin.clone(), key.clone()));
+                    reference((origin.clone(), key.clone()));
                 }
             }
             for inputs in positions.posting_inputs.values() {
-                referenced.insert((origin.clone(), scoped_key(inputs.listing.id())));
+                reference((origin.clone(), scoped_key(inputs.listing.id())));
             }
         }
         for reserve in self.open_reserves.values() {
             if let Some(listing) = &reserve.listing {
-                referenced.insert((reserve.origin.clone(), scoped_key(listing.id())));
+                reference((reserve.origin.clone(), scoped_key(listing.id())));
             }
         }
         for reservation in self.liquidity_reservations.values() {
             for route in &reservation.uses {
-                referenced.insert((
+                reference((
                     route.native.origin.clone(),
                     scoped_key(route.native.listing.id()),
                 ));
             }
         }
-        referenced
-            .into_iter()
-            .filter(|(origin, key)| {
-                !key.1.is_empty() && if self.is_custody_only() {
-                    self.held_pin(key).is_none_or(|pin| pin.origin != *origin)
-                } else {
-                    !self.listings.contains_key(key)
-                }
-            })
-            .map(|(origin, (reg, code))| (origin, Agreement::of(Scoped::of(&reg, &code))))
-            .collect()
+        missing
     }
 
     pub fn cut(&self) -> Mag {
@@ -2330,6 +2433,9 @@ impl View {
             }
             Some(_) => Ok(()),
             None => {
+                for route in &reservation.uses {
+                    self.adoption.add(&self.pinned, &route.native.origin, &route.native.listing);
+                }
                 self.liquidity_reservations.insert(key, reservation);
                 Ok(())
             }
@@ -2866,21 +2972,22 @@ impl View {
                 realized_pnl,
                 unrealized_pnl,
             } => {
-                self.account_positions
-                    .entry((origin.clone(), account.clone()))
-                    .or_default()
-                    .attest(PositionRecord {
-                        origin: origin.clone(),
-                        account: account.clone(),
-                        asset: asset.clone(),
-                        listing: listing.clone(),
-                        qty: qty.clone(),
-                        basis: basis.clone(),
-                        realized_pnl: realized_pnl.clone(),
-                        unrealized_pnl: unrealized_pnl.clone(),
-                        cut,
-                        stamp,
-                    });
+                let ledger = self.account_positions.entry((origin.clone(), account.clone())).or_default();
+                if !ledger.positions.contains_key(&scoped_key(listing.id())) {
+                    self.adoption.add(&self.pinned, origin, listing);
+                }
+                ledger.attest(PositionRecord {
+                    origin: origin.clone(),
+                    account: account.clone(),
+                    asset: asset.clone(),
+                    listing: listing.clone(),
+                    qty: qty.clone(),
+                    basis: basis.clone(),
+                    realized_pnl: realized_pnl.clone(),
+                    unrealized_pnl: unrealized_pnl.clone(),
+                    cut,
+                    stamp,
+                });
             }
             Event::CashPosting {
                 origin,
@@ -2983,6 +3090,7 @@ impl View {
                             }
                         }
                         None => {
+                            self.adoption.add(&self.pinned, origin, listing);
                             ledger.fills.record(
                                 trade_id.clone(),
                                 FillRecord {
@@ -3027,6 +3135,7 @@ impl View {
                                     if let Some(res) = self.open_reserves.get_mut(&rkey) {
                                         if order_is_terminal && res.terminal_filled_cut.is_none() {
                                             res.terminal_filled_cut = Some(cut);
+                                            self.reserve_notices.changed(&rkey);
                                         }
                                     } else if let Some(saved) =
                                         self.released_zero_fill_reserves.remove(&rkey)
@@ -3201,7 +3310,10 @@ impl View {
                     } else {
                         ledger.live_orders.insert(order_id.clone());
                     }
-                    ledger.orders.insert(order_id.clone(), record);
+                    self.adoption.add(&self.pinned, origin, &record.listing);
+                    if let Some(old) = ledger.orders.insert(order_id.clone(), record) {
+                        self.adoption.remove(origin, &old.listing);
+                    }
                 }
                 if identified {
                     self.order_id_to_client.bind(
@@ -3213,6 +3325,7 @@ impl View {
                     if terminal {
                         if let Some(res) = self.open_reserves.get_mut(&rkey) {
                             res.terminal_filled_cut.get_or_insert(cut);
+                            self.reserve_notices.changed(&rkey);
                         }
                     }
                 }
@@ -3403,7 +3516,7 @@ impl View {
                     && !self.committed_filled_loss.contains_key(&rkey)
                     && !self.released_zero_fill_reserves.contains_key(&rkey)
                 {
-                    self.open_reserves.insert(
+                    self.put_reserve(
                         rkey.clone(),
                         Reserve {
                             client_order_id: client_order_id.clone(),
@@ -3445,7 +3558,7 @@ impl View {
                             r.dispatch_status.is_none() && r.terminal_filled_cut.is_none()
                         }) && !self.names_any_order(&rkey);
                         if safe_to_remove {
-                            self.open_reserves.remove(&rkey);
+                            self.remove_reserve(&rkey);
                         }
                     }
                     DispatchOutcome::Accepted => {
@@ -3454,7 +3567,7 @@ impl View {
                             Some(res) if res.worst_debit.is_zero() && res.worst_loss.is_zero()
                         );
                         if zero_reserve {
-                            if let Some(res) = self.open_reserves.remove(&rkey) {
+                            if let Some(res) = self.remove_reserve(&rkey) {
                                 self.released_zero_fill_reserves
                                     .insert(rkey, (res.asset, res.worst_loss));
                             }
@@ -4290,7 +4403,8 @@ impl View {
                     ledger
                         .conflicts
                         .push(format!("conflicting wallet posting {posting_id}"));
-                } else {
+                } else if !ledger.wallet_legs.contains_key(posting_id) {
+                    self.adoption.add(&self.pinned, origin, &leg.listing);
                     ledger.wallet_legs.insert(posting_id.clone(), leg.clone());
                 }
             }
@@ -4422,6 +4536,7 @@ impl View {
                         )),
                     },
                     None => {
+                        self.adoption.add(&self.pinned, origin, &inputs.listing);
                         ledger
                             .order_fee_inputs
                             .insert(inputs.posting_id.clone(), inputs.as_ref().clone());
@@ -4561,11 +4676,10 @@ impl View {
                     order.status = "canceled".to_owned();
                 }
                 if let Some(client) = resolved_client {
-                    if let Some(reserve) =
-                        self.open_reserves
-                            .get_mut(&(origin.to_owned(), account.to_owned(), client))
-                    {
+                    let key = (origin.to_owned(), account.to_owned(), client);
+                    if let Some(reserve) = self.open_reserves.get_mut(&key) {
                         reserve.terminal_filled_cut.get_or_insert(cut);
+                        self.reserve_notices.changed(&key);
                     }
                 }
             }
@@ -4622,6 +4736,7 @@ impl View {
                     }
                     Some(_) => {}
                     None => {
+                        self.adoption.add(&self.pinned, origin, listing);
                         ledger.settlement_claims.insert(
                             posting_id.clone(),
                             SettlementClaimRecord {
@@ -4703,6 +4818,9 @@ impl View {
                         .conflicts
                         .push("invalid position inventory source cut".to_owned());
                 } else {
+                    if !ledger.positions.contains_key(&scoped_key(listing.id())) {
+                        self.adoption.add(&self.pinned, origin, listing);
+                    }
                     ledger.attest(PositionRecord {
                         origin: origin.to_owned(),
                         account: account.to_owned(),
@@ -4734,6 +4852,7 @@ impl View {
                         )),
                     },
                     None => {
+                        self.adoption.add(&self.pinned, origin, &posting.listing);
                         ledger
                             .posting_inputs
                             .insert(posting.posting_id.clone(), posting.clone());
@@ -4766,6 +4885,9 @@ impl View {
                 posting_id,
                 quantity,
             } => {
+                if !ledger.positions.contains_key(&scoped_key(listing.id())) {
+                    self.adoption.add(&self.pinned, origin, listing);
+                }
                 let position = ledger
                     .positions
                     .entry(scoped_key(listing.id()))
@@ -4793,6 +4915,9 @@ impl View {
                 }
             }
             PositionFact::Attestation { listing, quantity } => {
+                if !ledger.positions.contains_key(&scoped_key(listing.id())) {
+                    self.adoption.add(&self.pinned, origin, listing);
+                }
                 ledger.attest(PositionRecord {
                     origin: origin.to_owned(),
                     account: account.to_owned(),
@@ -4822,6 +4947,14 @@ impl View {
                         .is_some_and(|a| !a.qty.is_zero())
                 })) {
                     ledger.last_quantity_change = cut;
+                }
+                if let Some(index) = self.adoption.0.get_mut() {
+                    for key in ledger.inventory.iter().flat_map(|rows| rows.keys()) {
+                        readiness::Adoption::release(index, origin, key);
+                    }
+                    for key in inventory.keys() {
+                        readiness::Adoption::retain(index, &self.pinned, origin, key);
+                    }
                 }
                 ledger.inventory = Some(inventory);
                 ledger.inventory_cut = Some(cut);
@@ -5235,13 +5368,13 @@ impl View {
                 }
             }
             if due.is_zero() && !committed {
-                self.open_reserves.remove(&rkey);
+                self.remove_reserve(&rkey);
                 self.committed_filled_loss.insert(rkey, (reserve.asset, reserve.worst_loss));
                 self.note_capital_change(cut);
             } else if !due.is_zero() && (committed || due != reserve.worst_debit) {
                 self.committed_filled_loss.remove(&rkey);
                 reserve.worst_debit = due;
-                self.open_reserves.insert(rkey, reserve);
+                self.put_reserve(rkey, reserve);
                 self.note_capital_change(cut);
             }
         }
@@ -6485,23 +6618,7 @@ impl View {
         // Venue shard balances (e.g. Kalshi `balance_breakdown`) are gross of resting orders, so
         // every folded open reserve on this shard (or with an unresolvable shard, fail closed)
         // must be deducted alongside the candidate + pending overlay `needed`.
-        let held = self
-            .open_reserves
-            .values()
-            .filter(|r| r.origin == origin && r.account == account && r.worst_debit.is_positive())
-            .filter(|r| {
-                let Some(listing) = r.listing.as_ref() else {
-                    return true;
-                };
-                let Ok(code) = std::str::from_utf8(listing.id().code()) else {
-                    return true;
-                };
-                match self.listing_param_scalar(origin, code, b"exchange_index") {
-                    Some(other) => other == ex_q,
-                    None => true,
-                }
-            })
-            .fold(Q::zero(), |sum, r| sum.add(&r.worst_debit));
+        let held = self.shard_held(origin, account, &ex_q);
         !matches!(bal.compare(&held.add(needed)), Cmp::Less)
     }
 
@@ -6814,14 +6931,7 @@ impl View {
         param_code: &[u8],
     ) -> Option<Q> {
         let resolved = self.resolved_listing_by_code(origin, ticker_or_code)?;
-        for p in &resolved.params {
-            if p.quantity.id().code() == param_code {
-                if let ParamValue::Scalar { value } = &p.value {
-                    return Some(value.clone());
-                }
-            }
-        }
-        None
+        resolved.scalar(param_code).cloned()
     }
 
     /// Look up an inherited symbolic quantity parameter (`fee_type`, `product_type`, etc.) from `View`.
@@ -8802,6 +8912,19 @@ mod tests {
                 governing_term_sources: Vec::new(),
             },
         );
+        let key = ("kalshi".to_owned(), "a".to_owned(), "cid-late-fill".to_owned());
+        let mut cursor = ReserveCursor::default();
+        let live = || std::iter::once((&key, 10));
+        assert!(cursor.closed(&view.view, live()).is_empty());
+        let mut fork = view.clone();
+        fork.view.remove_reserve(&key);
+        let untouched = || live().inspect(|_| panic!("unchanged custody rescanned the cache"));
+        assert!(cursor.closed(&view.view, untouched()).is_empty());
+        // Corrected evidence can reinstate a reservation before the next
+        // admission. The final state decides and the watch must be renewed.
+        let saved = view.view.remove_reserve(&key).expect("submitted reserve");
+        view.view.put_reserve(key.clone(), saved);
+        assert!(cursor.closed(&view.view, untouched()).is_empty());
         view.apply(
             11,
             Stamp {
@@ -8824,6 +8947,10 @@ mod tests {
                 status: "canceled".to_owned(),
             },
         );
+        assert_eq!(cursor.closed(&view.view, untouched()), vec![key.clone()]);
+        assert!(cursor.closed(&view.view, untouched()).is_empty());
+        assert_eq!(cursor.closed(&fork.view, live()), vec![key.clone()]);
+        assert_eq!(cursor.closed(&view.view, live()), vec![key.clone()]);
         // Late exchange fill arrives AFTER terminal zero-fill status!
         view.apply(
             12,
@@ -8845,10 +8972,46 @@ mod tests {
                 fee: Q::zero(),
             },
         );
-        let key = ("kalshi".to_owned(), "a".to_owned(), "cid-late-fill".to_owned());
         let reserve = view.open_reserves().get(&key).expect("reserve still held");
         assert!(reserve.worst_debit == Q::from_u64(10));
         assert!(reserve.terminal_filled_cut.is_some());
+    }
+
+    #[test]
+    fn a_prepared_tender_follows_economic_revisions_and_withdrawal() {
+        let mut state = crate::Folded::default();
+        let tender = |id: &str, action, size| Event::RfqSignal {
+            origin: "venue".into(),
+            listing: mkt("combo"),
+            rfq_id: id.into(),
+            action,
+            side: None,
+            qty: Some(Q::from_u64(size)),
+            price: None,
+            details: None,
+        };
+        let bind = |v: &View| {
+            let inputs = v.bind_custody(
+                "venue", "account", &[mkt("combo"), mkt("component")], Some("offer"),
+            );
+            CustodyBinding::subscribe(std::iter::once(&inputs))
+        };
+        state.apply(1, stamp(1), &tender("offer", RfqAction::Created, 2));
+        let active = bind(&state.view);
+        state.view.prune_custody_bindings();
+        state.apply(2, stamp(2), &tender("other", RfqAction::Created, 1));
+        state.apply(3, stamp(3), &tender("offer", RfqAction::Created, 2));
+        assert!(active.current());
+        let snapshot = state.clone();
+        state.apply(4, stamp(4), &tender("offer", RfqAction::Created, 3));
+        assert!(!active.current());
+        assert!(snapshot.view.open_rfqs().len() == 2);
+        let changed = bind(&state.view);
+        state.apply(5, stamp(5), &Event::SettlementFinalized { listing: mkt("component") });
+        assert!(!changed.current());
+        let latest = bind(&state.view);
+        state.apply(6, stamp(6), &tender("offer", RfqAction::Deleted, 3));
+        assert!(!latest.current());
     }
 
     #[test]
@@ -9605,6 +9768,25 @@ mod tests {
         );
         assert!(view.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(2)));
         assert!(!view.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(3)));
+        for (cut, outcome, available) in [
+            (24, DispatchOutcome::PreSendRefused, 4),
+            (25, DispatchOutcome::WireUncertain, 2),
+        ] {
+            view.apply(cut, stamp(cut), &Event::OrderDispatched {
+                origin: "kalshi".into(), account: "acct-a".into(),
+                client_order_id: "unknown-shard".into(), outcome,
+            });
+            let cold = {
+                use crate::encoding::{decode_all, Encoded};
+                let mut bytes = Vec::new();
+                view.view.encode(&mut bytes);
+                decode_all::<View>(&bytes).expect("restore shard exposure")
+            };
+            for ledger in [&view.view, &cold] {
+                assert!(ledger.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(available)));
+                assert!(!ledger.check_shard_funded("kalshi", "acct-a", "KXEV-PRIV-1", &Q::from_u64(available + 1)));
+            }
+        }
     }
 
     #[test]
@@ -10743,6 +10925,7 @@ mod tests {
         );
         assert_eq!(folded.listings().len(), 1);
 
+        assert!(folded.unpinned_account_listings().is_empty());
         // An account position referencing an undeclared listing immediately surfaces in
         // `unpinned_account_listings()` (and never surfaces account-scope AccountTerms).
         folded.apply(
@@ -10787,6 +10970,31 @@ mod tests {
         );
         assert!(folded.unpinned_account_listings() == vec![("kalshi".to_owned(), m_unpinned.clone())]);
 
+        // An inventory and two independent orders can reference one listing.
+        // Withdrawing one reference cannot remove the others.
+        let inventory = |items| Event::PositionEvidence {
+            origin: "kalshi".into(), account: "acct".into(),
+            fact: PositionFact::Inventory { attestations: items },
+        };
+        folded.apply(10, stamp(10), &inventory(vec![(m_noise.clone(), 10)]));
+        for (cut, id) in [(11, "a"), (12, "b")] {
+            folded.apply(cut, stamp(cut), &Event::OrderSubmitted {
+                origin: "kalshi".into(), account: "acct".into(),
+                client_order_id: id.into(), asset: usd(), worst_debit: Q::one(),
+                worst_loss: Q::one(), order_intent: None, listing: Some(m_noise.clone()),
+                body_sha256: None, body_bytes: 0, governing_term_sources: Vec::new(),
+            });
+        }
+        folded.apply(13, stamp(13), &inventory(Vec::new()));
+        for (cut, id, expected) in [(14, "a", 2), (15, "b", 1)] {
+            folded.apply(cut, stamp(cut), &Event::OrderDispatched {
+                origin: "kalshi".into(), account: "acct".into(),
+                client_order_id: id.into(), outcome: DispatchOutcome::PreSendRefused,
+            });
+            assert_eq!(folded.unpinned_account_listings().len(), expected);
+            assert_eq!(folded.view.adoption.0.get(), Some(&folded.view.missing_references()));
+        }
+
         // Checkpoint round-trip preserves `custody_only == true` automatically.
         let mut bytes = Vec::new();
         folded.view.encode(&mut bytes);
@@ -10829,5 +11037,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index, depth_events, deliveries, bindings });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index, depth_events, deliveries, bindings, adoption, reserve_notices });
 crate::encoding::record!(OpenSet { members, completed, closed });

@@ -2356,6 +2356,38 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         decision: None,
         guards: Vec::new(),
     };
+    // Reuse native requests on the real submission socket. A resumed
+    // cancellation has priority even after the entries were classified.
+    {
+        let path = scratch("cancel-priority");
+        fs::create_dir_all(&path).unwrap();
+        let lane = tape::submission::Submissions::bind(&path).unwrap();
+        let client = Submitter::new(&path);
+        let mut inbox = super::OrderInbox::default();
+        let enqueue = |inbox: &mut super::OrderInbox, request: view::OrderRequest| {
+            let mut bytes = Vec::new();
+            request.encode(&mut bytes);
+            let pending = client.begin(&bytes).unwrap();
+            let peer = lane.try_begin().unwrap().unwrap();
+            let mut retained = inbox.payload_bytes();
+            inbox.advance(peer, &mut retained);
+            assert_eq!(inbox.payload_bytes(), retained);
+            (pending, bytes)
+        };
+        let (_a, first) = enqueue(&mut inbox, enter("first", b"KXKA"));
+        let (_b, second) = enqueue(&mut inbox, enter("second", b"KXKA"));
+        let (_c, priority) = enqueue(&mut inbox, cancel("priority", "typed"));
+        let resumed = inbox.next_order().unwrap();
+        assert_eq!(resumed.payload, priority);
+        assert_eq!(inbox.entries.len(), 2);
+        inbox.complete.push_back(resumed);
+        assert_eq!(inbox.next_order().unwrap().payload, priority);
+        assert_eq!(inbox.next_order().unwrap().payload, first);
+        assert_eq!(inbox.next_order().unwrap().payload, second);
+        assert!(inbox.next_order().is_none());
+        drop(lane);
+        fs::remove_dir_all(path).unwrap();
+    }
     assert_eq!(
         send(&cancel("cancel-none", "never-entered")).expect_err("no open order").to_string(),
         "submission refused: cancel_names_no_open_order"
@@ -4152,7 +4184,7 @@ mod plane1_custody_drills {
         canonical.deadline_monotonic_ns = 0;
         let exercise = view::Exercise { request: take_req, reads: vec![read.clone(), read] };
         let order = &exercise.request;
-        let grant = json!({
+        let mut grant = json!({
             "cut": cut, "menu": tape::blob::digest_hex(&menu),
             "chain": tape::blob::digest_hex(&chain), "acts": [{"column": 0}],
             "orders": [order.client_order_id], "authorizations": [{
@@ -4164,11 +4196,39 @@ mod plane1_custody_drills {
                 "expires_monotonic_ns": order.deadline_monotonic_ns,
             }],
         });
+        // One bad pin must block its whole alternative, including the valid
+        // sibling sharing the first alternative's listing.
+        grant["acts"].as_array_mut().unwrap().push(json!({"column": 1}));
+        let mut siblings = Vec::new();
+        for (id, listing) in [
+            ("p1-sibling", kxka.clone()),
+            ("p1-missing", Agreement::of(Scoped::of(b"kalshi market", b"KXUNKNOWN"))),
+        ] {
+            let mut request = canonical.clone();
+            request.client_order_id = id.to_owned();
+            request.decision.as_mut().unwrap().alternative = 1;
+            request.guards.clear();
+            request.act = Act::Enter {
+                listing, intent: OrderIntent::BuyLong, quantity: ratio(1, 1),
+                limit: ratio(50, 100), immediate: false, post_only: true,
+            };
+            grant["orders"].as_array_mut().unwrap().push(json!(id));
+            grant["authorizations"].as_array_mut().unwrap().push(json!({
+                "cut": cut, "menu": menu, "chain": chain, "alternative": 1,
+                "client_order_id": id, "pin": request.pin_target(),
+                "request_sha256": tape::blob::sha256_bytes(&encode_order_req(&request)),
+                "expires_monotonic_ns": order.deadline_monotonic_ns,
+            }));
+            let mut bytes = Vec::new();
+            view::Exercise { request, reads: Vec::new() }.encode(&mut bytes);
+            siblings.push(bytes);
+        }
         let seq = publication.record(&writer, Record::EconomicDecision {
             cut: tape::record::Seq(cut), schema: tape::record::ECONOMIC_INLINE_SCHEMA,
             payload: serde_json::to_vec(&grant).expect("grant bytes"),
         }, &[snap_env.seq]).expect("publish decision");
         let mut preparation = super::super::prepare::Context {
+            sources: super::super::exercise::Sources::new(cells_path.clone(), run_id),
             ledger: ledger.clone(),
             credentials: cfg.credentials.clone(),
             catalog: super::super::CatalogClient::new(catalog_path.clone(), stop.clone()),
@@ -4178,8 +4238,22 @@ mod plane1_custody_drills {
         view::encoding::GrantTrigger::reset(&mut template);
         let mut encoded = Vec::new();
         template.encode(&mut encoded);
-        let prepare = super::super::prepare::Request::Prepare { seq: seq.0, requests: vec![encoded] };
-        let ready = preparation.prepare(&writer, &publication.grants, prepare).unwrap();
+        let mut requests = vec![encoded];
+        requests.extend(siblings);
+        let prepare = |requests| super::super::prepare::Request::Prepare { seq: seq.0, requests };
+        requests.swap(1, 2);
+        assert!(matches!(
+            preparation.prepare(&writer, &publication.grants, prepare(requests.clone())),
+            Err(reason) if reason == "grant_membership_mismatch"
+        ));
+        requests.swap(1, 2);
+        let ready = preparation.prepare(&writer, &publication.grants, prepare(requests)).unwrap();
+        assert_eq!(ready.orders, 3);
+        assert_eq!(ready.failed["p1-sibling"], "alternative_incomplete");
+        assert_eq!(ready.failed["p1-missing"], "catalog_unknown@3:not_in_catalog");
+        for index in [1, 2] {
+            assert!(matches!(publication.grants.lock().unwrap().slot(seq.0, index), Err("grant_not_prepared")));
+        }
         assert_eq!(ready.ready, vec![order.client_order_id.clone()]);
         assert!(ready.through > seq.0);
         let key = view::scoped_key(kxka.id());
@@ -4204,9 +4278,18 @@ mod plane1_custody_drills {
             use view::encoding::GrantTrigger;
             let slot = publication.grants.lock().unwrap().slot(seq.0, 0).unwrap().clone();
             let trigger = GrantTrigger::decode(&bytes).unwrap().unwrap();
+            // A malformed first attempt cannot poison the only prepared slot.
+            let mut other = Vec::new();
+            GrantTrigger::write(&mut other, seq.0, 0, order.deadline_monotonic_ns + 1, &exercise.reads);
+            let extended = GrantTrigger::decode(&other).unwrap().unwrap();
+            assert!(matches!(slot.exercise(&extended), Err("decision_order_expired_or_extended")));
+            let mut invalid = exercise.reads.clone();
+            invalid[0].cut = 0;
+            GrantTrigger::write(&mut other, seq.0, 0, order.deadline_monotonic_ns, &invalid);
+            let missing = GrantTrigger::decode(&other).unwrap().unwrap();
+            assert!(matches!(slot.exercise(&missing), Err("invalid_market_publication")));
             let bound = slot.exercise(&trigger).unwrap();
             assert!(*bound == exercise);
-            let mut other = Vec::new();
             let mut changed = exercise.reads.clone();
             changed[0].cut ^= 1;
             GrantTrigger::write(&mut other, seq.0, 0, order.deadline_monotonic_ns, &changed);
@@ -4216,10 +4299,22 @@ mod plane1_custody_drills {
             let shortened = GrantTrigger::decode(&other).unwrap().unwrap();
             assert!(matches!(slot.exercise(&shortened), Err("grant_witness_changed")));
             assert!(std::sync::Arc::ptr_eq(&bound, &slot.exercise(&trigger).unwrap()));
+            slot.bind_full(&bound).expect("same full exercise");
+            let mut full = exercise.clone();
+            full.request.deadline_monotonic_ns -= 1;
+            other.clear();
+            full.encode(&mut other);
+            assert_eq!(
+                submitter.send(&other).expect_err("full retry changed the witness").to_string(),
+                "submission refused: grant_witness_changed"
+            );
         }
-        let take_ack = submitter
-            .send(&bytes)
-            .expect("taking order on unpinned KXKA must pin via catalog and admit via SHM cell");
+        let socket = submitter.prepare().expect("connect the prepared slot");
+        let trigger_ns = clock::now().monotonic_ns;
+        let take_ack = socket.start(bytes, || clock::now().monotonic_ns < order.deadline_monotonic_ns)
+            .and_then(|frame| frame.finish(|| clock::now().monotonic_ns < order.deadline_monotonic_ns))
+            .expect("submit prepared trigger")
+            .finish().expect("admit against the prebound listing and market");
         assert!(!take_ack.is_empty(), "take ack: {take_ack:?}");
 
         // B. Resting post_only order on KXKA (zero book read) + GuardBreach cancel (< 5 ms).
@@ -4385,6 +4480,34 @@ mod plane1_custody_drills {
         drop(catalog_srv);
         drop(cells_writer);
         let _ = fs::remove_file(&cells_path);
+
+        // Only the durable transport receipt identifies the final TLS write.
+        // The trigger here is a retry after the adversarial controls above.
+        let mut tape = TapeReader::open(&dir).expect("read transport");
+        let mut intent = None;
+        let mut flush = None;
+        while let Some(env) = tape.read_next().unwrap() {
+            if matches!(&env.record, Record::OrderIntent { client_order_id, .. }
+                if client_order_id == &order.client_order_id)
+            {
+                assert!(intent.replace(env.seq.0).is_none());
+            }
+            if matches!(&env.record, Record::Frame { origin, channel, .. }
+                if origin == "capture" && channel == intake::transport::CHANNEL)
+            {
+                let receipt = intake::transport::decode(&env).unwrap();
+                if receipt.client_order_id == order.client_order_id {
+                    assert_eq!(Some(receipt.intent_seq), intent);
+                    assert_eq!(receipt.run_id, run_id);
+                    assert_eq!(receipt.write_outcome, intake::transport::WriteOutcome::Flushed);
+                    assert!(trigger_ns <= receipt.write_start_monotonic_ns);
+                    assert!(receipt.write_end_monotonic_ns < order.deadline_monotonic_ns);
+                    assert!(flush.replace(receipt.write_end_monotonic_ns).is_none());
+                }
+            }
+        }
+        let written = flush.expect("missing prepared order TLS write");
+        eprintln!("plane1_custody prepared retry to TLS flush ns={}", written - trigger_ns);
 
         // F. Cold `Auditor::open_custody` with ZERO Plane 3 socket and ZERO SHM file!
         let mut auditor =
@@ -5169,6 +5292,10 @@ mod order_fast_path_drills {
             admit_with_overlay_and_cell(&folded, &[], &legacy_val, &local, None)
                 .expect("legacy admit");
         let prep = prepare_request_bytes(&folded, &req, &local).expect("direct-byte prepare");
+        let mut attempt = prep.clone();
+        attempt.deadline_monotonic_ns -= 1;
+        assert!(std::sync::Arc::ptr_eq(&attempt.prepared, &prep.prepared));
+        assert_eq!(prep.deadline_monotonic_ns, req.deadline_monotonic_ns);
         let fast_admitted =
             admit_prepared_with_overlay_and_cell(&folded, &[], &prep, &local, None)
                 .expect("direct-byte admit");

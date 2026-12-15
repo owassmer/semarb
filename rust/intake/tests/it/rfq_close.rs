@@ -140,14 +140,21 @@ fn a_recorded_combo_and_its_withdrawal_are_visible_to_custody_without_books() {
         assert_eq!(solicitation.details.legs.len(), 13);
         assert!(solicitation.details.target_cost == Some(exact::num::Q::from_u64(10)));
         let issued = (solicitation.cut, solicitation.stamp);
+        let inputs = desk.view().bind_custody(
+            ORIGIN, "pmus-member", std::slice::from_ref(&solicitation.listing), Some(&solicitation.rfq_id),
+        );
+        let active = view::state::CustodyBinding::subscribe(std::iter::once(&inputs));
         send(desk, frame(2, 4, ORIGIN, "ws/private", Direction::In, 1, recorded["payload"].clone()));
         let repeated = &desk.view().open_rfqs()
             [&(ORIGIN.to_owned(), "c3328b96-0ccc-4a54-b47b-1ca7dc427891".to_owned())];
         assert_eq!((repeated.cut, repeated.stamp), issued);
         assert_eq!(repeated.last_seen_cut, 2);
         send(desk, request(3, 1, None));
+        assert!(active.current());
         send(desk, page(4, &[], "", true));
         assert!(open(desk).is_empty());
+        assert!(!active.current());
+        assert!(!view::state::CustodyBinding::subscribe(std::iter::once(&inputs)).current());
     }
 }
 

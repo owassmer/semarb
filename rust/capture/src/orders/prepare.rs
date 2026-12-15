@@ -18,6 +18,7 @@ pub(crate) enum Request {
 
 pub(crate) struct Context {
     pub ledger: Ledger,
+    pub sources: exercise::Sources,
     pub credentials: Arc<Credentials>,
     pub catalog: CatalogClient,
     pub stop: StopSignal,
@@ -26,9 +27,10 @@ pub(crate) struct Context {
 pub(crate) struct Slot {
     template: std::sync::Mutex<Arc<Exercise>>,
     pub(super) cancel: bool,
+    pub(super) market: exercise::Market,
     pub(super) wire: PreparedSubmission,
     pub(super) account: String,
-    group: Arc<[Evidence]>,
+    group: Arc<Group>,
 }
 
 struct Evidence {
@@ -43,34 +45,79 @@ impl Slot {
     /// The template is allocated before publication. Bind it once and share
     /// that exact exercise through admission, retry and the durable audit.
     pub(super) fn exercise(&self, trigger: &GrantTrigger<'_>) -> Result<Arc<Exercise>, &'static str> {
+        let now = self.group.check()?;
         let mut template = self.template.try_lock().map_err(|_| "grant_in_use")?;
         if template.request.deadline_monotonic_ns == 0 {
-            trigger.apply(Arc::get_mut(&mut template).ok_or("unbound_grant_shared")?)?;
+            if trigger.deadline <= now || trigger.deadline > self.wire.deadline_monotonic_ns {
+                return Err("decision_order_expired_or_extended");
+            }
+            let first = Arc::get_mut(&mut template).ok_or("unbound_grant_shared")?;
+            trigger.apply(first)?;
+            if let Err(reason) = exercise::clocks(first, now) {
+                GrantTrigger::reset(first);
+                return Err(reason);
+            }
         } else if !trigger.same_witness(&template) {
             return Err("grant_witness_changed");
         }
         Ok(Arc::clone(&template))
     }
 
+    // The full request has passed both canonical commitments. It must
+    // still agree with any earlier trigger bound to this same slot.
+    pub(super) fn bind_full(&self, exercise: &Arc<Exercise>) -> Result<(), &'static str> {
+        let mut template = self.template.try_lock().map_err(|_| "grant_in_use")?;
+        if template.request.deadline_monotonic_ns == 0 {
+            *template = Arc::clone(exercise);
+        } else if *template != *exercise {
+            return Err("grant_witness_changed");
+        }
+        Ok(())
+    }
+
     pub(crate) fn check(&self) -> Result<(), &'static str> {
-        check_group(&self.group)
+        self.group.check().map(|_| ())
     }
 }
 
-fn check_group(group: &[Evidence]) -> Result<(), &'static str> {
-        let now = clock::now();
-        let at = utc_from_wall_ns(now.wall_ns);
-        for evidence in group {
-            if !evidence.binding.current() || !evidence.venue.current() {
-                return Err("custody_evidence_changed");
-            }
-            if now.monotonic_ns >= evidence.expires || now.wall_ns < evidence.prepared_at
-                || evidence.until.as_ref().is_some_and(|end| at.starts_at_or_after(end))
-            {
-                return Err("prepared_evidence_expired");
+struct Group {
+    valid: view::state::CustodyValidity,
+    expires: u64,
+    prepared_at: u64,
+    until: Option<UtcInstant>,
+}
+
+impl Group {
+    fn bind(rows: &[Evidence]) -> Self {
+        let valid = CustodyBinding::subscribe(rows.iter().flat_map(|e| [&e.binding, &*e.venue]));
+        let mut group = Self {
+            valid,
+            expires: rows[0].expires,
+            prepared_at: rows[0].prepared_at,
+            until: None,
+        };
+        for row in rows {
+            group.expires = group.expires.min(row.expires);
+            group.prepared_at = group.prepared_at.max(row.prepared_at);
+            if let Some(end) = &row.until {
+                earlier(&mut group.until, end);
             }
         }
-        Ok(())
+        group
+    }
+
+    fn check(&self) -> Result<u64, &'static str> {
+        if !self.valid.current() {
+            return Err("custody_evidence_changed");
+        }
+        let now = clock::now();
+        if now.monotonic_ns >= self.expires || now.wall_ns < self.prepared_at
+            || self.until.as_ref().is_some_and(|end| utc_from_wall_ns(now.wall_ns).starts_at_or_after(end))
+        {
+            return Err("prepared_evidence_expired");
+        }
+        Ok(now.monotonic_ns)
+    }
 }
 
 fn listings(view: &View, request: &OrderRequest) -> Result<Vec<Agreement>, &'static str> {
@@ -159,10 +206,9 @@ fn bind(
     let wire = prepare_request_bytes(folded, &request, &local).map_err(|err| err.reason)?;
     if let Some((decoded, debit, _)) = &wire.decoded {
         let asset = Asset::of(Scoped::of(b"asset", wire.asset.as_bytes()));
-        let prior: Vec<_> = pending.iter().collect();
-        check_pending_funding(view, origin, &account, &asset, debit, &prior).map_err(|err| err.reason)?;
-        check_order_account(view, origin, &account, decoded, &at, &prior).map_err(|err| err.reason)?;
-        check_shard(view, origin, &account, decoded, &asset, debit, &prior).map_err(|err| err.reason)?;
+        check_pending_funding(view, origin, &account, &asset, debit, pending.iter()).map_err(|err| err.reason)?;
+        check_order_account(view, origin, &account, decoded, &at, pending.iter()).map_err(|err| err.reason)?;
+        check_shard(view, origin, &account, decoded, &asset, debit, pending.iter()).map_err(|err| err.reason)?;
     }
     let tender = match &request.act {
         Act::RfqQuote { rfq_id, .. } => Some(rfq_id.as_str()),
@@ -180,23 +226,18 @@ impl Context {
         Request::Prepare { seq, requests }: Request,
     ) -> Result<GrantReady, String> {
         let mut templates = Vec::with_capacity(requests.len());
-        let mut ids = BTreeMap::new();
-        for (i, bytes) in requests.iter().enumerate() {
+        for bytes in &requests {
             let exercise: Exercise = decode_all(bytes).map_err(|_| "malformed_grant_template")?;
             let mut reset = exercise.clone();
             GrantTrigger::reset(&mut reset);
-            if reset != exercise || ids.insert(exercise.request.client_order_id.clone(), i).is_some() {
+            if reset != exercise {
                 return Err("invalid_grant_template".into());
             }
             templates.push(exercise);
         }
-        let expires = {
-            let current = grants.lock().map_err(|_| "decision_publication_lost")?;
-            if current.seq != Some(seq) || current.slots != ids || templates.is_empty() {
-                return Err("grant_membership_mismatch".into());
-            }
-            templates.iter().map(|t| current.template(t)).collect::<Result<Vec<_>, _>>()?
-        };
+        // Hash the canonical templates off the publication/WAL lock.
+        let bindings = grants.lock().map_err(|_| "decision_publication_lost")?.unprepared(seq)?;
+        let expires = bindings.verify(&templates)?;
         let templates = Arc::new(templates);
         let scan = templates.clone();
         let missing = self.ledger.view_at(Seq(seq.checked_add(1).ok_or("invalid_decision_seq")?), move |v| {
@@ -219,7 +260,7 @@ impl Context {
         let failures = pins::preload(missing, &mut self.catalog, writer, &self.ledger, &self.stop)?;
         let creds = self.credentials.clone();
         let work = templates.clone();
-        let (through, bound) = self.ledger.now(move |folded| {
+        let (through, split, bound) = self.ledger.now(move |folded| {
             folded.view.prune_custody_bindings();
             let mut venues = BTreeMap::new();
             let mut alternatives = BTreeMap::<u64, Vec<PendingIntent>>::new();
@@ -240,7 +281,7 @@ impl Context {
                 }
                 Ok::<_, String>(row)
             }).collect::<Vec<_>>();
-            (folded.view.cut_u64(), rows)
+            (folded.view.cut_u64(), folded.market.is_apart(), rows)
         }).map_err(|_| "custody_ledger_ended")?;
         let mut result = GrantReady {
             seq, through, orders: u64::try_from(templates.len()).map_err(|_| "grant_count_overflow")?, ready: Vec::new(), failed: BTreeMap::new(),
@@ -258,40 +299,52 @@ impl Context {
             for (i, row) in rows {
                 match row {
                     Ok((wire, account, binding)) => {
-                        members.push((i, wire, account));
-                        evidence.push(binding);
+                        match self.sources.bind(&templates[i], split) {
+                            Ok(market) => {
+                                members.push((i, wire, account, market));
+                                evidence.push(binding);
+                            }
+                            Err(reason) => {
+                                result.failed.insert(templates[i].request.client_order_id.clone(), reason.into());
+                            }
+                        }
                     }
                     Err(reason) => {
                         result.failed.insert(templates[i].request.client_order_id.clone(), reason);
                     }
                 }
             }
-            let failure = if members.len() == required {
-                check_group(&evidence)
+            let group = if members.len() == required {
+                let group = Group::bind(&evidence);
+                group.check().map(|_| Arc::new(group))
             } else {
                 Err("alternative_incomplete")
             };
-            let group: Arc<[Evidence]> = evidence.into();
-            for (i, wire, account) in members {
+            for (i, mut wire, account, market) in members {
                 let template = templates[i].clone();
                 let id = template.request.client_order_id.clone();
+                let group = match &group {
+                    Ok(group) => group.clone(),
+                    Err(reason) => {
+                        result.failed.insert(id, (*reason).into());
+                        continue;
+                    }
+                };
+                wire.grant = Some(Arc::new(GrantBytes::prepare(&template)));
                 let slot = Arc::new(Slot {
                     cancel: matches!(template.request.act, Act::Cancel { .. }),
                     template: std::sync::Mutex::new(Arc::new(template)),
+                    market,
                     wire,
                     account,
-                    group: group.clone(),
+                    group,
                 });
-                if let Err(reason) = failure {
-                    result.failed.insert(id, reason.into());
-                } else {
-                    result.ready.push(id);
-                    prepared[i] = Some(slot);
-                }
+                result.ready.push(id);
+                prepared[i] = Some(slot);
             }
         }
         let mut current = grants.lock().map_err(|_| "decision_publication_lost")?;
-        if current.seq != Some(seq) || current.consumed() || !current.prepared.is_empty() {
+        if !Arc::ptr_eq(&current.unprepared(seq)?, &bindings) {
             return Err("decision_superseded_or_consumed".into());
         }
         current.prepared = prepared;

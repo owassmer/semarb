@@ -1419,12 +1419,32 @@ choice!(GuardSource {
     1 => Stream { party, quantity },
 });
 record!(QuoteGuard { source, low, high });
-record!(MarketRead {
-    source, stream_label, run, slot, cell_sequence, epoch, stream_id, generation, version, cut, stamp,
-    valid_ns, max_age_ns
+// One field order defines both the canonical record and the fragments
+// custody can encode independently before and after a crossing.
+macro_rules! staged_record {
+    ($ty:ident { $($part:ident($($field:ident),+)),+ $(,)? }) => {
+        record!($ty { $($($field),+),+ });
+        impl $ty {
+            $(pub fn $part(&self, out: &mut Vec<u8>) {
+                $(self.$field.encode(out);)+
+            })+
+        }
+    };
+}
+
+staged_record!(MarketRead {
+    encode_source(source, stream_label, run, slot),
+    encode_sequence(cell_sequence),
+    encode_binding(epoch, stream_id, generation, version),
+    encode_publication(cut, stamp, valid_ns),
+    encode_age(max_age_ns),
 });
 record!(Exercise { request, reads });
-record!(OrderRequest { client_order_id, origin, account, act, deadline_monotonic_ns, decision, guards });
+staged_record!(OrderRequest {
+    encode_action(client_order_id, origin, account, act),
+    encode_deadline(deadline_monotonic_ns),
+    encode_authority(decision, guards),
+});
 choice!(Act {
     0 => Enter { listing, intent, quantity, limit, immediate, post_only },
     1 => Cancel { client_order_id },

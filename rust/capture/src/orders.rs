@@ -59,7 +59,7 @@ mod pins;
 pub(crate) mod prepare;
 #[cfg(test)]
 mod drills;
-mod exercise;
+pub(crate) mod exercise;
 mod http;
 pub use catalog::CatalogClient;
 use crate::applier::{Ended, Ledger};
@@ -677,8 +677,8 @@ fn extract_reply_order_id(body: &[u8], path: &[String]) -> Option<String> {
 #[derive(Clone, Default)]
 pub struct PlaneBoundaryConfig {
     pub(crate) grants: crate::decisions::grants::Shared,
-    /// Mode-`0600` Plane 3 `catalog` Unix socket path (`<tape_dir>/catalog`) for on-demand and
-    /// reactive listing pinning (`CatalogRequest::Pin` -> `capture:custody/pin-listing`).
+    /// Mode-`0600` Plane 3 `catalog` Unix socket path (`<tape_dir>/catalog`) for preparation and
+    /// account adoption (`CatalogRequest::Pin` -> `capture:custody/pin-listing`).
     pub catalog_socket: Option<PathBuf>,
     /// Plane 2 shared-memory book cells file (`<ring>.cells`, `tape::shm::cells::CellsReader`)
     /// for taking-order displayed-liquidity verification when `folded.market.is_apart()`.
@@ -691,6 +691,9 @@ struct OrderInbox {
     broker: broker::Pool,
     partial: Vec<Incoming>,
     complete: VecDeque<PendingSubmission>,
+    // FIFO orders already classified since the last incoming or resumed
+    // submission. Record listeners use only the unclassified queue.
+    entries: VecDeque<PendingSubmission>,
     deferred: Vec<(Instant, Priority, PendingSubmission)>,
     limit: usize,
     connecting: Vec<(Instant, String, Purpose, PendingSubmission)>,
@@ -698,6 +701,7 @@ struct OrderInbox {
     /// Boundary-local cancel cache for live resting orders entered by this boundary, enabling
     /// zero-fold-read guard cancels.
     live_cancels: BTreeMap<LiveOrderKey, CachedLiveOrder>,
+    reserve_cursor: view::state::ReserveCursor,
     /// Breached cached orders ready to cancel immediately (or waiting for a cancel socket /
     /// rate-governor permit without touching the fold).
     pending_guard_cancels: VecDeque<(Option<Instant>, CachedLiveOrder)>,
@@ -767,9 +771,20 @@ impl OrderInbox {
         }
     }
 
+    fn next_order(&mut self) -> Option<PendingSubmission> {
+        while let Some(request) = self.complete.pop_front() {
+            if cancels(&request, &self.grants) {
+                return Some(request);
+            }
+            self.entries.push_back(request);
+        }
+        self.entries.pop_front()
+    }
+
     fn payload_bytes(&self) -> usize {
         self.complete
             .iter()
+            .chain(self.entries.iter())
             .chain(self.deferred.iter().map(|v| &v.2))
             .chain(self.connecting.iter().map(|v| &v.3))
             .chain(self.broker.waiting.iter().map(|v| &v.2))
@@ -826,7 +841,7 @@ impl OrderInbox {
                 self.deferred.push((at, p, req));
             }
         }
-        if !self.complete.is_empty() {
+        if !self.complete.is_empty() || !self.entries.is_empty() {
             idle = Duration::ZERO;
         }
         let mut retained = self.payload_bytes()
@@ -871,6 +886,7 @@ impl OrderInbox {
             match listener.try_begin() {
                 Ok(Some(peer)) => {
                     if self.complete.len()
+                        + self.entries.len()
                         + self.partial.len()
                         + self.deferred.len()
                         + self.connecting.len()
@@ -1008,8 +1024,8 @@ pub fn serve_order_boundary(
 }
 
 /// Plane 1 Custody order boundary: reads custody state strictly through `ledger.as_custody(...)`
-/// overlaid with `pending_intents`, pins unpinned listings on demand and
-/// before exercise over Plane 3's `catalog` Unix socket, and checks taking-
+/// overlaid with `pending_intents`. Preparation and account adoption establish
+/// the required catalog pins before exercise. Admission checks taking-
 /// order displayed liquidity directly against Plane 2's shared-memory book cells
 /// (`planes.cells_path`). Resting `post_only` orders need no book read and `GuardBreach` cancels
 /// fire directly from the boundary-local cache with zero fold read.
@@ -1204,11 +1220,7 @@ pub fn serve_order_boundary_with_planes(
             }
         }
         // A cancel is taken before any order waiting with it: it only reduces what is held.
-        let next = match inbox.complete.iter().position(|p| cancels(p, &inbox.grants)) {
-            Some(at) => inbox.complete.remove(at),
-            None => inbox.complete.pop_front(),
-        };
-        let Some(pending) = next else {
+        let Some(pending) = inbox.next_order() else {
             if let Some(catalog) = &mut inbox.catalog {
                 if let Err(reason) = catalog.adopt(&ledger) {
                     stop.trigger(reason);
@@ -1404,6 +1416,11 @@ impl Refusal {
 /// witness, by its cut. A listing whose venue has said nothing of its life, or last said it was
 /// created, activated, resumed or subject to a corporate action, takes orders as its terms allow.
 fn listing_trades(view: &View, origin: &str, listing: &exact::name::Agreement) -> Result<(), String> {
+    // A determination may arrive without a lifecycle message. As in menu
+    // eligibility, it closes entry on this contract even on a fresh grant.
+    if view.payout_fix(listing).is_some() {
+        return Err("listing_determined".to_owned());
+    }
     let Some(record) = view.lifecycle(origin, listing) else {
         return Ok(());
     };
@@ -1501,6 +1518,21 @@ const WAL_OVERHEAD_BYTES: usize = 384;
 /// socket alongside the single independent decode verified against `#![no_std]` `exact::funding`.
 #[derive(Clone)]
 struct PreparedSubmission {
+    prepared: Arc<PreparedWire>,
+    grant: Option<Arc<GrantBytes>>,
+    deadline_monotonic_ns: u64,
+    authorized: Option<Arc<view::Exercise>>,
+}
+
+impl std::ops::Deref for PreparedSubmission {
+    type Target = NativeWire;
+
+    fn deref(&self) -> &Self::Target {
+        &self.prepared.wire
+    }
+}
+
+struct NativeWire {
     client_order_id: String,
     origin: String,
     account: Option<String>,
@@ -1509,17 +1541,70 @@ struct PreparedSubmission {
     asset: String,
     worst_debit: String,
     worst_loss: String,
-    deadline_monotonic_ns: u64,
     body_bytes: Vec<u8>,
     decoded: Option<(DecodedOrderWire, Q, Q)>,
     cancel_client_order_id: Option<String>,
     cancel_order_ids: Vec<String>,
-    authorized: Option<Arc<view::Exercise>>,
     decision: Option<view::DecisionRef>,
 }
 
+struct PreparedWire {
+    wire: NativeWire,
+    wal: Vec<u8>,
+    liquidity_at: usize,
+    debit: Q,
+    loss: Q,
+}
+
+impl NativeWire {
+    fn prepare(self, deadline_monotonic_ns: u64, account: &str) -> Result<PreparedSubmission, Refusal> {
+        let debit = read_decimal(self.worst_debit.as_bytes(), Exponents::None)
+            .ok_or_else(|| Refusal::recorded(account, "invalid_worst_debit"))?;
+        let loss = read_decimal(self.worst_loss.as_bytes(), Exponents::None)
+            .ok_or_else(|| Refusal::recorded(account, "invalid_worst_loss"))?;
+        let mut out = Vec::with_capacity(self.body_bytes.len() + self.target.len());
+        out.extend_from_slice(b"{\"method\":");
+        write_json_str(&mut out, &self.method);
+        out.extend_from_slice(b",\"target\":");
+        write_json_str(&mut out, &self.target);
+        out.extend_from_slice(b",\"body\":");
+        if self.body_bytes.is_empty() {
+            out.extend_from_slice(b"null");
+        } else {
+            out.extend_from_slice(&self.body_bytes);
+        }
+        let liquidity_at = out.len();
+        if self.decoded.is_none() {
+            if let Some(client) = self.cancel_client_order_id.as_deref() {
+                out.extend_from_slice(b",\"cancel_client_order_id\":");
+                write_json_str(&mut out, client);
+            }
+            if !self.cancel_order_ids.is_empty() {
+                out.extend_from_slice(b",\"cancel_order_ids\":[");
+                for (idx, id) in self.cancel_order_ids.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(b',');
+                    }
+                    write_json_str(&mut out, id);
+                }
+                out.push(b']');
+            }
+        }
+        if let Some(decision) = &self.decision {
+            out.extend_from_slice(b",\"decision\":");
+            write_decision_json_bytes(&mut out, decision);
+        }
+        Ok(PreparedSubmission {
+            grant: None,
+            prepared: Arc::new(PreparedWire { wire: self, wal: out, liquidity_at, debit, loss }),
+            deadline_monotonic_ns,
+            authorized: None,
+        })
+    }
+}
+
 enum HandledSubmission {
-    Prepared(Box<PreparedSubmission>),
+    Prepared(PreparedSubmission),
     #[cfg(test)]
     Wire(Value),
 }
@@ -1564,13 +1649,83 @@ fn write_reading_json_bytes(
 
 fn write_byte_array_json(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'[');
+    write_byte_list(out, bytes);
+    out.push(b']');
+}
+
+fn write_byte_list(out: &mut Vec<u8>, bytes: &[u8]) {
     for (idx, b) in bytes.iter().enumerate() {
         if idx > 0 {
             out.push(b',');
         }
-        out.extend_from_slice(b.to_string().as_bytes());
+        if *b >= 100 {
+            out.push(b'0' + b / 100);
+        }
+        if *b >= 10 {
+            out.push(b'0' + (b / 10) % 10);
+        }
+        out.push(b'0' + b % 10);
     }
-    out.push(b']');
+}
+
+/// The WAL holds the complete canonical Exercise as a JSON byte array.
+/// Keep the sections between changing words in final decimal form.
+struct GrantBytes {
+    fixed: Vec<Vec<u8>>,
+    scratch: std::sync::Mutex<Vec<u8>>,
+}
+
+impl GrantBytes {
+    fn prepare(exercise: &view::Exercise) -> Self {
+        use view::encoding::Encoded;
+        let mut fixed = Vec::with_capacity(2 + 2 * exercise.reads.len());
+        let mut bytes = Vec::with_capacity(64);
+        let mut store = |bytes: &mut Vec<u8>| {
+            let mut part = Vec::with_capacity(bytes.len() * 4);
+            write_byte_list(&mut part, bytes);
+            fixed.push(part);
+            bytes.clear();
+        };
+        exercise.request.encode_action(&mut bytes);
+        store(&mut bytes);
+        exercise.request.encode_authority(&mut bytes);
+        exercise.reads.len().encode(&mut bytes);
+        for read in &exercise.reads {
+            read.encode_source(&mut bytes);
+            store(&mut bytes);
+            read.encode_binding(&mut bytes);
+            store(&mut bytes);
+            read.encode_age(&mut bytes);
+        }
+        store(&mut bytes);
+        Self { fixed, scratch: std::sync::Mutex::new(bytes) }
+    }
+
+    fn write(&self, out: &mut Vec<u8>, exercise: &view::Exercise) -> Result<(), String> {
+        if self.fixed.len() != 2 + 2 * exercise.reads.len() {
+            return Err("grant_read_count_changed".into());
+        }
+        let mut bytes = self.scratch.try_lock().map_err(|_| "grant_in_use")?;
+        out.push(b'[');
+        out.extend_from_slice(&self.fixed[0]);
+        let mut append = |bytes: &mut Vec<u8>, tail: &[u8]| {
+            out.push(b',');
+            write_byte_list(out, bytes);
+            bytes.clear();
+            out.push(b',');
+            out.extend_from_slice(tail);
+        };
+        exercise.request.encode_deadline(&mut bytes);
+        append(&mut bytes, &self.fixed[1]);
+        for (read, pair) in exercise.reads.iter().zip(self.fixed[2..].as_chunks::<2>().0) {
+            read.encode_sequence(&mut bytes);
+            append(&mut bytes, &pair[0]);
+            read.encode_publication(&mut bytes);
+            append(&mut bytes, &pair[1]);
+        }
+        out.push(b']');
+        Ok(())
+    }
 }
 
 fn write_decision_json_bytes(out: &mut Vec<u8>, d: &view::DecisionRef) {
@@ -1597,17 +1752,11 @@ fn write_prepared_wal_bytes(
     broker_client: Option<u32>,
     cell_witness: Option<intake::liquidity::CellWitness>,
 ) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(prep.body_bytes.len() + WAL_OVERHEAD_BYTES);
-    out.extend_from_slice(b"{\"method\":");
-    write_json_str(&mut out, &prep.method);
-    out.extend_from_slice(b",\"target\":");
-    write_json_str(&mut out, &prep.target);
-    out.extend_from_slice(b",\"body\":");
-    if prep.body_bytes.is_empty() {
-        out.extend_from_slice(b"null");
-    } else {
-        out.extend_from_slice(&prep.body_bytes);
+    if is_cancel != prep.decoded.is_none() {
+        return Err("prepared_endpoint_changed".into());
     }
+    let mut out = Vec::with_capacity(prep.prepared.wal.len() + WAL_OVERHEAD_BYTES);
+    out.extend_from_slice(&prep.prepared.wal[..prep.prepared.liquidity_at]);
     if let Some(admission) = liquidity {
         out.extend_from_slice(b",\"liquidity\":");
         if admission.reservation.uses.is_empty() && admission.reservation.solicitation.is_none() {
@@ -1619,32 +1768,10 @@ fn write_prepared_wal_bytes(
             serde_json::to_writer(&mut out, &reservation).map_err(|err| err.to_string())?;
         }
     }
-    if is_cancel {
-        if let Some(client) = prep.cancel_client_order_id.as_deref() {
-            out.extend_from_slice(b",\"cancel_client_order_id\":");
-            write_json_str(&mut out, client);
-        }
-        if !prep.cancel_order_ids.is_empty() {
-            out.extend_from_slice(b",\"cancel_order_ids\":[");
-            for (idx, id) in prep.cancel_order_ids.iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
-                }
-                write_json_str(&mut out, id);
-            }
-            out.push(b']');
-        }
-    }
-    if let Some(decision) = &prep.decision {
-        out.extend_from_slice(b",\"decision\":");
-        write_decision_json_bytes(&mut out, decision);
-    }
+    out.extend_from_slice(&prep.prepared.wal[prep.prepared.liquidity_at..]);
     if let Some(request) = &prep.authorized {
-        use view::encoding::Encoded;
-        let mut bytes = Vec::new();
-        request.encode(&mut bytes);
         out.extend_from_slice(b",\"authorized_request\":");
-        write_byte_array_json(&mut out, &bytes);
+        prep.grant.as_ref().ok_or("grant_not_prepared")?.write(&mut out, request)?;
     }
     out.extend_from_slice(b",\"admitted\":");
     write_reading_json_bytes(
@@ -1738,7 +1865,7 @@ fn prepare_request_bytes(
             format_wire_decimal(&debit, &balance_grid, 2).map_err(refused)?;
         let worst_loss =
             format_wire_decimal(&loss, &balance_grid, 2).map_err(refused)?;
-        Ok(PreparedSubmission {
+        NativeWire {
             client_order_id: request.client_order_id.clone(),
             origin: origin.to_owned(),
             account: explicit_account.clone(),
@@ -1747,14 +1874,12 @@ fn prepare_request_bytes(
             asset: asset_code,
             worst_debit,
             worst_loss,
-            deadline_monotonic_ns: request.deadline_monotonic_ns,
             body_bytes,
             decoded: Some((wire, debit, loss)),
             cancel_client_order_id: None,
             cancel_order_ids: Vec::new(),
-            authorized: None,
             decision: request.decision.clone(),
-        })
+        }.prepare(request.deadline_monotonic_ns, &account)
     };
     match &request.act {
         Act::Enter {
@@ -1882,7 +2007,7 @@ fn prepare_request_bytes(
             let asset = std::str::from_utf8(reserve.asset.id().code())
                 .map_err(|err| refused(err.to_string()))?
                 .to_owned();
-            Ok(PreparedSubmission {
+            NativeWire {
                 client_order_id: request.client_order_id.clone(),
                 origin: origin.to_owned(),
                 account: explicit_account,
@@ -1891,41 +2016,36 @@ fn prepare_request_bytes(
                 asset,
                 worst_debit: "0".to_owned(),
                 worst_loss: "0".to_owned(),
-                deadline_monotonic_ns: request.deadline_monotonic_ns,
                 body_bytes,
                 decoded: None,
                 cancel_client_order_id: Some(original_client_id.to_owned()),
                 cancel_order_ids: vec![order_id],
-                authorized: None,
                 decision: request.decision.clone(),
-            })
+            }.prepare(request.deadline_monotonic_ns, &account)
         }
     }
 }
 
-fn check_shard(
+fn check_shard<'a>(
     view: &View,
     origin: &str,
     account: &str,
     wire: &DecodedOrderWire,
     asset: &Asset,
     debit: &Q,
-    active_overlay: &[&PendingIntent],
+    active_overlay: impl Iterator<Item = &'a PendingIntent>,
 ) -> Result<(), Refusal> {
     let our_shard = view.listing_param_scalar(origin, &wire.listing_code, b"exchange_index");
     let pending_shard_debit = match our_shard.as_ref() {
         Some(shard) => active_overlay
-            .iter()
             .filter(|pending| {
                 !pending.released
                     && pending.origin == origin
                     && pending.account == account
                     && &pending.asset == asset
-                    && pending.listing_code.as_deref().is_some_and(|code| {
-                        view.listing_param_scalar(origin, code, b"exchange_index")
-                            .as_ref()
-                            == Some(shard)
-                    })
+                    && pending.listing_code.as_deref()
+                        .and_then(|code| view.listing_param_scalar(origin, code, b"exchange_index"))
+                        .is_none_or(|other| &other == shard)
             })
             .fold(Q::zero(), |sum, pending| sum.add(&pending.worst_debit)),
         None => Q::zero(),
@@ -1940,18 +2060,18 @@ fn check_shard(
 /// A not-yet-folded order must constrain the very same funding coordinates
 /// as an open order in the keeper. A different currency on the same account
 /// or a recourse-linked account can invalidate the available figure.
-fn check_pending_funding(
+fn check_pending_funding<'a>(
     view: &View,
     origin: &str,
     account: &str,
     asset: &Asset,
     debit: &Q,
-    overlay: &[&PendingIntent],
+    overlay: impl Iterator<Item = &'a PendingIntent>,
 ) -> Result<(), Refusal> {
     if view.check_account_fills(origin, account).is_err() {
         return Err(Refusal::recorded(account, "fill_contradicts_own_order"));
     }
-    let pending = overlay.iter().filter(|p| !p.released).map(|p| {
+    let pending = overlay.filter(|p| !p.released).map(|p| {
         (p.origin.as_str(), p.account.as_str(), &p.asset, &p.worst_debit)
     });
     match view.check_funded_with_pending(origin, account, asset, debit, pending) {
@@ -1971,13 +2091,13 @@ fn check_pending_funding(
     }
 }
 
-fn check_order_account(
+fn check_order_account<'a>(
     view: &View,
     origin: &str,
     account: &str,
     wire: &DecodedOrderWire,
     at: &UtcInstant,
-    overlay: &[&PendingIntent],
+    overlay: impl Iterator<Item = &'a PendingIntent>,
 ) -> Result<(), Refusal> {
     let Some((_, law)) = view.capital_environment_term(origin, at) else {
         return Err(Refusal::recorded(account, "missing_venue_terms"));
@@ -1991,7 +2111,7 @@ fn check_order_account(
         let Some((side, quantity)) = wire.position_commitment() else {
             return Err(Refusal::recorded(account, "missing_close_quantity"));
         };
-        let pending = overlay.iter().filter_map(|intent| {
+        let pending = overlay.filter_map(|intent| {
             let (direction, qty) = intent.position.as_ref()?;
             (!intent.released && intent.origin == origin && intent.account == account
                 && intent.listing_code.as_ref() == Some(&wire.listing_code) && side == *direction)
@@ -2023,10 +2143,7 @@ fn admit_prepared_with_overlay_and_cell(
     cell: Option<(u32, &tape::shm::cells::CellRead)>,
 ) -> Result<Admitted, Refusal> {
     let view = &folded.view;
-    let active_overlay: Vec<&PendingIntent> = overlay
-        .iter()
-        .filter(|intent| intent.seq >= view.cut_u64())
-        .collect();
+    let active_overlay = || overlay.iter().filter(|intent| intent.seq >= view.cut_u64());
     if prep.client_order_id.is_empty() {
         return Err(Refusal::reply("missing_client_order_id"));
     }
@@ -2048,7 +2165,7 @@ fn admit_prepared_with_overlay_and_cell(
     if view.has_client_order_id(origin, account, client_order_id)
         || view.submission_cut(&identity).is_some()
         || view.liquidity_dispatches().contains_key(&identity)
-        || active_overlay.iter().any(|pending| {
+        || active_overlay().any(|pending| {
             pending.origin == origin
                 && pending.account == account
                 && pending.client_order_id == client_order_id
@@ -2079,12 +2196,8 @@ fn admit_prepared_with_overlay_and_cell(
     if rem_ns == 0 {
         return Err(Refusal::recorded(account, "deadline_expired"));
     }
-    let Some(worst_debit) = read_decimal(prep.worst_debit.as_bytes(), Exponents::None) else {
-        return Err(Refusal::recorded(account, "invalid_worst_debit"));
-    };
-    let Some(worst_loss) = read_decimal(prep.worst_loss.as_bytes(), Exponents::None) else {
-        return Err(Refusal::recorded(account, "invalid_worst_loss"));
-    };
+    let worst_debit = &prep.prepared.debit;
+    let worst_loss = &prep.prepared.loss;
     let is_cancel = matches!(ep_decision, EndpointDecision::AllowedCancel);
     if is_cancel {
         if worst_debit.is_negative() || worst_loss.is_negative() {
@@ -2154,7 +2267,7 @@ fn admit_prepared_with_overlay_and_cell(
         {
             return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
         }
-        check_pending_funding(view, origin, account, &asset, &effective_debit, &active_overlay)?;
+        check_pending_funding(view, origin, account, &asset, &effective_debit, active_overlay())?;
     }
 
     let mut position = None;
@@ -2165,9 +2278,9 @@ fn admit_prepared_with_overlay_and_cell(
         let Some((ref wire, _, _)) = prep.decoded else {
             return Err(Refusal::recorded(account, "missing_order_body"));
         };
-        check_order_account(view, origin, account, wire, &now_utc, &active_overlay)?;
+        check_order_account(view, origin, account, wire, &now_utc, active_overlay())?;
         position = wire.position_commitment();
-        check_shard(view, origin, account, wire, &asset, &effective_debit, &active_overlay)?;
+        check_shard(view, origin, account, wire, &asset, &effective_debit, active_overlay())?;
         listing_code = Some(wire.listing_code.clone());
         let listing = view
             .resolved_listing_by_code(origin, &wire.listing_code)
@@ -2176,8 +2289,7 @@ fn admit_prepared_with_overlay_and_cell(
             .map_err(|reason| Refusal::recorded(account, reason))?;
 
         let extra_liq: Vec<(view::ReserveKey, &view::liquidity::RecordedLiquidityReservation)> =
-            active_overlay
-                .iter()
+            active_overlay()
                 .filter(|pending| !pending.released)
                 .filter_map(|pending| {
                     let reservation = pending.liquidity.as_ref()?;
@@ -2404,9 +2516,13 @@ enum Asked {
 
 /// Whether a submission asks to cancel an order.
 fn cancels(pending: &PendingSubmission, grants: &crate::decisions::grants::Shared) -> bool {
-    if let Ok(Some(trigger)) = view::encoding::GrantTrigger::decode(&pending.payload) {
-        let Ok(book) = grants.try_lock() else { return false };
-        return matches!(book.slot(trigger.seq, trigger.slot), Ok(slot) if slot.cancel);
+    match view::encoding::GrantTrigger::route(&pending.payload) {
+        Ok(Some((seq, slot))) => {
+            let Ok(book) = grants.try_lock() else { return false };
+            return matches!(book.slot(seq, slot), Ok(slot) if slot.cancel);
+        }
+        Err(_) => return false,
+        Ok(None) => {}
     }
     matches!(
         Asked::read(&pending.payload),
@@ -2483,10 +2599,7 @@ pub fn admit_with_overlay_and_cell(
     cell: Option<(u32, &tape::shm::cells::CellRead)>,
 ) -> Result<Admitted, Refusal> {
     let view = &folded.view;
-    let active_overlay: Vec<&PendingIntent> = overlay
-        .iter()
-        .filter(|intent| intent.seq >= view.cut_u64())
-        .collect();
+    let active_overlay = || overlay.iter().filter(|intent| intent.seq >= view.cut_u64());
     let Some(client_order_id) = req["client_order_id"].as_str().filter(|s| !s.is_empty()) else {
         return Err(Refusal::reply("missing_client_order_id"));
     };
@@ -2518,7 +2631,7 @@ pub fn admit_with_overlay_and_cell(
         .has_client_order_id(origin, account, client_order_id)
         || view.submission_cut(&identity).is_some()
         || view.liquidity_dispatches().contains_key(&identity)
-        || active_overlay.iter().any(|pending| {
+        || active_overlay().any(|pending| {
             pending.origin == origin
                 && pending.account == account
                 && pending.client_order_id == client_order_id
@@ -2656,7 +2769,7 @@ pub fn admit_with_overlay_and_cell(
         {
             return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
         }
-        check_pending_funding(view, origin, account, &asset, &effective_debit, &active_overlay)?;
+        check_pending_funding(view, origin, account, &asset, &effective_debit, active_overlay())?;
     }
 
     let mut position = None;
@@ -2664,9 +2777,9 @@ pub fn admit_with_overlay_and_cell(
     if let Some(raw_body) = req.get("body") {
         if !is_cancel {
             if let Ok(wire) = decode_order_wire(origin, raw_body, folded) {
-                check_order_account(view, origin, account, &wire, &now_utc, &active_overlay)?;
+                check_order_account(view, origin, account, &wire, &now_utc, active_overlay())?;
                 position = wire.position_commitment();
-                check_shard(view, origin, account, &wire, &asset, &effective_debit, &active_overlay)?;
+                check_shard(view, origin, account, &wire, &asset, &effective_debit, active_overlay())?;
                 listing_code = Some(wire.listing_code);
             }
         }
@@ -2696,8 +2809,7 @@ pub fn admit_with_overlay_and_cell(
             return Err(Refusal::recorded(account, "missing_order_body"));
         };
         let extra_liq: Vec<(view::ReserveKey, &view::liquidity::RecordedLiquidityReservation)> =
-            active_overlay
-                .iter()
+            active_overlay()
                 .filter(|pending| !pending.released)
                 .filter_map(|pending| {
                     let reservation = pending.liquidity.as_ref()?;
@@ -2818,13 +2930,31 @@ fn handle_order(
 ) {
     let read = || {
         let Some(trigger) = view::encoding::GrantTrigger::decode(&pending.payload)? else {
-            return Asked::read(&pending.payload).map(|read| (read, None));
+            let message = Asked::read(&pending.payload)?;
+            match &message {
+                Asked::Request(exercise) if exercise.request.decision.is_some() => {
+                    // The exclusive WAL prefix bounds every possible admission cut.
+                    // The fold still checks its own (possibly earlier) prefix.
+                    if exercise.request.decision.as_ref().is_some_and(|d| d.cut > writer.next_seq().0) {
+                        return Err("decision_cites_a_later_cut");
+                    }
+                    let now = clock::now().monotonic_ns;
+                    exercise::check(exercise, now)?;
+                    let slot = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?
+                        .preflight(exercise, now)?;
+                    slot.bind_full(exercise)?;
+                    return Ok((message, Some(slot)));
+                }
+                Asked::Request(_) => {}
+                #[cfg(test)]
+                Asked::Wire(_) => {}
+            }
+            return Ok((message, None));
         };
         let slot = {
             let active = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?;
             active.slot(trigger.seq, trigger.slot)?.clone()
         };
-        slot.check()?;
         Ok((Asked::Request(slot.exercise(&trigger)?), Some(slot)))
     };
     let (source, prepared) = match read() {
@@ -2895,41 +3025,44 @@ fn handle_order(
 
     // Plane 2 SHM book cell read (lock-free seqlock copy, ~100 ns) performed strictly on the
     // boundary thread before reading `as_custody`. Passive `post_only` orders and cancels skip it.
-    let shm_cell = match &enter_info {
-        Some((listing, false)) => inbox.read_shm_cell(origin, listing),
+    let shm_cell = match (&enter_info, &prepared, &asked) {
+        (Some((_, false)), Some(slot), Asked::Request(order)) => {
+            match slot.market.target(order) {
+                Ok(cell) => cell,
+                Err(reason) => {
+                    let _ = pending.reply(false, reason);
+                    return;
+                }
+            }
+        }
+        (Some((listing, false)), _, _) => inbox.read_shm_cell(origin, listing),
         _ => None,
     };
+
+    let target_sequence = shm_cell.as_ref().map(|(_, image)| image.seq);
 
     // Admission reads the actual custody cut and its outstanding local intents.
     let admission = {
         let local = local.clone();
-        let overlay = inbox.pending_intents.clone();
-        let cached_keys: Vec<(LiveOrderKey, u64)> = inbox
-            .live_cancels
-            .iter()
-            .map(|(k, entry)| (k.clone(), entry.enter_intent_seq))
-            .collect();
+        // The boundary is the only writer and waits for this custody read.
+        // Move its exact overlay to the fold and back without copying entries.
+        let overlay = std::mem::take(&mut inbox.pending_intents);
+        let mut cursor = std::mem::take(&mut inbox.reserve_cursor);
+        let live = std::mem::take(&mut inbox.live_cancels);
         let bound = prepared.clone();
         let read = move |folded: &view::Folded| {
             let cut = folded.view.cut_u64();
-            let closed: Vec<LiveOrderKey> = cached_keys
-                .into_iter()
-                .filter(|(key, enter_seq)| {
-                    *enter_seq < cut
-                        && folded
-                            .view
-                            .open_reserves()
-                            .get(key)
-                            .is_none_or(|r| r.terminal_filled_cut.is_some())
-                })
-                .map(|(key, _)| key)
-                .collect();
+            let closed = cursor.closed(
+                &folded.view,
+                live.iter().map(|(key, order)| (key, order.enter_intent_seq)),
+            );
+            let state = (overlay, cursor, live);
             if let Some((origin, listing)) = pin_required {
                 let key = view::scoped_key(listing.id());
                 if folded.view.is_custody_only()
                     && folded.view.held_pin(&key).is_none_or(|pin| pin.origin != origin)
                 {
-                    return (cut, closed, Err(listing));
+                    return (cut, closed, state, Err(listing));
                 }
             }
             let cell_ref = if folded.market.is_apart() {
@@ -2937,6 +3070,7 @@ fn handle_order(
             } else {
                 None
             };
+            let overlay = &state.0;
             let result = (|| match asked {
                 Asked::Request(exercise) => {
                     let mut prep = if let Some(slot) = &bound {
@@ -2952,7 +3086,7 @@ fn handle_order(
                     }
                     let admitted = admit_prepared_with_overlay_and_cell(
                         folded,
-                        &overlay,
+                        overlay,
                         &prep,
                         &local,
                         cell_ref,
@@ -2960,13 +3094,13 @@ fn handle_order(
                     if bound.as_ref().is_some_and(|slot| slot.account != admitted.account) {
                         return Err(Refusal::reply("prepared_account_changed"));
                     }
-                    Ok((HandledSubmission::Prepared(Box::new(prep)), admitted))
+                    Ok((HandledSubmission::Prepared(prep), admitted))
                 }
                 #[cfg(test)]
                 Asked::Wire(wire) => {
                     let admitted = admit_with_overlay_and_cell(
                         folded,
-                        &overlay,
+                        overlay,
                         &wire,
                         &local,
                         cell_ref,
@@ -2974,17 +3108,22 @@ fn handle_order(
                     Ok((HandledSubmission::Wire(wire), admitted))
                 }
             })();
-            (cut, closed, Ok(result))
+            (cut, closed, state, Ok(result))
         };
         ledger.as_custody(read)
     };
     let (handled, admitted) = match admission {
-        Ok((cut, closed, result)) => {
-            inbox.pending_intents.retain(|intent| intent.seq >= cut);
+        Ok((cut, closed, state, result)) => {
+            (inbox.pending_intents, inbox.reserve_cursor, inbox.live_cancels) = state;
+            // Both submission paths append in durable WAL sequence order.
+            let folded = inbox.pending_intents.partition_point(|intent| intent.seq < cut);
+            inbox.pending_intents.drain(..folded);
             inbox.last_reading_cut = inbox.last_reading_cut.max(cut);
             for key in closed {
-                inbox.live_cancels.remove(&key);
-                ledger.guards().release(&key.0, &key.2);
+                if inbox.live_cancels.get(&key).is_some_and(|order| order.enter_intent_seq < cut) {
+                    inbox.live_cancels.remove(&key);
+                    ledger.guards().release(&key.0, &key.2);
+                }
             }
             let result = match result {
                 Ok(result) => result,
@@ -3230,15 +3369,15 @@ fn handle_order(
         HandledSubmission::Wire(_) => None,
     };
     let market_check = if let Some(order) = conditional {
-        let Some(cells) = inbox.cells_reader() else {
-            let _ = pending.reply(false, "missing_market_cells");
+        let Some(slot) = &prepared else {
+            let _ = pending.reply(false, "grant_not_prepared");
             return;
         };
         if !exercise::target_matches(&order, cell_witness.as_ref()) {
             let _ = pending.reply(false, "market_target_mismatch");
             return;
         }
-        if let Err(reason) = exercise::validate(&order, &cells, run_id, clock::now().monotonic_ns) {
+        if let Err(reason) = slot.market.validate(&order, run_id, clock::now().monotonic_ns) {
             let _ = pending.reply(false, reason);
             return;
         }
@@ -3248,7 +3387,7 @@ fn handle_order(
                 evidence_seqs.push(seq);
             }
         }
-        Some((order, cells))
+        Some(order)
     } else {
         None
     };
@@ -3442,7 +3581,11 @@ fn handle_order(
                 let _ = pending.reply(false, "invalid_authorized_request");
                 return;
             };
-            let consumed = current.consume_live(request, prepared.as_ref(), clock::now().monotonic_ns);
+            let Some(slot) = &prepared else {
+                let _ = pending.reply(false, "grant_not_prepared");
+                return;
+            };
+            let consumed = current.consume_live(request, slot, clock::now().monotonic_ns);
             if let Err(reason) = consumed {
                 let _ = pending.reply(false, reason);
                 return;
@@ -3512,10 +3655,11 @@ fn handle_order(
         probe.before_write(move || {
             if let Some(slot) = &prepared {
                 slot.check().map_err(io::Error::other)?;
-            }
-            if let Some((exercise, cells)) = &market_check {
-                exercise::validate(exercise, cells, run_id, clock::now().monotonic_ns)
-                    .map_err(io::Error::other)?;
+                slot.market.verify_target(target_sequence).map_err(io::Error::other)?;
+                if let Some(exercise) = &market_check {
+                    slot.market.validate(exercise, run_id, clock::now().monotonic_ns)
+                        .map_err(io::Error::other)?;
+                }
             }
             if active.strong_count() == 0 {
                 return Err(io::Error::other("decision_superseded"));
@@ -3586,8 +3730,10 @@ fn handle_order(
                                 None
                             }
                         });
+                        let key = (origin.to_owned(), account.to_owned(), client_order_id.to_owned());
+                        inbox.reserve_cursor.register(intent_seq, key.clone());
                         inbox.live_cancels.insert(
-                            (origin.to_owned(), account.to_owned(), client_order_id.to_owned()),
+                            key,
                             CachedLiveOrder {
                                 origin: origin.to_owned(),
                                 account: account.to_owned(),
@@ -3798,8 +3944,10 @@ fn handle_order(
                                 None
                             }
                         };
+                        let key = (origin.to_owned(), account.to_owned(), client_order_id.to_owned());
+                        inbox.reserve_cursor.register(intent_seq, key.clone());
                         inbox.live_cancels.insert(
-                            (origin.to_owned(), account.to_owned(), client_order_id.to_owned()),
+                            key,
                             CachedLiveOrder {
                                 origin: origin.to_owned(),
                                 account: account.to_owned(),
@@ -4593,6 +4741,21 @@ mod tests {
         assert_eq!(listing_trades(&view, "kalshi", &listing), Err("listing_closed at 5".to_owned()));
         say(&mut view, 6, "kalshi", view::LifecycleKind::Finalized);
         assert_eq!(listing_trades(&view, "kalshi", &listing), Err("listing_finalized at 6".to_owned()));
+
+        let mut determined = view::Folded::default();
+        let stamp = view::Stamp { wall_ns: 7, monotonic_ns: 7 };
+        determined.apply(7, stamp, &view::Event::Determination {
+            listing: listing.clone(),
+            value: Q::one(),
+            unit: codec::num::usd_unit(),
+            basis: None,
+            label: "yes".into(),
+            preliminary: true,
+            stated_underlying: None,
+        });
+        assert_eq!(listing_trades(&determined, "kalshi", &listing), Err("listing_determined".into()));
+        determined.apply(8, stamp, &view::Event::SettlementFinalized { listing: listing.clone() });
+        assert_eq!(listing_trades(&determined, "kalshi", &listing), Err("listing_determined".into()));
     }
 
     use super::*;

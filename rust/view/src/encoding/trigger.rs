@@ -85,7 +85,25 @@ impl<'a> GrantTrigger<'a> {
         Self::bind(out, seq, deadline, reads);
     }
 
+    /// Priority routing only. Admission always decodes the whole witness.
+    pub fn route(bytes: &'a [u8]) -> Result<Option<(u64, usize)>, &'static str> {
+        Ok(Self::header(bytes)?.map(|trigger| (trigger.seq, trigger.slot)))
+    }
+
     pub fn decode(bytes: &'a [u8]) -> Result<Option<Self>, &'static str> {
+        let Some(trigger) = Self::header(bytes)? else {
+            return Ok(None);
+        };
+        for witness in trigger.witnesses {
+            match (word(witness, 4), word(witness, 5)) {
+                (0, 0) | (1, _) => (),
+                _ => return Err("invalid trigger validity stamp"),
+            }
+        }
+        Ok(Some(trigger))
+    }
+
+    fn header(bytes: &'a [u8]) -> Result<Option<Self>, &'static str> {
         if bytes.get(..PREFIX.len()) != Some(PREFIX.as_slice()) {
             return Ok(None);
         }
@@ -98,12 +116,6 @@ impl<'a> GrantTrigger<'a> {
             return Err("invalid trigger length or deadline");
         }
         let (witnesses, _) = witnesses.as_chunks::<READ>();
-        for witness in witnesses {
-            match (word(witness, 4), word(witness, 5)) {
-                (0, 0) | (1, _) => (),
-                _ => return Err("invalid trigger validity stamp"),
-            }
-        }
         Ok(Some(Self {
             seq: word(header, 0),
             slot: usize::try_from(word(header, 1)).map_err(|_| "invalid grant slot")?,

@@ -8,7 +8,6 @@
 //! cancel on this one. Its venue/terms frames are read under the checked-in declarations: a
 //! release's recorded declaration need not parse under a later grammar, and what this control
 //! holds is the hold, not that release's declarations.
-use std::collections::BTreeMap;
 
 use capture::orders::{wire_request, Local};
 use intake::Fold;
