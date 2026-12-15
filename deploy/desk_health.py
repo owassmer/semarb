@@ -49,13 +49,26 @@ def assess(rows, started_ns, now_ns, max_age_ns):
             if (market["run"] != prior["run"] or cut <= prior["cut"]
                     or receipt <= prior["receipt"] or when < prior["read_ns"]):
                 return "discontinuous", None
-        progress.append(dict(run=market["run"], cut=cut, receipt=receipt, read_ns=when))
+        # fast::unchanged also records a row on timeout or without an
+        # executable comparison. Only funded() supplies both valuations.
+        if decision["search_interrupted"]:
+            outcome = "search_interrupted"
+        elif decision["chosen"] is None or decision["holding"] is None:
+            outcome = "no_comparison"
+        else:
+            outcome = "compared"
+        progress.append(dict(run=market["run"], cut=cut, receipt=receipt, read_ns=when,
+                             outcome=outcome, rounds=decision["rounds"]))
     last = progress[-1] if progress else None
     if rows and not rows[-1].get("decision", {}).get("evidence", {}).get("market"):
         return "decision_error", None
     if now_ns - (last["read_ns"] if last else started_ns) > max_age_ns:
         return "stalled", last
-    return ("advancing" if len(progress) >= 2 else "starting"), last
+    if len(progress) < 2:
+        return "starting", last
+    if last["outcome"] != "compared":
+        return last["outcome"], last
+    return "advancing", last
 
 
 def show(name):
@@ -94,12 +107,26 @@ def inspect_desk(root, tape, max_age_ns, recover):
         status["last_decision_read_utc_ns"] = stamp
     if last:
         status["age_s"] = (now - last["read_ns"]) / 1e9
+    attempted = root / "desk-recovery.json"
+    if recover and health == "advancing":
+        attempted.unlink(missing_ok=True)
     if not recover or health != "stalled" or partial:
         return status
-    # Give a cold checkpoint restore additional time. Never cycle the same
-    # failed checkpoint, or intervene with orders or exposure outstanding.
-    if last is None and now - started_ns < 2 * max_age_ns:
-        return status
+    # The evidence clock can be stale while a slow solver still writes new
+    # decisions. Require an unchanged report for a full observation interval
+    # before restarting. Use boot time for elapsed time, never file wall time.
+    progress = root / "desk-progress.json"
+    identity = [Path("/proc/sys/kernel/random/boot_id").read_text().strip(), str(tape),
+                desk["ExecMainStartTimestampMonotonic"], before.st_size if before else None,
+                before.st_mtime_ns if before else None]
+    prior = json.loads(progress.read_bytes()) if progress.exists() else {}
+    if prior.get("identity") != identity:
+        staged = progress.with_suffix(".tmp")
+        staged.write_text(json.dumps(dict(identity=identity, observed_ns=now)))
+        staged.replace(progress)
+        return dict(status, recovery="observing_progress")
+    if now - prior["observed_ns"] < max_age_ns:
+        return dict(status, recovery="observing_progress")
     seed = root / "desk-decisions.state.json"
     if not seed.exists() or not rows:
         return dict(status, recovery="awaiting_checkpoint")
@@ -111,8 +138,9 @@ def inspect_desk(root, tape, max_age_ns, recover):
             or state["source"]["first_ns"] > status["last_decision_read_utc_ns"]):
         return dict(status, recovery="checkpoint_behind")
     executable = Path("/proc") / desk["MainPID"] / "exe"
-    attempted = root / "desk-recovery.json"
-    key = [str(tape), str(executable.resolve(strict=True)), state["digest"]]
+    # Only a completed comparison re-arms recovery on the same tape
+    # and binary. Timed-out decisions also write new checkpoint digests.
+    key = [str(tape), str(executable.resolve(strict=True))]
     if attempted.exists() and json.loads(attempted.read_bytes()) == key:
         return dict(status, recovery="already_attempted")
     if (show("semarb-desk") != desk or show("semarb-capture") != capture

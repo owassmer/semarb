@@ -393,7 +393,8 @@ def test_recorded_holds_must_advance_and_belong_to_this_process(tmp_path):
     health = load(ROOT / "deploy/desk_health.py", "desk_health")
     # Recorded cut, recording receipt and CLOCK_BOOTTIME of the 164452Z tape.
     def row(cut, receipt, when):
-        return {"decision": {"cut": cut, "acts": [], "evidence": {"market": {
+        return {"decision": {"cut": cut, "acts": [], "search_interrupted": True, "rounds": 0,
+                             "chosen": None, "holding": None, "evidence": {"market": {
             "run": 1797353112188909723, "monotonic_ns": when}}},
             "recorded": {"Ok": f"recorded:{receipt}"}}
 
@@ -406,6 +407,11 @@ def test_recorded_holds_must_advance_and_belong_to_this_process(tmp_path):
     started = 2459962558000
     now = 2482594225505
     limit = 120_000_000_000
+    assert health.assess(rows, started, now, limit)[0] == "search_interrupted"
+    rows[-1]["decision"]["search_interrupted"] = False
+    assert health.assess(rows, started, now, limit)[0] == "no_comparison"
+    value = {"lower": "1", "upper": "1"}
+    rows[-1]["decision"].update(chosen=value, holding=value, rounds=1)
     assert health.assess(rows, started, now, limit)[0] == "advancing"
     assert health.assess(rows, started, now + limit, limit)[0] == "stalled"
     assert health.assess(rows, now, now, limit)[0] == "starting"

@@ -46,6 +46,8 @@ def summarize(rows, start_ns):
             "run": market["run"], "cut": decision["cut"], "receipt": receipt,
             "read_ns": market["wall_ns"], "market_gaps": market["gaps"],
             "columns": decision["columns_total"], "interrupted": decision["search_interrupted"],
+            "comparison": not decision["search_interrupted"] and decision.get("holding") is not None
+                          and decision.get("chosen") is not None,
             "stage_seconds": {key: timing[key] for key in ("menus", "credal", "searches")},
             "selected": len(decision["acts"]), "orders": len(decision["orders"]),
             "calls": len(row["sent"]), "economics": decision["economics"],
@@ -53,6 +55,8 @@ def summarize(rows, start_ns):
         latest = decision
     report = {
         "cuts": cuts, "recording_failures": failures, "selected_actions": selected,
+        "completed_comparisons": sum(cut["comparison"] for cut in cuts),
+        "interrupted_searches": sum(cut["interrupted"] for cut in cuts),
         "submission_results": calls, "successful_replies": successful,
         "multiple_recorded_cuts": len(cuts) >= 2 and not failures,
     }
