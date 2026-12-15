@@ -55,7 +55,7 @@ pub(crate) struct SocketCells {
     bids: Vec<(i64, i64)>,
     asks: Vec<(i64, i64)>,
     /// The receipt the socket last read, and its stamp: where a retirement is stamped.
-    last: (u64, u64),
+    last: (u64, tape::clock::Stamp),
     refused: bool,
 }
 
@@ -75,16 +75,16 @@ impl SocketCells {
             changed: Vec::new(),
             bids: Vec::new(),
             asks: Vec::new(),
-            last: (0, 0),
+            last: (0, tape::clock::Stamp { wall_ns: 0, monotonic_ns: 0 }),
             refused: false,
         })
     }
 
-    /// One frame the socket received, sequenced as `receipt` at `stamp_ns`: each book it changed,
+    /// One frame the socket received, sequenced as `receipt` stamped `stamp`: each book it changed,
     /// to its cell. A frame the reader refuses changes no book; the fold reads the same frame and
     /// records the refusal.
-    pub(crate) fn frame(&mut self, payload: &[u8], receipt: u64, stamp_ns: u64) {
-        self.last = (receipt, stamp_ns);
+    pub(crate) fn frame(&mut self, payload: &[u8], receipt: u64, stamp: tape::clock::Stamp) {
+        self.last = (receipt, stamp);
         self.changed.clear();
         match self.reader.read(payload, AS_SENT) {
             Ok(changed) => self.changed.extend_from_slice(changed),
@@ -139,8 +139,8 @@ impl SocketCells {
     fn publish(&mut self, place: usize) {
         let Some(slot) = self.claim(place) else { return };
         let Some((listing, book)) = self.reader.books().get(place) else { return };
-        let (receipt, stamp_ns) = self.last;
-        let cell = intake::book_cells::cell_of(book, receipt, stamp_ns, &mut self.bids, &mut self.asks);
+        let (receipt, stamp) = self.last;
+        let cell = intake::book_cells::cell_of(book, receipt, stamp, &mut self.bids, &mut self.asks);
         let (flags, bid_scales, ask_scales) = (cell.flags, cell.bid_scales, cell.ask_scales);
         if let Err(why) = self.cells.write(slot, &cell) {
             if !self.refused {

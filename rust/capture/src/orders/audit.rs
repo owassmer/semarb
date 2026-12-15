@@ -32,9 +32,6 @@ use tape::store::TapeReader;
 use super::{admit_with_overlay_and_cell, note_pending_outcome, Local, PendingIntent};
 use crate::applier::Undecoded;
 
-// classified(estimated_band): matches applier::CELL_DEPTH so tape-replayed taking-order cells truncate at the exact same depth as shared-memory cells
-const REPLAY_CELL_DEPTH: usize = 256;
-
 /// The reading an order was admitted on, as its intent records it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -295,7 +292,7 @@ impl Auditor {
         Ok(market
             .cell_of(origin, listing)
             .and_then(|cell| cell.book.as_ref())
-            .map(|book| intake::liquidity::socket_book_to_cell_read(book, REPLAY_CELL_DEPTH)))
+            .map(intake::liquidity::socket_book_to_cell_read))
     }
 
     /// The tape's chain through every receipt before `cut`: the replay's own where it has not

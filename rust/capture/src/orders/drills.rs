@@ -3541,7 +3541,7 @@ mod plane1_custody_drills {
     use tape::clock;
     use tape::record::{Direction, Record};
     use tape::retention::StorageClass;
-    use tape::shm::cells::{CellBook, CellsWriter, NO_BOOK};
+    use tape::shm::cells::{CellBook, Cells, NO_BOOK};
     use tape::store::{TapeConfig, TapeWriter};
     use tape::submission::{Submissions, Submitter};
     use view::custody::{CatalogReply, CatalogRequest, PinListing};
@@ -3747,25 +3747,28 @@ mod plane1_custody_drills {
 
         // Populate Plane 2 SHM book cells file (`plane2.cells`) with KXPIN1's live snapshot at `snap_env.seq`.
         let cells_path = dir.join("plane2.cells");
-        let mut cells_writer = CellsWriter::create(&cells_path, 64, 256, run_id).expect("cells");
+        let cells_writer = Cells::create(&cells_path, run_id).expect("cells");
         let kxka = Agreement::of(Scoped::of(b"kalshi market", b"KXPIN1"));
         let kxka_slot = cells_writer
             .slot("kalshi", kxka.id().registry(), kxka.id().code())
             .expect("kxka slot");
+        assert!(cells_writer.claim(kxka_slot, 1), "the drill's writer holds the book");
         cells_writer.write(
             kxka_slot,
             &CellBook {
                 book_sequence: 1,
                 receipt: snap_env.seq.0,
                 epoch: 0,
-                stamp_ns: snap_env.stamp.wall_ns,
+                wall_ns: snap_env.stamp.wall_ns,
+                monotonic_ns: snap_env.stamp.monotonic_ns,
                 bid_scales: (2, 0),
                 ask_scales: (2, 0),
                 flags: 0,
                 bids: &[(48, 10)],
                 asks: &[(50, 10)],
             },
-        );
+        )
+        .expect("the book is written to its cell");
 
         // Start Plane 3 mode-0600 `catalog` Unix socket serving KXPIN1 (`market -> event -> series`),
         // returning `Unknown` for KXUNKNOWN, and returning a tampered unchained pin for KXTAMPERED.
@@ -4058,14 +4061,16 @@ mod plane1_custody_drills {
                 book_sequence: 2,
                 receipt: snap_env.seq.0,
                 epoch: 0,
-                stamp_ns: snap_env.stamp.wall_ns,
+                wall_ns: snap_env.stamp.wall_ns,
+                monotonic_ns: snap_env.stamp.monotonic_ns,
                 bid_scales: (0, 0),
                 ask_scales: (0, 0),
                 flags: NO_BOOK,
                 bids: &[],
                 asks: &[],
             },
-        );
+        )
+        .expect("the book is written to its cell");
         let stale_take_req = OrderRequest {
             client_order_id: "p1-stale-take-1".to_owned(),
             origin: "kalshi".to_owned(),

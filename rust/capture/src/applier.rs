@@ -870,6 +870,8 @@ pub fn spawn_custody(
         progress,
         guards,
         breaches: Arc::new(Mutex::new(Some(breaches))),
+        // Custody's plane holds no market: no book of it has a cell.
+        cells: None,
     };
     let handle = thread::Builder::new()
         .name("applier-custody".to_owned())

@@ -14,7 +14,7 @@ use exact::instant::UtcInstant;
 use exact::name::{Party, Quantity};
 use exact::num::{Int, Mag, Sign, Q};
 use tape::shm::cells::{Cells as BookCells, SeriesValue, SeriesWriter, NOT_INTEGER, NO_VALID_TIME};
-use view::{Event, Folded, Lane, Market, Op, Transition, View};
+use view::{Event, Folded, Lane, Market, Op, Stamp, Transition, View};
 
 use crate::guards::GuardBook;
 
@@ -40,7 +40,7 @@ struct Cells {
 
 impl Cells {
     /// Publish a series' value as the step at `cut` stated it.
-    fn tick(&mut self, party: &Party, quantity: &Quantity, value: &Q, valid_at: Option<&UtcInstant>, cut: u64, stamp_ns: u64) {
+    fn tick(&mut self, party: &Party, quantity: &Quantity, value: &Q, valid_at: Option<&UtcInstant>, cut: u64, stamp: Stamp) {
         let (party, quantity) = (party.id(), quantity.id());
         let slot = match self.series.slot((party.registry(), party.code()), (quantity.registry(), quantity.code())) {
             Ok(slot) => slot,
@@ -66,7 +66,7 @@ impl Cells {
         };
         self.series.write(
             slot,
-            &SeriesValue { value: units, scale, flags: exact | timed, valid_ns, receipt: cut, stamp_ns, seq: 0 },
+            &SeriesValue { value: units, scale, flags: exact | timed, valid_ns, receipt: cut, wall_ns: stamp.wall_ns, monotonic_ns: stamp.monotonic_ns, seq: 0 },
         );
     }
 
@@ -74,11 +74,11 @@ impl Cells {
     /// each origin's maintenance as the lane holds the origin's state after it, and each listing
     /// it ended.
     fn publish(&mut self, lane: &Lane, transition: &Transition) {
-        let (cut, stamp_ns) = (transition.cut, transition.stamp.wall_ns);
+        let (cut, stamp) = (transition.cut, transition.stamp);
         for op in &transition.ops {
             let Op::Apply { event, .. } = op else { continue };
             if let Event::StreamTick { party, quantity, value, valid_at, .. } = event {
-                self.tick(party, quantity, value, valid_at.as_ref(), cut, stamp_ns);
+                self.tick(party, quantity, value, valid_at.as_ref(), cut, stamp);
             } else if let Event::Maintenance { origin, active } = event {
                 if let Err(why) = self.books.origin(origin, lane.origin(origin).epoch, *active) {
                     if !self.refused {
@@ -225,7 +225,7 @@ mod tests {
         let lane = MarketLane::new(Market::default(), &View::default(), 0);
         lane.publish_cells(Arc::clone(&books), SeriesWriter::create(&series_file, 4, 1).expect("series"));
         // The sockets write the books.
-        let book = CellBook { book_sequence: 41, receipt: 5, epoch: 0, stamp_ns: 5_000, bid_scales: (0, 0), ask_scales: (0, 0), flags: 0, bids: &[(40, 10)], asks: &[(45, 7)] };
+        let book = CellBook { book_sequence: 41, receipt: 5, epoch: 0, wall_ns: 5_000, monotonic_ns: 5, bid_scales: (0, 0), ask_scales: (0, 0), flags: 0, bids: &[(40, 10)], asks: &[(45, 7)] };
         let a = books.slot("kalshi", b"kalshi market", b"A").expect("slot");
         let x = books.slot("okx", b"okx instrument", b"X").expect("slot");
         books.write(a, &book).expect("write");
@@ -270,7 +270,7 @@ mod tests {
         let slot = series.slot((b"party", b"cf benchmarks"), (b"quantity", b"BRTI")).expect("BRTI has a cell");
         let mut value = SeriesValue::default();
         assert!(series.read(slot, &mut value));
-        assert_eq!((value.value, value.scale, value.receipt, value.stamp_ns), (10_123_456, 2, 9, 9_000));
+        assert_eq!((value.value, value.scale, value.receipt, value.wall_ns, value.monotonic_ns), (10_123_456, 2, 9, 9_000, 9));
         assert_eq!(value.flags, NO_VALID_TIME, "the publisher stated no time");
         let _ = std::fs::remove_file(&series_file);
         let _ = std::fs::remove_file(&file);

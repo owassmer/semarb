@@ -2228,7 +2228,7 @@ fn process_ws_payload(
     // The socket's books, read from the frame as sequenced and written to their cells here, on
     // the socket's own thread, with no fold between the wire and the cell.
     if let (Some(cells), Record::Frame { payload, .. }) = (conn.cells.as_mut(), &receipt.record) {
-        cells.frame(payload, receipt.seq.0, receipt.stamp.wall_ns);
+        cells.frame(payload, receipt.seq.0, receipt.stamp);
     }
     if let Some(bytes) = post_enqueue_scan {
         if !discovery.submit(stream_id, stamp, bytes) {

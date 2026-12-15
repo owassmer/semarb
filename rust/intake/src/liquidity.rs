@@ -14,7 +14,7 @@ use exact::schema::{BookExtent, BookLevel, Side};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tape::record::Seq;
-use tape::shm::cells::{CellRead, NO_BOOK, NO_SEQUENCE, NOT_INTEGER, OVERFLOW};
+use tape::shm::cells::{CellRead, NO_BOOK, NO_SEQUENCE, NOT_INTEGER};
 use view::liquidity::{
     check_inventory_uses, reserved_uses_with_extra, RecordedLiquidityReservation, RecordedRouteUse,
 };
@@ -91,8 +91,8 @@ pub fn cell_read_to_market(
         sequence,
     };
     let stamp = Stamp {
-        wall_ns: cell.stamp_ns,
-        monotonic_ns: cell.stamp_ns,
+        wall_ns: cell.wall_ns,
+        monotonic_ns: cell.monotonic_ns,
     };
     let state = OriginState {
         epoch: cell.epoch,
@@ -102,44 +102,35 @@ pub fn cell_read_to_market(
     Ok(market)
 }
 
-/// Convert a [`view::SocketBook`] replayed from tape into its exact [`CellRead`] representation,
-/// matching `intake::lane`'s shared-memory cell publisher bit-for-bit so `Auditor` replays taking
-/// orders against the exact same fixed-point book projection.
-pub fn socket_book_to_cell_read(book: &view::SocketBook, depth: usize) -> CellRead {
+/// Convert a [`view::SocketBook`] replayed from tape into its exact [`CellRead`] representation:
+/// every level of each side, as a book's shared-memory cell holds it (cells have no depth bound),
+/// so `Auditor` replays taking orders against the same fixed-point book projection.
+pub fn socket_book_to_cell_read(book: &view::SocketBook) -> CellRead {
     let (book_sequence, unsequenced) = match book.last_sequence {
         Some(sequence) => (sequence, 0),
         None => (0, NO_SEQUENCE),
     };
     match (book.bids.units(), book.asks.units()) {
-        (Some((bid_price, bid_qty, bids)), Some((ask_price, ask_qty, asks))) => {
-            let mut raw_bids: Vec<(i64, i64)> = bids.take(depth + 1).collect();
-            let mut raw_asks: Vec<(i64, i64)> = asks.take(depth + 1).collect();
-            let overflow = if raw_bids.len() > depth || raw_asks.len() > depth {
-                raw_bids.truncate(depth);
-                raw_asks.truncate(depth);
-                OVERFLOW
-            } else {
-                0
-            };
-            CellRead {
-                seq: 0,
-                book_sequence,
-                receipt: book.cut,
-                epoch: book.epoch,
-                stamp_ns: book.updated_at.wall_ns,
-                bid_scales: (bid_price, bid_qty),
-                ask_scales: (ask_price, ask_qty),
-                flags: overflow | unsequenced,
-                bids: raw_bids,
-                asks: raw_asks,
-            }
-        }
+        (Some((bid_price, bid_qty, bids)), Some((ask_price, ask_qty, asks))) => CellRead {
+            seq: 0,
+            book_sequence,
+            receipt: book.cut,
+            epoch: book.epoch,
+            wall_ns: book.updated_at.wall_ns,
+            monotonic_ns: book.updated_at.monotonic_ns,
+            bid_scales: (bid_price, bid_qty),
+            ask_scales: (ask_price, ask_qty),
+            flags: unsequenced,
+            bids: bids.collect(),
+            asks: asks.collect(),
+        },
         (None, _) | (_, None) => CellRead {
             seq: 0,
             book_sequence,
             receipt: book.cut,
             epoch: book.epoch,
-            stamp_ns: book.updated_at.wall_ns,
+            wall_ns: book.updated_at.wall_ns,
+            monotonic_ns: book.updated_at.monotonic_ns,
             bid_scales: (0, 0),
             ask_scales: (0, 0),
             flags: NOT_INTEGER | unsequenced,
