@@ -394,6 +394,65 @@ fn intermediate_publications_reprice_only_unobserved_seconds() {
 }
 
 #[test]
+fn fx_midpoint_uses_the_stated_publisher_instant_and_strict_award() {
+    // Kalshi 0501Z ledger 14 market fields and receipt 12001 CAD publication.
+    let raw: serde_json::Value = serde_json::from_str(include_str!("tests/pyth_fx.json")).unwrap();
+    let codecs = intake::declared_codecs().unwrap();
+    let decode = |market: &serde_json::Value| {
+        let payload = serde_json::to_vec(&serde_json::json!({"markets":[market]})).unwrap();
+        let mut view = view::Folded::default();
+        for event in codecs.decode("kalshi", "rest/markets", "", 1, &payload).unwrap() {
+            view.apply(1, view::Stamp { wall_ns: 1, monotonic_ns: 1 }, &event);
+        }
+        view.resolved_listing_by_code("kalshi", market["ticker"].as_str().unwrap()).unwrap()
+    };
+    let listing = decode(&raw);
+    let mut head = Head::new(&risk());
+    assert!(drivers::hypothesis::read(&listing, &head.paths, None).is_none());
+    let binary = include_bytes!("../../../../codec/tests/fixtures/pyth_cad.sbe");
+    let ticks = codecs.decode("kalshi", "ws/v2", "", 1, binary).unwrap();
+    for tick in &ticks {
+        head.observe(tick).unwrap();
+    }
+    let prediction = drivers::hypothesis::read(&listing, &head.paths, None).unwrap();
+    let program = Program::of(&prediction.fixing).unwrap();
+    assert_eq!(program.window(), vec![1801233000000]);
+    assert_eq!(program.places, Some(4));
+    let terms = intake::terms::declared_terms().unwrap();
+    let spec = terms.iter().find_map(|event| {
+        let Event::VenueTermDeclared(term) = event else { return None };
+        let view::terms::VenueTermRule::ContractSpec(spec) = &term.rule else { return None };
+        (term.id == "kalshi.strike_greater").then_some(spec)
+    }).unwrap();
+    let award = spec.award(&listing).unwrap().unwrap();
+    let key = scoped_key(listing.agreement.id());
+    let bound = pricing::bind(&key, Some(&award), &[], Some(&prediction.fixing)).unwrap();
+    assert!(bound.regions.knots == vec![intake::forecast::number("1.4125").unwrap()]);
+    assert!(bound.regions.cells[1][0] == Some(Resolution::Determined(Q::zero())));
+    assert!(bound.regions.cells[2][0] == Some(Resolution::Determined(Q::one())));
+    let Event::StreamTick { valid_at: Some(at), .. } = &ticks[0] else { panic!() };
+    let law = head.law(bound.fixing, at).unwrap();
+    assert_eq!(law.law.reference, 1.44304);
+    assert_eq!(law.law.n_observed, 0);
+    for (field, from, to) in [
+        ("rules_secondary", "FX.USD/CAD", "FX.CAD/USD"),
+        ("rules_secondary", "Pyth Network", "Other Network"),
+        ("rules_primary", "1.4125", "1.4126"),
+        ("rules_secondary", "strictly greater", "greater or equal"),
+        ("occurrence_datetime", "14:30", "14:31"),
+    ] {
+        let mut changed = raw.clone();
+        changed[field] = raw[field].as_str().unwrap().replace(from, to).into();
+        assert!(drivers::hypothesis::read(&decode(&changed), &head.paths, None).is_none());
+    }
+    let mut moved = raw.clone();
+    for field in ["occurrence_datetime", "expected_expiration_time", "close_time"] {
+        moved[field] = raw[field].as_str().unwrap().replace("14:30", "14:31").into();
+    }
+    assert!(drivers::hypothesis::read(&decode(&moved), &head.paths, None).is_none());
+}
+
+#[test]
 fn first_publication_prices_and_leads_are_conditional_on_the_recorded_book() {
     let file=rows();
     let first=&file[0];

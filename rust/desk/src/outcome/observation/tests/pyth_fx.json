@@ -1,0 +1,27 @@
+{
+  "ticker": "KXUSDCADEVENT-29JAN270930-T14125",
+  "event_ticker": "KXUSDCADEVENT-29JAN270930",
+  "market_type": "binary",
+  "status": "active",
+  "notional_value_dollars": "1.0000",
+  "close_time": "2027-01-29T14:30:00Z",
+  "occurrence_datetime": "2027-01-29T14:30:00Z",
+  "expected_expiration_time": "2027-01-29T14:30:00Z",
+  "rules_primary": "If the USD/CAD exchange rate published by Pyth Network is above 1.4125 at Jan 29, 2027 at 9:30am ET, then the market resolves to Yes.",
+  "rules_secondary": "This market uses the Pyth Network FX.USD/CAD aggregate/midpoint spot exchange rate at Jan 29, 2027 at 9:30am ET. The price is rounded to 4 decimal places before comparison with 1.4125. Above means strictly greater than; equality does not satisfy the condition. Prices at other times and the confidence interval do not establish the outcome. No averaging or automatic carry-forward of stale prices applies.\n\nIf Pyth discontinues or materially changes the feed, a substantially equivalent replacement feed published by Pyth may be used at the Exchange's discretion with notice to Members. If the Expiration Value cannot be determined, Rule 7.1 applies. Revisions after expiration are excluded. The latest expiration is 10:00 AM ET seven calendar days after the observation date; any earlier expiration follows Rule 7.2.\n\nThe event named in the title provides context. The published observation timestamp governs; a delayed or rescheduled release does not automatically change it.\n\nKalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Pyth Data Association. All trademarks, logos, and brand names are the property of their respective owners.",
+  "floor_strike": 1.4125,
+  "strike_type": "greater",
+  "settlement_bounds_type": "default",
+  "title": "Will USD/CAD be above 1.4125 on Jan 29 at 9:30am ET?",
+  "yes_sub_title": "Above 1.4125",
+  "open_time": "2026-12-11T18:00:00Z",
+  "latest_expiration_time": "2027-02-05T15:00:00Z",
+  "price_ranges": [
+    {
+      "end": "1.0000",
+      "start": "0.0000",
+      "step": "0.0100"
+    }
+  ],
+  "price_level_structure": "linear_cent"
+}

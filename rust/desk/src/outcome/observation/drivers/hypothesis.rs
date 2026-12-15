@@ -122,11 +122,128 @@ fn includes_strike(listing: &Listing, up: bool, strike: &Q, places: u64) -> Opti
     (difference.mul(&scale.to_q()) == Q::one()).then_some(true)
 }
 
+fn sampled(
+    series: &Series,
+    end: &exact::instant::UtcInstant,
+    seconds: u64,
+    places: u64,
+    interval: &[u8],
+) -> Option<Fixing> {
+    let parameter = |name: &[u8]| key(b"parameter", name);
+    let quantity = |code: &[u8]| ParamValue::Quantity {
+        quantity: Quantity::of(Scoped::of(b"observation value", code)),
+    };
+    let count = |n| ParamValue::Scalar {
+        value: Q::from_u64(n),
+    };
+    let Ok(id) = String::from_utf8(series.id.clone()) else {
+        return None;
+    };
+    Some(Fixing {
+        series: PublishedSeries {
+            publisher: series.publisher.clone(),
+            id,
+        },
+        operators: vec![
+            Operator {
+                op: key(b"operator", b"trailing_mean"),
+                params: BTreeMap::from([
+                    (
+                        parameter(b"end"),
+                        ParamValue::Instant { value: end.clone() },
+                    ),
+                    (parameter(b"seconds"), count(seconds)),
+                    (parameter(b"interval"), quantity(interval)),
+                ]),
+            },
+            Operator {
+                op: key(b"operator", b"round"),
+                params: BTreeMap::from([
+                    (parameter(b"places"), count(places)),
+                    (parameter(b"mode"), quantity(b"nearest")),
+                ]),
+            },
+        ],
+    })
+}
+
+/// A point observation is the singleton on the right-closed seconds grid.
+/// Only the issuer's measured award supplies the payoff, including equality.
+fn midpoint(listing: &Listing, paths: &BTreeMap<Series, Path>) -> Option<Prediction> {
+    let Ok(primary) = std::str::from_utf8(named(listing, b"primary rules")?) else {
+        return None;
+    };
+    let Ok(secondary) = std::str::from_utf8(named(listing, b"secondary rules")?) else {
+        return None;
+    };
+    let (subject, source_terms) = primary.split_once(" exchange rate published by ")?;
+    let (authority, terms) = source_terms.split_once(" Network is above ")?;
+    let (threshold, timing) = terms.split_once(" at ")?;
+    let (when, outcome) = timing.split_once(", then ")?;
+    let paragraph = secondary.lines().next()?;
+    let (source, detail) = paragraph.split_once(" aggregate/midpoint spot exchange rate at ")?;
+    let (attribution, feed) = source.split_once(" Network ")?;
+    let (kind, pair) = feed.split_once('.')?;
+    let (time, rounding) = detail.split_once(". The price is rounded to ")?;
+    let (digits, comparison) = rounding.split_once(" decimal places before comparison with ")?;
+    let (limit, conditions) = comparison.split_once(". ")?;
+    let decimal = |text: &str| exact::decimal::read(text.as_bytes(), exact::decimal::Exponents::None);
+    let strike = scalar(listing, b"floor strike")?;
+    if attribution != format!("This market uses the {authority}")
+        || kind != "FX"
+        || subject != format!("If the {pair}")
+        || outcome != "the market resolves to Yes."
+        || time != when
+        || named(listing, b"strike type")? != b"greater"
+        || decimal(threshold)? != strike
+        || decimal(limit)? != strike
+        || conditions != concat!(
+            "Above means strictly greater than; equality does not satisfy the condition. ",
+            "Prices at other times and the confidence interval do not establish the outcome. ",
+            "No averaging or automatic carry-forward of stale prices applies."
+        )
+    {
+        return None;
+    }
+    let occurrence = field(listing, b"occurrence_datetime")?;
+    let ParamValue::Instant { value: end } = occurrence else { return None };
+    let Ok(local) = chrono::NaiveDateTime::parse_from_str(when, "%b %e, %Y at %I:%M%p ET") else {
+        return None;
+    };
+    let published = local.and_local_timezone(chrono_tz::America::New_York).single()?;
+    if field(listing, b"close time")? != occurrence
+        || field(listing, b"expected_expiration_time")? != occurrence
+        || super::instant_ns(end) != Ok(i128::from(published.timestamp_nanos_opt()?))
+    {
+        return None;
+    }
+    // Both clauses must identify the same actual publication. Preserve
+    // the feed's case and currency order, and reject ambiguous issuers.
+    let mut candidates = paths.keys().filter(|series| {
+        series.publisher.0 == super::super::PUBLISHER
+            && series.publisher.1.eq_ignore_ascii_case(authority.as_bytes())
+            && series.id == feed.as_bytes()
+    });
+    let series = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    Some(Prediction {
+        fixing: sampled(series, end, 1, number(digits)?, b"start_open_end_closed")?,
+        tail: 0,
+        running_maximum: None,
+        regions: None,
+    })
+}
+
 pub(in crate::outcome::observation) fn read(
     listing: &Listing,
     paths: &BTreeMap<Series, Path>,
     full: Option<&Q>,
 ) -> Option<Prediction> {
+    if let Some(prediction) = full.is_none().then(|| midpoint(listing, paths)).flatten() {
+        return Some(prediction);
+    }
     let mut texts = Vec::new();
     let mut until = None;
     let mut precision = BTreeSet::new();
@@ -267,42 +384,7 @@ pub(in crate::outcome::observation) fn read(
     if sources.next().is_some() || index.is_some_and(|id| id != series.id) {
         return None;
     }
-    let parameter = |name: &[u8]| key(b"parameter", name);
-    let quantity = |code: &[u8]| ParamValue::Quantity {
-        quantity: Quantity::of(Scoped::of(b"observation value", code)),
-    };
-    let count = |n| ParamValue::Scalar {
-        value: Q::from_u64(n),
-    };
-    let Ok(id) = String::from_utf8(series.id.clone()) else {
-        return None;
-    };
-    let fixing = Fixing {
-        series: PublishedSeries {
-            publisher: series.publisher.clone(),
-            id,
-        },
-        operators: vec![
-            Operator {
-                op: key(b"operator", b"trailing_mean"),
-                params: BTreeMap::from([
-                    (
-                        parameter(b"end"),
-                        ParamValue::Instant { value: end.clone() },
-                    ),
-                    (parameter(b"seconds"), count(seconds)),
-                    (parameter(b"interval"), quantity(b"start_closed_end_open")),
-                ]),
-            },
-            Operator {
-                op: key(b"operator", b"round"),
-                params: BTreeMap::from([
-                    (parameter(b"places"), count(places)),
-                    (parameter(b"mode"), quantity(b"nearest")),
-                ]),
-            },
-        ],
-    };
+    let fixing = sampled(series, end, seconds, places, b"start_closed_end_open")?;
     let mut running_maximum = None;
     let mut inclusive = true;
     let mut regions = None;
