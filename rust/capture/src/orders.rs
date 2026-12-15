@@ -5171,13 +5171,18 @@ mod tests {
         assert_eq!(quote.reservation.solicitation.as_deref(), Some("rfq-tc-bound"));
         assert!(quote.reservation.uses.is_empty());
         assert_eq!(quote.evidence_seqs, vec![tape::record::Seq(3)]);
-        let key = ("kalshi".into(), "primary".into(), request.client_order_id);
+        let mut invitations = prepare::Invitations::default();
+        assert_eq!(invitations.claim(&view.view, 0, &request), Ok(()));
+        assert_eq!(invitations.claim(&view.view, 1, &request), Ok(()));
+        assert_eq!(invitations.claim(&view.view, 0, &request), Err("rfq_already_committed"));
+        let key = ("kalshi".into(), "primary".into(), request.client_order_id.clone());
         let overlay = [(key.clone(), &quote.reservation)];
         assert!(matches!(
             admit_wire_liquidity_with_overlay(&view, "kalshi", body, &at, &overlay),
             Err(reason) if reason == "rfq_already_committed"
         ));
         view.view.record_liquidity_reservation(key, quote.reservation).expect("durable quote");
+        assert_eq!(invitations.claim(&view.view, 2, &request), Err("rfq_already_committed"));
         assert!(matches!(
             admit_wire_liquidity_with_overlay(&view, "kalshi", body, &at, &[]),
             Err(reason) if reason == "rfq_already_committed"

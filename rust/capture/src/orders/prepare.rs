@@ -218,6 +218,24 @@ fn bind(
     Ok((wire, account, Evidence { binding, venue, expires, prepared_at: now.wall_ns, until }))
 }
 
+/// Siblings execute together. Distinct alternatives may compete for the
+/// same invitation until the first durable commitment across accounts.
+#[derive(Default)]
+pub(super) struct Invitations<'a>(BTreeSet<(u64, &'a str, &'a str)>);
+
+impl<'a> Invitations<'a> {
+    pub(super) fn claim(&mut self, view: &View, column: u64, request: &'a OrderRequest) -> Result<(), &'static str> {
+        if let Act::RfqQuote { rfq_id, .. } = &request.act {
+            if !self.0.insert((column, &request.origin, rfq_id))
+                || view.solicitation_committed(&request.origin, rfq_id)
+            {
+                return Err("rfq_already_committed");
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Context {
     pub(crate) fn prepare(
         &mut self,
@@ -264,8 +282,10 @@ impl Context {
             folded.view.prune_custody_bindings();
             let mut venues = BTreeMap::new();
             let mut alternatives = BTreeMap::<u64, Vec<PendingIntent>>::new();
+            let mut invitations = Invitations::default();
             let rows = work.iter().zip(expires).map(|(exercise, expiry)| {
                 let column = exercise.request.decision.as_ref().ok_or("missing_decision_reference")?.alternative;
+                invitations.claim(&folded.view, column, &exercise.request)?;
                 let pending = alternatives.entry(column).or_default();
                 let row = bind(folded, exercise, expiry, &creds, &failures, &mut venues, pending)?;
                 let (wire, account, _) = &row;

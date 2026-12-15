@@ -139,6 +139,8 @@ pub type ReleaseKey = (Key, Key, String);
 /// Canonical reserve key `(origin, account, client_order_id)`.
 pub type ReserveKey = (String, String, String);
 
+type Solicitations = BTreeMap<(String, String), Vec<ReserveKey>>;
+
 /// Canonical instrument position key `(origin, account, listing_key)`.
 pub type PositionKey = (String, String, Key);
 
@@ -1706,6 +1708,7 @@ pub struct View {
     rfqs: BTreeMap<(String, String), RfqRecord>,
     quotes: BTreeMap<(String, String, String), RfqRecord>,
     liquidity_reservations: BTreeMap<ReserveKey, crate::liquidity::RecordedLiquidityReservation>,
+    solicitations: std::sync::OnceLock<Solicitations>,
     liquidity_reservation_conflicts: BTreeSet<ReserveKey>,
     liquidity_dispatches: BTreeMap<ReserveKey, Vec<(u64, DispatchOutcome)>>,
     origin_epoch: BTreeMap<String, u64>,
@@ -2436,10 +2439,30 @@ impl View {
                 for route in &reservation.uses {
                     self.adoption.add(&self.pinned, &route.native.origin, &route.native.listing);
                 }
+                if let (Some(index), Some(id)) = (self.solicitations.get_mut(), &reservation.solicitation) {
+                    index.entry((key.0.clone(), id.clone())).or_default().push(key.clone());
+                }
                 self.liquidity_reservations.insert(key, reservation);
                 Ok(())
             }
         }
+    }
+
+    /// An invitation is exclusive across accounts. Dispatch and reserve
+    /// evidence can reverse a refusal, so index identities, never verdicts.
+    pub fn solicitation_committed(&self, origin: &str, id: &str) -> bool {
+        let index = self.solicitations.get_or_init(|| {
+            let mut rows = Solicitations::new();
+            for (key, reservation) in &self.liquidity_reservations {
+                if let Some(id) = &reservation.solicitation {
+                    rows.entry((key.0.clone(), id.clone())).or_default().push(key.clone());
+                }
+            }
+            rows
+        });
+        index.get(&(origin.to_owned(), id.to_owned())).is_some_and(|keys| {
+            keys.iter().any(|key| !self.liquidity_reservations[key].definitively_refused(self, key))
+        })
     }
 
     pub fn liquidity_reservations(
@@ -9040,9 +9063,26 @@ mod tests {
                 bid,
                 side, quantity: Q::from_u64(size), limit, lot: exact::num::PosQ::one(),
             };
+            assert!(!fold.solicitation_committed(&key.0, "invitation"));
             fold.view.record_submission_rights(key.clone(), crate::liquidity::RecordedLiquidityReservation {
                 cut: 1, uses: Vec::new(), solicitation: Some("invitation".into()),
             }, vec![right(Side::Buy, 2, ratio(3, 10), ratio(3, 10)), right(Side::Sell, 3, ratio(4, 10), ratio(6, 10))]).unwrap();
+            assert!(fold.solicitation_committed(&key.0, "invitation"));
+            assert!(!fold.solicitation_committed("other venue", "invitation"));
+            let mut retry = fold.clone();
+            for (cut, outcome, held) in [
+                (2, DispatchOutcome::PreSendRefused, false),
+                (3, DispatchOutcome::WireUncertain, true),
+            ] {
+                retry.apply(cut, stamp, &Event::OrderDispatched {
+                    origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(), outcome,
+                });
+                assert_eq!(retry.solicitation_committed(&key.0, "invitation"), held);
+                let mut bytes = Vec::new();
+                crate::encoding::Encoded::encode(&retry.view, &mut bytes);
+                let cold: View = crate::encoding::decode_all(&bytes).expect("restore invitation");
+                assert_eq!(cold.solicitation_committed(&key.0, "invitation"), held);
+            }
             fold.apply(2, stamp, &Event::OrderDispatched {
                 origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
                 outcome: DispatchOutcome::Accepted,
@@ -11037,5 +11077,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index, depth_events, deliveries, bindings, adoption, reserve_notices });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index, depth_events, deliveries, bindings, adoption, solicitations, reserve_notices });
 crate::encoding::record!(OpenSet { members, completed, closed });
