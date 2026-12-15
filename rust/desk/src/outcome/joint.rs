@@ -118,11 +118,11 @@ pub struct Joint {
 
 impl Joint {
     pub fn projected_columns(&self) -> usize {
-        self.projected.values().map(|proof| proof.columns).sum()
+        self.projected.columns()
     }
 
     pub fn adverse_world(&self, listing: &Key) -> Option<usize> {
-        self.projected.get(listing).map(|proof| proof.world)
+        self.projected.world(listing)
     }
 
     /// Exact native-depth conflict check against the assembled cut's inventory.
@@ -984,15 +984,15 @@ impl Credal {
 
 /// Bind `Law::World`, `Law::Rows` (single- or multi-scope), and certified `Law::Combination`
 /// Fréchet constraints once across scopes without materializing Cartesian world tables.
-fn world_events(
+fn world_events<'a>(
     scoped: &Scoped,
     laws: Vec<&Law>,
-    funding: &Funding,
+    funding: &'a Funding,
     rows: &mut Credal,
     budget: &Budget<'_>,
-) -> Result<(Vec<JointAtom>, BTreeSet<usize>), BuildError> {
+) -> Result<(Vec<JointAtom>, incidence::Scopes<'a>), BuildError> {
     let by_listing = &funding.claims.positions;
-    let mut needed = funding.active.clone();
+    let mut needed = incidence::Scopes::new(&funding.native, &funding.held);
     let mut atoms = Vec::new();
     for &law in &laws {
         budget.check()?;
@@ -1479,6 +1479,7 @@ struct Geometry {
     comparison: std::sync::Mutex<Option<Arc<Comparison>>>,
     hold: Arc<Vec<Q>>,
     capital: BankrollState,
+    native: Vec<usize>,
     spans: BTreeMap<usize, NativeSpan>,
     exposure: Arc<ExposureIndex>,
     columns: Arc<Vec<Column>>,
@@ -1525,7 +1526,7 @@ struct Funding {
     // One incidence index per immutable menu cut. Every scenario binds
     // through the same native coordinates, including duplicate listings.
     claims: Arc<incidence::Index>,
-    active: BTreeSet<usize>,
+    held: BTreeSet<usize>,
     geometry: Arc<Geometry>,
     projected: Arc<adverse::Projection>,
     total: PosQ,
@@ -1608,7 +1609,7 @@ fn build_funding(
     // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on small cuts
     let parallel_threshold = 64usize;
     let pools = Arc::from(bankroll.pools.as_slice());
-    let (claims, mut active) = match state {
+    let (claims, held) = match state {
         Some(history) => history.incidence.bind(&scoped.menus, budget)?,
         None => incidence::Cache::default().bind(&scoped.menus, budget)?,
     };
@@ -1618,32 +1619,32 @@ fn build_funding(
         None => None,
     };
     let compatible = previous.as_ref().filter(|prior| prior.capital.same_funding(bankroll));
-    type ScopeBuiltCols = Result<(Vec<(usize, Column, Debits)>, BTreeSet<usize>, BTreeMap<String, u64>, adverse::Projection, Option<Q>), BuildError>;
+    type ScopeBuiltCols = Result<(Vec<(usize, Column, Debits)>, Vec<usize>, BTreeMap<String, u64>, adverse::Witnesses, Option<Q>), BuildError>;
     let build_scope_cols = |range: std::ops::Range<usize>| -> ScopeBuiltCols {
         let mut local_cols = Vec::new();
-        let mut retained = BTreeSet::new();
-        let mut projected = adverse::Projection::new();
+        let mut retained = Vec::new();
+        let mut projected = adverse::Witnesses::default();
         let mut tick: Option<Q> = None;
         let mut local_refusals: BTreeMap<String, u64> = BTreeMap::new();
         for s in range {
             budget.check()?;
             let menu = &scoped.menus[s];
-            let screen = restrictions.as_ref()
-                .and_then(|rules| adverse::reuse(menu, rules, bankroll, &scale));
+            let required = restrictions.as_ref()
+                .and_then(|rules| adverse::requirements(menu, rules));
+            let screen = required.and_then(|row| adverse::reuse(menu, row, bankroll, &scale));
             if let Some(adverse::ResultKind::Project(proof, precision)) = screen {
                 if let Some(value) = precision {
                     tick = Some(match tick { Some(old) => old.min(&value), None => value });
                 }
-                projected.insert(menu.domain.claims[0].listing.clone(), proof);
+                projected.push(s, proof);
                 continue;
             }
             // A completed negative witness search keeps every native column.
             // Reuse its debits only under the original full funding geometry.
             if compatible.is_some_and(|prior| prior.binds(s, menu))
-                && (screen.is_some() || restrictions.as_ref()
-                    .is_none_or(|rules| adverse::requirements(menu, rules).is_none()))
+                && (screen.is_some() || required.is_none())
             {
-                retained.insert(s);
+                retained.push(s);
                 continue;
             }
             let start = local_cols.len();
@@ -1674,21 +1675,21 @@ fn build_funding(
                     }
                 }
             }
-            if let Some(rules) = &restrictions {
+            if let Some(row) = required {
                 let added = &local_cols[start..];
-                if let Some(proof) = adverse::witness(menu, added, bankroll, rules, budget)? {
+                if let Some(proof) = adverse::witness(menu, added, bankroll, row, budget)? {
                     let precision = added.iter()
                         .filter_map(|(_, column, _)| tick_value(bankroll, &scale, &column.unit[0]))
                         .reduce(|a, b| a.min(&b));
-                    adverse::remember(menu, rules, &pools, &bankroll.numeraire, &scale,
+                    adverse::remember(menu, row, &pools, &bankroll.numeraire, &scale,
                         adverse::ResultKind::Project(proof.clone(), precision.clone()));
                     if let Some(value) = precision {
                         tick = Some(match tick { Some(old) => old.min(&value), None => value });
                     }
-                    projected.insert(menu.domain.claims[0].listing.clone(), proof);
+                    projected.push(s, proof);
                     local_cols.truncate(start);
                 } else if !added.is_empty() && added.len() + 1 == menu.alternatives.len() {
-                    adverse::remember(menu, rules, &pools, &bankroll.numeraire, &scale,
+                    adverse::remember(menu, row, &pools, &bankroll.numeraire, &scale,
                         adverse::ResultKind::Retain);
                 }
             }
@@ -1715,8 +1716,8 @@ fn build_funding(
         Ok((local_cols, retained, local_refusals, projected, tick))
     };
     let mut fresh = Vec::new();
-    let mut retained = BTreeSet::new();
-    let mut projected = adverse::Projection::new();
+    let mut retained = Vec::new();
+    let mut projected = adverse::Witnesses::default();
     let mut precision: Option<Q> = None;
     let chunks = if threads > 1 && scoped.menus.len() >= parallel_threshold {
         let chunk_size = scoped.menus.len().div_ceil(threads);
@@ -1740,7 +1741,7 @@ fn build_funding(
     };
     for chunk in chunks {
         let (local_cols, unchanged, local_refusals, proofs, tick) = chunk?;
-        projected.extend(proofs);
+        projected.append(proofs);
         if let Some(value) = tick {
             precision = Some(match precision { Some(old) => old.min(&value), None => value });
         }
@@ -1797,7 +1798,6 @@ fn build_funding(
             }
         }
     };
-    active.extend(geometry.spans.keys().copied());
     if let Some(value) = &geometry.tick {
         precision = Some(match precision { Some(old) => old.min(value), None => value.clone() });
     }
@@ -1806,10 +1806,10 @@ fn build_funding(
         None => Q::one(),
     };
     Ok(Funding {
+        projected: Arc::new(projected.bind(&claims)),
         claims,
-        active,
+        held,
         geometry,
-        projected: Arc::new(projected),
         total,
         scale,
         precision,
@@ -2046,6 +2046,7 @@ fn compile_geometry(
         comparison: Default::default(),
         hold: Arc::new(hold),
         capital: bankroll.clone(),
+        native: spans.keys().copied().collect(),
         spans,
         exposure: Arc::new(exposure),
         columns: Arc::new(columns),
@@ -2101,7 +2102,7 @@ fn assemble_until(
         terms: BTreeMap::new(),
     };
     let (mut atoms, needed) = world_events(scoped, settlement, &funding, &mut credal_rows, budget)?;
-    let kept: Vec<usize> = needed.into_iter().collect();
+    let kept = needed.ordered();
     struct LocalScopeBuilt {
         scope_idx: usize,
         scope: FactoredScope,
@@ -2404,7 +2405,7 @@ fn assemble_until(
             flat
         } else {
             let mut flat = Vec::with_capacity(kept.len());
-            for &s in &kept {
+            for &s in kept.iter() {
                 flat.push(build_one_scope(s)?);
             }
             flat

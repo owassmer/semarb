@@ -111,10 +111,63 @@ impl Index {
     }
 }
 
+/// Native spans are already ordered by scope. Add only the untraded
+/// settlement and inventory coordinates reached on this branch.
+pub(super) struct Scopes<'a> {
+    native: &'a [usize],
+    extra: BTreeSet<usize>,
+}
+
+impl<'a> Scopes<'a> {
+    pub fn new(native: &'a [usize], held: &BTreeSet<usize>) -> Self {
+        let mut scopes = Self { native, extra: BTreeSet::new() };
+        for &scope in held {
+            scopes.insert(scope);
+        }
+        scopes
+    }
+
+    pub fn insert(&mut self, scope: usize) -> bool {
+        self.native.binary_search(&scope).is_err() && self.extra.insert(scope)
+    }
+
+    pub fn contains(&self, scope: &usize) -> bool {
+        self.native.binary_search(scope).is_ok() || self.extra.contains(scope)
+    }
+
+    pub fn ordered(self) -> std::borrow::Cow<'a, [usize]> {
+        if self.extra.is_empty() {
+            return std::borrow::Cow::Borrowed(self.native);
+        }
+        let mut merged = Vec::with_capacity(self.native.len() + self.extra.len());
+        let mut tail = self.native;
+        for scope in self.extra {
+            let (before, after) = tail.split_at(tail.partition_point(|&i| i < scope));
+            merged.extend_from_slice(before);
+            merged.push(scope);
+            tail = after;
+        }
+        merged.extend_from_slice(tail);
+        std::borrow::Cow::Owned(merged)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::outcome::tests::decision::one_take;
+
+    #[test]
+    fn evidence_extends_only_untraded_coordinates_in_canonical_order() {
+        let native = [1, 3, 5];
+        let mut scopes = Scopes::new(&native, &BTreeSet::from([3]));
+        assert!(!scopes.insert(5));
+        assert!(std::ptr::eq(scopes.ordered().as_ptr(), native.as_ptr()));
+        let mut mixed = Scopes::new(&native, &BTreeSet::from([0, 3, 6]));
+        assert!(mixed.insert(2));
+        assert!(!mixed.insert(2));
+        assert_eq!(mixed.ordered().as_ref(), [0, 1, 2, 3, 5, 6]);
+    }
 
     #[test]
     fn shifts_duplicates_and_retirements_match_cold_incidence() {
@@ -128,12 +181,17 @@ mod tests {
         };
         let menus = &mut scoped.menus;
         let first = bind(&cache, menus);
+        use super::super::adverse::{Witness, Witnesses};
+        let mut proofs = Witnesses::default();
+        proofs.push(0, Witness { world: 0, columns: 1 });
+        let original = proofs.bind(&first);
         assert!(Arc::ptr_eq(&first, &bind(&cache, menus)));
         menus.extend(one_take(5).0.menus);
         let duplicate = bind(&cache, menus);
         assert!(duplicate.coupled.contains(&leg.listing));
         assert_eq!(duplicate.positions[&leg.listing], [(0, 0), (1, 0)]);
         assert_eq!(first.positions[&leg.listing], [(0, 0)]);
+        assert_eq!(original.world(&leg.listing), Some(0));
         Arc::make_mut(&mut menus[0].domain).claims[0]
             .listing
             .1
@@ -145,7 +203,19 @@ mod tests {
             assert!(warm.coupled.is_empty());
             assert_eq!(warm.positions, cold.positions);
             if count == 2 {
+                let mut left = Witnesses::default();
+                let mut right = Witnesses::default();
+                left.push(0, Witness { world: 0, columns: 1 });
+                right.push(1, Witness { world: 1, columns: 1 });
+                left.append(right);
+                let combined = left.bind(&warm);
+                assert_eq!(combined.columns(), 2);
+                assert_eq!(combined.world(&leg.listing), Some(1));
                 menus.swap(0, 1);
+                let moved = bind(&cache, menus);
+                assert_eq!(moved.positions[&leg.listing], [(0, 0)]);
+                assert_eq!(combined.world(&leg.listing), Some(1));
+                assert_eq!(original.world(&leg.listing), Some(0));
             }
         }
     }

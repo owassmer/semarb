@@ -201,7 +201,7 @@ impl<'a> LawBook<'a> {
         }
         if let Some(branch) = self.replacement {
             for (_, key) in &branch.claims {
-                if projection.contains_key(key) {
+                if projection.world(key).is_some() {
                     return Err("conditional observation outside the projected family".into());
                 }
             }
