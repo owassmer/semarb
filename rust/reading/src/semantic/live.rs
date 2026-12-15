@@ -1137,15 +1137,148 @@ pub struct LiveCensus {
     pub unaligned_texts: usize,
 }
 
+/// One index per agreement registry. Only a representative is resolved to
+/// test origin membership, which is a property of the registry itself.
+#[derive(Default)]
+struct ScopeIndex {
+    members: BTreeSet<Arc<ClaimKey>>,
+    fields: BTreeMap<(String, String), BTreeSet<Arc<ClaimKey>>>,
+    contexts: BTreeMap<Arc<ClaimKey>, BTreeMap<String, String>>,
+}
+
+impl ScopeIndex {
+    fn record(&mut self, claim: &ClaimKey, listing: &Listing) {
+        let context = view::terms::build_term_context(&claim.code, Some(listing), &[]);
+        if self.contexts.get(claim) == Some(&context) {
+            return;
+        }
+        let claim = Arc::new(claim.clone());
+        if let Some(previous) = self.contexts.insert(claim.clone(), context.clone()) {
+            for field in previous {
+                if let Some(members) = self.fields.get_mut(&field) {
+                    members.remove(&claim);
+                    if members.is_empty() {
+                        self.fields.remove(&field);
+                    }
+                }
+            }
+        }
+        self.members.insert(claim.clone());
+        for field in context {
+            self.fields.entry(field).or_default().insert(claim.clone());
+        }
+    }
+
+    fn matching(&self, scope: &view::TermScope, affected: &mut BTreeSet<Arc<ClaimKey>>) {
+        let smallest = scope.when.iter().min_by_key(|condition| {
+            condition.values.iter().filter_map(|value| {
+                self.fields.get(&(condition.term.clone(), value.clone())).map(BTreeSet::len)
+            }).sum::<usize>()
+        });
+        let Some(condition) = smallest else {
+            if scope.role.is_none() {
+                affected.extend(self.members.iter().cloned());
+            }
+            return;
+        };
+        for value in &condition.values {
+            let field = (condition.term.clone(), value.clone());
+            for claim in self.fields.get(&field).into_iter().flatten() {
+                if view::terms::scope_specificity(scope, None, &self.contexts[claim]).is_some() {
+                    affected.insert(claim.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Receipt-clock boundaries of contract specifications and product schedules.
+/// A clock correction can cross the same boundary in either direction.
+#[derive(Default)]
+pub struct TermClock {
+    at: Option<u64>,
+    boundaries: BTreeMap<u64, BTreeSet<(String, String)>>,
+    scopes: BTreeMap<(String, String), (view::TermScope, Vec<u64>)>,
+}
+
+impl TermClock {
+    pub fn crosses(&self, now: u64) -> bool {
+        self.crossed(now).next().is_some()
+    }
+
+    fn crossed(&self, now: u64) -> impl Iterator<Item = &(String, String)> {
+        use std::ops::Bound::{Excluded, Included};
+        let before = match self.at {
+            Some(at) => at,
+            None => now,
+        };
+        self.boundaries.range((Excluded(before.min(now)), Included(before.max(now))))
+            .flat_map(|(_, ids)| ids)
+    }
+
+    fn advance(&mut self, now: u64) -> Vec<(String, view::TermScope)> {
+        let scopes = self.crossed(now).filter_map(|id| {
+            self.scopes.get(id).map(|(scope, _)| (id.0.clone(), scope.clone()))
+        }).collect();
+        self.at = Some(now);
+        scopes
+    }
+
+    fn declare(&mut self, term: &view::VenueTermRecord) -> Vec<(String, view::TermScope)> {
+        let id = (term.origin.clone(), term.id.clone());
+        let mut affected = Vec::new();
+        if let Some((old, times)) = self.scopes.remove(&id) {
+            for time in times {
+                if let Some(ids) = self.boundaries.get_mut(&time) {
+                    ids.remove(&id);
+                    if ids.is_empty() {
+                        self.boundaries.remove(&time);
+                    }
+                }
+            }
+            affected.push((term.origin.clone(), old));
+        }
+        if matches!(term.rule, view::terms::VenueTermRule::ContractSpec(_) | view::terms::VenueTermRule::TradingClose { .. }) {
+            let mut times = Vec::new();
+            for instant in term.effective_from.iter().chain(&term.effective_until) {
+                // A boundary outside the range of tape stamps can never be crossed.
+                let Some(ns) = super::observed::int_i128(instant.ticks_ns()) else { continue };
+                let Ok(time) = u64::try_from(ns) else { continue };
+                self.boundaries.entry(time).or_default().insert(id.clone());
+                times.push(time);
+            }
+            affected.push((term.origin.clone(), term.scope.clone()));
+            self.scopes.insert(id, (term.scope.clone(), times));
+        }
+        affected
+    }
+
+    /// Track boundaries on the fast receipt cursor, even when the semantic
+    /// reader still has earlier declarations to consume.
+    pub fn receipt(&mut self, now: u64, events: &[Event]) -> bool {
+        let changed = self.crosses(now);
+        self.at = Some(now);
+        for event in events {
+            if let Event::VenueTermDeclared(term) = event {
+                self.declare(term);
+            }
+        }
+        changed
+    }
+}
+
 /// System One's fold: the hypergraph of every listing's reading, kept current per receipt.
 pub struct SystemOne {
     version: String,
     graph: CredalEGraph,
+    term_clock: TermClock,
+    scope_index: BTreeMap<String, ScopeIndex>,
     listings: BTreeMap<ClaimKey, Listed>,
     unread: BTreeMap<ClaimKey, Unread>,
     constructions: BTreeMap<String, Construction>,
     /// The listings whose governing text is each clause.
     by_clause: BTreeMap<ClauseId, BTreeSet<ClaimKey>>,
+    combinations_by_leg: BTreeMap<ClaimKey, BTreeSet<ClaimKey>>,
     /// Every declared text, filed in its family: one text of the listings of one form.
     aligned: Families<TextFamily, Arc<ClaimKey>, usize, usize>,
     /// Every parameter name a listing has declared a value under, by the id its families key
@@ -1383,11 +1516,14 @@ impl SystemOne {
         }
         Ok(Self {
             version: version.to_owned(),
+            term_clock: TermClock::default(),
+            scope_index: BTreeMap::new(),
             graph: CredalEGraph::default(),
             listings: BTreeMap::new(),
             unread: BTreeMap::new(),
             constructions: BTreeMap::new(),
             by_clause: BTreeMap::new(),
+            combinations_by_leg: BTreeMap::new(),
             aligned: Families::new(ALIGNMENT_CELLS),
             values: BTreeMap::new(),
             names: BTreeMap::new(),
@@ -1567,6 +1703,7 @@ impl SystemOne {
             for clause in &scope {
                 if expanded.insert(clause.clone()) {
                     for key in self.by_clause.get(clause).into_iter().flatten() {
+                        pending.extend(self.combinations_by_leg.get(key).into_iter().flatten().cloned());
                         if let Some(listed) = self.listings.get(key) {
                             pending.extend(listed.read.legs.iter().map(|(leg, _)| leg.clone()));
                         }
@@ -1715,12 +1852,18 @@ impl SystemOne {
         }
         self.deferred = Some(BTreeSet::new());
         self.rebuilds = Some(BTreeSet::new());
-        let mut outcome = Ok(());
+        let mut outcome = match view.last_stamp() {
+            Some(stamp) => {
+                let crossed = self.term_clock.advance(stamp.wall_ns);
+                self.refresh_scopes(view, &crossed)
+            }
+            None => Ok(()),
+        };
         for event in events {
-            outcome = self.apply(view, event);
             if outcome.is_err() {
                 break;
             }
+            outcome = self.apply(view, event);
         }
         let mut touched = self.deferred.take().ok_or("a transition's clauses")?;
         let rebuilds = self.rebuilds.take().ok_or("a transition's constructions")?;
@@ -1731,8 +1874,35 @@ impl SystemOne {
         self.restate(&touched)
     }
 
+    fn refresh_scopes(&mut self, view: &View, scopes: &[(String, view::TermScope)]) -> Result<(), String> {
+        if scopes.is_empty() || self.listings.is_empty() {
+            return Ok(());
+        }
+        let mut affected = BTreeSet::new();
+        for index in self.scope_index.values() {
+            let Some(listing) = index.members.iter().find_map(|key| {
+                self.agreement_of(view, key).and_then(|agreement| view.listing(&agreement))
+            }) else { continue };
+            for (origin, scope) in scopes {
+                if listing.belongs_to(origin) {
+                    index.matching(scope, &mut affected);
+                }
+            }
+        }
+        for claim in affected {
+            if let Some(agreement) = self.agreement_of(view, &claim) {
+                self.declared(view, &agreement, true)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Fold one receipt's event, already applied to `view`.
     pub fn apply(&mut self, view: &View, event: &Event) -> Result<(), String> {
+        if let Event::VenueTermDeclared(term) = event {
+            let scopes = self.term_clock.declare(term);
+            return self.refresh_scopes(view, &scopes);
+        }
         if let Event::StreamTick { .. } = event {
             self.observed.tick(event);
             return Ok(());
@@ -1979,6 +2149,10 @@ impl SystemOne {
     /// Fold a whole view: every listing and every determination in the order of the records that
     /// established them, through the same steps a receipt takes.
     pub fn read_view(&mut self, view: &View) -> Result<(), String> {
+        for term in view.all_structural_venue_terms() {
+            self.term_clock.declare(term);
+        }
+        self.term_clock.at = view.last_stamp().map(|stamp| stamp.wall_ns);
         let mut order: Vec<(Mag, u8, exact::name::Agreement)> = Vec::new();
         for l in view.resolved_listings() {
             let Some(first) = l.records.iter().min_by(|a, b| by_mag(a, b)).cloned() else {
@@ -2031,6 +2205,9 @@ impl SystemOne {
         };
         // The listing as the view holds it, made once: read here, and restated with it below.
         let held = view.listing(agreement);
+        if let Some(listing) = &held {
+            self.scope_index.entry(claim.registry.clone()).or_default().record(&claim, listing);
+        }
         let fresh = match &held {
             Some(listing) => match read(view, listing, &mut |name, value| {
                 intern(&mut self.names, &mut self.values, name, value)
@@ -2179,6 +2356,14 @@ impl SystemOne {
                     set.remove(claim);
                 }
             }
+            for (leg, _) in &previous.read.legs {
+                if let Some(combinations) = self.combinations_by_leg.get_mut(leg) {
+                    combinations.remove(claim);
+                    if combinations.is_empty() {
+                        self.combinations_by_leg.remove(leg);
+                    }
+                }
+            }
             for source in &previous.read.dependencies {
                 if let Some(set) = self.naming.get_mut(source) {
                     set.remove(claim);
@@ -2248,6 +2433,9 @@ impl SystemOne {
             };
             let clause = read.clause()?;
             self.by_clause.entry(clause.clone()).or_default().insert(claim.clone());
+            for (leg, _) in &read.legs {
+                self.combinations_by_leg.entry(leg.clone()).or_default().insert(claim.clone());
+            }
             touched.insert(clause);
             for p in &read.parents {
                 self.under.entry(p.clone()).or_default().insert(claim.clone());

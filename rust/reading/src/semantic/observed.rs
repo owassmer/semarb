@@ -205,7 +205,7 @@ const NS_PER_MS: i128 = 1_000_000;
 // classified(wire_fact): milliseconds in a second
 const MS_PER_S: i64 = 1000;
 
-fn int_i128(i: &Int) -> Option<i128> {
+pub(super) fn int_i128(i: &Int) -> Option<i128> {
     match i {
         Int::Zero => Some(0),
         Int::Of { sign, mag } => {
