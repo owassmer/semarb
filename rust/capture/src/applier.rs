@@ -868,7 +868,7 @@ fn launch(
     };
     let (name, cells) = match &plane {
         Applier::Exact { cells, .. } => ("applier", Some(Arc::clone(cells))),
-        Applier::Custody => ("applier-custody", exact.and_then(|ledger| ledger.cells.clone())),
+        Applier::Custody => ("custody-applier", exact.and_then(|ledger| ledger.cells.clone())),
     };
     let ledger = Ledger {
         reads,

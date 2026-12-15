@@ -4770,6 +4770,12 @@ mod plane1_custody_drills {
             &Arc::new(crate::latency::LatencyRegistry::new()), &stop, true,
         ).expect("restart both planes");
         let (fold_handle, ledger) = running.custody.expect("dedicated custody");
+        // The supervisor selects a role by the beginning of the kernel thread name.
+        let plan = crate::pinning::Plan::parse("applier=0;custody=1;*=2").expect("thread roles");
+        let exact = running.exact.0.thread().name().expect("exact thread");
+        let custody = fold_handle.thread().name().expect("custody thread");
+        assert_eq!(plan.cpus_of(exact), plan.cpus_of("applier"));
+        assert_eq!(plan.cpus_of(custody), plan.cpus_of("custody"));
         assert!(Arc::ptr_eq(ledger.guards(), running.exact.1.guards()));
         let submissions = Submissions::bind(&dir).expect("bind order gate");
         let boundary = {
