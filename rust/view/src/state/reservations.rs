@@ -1,0 +1,123 @@
+//! Only outstanding reservations require quantity binding. A discharged
+//! fill still blocks reuse of its native observation through its release cut.
+use super::*;
+use crate::liquidity::{NativeRouteKey, RecordedLiquidityReservation};
+
+#[derive(Clone, Default)]
+pub(crate) struct Index {
+    invitations: BTreeMap<(String, String), Vec<ReserveKey>>,
+    pub(crate) books: BTreeMap<(String, Key), Agreement>,
+    pub(crate) outstanding: BTreeSet<ReserveKey>,
+    released: BTreeMap<ReserveKey, u64>,
+    pub(crate) consumed: BTreeMap<NativeRouteKey, BTreeSet<(u64, ReserveKey)>>,
+}
+
+impl Index {
+    pub(super) fn record(&mut self, key: &ReserveKey, row: &RecordedLiquidityReservation) {
+        if let Some(id) = &row.solicitation {
+            self.invitations
+                .entry((key.0.clone(), id.clone()))
+                .or_default()
+                .push(key.clone());
+        }
+        for usage in &row.uses {
+            let native = &usage.native;
+            self.books
+                .entry((native.origin.clone(), scoped_key(native.listing.id())))
+                .or_insert_with(|| native.listing.clone());
+        }
+    }
+
+    fn classify(
+        &mut self,
+        key: &ReserveKey,
+        row: &RecordedLiquidityReservation,
+        refused: bool,
+        release: Option<(u64, bool)>,
+    ) {
+        if let Some(at) = self.released.remove(key) {
+            for usage in &row.uses {
+                let native = &usage.native;
+                if let Some(holds) = self.consumed.get_mut(native) {
+                    holds.remove(&(at, key.clone()));
+                    if holds.is_empty() {
+                        self.consumed.remove(native);
+                    }
+                }
+            }
+        }
+        self.outstanding.remove(key);
+        if refused {
+            return;
+        }
+        let Some((at, traded)) = release else {
+            // Includes missing closure evidence. Rebinding must still refuse it.
+            self.outstanding.insert(key.clone());
+            return;
+        };
+        if traded && !row.uses.is_empty() {
+            self.released.insert(key.clone(), at);
+            for usage in &row.uses {
+                self.consumed
+                    .entry(usage.native.clone())
+                    .or_default()
+                    .insert((at, key.clone()));
+            }
+        }
+    }
+}
+
+impl View {
+    pub(crate) fn reservation_index(&self) -> &Index {
+        self.reservation_index.get_or_init(|| {
+            let mut index = Index::default();
+            for (key, row) in &self.liquidity_reservations {
+                index.record(key, row);
+                index.classify(
+                    key,
+                    row,
+                    row.definitively_refused(self, key),
+                    self.release_evidence(key),
+                );
+            }
+            index
+        })
+    }
+
+    fn release_evidence(&self, key: &ReserveKey) -> Option<(u64, bool)> {
+        if self.open_reserves.contains_key(key) {
+            return None;
+        }
+        self.capital_release(key)
+            .map(|release| (release.at, !release.cash.trades.is_empty()))
+    }
+
+    pub(super) fn refresh_reservation(&mut self, key: &ReserveKey) {
+        if self.reservation_index.get().is_some() {
+            self.classify_reservation(key, self.release_evidence(key));
+        }
+    }
+
+    pub(crate) fn classify_reservation(&mut self, key: &ReserveKey, release: Option<(u64, bool)>) {
+        let Some(row) = self.liquidity_reservations.get(key) else {
+            return;
+        };
+        let refused = row.definitively_refused(self, key);
+        if let Some(index) = self.reservation_index.get_mut() {
+            index.classify(key, row, refused, release);
+        }
+    }
+
+    /// An invitation is exclusive across accounts. Dispatch and reserve
+    /// evidence can reverse a refusal, so index identities, never verdicts.
+    pub fn solicitation_committed(&self, origin: &str, id: &str) -> bool {
+        let index = self.reservation_index();
+        index
+            .invitations
+            .get(&(origin.to_owned(), id.to_owned()))
+            .is_some_and(|keys| {
+                keys.iter()
+                    .any(|key| !self.liquidity_reservations[key].definitively_refused(self, key))
+            })
+    }
+}

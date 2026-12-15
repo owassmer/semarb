@@ -33,7 +33,7 @@ use tape::sha256::Sha256;
 use tape::shm::{Next, RingReader, RingWriter};
 use view::encoding::{decode_all, field, variant_field, Encoded, Form, Forms, Input, Malformed};
 use view::release::Bulletin;
-use view::{Event, Folded, Op, Transition, View};
+use view::{Folded, Op, Transition, View};
 
 use crate::book_lane::Prepared;
 use crate::fold::{apply_recorded, Fold, FoldOutcome, LatencyRow, RequestWitness, Route};
@@ -1418,11 +1418,13 @@ impl Replica {
         let mut events = Vec::new();
         let mut observations = Vec::new();
         for op in ops {
-            if let Err(reason) = apply_recorded(&mut self.folded, *cut, *stamp, op, self.blobs.as_ref()) {
-                return Err(Diverged::Source { cut: *cut, reason });
-            }
+            let hydrated = apply_recorded(&mut self.folded, *cut, *stamp, op, self.blobs.as_ref())
+                .map_err(|reason| Diverged::Source { cut: *cut, reason })?;
             match op {
-                Op::Apply { event, .. } => events.push(self.whole(event)),
+                Op::Apply { event, .. } => events.push(match hydrated {
+                    Some(whole) => *whole,
+                    None => event.clone(),
+                }),
                 Op::Observation(row) => observations.push(Arc::clone(row)),
                 Op::Advance
                 | Op::RetireSubscription { .. }
@@ -1459,25 +1461,71 @@ impl Replica {
             public: step.public,
         })
     }
+}
 
-    /// The event as the publisher's fold returned it: a source header with its body.
-    fn whole(&self, event: &Event) -> Event {
-        let mut whole = event.clone();
-        if matches!(
-            event,
-            Event::SourceServed {
-                body: None,
-                body_len: Some(_),
-                body_stored: true,
-                ..
-            }
-        ) {
-            // `apply_recorded` read this body a moment ago; a store that lost it since is caught
-            // at the next step that needs it.
-            let _ = crate::fold::hydrate_source(&mut whole, self.blobs.as_ref());
-        }
-        whole
-    }
+#[test]
+fn replica_delivers_the_verified_issuer_body_and_refuses_storage_divergence() {
+    use view::Event;
+
+    let bytes = include_bytes!("../../reading/tests/fixtures/kalshi_contract_terms_BTC.pdf");
+    let root = std::env::temp_dir().join(format!("semarb-replica-source-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let blobs = BlobStore::new(root.clone());
+    let digest = blobs.put(bytes).unwrap();
+    let frame = Envelope {
+        seq: tape::record::Seq(1),
+        stamp: tape::clock::Stamp { wall_ns: 1_797_134_400_000_000_000, monotonic_ns: 1 },
+        record: Record::Frame {
+            stream_id: 1,
+            origin: "issuer".into(),
+            channel: "http/governing".into(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 1,
+            payload: serde_json::to_vec(&serde_json::json!({
+                "source_url": "https://assets.kalshi.com/contract_terms/BTC.pdf",
+                "status": 200,
+                "sha256_hex": tape::blob::digest_hex(&digest),
+                "body_len": bytes.len(),
+                "content_type": "application/pdf",
+            })).unwrap(),
+        },
+    };
+    let mut publisher = Fold::declared().unwrap();
+    publisher.set_blob_store(blobs.clone());
+    let step = Step::of(Receipt::of(&frame.record), publisher.take(&frame));
+    let transition = &step.transition;
+    let header = transition.ops.iter().find(|op| matches!(op,
+        Op::Apply { event: Event::SourceServed { body: None, body_stored: true, .. }, .. }
+    )).expect("compact governing header");
+    let mut replica = Replica::new(Some(blobs.clone()));
+    let outcome = replica.apply(&step).unwrap();
+    let [Event::SourceServed { source, body: Some(body), body_stored: true, .. }] = outcome.events.as_slice()
+        else { panic!("expected the hydrated governing document") };
+    assert!(body.as_slice() == bytes);
+    assert!(replica.view().source_resolution(source) == publisher.view().source_resolution(source));
+    let path = blobs.path_for(&digest);
+    // Remove the blob between the recorded op and consumption of its result.
+    let mut folded = Folded::default();
+    let held = apply_recorded(&mut folded, transition.cut, transition.stamp, header, Some(&blobs)).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(held.as_deref(),
+        Some(Event::SourceServed { body: Some(saved), body_stored: true, .. }) if saved == body));
+    assert!(folded.view.source_resolution(source) == replica.view().source_resolution(source));
+    let refused = |reason: &str| {
+        let mut follower = Replica::new(Some(blobs.clone()));
+        let expected = format!("governing body unavailable: sha256={} expected_bytes={} reason={reason}",
+            tape::blob::digest_hex(&digest), bytes.len());
+        let Err(error) = follower.apply(&step) else { panic!("accepted {reason} body") };
+        assert_eq!(error, Diverged::Source { cut: transition.cut, reason: expected });
+        assert!(follower.view().source_lineage(source).is_none());
+    };
+    refused("missing");
+    let mut altered = bytes.to_vec();
+    altered[0] ^= 1;
+    std::fs::write(&path, altered).unwrap();
+    refused("digest_mismatch");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A step a follower applied.

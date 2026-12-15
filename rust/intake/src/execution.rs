@@ -11,6 +11,18 @@ pub struct Cited {
     pub cut: u64,
 }
 
+/// Custody has bound these complete alternatives to the durable decision
+/// at `seq`, using the exclusive custody prefix `through`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantReady {
+    pub seq: u64,
+    pub through: u64,
+    pub orders: u64,
+    pub ready: Vec<String>,
+    pub failed: std::collections::BTreeMap<String, String>,
+}
+
 /// The order request a decider puts on capture's submission socket, in `view::encoding`'s
 /// bytes, and the act it asks for.
 pub use view::{Act, OrderRequest};

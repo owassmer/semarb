@@ -115,6 +115,8 @@ use crate::transition::Act;
 use crate::transition::DecisionRef;
 use crate::transition::GuardSource;
 use crate::transition::{Exercise, MarketRead};
+mod trigger;
+pub use trigger::GrantTrigger;
 use crate::transition::Op;
 use crate::transition::OrderRequest;
 use crate::transition::QuoteGuard;
@@ -1417,12 +1419,32 @@ choice!(GuardSource {
     1 => Stream { party, quantity },
 });
 record!(QuoteGuard { source, low, high });
-record!(MarketRead {
-    source, stream_label, run, slot, cell_sequence, epoch, stream_id, generation, version, cut, stamp,
-    valid_ns, max_age_ns
+// One field order defines both the canonical record and the fragments
+// custody can encode independently before and after a crossing.
+macro_rules! staged_record {
+    ($ty:ident { $($part:ident($($field:ident),+)),+ $(,)? }) => {
+        record!($ty { $($($field),+),+ });
+        impl $ty {
+            $(pub fn $part(&self, out: &mut Vec<u8>) {
+                $(self.$field.encode(out);)+
+            })+
+        }
+    };
+}
+
+staged_record!(MarketRead {
+    encode_source(source, stream_label, run, slot),
+    encode_sequence(cell_sequence),
+    encode_binding(epoch, stream_id, generation, version),
+    encode_publication(cut, stamp, valid_ns),
+    encode_age(max_age_ns),
 });
 record!(Exercise { request, reads });
-record!(OrderRequest { client_order_id, origin, account, act, deadline_monotonic_ns, decision, guards });
+staged_record!(OrderRequest {
+    encode_action(client_order_id, origin, account, act),
+    encode_deadline(deadline_monotonic_ns),
+    encode_authority(decision, guards),
+});
 choice!(Act {
     0 => Enter { listing, intent, quantity, limit, immediate, post_only },
     1 => Cancel { client_order_id },
@@ -2071,6 +2093,22 @@ mod tests {
         exercise.encode(&mut bytes);
         assert!(decode_all::<Exercise>(&bytes).expect("exercise") == exercise);
         assert!(decode_all::<OrderRequest>(&bytes).is_err());
+        let mut frame = Vec::new();
+        for original in [&exercise, &Exercise { request: cancel.clone(), reads: Vec::new() }] {
+            let mut template = original.clone();
+            GrantTrigger::reset(&mut template);
+            GrantTrigger::write(&mut frame, 100, 3, original.request.deadline_monotonic_ns, &original.reads);
+            assert!(decode_all::<OrderRequest>(&frame).is_err());
+            assert!(decode_all::<Exercise>(&frame).is_err());
+            let trigger = GrantTrigger::decode(&frame).unwrap().unwrap();
+            assert_eq!((trigger.seq, trigger.slot), (100, 3));
+            trigger.apply(&mut template).unwrap();
+            assert!(template == *original);
+            assert!(trigger.apply(&mut template).is_err());
+            frame.pop();
+            assert!(GrantTrigger::decode(&frame).is_err());
+        }
+        assert!(GrantTrigger::decode(&bytes).unwrap().is_none());
         let mut fresh = exercise.reads;
         fresh[0].cell_sequence += 2;
         fresh[0].cut += 1;

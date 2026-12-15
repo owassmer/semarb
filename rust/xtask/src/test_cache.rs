@@ -65,7 +65,7 @@ impl TestCache {
         };
         fs::create_dir_all(&dir)
             .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
-        let inputs = inputs_digest(repo_root, &dir)?;
+        let inputs = inputs_digest(repo_root)?;
         Ok(Some(TestCache {
             dir,
             inputs,
@@ -83,7 +83,7 @@ impl TestCache {
     }
 
     pub(crate) fn revalidate(&self, repo_root: &Path, metadata: &Value, plan: &Plan) -> Result<(), String> {
-        if inputs_digest(repo_root, &self.dir)? != self.inputs || self.plan(metadata)?.keys != plan.keys {
+        if inputs_digest(repo_root)? != self.inputs || self.plan(metadata)?.keys != plan.keys {
             return Err("verification inputs changed while testing".into());
         }
         Ok(())
@@ -177,8 +177,36 @@ impl TestCache {
 
     /// Record every binary this gate ran, with the tests that passed in it, from the output of a
     /// run in which every test passed. Returns how many it recorded.
+    /// A failed workspace run can still finish independent binaries. Only
+    /// retain a binary when nextest lists exactly the passes we observed.
+    pub(crate) fn completed(&self, plan: &Plan, output: &str, listing: &Value, head: &str) -> Result<usize, String> {
+        let mut passed = passed_tests_by_binary(output);
+        passed.retain(|id, tests| {
+            let suite = &listing["rust-suites"][id];
+            let Some(cases) = suite["testcases"].as_object() else { return false };
+            if suite["status"] != "listed" || suite["binary-id"] != *id {
+                return false;
+            }
+            let mut required = BTreeSet::new();
+            for (name, case) in cases {
+                if case["ignored"] == true {
+                    continue;
+                }
+                if case["ignored"] != false || case["filter-match"]["status"] != "matches" {
+                    return false;
+                }
+                required.insert(name);
+            }
+            tests.len() == required.len() && tests.iter().collect::<BTreeSet<_>>() == required
+        });
+        self.store_passes(plan, &passed, head)
+    }
+
     pub(crate) fn record(&self, plan: &Plan, output: &str, head: &str) -> Result<usize, String> {
-        let passed = passed_tests_by_binary(output);
+        self.store_passes(plan, &passed_tests_by_binary(output), head)
+    }
+
+    fn store_passes(&self, plan: &Plan, passed: &BTreeMap<String, Vec<String>>, head: &str) -> Result<usize, String> {
         let mut recorded = 0;
         for binary_id in &plan.to_run {
             let Some(key) = plan.keys.get(binary_id) else {
@@ -305,7 +333,7 @@ pub(crate) fn cached_lines(cached: &[CachedBinary]) -> String {
 }
 
 /// The digest of every input a test reads at runtime that no binary holds.
-fn inputs_digest(repo_root: &Path, nodes: &Path) -> Result<String, String> {
+fn inputs_digest(repo_root: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let listing = run_checked(
         Command::new("git")
@@ -327,7 +355,7 @@ fn inputs_digest(repo_root: &Path, nodes: &Path) -> Result<String, String> {
         if let Some(value) = env::var_os(name) {
             let root = PathBuf::from(value);
             hasher.update(root.as_os_str().as_encoded_bytes());
-            hasher.update(input_tree(&root, nodes)?);
+            hasher.update(input_tree(&root)?);
         }
         hasher.update(b"\n");
     }
@@ -364,13 +392,8 @@ pub(crate) fn tree_entries_outside_compiled_sources(listing: &[u8]) -> Vec<&[u8]
         .collect()
 }
 
-/// The content is the identity. On gate-1 an inode's change timestamp also
-/// changes on a same-length rewrite with a restored modification time.
-/// Only this local read accelerator uses inode metadata.
-fn input_tree(root: &Path, nodes: &Path) -> Result<String, String> {
-    let index = nodes.join("inputs");
-    fs::create_dir_all(&index).map_err(|err| err.to_string())?;
-    let mut files = BTreeMap::new();
+fn input_tree(root: &Path) -> Result<String, String> {
+    let mut paths = Vec::new();
     let mut pending = vec![root.to_owned()];
     while let Some(path) = pending.pop() {
         let meta = fs::symlink_metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -379,30 +402,40 @@ fn input_tree(root: &Path, nodes: &Path) -> Result<String, String> {
                 pending.push(entry.map_err(|err| err.to_string())?.path());
             }
         } else if meta.is_file() {
-            let name = path.to_str().ok_or("non-UTF8 verification input")?.to_owned();
-            files.insert(name, content(&path, &meta, &index)?);
+            paths.push((meta.len(), path));
         } else {
             return Err(format!("non-regular verification input {}", path.display()));
         }
     }
-    Ok(crate::combine_named_digests(&files))
+    // Timestamps can collide within one filesystem tick, including ctime.
+    // Read mutable inputs by bytes, largest first to balance the workers.
+    paths.sort_unstable();
+    let cpus = std::thread::available_parallelism().map_err(|e| e.to_string())?;
+    let workers = cpus.get().min(paths.len());
+    let pending = std::sync::Mutex::new(paths);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| -> Result<_, String> {
+                let mut files = BTreeMap::new();
+                loop {
+                    let next = pending.lock().map_err(|e| e.to_string())?.pop();
+                    let Some((_, path)) = next else { break };
+                    let name = path.to_str().ok_or("non-UTF8 verification input")?.to_owned();
+                    files.insert(name, content(&path)?);
+                }
+                Ok(files)
+            }));
+        }
+        let mut files = BTreeMap::new();
+        for handle in handles {
+            files.extend(handle.join().map_err(|_| "verification worker panicked")??);
+        }
+        Ok(crate::combine_named_digests(&files))
+    })
 }
 
-#[cfg(unix)]
-fn content(path: &Path, meta: &fs::Metadata, index: &Path) -> Result<String, String> {
-    use std::os::unix::fs::MetadataExt;
-    let stamp = |m: &fs::Metadata| {
-        (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec())
-    };
-    let key = sha256_bytes(format!("{:?}:{:?}", path, stamp(meta)).as_bytes());
-    let node = index.join(&key);
-    if let Ok(record) = fs::read_to_string(&node) {
-        if let Some((digest, checksum)) = record.split_once(' ') {
-            if sha256_bytes(format!("{key}:{digest}").as_bytes()) == checksum {
-                return Ok(digest.to_owned());
-            }
-        }
-    }
+fn content(path: &Path) -> Result<String, String> {
     let mut file = fs::File::open(path).map_err(|err| err.to_string())?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 128 * 1024];
@@ -413,20 +446,7 @@ fn content(path: &Path, meta: &fs::Metadata, index: &Path) -> Result<String, Str
         }
         hasher.update(&buffer[..size]);
     }
-    let digest = hex(hasher);
-    if stamp(&fs::metadata(path).map_err(|err| err.to_string())?) != stamp(meta) {
-        return Err(format!("verification input changed: {}", path.display()));
-    }
-    let checksum = sha256_bytes(format!("{key}:{digest}").as_bytes());
-    let staged = index.join(format!("{key}.{}.tmp", std::process::id()));
-    fs::write(&staged, format!("{digest} {checksum}")).map_err(|err| err.to_string())?;
-    fs::rename(staged, node).map_err(|err| err.to_string())?;
-    Ok(digest)
-}
-
-#[cfg(not(unix))]
-fn content(path: &Path, _: &fs::Metadata, _: &Path) -> Result<String, String> {
-    sha256_file(path)
+    Ok(hex(hasher))
 }
 
 #[cfg(test)]
@@ -515,20 +535,41 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_run_only_reuses_complete_independent_binaries() {
+        let root = scratch("partial");
+        let metadata = world(&root);
+        let cache = TestCache::at(&root.join("record"), "inputs", TTL);
+        fs::create_dir_all(&cache.dir).unwrap();
+        let plan = cache.plan(&metadata).unwrap();
+        let case = json!({"ignored":false,"filter-match":{"status":"matches"}});
+        let listing = json!({"rust-suites":{
+            "capture::it":{"status":"listed","binary-id":"capture::it","testcases":{
+                "ops::restarts":case,"ops::slow_one":case}},
+            "view":{"status":"listed","binary-id":"view","testcases":{"state::merges":case}}
+        }});
+        let failed = RUN.replace("PASS [  31.000s]", "FAIL [  31.000s]");
+        assert_eq!(cache.completed(&plan, &failed, &listing, "a1b2c3d4e5f6").unwrap(), 1);
+        let next = cache.plan(&metadata).unwrap();
+        assert_eq!(next.to_run, BTreeSet::from(["capture::it".to_owned()]));
+        assert_eq!(next.cached[0].binary_id, "view");
+        assert_eq!(cache.completed(&plan, &format!("{RUN}{RUN}"), &listing, "a1b2c3d4e5f6").unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn identical_size_evidence_replacement_invalidates_the_result() {
         let root = scratch("input-changes");
         let data = root.join("evidence");
         fs::create_dir_all(&data).unwrap();
         let path = data.join("receipt");
         fs::write(&path, b"old").unwrap();
-        let index = root.join("nodes");
-        let old = input_tree(&data, &index).unwrap();
+        let old = input_tree(&data).unwrap();
         let original = path.metadata().unwrap().modified().unwrap();
         fs::write(&path, b"new").unwrap();
         fs::File::options().write(true).open(&path).unwrap().set_modified(original).unwrap();
-        assert_ne!(old, input_tree(&data, &index).unwrap());
+        assert_ne!(old, input_tree(&data).unwrap());
         fs::write(&path, b"old").unwrap();
-        assert_eq!(old, input_tree(&data, &index).unwrap());
+        assert_eq!(old, input_tree(&data).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -12,7 +12,6 @@
 //! - an unlinked foreign account is refused (`account_mismatch`);
 //! - sending the same order against the spot account (`$0.16` USD) is refused
 //!   (`insufficient_buying_power`).
-use std::collections::BTreeMap;
 
 use capture::orders::{admit, admit_with_overlay, wire_request, Local, PendingIntent};
 use exact::decimal::{read as read_decimal, Exponents};
@@ -132,9 +131,9 @@ fn coinbase_cde_future_routes_through_recourse_subaccount_and_enforces_bounds() 
         wall_ns: last_wall,
         monotonic_ns: last_mono,
         host: None,
-        credential_account: spot_account.clone(),
+        credential_account: spot_account.as_str().into(),
         credentialed: true,
-        sessions: BTreeMap::new(),
+        sessions: Default::default(),
     };
     let deadline = last_mono + 60_000_000_000;
 
@@ -505,9 +504,9 @@ fn coinbase_cde_custody_mode_matches_full_fold_bounds_while_dropping_other_produ
         wall_ns: last_wall,
         monotonic_ns: last_mono,
         host: None,
-        credential_account: spot_account,
+        credential_account: spot_account.into(),
         credentialed: true,
-        sessions: BTreeMap::new(),
+        sessions: Default::default(),
     };
 
     let req = OrderRequest {

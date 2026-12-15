@@ -2340,17 +2340,30 @@ fn run_test_lane(
     if let (Some(cache), Some(plan)) = (&cache, &plan) {
         let metadata = serde_json::from_str(&listed).map_err(|err| err.to_string())?;
         cache.revalidate(&paths.repo_root, &metadata, plan)?;
-        let recorded = match &run_out {
-            Ok(nx) => match run_checked(
-                Command::new("git").current_dir(&paths.repo_root).args(["rev-parse", "HEAD"]),
-                "git rev-parse HEAD",
-            )
-            .and_then(|head| cache.record(plan, nx, head.trim()))
-            {
-                Ok(recorded) => json!(recorded),
-                Err(why) => json!({ "not_recorded": why }),
-            },
-            Err(_) => json!(0),
+        let recorded = match run_checked(
+            Command::new("git").current_dir(&paths.repo_root).args(["rev-parse", "HEAD"]),
+            "git rev-parse HEAD",
+        )
+        .and_then(|head| match &run_out {
+            Ok(nx) => cache.record(plan, nx, head.trim()),
+            Err(failure) => {
+                let mut list = Command::new(&paths.cargo_bin);
+                list.current_dir(&paths.rust_dir)
+                    .env("PATH", &paths.path_env)
+                    .args(["nextest", "list", "--message-format", "json", "--binaries-metadata"])
+                    .arg(&run_metadata)
+                    .arg("--cargo-metadata")
+                    .arg(&cargo_metadata)
+                    .arg("--config-file")
+                    .arg(&nextest_config);
+                accel.apply(&mut list);
+                let listed = run_checked(&mut list, "workspace release test cases")?;
+                let suites = serde_json::from_str(&listed).map_err(|err| err.to_string())?;
+                cache.completed(plan, failure, &suites, head.trim())
+            }
+        }) {
+            Ok(recorded) => json!(recorded),
+            Err(why) => json!({ "not_recorded": why }),
         };
         let summary = json!({
             "binaries": plan.to_run.len() + plan.cached.len(),
@@ -2375,7 +2388,7 @@ fn run_test_lane(
             lane_ms: t0.elapsed().as_millis(),
         }),
         (nx, doc) => {
-            let mut failures: Vec<String> = Vec::new();
+            let mut failures = vec![reused];
             if let Err(err) = nx {
                 failures.push(err);
             }

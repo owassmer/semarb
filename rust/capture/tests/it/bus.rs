@@ -363,7 +363,8 @@ fn a_fold_behind_passes_a_tape_of_market_frames_without_waiting_between_turns() 
         Follower::attach(&ring, Replica::new(Some(writer.blob_store()))).expect("attach");
     let steps = drain(&mut follower);
     let (cold, records) = decoded(&dir);
-    assert_eq!(last.0 + 1, frames + 4);
+    // The run's `Began`, the two declarations, the frames, the report and the `Stopped`.
+    assert_eq!(last.0 + 1, frames + 5);
     assert_eq!(count(&steps), records);
     assert_eq!(steps.last().map(|step| step.chain), Some(cold.chain()));
 

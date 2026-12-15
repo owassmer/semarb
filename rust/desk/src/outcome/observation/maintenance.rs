@@ -208,10 +208,12 @@ impl State {
             }
             for (party, q) in &sources {
                 if party.0 == PUBLISHER {
-                    affected.insert(Series {
+                    let series = Series {
                         publisher: party.clone(),
                         id: q.1.clone(),
-                    });
+                    };
+                    affected.extend(head.public.publisher_users(&series).cloned());
+                    affected.insert(series);
                 }
             }
         }
@@ -274,9 +276,9 @@ impl State {
                 if let Some(stream) = self.streams.get_mut(&old.series) {
                     stream.members.remove(name);
                     if let Some(prior) = &old.calibrated {
-                        let program = &prior.law.program;
+                        let program = prior.law.program.measurement();
                         stream.changed.insert(program.clone());
-                        unlink(&mut stream.programs, program, name);
+                        unlink(&mut stream.programs, &program, name);
                     }
                 }
                 for kind in &old.plan.kinds {
@@ -403,16 +405,16 @@ impl State {
                     .get_mut(&price.series)
                     .expect("retained stream");
                 if let Some(old) = &previous {
-                    let program = &old.law.program;
+                    let program = old.law.program.measurement();
                     stream.changed.insert(program.clone());
-                    unlink(&mut stream.programs, program, name);
+                    unlink(&mut stream.programs, &program, name);
                 }
                 if let Some(new) = &price.calibrated {
-                    let program = &new.law.program;
+                    let program = new.law.program.measurement();
                     stream.changed.insert(program.clone());
                     stream
                         .programs
-                        .entry(program.clone())
+                        .entry(program)
                         .or_default()
                         .insert(name.clone());
                 }
@@ -434,6 +436,38 @@ impl State {
         for name in projections {
             if let Some(price) = self.prices.get(&name) {
                 triggers.insert(price.series.clone());
+            }
+        }
+        // Complete each conditional distribution once per evidence or
+        // settlement revision. Clock-only updates reissue its deadline.
+        for series in &triggers {
+            let Some(stream) = self.streams.get_mut(series) else {
+                continue;
+            };
+            self.scheduled.remove(series);
+            let mut fixings = Fixings::new();
+            for name in &stream.members {
+                if let Some(output) = block(
+                    &self.publisher,
+                    &updates,
+                    &SegmentId::Marginal(name.clone()),
+                ) {
+                    fixings.extend(output.regions.clone());
+                }
+            }
+            stream.refusals.clear();
+            stream.templates = stream.joint.templates(&fixings, |why| {
+                *stream.refusals.entry(why.to_owned()).or_default() += 1;
+            });
+            for template in &mut stream.templates {
+                self.links.cover(
+                    &mut template.claims,
+                    &mut template.credal,
+                    &mut stream.refusals,
+                );
+            }
+            if !stream.templates.is_empty() {
+                self.scheduled.insert(series.clone());
             }
         }
         let bound = cut.view.clock_bound_ns();
@@ -474,9 +508,7 @@ impl State {
                         break;
                     };
                     stream.expires = Some(t);
-                    let mut branch = template.issue(t);
-                    self.links.cover(&mut branch);
-                    output.branches.push(branch);
+                    output.branches.push(template.issue(t));
                 }
             } else {
                 output.refuse("conditional fixing lacks a measured clock bound");
@@ -671,7 +703,7 @@ impl State {
                     name.1.clone(),
                     price.plan.regions.clone(),
                     price.plan.error,
-                );
+                )?;
             }
         }
         stream.joint.replace(series, &programs, edits);
@@ -686,24 +718,6 @@ impl State {
                 output.refuse(why);
             }
             updates.insert(id, Some(output));
-        }
-        if !refresh_templates {
-            return Ok(());
-        }
-        let mut fixings = Fixings::new();
-        for name in &stream.members {
-            if let Some(output) =
-                block(&self.publisher, updates, &SegmentId::Marginal(name.clone()))
-            {
-                fixings.extend(output.regions.clone());
-            }
-        }
-        stream.refusals.clear();
-        stream.templates = stream.joint.templates(&fixings, |why| {
-            *stream.refusals.entry(why.to_owned()).or_default() += 1;
-        });
-        if !stream.templates.is_empty() {
-            self.scheduled.insert(series.clone());
         }
         Ok(())
     }

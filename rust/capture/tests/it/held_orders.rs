@@ -8,7 +8,6 @@
 //! cancel on this one. Its venue/terms frames are read under the checked-in declarations: a
 //! release's recorded declaration need not parse under a later grammar, and what this control
 //! holds is the hold, not that release's declarations.
-use std::collections::BTreeMap;
 
 use capture::orders::{wire_request, Local};
 use intake::Fold;
@@ -90,9 +89,9 @@ fn an_order_the_venue_states_open_at_the_tape_start_is_held_and_its_cancel_admit
         wall_ns,
         monotonic_ns: 0,
         host: None,
-        credential_account: String::new(),
+        credential_account: Default::default(),
         credentialed: false,
-        sessions: BTreeMap::new(),
+        sessions: Default::default(),
     };
     if let Err(refusal) = wire_request(view, &request, &local) {
         panic!("the gate refuses the held order's cancel: {}", refusal.reason);

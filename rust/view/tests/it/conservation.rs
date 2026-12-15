@@ -370,6 +370,8 @@ fn closure_is_retained_until_reconciliation_and_never_omits_a_linked_posting() {
             governing_term_sources: Vec::new(),
         },
     );
+    assert!(matches!(view.check_funded("control", "account", &usd(), &q("7.39")),
+        Funded::Admits { left } if left.is_zero()));
     posting(&mut view, "principal", 2, q("-2.58"), Some("order"));
     posting(&mut view, "fee", 3, q("-0.03"), Some("order"));
     fact(
@@ -405,6 +407,8 @@ fn closure_is_retained_until_reconciliation_and_never_omits_a_linked_posting() {
     let mut bytes = Vec::new();
     view.view.encode(&mut bytes);
     view.view = decode_all(&bytes).expect("restore custody");
+    assert!(matches!(view.check_funded("control", "account", &usd(), &q("7.39")),
+        Funded::Admits { left } if left.is_zero()));
     posting(&mut view, "rebate", 4, q("0.01"), Some("order"));
     balance(&mut view, q("7.40"));
     let key = ("control".to_owned(), "account".to_owned(), "order".to_owned());
