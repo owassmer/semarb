@@ -72,6 +72,8 @@ pub struct Shape {
     pub end: String,
     pub seconds: u64,
     pub closure: Closure,
+    /// Number of order statistics removed from each tail.
+    pub trim: u64,
 }
 
 /// A term: a window's shape and the places its mean is rounded to.
@@ -79,7 +81,7 @@ type Term = (Shape, Option<u32>);
 
 /// A window at one listing's instant: `None` where the listing declares no such instant, and
 /// its mean where the fold holds every second of it.
-type Tried = ((Series, Shape), Option<Option<Q>>);
+type Tried = ((Series, Shape), Option<(i64, Option<Q>)>);
 
 /// A listing's fixing as System One reads it, and what establishes it: `None` where it is read
 /// among its issuer's terms and no listing so read has settled yet.
@@ -97,17 +99,31 @@ struct Stated {
     instants: Vec<(String, UtcInstant, i64)>,
     /// The whole numbers its text writes.
     wholes: BTreeSet<u64>,
+    percentages: BTreeSet<u64>,
     /// Its text's tokens of letters, digits and underscores.
     tokens: BTreeSet<String>,
     /// Its text with every numeral taken out.
     words: String,
 }
 
+impl Stated {
+    /// Only try exact integral ranks. A fractional boundary needs a separate
+    /// rule specifying how to divide or round the observation at that rank.
+    fn trims(&self, count: u64) -> impl Iterator<Item = u64> + '_ {
+        std::iter::once(0).chain(self.percentages.iter().filter_map(move |percent| {
+            // classified(wire_fact): percentages are hundredths
+            let ranks = count.checked_mul(*percent)?;
+            let tail = ranks / 100;
+            (ranks.is_multiple_of(100) && tail.checked_mul(2)? < count).then_some(tail)
+        }))
+    }
+}
+
 /// One window of a group under trial: the distinct (mean, stated value) pairs it was held to.
 #[derive(Default)]
 struct Held {
-    pairs: Vec<(Q, Q)>,
-    trials: u64,
+    // A ladder of strikes repeats the same release. It is one fixing trial.
+    windows: BTreeMap<i64, (Q, Q)>,
 }
 
 #[derive(Default)]
@@ -127,9 +143,7 @@ struct Group {
     identified: bool,
     /// Each listing whose determination is counted in it: the value stated and its places.
     tried: BTreeMap<ClaimKey, (Q, u32)>,
-    /// A listing's trial was taken out since its windows were searched: they are searched again
-    /// from the rest, once, before the group is read or tried again.
-    stale: bool,
+
 }
 
 /// How many groups the search has left in each state.
@@ -177,6 +191,13 @@ pub struct Observed {
     /// Groups left with several windows, to read again once an issuer's identified windows
     /// change.
     revisit: BTreeSet<String>,
+    stale: BTreeSet<String>,
+    new_series: bool,
+    changed_groups: BTreeSet<String>,
+    changed_pools: BTreeSet<String>,
+    by_pool: BTreeMap<String, BTreeSet<ClaimKey>>,
+    // A window cannot complete until this particular missing tick arrives.
+    waiting: BTreeMap<Series, BTreeMap<i64, BTreeSet<String>>>,
 }
 
 // classified(wire_fact): nanoseconds in a millisecond
@@ -289,12 +310,12 @@ impl Group {
     fn survivors(&self) -> Vec<(Series, Term)> {
         let mut out = Vec::new();
         for ((series, shape), held) in self.windows.iter().flatten() {
-            if held.trials == 0 {
+            if held.windows.is_empty() {
                 continue;
             }
             let places = std::iter::once(None).chain(self.decimals.iter().map(|d| Some(*d)));
             for p in places {
-                if held.pairs.iter().all(|(mean, stated)| rounds_to(mean, stated, p)) {
+                if held.windows.values().all(|(mean, stated)| rounds_to(mean, stated, p)) {
                     out.push((series.clone(), (shape.clone(), p)));
                 }
             }
@@ -304,7 +325,7 @@ impl Group {
 
     fn trials(&self, series: &Series, shape: &Shape) -> u64 {
         match self.windows.as_ref().and_then(|w| w.get(&(series.clone(), shape.clone()))) {
-            Some(held) => held.trials,
+            Some(held) => u64::try_from(held.windows.len()).expect("distinct windows fit u64"),
             None => 0,
         }
     }
@@ -340,12 +361,12 @@ impl Observed {
         if ns.rem_euclid(NS_PER_MS) != 0 || ms.rem_euclid(MS_PER_S) != 0 {
             return;
         }
-        self.ids.entry(id.clone()).or_default().insert(publisher.clone());
-        self.paths
-            .entry(Series { publisher, id })
-            .or_default()
-            .entry(ms)
-            .or_insert_with(|| value.clone());
+        self.new_series |= self.ids.entry(id.clone()).or_default().insert(publisher.clone());
+        let series = Series { publisher, id };
+        if let Some(keys) = self.waiting.get_mut(&series).and_then(|times| times.remove(&ms)) {
+            self.stale.extend(keys);
+        }
+        self.paths.entry(series).or_default().entry(ms).or_insert_with(|| value.clone());
     }
 
     /// A listing declared or amended: what it states that a term can bind.
@@ -405,6 +426,10 @@ impl Observed {
             construction: construction.to_owned(),
             instants,
             wholes: numerals.iter().filter_map(|(q, _)| whole(q)).collect(),
+            percentages: numerals.iter()
+                .filter(|(_, span)| text.get(span.end..).is_some_and(|tail| tail.trim_start().as_bytes().first() == Some(&b'%')))
+                .filter_map(|(q, _)| whole(q))
+                .collect(),
             tokens,
             words,
         };
@@ -413,10 +438,16 @@ impl Observed {
         let key = self.group_key(&stated);
         if let Some(previous) = self.listings.get(claim) {
             let old = self.group_key(previous);
+            if previous.pool != pool {
+                if let Some(members) = self.by_pool.get_mut(&previous.pool) {
+                    members.remove(claim);
+                }
+            }
             if old != key {
                 self.leave(&old, claim);
             }
         }
+        self.by_pool.entry(pool.to_owned()).or_default().insert(claim.clone());
         self.members.entry(key.clone()).or_default().insert(claim.clone());
         let moved = self.trialed.get(claim).is_some_and(|k| *k != key);
         self.listings.insert(claim.clone(), stated);
@@ -427,6 +458,9 @@ impl Observed {
 
     pub fn withdrawn(&mut self, claim: &ClaimKey) {
         if let Some(previous) = self.listings.remove(claim) {
+            if let Some(members) = self.by_pool.get_mut(&previous.pool) {
+                members.remove(claim);
+            }
             let old = self.group_key(&previous);
             self.leave(&old, claim);
         }
@@ -479,6 +513,22 @@ impl Observed {
         }
         // Every value held is at a whole second, so the window is whole where as many values
         // lie in it as it has seconds.
+        if shape.trim > 0 {
+            let mut values: Vec<_> = path.range(first..=last).map(|(_, value)| value).collect();
+            if u64::try_from(values.len()) != Ok(count) {
+                return None;
+            }
+            values.sort_unstable_by(|a, b| match a.compare(b) {
+                exact::num::Cmp::Less => std::cmp::Ordering::Less,
+                exact::num::Cmp::Equal => std::cmp::Ordering::Equal,
+                exact::num::Cmp::Greater => std::cmp::Ordering::Greater,
+            });
+            let Ok(trim) = usize::try_from(shape.trim) else { return None };
+            let kept = values.get(trim..values.len().checked_sub(trim)?)?;
+            let sum = kept.iter().fold(Q::zero(), |sum, v| sum.add(v));
+            let divisor = PosMag::from_u64(count.checked_sub(shape.trim.checked_mul(2)?)?)?;
+            return Some(sum.over(Sign::Pos, &PosQ::whole(divisor)));
+        }
         let mut sum = Q::zero();
         let mut found = 0u64;
         for (_, value) in path.range(first..=last) {
@@ -503,7 +553,8 @@ impl Observed {
             .filter(|((shape, _), n)| {
                 **n > 0
                     && stated.instants.iter().any(|(name, _, _)| *name == shape.end)
-                    && stated.wholes.iter().any(|w| *w == shape.seconds)
+                    && stated.wholes.contains(&shape.seconds)
+                    && stated.trims(shape.seconds).any(|n| n == shape.trim)
             })
             .map(|(term, _)| term.clone());
         let first = bound.next()?;
@@ -546,6 +597,7 @@ impl Observed {
             if let Some((series, (shape, places))) = self.among_its_issuers(stated) {
                 let end = stated.instants.iter().find(|(n, _, _)| *n == shape.end).map(|(_, _, ms)| *ms);
                 if let Some(mean) = end.and_then(|ms| self.mean(&series, ms, &shape)) {
+                    self.changed_pools.insert(pool.clone());
                     let entry = self.tick_zero.entry(pool).or_insert((0, 0));
                     entry.0 += 1;
                     if !rounds_to(&mean, value, places) {
@@ -575,8 +627,8 @@ impl Observed {
         let publisher = String::from_utf8_lossy(&series.publisher).into_owned();
         Some((
             format!(
-                "{publisher} {} | {} s {:?} | {places:?} | ends {end_ms}",
-                series.id, shape.seconds, shape.closure
+                "{publisher} {} | {} s {:?} | trim {} | {places:?} | ends {end_ms}",
+                series.id, shape.seconds, shape.closure, shape.trim
             ),
             group.trials(series, shape),
         ))
@@ -584,26 +636,26 @@ impl Observed {
 
     /// Take a listing's trial out of the group it was counted in: the group's windows are
     /// searched again from its other listings' trials, and a group left with none is gone.
-    fn retract(&mut self, claim: &ClaimKey) {
+    pub(super) fn retract(&mut self, claim: &ClaimKey) {
         let Some(key) = self.trialed.remove(claim) else {
             return;
         };
         if let Some(group) = self.groups.get_mut(&key) {
             group.tried.remove(claim);
-            group.stale = true;
+            self.changed_groups.insert(key.clone());
+            self.stale.insert(key);
         }
     }
 
     /// Search a stale group's windows again from the trials it still counts; a group with none
     /// left is gone.
     fn search_again(&mut self, key: &str) {
+        if !self.stale.remove(key) {
+            return;
+        }
         let Some(group) = self.groups.get_mut(key) else {
             return;
         };
-        if !group.stale {
-            return;
-        }
-        group.stale = false;
         let rest = std::mem::take(&mut group.tried);
         group.windows = None;
         group.decimals.clear();
@@ -624,14 +676,28 @@ impl Observed {
 
     /// Search every stale group again: the listings of each whose term changed, to state again.
     pub fn settle(&mut self) -> Vec<ClaimKey> {
-        let stale: Vec<String> = self
-            .groups
-            .iter()
-            .filter(|(_, g)| g.stale)
-            .map(|(k, _)| k.clone())
-            .collect();
         let mut out = Vec::new();
-        for key in stale {
+        if std::mem::take(&mut self.new_series) {
+            // A newly published identifier can split a group or make a
+            // formerly unique name ambiguous. Move the original trials,
+            // without treating later evidence as a tick-zero prediction.
+            for (old, claims) in std::mem::take(&mut self.members) {
+                for claim in claims {
+                    let Some(stated) = self.listings.get(&claim) else { continue };
+                    let key = self.group_key(stated);
+                    if key != old {
+                        out.push(claim.clone());
+                        if let Some(trial) = self.groups.get_mut(&old).and_then(|g| g.tried.remove(&claim)) {
+                            self.trialed.insert(claim.clone(), key.clone());
+                            self.groups.entry(key.clone()).or_default().tried.insert(claim.clone(), trial);
+                        }
+                    }
+                    self.members.entry(key).or_default().insert(claim);
+                }
+            }
+            self.stale.extend(self.groups.keys().cloned());
+        }
+        while let Some(key) = self.stale.first().cloned() {
             let before = self.groups.get(&key).and_then(|g| g.reads.clone());
             self.search_again(&key);
             let after = self.groups.get(&key).and_then(|g| g.reads.clone());
@@ -649,6 +715,16 @@ impl Observed {
                 out.extend(self.members.get(&key).into_iter().flatten().cloned());
             }
         }
+        for key in std::mem::take(&mut self.changed_groups) {
+            out.extend(self.members.get(&key).into_iter().flatten().cloned());
+        }
+        for pool in std::mem::take(&mut self.changed_pools) {
+            for claim in self.by_pool.get(&pool).into_iter().flatten() {
+                if self.own_fixing(claim).is_none() {
+                    out.push(claim.clone());
+                }
+            }
+        }
         out
     }
 
@@ -657,7 +733,7 @@ impl Observed {
     /// names none), ended at each instant it declares, as long as each whole number its text
     /// writes, at either closure.
     fn trial(&mut self, key: &str, claim: &ClaimKey, value: &Q, decimals: u32) {
-        if self.groups.get(key).is_some_and(|g| g.stale) {
+        if self.stale.contains(key) {
             self.search_again(key);
         }
         let Some(stated) = self.listings.get(claim) else {
@@ -675,17 +751,10 @@ impl Observed {
                     for (end, _, _) in &stated.instants {
                         for seconds in &stated.wholes {
                             for closure in [Closure::StartClosedEndOpen, Closure::StartOpenEndClosed] {
-                                windows.insert(
-                                    (
-                                        s.clone(),
-                                        Shape {
-                                            end: end.clone(),
-                                            seconds: *seconds,
-                                            closure,
-                                        },
-                                    ),
-                                    Held::default(),
-                                );
+                                for trim in stated.trims(*seconds) {
+                                    let shape = Shape { end: end.clone(), seconds: *seconds, closure, trim };
+                                    windows.insert((s.clone(), shape), Held::default());
+                                }
                             }
                         }
                     }
@@ -703,7 +772,30 @@ impl Observed {
         for (series, shape) in candidates {
             // A window ended by a parameter this listing does not declare is no term of it.
             let end = stated.instants.iter().find(|(n, _, _)| *n == shape.end).map(|(_, _, ms)| *ms);
-            let mean = end.map(|ms| self.mean(&series, ms, &shape));
+            let mean = end.map(|ms| {
+                let previous = self.groups.get(key)
+                    .and_then(|group| group.windows.as_ref())
+                    .and_then(|windows| windows.get(&(series.clone(), shape.clone())))
+                    .and_then(|held| held.windows.get(&ms))
+                    .map(|(mean, _)| mean.clone());
+                (ms, previous.or_else(|| self.mean(&series, ms, &shape)))
+            });
+            if let Some((ms, None)) = mean {
+                if let Some((first, last, _)) = window(ms, shape.seconds, shape.closure) {
+                    if let Some(path) = self.paths.get(&series) {
+                        let mut missing = last;
+                        for (&at, _) in path.range(first..=last).rev() {
+                            if at != missing {
+                                break;
+                            }
+                            let Some(previous) = missing.checked_sub(MS_PER_S) else { break };
+                            missing = previous;
+                        }
+                        self.waiting.entry(series.clone()).or_default()
+                            .entry(missing).or_default().insert(key.to_owned());
+                    }
+                }
+            }
             means.push(((series, shape), mean));
         }
         let pool = stated.pool.clone();
@@ -724,19 +816,23 @@ impl Observed {
                     None => {
                         windows.remove(&window);
                     }
-                    Some(None) => {}
-                    Some(Some(mean)) => {
+                    Some((_, None)) => {}
+                    Some((end, Some(mean))) => {
                         held_any = true;
                         let Some(held) = windows.get_mut(&window) else {
                             continue;
                         };
-                        held.trials += 1;
-                        if !held.pairs.iter().any(|(m, s)| *m == mean && s == value) {
-                            held.pairs.push((mean, value.clone()));
+                        if let Some((_, previous)) = held.windows.get(&end) {
+                            if previous != value {
+                                windows.remove(&window);
+                            }
+                            continue;
                         }
+                        self.changed_groups.insert(key.to_owned());
+                        held.windows.insert(end, (mean, value.clone()));
                         let alive = places
                             .iter()
-                            .any(|p| held.pairs.iter().all(|(m, s)| rounds_to(m, s, *p)));
+                            .any(|p| held.windows.values().all(|(m, s)| rounds_to(m, s, *p)));
                         if !alive {
                             windows.remove(&window);
                         }
@@ -769,7 +865,6 @@ impl Observed {
                 .filter(|(_, (shape, _))| read.is_some_and(|r| r.get(shape).is_some_and(|n| *n > 0)))
                 .collect();
             let one = if picked.len() == 1 { picked.pop() } else { None };
-            self.revisit.insert(key.to_owned());
             (one, false)
         } else {
             (None, false)
@@ -780,6 +875,7 @@ impl Observed {
         if group.reads == now && group.identified == identified {
             return;
         }
+        self.changed_pools.insert(pool.clone());
         let terms = self.pool_terms.entry(pool.clone()).or_default();
         if let Some((_, term)) = &group.reads {
             if let Some(n) = terms.get_mut(term) {
@@ -871,6 +967,13 @@ impl Observed {
                 (parameter(b"interval"), named(shape.closure.code())),
             ]),
         }];
+        if shape.trim > 0 {
+            let proportion = Q::from_u64(shape.trim)
+                .over(Sign::Pos, &PosQ::whole(PosMag::from_u64(shape.seconds)?));
+            for name in [b"trim_lower", b"trim_upper"] {
+                operators[0].params.insert(parameter(name), ParamValue::Scalar { value: proportion.clone() });
+            }
+        }
         if let Some(places) = places {
             operators.push(Operator {
                 op: (b"operator".to_vec(), b"round".to_vec()),
@@ -908,7 +1011,7 @@ impl Observed {
         for g in self.groups.values() {
             c.determinations += g.determinations;
             c.unheld_determinations += g.unheld;
-            let held = g.windows.iter().flatten().any(|(_, h)| h.trials > 0);
+            let held = g.windows.iter().flatten().any(|(_, h)| !h.windows.is_empty());
             let survivors = g.survivors().len();
             if survivors == 1 {
                 c.explained += 1;

@@ -187,6 +187,7 @@ impl Programs {
     }
 }
 pub type Awards = BTreeMap<Key, Q>;
+#[derive(Clone)]
 pub struct Difference {
     pub history: Bindings,
     pub left: Awards,

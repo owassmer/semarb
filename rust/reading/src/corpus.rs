@@ -370,7 +370,7 @@ impl<'view> Rulebook<'view> {
     /// A contract field can appear or disappear when a cited publication
     /// changes, even when none of the listing's own documents changed.
     pub(crate) fn contract_citations(&self) -> impl Iterator<Item = &view::TermCitation> {
-        self.field_terms.iter().flat_map(|term| &term.provenance)
+        self.field_terms.iter().flat_map(|term| term.contract_citations())
     }
 
     /// Only the publications used in resolving this listing are evidence

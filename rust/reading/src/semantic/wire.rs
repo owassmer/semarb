@@ -23,19 +23,6 @@ use crate::semantic::graph::ByteSpan;
 use crate::semantic::live::SystemOne;
 use crate::semantic::observed::ReadFixing;
 
-/// What the fold states on a claim beside the graph: its basis, counts included, and its fixing.
-type Stated = (Option<WallAuthority>, Option<(Fixing, Option<WallAuthority>)>);
-
-fn stated(claim: &LoweredClaim) -> Stated {
-    (
-        claim.basis.clone(),
-        claim
-            .observation_term
-            .as_ref()
-            .map(|t| (t.fixing.clone(), t.basis.clone())),
-    )
-}
-
 encoded_record!(ClaimKey { registry, code });
 encoded_choice!(Clock {
     0 => Scheduled(f0),
@@ -392,41 +379,21 @@ impl ChangeLog {
         kept: &mut LoweredJointRelation,
         cut: u64,
     ) -> Result<(), String> {
-        let (mut scope, changed) = one.take_changed()?;
-        kept.replace(&scope, changed);
-        let claims_before: BTreeMap<ClaimKey, Stated> =
-            kept.claims.iter().map(|c| (c.claim.clone(), stated(c))).collect();
-        let factors_before: Vec<Vec<WallAuthority>> = kept
-            .factors
-            .iter()
-            .chain(&kept.credal_factors)
-            .map(|f| f.authorities.clone())
-            .collect();
-        one.state_current(kept);
-        let clause_of: BTreeMap<&ClaimKey, &ClauseId> =
-            kept.claims.iter().map(|c| (&c.claim, &c.clause)).collect();
-        for claim in &kept.claims {
-            if claims_before.get(&claim.claim) != Some(&stated(claim)) {
-                scope.insert(claim.clause.clone());
-            }
-        }
-        for (factor, before) in kept.factors.iter().chain(&kept.credal_factors).zip(&factors_before) {
-            if factor.authorities != *before {
-                match &factor.declared_by {
-                    Some(clause) => {
-                        scope.insert(clause.clone());
-                    }
-                    None => {
-                        for claim in &factor.claims {
-                            if let Some(clause) = clause_of.get(claim) {
-                                scope.insert((*clause).clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let scope = Self::update(one, kept)?;
         self.record(cut, scope)
+    }
+
+    /// Apply a change once whether the reader serves a bounded history or
+    /// indexes each clause by its latest revision for the entire tape.
+    pub fn update(
+        one: &mut SystemOne,
+        kept: &mut LoweredJointRelation,
+    ) -> Result<BTreeSet<ClauseId>, String> {
+        let (scope, changed) = one.take_changed()?;
+        if !scope.is_empty() {
+            kept.replace(&scope, changed);
+        }
+        Ok(scope)
     }
 
     /// Every clause changed after `cut`, where the log reaches back that far; none where `cut`

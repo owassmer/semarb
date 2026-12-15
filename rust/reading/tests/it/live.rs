@@ -546,6 +546,61 @@ fn markets(fixture: &Value) -> &Vec<Value> {
         .expect("the event's markets")
 }
 
+#[test]
+fn a_stored_issuer_pdf_recovers_on_verified_redelivery_and_matches_inline_lowering() -> Result<(), String> {
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+    use reading::semantic::wire::relation_bytes;
+
+    let fixture: Value = serde_json::from_str(LADDER).expect("recorded ladder");
+    let series = serde_json::to_vec(&fixture["series"]).expect("series");
+    let event = serde_json::to_vec(&fixture["events_settled"]).expect("settled");
+    let (mut view, mut one) = folded_on(&[("rest/series", &series)]);
+    let (url, body) = GOVERNING[0];
+    let address = view::source::sha256_digest(body);
+    let available = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let ready = available.clone();
+    let calls = reads.clone();
+    one = one.with_bodies(Arc::new(move |digest| {
+        assert_eq!(digest.as_slice(), address.bytes());
+        calls.fetch_add(1, Ordering::Relaxed);
+        let mut bytes = body.to_vec();
+        if !ready.load(Ordering::Relaxed) {
+            bytes[0] ^= 1;
+        }
+        Ok(bytes)
+    }));
+    let mut header = codec::declared_frame("issuer", "http/governing", "", 1, &governing_record(url, body))
+        .expect("governing frame");
+    let [view::Event::SourceServed { body, body_stored, .. }] = header.as_mut_slice() else {
+        return Err("expected one governing publication".into());
+    };
+    *body = None;
+    *body_stored = true;
+    let publish = |view: &mut view::Folded, one: &mut SystemOne| {
+        let seq = view.cut_u64();
+        view.apply(seq, Stamp { monotonic_ns: seq, wall_ns: 1_797_134_400_000_000_000 }, &header[0]);
+        one.apply_transition(view, &header)
+    };
+    publish(&mut view, &mut one)?;
+    let (url, body) = GOVERNING[1];
+    frame(&mut view, &mut one, "issuer", "http/governing", &governing_record(url, body));
+    frame(&mut view, &mut one, "kalshi", "rest/events_settled", &event);
+    let corrupt = one.census();
+    assert_eq!(corrupt.unreadable_governing.len(), 1);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    available.store(true, Ordering::Relaxed);
+    publish(&mut view, &mut one)?;
+    let recovered = one.census();
+    assert!(recovered.unreadable_governing.is_empty());
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    assert!(recovered.governing_pages > corrupt.governing_pages);
+    let (_, inline) = ladder(&fixture);
+    assert_eq!(recovered.governing_pages, inline.census().governing_pages);
+    assert!(relation_bytes(&one.lowered()?) == relation_bytes(&inline.lowered()?));
+    Ok(())
+}
+
 /// One settled hour of Kalshi series KXBTCD, every field the venue served (its series, and the
 /// event with its 188 markets nested): each market "above" one strike, all on "the simple
 /// average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 1 AM EST
@@ -1444,7 +1499,7 @@ fn an_hours_markets_read_the_fixing_their_recorded_value_reproduces_from_the_rel
                 pairs,
                 disagreements,
                 ..
-            } => assert_eq!((*pairs, *disagreements), (188, 0)),
+            } => assert_eq!((*pairs, *disagreements), (1, 0), "the 188 strikes settled on one fixing"),
             WallAuthority::VenueEnforced { .. } | WallAuthority::Compiled { .. } => {
                 panic!("a term induced from recorded values is credal")
             }
@@ -1741,20 +1796,18 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
     let reply: Value = serde_json::from_str(REPLY).expect("the reply");
     let markets = reply["markets"].as_array().expect("markets");
     let (mut view, mut one) = folded_on(&[]);
-    let mut kept = one.lowered().expect("lowered");
-    one.take_changed().expect("the declarations' changes");
+    let mut kept = reading::semantic::publication::Publication::start(&mut one).expect("snapshot");
     let mut frames = 0;
     let mut restated = 0;
-    let mut step = |view: &mut view::Folded, one: &mut SystemOne, kept: &mut LoweredJointRelation, body: Vec<u8>| {
+    let mut step = |view: &mut view::Folded, one: &mut SystemOne, kept: &mut reading::semantic::publication::Publication, body: Vec<u8>| {
         frame(view, one, "kalshi", "rest/markets", &body);
-        let (scope, changed) = one.take_changed().expect("the frame's changes");
-        restated += changed.claims.len();
-        kept.replace(&scope, changed);
-        one.state_current(kept);
+        let scope = kept.update(one).expect("the frame's changes");
+        restated += kept.snapshot().claims.iter().filter(|c| scope.contains(&c.clause)).count();
         let whole = one.lowered().expect("lowered");
-        same_relation(kept, &whole).expect("the kept relation is the whole lowering");
-        let (again, nothing) = one.take_changed().expect("no change");
-        assert!(again.is_empty() && nothing.claims.is_empty());
+        same_relation(kept.snapshot(), &whole).expect("the kept relation is the whole lowering");
+        let held = kept.snapshot().clone();
+        assert!(kept.update(one).expect("no change").is_empty());
+        assert!(std::sync::Arc::ptr_eq(&held, kept.snapshot()));
         frames += 1;
     };
     for chunk in markets.chunks(7) {
@@ -1765,6 +1818,7 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
     let stale = one.lowered().expect("lowered");
     step(&mut view, &mut one, &mut kept, COMBINATIONS.as_bytes().to_vec());
     assert!(same_relation(&stale, &one.lowered().expect("lowered")).is_err());
+    let kept = kept.snapshot();
     eprintln!(
         "{frames} frames, {restated} claims restated in all, {} claims and {} + {} factors at the end",
         kept.claims.len(),
@@ -1887,4 +1941,64 @@ fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart
             }
         }
     }
+}
+
+#[test]
+fn preliminary_and_disputed_awards_supply_no_training_trials() -> Result<(), String> {
+    let (mut view, mut one) = folded_on(&[]);
+    let mut events = codec::declared_frame("kalshi", "rest/markets", "", 1, REPLY.as_bytes())
+        .expect("recorded frame");
+    let mut awards = Vec::new();
+    for event in &mut events {
+        if matches!(event, view::Event::Determination { .. }) {
+            awards.push(event.clone());
+            if let view::Event::Determination { preliminary, .. } = event {
+                *preliminary = true;
+            }
+        }
+    }
+    let mut apply = |one: &mut SystemOne, batch: &[view::Event]| {
+        let seq = view.cut_u64();
+        let stamp = Stamp { monotonic_ns: seq, wall_ns: 1_797_134_400_000_000_000 };
+        for event in batch {
+            view.apply(seq, stamp, event);
+        }
+        one.apply_transition(&view, batch)
+    };
+    apply(&mut one, &events)?;
+    assert_eq!(one.census().trials, 0);
+    assert_eq!(one.census().untried.get("Preliminary"), Some(&120));
+    apply(&mut one, &awards)?;
+    assert_eq!(one.census().trials, 120);
+    let first = awards.first_mut().ok_or("expected an award")?;
+    if let view::Event::Determination { value, .. } = first {
+        *value = if *value == Q::zero() { Q::one() } else { Q::zero() };
+    }
+    for _ in 0..2 {
+        apply(&mut one, std::slice::from_ref(first))?;
+        assert_eq!(one.census().trials, 119);
+        assert_eq!(one.census().untried.get("Disputed"), Some(&1));
+        assert!(one.lowered()?.credal_factors.iter().flat_map(|f| &f.authorities)
+            .any(|a| matches!(a, WallAuthority::Inferred { pairs: 295, .. })));
+    }
+    Ok(())
+}
+
+#[test]
+fn late_publication_completes_the_recorded_window_once() -> Result<(), String> {
+    let fixture: Value = serde_json::from_str(LADDER).expect("recorded event");
+    let (view, mut one) = ladder(&fixture);
+    let ticks: Vec<(String, u64, String)> = serde_json::from_str(RELAYED).expect("recorded relay");
+    let (missing, rest): (Vec<_>, Vec<_>) = ticks.iter()
+        .filter(|(series, _, _)| series == "BRTI")
+        .partition(|(_, ms, _)| *ms == 1_797_227_970_000);
+    assert_eq!(missing.len(), 1);
+    for batch in [rest, missing.clone(), missing] {
+        let events: Vec<_> = batch.into_iter().map(|(s, t, v)| relayed(s, *t, v)).collect();
+        one.apply_transition(&view, &events)?;
+        let expected = if events.len() == 1 { 188 } else { 0 };
+        assert_eq!(one.lowered()?.claims.iter().filter(|c| c.observation_term.is_some()).count(), expected);
+    }
+    assert_eq!(one.census().observed.determinations, 188);
+    Ok(())
 }

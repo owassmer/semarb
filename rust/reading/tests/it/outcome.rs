@@ -220,11 +220,18 @@ fn option_report_and_multiplier_belong_to_the_same_declared_series() -> Result<(
             .resolved_listing_by_code("ibkr", row["key"].as_str().unwrap())
             .unwrap();
         let law = c.compile(&view, &listing)?;
+        let evidence = law.fixing.as_ref().ok_or("no published fixing")?;
+        assert_eq!(law.cut, view.cut_u64());
+        assert!(evidence.unit_registry.is_some());
+        assert!(evidence.observation.provenance.iter()
+            .chain(evidence.observation.operators.iter().flat_map(|op| &op.provenance))
+            .all(|citation| law.witnesses.iter().any(|w| w.version == citation.version)));
         let m = law.measurement().ok_or("no measurement")?;
         let x = &m.normal.piece.start_knot;
         let view::terms::PaysOn::Observation(fixing) = &m.pays_on else {
             return Err("an IBKR measured term names its published observation".into());
         };
+        assert!(evidence.observation.fix(&listing)? == *fixing);
         let amount = |z: &Q| law.measured(Side::Buy, &q("2"), &m.pays_on, z);
         let mut foreign = fixing.clone();
         foreign.series.id.push('!');
