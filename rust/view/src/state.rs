@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod funding;
+mod readiness;
+pub use readiness::CustodyBinding;
 mod orders;
 pub use orders::Executions;
 pub mod keeper;
@@ -1632,6 +1634,7 @@ pub struct View {
     clock_truths: BTreeMap<Key, ClockTruth>,
     accounts: BTreeMap<AccountKey, AccountLedger>,
     funding_index: funding::FundingIndex,
+    bindings: readiness::Bindings,
     deliveries: std::sync::OnceLock<physical::Deliveries>,
     pub(crate) depth_events: crate::liquidity::DepthEvents,
     account_positions: BTreeMap<(String, String), AccountPositions>,
@@ -1954,6 +1957,7 @@ impl View {
         if self.custody_only {
             self.take_pinned_life(held);
         }
+        self.bindings.repin(&key);
         self.pinned.insert(key, held.clone());
     }
 
@@ -2435,6 +2439,7 @@ impl View {
         if self.custody_only && !self.keeps_in_custody(event) {
             return;
         }
+        self.bindings.observe(event);
         self.funding_index.observe(event);
         self.depth_events.observe(cut, event);
         self.retire_ended(cut);
@@ -7008,6 +7013,7 @@ impl View {
     /// [`crate::market::Market::retire_all`]; [`crate::Folded`] applies both.
     pub(crate) fn retire_session(&mut self, cut: u64) {
         self.depth_events.funding(cut);
+        self.bindings = Default::default();
         self.funding_index.clear();
         self.rfqs.clear();
         // The previous ledger step can precede a run of market-only receipts.
@@ -7023,6 +7029,7 @@ impl View {
     /// carried are the market's ([`crate::market::Market::retire_stream_books`]).
     pub(crate) fn retire_stream_keeper(&mut self, origin: &str, stream_id: u64, cut: u64) {
         self.depth_events.funding(cut);
+        self.bindings = Default::default();
         self.funding_index.clear();
         self.keeper_reports.retire(origin, stream_id, cut);
     }
@@ -10819,5 +10826,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index, depth_events, deliveries });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index, depth_events, deliveries, bindings });
 crate::encoding::record!(OpenSet { members, completed, closed });

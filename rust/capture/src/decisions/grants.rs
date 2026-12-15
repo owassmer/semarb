@@ -13,7 +13,7 @@ use tape::shm::{Next, RingReader};
 use tape::store::{TapeReader, TapeWriter};
 use view::{encoding::Encoded, Exercise, MarketRead};
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Authorization {
     menu: [u8; 32],
@@ -44,11 +44,13 @@ struct Decision {
 
 /// The current decision only. A consumed id stays present as a tombstone until
 /// supersession. The persistent custody ledger enforces uniqueness across decisions.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Grants {
     // No writer or socket may keep a superseded publication alive.
     active: Arc<()>,
-    pub(crate) targets: Arc<[(String, view::Key)]>,
+    pub(crate) seq: Option<u64>,
+    pub(crate) prepared: Vec<Option<Arc<crate::orders::prepare::Slot>>>,
+    pub(crate) slots: BTreeMap<String, usize>,
     entries: BTreeMap<String, Option<Authorization>>,
 }
 
@@ -73,7 +75,7 @@ impl Grants {
             return Err("inconsistent_decision_membership".into());
         }
         let mut grants = BTreeMap::new();
-        let mut targets = BTreeSet::new();
+
         for grant in decision.authorizations {
             if grant.cut != cut.0 || grant.client_order_id.is_empty()
                 || !orders.remove(&grant.client_order_id) || !columns.contains(&grant.alternative)
@@ -86,11 +88,19 @@ impl Grants {
                 if origin.is_empty() || key.0.is_empty() || key.1.is_empty() {
                     return Err("invalid_grant_listing".into());
                 }
-                targets.insert((origin.clone(), key.clone()));
+
             }
             grants.insert(grant.client_order_id.clone(), Some(grant));
         }
-        Ok(Self { active: Arc::new(()), entries: grants, targets: targets.into_iter().collect() })
+        Ok(Self { entries: grants, ..Self::default() })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn consumed(&self) -> bool {
+        self.entries.values().any(Option::is_none)
     }
 
     pub(crate) fn names(&self, id: &str) -> bool {
@@ -101,33 +111,82 @@ impl Grants {
         Arc::downgrade(&self.active)
     }
 
-    /// Check the exact request bytes, including the guards and column zero.
-    /// The only mutable field is a deadline, which can only tighten expiry.
-    pub(crate) fn consume(&mut self, exercise: &Exercise, now: u64) -> Result<(), &'static str> {
+    pub(crate) fn template(&self, exercise: &Exercise) -> Result<u64, &'static str> {
+        let id = &exercise.request.client_order_id;
+        let grant = self.entries.get(id).ok_or("unrecorded_decision_order")?
+            .as_ref().ok_or("consumed_decision_order")?;
+        grant.check(exercise)?;
+        Ok(grant.expires_monotonic_ns)
+    }
+
+    pub(crate) fn slot(&self, seq: u64, slot: usize) -> Result<&Arc<crate::orders::prepare::Slot>, &'static str> {
+        if self.seq != Some(seq) {
+            return Err("decision_superseded");
+        }
+        self.prepared.get(slot).and_then(Option::as_ref).ok_or("grant_not_prepared")
+    }
+
+    pub(crate) fn consume_live(
+        &mut self,
+        exercise: &Exercise,
+        prepared: Option<&Arc<crate::orders::prepare::Slot>>,
+        now: u64,
+    ) -> Result<(), &'static str> {
         let request = &exercise.request;
-        let cited = request.decision.as_ref().ok_or("missing_decision_reference")?;
-        let slot = self.entries.get_mut(&request.client_order_id).ok_or("unrecorded_decision_order")?;
-        let grant = slot.as_ref().ok_or("consumed_decision_order")?;
-        if grant.cut != cited.cut || grant.menu != cited.menu || grant.chain != cited.chain
-            || grant.alternative != cited.alternative
-        {
-            return Err("decision_reference_mismatch");
+        let id = &request.client_order_id;
+        let entry = self.entries.get_mut(id).ok_or("unrecorded_decision_order")?;
+        let grant = entry.as_ref().ok_or("consumed_decision_order")?;
+        if prepared.is_none() {
+            grant.check(exercise)?;
         }
         if request.deadline_monotonic_ns > grant.expires_monotonic_ns || now >= request.deadline_monotonic_ns {
             return Err("decision_order_expired_or_extended");
         }
+        let index = *self.slots.get(id).ok_or("grant_not_prepared")?;
+        let slot = self.prepared[index].as_ref().ok_or("grant_not_prepared")?;
+        if prepared.is_some_and(|bound| !Arc::ptr_eq(bound, slot)) {
+            return Err("decision_superseded");
+        }
+        slot.check()?;
+        *entry = None;
+        Ok(())
+    }
+
+    /// Check the exact request bytes, including the guards and column zero.
+    /// The only mutable field is a deadline, which can only tighten expiry.
+    pub(crate) fn consume(&mut self, exercise: &Exercise, now: u64) -> Result<(), &'static str> {
+        let request = &exercise.request;
+        let slot = self.entries.get_mut(&request.client_order_id).ok_or("unrecorded_decision_order")?;
+        let grant = slot.as_ref().ok_or("consumed_decision_order")?;
+        grant.check(exercise)?;
+        if request.deadline_monotonic_ns > grant.expires_monotonic_ns || now >= request.deadline_monotonic_ns {
+            return Err("decision_order_expired_or_extended");
+        }
+        *slot = None;
+        Ok(())
+    }
+}
+
+impl Authorization {
+    fn check(&self, exercise: &Exercise) -> Result<(), &'static str> {
+        let request = &exercise.request;
+        let cited = request.decision.as_ref().ok_or("missing_decision_reference")?;
+        if self.cut != cited.cut || self.menu != cited.menu || self.chain != cited.chain
+            || self.alternative != cited.alternative
+        {
+            return Err("decision_reference_mismatch");
+        }
         let market = (!exercise.reads.is_empty()).then(|| MarketRead::commitment(&exercise.reads));
-        if grant.market_sha256 != market {
+        if self.market_sha256 != market {
             return Err("decision_market_changed");
         }
         let mut canonical = request.clone();
         canonical.deadline_monotonic_ns = 0;
         let mut bytes = Vec::new();
         canonical.encode(&mut bytes);
-        if sha256_bytes(&bytes) != grant.request_sha256 || grant.pin != request.pin_target() {
+        if sha256_bytes(&bytes) != self.request_sha256 || self.pin != request.pin_target() {
             return Err("decision_order_changed");
         }
-        *slot = None;
         Ok(())
     }
 }
@@ -239,7 +298,7 @@ impl Publication {
     }
 
     pub(crate) fn record(&mut self, writer: &TapeWriter, record: Record, evidence: &[Seq]) -> Result<Seq, String> {
-        let grants = Grants::read(&record)?;
+        let mut grants = Grants::read(&record)?;
         if let Some(Some(first)) = grants.entries.values().next() {
             if self.chain(writer, first.cut)? != first.chain {
                 return Err("decision_chain_mismatch".into());
@@ -248,13 +307,11 @@ impl Publication {
         let mut current = self.grants.lock().map_err(|_| "decision_publication_lost")?;
         let env = writer.append_durable_with_deps(record, evidence)
             .map_err(|e| format!("decision_wal_failed:{:?}", e.kind()))?;
-        let Grants { active, entries, targets } = std::mem::replace(&mut *current, grants);
-        // Invalidate in-flight writes before a new grant can be consumed.
-        // Free the old decision outside the serialization point.
-        drop(active);
+        grants.seq = Some(env.seq.0);
+        let previous = std::mem::replace(&mut *current, grants);
+        drop(previous.active);
         drop(current);
-        drop(entries);
-        drop(targets);
+        drop(previous.prepared);
         Ok(env.seq)
     }
 }
