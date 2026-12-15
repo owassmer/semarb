@@ -4,7 +4,7 @@ use super::Refusal;
 
 /// Bounds on E[X] and Var(log X), after conditioning on the already-known fixing samples.
 /// Endpoints need not be attained simultaneously. A zero variance admits a point mass.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Lognormal {
     mean: (f64, f64),
     variance: (f64, f64),

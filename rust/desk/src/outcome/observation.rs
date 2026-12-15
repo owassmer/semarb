@@ -57,6 +57,7 @@ use view::encoding::Encoded;
 use view::{scoped_key, terms::Fixing, Event, Key};
 
 mod drivers;
+mod graph;
 mod overlay;
 mod pricing;
 mod regions;
@@ -469,6 +470,7 @@ struct Point {
 /// inline O(1) cumulative count and squared-log-return prefix sums.
 #[derive(Clone, Default)]
 pub struct Path {
+    graph: graph::Graph,
     /// Milliseconds of the UTC clock (a whole second) to the recorded point and prefix sums.
     values: BTreeMap<i64, Point>,
     /// Intermediate publications can forecast the next sample but cannot enter the
@@ -508,6 +510,11 @@ impl Path {
     }
 
     fn note(&mut self, at_ms: i64, value: &Q) {
+        if self.value(at_ms).or_else(|| self.intermediate.get(&at_ms)) == Some(value) {
+            return;
+        }
+        let latest = self.last_ms().max(self.intermediate.last_key_value().map(|(&t, _)| t));
+        self.graph.changed(latest.is_some_and(|t| at_ms <= t));
         if at_ms.rem_euclid(1000) != 0 {
             if let Some(first) = self.intermediate.get(&at_ms) {
                 if first != value {
@@ -1065,23 +1072,18 @@ impl Stratum {
         let Some(first) = path.first_ms() else {
             return;
         };
-        let levels = levels();
-        let mut upper_diff = vec![0u64; levels.len()];
-        let mut lower_diff = vec![0u64; levels.len()];
-        // classified(wire_fact): milliseconds in a second
+        // Trials are anchored to the publication grid, independent of the
+        // decision clock, snapshot frequency and the age of the process.
         let sec_ms = 1000i64;
         let window_ms = template.seconds * sec_ms;
         let end_offset = template.end_ms - template.last_second_ms();
-        let mut t = match self.next_ms {
-            Some(t) => t,
-            // Bound cold-start lookback to at most 512 recent disjoint windows so multi-hour
-            // recordings stay sub-millisecond per stratum while capturing current regime dynamics.
-            // classified(measured_machine): 512 disjoint calibration windows per stratum on cold start
-            None => match self.lead_ms.max(sec_ms).checked_mul(512) {
-                Some(span) => (first + window_ms).max(at_ms - span),
-                None => first + window_ms,
-            },
-        };
+        let mut t = self.next_ms.unwrap_or(first + window_ms);
+        if t + self.lead_ms > at_ms {
+            return;
+        }
+        let levels = levels();
+        let mut upper_diff = vec![0u64; levels.len()];
+        let mut lower_diff = vec![0u64; levels.len()];
         loop {
             let last_sec = t + self.lead_ms;
             if last_sec > at_ms {
@@ -1495,21 +1497,21 @@ impl Head {
             .ok_or("no recorded series under the fixing's publisher and id")?;
         let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
             .map_err(|_| "an instant out of range")?;
-        let law = Law::at(&program, path, at_ms)?;
-        let statistic = statistic::Statistic::at(path, &law, at_ms, program.trim, program.running)?;
-        let phase = law.reference_ms.rem_euclid(1000);
-        let lead_ms = program.last_second_ms() - (law.reference_ms - phase);
-        let stratum = if lead_ms <= 0 || !statistic.arithmetic() {
-            Stratum::new(0, 0, 0)
-        } else {
-            let k = octave(lead_ms);
+        let node = path.graph.node(path, &program, at_ms)?;
+        let mut law = node.law.clone();
+        if law.n_observed < law.n_window {
+            law.history_seconds = path.first_ms().filter(|&t| t < at_ms)
+                .map_or(0.0, |t| fi(at_ms - t) / 1000.0);
+        }
+        let statistic = node.statistic.clone();
+        let mut stratum = node.stratum.clone();
+        if let Some((k, phase)) = node.trial {
             let next = count(strata.len());
-            let stratum = strata
-                .entry((series.clone(), program.seconds, program.closure, k, phase))
+            let entry = strata.entry((series.clone(), program.seconds, program.closure, k, phase))
                 .or_insert_with(|| Stratum::new(next, k, phase));
-            stratum.advance(path, &program, at_ms);
-            stratum.clone()
-        };
+            stratum.first = entry.first;
+            entry.clone_from(&stratum);
+        }
         // A new comparison stratum begins at the predictive disagreement prior.
         let agreement = match agreements.get(&(series, program.seconds, program.closure)) {
             Some(a) => a.clone(),
@@ -1519,6 +1521,7 @@ impl Head {
             },
         };
         Ok(Calibrated {
+            node,
             law,
             stratum,
             agreement,
@@ -2015,6 +2018,7 @@ fn agrees(mean: &Q, stated: &Q, places: u32) -> bool {
 /// A law with its calibration and measurement, ready to state bounds.
 #[derive(Clone)]
 pub struct Calibrated {
+    node: std::sync::Arc<graph::Node>,
     // A trigger replaces the entire smile, including knots contributed by sibling claims.
     trigger: Option<super::upstream::Lognormal>,
     /// Keyed by the raw model boundary after contractual rounding. Joint
@@ -2108,9 +2112,7 @@ impl Calibrated {
             let market = self
                 .trigger
                 .or_else(|| self.market.get(&boundary.to_bits()).copied());
-            let model = self.statistic.forecast(&self.law, market, boundary)?;
-            self.stratum
-                .calibrated(model.0, model.1, self.law.exposure_seconds, self.risk)
+            return self.node.probability(self, boundary, market);
         };
         Ok((down(lo), up(hi)))
     }

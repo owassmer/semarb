@@ -2454,3 +2454,45 @@ fn non_linear_options_and_cross_numeraire_pairs_excluded_and_precision_weights_l
         view::GuardSource::Book { listing, .. } if listing == &usd_id
     ));
 }
+
+#[test]
+fn decision_snapshots_share_only_causally_equal_law_nodes() {
+    use std::sync::Arc;
+    let tape = rows();
+    let at = tape[1100].ms;
+    let horizon = fixing(at + 2000);
+    let strike = &tape[1100].value;
+    let mut writer = fed(&tape[..=1100], None, None);
+    let mut frozen = writer.snapshot();
+    let initial = frozen.law(&horizon, &instant(at + 1)).unwrap();
+    assert!(initial.stratum.trials > 512);
+    let bounds = initial.below(strike, true).unwrap();
+    let again = writer.snapshot().law(&horizon, &instant(at + 999)).unwrap();
+    assert!(Arc::ptr_eq(&initial.node, &again.node));
+    assert!(bounds == again.below(strike, true).unwrap());
+    assert!(initial.law.history_seconds < again.law.history_seconds);
+    let expired = frozen.law(&horizon, &instant(at + 1000)).unwrap();
+    assert!(!Arc::ptr_eq(&initial.node, &expired.node));
+    writer.observe(&spot(at + 800, &tape[1099].value)).unwrap();
+    let revised = writer.law(&horizon, &instant(at + 999)).unwrap();
+    assert_eq!(revised.law.reference_ms, at + 800);
+    assert_eq!(frozen.law(&horizon, &instant(at + 999)).unwrap().law.reference_ms, at);
+    let next = &tape[1101];
+    writer.observe(&spot(next.ms, &next.value)).unwrap();
+    let open = fixing(next.ms + 2000);
+    for t in [next.ms, at - 1000, at + 800, next.ms + 1] {
+        let incremental = writer.snapshot().law(&open, &instant(t)).unwrap();
+        let mut cold = writer.snapshot();
+        cold.paths.get_mut(&brti()).unwrap().graph = graph::Graph::default();
+        let rebuilt = cold.law(&open, &instant(t)).unwrap();
+        assert_eq!(incremental.stratum.trials, rebuilt.stratum.trials);
+        assert_eq!(incremental.stratum.upper_hits, rebuilt.stratum.upper_hits);
+        assert_eq!(incremental.stratum.lower_hits, rebuilt.stratum.lower_hits);
+        for strict in [false, true] {
+            assert!(incremental.below(strike, strict).unwrap() == rebuilt.below(strike, strict).unwrap());
+        }
+    }
+    writer.observe(&spot(at, &Q::one())).unwrap();
+    assert!(writer.law(&open, &instant(next.ms)).is_err());
+    assert!(frozen.law(&horizon, &instant(at)).is_ok());
+}
