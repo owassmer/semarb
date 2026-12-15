@@ -632,7 +632,8 @@ fn live_books(
             sell_routes: OnceLock::new(),
         })
     };
-    Ok(binding.accounts.iter().map(for_account).collect())
+    let accounts = binding.accounts.as_ref().map_err(Clone::clone)?;
+    Ok(accounts.iter().map(for_account).collect())
 }
 
 /// One order bound to a live book: the leg, its least fill, and the displayed levels it takes.
