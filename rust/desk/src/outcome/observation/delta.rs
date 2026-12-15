@@ -43,25 +43,13 @@ impl ForecastDelta {
     }
 
     /// Full reset after a skipped publication. Flags denote present inputs.
-    pub #[derive(Default)]
-struct LocalRows {
-    laws: Vec<usize>,
-    conditional: Vec<usize>,
-}
-
-fn incidence(&self) -> &BTreeMap<Claim, ForecastOutput> {
+    pub fn incidence(&self) -> &BTreeMap<Claim, ForecastOutput> {
         &self.incidence
     }
 }
 
 impl Forecast {
-    pub #[derive(Default)]
-struct LocalRows {
-    laws: Vec<usize>,
-    conditional: Vec<usize>,
-}
-
-fn incidence(&self) -> &BTreeMap<Claim, ForecastOutput> {
+    pub fn incidence(&self) -> &BTreeMap<Claim, ForecastOutput> {
         self.delta.incidence()
     }
 }
@@ -161,8 +149,8 @@ fn incidence(
     branches: &[ConditionalLaw],
     guards: &Dependencies,
     regions: &Fixings,
-) -> Result<BTreeMap<Claim,LocalRows>, Refusal> {
-    let mut rows = BTreeMap::<Claim,LocalRows>::new();
+) -> Result<BTreeMap<Claim, LocalRows>, Refusal> {
+    let mut rows = BTreeMap::<Claim, LocalRows>::new();
     for (i, law) in laws.iter().enumerate() {
         let CredalLaw::World { at, .. } = law else {
             return Err("observation: non-settlement law in forecast");
@@ -248,7 +236,7 @@ impl Publisher {
                 }
             }
             let existed = update.is_some();
-            if old.is_none() && existed && matches!(id,SegmentId::Triggers(_)) {
+            if old.is_none() && existed && matches!(id, SegmentId::Triggers(_)) {
                 if let Some((_, prior)) = self.locations.range(..id.clone()).next_back() {
                     loc.trigger = prior.trigger + prior.block.branches.len();
                 }
@@ -376,7 +364,7 @@ impl Publisher {
                 let loc = &self.locations[id];
                 let local = &loc.rows[&claim];
                 if !local.laws.is_empty() {
-                    row.laws.insert(id.clone(),local.laws.clone());
+                    row.laws.insert(id.clone(), local.laws.clone());
                 }
                 row.conditional
                     .extend(local.conditional.iter().map(|i| i + loc.trigger));
