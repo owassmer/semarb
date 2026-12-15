@@ -39,9 +39,14 @@ struct Evidence {
 
 impl Slot {
     pub(crate) fn check(&self) -> Result<(), &'static str> {
+        check_group(&self.group)
+    }
+}
+
+fn check_group(group: &[Evidence]) -> Result<(), &'static str> {
         let now = clock::now();
         let at = utc_from_wall_ns(now.wall_ns);
-        for evidence in self.group.iter() {
+        for evidence in group {
             if !evidence.binding.current() {
                 return Err("custody_evidence_changed");
             }
@@ -52,7 +57,6 @@ impl Slot {
             }
         }
         Ok(())
-    }
 }
 
 fn listings(view: &View, request: &OrderRequest) -> Result<Vec<Agreement>, &'static str> {
@@ -175,7 +179,7 @@ impl Context {
         }
         let expires = {
             let current = grants.lock().map_err(|_| "decision_publication_lost")?;
-            if current.seq != Some(seq) || current.len() != templates.len() || templates.is_empty() {
+            if current.seq != Some(seq) || current.slots != ids || templates.is_empty() {
                 return Err("grant_membership_mismatch".into());
             }
             templates.iter().map(|t| current.template(t)).collect::<Result<Vec<_>, _>>()?
@@ -232,15 +236,17 @@ impl Context {
                     }
                 }
             }
-            let complete = members.len() == required;
+            let failure = if members.len() == required {
+                check_group(&evidence).err()
+            } else {
+                Some("alternative_incomplete")
+            };
             let group: Arc<[Evidence]> = evidence.into();
             for (i, wire, account) in members {
                 let template = templates[i].clone();
                 let id = template.request.client_order_id.clone();
                 let slot = Arc::new(Slot { template, wire, account, group: group.clone() });
-                if !complete {
-                    result.failed.insert(id, "alternative_incomplete".into());
-                } else if let Err(reason) = slot.check() {
+                if let Some(reason) = failure {
                     result.failed.insert(id, reason.into());
                 } else {
                     result.ready.push(id);
@@ -249,11 +255,11 @@ impl Context {
             }
         }
         let mut current = grants.lock().map_err(|_| "decision_publication_lost")?;
-        if current.seq != Some(seq) || current.consumed() {
+        if current.seq != Some(seq) || current.consumed() || !current.prepared.is_empty() {
             return Err("decision_superseded_or_consumed".into());
         }
         current.prepared = prepared;
-        current.slots = ids;
+
         Ok(result)
     }
 }

@@ -674,7 +674,7 @@ fn extract_reply_order_id(body: &[u8], path: &[String]) -> Option<String> {
 
 /// Optional Plane 2 / Plane 3 handles used by [`serve_order_boundary_with_planes`] when
 /// admitting orders strictly on Plane 1 Custody (`Ledger::as_custody`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct PlaneBoundaryConfig {
     pub(crate) grants: crate::decisions::grants::Shared,
     /// Mode-`0600` Plane 3 `catalog` Unix socket path (`<tape_dir>/catalog`) for on-demand and
@@ -773,7 +773,6 @@ impl OrderInbox {
             .chain(self.deferred.iter().map(|v| &v.2))
             .chain(self.connecting.iter().map(|v| &v.3))
             .chain(self.broker.waiting.iter().map(|v| &v.2))
-            .chain(self.catalog.iter().flat_map(pins::Lane::pending))
             .map(|p| p.payload.len())
             .sum::<usize>()
     }
@@ -804,9 +803,6 @@ impl OrderInbox {
         let now = Instant::now();
         // classified(measured_machine): fallback poll cadence when waking on timer deadlines
         let mut idle = Duration::from_millis(20).min(self.broker.idle(now));
-        if let Some(catalog) = &mut self.catalog {
-            idle = catalog.expire(clock::now().monotonic_ns, idle);
-        }
         for t in self.connecting.iter().map(|v| v.0) {
             idle = match t.checked_duration_since(now) {
                 Some(rem) => idle.min(rem),
@@ -879,7 +875,6 @@ impl OrderInbox {
                         + self.deferred.len()
                         + self.connecting.len()
                         + self.broker.submit_count()
-                        + self.catalog.iter().flat_map(pins::Lane::pending).count()
                         >= self.limit
                     {
                         peer.reject("submission_overload");
@@ -1014,7 +1009,7 @@ pub fn serve_order_boundary(
 
 /// Plane 1 Custody order boundary: reads custody state strictly through `ledger.as_custody(...)`
 /// overlaid with `pending_intents`, pins unpinned listings on demand and
-/// reactively over Plane 3's `catalog` Unix socket (`planes.catalog_socket`), and checks taking-
+/// before exercise over Plane 3's `catalog` Unix socket, and checks taking-
 /// order displayed liquidity directly against Plane 2's shared-memory book cells
 /// (`planes.cells_path`). Resting `post_only` orders need no book read and `GuardBreach` cancels
 /// fire directly from the boundary-local cache with zero fold read.
@@ -1203,7 +1198,7 @@ pub fn serve_order_boundary_with_planes(
             }
         }
         if let Some(catalog) = &mut inbox.catalog {
-            if let Err(reason) = catalog.collect(&mut inbox.complete) {
+            if let Err(reason) = catalog.collect() {
                 stop.trigger(reason);
                 break;
             }
