@@ -81,7 +81,7 @@ fn send(fold: &mut Fold, env: Envelope) {
 }
 
 fn open(fold: &Fold) -> Vec<String> {
-    fold.market()
+    fold.view()
         .open_rfqs()
         .values()
         .filter(|record| record.origin == ORIGIN)
@@ -123,4 +123,24 @@ fn a_completion_without_its_first_request_closes_nothing() {
     send(&mut fold, created(1, "rfq_a"));
     send(&mut fold, page(2, &[], "", true));
     assert_eq!(open(&fold), ["rfq_a"]);
+}
+
+#[test]
+fn a_recorded_combo_and_its_withdrawal_are_visible_to_custody_without_books() {
+    let recorded: Value = serde_json::from_slice(include_bytes!(
+        "../../../../rows/evidence/fixtures/polymarket-us/rfq_created.json"
+    )).expect("recorded RFQ");
+    let mut custody = Fold::declared_custody().expect("custody declarations");
+    custody.load_default_venue_terms().expect("terms");
+    let mut full = fold();
+    for desk in [&mut full, &mut custody] {
+        send(desk, frame(1, 4, ORIGIN, "ws/private", Direction::In, 1, recorded["payload"].clone()));
+        let solicitation = &desk.view().open_rfqs()
+            [&(ORIGIN.to_owned(), "c3328b96-0ccc-4a54-b47b-1ca7dc427891".to_owned())];
+        assert_eq!(solicitation.details.legs.len(), 13);
+        assert!(solicitation.details.target_cost == Some(exact::num::Q::from_u64(10)));
+        send(desk, request(2, 1, None));
+        send(desk, page(3, &[], "", true));
+        assert!(open(desk).is_empty());
+    }
 }

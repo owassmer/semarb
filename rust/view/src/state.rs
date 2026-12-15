@@ -1534,6 +1534,7 @@ pub struct View {
     /// `RestingReward` incentive periods with zero per-lookup allocation.
     structural_venue_terms: BTreeMap<String, BTreeSet<(String, String)>>,
     venue_term_records: BTreeMap<(String, String), Vec<Mag>>,
+    rfqs: BTreeMap<(String, String), RfqRecord>,
     liquidity_reservations: BTreeMap<ReserveKey, crate::liquidity::RecordedLiquidityReservation>,
     liquidity_reservation_conflicts: BTreeSet<ReserveKey>,
     liquidity_dispatches: BTreeMap<ReserveKey, Vec<(u64, DispatchOutcome)>>,
@@ -2394,11 +2395,22 @@ impl View {
                         .insert(key);
                 }
             }
+            Event::RfqSignal { origin, listing, rfq_id, action, side, qty, price, details } => self.rfq(
+                origin,
+                listing,
+                rfq_id,
+                *action,
+                *side,
+                qty.as_ref(),
+                price.as_ref(),
+                details.as_deref(),
+                cut,
+                stamp,
+            ),
             // The market's events reach only the market: Folded applies each op to its side.
             Event::BookSnapshot { .. }
             | Event::BookUpdates { .. }
             | Event::TradePrint { .. }
-            | Event::RfqSignal { .. }
             | Event::StreamTick { .. } => {
                 unreachable!("a market event applied to the ledger view")
             }
@@ -6338,6 +6350,82 @@ impl View {
             || self.released_zero_fill_reserves.contains_key(&rkey)
     }
 
+    pub fn open_rfqs(&self) -> &BTreeMap<(String, String), RfqRecord> {
+        &self.rfqs
+    }
+
+    /// One RFQ signal: a created or quoted RFQ is open with its details merged over what it
+    /// stated before; a deleted or executed one is closed.
+    #[allow(clippy::too_many_arguments)]
+    fn rfq(
+        &mut self,
+        origin: &str,
+        listing: &Agreement,
+        rfq_id: &str,
+        action: RfqAction,
+        side: Option<exact::schema::Side>,
+        qty: Option<&Q>,
+        price: Option<&Q>,
+        details: Option<&RfqDetails>,
+        cut: u64,
+        stamp: Stamp,
+    ) {
+        if self.is_retired(listing) {
+            return;
+        }
+        let key = (origin.to_owned(), rfq_id.to_owned());
+        match action {
+            RfqAction::Deleted | RfqAction::QuoteExecuted => {
+                self.rfqs.remove(&key);
+            }
+            RfqAction::Created | RfqAction::QuoteCreated | RfqAction::QuoteAccepted => {
+                let mut merged = match details {
+                    Some(details) => details.clone(),
+                    None => RfqDetails::default(),
+                };
+                let previous = self.rfqs.get(&key).filter(|old| old.listing == *listing);
+                if let Some(prev) = previous {
+                    if merged.target_cost_excludes_fees.is_none() {
+                        merged.target_cost_excludes_fees = prev.details.target_cost_excludes_fees;
+                    }
+                    if merged.legs.is_empty() && !prev.details.legs.is_empty() {
+                        merged.legs = prev.details.legs.clone();
+                    }
+                    if merged.collection_id.is_none() {
+                        merged.collection_id = prev.details.collection_id.clone();
+                    }
+                    if merged.allowed_leg_misses.is_none() {
+                        merged.allowed_leg_misses = prev.details.allowed_leg_misses;
+                    }
+                    if merged.batch_id.is_none() {
+                        merged.batch_id = prev.details.batch_id.clone();
+                    }
+                    if merged.batch_child_index.is_none() {
+                        merged.batch_child_index = prev.details.batch_child_index;
+                    }
+                    if merged.target_cost.is_none() {
+                        merged.target_cost = prev.details.target_cost.clone();
+                    }
+                }
+                self.rfqs.insert(
+                    key,
+                    RfqRecord {
+                        origin: origin.to_owned(),
+                        listing: listing.clone(),
+                        rfq_id: rfq_id.to_owned(),
+                        action,
+                        side,
+                        qty: qty.cloned().or_else(|| previous.and_then(|old| old.qty.clone())),
+                        price: price.cloned(),
+                        details: merged,
+                        cut,
+                        stamp,
+                    },
+                );
+            }
+        }
+    }
+
     pub fn open_reserves(&self) -> &BTreeMap<ReserveKey, Reserve> {
         &self.open_reserves
     }
@@ -6700,6 +6788,7 @@ impl View {
     /// A run began or stopped: what the ledger held of the session goes. The market's half is
     /// [`crate::market::Market::retire_all`]; [`crate::Folded`] applies both.
     pub(crate) fn retire_session(&mut self) {
+        self.rfqs.clear();
         self.session_start = self.cut;
         self.decision_receipt = None;
         self.account_terms
@@ -10174,4 +10263,4 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, custody_only });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, custody_only });

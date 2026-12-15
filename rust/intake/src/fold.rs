@@ -1035,7 +1035,7 @@ fn close_absent(
                 })
                 .collect();
             Ok(folded
-                .market
+                .view
                 .open_rfqs()
                 .values()
                 .filter(|open| {

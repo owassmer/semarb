@@ -737,7 +737,7 @@ impl Event {
 
 /// Ordered byte key for indexing `exact::name::Scoped` identifiers in `BTreeMap`s.
 impl Event {
-    /// Whether this event states the market: a book, a top of book, a print, an RFQ or a
+    /// Whether this event states the market: a book, a top of book, a print or a
     /// published series' tick. The market's cells hold these ([`crate::market::Market`]); the
     /// ledger view holds the rest.
     pub fn is_market(&self) -> bool {
@@ -746,7 +746,6 @@ impl Event {
             Event::BookSnapshot { .. }
                 | Event::BookUpdates { .. }
                 | Event::TradePrint { .. }
-                | Event::RfqSignal { .. }
                 | Event::StreamTick { .. }
         )
     }
@@ -800,7 +799,8 @@ impl Event {
             | Event::AccountTerms { .. }
             | Event::AccountLifecycle { .. }
             | Event::AccountEvidence { .. }
-            | Event::PositionEvidence { .. } => CustodyScope::Always,
+            | Event::PositionEvidence { .. }
+            | Event::RfqSignal { .. } => CustodyScope::Always,
             Event::ListingDeclared { listing, .. }
             | Event::Determination { listing, .. }
             | Event::SettlementFinalized { listing } => CustodyScope::IfPinned(listing),
@@ -809,7 +809,6 @@ impl Event {
             Event::BookSnapshot { .. }
             | Event::BookUpdates { .. }
             | Event::TradePrint { .. }
-            | Event::RfqSignal { .. }
             | Event::StreamTick { .. }
             | Event::OfficialRelease { .. }
             | Event::ForecastIssued { .. } => CustodyScope::Never,

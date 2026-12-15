@@ -977,7 +977,7 @@ fn live_ibkr_paper_generic_manifest_capture_and_replay_equivalence() {
         va.market.book_count(),
         va.market.top_count(),
         va.positions().len(),
-        va.market.open_rfqs().len(),
+        va.view.open_rfqs().len(),
         va.venue_terms().len(),
         va.clock_uncertainty_ns(),
     );

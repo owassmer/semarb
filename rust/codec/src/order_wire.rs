@@ -1354,7 +1354,7 @@ pub fn decode_order_wire_bytes(
                     return Err("missing_rest_remainder");
                 }
                 let Some(rfq) = folded
-                    .market
+                    .view
                     .open_rfqs()
                     .get(&("kalshi".to_owned(), rfq_id.into_owned()))
                 else {

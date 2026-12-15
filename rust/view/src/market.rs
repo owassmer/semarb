@@ -2,7 +2,7 @@
 //!
 //! A cell holds a listing's full book as one socket states it (with any other socket's book of
 //! the same listing as an alternate), its top of book, and the cut of the last op that changed
-//! it. RFQs, published series' ticks and the count of trade prints sit beside the cells. Nothing
+//! it. Published series' ticks and the count of trade prints sit beside the cells. Nothing
 //! here is ledger state: the ledger [`View`](crate::View) holds none of it.
 //!
 //! A ladder holds every figure a venue states, exactly. Where each price and size of a side is
@@ -22,8 +22,8 @@ use exact::name::Agreement;
 use exact::num::{Cmp, Mag, PosMag, Q, Sign};
 use exact::schema::{BookExtent, BookLevel, Side};
 
-use crate::event::{scoped_key, Event, LevelOp, LevelUpdate, RfqAction, RfqDetails, Stamp};
-use crate::state::{RfqRecord, StreamTickKey, StreamTickState};
+use crate::event::{scoped_key, Event, LevelOp, LevelUpdate, Stamp};
+use crate::state::{StreamTickKey, StreamTickState};
 use crate::transition::{Op, Transition};
 use crate::View;
 
@@ -765,7 +765,6 @@ pub struct Market {
     sockets: BTreeSet<(String, u64, usize)>,
     /// Which cells each socket carries the top of book of.
     top_sockets: BTreeSet<(String, u64, usize)>,
-    rfqs: BTreeMap<(String, String), RfqRecord>,
     ticks: BTreeMap<StreamTickKey, StreamTickState>,
     trade_prints: u64,
     /// Listings that ended, and those whose cells retired ([`Market::retire_ended`]).
@@ -779,7 +778,7 @@ pub struct Market {
 /// settlement's finality or a finalized lifecycle says so ([`Event::ends`]): nothing is traded on
 /// it after, whoever holds a position in it, so its book means nothing. At the first receipt
 /// after the one that ended it its cell retires ([`Market::retire_listing`]), and its later book
-/// frames and RFQs change nothing. The market learns this from the events it is given, as every
+/// frames change nothing. The market learns this from the events it is given, as every
 /// op's market half, so a lane, an inline fold and a replica retire the same cells at the same
 /// receipt without reading the ledger.
 #[derive(Clone, Default)]
@@ -825,7 +824,7 @@ impl Market {
         if let Some(listing) = event.ends() {
             self.ending.ended.insert((cut, scoped_key(listing.id())));
         }
-        if let Event::BookSnapshot { listing, .. } | Event::BookUpdates { listing, .. } | Event::RfqSignal { listing, .. } = event {
+        if let Event::BookSnapshot { listing, .. } | Event::BookUpdates { listing, .. } = event {
             if self.is_retired(listing) {
                 return;
             }
@@ -839,18 +838,6 @@ impl Market {
                 self.updates(origin, *stream_id, listing, updates, *sequence, at(origin), sequenced, sending_wall_ns, cut, stamp)
             }
             Event::TradePrint { .. } => self.print(),
-            Event::RfqSignal { origin, listing, rfq_id, action, side, qty, price, details } => self.rfq(
-                origin,
-                listing,
-                rfq_id,
-                *action,
-                *side,
-                qty.as_ref(),
-                price.as_ref(),
-                details.as_deref(),
-                cut,
-                stamp,
-            ),
             Event::StreamTick { party, quantity, stream_label, value, unit, valid_at } => self.tick(
                 (scoped_key(party.id()), scoped_key(quantity.id()), stream_label.clone()),
                 StreamTickState {
@@ -866,6 +853,7 @@ impl Market {
             ),
             Event::Maintenance { origin, active: true } => self.retire_origin(origin),
             Event::Maintenance { active: false, .. }
+            | Event::RfqSignal { .. }
             | Event::ListingDeclared { .. }
             | Event::AgreementTerms { .. }
             | Event::AccountTerms { .. }
@@ -942,7 +930,7 @@ impl Market {
         }
     }
 
-    /// Whether `listing`'s cell retired: its book frames and RFQs change nothing.
+    /// Whether `listing`'s cell retired: its book frames change nothing.
     pub fn is_retired(&self, listing: &Agreement) -> bool {
         self.ending.retired.contains(&scoped_key(listing.id()))
     }
@@ -1033,10 +1021,6 @@ impl Market {
     /// How many cells hold a top of book.
     pub fn top_count(&self) -> usize {
         self.cells.iter().filter(|c| c.top.is_some()).count()
-    }
-
-    pub fn open_rfqs(&self) -> &BTreeMap<(String, String), RfqRecord> {
-        &self.rfqs
     }
 
     pub fn stream_ticks(&self) -> &BTreeMap<StreamTickKey, StreamTickState> {
@@ -1263,71 +1247,6 @@ impl Market {
         }
     }
 
-    /// One RFQ signal: a created or quoted RFQ is open with its details merged over what it
-    /// stated before; a deleted or executed one is closed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn rfq(
-        &mut self,
-        origin: &str,
-        listing: &Agreement,
-        rfq_id: &str,
-        action: RfqAction,
-        side: Option<Side>,
-        qty: Option<&Q>,
-        price: Option<&Q>,
-        details: Option<&RfqDetails>,
-        cut: u64,
-        stamp: Stamp,
-    ) {
-        let key = (origin.to_owned(), rfq_id.to_owned());
-        match action {
-            RfqAction::Deleted | RfqAction::QuoteExecuted => {
-                self.rfqs.remove(&key);
-            }
-            RfqAction::Created | RfqAction::QuoteCreated | RfqAction::QuoteAccepted => {
-                let mut merged = match details {
-                    Some(details) => details.clone(),
-                    None => RfqDetails::default(),
-                };
-                if let Some(prev) = self.rfqs.get(&key) {
-                    if merged.legs.is_empty() && !prev.details.legs.is_empty() {
-                        merged.legs = prev.details.legs.clone();
-                    }
-                    if merged.collection_id.is_none() {
-                        merged.collection_id = prev.details.collection_id.clone();
-                    }
-                    if merged.allowed_leg_misses.is_none() {
-                        merged.allowed_leg_misses = prev.details.allowed_leg_misses;
-                    }
-                    if merged.batch_id.is_none() {
-                        merged.batch_id = prev.details.batch_id.clone();
-                    }
-                    if merged.batch_child_index.is_none() {
-                        merged.batch_child_index = prev.details.batch_child_index;
-                    }
-                    if merged.target_cost.is_none() {
-                        merged.target_cost = prev.details.target_cost.clone();
-                    }
-                }
-                self.rfqs.insert(
-                    key,
-                    RfqRecord {
-                        origin: origin.to_owned(),
-                        listing: listing.clone(),
-                        rfq_id: rfq_id.to_owned(),
-                        action,
-                        side,
-                        qty: qty.cloned(),
-                        price: price.cloned(),
-                        details: merged,
-                        cut,
-                        stamp,
-                    },
-                );
-            }
-        }
-    }
-
     /// One tick of a published series: the latest by its stated instant stands.
     pub fn tick(&mut self, key: StreamTickKey, state: StreamTickState) {
         match self.ticks.get_mut(&key) {
@@ -1410,7 +1329,7 @@ impl Market {
         }
     }
 
-    /// A run began or stopped: every book, top of book and open RFQ goes. Slots stay, so a
+    /// A run began or stopped: every book and top of book goes. Slots stay, so a
     /// listing keeps its slot across runs.
     pub fn retire_all(&mut self) -> usize {
         let removed = self.cells.iter().filter(|c| c.book.is_some()).count();
@@ -1421,7 +1340,6 @@ impl Market {
         }
         self.sockets.clear();
         self.top_sockets.clear();
-        self.rfqs.clear();
         removed
     }
 }
@@ -2036,11 +1954,10 @@ crate::encoding::record!(Folded { view, market });
 /// appended (a cell's slot is its place), so they are rebuilt and never written.
 impl crate::encoding::Encoded for Market {
     fn encode(&self, out: &mut Vec<u8>) {
-        let Market { slots: _, by_origin: _, cells, sockets, top_sockets, rfqs, ticks, trade_prints, ending, apart: _ } = self;
+        let Market { slots: _, by_origin: _, cells, sockets, top_sockets, ticks, trade_prints, ending, apart: _ } = self;
         cells.encode(out);
         sockets.encode(out);
         top_sockets.encode(out);
-        rfqs.encode(out);
         ticks.encode(out);
         trade_prints.encode(out);
         ending.encode(out);
@@ -2063,7 +1980,6 @@ impl crate::encoding::Encoded for Market {
             cells,
             sockets: crate::encoding::Encoded::decode(input)?,
             top_sockets: crate::encoding::Encoded::decode(input)?,
-            rfqs: crate::encoding::Encoded::decode(input)?,
             ticks: crate::encoding::Encoded::decode(input)?,
             trade_prints: crate::encoding::Encoded::decode(input)?,
             ending: crate::encoding::Encoded::decode(input)?,
@@ -2074,7 +1990,7 @@ impl crate::encoding::Encoded for Market {
         use crate::encoding::field;
         // Every field is written or rebuilt: one added stops the build here.
         let _ = |market: Market| {
-            let Market { slots: _, by_origin: _, cells: _, sockets: _, top_sockets: _, rfqs: _, ticks: _, trade_prints: _, ending: _, apart: _ } = market;
+            let Market { slots: _, by_origin: _, cells: _, sockets: _, top_sockets: _, ticks: _, trade_prints: _, ending: _, apart: _ } = market;
         };
         form.record(
             std::any::type_name::<Self>(),
@@ -2082,7 +1998,6 @@ impl crate::encoding::Encoded for Market {
                 ("cells", field(|m: Market| m.cells)),
                 ("sockets", field(|m: Market| m.sockets)),
                 ("top_sockets", field(|m: Market| m.top_sockets)),
-                ("rfqs", field(|m: Market| m.rfqs)),
                 ("ticks", field(|m: Market| m.ticks)),
                 ("trade_prints", field(|m: Market| m.trade_prints)),
                 ("ending", field(|m: Market| m.ending)),

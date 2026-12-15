@@ -278,7 +278,7 @@ fn run() -> Result<(), String> {
                 desk.folded().market.stream_ticks().len(),
                 desk.view().accounts().len(),
                 desk.view().positions().len(),
-                desk.folded().market.open_rfqs().len(),
+                desk.folded().view.open_rfqs().len(),
                 desk.view().source_lineages().len(),
                 gaps.total_acquisition_gaps(),
                 gaps.parent_agreements_missing,
