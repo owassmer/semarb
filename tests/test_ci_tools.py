@@ -1544,7 +1544,7 @@ def test_a_release_gate_keeps_the_shipping_target_and_publishes_what_it_tested(t
     monkeypatch.setenv("SEMARB_XTASK_GATE_LAND", "1")
     monkeypatch.setenv("SEMARB_XTASK_TEST_CACHE", "/fast/ci-test-results")
     sha = "b" * 40
-    verdict = runner.run_ci_job({"sha": sha, "mode": "release-gate"})
+    verdict = runner.run_ci_job({"sha": sha, "mode": "release-gate", "priority": 0, "land_candidate": True})
     assert verdict["status"] == "PASS"
     env = steps[0]["env"]
     assert "SEMARB_XTASK_GATE_LAND" not in env
@@ -1558,6 +1558,19 @@ def test_a_release_gate_keeps_the_shipping_target_and_publishes_what_it_tested(t
     assert (tmp_path / "verdicts" / "release-gate" / f"{sha}.json").is_file()
     # A release gate never makes the land targets.
     assert not (fast / "ci-land").exists()
+
+
+def test_a_historical_release_cannot_evict_shipping_units(tmp_path, monkeypatch):
+    runner, fast, steps, published = _gate_world(tmp_path, monkeypatch)
+    sha = "f" * 40
+    verdict = runner.run_ci_job({"sha": sha, "mode": "release-gate", "priority": 2})
+    assert verdict["status"] == "PASS" and published == [sha]
+    env = steps[0]["env"]
+    assert env["SEMARB_XTASK_CLIPPY_DIR"] == str(fast / "ci-clippy-branch")
+    assert env["CARGO_TARGET_DIR"] == str(fast / "ci-artifacts")
+    unit = Path("release/deps/libdep.rlib")
+    (fast / "ci-artifacts" / unit).write_bytes(b"old")
+    assert (fast / "ci-release" / unit).read_bytes() == b"dep\n"
 
 
 def test_a_seeded_target_is_copied_once_and_never_half(tmp_path: Path, monkeypatch) -> None:
