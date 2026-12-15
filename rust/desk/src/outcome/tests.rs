@@ -1346,7 +1346,8 @@ fn the_actual_wallet_and_futures_pool_cannot_fund_the_same_trade_twice() {
     let view = fold.view();
     let usd = (b"asset".to_vec(), b"USD".to_vec());
     let mut compiler = reading::outcome::Compiler::default();
-    let state = world::BankrollState::from_view(fold.folded(), &mut compiler, usd.clone())
+    let at = view.current_utc().expect("clock");
+    let state = world::BankrollState::from_view(fold.folded(), &mut compiler, usd.clone(), &at)
         .expect("reconciled trading state");
     assert_eq!(view.accounts().len(), state.pools.len() + state.excluded.len());
     for key in view.accounts().keys() {
@@ -1354,14 +1355,13 @@ fn the_actual_wallet_and_futures_pool_cannot_fund_the_same_trade_twice() {
         assert_ne!(admitted, state.excluded.contains_key(key));
     }
     let unquoted = (b"asset".to_vec(), b"unquoted test unit".to_vec());
-    let without_bid = world::BankrollState::from_view(fold.folded(), &mut compiler, unquoted)
+    let without_bid = world::BankrollState::from_view(fold.folded(), &mut compiler, unquoted, &at)
         .expect("native cash without a conversion");
     assert!(without_bid.pools.is_empty());
     for pool in &state.pools {
         assert_eq!(without_bid.excluded[&pool.key()], "no executable bid in the numeraire");
     }
     let listing = view.resolved_listing_by_code("coinbase", "SHP-20DEC30-CDE").expect("future");
-    let at = view.current_utc().expect("clock");
     let accounts = state.pools.iter().filter(|p| p.origin == "coinbase").map(|p| p.account.as_str());
     let fcm = match intake::clearing::clearing_account(view, "coinbase", &listing, &at, accounts) {
         Ok(account) => account,

@@ -1383,7 +1383,7 @@ impl Fold {
         agreement: &Agreement,
     ) -> Result<(Result<Venue, String>, PosQ, PosQ, Q, bool), String> {
         let listing = view.listing(agreement).ok_or("no declaration")?;
-        Self::venue_for(view, origin, &listing, None)
+        Self::venue_for(view, origin, &listing, None, &view.current_utc().ok_or("no as-of clock")?)
     }
 
     /// A funded action pays the charges of the account that clears it.
@@ -1395,16 +1395,16 @@ impl Fold {
         origin: &str,
         listing: &view::Listing,
         account: Option<&str>,
+        now: &exact::instant::UtcInstant,
     ) -> Result<(Result<Venue, String>, PosQ, PosQ, Q, bool), String> {
-        let now = view.current_utc().ok_or("no as-of clock")?;
         let code = std::str::from_utf8(listing.agreement.id().code()).map_err(|_| "listing encoding")?;
         let terms = match account {
             Some(account) => {
                 let tags = [("order_entry".to_owned(), "api".to_owned())];
-                view.resolve_venue_terms(origin, account, code, Some(listing), &tags, &now)
+                view.resolve_venue_terms(origin, account, code, Some(listing), &tags, now)
                     .map_err(str::to_owned)
             }
-            None => Self::terms(view, origin, code, listing, &now),
+            None => Self::terms(view, origin, code, listing, now),
         };
         if let Some(d) = intake::forecast::delivery(view, listing)? {
             if d.origin != origin {

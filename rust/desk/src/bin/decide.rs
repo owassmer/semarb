@@ -651,7 +651,7 @@ fn prepare_at(
     };
     let now = view::terms::utc_from_wall_ns(issued.wall_ns);
     let at_ns = now.ticks_ns().to_q();
-    let bankroll = BankrollState::from_view(view, compiler, numeraire())?;
+    let bankroll = BankrollState::from_view(view, compiler, numeraire(), &now)?;
     let ledgers = ledger_report(&view.view, &bankroll)?;
     if bankroll.pools.is_empty() {
         if !ledgers.is_empty() {
@@ -666,8 +666,8 @@ fn prepare_at(
     // Opportunity costs come from marginal constraints on today's actions.
     let rates = BTreeMap::new();
     let t0 = Instant::now();
-    let anchors = rewards.anchors(view);
-    let mut scoped = Scoped::from_view(view, compiler, lowered, chain, &bankroll, &anchors)?;
+    let anchors = rewards.anchors(view, &now);
+    let mut scoped = Scoped::from_view(view, compiler, lowered, chain, &bankroll, &anchors, issued)?;
     let t1 = Instant::now();
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
     // source of the desk's risk (`source_risk(1)`).
@@ -678,7 +678,7 @@ fn prepare_at(
         regions: fixings,
         dependencies,
         by_engine,
-    } = obs.laws(lowered, &scoped, &now, kinds, view)?;
+    } = obs.laws(lowered, &scoped, issued, kinds, view)?;
     for (reason, n) in obs_refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
@@ -713,7 +713,7 @@ fn prepare_at(
         credal = credal.with(z_laws);
     }
     // Retained reward and adverse fills refer to the same exposure horizon.
-    let (reward_laws, refused) = rewards.laws(view, &scoped, fills)?;
+    let (reward_laws, refused) = rewards.laws(view, &scoped, fills, &at_ns)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
@@ -3201,6 +3201,39 @@ mod tests {
         let mut kinds = BTreeMap::new();
         let ledger = Ledger::default();
         let cut = follower.view().cut_u64();
+        if gap_mode.is_none() && !tamper_digest && !deferred_s1 {
+            // The live market lane samples independently of the last custody receipt.
+            let custody = follower.view().last_stamp().expect("custody receipt");
+            let mut live = evidence.as_ref();
+            let read: market::Read = serde_json::from_value(json!({
+                "run": 1, "begin": 0, "end": 1,
+                "wall_ns": custody.wall_ns + 1_000_000,
+                "monotonic_ns": custody.monotonic_ns + 1_000_000,
+                "observations": hex(&live.obs.digest()),
+                "last_receipt": cut.checked_sub(1), "gaps": []
+            })).expect("market read");
+            let issued = read.at(custody)?;
+            assert!(read.at(view::Stamp {
+                monotonic_ns: issued.monotonic_ns + 1,
+                ..custody
+            }).is_err());
+            live.market = Some(read);
+            let valued = decide_at(
+                follower.folded(),
+                &mut Compiler::default(),
+                live,
+                &mut BTreeMap::new(),
+                chain,
+                &ledger,
+                0,
+                None,
+                false,
+            )?.expect("funded decision at market read");
+            let now = view::terms::utc_from_wall_ns(issued.wall_ns);
+            assert_eq!(valued.record["at_ns"], ratio(&now.ticks_ns().to_q()));
+            assert_eq!(valued.record["cut"], cut);
+            assert_eq!(follower.view().last_stamp(), Some(custody));
+        }
         let made = decide_at(
             follower.folded(),
             &mut compiler,
@@ -3213,7 +3246,7 @@ mod tests {
             false,
         )?
         .ok_or_else(|| {
-            let bankroll = BankrollState::from_view(follower.folded(), &mut compiler, numeraire());
+            let bankroll = BankrollState::from_view(follower.folded(), &mut compiler, numeraire(), &follower.view().current_utc().expect("clock"));
             let diag: Vec<String> = follower
                 .view()
                 .accounts()

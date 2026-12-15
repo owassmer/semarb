@@ -1414,11 +1414,16 @@ impl Head {
         &mut self,
         lowered: &LoweredJointRelation,
         scoped: &Scoped,
-        at: &UtcInstant,
+        issued: view::Stamp,
         kinds: &mut BTreeMap<String, u64>,
         view: &view::Folded,
     ) -> Result<Forecast, String> {
-        if view.cut_u64() != scoped.cut || view.current_utc().as_ref() != Some(at) {
+        // The market read can advance while the custody prefix stays fixed.
+        let at = &view::terms::utc_from_wall_ns(issued.wall_ns);
+        if view.cut_u64() != scoped.cut
+            || view.last_stamp().is_none_or(|stamp| stamp.monotonic_ns > issued.monotonic_ns)
+            || scoped.menus.iter().any(|menu| menu.cut != scoped.cut || menu.at != issued || menu.now != *at)
+        {
             return Err("observation: market and menu disagree on decision cut or clock".into());
         }
         let mut readings: BTreeMap<Key, Vec<&LoweredClaim>> = BTreeMap::new();

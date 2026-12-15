@@ -600,6 +600,7 @@ impl BankrollState {
         view: &Folded,
         compiler: &mut Compiler,
         numeraire: Key,
+        now: &exact::instant::UtcInstant,
     ) -> Result<Self, String> {
         // Discover live executable bid marks into `numeraire` for non-numeraire assets.
         let mut spot_marks: BTreeMap<(String, Key), Q> = BTreeMap::new();
@@ -671,7 +672,7 @@ impl BankrollState {
                     // An asset delivered is a balance of its pool, not a claim.
                     continue;
                 }
-                let venue = match Fold::venue_for(view, &ledger.origin, &declared, Some(&ledger.account)) {
+                let venue = match Fold::venue_for(view, &ledger.origin, &declared, Some(&ledger.account), now) {
                     Ok((Ok(venue), ..)) => venue,
                     Ok((Err(reason), ..)) | Err(reason) => {
                         refuse(format!("position: venue terms: {reason}"));

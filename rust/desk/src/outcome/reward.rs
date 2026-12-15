@@ -1135,7 +1135,7 @@ impl Rewards {
                 }
             }
         }
-        let Some(now) = view.current_utc().map(|at| at.ticks_ns().to_q()) else {
+        let Some(now) = view.current_utc() else {
             return;
         };
         for ((origin, market), listing) in changed {
@@ -1153,8 +1153,10 @@ impl Rewards {
         view: &View,
         origin: &str,
         listing: &exact::name::Agreement,
+        at: &UtcInstant,
     ) -> Option<VenueGrid> {
-        match crate::markout::Fold::venue(view, origin, listing) {
+        let declared = view.listing(listing)?;
+        match crate::markout::Fold::venue_for(view, origin, &declared, None, at) {
             Ok((venue_res, _, tick, _, _)) => {
                 let step = match venue_res {
                     Ok(crate::markout::cash::Venue::Claim(terms)) => reserve_step_for_terms(&terms),
@@ -1183,7 +1185,7 @@ impl Rewards {
             return;
         };
         let at = book.updated_at;
-        self.rescore(view, origin, &key, listing, at.monotonic_ns, &Q::from_u64(at.wall_ns));
+        self.rescore(view, origin, &key, listing, at.monotonic_ns, &view::terms::utc_from_wall_ns(at.wall_ns));
     }
 
     fn rescore(
@@ -1193,8 +1195,9 @@ impl Rewards {
         market: &Key,
         listing: &exact::name::Agreement,
         now_ns: u64,
-        now: &Q,
+        at: &UtcInstant,
     ) {
+        let now = &at.ticks_ns().to_q();
         let Some(book) = view.market.book(origin, listing) else {
             self.refused.insert(
                 market.clone(),
@@ -1204,7 +1207,7 @@ impl Rewards {
         };
         let bids: Vec<BookLevel> = book.bids.iter().collect();
         let asks: Vec<BookLevel> = book.asks.iter().collect();
-        let Some((tick, _)) = Self::venue_grid(view, origin, listing) else {
+        let Some((tick, _)) = Self::venue_grid(view, origin, listing, at) else {
             self.refused.insert(
                 market.clone(),
                 "reward: a program's market resolves no price tick".into(),
@@ -1412,11 +1415,9 @@ impl Rewards {
     /// by `(origin, market, buy)`. `Scoped::from_view` includes these beside `[touch, touch + 1 tick]`
     /// sized to the pool's concave efficiency knee `S / m` rather than saturating a thin pool with
     /// 100% of cash.
-    pub fn anchors(&self, view: &Folded) -> BTreeMap<(String, Key, bool), Vec<AnchorQuote>> {
+    pub fn anchors(&self, view: &Folded, at: &UtcInstant) -> BTreeMap<(String, Key, bool), Vec<AnchorQuote>> {
+        let now = &at.ticks_ns().to_q();
         let mut out: BTreeMap<(String, Key, bool), Vec<AnchorQuote>> = BTreeMap::new();
-        let Some(now) = view.current_utc().map(|at| at.ticks_ns().to_q()) else {
-            return out;
-        };
         if self.of_market.is_empty() {
             return out;
         }
@@ -1432,7 +1433,7 @@ impl Rewards {
                 continue;
             };
             let Some((tick, step_info)) =
-                Self::venue_grid(view, &cell.origin, &cell.listing)
+                Self::venue_grid(view, &cell.origin, &cell.listing, at)
             else {
                 continue;
             };
@@ -1442,12 +1443,12 @@ impl Rewards {
                 let Some(program) = self.programs.get(id) else {
                     continue;
                 };
-                let Some((_, _, effective_end_ns)) = program.window_at(&now) else {
+                let Some((_, _, effective_end_ns)) = program.window_at(now) else {
                     continue;
                 };
-                let left = effective_end_ns.sub(&now).over(Sign::Pos, &per_second);
+                let left = effective_end_ns.sub(now).over(Sign::Pos, &per_second);
                 let period_pool = program
-                    .side_snapshot_at(&now)
+                    .side_snapshot_at(now)
                     .mul(&left)
                     .over(Sign::Pos, &program.snapshot_seconds);
                 for (buy, levels, opp_levels) in [(true, &bids, &asks), (false, &asks, &bids)] {
@@ -1521,13 +1522,11 @@ impl Rewards {
         view: &Folded,
         scoped: &Scoped,
         fills: &super::fills::Fills,
+        now: &Q,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
         let mut laws = Vec::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
-        let Some(now) = view.current_utc().map(|at| at.ticks_ns().to_q()) else {
-            return Ok((CredalSet { laws }, refusals));
-        };
         let per_second = PosQ::whole(PosMag::from_u64(NS_PER_SECOND).ok_or("ns")?);
         let mut confidence: BTreeMap<Kind, (Q, Q)> = BTreeMap::new();
         let mut cohorts: BTreeMap<_, Trials> = BTreeMap::new();
@@ -1596,7 +1595,7 @@ impl Rewards {
                     let Some(program) = self.programs.get(id) else {
                         continue;
                     };
-                    let Some((_, period_end_ns, effective_end_ns)) = program.window_at(&now) else {
+                    let Some((_, period_end_ns, effective_end_ns)) = program.window_at(now) else {
                         continue;
                     };
                     any_active_program = true;
@@ -1625,10 +1624,10 @@ impl Rewards {
                         continue;
                     };
                     let rate = program
-                        .side_snapshot_at(&now)
+                        .side_snapshot_at(now)
                         .mul(&mine.over(Sign::Pos, &all))
                         .over(Sign::Pos, &program.snapshot_seconds);
-                    let left = effective_end_ns.sub(&now).over(Sign::Pos, &per_second);
+                    let left = effective_end_ns.sub(now).over(Sign::Pos, &per_second);
                     active.push((program.clone(), rate, left, period_end_ns));
                 }
                 if active.is_empty() {
@@ -1708,7 +1707,7 @@ impl Rewards {
                         let credited = match program.payout_business_days {
                             Some(days) => Some(
                                 super::joint::after_business_days(period_end_ns, days)?
-                                    .sub(&now)
+                                    .sub(now)
                                     .max(&Q::zero())
                                     .over(Sign::Pos, &per_second),
                             ),

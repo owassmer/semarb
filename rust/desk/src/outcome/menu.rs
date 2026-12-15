@@ -211,7 +211,7 @@ pub struct Menu {
     pub now: exact::instant::UtcInstant,
 }
 
-fn listing_active(view: &View, origin: &str, listing: &Agreement) -> bool {
+fn listing_active(view: &View, origin: &str, listing: &Agreement, now: &exact::instant::UtcInstant) -> bool {
     if view.payout_fix(listing).is_some() {
         return false;
     }
@@ -224,11 +224,7 @@ fn listing_active(view: &View, origin: &str, listing: &Agreement) -> bool {
     ) {
         return true;
     }
-    match (&rec.effective_at, view.current_utc()) {
-        (Some(eff), Some(now)) => eff.ticks_ns().compare(now.ticks_ns()) == Cmp::Greater,
-        (Some(_), None) => true,
-        (None, _) => false,
-    }
+    rec.effective_at.as_ref().is_some_and(|eff| eff.ticks_ns().compare(now.ticks_ns()) == Cmp::Greater)
 }
 
 fn compute_menu_id(
@@ -313,10 +309,10 @@ fn live_books(
     compiler: &mut Compiler,
     origin: &str,
     agreement: &Agreement,
-    bids: &view::market::Ladder,
-    asks: &view::market::Ladder,
+    (bids, asks): (&view::market::Ladder, &view::market::Ladder),
+    at: &exact::instant::UtcInstant,
 ) -> Result<Vec<Result<LiveBook, String>>, String> {
-    if !listing_active(view, origin, agreement) {
+    if !listing_active(view, origin, agreement, at) {
         return Err("book: listing not open for trading".into());
     }
     if bids.is_empty() && asks.is_empty() {
@@ -325,14 +321,13 @@ fn live_books(
     let listing = view
         .listing(agreement)
         .ok_or("book: no listing declaration")?;
-    let at = view.current_utc().ok_or("book: no clock")?;
     let eligible = bankroll.pools.iter().filter(|p| p.origin == origin).map(|p| p.account.as_str());
-    let accounts = intake::clearing::clearing_accounts(view, origin, &listing, &at, eligible)
+    let accounts = intake::clearing::clearing_accounts(view, origin, &listing, at, eligible)
         .map_err(|reason| format!("book: {reason}"))?;
     let mut levels = None;
     let for_account = |account: &str| {
         let (venue, lot, tick, units, admits_sell) =
-            Fold::venue_for(view, origin, &listing, Some(account)).map_err(|e| format!("book: venue terms: {e}"))?;
+            Fold::venue_for(view, origin, &listing, Some(account), at).map_err(|e| format!("book: venue terms: {e}"))?;
         let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
         let settlement = match &venue {
             Venue::Claim(_) => Some(Arc::new(
@@ -647,11 +642,12 @@ fn working_leg(
     view: &View,
     compiler: &mut Compiler,
     order: &super::world::WorkingOrder,
+    at: &exact::instant::UtcInstant,
 ) -> Result<(Leg, Option<Arc<Settlement>>), String> {
     let listing = view
         .listing(&order.listing)
         .ok_or("working order: no listing declaration")?;
-    let (venue, ..) = Fold::venue_for(view, &order.origin, &listing, Some(&order.account))
+    let (venue, ..) = Fold::venue_for(view, &order.origin, &listing, Some(&order.account), at)
         .map_err(|e| format!("working order: venue terms: {e}"))?;
     let venue = Arc::new(venue.map_err(|e| format!("working order: venue terms: {e}"))?);
     let o = Order {
@@ -848,9 +844,9 @@ impl Scoped {
         chain: [u8; 32],
         bankroll: &BankrollState,
         reward_anchors: &BTreeMap<(String, Key, bool), Vec<AnchorQuote>>,
+        at: Stamp,
     ) -> Result<Self, String> {
-        let now = view.current_utc().ok_or("missing view clock")?;
-        let at = view.last_stamp().ok_or("missing view stamp")?;
+        let now = view::terms::utc_from_wall_ns(at.wall_ns);
         let cut = view.cut_u64();
         let mut timing: BTreeMap<&'static str, f64> = BTreeMap::new();
         let mut clock = std::time::Instant::now();
@@ -878,7 +874,7 @@ impl Scoped {
                     .or_default() += 1;
                 continue;
             }
-            let alternatives = match live_books(view, bankroll, compiler, origin, &cell.listing, bids, asks) {
+            let alternatives = match live_books(view, bankroll, compiler, origin, &cell.listing, (bids, asks), &now) {
                 Ok(books) => books,
                 Err(reason) => {
                     *refusals.entry(reason).or_default() += 1;
@@ -922,7 +918,7 @@ impl Scoped {
         }
         let mut working: Vec<(usize, Working, Option<Arc<Settlement>>)> = Vec::new();
         for (o, order) in bankroll.working_orders.iter().enumerate() {
-            let (leg, settlement) = match working_leg(view, compiler, order) {
+            let (leg, settlement) = match working_leg(view, compiler, order, &now) {
                 Ok(bound) => bound,
                 Err(reason) => {
                     *refusals.entry(reason).or_default() += 1;
