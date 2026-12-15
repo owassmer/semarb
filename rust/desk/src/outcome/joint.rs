@@ -26,7 +26,12 @@
 //! search stops within it. Evidence-based action requires a certified gain
 //! over the incumbent under the same joint law.
 
+mod adverse;
+mod laws;
+pub use laws::LawBook;
 mod depth;
+mod exposure;
+use exposure::ExposureIndex;
 mod fast;
 
 use super::{
@@ -81,7 +86,9 @@ pub struct Column {
 
 /// A decision problem assembled from a cut's scopes, ready for the factored search.
 pub struct Joint {
+    exposure: Arc<ExposureIndex>,
     depth: Arc<depth::Depth>,
+    projected: Arc<adverse::Projection>,
     pub problem: FactoredProblem,
     pub columns: Arc<Vec<Column>>,
     /// Holding: every column's units when nothing new is done.
@@ -106,6 +113,14 @@ pub struct Joint {
 }
 
 impl Joint {
+    pub fn projected_columns(&self) -> usize {
+        self.projected.values().map(|proof| proof.columns).sum()
+    }
+
+    pub fn adverse_world(&self, listing: &Key) -> Option<usize> {
+        self.projected.get(listing).map(|proof| proof.world)
+    }
+
     /// Exact native-depth conflict check against the assembled cut's inventory.
     pub fn shared_depth_available(&self, units: &[Q]) -> Result<bool, String> {
         if units.len() != self.columns.len() {
@@ -159,6 +174,8 @@ pub struct Decision {
     pub tier: Option<Tier>,
     /// Units of every column the decision takes (holding's where it holds).
     pub units: Vec<Q>,
+    /// Native coordinates differing from holding, in replay order.
+    pub changed: Vec<usize>,
     /// The worst cases of what is taken and of holding; `None` where the cut offers no act at
     /// all, so holding is all there is and nothing is compared.
     pub chosen: Option<WorstCase>,
@@ -946,11 +963,14 @@ impl Credal {
 /// Fréchet constraints once across scopes without materializing Cartesian world tables.
 fn world_events(
     scoped: &Scoped,
-    laws: &[Law],
+    laws: Vec<&Law>,
     on_scope: &[Vec<usize>],
     rows: &mut Credal,
     budget: &Budget<'_>,
 ) -> Result<(Vec<JointAtom>, Vec<bool>), BuildError> {
+    if laws.is_empty() {
+        return Ok((Vec::new(), vec![false; scoped.menus.len()]));
+    }
     let mut locations = BTreeMap::new();
     let mut by_listing: BTreeMap<&Key, Vec<(usize, usize)>> = BTreeMap::new();
     for (s, menu) in scoped.menus.iter().enumerate() {
@@ -968,7 +988,7 @@ fn world_events(
     }
     let mut needed = vec![false; scoped.menus.len()];
     let mut atoms = Vec::new();
-    for law in laws {
+    for &law in &laws {
         budget.check()?;
         match law {
             Law::World { at, lower, upper } => {
@@ -1331,7 +1351,8 @@ pub fn assemble(
     credal: &CredalSet,
     rates: &BTreeMap<view::state::AccountKey, Q>,
 ) -> Result<Joint, String> {
-    assemble_until(&PricingCut::new(scoped, bankroll), credal, rates, &Budget::default())
+    let laws = LawBook::new(&credal.laws, &[]);
+    assemble_until(&PricingCut::new(scoped, bankroll), &laws, rates, &Budget::default())
         .map_err(|err| match err {
             BuildError::Invalid(reason) => reason,
             BuildError::Interrupted => unreachable!("unbounded construction"),
@@ -1379,14 +1400,16 @@ pub struct PricingCut<'a> {
     scoped: &'a Scoped,
     bankroll: &'a BankrollState,
     funding: std::sync::Mutex<Option<Arc<Funding>>>,
+    family: Option<adverse::Family<'a>>,
 }
 
 struct Funding {
+    exposure: Arc<ExposureIndex>,
     columns: Arc<Vec<Column>>,
     on_scope: Vec<Vec<usize>>,
     reserved: Arc<Vec<Debits>>,
     depth: Arc<depth::Depth>,
-    matrix: Arc<SparseMatrix>,
+    projected: Arc<adverse::Projection>,
     bounds: Vec<Q>,
     pool_rows: Vec<Option<usize>>,
     free: Q,
@@ -1398,14 +1421,26 @@ struct Funding {
 
 impl<'a> PricingCut<'a> {
     pub fn new(scoped: &'a Scoped, bankroll: &'a BankrollState) -> Self {
-        Self { scoped, bankroll, funding: Default::default() }
+        Self { scoped, bankroll, funding: Default::default(), family: None }
+    }
+
+    pub fn for_family(
+        scoped: &'a Scoped,
+        bankroll: &'a BankrollState,
+        active: &'a LawBook<'a>,
+        branches: &'a [super::observation::ConditionalLaw],
+    ) -> Self {
+        Self {
+            family: Some(adverse::Family { active, branches }),
+            ..Self::new(scoped, bankroll)
+        }
     }
 
     /// Bind another law to this exact portfolio, including for resizes.
     /// Interrupted assembly has no executable or comparable result.
     pub fn assemble_bounded(
         &self,
-        credal: &CredalSet,
+        credal: &LawBook<'_>,
         rates: &BTreeMap<view::state::AccountKey, Q>,
         deadline: Option<Instant>,
     ) -> Result<Option<Joint>, String> {
@@ -1423,7 +1458,7 @@ impl<'a> PricingCut<'a> {
         if let Some(funding) = &*cache {
             return Ok(funding.clone());
         }
-        let funding = Arc::new(build_funding(self.scoped, self.bankroll, budget)?);
+        let funding = Arc::new(build_funding(self.scoped, self.bankroll, self.family.as_ref(), budget)?);
         *cache = Some(funding.clone());
         Ok(funding)
     }
@@ -1432,6 +1467,7 @@ impl<'a> PricingCut<'a> {
 fn build_funding(
     scoped: &Scoped,
     bankroll: &BankrollState,
+    family: Option<&adverse::Family<'_>>,
     budget: &Budget<'_>,
 ) -> Result<Funding, BuildError> {
     let total = bankroll.total_liquid_numeraire()?;
@@ -1443,13 +1479,17 @@ fn build_funding(
     };
     // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on small cuts
     let parallel_threshold = 64usize;
-    type ScopeBuiltCols = Result<(Vec<(usize, Column, Debits)>, BTreeMap<String, u64>), BuildError>;
+    let restrictions = family.map(|f| f.index(scoped, budget)).transpose()?;
+    type ScopeBuiltCols = Result<(Vec<(usize, Column, Debits)>, BTreeMap<String, u64>, adverse::Projection, Option<Q>), BuildError>;
     let build_scope_cols = |range: std::ops::Range<usize>| -> ScopeBuiltCols {
         let mut local_cols = Vec::new();
+        let mut projected = adverse::Projection::new();
+        let mut tick: Option<Q> = None;
         let mut local_refusals: BTreeMap<String, u64> = BTreeMap::new();
         for s in range {
             budget.check()?;
             let menu = &scoped.menus[s];
+            let start = local_cols.len();
             for (a, alt) in menu.alternatives.iter().enumerate() {
                 budget.check()?;
                 if alt.kind == ActKind::Hold {
@@ -1477,6 +1517,18 @@ fn build_funding(
                     }
                 }
             }
+            if let Some(rules) = &restrictions {
+                let added = &local_cols[start..];
+                if let Some(proof) = adverse::witness(menu, added, bankroll, rules, budget)? {
+                    for (_, column, _) in added {
+                        if let Some(value) = tick_value(bankroll, &scale, &column.unit[0]) {
+                            tick = Some(match tick { Some(old) => old.min(&value), None => value });
+                        }
+                    }
+                    projected.insert(menu.domain.claims[0].listing.clone(), proof);
+                    local_cols.truncate(start);
+                }
+            }
             for working in &menu.working {
                 let mut leg = working.leg.clone();
                 bind_account(bankroll, &mut leg)?;
@@ -1497,13 +1549,15 @@ fn build_funding(
                 ));
             }
         }
-        Ok((local_cols, local_refusals))
+        Ok((local_cols, local_refusals, projected, tick))
     };
     let mut columns: Vec<Column> = Vec::new();
     let mut reserved = Vec::new();
     // Per scope: the columns on it, in column order.
     let mut on_scope: Vec<Vec<usize>> = vec![Vec::new(); scoped.menus.len()];
-    if threads > 1 && scoped.menus.len() >= parallel_threshold {
+    let mut projected = adverse::Projection::new();
+    let mut precision: Option<Q> = None;
+    let chunks = if threads > 1 && scoped.menus.len() >= parallel_threshold {
         let chunk_size = scoped.menus.len().div_ceil(threads);
         let results: Vec<ScopeBuiltCols> = std::thread::scope(|sc| {
             let mut handles = Vec::new();
@@ -1519,19 +1573,16 @@ fn build_funding(
                 .map(|h| h.join().expect("assemble columns thread panicked"))
                 .collect()
         });
-        for chunk in results {
-            let (local_cols, local_refusals) = chunk?;
-            for (s, col, debits) in local_cols {
-                reserved.push(debits);
-                on_scope[s].push(columns.len());
-                columns.push(col);
-            }
-            for (reason, count) in local_refusals {
-                *refusals.entry(reason).or_default() += count;
-            }
-        }
+        results
     } else {
-        let (local_cols, local_refusals) = build_scope_cols(0..scoped.menus.len())?;
+        vec![build_scope_cols(0..scoped.menus.len())]
+    };
+    for chunk in chunks {
+        let (local_cols, local_refusals, proofs, tick) = chunk?;
+        projected.extend(proofs);
+        if let Some(value) = tick {
+            precision = Some(match precision { Some(old) => old.min(&value), None => value });
+        }
         for (s, col, debits) in local_cols {
             reserved.push(debits);
             on_scope[s].push(columns.len());
@@ -1706,7 +1757,6 @@ fn build_funding(
         }
     }
     // The comparison's precision: what a tick on a least fill of any column is worth.
-    let mut precision: Option<Q> = None;
     for column in &columns {
         budget.check()?;
         for leg in &column.unit {
@@ -1745,13 +1795,17 @@ fn build_funding(
             false
         }
     });
-    coefficients.retain(|e| !e.value.is_zero());
+    let exposure = ExposureIndex::new(
+        &columns,
+        SparseMatrix { rows: n_rows, columns: native + n_rows, coefficients },
+    );
     Ok(Funding {
+        exposure: Arc::new(exposure),
         columns: Arc::new(columns),
         on_scope,
         reserved: Arc::new(reserved),
         depth: Arc::new(depth),
-        matrix: Arc::new(SparseMatrix { rows: n_rows, columns: native + n_rows, coefficients }),
+        projected: Arc::new(projected),
         bounds: rows.bounds,
         pool_rows,
         free: free.over(Sign::Pos, &scale),
@@ -1764,7 +1818,7 @@ fn build_funding(
 
 fn assemble_until(
     cut: &PricingCut<'_>,
-    credal: &CredalSet,
+    credal: &LawBook<'_>,
     rates: &BTreeMap<view::state::AccountKey, Q>,
     budget: &Budget<'_>,
 ) -> Result<Joint, BuildError> {
@@ -1779,27 +1833,17 @@ fn assemble_until(
     let precision = &funding.precision;
     let scale = &funding.scale;
     let t_funded = Instant::now();
+    if !funding.projected.is_empty() && rates.values().any(Q::is_negative) {
+        return Err("negative rate outside adverse proof".into());
+    }
     // Laws constrain execution after construction. Lack of a fill estimate
     // leaves its bit free, including zero and every adverse realization.
     // Conditioning admission on a marginal would erase hedges and trades
     // whose surplus follows directly from the contract.
-    let mut by_order = BTreeMap::new();
-    for (i, law) in credal.laws.iter().enumerate() {
-        budget.check()?;
-        let mut index = |key| {
-            by_order.entry(key).or_insert_with(Vec::new).push(i);
-        };
-        match law {
-            Law::Event { parts, .. } => {
-                for part in parts {
-                    index(part.order.key());
-                }
-            }
-            Law::Accrual(accrual) => index(accrual.order.key()),
-            Law::ConditionalFill { order, .. } | Law::Contact { order, .. } => index(order.key()),
-            Law::Rows { .. } | Law::World { .. } | Law::Combination { .. } => {} // Bound once by world_events.
-        }
+    if let Some(family) = &cut.family {
+        credal.validate(family.active, &funding.projected)?;
     }
+    let settlement = credal.settlement().collect();
     let threads = match std::thread::available_parallelism() {
         Ok(n) => n.get(),
         Err(_) => 1,
@@ -1815,7 +1859,7 @@ fn assemble_until(
         bounds: Vec::new(),
         terms: vec![Vec::new(); scoped.menus.len()],
     };
-    let (mut atoms, needed) = world_events(scoped, &credal.laws, on_scope, &mut credal_rows, budget)?;
+    let (mut atoms, needed) = world_events(scoped, settlement, on_scope, &mut credal_rows, budget)?;
     let kept: Vec<usize> = (0..scoped.menus.len())
         .filter(|&s| !on_scope[s].is_empty() || !scoped.menus[s].holdings.is_empty() || needed[s])
         .collect();
@@ -1886,19 +1930,19 @@ fn assemble_until(
             releases.push((c, latest));
         }
         let mut accruals: Vec<(usize, FactoredLeg, Q)> = Vec::new();
-        let mut applicable: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut applicable = BTreeMap::new();
         for (l, (_, leg)) in orders.iter().enumerate() {
             let key = super::credal::OrderKey::of(leg);
-            for &i in by_order.get(&key).into_iter().flatten() {
-                let candidates = applicable.entry(i).or_default();
+            for (i, law) in credal.orders(&key) {
+                let (_, candidates) = applicable.entry(i).or_insert_with(|| (law, Vec::new()));
                 if candidates.last() != Some(&l) {
                     candidates.push(l);
                 }
             }
         }
-        for (i, candidates) in applicable {
+        for (law, candidates) in applicable.into_values() {
             budget.check()?;
-            match &credal.laws[i] {
+            match law {
                 Law::Contact { order, upper } => {
                     for l in candidates {
                         let leg = orders[l].1;
@@ -2165,7 +2209,9 @@ fn assemble_until(
     }
     let hold = columns.iter().map(|c| c.hold.clone()).collect();
     Ok(Joint {
+        exposure: Arc::clone(&funding.exposure),
         depth: funding.depth.clone(),
+        projected: funding.projected.clone(),
         problem: FactoredProblem {
             domain: FactoredDomain {
                 atoms,
@@ -2174,7 +2220,7 @@ fn assemble_until(
                 bounds: credal_rows.bounds,
                 columns: native,
             },
-            portfolio_a: funding.matrix.clone(),
+            portfolio_a: funding.exposure.matrix.clone(),
             portfolio_b: funding.bounds.clone(),
         },
         columns: columns.clone(),
@@ -2265,32 +2311,27 @@ pub fn decide_with_sleeves_bounded(
 /// certifies the complete selection against the original portfolio.
 pub fn decide_remaining(
     joint: &mut Joint,
-    reserved: &[Q],
+    added: &BTreeMap<usize, Q>,
     sleeves: &SleeveLedger,
     column_sleeves: &[Sleeve],
     unavailable: &dyn Fn(&Column) -> bool,
     deadline: Option<Instant>,
 ) -> Result<Decision, String> {
-    if reserved.len() != joint.columns.len() {
-        return Err("one reservation per native column required".into());
-    }
-    let mut added = Vec::with_capacity(reserved.len());
-    let mut blocked = Vec::with_capacity(reserved.len());
-    for ((used, held), column) in reserved.iter().zip(&joint.hold).zip(joint.columns.iter()) {
-        let amount = used.sub(held);
-        if amount.is_negative() || used.compare(&column.units) == Cmp::Greater {
-            return Err("invalid armed reservation or unacknowledged release".into());
-        }
-        blocked.push(amount.is_positive() || unavailable(column));
-        added.push(amount);
-    }
     if deadline.is_some_and(|end| Instant::now() >= end) {
         return Ok(fast::timed_out_decision(joint));
     }
-    let mut point = proposer::factored::hold_point(&joint.problem, &added)
-        .map_err(|error| error.to_string())?;
-    let residual = fast::Residual { blocked, reserved: joint.depth.with_armed(&added)? };
-    let remaining = point.split_off(joint.columns.len());
+    for (&index, amount) in added {
+        let column = joint.columns.get(index).ok_or("unknown armed column")?;
+        if !amount.is_positive() || column.hold.add(amount).compare(&column.units) == Cmp::Greater {
+            return Err("invalid armed reservation or unacknowledged release".into());
+        }
+    }
+    let remaining = joint.exposure.remaining(added, &joint.problem.portfolio_b)?;
+    let residual = fast::Residual {
+        added,
+        unavailable,
+        reserved: joint.depth.with_armed(added)?,
+    };
     let bounds = std::mem::replace(&mut joint.problem.portfolio_b, remaining);
     let decision = fast::decide_exact(
         joint, sleeves, column_sleeves, deadline, Goal::CloseGap, Some(&residual),
@@ -2505,13 +2546,14 @@ pub fn price_until(
     sleeve_of: Option<&dyn Fn(&Column) -> Sleeve>,
     control: SearchBudget,
 ) -> Result<Priced, String> {
-    PricingCut::new(scoped, bankroll).price_until(credal, base, goal, sleeves, sleeve_of, control)
+    let laws = LawBook::new(&credal.laws, &[]);
+    PricingCut::new(scoped, bankroll).price_until(&laws, base, goal, sleeves, sleeve_of, control)
 }
 
 impl PricingCut<'_> {
     pub fn price_until(
         &self,
-        credal: &CredalSet,
+        credal: &LawBook<'_>,
         base: &BTreeMap<view::state::AccountKey, Q>,
         goal: Goal,
         sleeves: &SleeveLedger,
@@ -2624,7 +2666,9 @@ pub fn orders(
 ) -> Result<(Vec<(usize, usize, Leg)>, Vec<(usize, usize)>), String> {
     let mut send = Vec::new();
     let mut cancel = Vec::new();
-    for (c, (column, units)) in joint.columns.iter().zip(&decision.units).enumerate() {
+    for &c in &decision.changed {
+        let column = &joint.columns[c];
+        let units = &decision.units[c];
         match &column.source {
             Source::Working { order, .. } => {
                 if units.compare(&column.hold) == Cmp::Less {

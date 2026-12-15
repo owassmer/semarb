@@ -944,11 +944,14 @@ pub struct Rewards {
     rules: BTreeMap<Vec<u8>, RestingRewardSpec>,
     // Programs whose end waits on their market's declaration, by market.
     waiting: BTreeMap<Key, Vec<(Key, exact::name::Agreement, Vec<Param>)>>,
-    programs: BTreeMap<Key, Program>,
-    of_market: BTreeMap<Key, Vec<Key>>,
+    programs: std::sync::Arc<BTreeMap<Key, Program>>,
+    // SHA state immediately before the first empirical kind. Only a change
+    // in the declared programs invalidates this ordered v3 prefix.
+    program_prefix: std::sync::OnceLock<crate::markout::Sha256>,
+    of_market: std::sync::Arc<BTreeMap<Key, Vec<Key>>>,
     // Per origin, program and side: the open window of each octave.
     open: BTreeMap<Key, Windows>,
-    pub kinds: BTreeMap<Kind, Count>,
+    pub kinds: std::sync::Arc<BTreeMap<Kind, Count>>,
     // Origins whose prints have been observed since the last interruption.
     first_print_ns: BTreeMap<String, u64>,
     // Current refusal reason per program agreement key (idempotent across re-deliveries and
@@ -1013,8 +1016,9 @@ impl Rewards {
     pub fn reset_declarations(&mut self) {
         self.rules.clear();
         self.waiting.clear();
-        self.programs.clear();
-        self.of_market.clear();
+        self.program_prefix.take();
+        self.programs = Default::default();
+        self.of_market = Default::default();
         self.refused.clear();
     }
 
@@ -1046,8 +1050,9 @@ impl Rewards {
         agreements: &BTreeMap<Key, (exact::name::Agreement, Vec<Param>)>,
     ) {
         self.waiting.clear();
-        self.programs.clear();
-        self.of_market.clear();
+        self.program_prefix.take();
+        self.programs = Default::default();
+        self.of_market = Default::default();
         self.refused.clear();
         for (agreement, params) in agreements.values() {
             self.read(view, agreement, params);
@@ -1092,6 +1097,7 @@ impl Rewards {
             rules: self.rules.clone(),
             waiting: BTreeMap::new(),
             programs: self.programs.clone(),
+            program_prefix: self.program_prefix.clone(),
             of_market: self.of_market.clone(),
             open: BTreeMap::new(),
             kinds: self.kinds.clone(),
@@ -1100,11 +1106,10 @@ impl Rewards {
         }
     }
 
-    /// A digest of every program and count: declared programs and counted kinds in order.
-    pub fn digest(&self) -> [u8; 32] {
+    fn hash_programs(&self) -> crate::markout::Sha256 {
         let mut h = crate::markout::Sha256::new();
         h.update(b"semarb:reward-counts:v3");
-        for (key, program) in &self.programs {
+        for (key, program) in self.programs.iter() {
             crate::markout::field(&mut h, &key.0);
             crate::markout::field(&mut h, &key.1);
             crate::markout::field(&mut h, format_ratio(&program.reward).as_bytes());
@@ -1134,7 +1139,13 @@ impl Rewards {
             }
             crate::markout::field(&mut h, format_ratio(&program.side_share).as_bytes());
         }
-        for (kind, count) in &self.kinds {
+        h
+    }
+
+    /// Keep the declared programs and counted kinds in canonical order.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut h = self.program_prefix.get_or_init(|| self.hash_programs()).clone();
+        for (kind, count) in self.kinds.iter() {
             crate::markout::field(&mut h, format!("{kind:?}").as_bytes());
             h.update(count.first.to_le_bytes());
             h.update(count.windows.to_le_bytes());
@@ -1309,19 +1320,22 @@ impl Rewards {
             // Keep completed counts, discard just this agreement's trials.
             self.open.remove(&id);
             if previous.market != program.market {
-                if let Some(ids) = self.of_market.get_mut(&previous.market) {
+                if let Some(ids) = std::sync::Arc::make_mut(&mut self.of_market).get_mut(&previous.market) {
                     ids.retain(|key| key != &id);
                     if ids.is_empty() {
-                        self.of_market.remove(&previous.market);
+                        std::sync::Arc::make_mut(&mut self.of_market).remove(&previous.market);
                     }
                 }
             }
         }
-        let listed = self.of_market.entry(program.market.clone()).or_default();
+        self.program_prefix.take();
+        let listed = std::sync::Arc::make_mut(&mut self.of_market)
+            .entry(program.market.clone())
+            .or_default();
         if !listed.contains(&id) {
             listed.push(id.clone());
         }
-        self.programs.insert(id, program);
+        std::sync::Arc::make_mut(&mut self.programs).insert(id, program);
     }
 
     /// A print on `market` at `origin`: every open window whose quote it traded at or through
@@ -1398,7 +1412,7 @@ impl Rewards {
     #[allow(clippy::too_many_arguments)]
     fn advance(
         open: &mut BTreeMap<Key, Windows>,
-        kinds: &mut BTreeMap<Kind, Count>,
+        kinds: &mut std::sync::Arc<BTreeMap<Kind, Count>>,
         origin: &str,
         id: &Key,
         program: &Program,
@@ -1504,7 +1518,7 @@ impl Rewards {
             }
             for (octave, tail_price, filled, retained, spread_tier) in closed {
                 let next = u64::try_from(kinds.len()).expect("a count of kinds");
-                let count = kinds
+                let count = std::sync::Arc::make_mut(kinds)
                     .entry(Kind {
                         origin: origin.to_owned(),
                         buy,
@@ -1660,7 +1674,7 @@ impl Rewards {
         }
         let mut cohorts: BTreeMap<_, Trials> = BTreeMap::new();
         let group = |k: &Kind| (k.origin.clone(), k.buy, k.octave, k.tail_price);
-        for (kind, count) in &self.kinds {
+        for (kind, count) in self.kinds.iter() {
             cohorts.entry(group(kind)).or_default().include(count.retained()?);
         }
         // Scope-local lifetime bounds depth storage. One walk serves
@@ -2201,14 +2215,24 @@ mod tests {
             rewards.state(key.clone(), p.clone());
             rewards.score("control", key, &p, &cent(), &bids, &asks, NS_PER_SECOND, &now);
         }
+        let original = rewards.digest();
+        let frozen = rewards.counts();
         rewards.state(id.clone(), p.clone());
+        assert!(rewards.program_prefix.get().is_some());
+        assert!(std::sync::Arc::ptr_eq(&rewards.programs, &frozen.programs));
         assert!(rewards.open.contains_key(&id));
         p.market = scoped_key(Agreement::of(Name::of(b"control market", b"new")).id());
         rewards.state(id.clone(), p.clone());
         assert!(!rewards.open.contains_key(&id));
         assert!(rewards.open.contains_key(&other));
         assert_eq!(rewards.of_market[&market()], vec![other]);
-        assert_eq!(rewards.of_market[&p.market], vec![id]);
+        assert_eq!(rewards.of_market[&p.market], vec![id.clone()]);
+        assert!(rewards.program_prefix.get().is_none());
+        assert_eq!(frozen.of_market[&market()].len(), 2);
+        p.reward = Q::from_u64(7);
+        rewards.state(id, p);
+        assert_ne!(rewards.digest(), original);
+        assert_eq!(frozen.digest(), original);
     }
 
     #[test]

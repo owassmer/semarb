@@ -179,8 +179,56 @@ mod map_as_pairs {
 
 /// Portfolio-level ledger tracking anytime-valid calibration across all strategy sleeves,
 /// including live order/fill/settlement/reward-credit attribution with exact replay parity.
+#[derive(Clone, Debug, Default)]
+pub struct SleeveLedger(std::sync::Arc<SleeveVersion>);
+
+#[derive(Clone, Debug, Default)]
+struct SleeveVersion {
+    state: SleeveState,
+    digest: std::sync::OnceLock<[u8; 32]>,
+}
+
+impl std::ops::Deref for SleeveLedger {
+    type Target = SleeveState;
+
+    fn deref(&self) -> &SleeveState {
+        &self.0.state
+    }
+}
+
+// A worker and a pending checkpoint can retain different cuts. Detach only
+// on a custody write, including writes through the public field interface.
+impl std::ops::DerefMut for SleeveLedger {
+    fn deref_mut(&mut self) -> &mut SleeveState {
+        let version = std::sync::Arc::make_mut(&mut self.0);
+        version.digest.take();
+        &mut version.state
+    }
+}
+
+impl PartialEq for SleeveLedger {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0.state == other.0.state
+    }
+}
+
+impl Serialize for SleeveLedger {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.state.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SleeveLedger {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(std::sync::Arc::new(SleeveVersion {
+            state: SleeveState::deserialize(deserializer)?,
+            digest: std::sync::OnceLock::new(),
+        })))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SleeveLedger {
+pub struct SleeveState {
     #[serde(default)]
     pub sleeves: BTreeMap<Sleeve, SleeveStats>,
     #[serde(default, serialize_with = "map_as_pairs::serialize", deserialize_with = "map_as_pairs::shared", skip_serializing_if = "BTreeMap::is_empty")]
@@ -248,13 +296,17 @@ impl SleeveLedger {
                 if legs.iter().any(SleeveOrderRecord::missing_complement) {
                     return Err("short order without declared complementary payoff".into());
                 }
-                self.policy.clear();
+                if !self.policy.is_empty() {
+                    self.policy.clear();
+                }
                 for leg in legs {
                     self.policy.entry(leg.client_order_id.clone()).or_default().push(leg);
                 }
             }
             Receipt::Began { .. } | Receipt::Stopped { .. } | Receipt::EconomicDecision => {
-                self.policy.clear();
+                if !self.policy.is_empty() {
+                    self.policy.clear();
+                }
             }
             Receipt::Frame { .. } | Receipt::OrderIntent | Receipt::OrderOutcome
             | Receipt::Forecast | Receipt::Word => {}
@@ -286,10 +338,11 @@ impl SleeveLedger {
     }
 
     fn note_participation(&mut self, origin: &str, account: &str, client: &str) {
-        let Some(order) = self.pending_orders.get(client) else { return };
+        let state = &mut **self;
+        let Some(order) = state.pending_orders.get(client) else { return };
         if order.origin == origin && order.account == account
             && order.sleeve == Sleeve::LipQuoting && order.remaining_qty > MIN_LOT_QTY
-            && self.participating.insert(client.to_owned())
+            && state.participating.insert(client.to_owned())
         {
             let unit_risk = if order.is_short_leg {
                 (order
@@ -301,7 +354,7 @@ impl SleeveLedger {
                 order.limit.max(MIN_RISK_USD)
             };
             let risk = (order.remaining_qty * unit_risk).max(MIN_RISK_USD);
-            let entry = self
+            let entry = state
                 .lip_risk_by_origin
                 .entry((order.origin.clone(), order.account.clone()))
                 .or_insert((0.0, 0.0));
@@ -327,7 +380,8 @@ impl SleeveLedger {
                             sleeves: BTreeSet::new(),
                         });
                     }
-                    let Some(legs) = self.policy.get(client_order_id) else {
+                    let state = &mut **self;
+                    let Some(legs) = state.policy.get(client_order_id) else {
                         continue;
                     };
                     if !legs.iter().all(|leg| {
@@ -339,7 +393,7 @@ impl SleeveLedger {
                     }) {
                         continue;
                     }
-                    if let Some(commitment) = std::sync::Arc::make_mut(&mut self.commitments).get_mut(&key) {
+                    if let Some(commitment) = std::sync::Arc::make_mut(&mut state.commitments).get_mut(&key) {
                         if commitment.cut != step.cut {
                             continue;
                         }
@@ -574,12 +628,13 @@ impl SleeveLedger {
         if self.pending_orders.get(cid).is_some_and(matches) {
             self.note_participation(origin, account, cid);
         }
-        let matched_meta = self.pending_orders.get_mut(cid).and_then(|entry| {
+        let state = &mut **self;
+        let matched_meta = state.pending_orders.get_mut(cid).and_then(|entry| {
             if !matches(entry) {
-                self.alternate_orders.get(cid).filter(|other| matches(other))?;
-                *entry = self.alternate_orders.remove(cid)?;
+                state.alternate_orders.get(cid).filter(|other| matches(other))?;
+                *entry = state.alternate_orders.remove(cid)?;
             } else {
-                self.alternate_orders.remove(cid);
+                state.alternate_orders.remove(cid);
             }
             entry.remaining_qty = (entry.remaining_qty - qty_f).max(0.0);
             Some((entry.sleeve, entry.predicted_return, entry.complement_scale))
@@ -751,12 +806,14 @@ impl SleeveLedger {
     /// Deterministic SHA-256 commitment over all sleeve calibration and open-lot states for
     /// `decide replay` byte-for-byte parity.
     pub fn digest(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
-        // One representation for persistence and replay, including pending identities,
-        // order mapping, seen postings and fills, account boundaries and FIFO lot order.
-        h.update(b"semarb:sleeve-ledger:v4");
-        h.update(serde_json::to_vec(self).expect("ordered, serializable sleeve fields"));
-        h.finalize()
+        *self.0.digest.get_or_init(|| {
+            let mut h = Sha256::new();
+            // One representation for persistence and replay, including pending identities,
+            // order mapping, seen postings and fills, account boundaries and FIFO lot order.
+            h.update(b"semarb:sleeve-ledger:v4");
+            h.update(serde_json::to_vec(self).expect("ordered, serializable sleeve fields"));
+            h.finalize()
+        })
     }
 }
 
@@ -1112,8 +1169,17 @@ mod tests {
         let intent = submit("account", None);
         ledger.observe_receipt(&publish(&legs)).unwrap();
         assert_eq!(ledger.pending_sides().count(), 0);
+        let mut unchanged = ledger.clone();
+        unchanged.observe_receipt(&Receipt::Word).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&ledger.0, &unchanged.0));
+        let committed = ledger.digest();
+        assert_eq!(unchanged.0.digest.get(), Some(&committed));
+        assert_eq!(serde_json::to_vec(&ledger).unwrap(), serde_json::to_vec(&*ledger).unwrap());
         let mut superseded = ledger.clone();
         superseded.observe_receipt(&Receipt::EconomicDecision).unwrap();
+        assert!(superseded.0.digest.get().is_none());
+        assert_ne!(superseded.digest(), committed);
+        assert_eq!(ledger.digest(), committed);
         superseded.observe_step(&view, &intent);
         assert_eq!(superseded, SleeveLedger::new());
         ledger.observe_step(&view, &submit("other", None));

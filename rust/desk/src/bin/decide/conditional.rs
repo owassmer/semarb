@@ -2,16 +2,15 @@
 //! Replay restores only the physical cell address from the WAL. The price,
 //! epoch, source, clock and dependency order come from the replayed market.
 use super::{
-    reaction, requests_with_sleeves, validity_ns, BankrollState, Column, CredalSet, Fixings,
+    reaction, requests_with_sleeves, validity_ns, BankrollState, Column, Fixings,
     InputTimes, Key, Made, Priced, QuoteGuard, Scoped, Sleeve, SleeveLedger, SleeveOrderRecord, Q,
 };
 use desk::hot_path::market::{Bindings, Dependency, Input, Publication, Source};
 use desk::outcome::{
     credal::Law,
-    joint::{Joint, PricingCut, SearchBudget},
+    joint::{Joint, LawBook, PricingCut, SearchBudget},
     observation::ConditionalLaw,
 };
-use exact::{certificate::Verdict, sparse::check_sparse_primal};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,9 +25,8 @@ use view::{Act, DecisionRef, GuardSource, Market, OrderRequest};
 pub(super) struct Pricing<'a> {
     pub scoped: &'a Scoped,
     pub bankroll: &'a BankrollState,
-    pub credal: &'a CredalSet,
+    pub credal: &'a LawBook<'a>,
     pub contingent: &'a [ConditionalLaw],
-    pub branch_base: &'a [Law],
     pub rates: &'a BTreeMap<view::state::AccountKey, Q>,
     pub sleeves: &'a SleeveLedger,
     pub sleeve_of: &'a (dyn Fn(&Column) -> Sleeve + Sync),
@@ -66,12 +64,13 @@ struct Auction<'a> {
     cut: PricingCut<'a>,
     stop: Arc<AtomicBool>,
     funded: OnceLock<Joint>,
+    sleeves: OnceLock<Vec<Sleeve>>,
 }
 
 impl Pricing<'_> {
     fn solve(
         &self,
-        credal: &CredalSet,
+        credal: &LawBook<'_>,
         index: Option<usize>,
         start: Instant,
         auction: &Auction<'_>,
@@ -95,15 +94,17 @@ impl Pricing<'_> {
             },
         )?;
         if priced.decision.tier.is_some()
-            && priced.joint.columns.iter().enumerate().any(|(i, col)| {
-                priced.decision.units[i] != priced.joint.hold[i] && self.unavailable(col, branch)
-            })
+            && priced
+                .decision
+                .changed
+                .iter()
+                .any(|&i| self.unavailable(&priced.joint.columns[i], branch))
         {
-            let hold = priced.joint.hold.clone();
             let interrupted = priced.decision.interrupted_after;
             priced.decision = self.search_remaining(
+                auction,
                 &mut priced.joint,
-                &hold,
+                &Armed::new(),
                 self.search_budget.map(|limit| start + limit),
                 branch,
             )?;
@@ -156,38 +157,23 @@ impl Pricing<'_> {
     // original problem for the final all-exercised certificate.
     fn search_remaining(
         &self,
+        auction: &Auction<'_>,
         joint: &mut Joint,
-        reserved: &[Q],
+        reserved: &Armed,
         deadline: Option<Instant>,
         branch: Option<&ConditionalLaw>,
     ) -> Result<super::Decision, String> {
-        let incremental: Vec<_> = reserved
-            .iter()
-            .zip(&joint.hold)
-            .map(|(used, held)| used.sub(held))
-            .collect();
-        let mut point = proposer::factored::hold_point(&joint.problem, &incremental)
-            .map_err(|error| error.to_string())?;
-        let mut remaining = point.split_off(joint.columns.len());
-        let sleeves: Vec<_> = joint.columns.iter().map(self.sleeve_of).collect();
-        let original = Arc::clone(&joint.columns);
-        for (index, column) in original.iter().enumerate() {
-            if incremental[index].is_positive() || self.unavailable(column, branch) {
-                Arc::make_mut(&mut joint.columns)[index]
-                    .units
-                    .clone_from(&joint.hold[index]);
-            }
-        }
-        std::mem::swap(&mut joint.problem.portfolio_b, &mut remaining);
-        let decision = desk::outcome::joint::decide_with_sleeves_bounded(
+        let sleeves = auction
+            .sleeves
+            .get_or_init(|| joint.columns.iter().map(self.sleeve_of).collect());
+        desk::outcome::joint::decide_remaining(
             joint,
+            reserved,
             self.sleeves,
-            &sleeves,
+            sleeves,
+            &|column| self.unavailable(column, branch),
             deadline,
-        );
-        joint.problem.portfolio_b = remaining;
-        joint.columns = original;
-        decision
+        )
     }
 
     fn requests(
@@ -218,47 +204,9 @@ impl Pricing<'_> {
     }
 }
 
-// A crossing replaces the old observation, even if the new bound is vacuous.
-// A joint event mentioning any replaced claim cannot be kept in part.
-fn replace(base: &[Law], branch: &ConditionalLaw) -> Result<CredalSet, String> {
-    let affected: BTreeSet<_> = branch.claims.iter().map(|(o, k)| (o, k)).collect();
-    let mut priced = BTreeSet::new();
-    for replacement in &branch.credal.laws {
-        let Law::World { at, .. } = replacement else {
-            return Err("conditional observation must price settlement events".into());
-        };
-        if at.is_empty() {
-            return Err("conditional settlement event has no claims".into());
-        }
-        for (origin, listing, _) in at {
-            if !affected.contains(&(origin, listing)) {
-                return Err("conditional law prices a claim outside its coverage".into());
-            }
-            priced.insert((origin, listing));
-        }
-    }
-    let retained = base.iter().filter(|law| match law {
-        Law::World { at, .. } => !at.iter().any(|(o, k, _)| affected.contains(&(o, k))),
-        Law::ConditionalFill { order, .. } => {
-            let claim = (&order.origin, &order.listing);
-            !affected.contains(&claim) || priced.contains(&claim)
-        }
-        // Settlement identities and measured marginal contacts remain
-        // binding when an observation changes.
-        Law::Rows { .. }
-        | Law::Combination { .. }
-        | Law::Contact { .. }
-        | Law::Event { .. }
-        | Law::Accrual(_) => true,
-    });
-    Ok(CredalSet {
-        laws: retained.chain(&branch.credal.laws).cloned().collect(),
-    })
-}
-
 // A repriced leg can move every combination above it, including nested
 // combinations. Walk the settlement graph even when the leg has no book.
-fn dependents(laws: &[Law]) -> BTreeMap<&Key, Vec<&Key>> {
+fn dependents<'a>(laws: impl Iterator<Item = &'a Law>) -> BTreeMap<&'a Key, Vec<&'a Key>> {
     let mut outputs = BTreeMap::<_, Vec<_>>::new();
     for law in laws {
         if let Law::Combination { output, legs, .. } = law {
@@ -308,61 +256,43 @@ fn affected_claims<'a>(
 // Exercise is one-shot per native column. Never spend the proceeds of a
 // pending cancellation, nor assume that two disjoint price bands are OCO.
 fn coordinates(joint: &Joint, next: &Joint) -> Result<(), String> {
-    if Arc::ptr_eq(&joint.columns, &next.columns)
-        && Arc::ptr_eq(&joint.problem.portfolio_a, &next.problem.portfolio_a)
-        && Arc::ptr_eq(&joint.reserved, &next.reserved)
-        && joint.hold == next.hold
-        && joint.problem.portfolio_b == next.problem.portfolio_b
-    {
-        return Ok(());
-    }
-    if joint.hold != next.hold
-        || joint.columns.len() != next.columns.len()
-        || joint
-            .columns
-            .iter()
-            .zip(next.columns.iter())
-            .any(|(a, b)| a.source != b.source || a.units != b.units)
-        || joint.problem.portfolio_a != next.problem.portfolio_a
-        || joint.problem.portfolio_b != next.problem.portfolio_b
-        || joint.reserved != next.reserved
-    {
+    if !joint.shares_exposure(next) {
         return Err("contingent portfolio changed its funding coordinates".into());
     }
     Ok(())
 }
 
-fn combined(joint: &Joint, reserved: &[Q], next: &Bid) -> Result<Option<Vec<Q>>, String> {
-    if next.units.len() != joint.columns.len() {
-        return Err("portfolio dimensions disagree".into());
+type Armed = BTreeMap<usize, Q>;
+
+// The reversible search state contains only new positive obligations.
+// Working positions stay in the index even if an active order cancels them.
+fn reserve(joint: &Joint, armed: &mut Armed, bid: &Bid) -> Result<bool, String> {
+    if bid
+        .units
+        .iter()
+        .any(|(column, _)| armed.contains_key(column))
+    {
+        return Ok(false);
     }
-    let mut total = reserved.to_vec();
-    for ((used, selected), held) in total.iter_mut().zip(&next.units).zip(&joint.hold) {
-        if selected == held || (next.index.is_none() && selected.sub(held).is_negative()) {
-            continue;
-        }
-        if used != held || selected.sub(held).is_negative() {
-            return Ok(None);
-        }
-        *used = selected.clone();
+    armed.extend(bid.units.iter().cloned());
+    if joint.can_arm(armed)? {
+        return Ok(true);
     }
-    let problem = &joint.problem;
-    let Ok(point) = proposer::factored::hold_point(problem, &total) else {
-        return Ok(None);
-    };
-    match check_sparse_primal(&problem.portfolio_a, &problem.portfolio_b, &point) {
-        Verdict::Established { checked: true } => {}
-        Verdict::Rejected { .. } => return Err("invalid contingent funding certificate".into()),
-        Verdict::Refuted { .. } | Verdict::Established { checked: false } => return Ok(None),
+    release(armed, bid);
+    Ok(false)
+}
+
+fn release(armed: &mut Armed, bid: &Bid) {
+    for (column, _) in &bid.units {
+        armed.remove(column);
     }
-    Ok(joint.shared_depth_available(&total)?.then_some(total))
 }
 
 // A bid is a complete, independently certified portfolio. Its legs are
 // indivisible at admission even when the venue can fill only part of it.
 struct Bid {
     index: Option<usize>,
-    units: Vec<Q>,
+    units: Vec<(usize, Q)>,
     gain: Q,
     key: Vec<u8>,
     orders: Vec<OrderRequest>,
@@ -431,7 +361,20 @@ impl Pricing<'_> {
                 .same_law_lower
                 .clone()
                 .ok_or("missing portfolio gain")?,
-            units: priced.decision.units.clone(),
+            units: priced
+                .decision
+                .changed
+                .iter()
+                .filter_map(|&column| {
+                    let units = &priced.decision.units[column];
+                    if index.is_none()
+                        && units.compare(&priced.joint.hold[column]) == exact::num::Cmp::Less
+                    {
+                        return None;
+                    }
+                    Some((column, units.clone()))
+                })
+                .collect(),
             acts: super::decision_acts(&priced.joint, &priced.decision, self.scoped),
         }))
     }
@@ -472,15 +415,18 @@ impl Search {
 
 fn select(
     joint: &Joint,
-    base: &[Q],
+    base: &Armed,
     bids: &[Bid],
     search: &mut Search,
 ) -> Result<Vec<usize>, String> {
     let mut best = Vec::new();
-    let mut chosen = Vec::new();
-    let mut pending = vec![(0, 0, base.to_vec())];
-    while let Some((mut i, prefix, mut reserved)) = pending.pop() {
-        chosen.truncate(prefix);
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut reserved = base.clone();
+    let mut pending = vec![(0, 0)];
+    while let Some((mut i, prefix)) = pending.pop() {
+        for index in chosen.drain(prefix..) {
+            release(&mut reserved, &bids[index]);
+        }
         while i < bids.len() && chosen.len() + bids.len() - i > best.len() {
             if !best.is_empty() && search.stopped() {
                 return Ok(if chosen.len() > best.len() {
@@ -491,10 +437,9 @@ fn select(
             }
             search.completed += 1;
             let bid = &bids[i];
-            if let Some(total) = combined(joint, &reserved, bid)? {
-                pending.push((i + 1, chosen.len(), reserved));
+            if reserve(joint, &mut reserved, bid)? {
+                pending.push((i + 1, chosen.len()));
                 chosen.push(i);
-                reserved = total;
             }
             i += 1;
         }
@@ -509,7 +454,9 @@ fn select(
 
 fn hold(priced: &mut Priced) {
     let decision = &mut priced.decision;
-    decision.units.clone_from(&priced.joint.hold);
+    for column in decision.changed.drain(..) {
+        decision.units[column].clone_from(&priced.joint.hold[column]);
+    }
     decision.tier = None;
     decision.chosen.clone_from(&decision.holding);
     decision.same_law_lower = None;
@@ -576,7 +523,7 @@ impl Pricing<'_> {
             return Ok(Answer::Future(index, Proposal::Interrupted, None));
         }
         let law = &self.contingent[index];
-        let credal = replace(self.branch_base, law)?;
+        let credal = self.credal.replace(law)?;
         let priced = self.solve(&credal, Some(index), start, auction)?;
         let reference = &auction.funded;
         let proposal = self.classify(&priced, index, affected)?;
@@ -589,7 +536,11 @@ impl Pricing<'_> {
                 coordinates(reference.get().ok_or("missing funding reference")?, &other)?;
             }
         }
-        Ok(Answer::Future(index, proposal, priced.decision.interrupted_after))
+        Ok(Answer::Future(
+            index,
+            proposal,
+            priced.decision.interrupted_after,
+        ))
     }
 
     fn classify(
@@ -685,6 +636,38 @@ fn collect(
 
 #[cfg(test)]
 pub(super) fn assert_ready_before_straggler(priced: Priced) {
+    let joint = &priced.joint;
+    let added: Armed = priced
+        .decision
+        .changed
+        .iter()
+        .map(|&i| (i, priced.decision.units[i].clone()))
+        .collect();
+    assert!(!added.is_empty());
+    for entries in [&Armed::new(), &added] {
+        let mut dense = joint.hold.clone();
+        for (&column, value) in entries {
+            dense[column].clone_from(value);
+        }
+        let point = proposer::factored::hold_point(&joint.problem, &dense).unwrap();
+        let funded = matches!(
+            exact::sparse::check_sparse_primal(
+                &joint.problem.portfolio_a,
+                &joint.problem.portfolio_b,
+                &point,
+            ),
+            exact::certificate::Verdict::Established { checked: true }
+        );
+        assert!(funded && joint.shared_depth_available(&dense).unwrap());
+        assert!(joint.can_arm(entries).unwrap());
+    }
+    let column = priced.decision.changed[0];
+    let excess = joint.columns[column].units.add(&Q::one());
+    assert!(!joint.can_arm(&Armed::from([(column, excess)])).unwrap());
+    assert!(joint
+        .can_arm(&Armed::from([(usize::MAX, Q::one())]))
+        .is_err());
+
     let (sender, answers) = std::sync::mpsc::channel();
     assert!(priced.decision.tier.is_some());
     assert!(sender.send(Ok(Answer::Active(Box::new(priced)))).is_ok());
@@ -735,7 +718,7 @@ pub(super) fn publish(
                 .or_default()
                 .insert(&leg.origin);
         }
-        dependents(input.branch_base)
+        dependents(input.credal.base_settlement())
     };
     let mut branches = Vec::new();
     let mut work = Vec::new();
@@ -758,9 +741,10 @@ pub(super) fn publish(
         branches.push(status);
     }
     let auction = Auction {
-        cut: PricingCut::new(input.scoped, input.bankroll),
+        cut: PricingCut::for_family(input.scoped, input.bankroll, input.credal, input.contingent),
         stop: Arc::default(),
         funded: OnceLock::new(),
+        sleeves: OnceLock::new(),
     };
     if work.is_empty() {
         let priced = input.solve(input.credal, None, start, &auction)?;
@@ -808,10 +792,7 @@ pub(super) fn publish(
                     work.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {
                     let proposal = input.propose(*index, affected, start, auction);
-                    if sender
-                        .send(proposal)
-                        .is_err()
-                    {
+                    if sender.send(proposal).is_err() {
                         break;
                     }
                 }
@@ -837,7 +818,9 @@ pub(super) fn publish(
         }
         // A timed-out active assembly has zero evaluated columns. The
         // completed branch still has the full funding and depth certificate.
-        let qualified = results.values().any(|result| matches!(result, Proposal::Qualified(_)));
+        let qualified = results
+            .values()
+            .any(|result| matches!(result, Proposal::Qualified(_)));
         let joint = match auction.funded.get().filter(|_| qualified) {
             Some(funded) if priced.decision.timed_out => funded,
             Some(funded) => {
@@ -846,15 +829,7 @@ pub(super) fn publish(
             }
             None => &priced.joint,
         };
-        if joint
-            .problem
-            .portfolio_a
-            .coefficients
-            .iter()
-            .any(|entry| entry.column < joint.columns.len() && entry.value.is_negative())
-        {
-            return Err("a portfolio row credits unexecuted contingent proceeds".into());
-        }
+        joint.require_debits()?;
         let mut bids = Vec::new();
         if priced.decision.tier.is_some() {
             bids.push(input.bid(&priced, None, &BTreeSet::new())??);
@@ -880,10 +855,10 @@ pub(super) fn publish(
             limit: input.selection_limit,
             completed: 0,
         };
-        let chosen = select(joint, &joint.hold, &bids, &mut search)?;
-        let mut reserved = joint.hold.clone();
+        let mut armed = Armed::new();
+        let chosen = select(joint, &armed, &bids, &mut search)?;
         for &i in &chosen {
-            reserved = combined(joint, &reserved, &bids[i])?.ok_or("invalid selection")?;
+            armed.extend(bids[i].units.iter().cloned());
         }
         let mut displaced = None;
         let mut selected = Vec::new();
@@ -931,17 +906,17 @@ pub(super) fn publish(
                         let law = &input.contingent[*index];
                         let affected = affected_claims(law, &outputs, &listings);
                         let input = &input;
-                        let reserved = &reserved;
+                        let reserved = &armed;
                         handles.push(scope.spawn(move || {
-                            let credal = replace(input.branch_base, law)?;
-                            let mut residual = desk::outcome::joint::assemble(
-                                input.scoped,
-                                input.bankroll,
-                                &credal,
-                                rates,
-                            )?;
+                            let credal = input.credal.replace(law)?;
+                            let Some(mut residual) =
+                                auction.cut.assemble_bounded(&credal, rates, cutoff)?
+                            else {
+                                return Ok(Proposal::Interrupted);
+                            };
                             coordinates(joint, &residual)?;
                             let decision = input.search_remaining(
+                                auction,
                                 &mut residual,
                                 reserved,
                                 cutoff,
@@ -975,13 +950,17 @@ pub(super) fn publish(
             }
             smaller.sort_by(rank);
             if !smaller.is_empty() && !search.stopped() {
-                let chosen = select(joint, &reserved, &smaller, &mut search)?;
+                let chosen = select(joint, &armed, &smaller, &mut search)?;
                 for (i, bid) in smaller.into_iter().enumerate() {
                     if chosen.binary_search(&i).is_ok() {
+                        armed.extend(bid.units.iter().cloned());
                         selected.push(bid);
                     }
                 }
             }
+        }
+        if !selected.is_empty() && !joint.can_arm(&armed)? {
+            return Err("selected contingent portfolio lost its funding certificate".into());
         }
         selected.sort_by_key(|bid| bid.index);
         if priced.decision.tier.is_some() && !selected.iter().any(|bid| bid.index.is_none()) {
@@ -1175,7 +1154,10 @@ fn bind_freshness(
                 .ok_or("book revision differs from the selected market clock")?
         }
         GuardSource::Stream { party, quantity } => {
-            let key = (view::scoped_key(party.id()), view::scoped_key(quantity.id()));
+            let key = (
+                view::scoped_key(party.id()),
+                view::scoped_key(quantity.id()),
+            );
             if clocks.measurement(&key, input.publication.cut) != Some(raw) {
                 return Err("measurement differs from the selected market clock".into());
             }
@@ -1293,11 +1275,12 @@ mod tests {
             claims: vec![("observed".into(), listing.clone())],
             guards: Vec::new(),
             valid_until_ns: 1,
-            credal: CredalSet::vacuous(),
+            credal: desk::outcome::credal::CredalSet::vacuous(),
         };
-        let revised = replace(&prior, &branch).unwrap();
-        assert!(matches!(&revised.laws[..], [Law::World { at, .. }] if at == &[event("other")]));
+        let book = LawBook::new(&prior, &[]);
+        let revised = book.replace(&branch).unwrap();
+        assert!(matches!(revised.settlement().collect::<Vec<_>>().as_slice(), [Law::World { at, .. }] if at == &[event("other")]));
         branch.credal.laws.push(bound(vec![event("other")]));
-        assert!(replace(&prior, &branch).is_err());
+        assert!(book.replace(&branch).is_err());
     }
 }

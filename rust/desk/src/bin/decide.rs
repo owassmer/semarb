@@ -422,36 +422,42 @@ fn seed_digest(
     h.finalize().into()
 }
 
-fn snapshot_seed_evidence(tally: &Tally, chain: [u8; 32]) -> SeedEvidence {
-    let source = SeedSource {
-        first_ns: tally.first_ns,
-        through_ns: tally.through_ns,
-        cut: tally.cut,
-        chain,
-        parent: tally.seed_digest,
-    };
-    let fills: Vec<(desk::outcome::fills::Kind, SeedFillCount)> = tally
-        .fills
-        .kinds
-        .iter()
-        .map(|(k, c)| (k.clone(), c.clone()))
-        .collect();
-    let rewards: Vec<(desk::outcome::reward::Kind, desk::outcome::reward::Count)> = tally
-        .rewards
-        .kinds
-        .iter()
-        .map(|(k, c)| (k.clone(), c.clone()))
-        .collect();
-    let sleeves = tally.sleeves.clone();
-    let digest = hex(&seed_digest(&source, &fills, &rewards, &sleeves));
-    SeedEvidence {
-        schema: 3,
-        source,
-        fills,
-        rewards,
-        sleeves,
-        digest,
+// Pin the measured state at the exact cited cut. Only the checkpoint
+// writer needs ordered vectors and the v3 hash, after publication.
+struct FrozenSeed {
+    source: SeedSource,
+    fills: Arc<BTreeMap<desk::outcome::fills::Kind, SeedFillCount>>,
+    rewards: Arc<BTreeMap<desk::outcome::reward::Kind, desk::outcome::reward::Count>>,
+    sleeves: SleeveLedger,
+}
+
+impl FrozenSeed {
+    fn capture(tally: &Tally, chain: [u8; 32]) -> Self {
+        Self {
+            source: SeedSource {
+                first_ns: tally.first_ns,
+                through_ns: tally.through_ns,
+                cut: tally.cut,
+                chain,
+                parent: tally.seed_digest,
+            },
+            fills: tally.fills.kinds.clone(),
+            rewards: tally.rewards.kinds.clone(),
+            sleeves: tally.sleeves.clone(),
+        }
     }
+
+    fn finish(self) -> SeedEvidence {
+        let Self { source, fills, rewards, sleeves } = self;
+        let fills: Vec<_> = fills.iter().map(|(k, c)| (k.clone(), c.clone())).collect();
+        let rewards: Vec<_> = rewards.iter().map(|(k, c)| (k.clone(), c.clone())).collect();
+        let digest = hex(&seed_digest(&source, &fills, &rewards, &sleeves));
+        SeedEvidence { schema: 3, source, fills, rewards, sleeves, digest }
+    }
+}
+
+fn snapshot_seed_evidence(tally: &Tally, chain: [u8; 32]) -> SeedEvidence {
+    FrozenSeed::capture(tally, chain).finish()
 }
 
 fn load_seed_evidence(path: &Path) -> Result<SeedEvidence, String> {
@@ -531,8 +537,8 @@ fn install_measurements(tally: &mut Tally, seed: &SeedEvidence) -> Result<[u8; 3
             return Err("inconsistent measured reward counts".into());
         }
     }
-    tally.fills.kinds = measured;
-    tally.rewards.kinds = rewards;
+    tally.fills.kinds = Arc::new(measured);
+    tally.rewards.kinds = Arc::new(rewards);
     tally.sleeves = seed.sleeves.clone();
     Ok(computed)
 }
@@ -762,16 +768,16 @@ fn prepare_at(
         *scoped.refusals.entry(reason).or_default() += n;
     }
     // Pricing and arrival share the same contingent settlement coordinates.
-    let mut credal = credal.with(obs_laws);
+    let mut active_only = CredalSet::vacuous();
     let (fill_laws, refused) = fills.laws_indexed(view, &scoped, &forecast_delta, &books, &mut state.fills)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let fill_law_count = fill_laws.laws.len();
-    credal = credal.with(fill_laws);
+
     // Latent reads and incentives are contemporaneous. Only the settlement
     // and fill prefix can be conditioned on a future observation.
-    let branch_laws = credal.laws.len();
+    let branch_laws = credal.laws.len() + obs_law_count + fill_law_count;
     // Optional live Z* `JointRead`s (strictly opt-in via `--zstar-reads`, zero auto-discover).
     let mut zstar_law_count = 0usize;
     let mut predicted_orders = Vec::new();
@@ -779,7 +785,7 @@ fn prepare_at(
         let z_laws = CredalSet::from_reads(evidence.zstar_reads, cut)?;
         zstar_law_count = z_laws.laws.len();
         predicted_orders.extend(evidence.zstar_reads.iter().flat_map(|read| read.orders.iter().cloned()));
-        credal = credal.with(z_laws);
+        active_only = active_only.with(z_laws);
     }
     // Retained reward and adverse fills refer to the same exposure horizon.
     let (reward_laws, refused) = rewards.laws(view, &scoped, fills, &at_ns)?;
@@ -797,7 +803,7 @@ fn prepare_at(
             None
         }
     }).collect();
-    credal = credal.with(reward_laws);
+    active_only = active_only.with(reward_laws);
 
     let selection_limit = evidence.selection_limit;
     let interrupted_branches = evidence.interrupted_branches;
@@ -816,7 +822,7 @@ fn prepare_at(
     let semantic_revision = evidence.semantic_delta.revision;
     let semantic_revision_claims = evidence.semantic_delta.changed_claims.len();
     let semantic_lowered_claims = evidence.semantic_delta.lowered_claims;
-    let system_one = lowered_summary(&evidence.census, &evidence.totals, lowered, &credal);
+    let system_one = lowered_summary(&evidence.census, &evidence.totals, lowered, branch_laws + active_only.laws.len());
     let sleeves = evidence.sleeves.clone();
     let realized_cash = sleeves.realized_cash(&view.view);
     let series = evidence.obs.paths.len();
@@ -856,12 +862,15 @@ fn prepare_at(
                 ActKind::UnwindPosition | ActKind::Hold | ActKind::CancelOrder => Sleeve::SpreadMm,
             }
         };
+        let laws = desk::outcome::joint::LawBook::new(
+            credal.laws.iter().chain(&obs_laws.laws).chain(&fill_laws.laws),
+            &active_only.laws,
+        );
         conditional::publish(conditional::Pricing {
                 scoped: &scoped,
                 bankroll: &bankroll,
-                credal: &credal,
+                credal: &laws,
                 contingent: &conditional,
-                branch_base: &credal.laws[..branch_laws],
                 selection_limit,
                 interrupted_branches,
                 repriced_branches,
@@ -1336,7 +1345,9 @@ fn economics(
         (Some(a),Some(b)) => Some(a.max(b)),
         _ => None,
     };
-    for (j,(column,units)) in joint.columns.iter().zip(&decision.units).enumerate() {
+    for &j in &decision.changed {
+        let column = &joint.columns[j];
+        let units = &decision.units[j];
         let added = units.sub(&column.hold);
         if !added.is_positive() { continue; }
         let terms = column.unit.iter().find_map(|leg| {
@@ -1439,7 +1450,8 @@ fn record(
         "same_law_lower": decision.same_law_lower.as_ref().map(ratio),
         "search_interrupted": decision.timed_out,
         "scopes": scoped.menus.len(),
-        "columns_total": joint.columns.len(),
+        "columns_total": joint.columns.len() + joint.projected_columns(),
+        "columns_projected": joint.projected_columns(),
         "credal_rows": joint.problem.domain.bounds.len(),
         "generated": decision.generated,
         "rounds": decision.rounds,
@@ -1451,10 +1463,9 @@ fn record(
 
 fn decision_acts(joint: &Joint, decision: &Decision, scoped: &Scoped) -> Vec<Value> {
     let mut columns = Vec::new();
-    for (c, (column, units)) in joint.columns.iter().zip(&decision.units).enumerate() {
-        if *units == column.hold {
-            continue;
-        }
+    for &c in &decision.changed {
+        let column = &joint.columns[c];
+        let units = &decision.units[c];
         let source = match &column.source {
             Source::Menu { scope, alternative } => {
                 json!({"menu": hex(&scoped.menus[*scope].id), "alternative": alternative})
@@ -1477,13 +1488,13 @@ fn decision_acts(joint: &Joint, decision: &Decision, scoped: &Scoped) -> Vec<Val
 /// What System One stated at the cut, as the decision used it: its claims and readings, its
 /// factors in `Γ` and `K`, the laws `K` took from them, its walls, and every observation it
 /// lowered to no factor, by why.
-fn lowered_summary(census: &Value, totals: &Totals, lowered: &LoweredJointRelation, credal: &CredalSet) -> Value {
+fn lowered_summary(census: &Value, totals: &Totals, lowered: &LoweredJointRelation, law_count: usize) -> Value {
     json!({
         "claims": lowered.claims.len(),
         "competing_readings": totals.competing,
         "factors": lowered.factors.len(),
         "credal_factors": lowered.credal_factors.len(),
-        "credal_laws": credal.laws.len(),
+        "credal_laws": law_count,
         "walls": lowered.walls.len(),
         "credal_walls": lowered.credal_walls.len(),
         "unlowered": totals.unlowered,
@@ -1550,7 +1561,6 @@ struct Tally {
     reset_market: bool,
     one: SystemOne,
     kept: Option<Publication>,
-    census: Option<Value>,
     obs: ObservationHead,
     panel: Markout,
     fills: Fills,
@@ -1578,7 +1588,6 @@ impl Tally {
             reset_market: true,
             one: SystemOne::new(SYSTEM_ONE)?.with_bodies(bodies),
             kept: None,
-            census: None,
             obs: ObservationHead::new(&source_risk(1)),
             // Only issue counterfactual orders on routes with a measured delay, at that arrival
             // horizon alone (zero wasted burst work before latency reports arrive).
@@ -1678,9 +1687,6 @@ impl Tally {
     }
 
     fn apply_semantics(&mut self, view: &View, events: &[view::Event]) -> Result<(), String> {
-        if events.iter().any(|e| semantic_event(e) && !matches!(e, view::Event::StreamTick { .. })) {
-            self.census = None;
-        }
         self.one.apply_transition(view, events)
     }
 
@@ -1709,7 +1715,6 @@ impl Tally {
         for event in &receipt.events {
             if !matches!(event, view::Event::StreamTick { .. }) {
                 self.s1_view.apply(receipt.seq, receipt.stamp, event);
-                self.census = None;
             }
         }
         self.one.apply_transition(&self.s1_view, &receipt.events)
@@ -1819,9 +1824,7 @@ impl Tally {
         }
         match &mut self.kept {
             Some(kept) => {
-                if !kept.update(&mut self.one)?.is_empty() {
-                    self.census = None;
-                }
+                kept.update(&mut self.one)?;
             }
             None => self.kept = Some(Publication::start(&mut self.one)?),
         }
@@ -1834,10 +1837,7 @@ impl Tally {
         h.update(self.fills.digest());
         h.update(self.rewards.digest());
         h.update(self.sleeves.digest());
-        if let Some(cached) = &self.census {
-            return (cached.clone(), h.finalize().into());
-        }
-        let census = self.one.census();
+        let census = self.one.decision_census();
         let census_json = json!({
             "listings": census.listings,
             "unread": census.unread,
@@ -1852,7 +1852,6 @@ impl Tally {
             "unexplained": census.unexplained,
             "refuted_kinds": census.refuted_kinds,
         });
-        self.census = Some(census_json.clone());
         (census_json, h.finalize().into())
     }
 
@@ -1917,15 +1916,24 @@ impl Tally {
 /// The version System One's statements name in the decider.
 const SYSTEM_ONE: &str = "decide";
 
-/// The decision lane's request for one record.
-fn lane_request(cut: u64, record: &Value) -> Value {
-    json!({
-        "kind": "economic_decision",
-        "cut": cut,
-        "schema": ECONOMIC_INLINE_SCHEMA,
-        "decision": record,
-        "evidence_seqs": [],
-    })
+/// Serialize the priced record by reference directly into the lane buffer.
+/// Keep canonical map order for byte-identical decision receipts.
+fn lane_request(cut: u64, decision: &Value) -> Result<Vec<u8>, String> {
+    #[derive(Serialize)]
+    struct Request<'a> {
+        cut: u64,
+        decision: &'a Value,
+        evidence_seqs: [u64; 0],
+        kind: &'static str,
+        schema: u16,
+    }
+    serde_json::to_vec(&Request {
+        cut,
+        decision,
+        evidence_seqs: [],
+        kind: "economic_decision",
+        schema: ECONOMIC_INLINE_SCHEMA,
+    }).map_err(|e| format!("encode decision: {e}"))
 }
 
 fn options(args: &[String]) -> Result<BTreeMap<String, String>, String> {
@@ -1956,7 +1964,7 @@ use history::advance_replica_forward;
 struct SubmitJob {
     cut: u64,
     made: Result<Made, String>,
-    seed: Option<SeedEvidence>,
+    seed: Option<FrozenSeed>,
     timeout: Duration,
 }
 
@@ -1999,7 +2007,7 @@ impl Portfolio {
         Ok(Some(SubmitJob {
             cut,
             made,
-            seed: Some(snapshot_seed_evidence(tally, chain)),
+            seed: Some(FrozenSeed::capture(tally, chain)),
             timeout: started.elapsed().max(Duration::from_secs(1)),
         }))
     }
@@ -2047,10 +2055,10 @@ fn submitter_loop(
         let mut recorded_ledger = None;
         match job.made {
             Ok(made) => {
-                let request = lane_request(job.cut, &made.record);
+                let request = lane_request(job.cut, &made.record)?;
                 let recording_started = tape::clock::now().monotonic_ns;
                 let recorded = decisions
-                    .send_within(request.to_string().as_bytes(), job.timeout)
+                    .send_within(&request, job.timeout)
                     .map_err(|e| e.to_string());
                 let recording_finished = tape::clock::now().monotonic_ns;
                 let mut sent = Vec::new();
@@ -2091,8 +2099,8 @@ fn submitter_loop(
             }
         }
         out.flush().map_err(|e| e.to_string())?;
-        if let (Some(path), Some(seed)) = (&state_path, &job.seed) {
-            save_seed_evidence(path, seed)?;
+        if let (Some(path), Some(seed)) = (&state_path, job.seed) {
+            save_seed_evidence(path, &seed.finish())?;
         }
         let (lock, _) = &*slot;
         let mut guard = lock.lock().map_err(|_| "the submitter lock is poisoned")?;
@@ -2601,7 +2609,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     guard.pending = Some(SubmitJob {
                         cut,
                         made: Err(reason),
-                        seed: Some(snapshot_seed_evidence(&tally, chain)),
+                        seed: Some(FrozenSeed::capture(&tally, chain)),
                         timeout: started.elapsed().max(Duration::from_secs(1)),
                     });
                     cvar.notify_one();
@@ -3673,8 +3681,17 @@ mod tests {
                 |state, link| {
                     if let Some(job) = portfolio.ready(state, link, false, |_| Ok(()))? {
                         assert_eq!(job.cut, cut);
-                        assert_eq!(job.made?.record["cut"], cut);
-                        let seed = job.seed.ok_or("missing handoff seed")?;
+                        let record = job.made?.record;
+                        assert_eq!(record["cut"], cut);
+                        let expected = json!({
+                            "kind": "economic_decision",
+                            "cut": cut,
+                            "schema": ECONOMIC_INLINE_SCHEMA,
+                            "decision": record,
+                            "evidence_seqs": [],
+                        });
+                        assert_eq!(lane_request(cut, &record)?, expected.to_string().as_bytes());
+                        let seed = job.seed.ok_or("missing handoff seed")?.finish();
                         assert_eq!(seed.source.chain, chain);
                         assert_eq!(seed.source.cut, cut);
                         assert!(delivered.replace(seed.digest).is_none());
@@ -4146,7 +4163,7 @@ mod tests {
         };
         // Only the measured 100-lot whole fills can support a 25-lot unwind.
         let mut fills = Fills::default();
-        fills.kinds.insert(
+        Arc::make_mut(&mut fills.kinds).insert(
             FillKind {
                 origin: "polymarket-us".into(),
                 buy: false,
@@ -4166,7 +4183,7 @@ mod tests {
                 unpaid_whole: 0,
             },
         );
-        fills.kinds.insert(
+        Arc::make_mut(&mut fills.kinds).insert(
             FillKind {
                 origin: "polymarket-us".into(),
                 buy: false,
@@ -4285,10 +4302,9 @@ mod tests {
                      contingent: &[desk::outcome::observation::ConditionalLaw]| conditional::price(conditional::Pricing {
             scoped,
             bankroll: &bankroll,
-            credal: prior,
+            credal: &desk::outcome::joint::LawBook::new(&prior.laws, &[]),
             rates: &rates,
             contingent,
-            branch_base: &prior.laws,
             selection_limit: None,
             interrupted_branches,
             repriced_branches: BTreeMap::new(),
@@ -4394,7 +4410,7 @@ mod tests {
             spread: Some("1/50".into()),
             quantity: "25/2".into(),
         };
-        t1.fills.kinds.insert(
+        Arc::make_mut(&mut t1.fills.kinds).insert(
             fk.clone(),
             FillCount {
                 first: 0,
@@ -4413,7 +4429,7 @@ mod tests {
             tail_price: true,
             spread_tier: Some(0),
         };
-        t1.rewards.kinds.insert(
+        Arc::make_mut(&mut t1.rewards.kinds).insert(
             rk.clone(),
             RewCount {
                 first: 0,
@@ -4425,7 +4441,15 @@ mod tests {
         t1.cut = 42_000;
 
         let path = scratch("seed").with_extension("state.json");
-        let seed = snapshot_seed_evidence(&t1, [1; 32]);
+        let expected = snapshot_seed_evidence(&t1, [1; 32]);
+        let frozen = FrozenSeed::capture(&t1, [1; 32]);
+        assert!(Arc::ptr_eq(&frozen.fills, &t1.fills.kinds));
+        assert!(Arc::ptr_eq(&frozen.rewards, &t1.rewards.kinds));
+        t1.cut += 1;
+        Arc::make_mut(&mut t1.fills.kinds).clear();
+        Arc::make_mut(&mut t1.rewards.kinds).clear();
+        let seed = frozen.finish();
+        assert_eq!(serde_json::to_vec(&seed).unwrap(), serde_json::to_vec(&expected).unwrap());
         save_seed_evidence(&path, &seed).expect("save seed");
         let loaded = load_seed_evidence(&path).expect("load seed");
         assert_eq!(loaded.digest, seed.digest);
