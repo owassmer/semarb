@@ -1519,6 +1519,7 @@ const WAL_OVERHEAD_BYTES: usize = 384;
 #[derive(Clone)]
 struct PreparedSubmission {
     prepared: Arc<PreparedWire>,
+    grant: Option<Arc<GrantBytes>>,
     deadline_monotonic_ns: u64,
     authorized: Option<Arc<view::Exercise>>,
 }
@@ -1594,6 +1595,7 @@ impl NativeWire {
             write_decision_json_bytes(&mut out, decision);
         }
         Ok(PreparedSubmission {
+            grant: None,
             prepared: Arc::new(PreparedWire { wire: self, wal: out, liquidity_at, debit, loss }),
             deadline_monotonic_ns,
             authorized: None,
@@ -1647,6 +1649,11 @@ fn write_reading_json_bytes(
 
 fn write_byte_array_json(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'[');
+    write_byte_list(out, bytes);
+    out.push(b']');
+}
+
+fn write_byte_list(out: &mut Vec<u8>, bytes: &[u8]) {
     for (idx, b) in bytes.iter().enumerate() {
         if idx > 0 {
             out.push(b',');
@@ -1659,7 +1666,66 @@ fn write_byte_array_json(out: &mut Vec<u8>, bytes: &[u8]) {
         }
         out.push(b'0' + b % 10);
     }
-    out.push(b']');
+}
+
+/// The WAL holds the complete canonical Exercise as a JSON byte array.
+/// Keep the sections between changing words in final decimal form.
+struct GrantBytes {
+    fixed: Vec<Vec<u8>>,
+    scratch: std::sync::Mutex<Vec<u8>>,
+}
+
+impl GrantBytes {
+    fn prepare(exercise: &view::Exercise) -> Self {
+        use view::encoding::Encoded;
+        let mut fixed = Vec::with_capacity(2 + 2 * exercise.reads.len());
+        let mut bytes = Vec::with_capacity(64);
+        let mut store = |bytes: &mut Vec<u8>| {
+            let mut part = Vec::with_capacity(bytes.len() * 4);
+            write_byte_list(&mut part, bytes);
+            fixed.push(part);
+            bytes.clear();
+        };
+        exercise.request.encode_action(&mut bytes);
+        store(&mut bytes);
+        exercise.request.encode_authority(&mut bytes);
+        exercise.reads.len().encode(&mut bytes);
+        for read in &exercise.reads {
+            read.encode_source(&mut bytes);
+            store(&mut bytes);
+            read.encode_binding(&mut bytes);
+            store(&mut bytes);
+            read.encode_age(&mut bytes);
+        }
+        store(&mut bytes);
+        Self { fixed, scratch: std::sync::Mutex::new(bytes) }
+    }
+
+    fn write(&self, out: &mut Vec<u8>, exercise: &view::Exercise) -> Result<(), String> {
+        if self.fixed.len() != 2 + 2 * exercise.reads.len() {
+            return Err("grant_read_count_changed".into());
+        }
+        let mut bytes = self.scratch.try_lock().map_err(|_| "grant_in_use")?;
+        out.push(b'[');
+        out.extend_from_slice(&self.fixed[0]);
+        let mut append = |bytes: &mut Vec<u8>, tail: &[u8]| {
+            out.push(b',');
+            write_byte_list(out, bytes);
+            bytes.clear();
+            out.push(b',');
+            out.extend_from_slice(tail);
+        };
+        exercise.request.encode_deadline(&mut bytes);
+        append(&mut bytes, &self.fixed[1]);
+        for (read, pair) in exercise.reads.iter().zip(self.fixed[2..].as_chunks::<2>().0) {
+            read.encode_sequence(&mut bytes);
+            append(&mut bytes, &pair[0]);
+            read.encode_publication(&mut bytes);
+            append(&mut bytes, &pair[1]);
+        }
+        out.push(b']');
+        Ok(())
+    }
 }
 
 fn write_decision_json_bytes(out: &mut Vec<u8>, d: &view::DecisionRef) {
@@ -1704,11 +1770,8 @@ fn write_prepared_wal_bytes(
     }
     out.extend_from_slice(&prep.prepared.wal[prep.prepared.liquidity_at..]);
     if let Some(request) = &prep.authorized {
-        use view::encoding::Encoded;
-        let mut bytes = Vec::new();
-        request.encode(&mut bytes);
         out.extend_from_slice(b",\"authorized_request\":");
-        write_byte_array_json(&mut out, &bytes);
+        prep.grant.as_ref().ok_or("grant_not_prepared")?.write(&mut out, request)?;
     }
     out.extend_from_slice(b",\"admitted\":");
     write_reading_json_bytes(

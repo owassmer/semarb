@@ -385,6 +385,29 @@ mod tests {
         assert!(decode(&bytes).is_some_and(|decoded| decoded == good));
         bytes.pop();
         assert!(decode(&bytes).is_none());
+        // Exact cold encoding must survive varying LEB lengths and both
+        // validity tags, including repeated authorization on the same slot.
+        let mut template = good.clone();
+        view::encoding::GrantTrigger::reset(&mut template);
+        let wal = super::super::GrantBytes::prepare(&template);
+        for value in [0, 1, 127, 128, 16_384, u64::MAX] {
+            let mut exercise = good.clone();
+            exercise.request.deadline_monotonic_ns = value;
+            for read in &mut exercise.reads {
+                read.cell_sequence = value;
+                read.cut = value;
+                read.stamp = Stamp { wall_ns: value, monotonic_ns: value };
+            }
+            exercise.reads[0].valid_ns = (value != 0).then_some(value);
+            let mut written = Vec::new();
+            wal.write(&mut written, &exercise).unwrap();
+            let mut canonical = Vec::new();
+            exercise.encode(&mut canonical);
+            assert_eq!(written, serde_json::to_vec(&canonical).unwrap());
+        }
+        assert!(wal.write(&mut Vec::new(), &Exercise {
+            request: good.request.clone(), reads: Vec::new(),
+        }).is_err());
         let pinned = reader.lock().unwrap().bind(&good, true).unwrap();
         assert_eq!(pinned.validate(&good, 13, 99), Ok(()));
         assert_eq!(pinned.target(&good).unwrap().unwrap().0, book);

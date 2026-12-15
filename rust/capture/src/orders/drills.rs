@@ -4300,9 +4300,12 @@ mod plane1_custody_drills {
                 "submission refused: grant_witness_changed"
             );
         }
-        let take_ack = submitter
-            .send(&bytes)
-            .expect("taking order on unpinned KXKA must pin via catalog and admit via SHM cell");
+        let socket = submitter.prepare().expect("connect the prepared slot");
+        let trigger_ns = clock::now().monotonic_ns;
+        let take_ack = socket.start(bytes, || clock::now().monotonic_ns < order.deadline_monotonic_ns)
+            .and_then(|frame| frame.finish(|| clock::now().monotonic_ns < order.deadline_monotonic_ns))
+            .expect("submit prepared trigger")
+            .finish().expect("admit against the prebound listing and market");
         assert!(!take_ack.is_empty(), "take ack: {take_ack:?}");
 
         // B. Resting post_only order on KXKA (zero book read) + GuardBreach cancel (< 5 ms).
@@ -4468,6 +4471,34 @@ mod plane1_custody_drills {
         drop(catalog_srv);
         drop(cells_writer);
         let _ = fs::remove_file(&cells_path);
+
+        // Only the durable transport receipt identifies the final TLS write.
+        // The trigger here is a retry after the adversarial controls above.
+        let mut tape = TapeReader::open(&dir).expect("read transport");
+        let mut intent = None;
+        let mut flush = None;
+        while let Some(env) = tape.read_next().unwrap() {
+            if matches!(&env.record, Record::OrderIntent { client_order_id, .. }
+                if client_order_id == &order.client_order_id)
+            {
+                assert!(intent.replace(env.seq.0).is_none());
+            }
+            if matches!(&env.record, Record::Frame { origin, channel, .. }
+                if origin == "capture" && channel == intake::transport::CHANNEL)
+            {
+                let receipt = intake::transport::decode(&env).unwrap();
+                if receipt.client_order_id == order.client_order_id {
+                    assert_eq!(Some(receipt.intent_seq), intent);
+                    assert_eq!(receipt.run_id, run_id);
+                    assert_eq!(receipt.write_outcome, intake::transport::WriteOutcome::Flushed);
+                    assert!(trigger_ns <= receipt.write_start_monotonic_ns);
+                    assert!(receipt.write_end_monotonic_ns < order.deadline_monotonic_ns);
+                    assert!(flush.replace(receipt.write_end_monotonic_ns).is_none());
+                }
+            }
+        }
+        let written = flush.expect("missing prepared order TLS write");
+        eprintln!("plane1_custody prepared retry to TLS flush ns={}", written - trigger_ns);
 
         // F. Cold `Auditor::open_custody` with ZERO Plane 3 socket and ZERO SHM file!
         let mut auditor =

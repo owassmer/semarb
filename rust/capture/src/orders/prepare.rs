@@ -311,7 +311,7 @@ impl Context {
             } else {
                 Err("alternative_incomplete")
             };
-            for (i, wire, account, market) in members {
+            for (i, mut wire, account, market) in members {
                 let template = templates[i].clone();
                 let id = template.request.client_order_id.clone();
                 let group = match &group {
@@ -321,6 +321,7 @@ impl Context {
                         continue;
                     }
                 };
+                wire.grant = Some(Arc::new(GrantBytes::prepare(&template)));
                 let slot = Arc::new(Slot {
                     cancel: matches!(template.request.act, Act::Cancel { .. }),
                     template: std::sync::Mutex::new(Arc::new(template)),
