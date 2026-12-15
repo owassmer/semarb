@@ -448,6 +448,20 @@ fn declare_product(channel: &str, events: &mut Vec<Event>, p: &Value, pid: &str)
                 });
             }
         }
+        for (field, term_key, registry) in [
+            ("contract_root_unit", b"contract_root_unit".as_slice(), b"coinbase contract_root_unit".as_slice()),
+            ("contract_code", b"contract_code".as_slice(), b"coinbase contract_code".as_slice()),
+            ("futures_asset_type", b"futures_asset_type".as_slice(), b"coinbase futures_asset_type".as_slice()),
+        ] {
+            if let Some(raw) = fpd.get(field).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", term_key)),
+                    value: ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(registry, raw.as_bytes())),
+                    },
+                });
+            }
+        }
     }
     events.push(Event::ListingDeclared {
         listing: listing(pid),
@@ -1484,5 +1498,57 @@ mod tests {
             Event::PositionEvidence { account, fact: view::PositionFact::PostingInputs { .. }, .. }
                 if account == "cb-acct:fcm"
         )));
+    }
+
+    #[test]
+    fn cde_future_declares_contract_root_unit_and_code_from_recorded_fixture() {
+        let raw = include_str!("../../../rows/evidence/fixtures/coinbase/rest_product_cde_future.json");
+        let fixture: Value = serde_json::from_str(raw).expect("fixture json");
+        let payload = serde_json::to_vec(fixture.get("payload").expect("payload")).expect("bytes");
+        let evs = decode("rest/products", "", 0, &payload).expect("decode cde product");
+        let params = evs
+            .iter()
+            .find_map(|ev| {
+                if let Event::ListingDeclared { params, .. } = ev {
+                    Some(params)
+                } else {
+                    None
+                }
+            })
+            .expect("listing declared");
+        let has = |term: &[u8], reg: &[u8], code: &[u8]| {
+            params.iter().any(|p| {
+                p.quantity.id().registry() == b"term"
+                    && p.quantity.id().code() == term
+                    && matches!(
+                        &p.value,
+                        ParamValue::Quantity { quantity }
+                            if quantity.id().registry() == reg && quantity.id().code() == code
+                    )
+            })
+        };
+        assert!(has(b"contract_root_unit", b"coinbase contract_root_unit", b"BTC"));
+        assert!(has(b"contract_code", b"coinbase contract_code", b"BIP"));
+        assert!(has(
+            b"futures_asset_type",
+            b"coinbase futures_asset_type",
+            b"FUTURES_ASSET_TYPE_CRYPTO"
+        ));
+        // Adversarial: spot product with no future_product_details emits no contract_root_unit.
+        let spot = br#"{"products":[{"product_id":"BTC-USD","product_type":"SPOT","base_currency_id":"BTC","quote_currency_id":"USD","price_increment":"0.01","base_increment":"0.00000001"}]}"#;
+        let spot_evs = decode("rest/products", "", 0, spot).expect("spot");
+        let spot_params = spot_evs
+            .iter()
+            .find_map(|ev| {
+                if let Event::ListingDeclared { params, .. } = ev {
+                    Some(params)
+                } else {
+                    None
+                }
+            })
+            .expect("spot listing");
+        assert!(!spot_params
+            .iter()
+            .any(|p| p.quantity.id().code() == b"contract_root_unit"));
     }
 }

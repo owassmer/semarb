@@ -130,6 +130,13 @@ pub enum Law {
         rows: Vec<Vec<Option<Resolution>>>,
         lower: Q,
     },
+    /// Certified combination relation `output = at_least(n - allowed_misses, legs)` lowered
+    /// into linear cross-scope Fréchet inequalities over separate scopes (zero 3^N Cartesian blowup).
+    Combination {
+        output: Key,
+        legs: Vec<(Key, bool)>,
+        allowed_misses: u64,
+    },
     /// `lower <= P(every part holds) <= upper`, for the orders the parts name sent together.
     Event { parts: Vec<Part>, lower: Q, upper: Q },
     /// Probability of any execution, including a partial, for all sizes
@@ -247,6 +254,17 @@ impl CredalSet {
         let risk = super::observation::q_f64(risk);
         let mut laws = Vec::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
+        for factor in &lowered.factors {
+            if let Allowed::Function { program } = &factor.allowed {
+                if let Some(combo) = extract_combination(&factor.claims, program.graph()) {
+                    laws.push(Law::Combination {
+                        output: combo.output,
+                        legs: combo.legs,
+                        allowed_misses: combo.allowed_misses,
+                    });
+                }
+            }
+        }
         for factor in &lowered.credal_factors {
             let Allowed::Rows(rows) = &factor.allowed else {
                 *refusals
@@ -310,4 +328,146 @@ impl CredalSet {
         self.laws.extend(other.laws);
         self
     }
+}
+
+struct CombinationSpec {
+    output: Key,
+    legs: Vec<(Key, bool)>,
+    allowed_misses: u64,
+}
+
+/// Extract `(output, legs_with_polarity, allowed_misses)` from a venue-declared
+/// `combination_program` graph so arbitrary-arity combinations lower into O(n) linear
+/// cross-scope Fréchet constraints without materializing 3^n joint world tables.
+fn extract_combination(
+    claims: &[reading::semantic::egraph::ClaimKey],
+    graph: &reading::formula::Graph,
+) -> Option<CombinationSpec> {
+    use reading::formula::ValueExpr as E;
+    let (out_claim, leg_claims) = claims.split_last()?;
+    if leg_claims.is_empty() {
+        return None;
+    }
+    let [flow] = graph.flows.as_slice() else {
+        return None;
+    };
+    fn parse_hit(expr: &E) -> Option<(usize, bool)> {
+        if let E::Input { name } = expr {
+            let bytes = name.as_bytes();
+            if bytes.get(..3) != Some(b"leg") {
+                return None;
+            }
+            let tail = match std::str::from_utf8(bytes.get(3..)?) {
+                Ok(s) => s,
+                Err(_) => return None,
+            };
+            let idx = match tail.parse::<usize>() {
+                Ok(n) => n,
+                Err(_) => return None,
+            };
+            return Some((idx, true));
+        }
+        if let E::Add { a, b } = expr {
+            if let (E::Const { value }, E::Neg { a: inner }) = (&**a, &**b) {
+                if *value == Q::one() {
+                    let (idx, true) = parse_hit(inner)? else {
+                        return None;
+                    };
+                    return Some((idx, false));
+                }
+            }
+            if let (E::Neg { a: inner }, E::Const { value }) = (&**a, &**b) {
+                if *value == Q::one() {
+                    let (idx, true) = parse_hit(inner)? else {
+                        return None;
+                    };
+                    return Some((idx, false));
+                }
+            }
+        }
+        None
+    }
+    fn collect_mul<'a>(expr: &'a E, out: &mut Vec<&'a E>) {
+        if let E::Mul { a, b } = expr {
+            collect_mul(a, out);
+            collect_mul(b, out);
+        } else {
+            out.push(expr);
+        }
+    }
+    fn collect_add<'a>(expr: &'a E, out: &mut Vec<&'a E>) {
+        if let E::Add { a, b } = expr {
+            if parse_hit(expr).is_some() {
+                out.push(expr);
+            } else {
+                collect_add(a, out);
+                collect_add(b, out);
+            }
+        } else {
+            out.push(expr);
+        }
+    }
+    let mut terms = Vec::new();
+    let allowed_misses = if let E::IfLe {
+        a,
+        b,
+        when_le,
+        otherwise,
+    } = &flow.amount
+    {
+        let E::Const { value: needed } = &**a else {
+            return None;
+        };
+        let E::Const { value: one } = &**when_le else {
+            return None;
+        };
+        let E::Const { value: zero } = &**otherwise else {
+            return None;
+        };
+        if *one != Q::one() || !zero.is_zero() {
+            return None;
+        }
+        collect_add(b, &mut terms);
+        let n = match u64::try_from(leg_claims.len()) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
+        let miss_q = Q::from_u64(n).sub(needed);
+        let floor_i = match super::observation::int_i128(&miss_q.floored().floor) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
+        let misses = match u64::try_from(floor_i) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
+        if Q::from_u64(misses) != miss_q || misses >= n {
+            return None;
+        }
+        misses
+    } else {
+        collect_mul(&flow.amount, &mut terms);
+        0u64
+    };
+    if terms.len() != leg_claims.len() {
+        return None;
+    }
+    let mut polarities: Vec<Option<bool>> = vec![None; leg_claims.len()];
+    for term in terms {
+        let (idx, yes) = parse_hit(term)?;
+        if idx >= polarities.len() || polarities[idx].is_some() {
+            return None;
+        }
+        polarities[idx] = Some(yes);
+    }
+    let legs: Vec<(Key, bool)> = leg_claims
+        .iter()
+        .zip(polarities)
+        .map(|(claim, yes)| Some((super::menu::claim_key(claim), yes?)))
+        .collect::<Option<_>>()?;
+    Some(CombinationSpec {
+        output: super::menu::claim_key(out_claim),
+        legs,
+        allowed_misses,
+    })
 }

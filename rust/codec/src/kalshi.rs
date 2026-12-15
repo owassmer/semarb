@@ -940,6 +940,40 @@ fn push_series(channel: &str, events: &mut Vec<Event>, s: &Value) -> Result<(), 
             ParamValue::Scalar { value: q },
         ));
     }
+    if let Some(sources) = s.get("settlement_sources").and_then(Value::as_array) {
+        for src in sources {
+            if let Some(name) = src
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+            {
+                params.push(term_param(
+                    b"settlement_source_name",
+                    ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(
+                            b"kalshi settlement_source",
+                            name.as_bytes(),
+                        )),
+                    },
+                ));
+            }
+            if let Some(url) = src
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty())
+            {
+                params.push(term_param(
+                    b"settlement_source_url",
+                    ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(
+                            b"kalshi settlement_source_url",
+                            url.as_bytes(),
+                        )),
+                    },
+                ));
+            }
+        }
+    }
     events.push(Event::AgreementTerms {
         agreement: Agreement::of(Scoped::of(b"kalshi series", ticker.as_bytes())),
         params,
@@ -4116,5 +4150,70 @@ mod live_data_and_overflow_tests {
         // Adversarial: mismatched yes_price + no_price != 1 must be refused.
         let bad_payload = br#"{"orders":[{"order_id":"o-bad","client_order_id":"c-bad","ticker":"KXTEST","action":"sell","side":"yes","outcome_side":"no","yes_price_dollars":"0.8000","no_price_dollars":"0.3000","initial_count_fp":"1.00","fill_count_fp":"0.00","status":"resting"}]}"#;
         assert!(decode("rest/orders", "acct", 1, bad_payload).is_err());
+    }
+
+    #[test]
+    fn push_series_emits_settlement_sources_as_quantities_without_governing_urls() {
+        let raw = include_str!(
+            "../../../rows/evidence/fixtures/kalshi/catalog/series_KXTRUMPADMINLEAVE.json"
+        );
+        let fixture: Value = serde_json::from_str(raw).expect("fixture json");
+        let payload = serde_json::to_vec(fixture.get("payload").expect("payload")).expect("bytes");
+        let evs = decode("rest/series", "", 0, &payload).expect("decode series");
+        let params = evs
+            .iter()
+            .find_map(|ev| {
+                if let Event::AgreementTerms { params, .. } = ev {
+                    Some(params)
+                } else {
+                    None
+                }
+            })
+            .expect("agreement terms");
+        let names: Vec<&[u8]> = params
+            .iter()
+            .filter_map(|p| {
+                (p.quantity.id().code() == b"settlement_source_name").then_some(&p.value)
+            })
+            .filter_map(|v| {
+                if let ParamValue::Quantity { quantity } = v {
+                    Some(quantity.id().code())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let urls: Vec<&[u8]> = params
+            .iter()
+            .filter_map(|p| {
+                (p.quantity.id().code() == b"settlement_source_url").then_some(&p.value)
+            })
+            .filter_map(|v| {
+                if let ParamValue::Quantity { quantity } = v {
+                    Some(quantity.id().code())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(names.len(), 10);
+        assert_eq!(urls.len(), 10);
+        assert!(names.contains(&b"Reuters".as_slice()));
+        assert!(urls.contains(&b"https://www.reuters.com/".as_slice()));
+        // Adversarial: news settlement_sources URLs must NEVER enter GoverningQueue as ParamValue::Source(url).
+        let source_urls: Vec<&[u8]> = params
+            .iter()
+            .filter_map(|p| {
+                if let ParamValue::Source { source } = &p.value {
+                    (source.id().registry() == b"url").then(|| source.id().code())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(!source_urls.contains(&b"https://www.reuters.com/".as_slice()));
+        assert!(source_urls.contains(
+            &b"https://assets.kalshi.com/contract_terms/EFFECTIVELEAVE.pdf".as_slice()
+        ));
     }
 }

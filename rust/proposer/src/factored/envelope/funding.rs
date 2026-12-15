@@ -163,20 +163,25 @@ pub(super) fn solve(
     let mut master_pivots = 0;
     let mut rounds = 0;
     let mut dual = vec![Q::zero(); a.rows];
+    let threads = worker_threads();
+    // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on small problems
+    let parallel_threshold = 32usize;
+    let deadline = current_deadline();
+    let profile = std::env::var_os("SEMARB_JOINT_PROFILE").is_some();
     loop {
         rounds += 1;
         let before = proposals.len();
-        for (id, block) in blocks.iter_mut().enumerate() {
+        let price_one = |id: usize, block: &mut Block, prices: &[Q], local_pivots: &mut usize| -> Result<Option<Proposal>> {
             check_deadline()?;
-            if !block.price(&prices, &mut pivots)? {
-                if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
+            if !block.price(prices, local_pivots)? {
+                if profile {
                     eprintln!("funding: unresolved block {id} with {} rows in round {rounds}", block.rows.len());
                 }
                 // Keep proposals from prior rounds and other components
                 // eligible for exact certification. A missing face never
                 // serves as a supporting law for hold.
                 block.last = None;
-                continue;
+                return Ok(None);
             }
             let (cost, quantities) = block.last.as_ref().expect("priced block");
             let reduced = q_dot(&cost[..quantities.len()], quantities)?;
@@ -187,12 +192,51 @@ pub(super) fn solve(
                     usage[link.row] = usage[link.row].add(&link.value.mul(&primal[link.column]));
                 }
                 let cost = q_dot(&block.cost[..primal.len()], &primal)?;
-                proposals.push(Proposal {
+                return Ok(Some(Proposal {
                     block: id,
                     primal,
                     usage,
                     cost,
-                });
+                }));
+            }
+            Ok(None)
+        };
+        if threads > 1 && blocks.len() >= parallel_threshold {
+            let chunk_size = blocks.len().div_ceil(threads);
+            let prices_ref = &prices;
+            let results: Vec<Result<(usize, Vec<Proposal>)>> = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for (chunk_idx, chunk) in blocks.chunks_mut(chunk_size).enumerate() {
+                    let base_id = chunk_idx * chunk_size;
+                    let run = &price_one;
+                    handles.push(s.spawn(move || {
+                        with_deadline(deadline, || {
+                            let mut local_pivots = 0usize;
+                            let mut chunk_proposals = Vec::new();
+                            for (offset, block) in chunk.iter_mut().enumerate() {
+                                if let Some(prop) = run(base_id + offset, block, prices_ref, &mut local_pivots)? {
+                                    chunk_proposals.push(prop);
+                                }
+                            }
+                            Ok((local_pivots, chunk_proposals))
+                        })
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("funding pricing thread panicked"))
+                    .collect()
+            });
+            for chunk in results {
+                let (local_pivots, chunk_proposals) = chunk?;
+                pivots += local_pivots;
+                proposals.extend(chunk_proposals);
+            }
+        } else {
+            for (id, block) in blocks.iter_mut().enumerate() {
+                if let Some(prop) = price_one(id, block, &prices, &mut pivots)? {
+                    proposals.push(prop);
+                }
             }
         }
         if proposals.len() == before {
@@ -215,7 +259,12 @@ pub(super) fn solve(
         // Dyadic proposals can differ below binary64 pivot resolution.
         // Repair only this restricted master when the numerical basis
         // cannot establish its exact prices.
-        let face = master.minimize(costs, &mut GrowingMaster::default())?;
+        let native = costs.len();
+        let (m_a, m_b, m_c) = master.standard(costs);
+        let face = match crate::sparse_portfolio::numerical::checked_face(&m_a, &m_b, &m_c, native, false)? {
+            Some(solved) => solved,
+            None => GrowingMaster::default().solve(&m_a, &m_b, &m_c, native)?,
+        };
         master_pivots += face.pivots;
         prices[..m].clone_from_slice(&face.dual[..m]);
         for (id, row) in convexity.into_iter().enumerate() {

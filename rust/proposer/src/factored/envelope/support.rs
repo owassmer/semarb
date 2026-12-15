@@ -200,6 +200,18 @@ pub(super) fn adverse(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<Opt
 fn adverse_domain(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<FactoredDomain> {
     use exact::factored::FactoredTerm;
     let (low, high) = wealth_range(d, hold);
+    // The adverse inequality E[L * signed_+ + H * signed_-] >= 0 is homogeneous
+    // in (L, H). Normalizing by L avoids multiplying every leg coefficient by
+    // multi-limb bankroll denominators when L == H, and rounding H/L outward to
+    // a small dyadic grid preserves soundness strictly (since signed_- < 0).
+    let neg_scale = if low == high {
+        Q::one()
+    } else {
+        let ratio = q_div(&high, &low)?;
+        // classified(numerical_precision): 2^-16 outward dyadic ceiling keeps adverse-domain screening denominators single-limb
+        let grid = super::super::two_to(16);
+        crate::qmath::q_floor_on_grid(&ratio.neg(), &grid).neg()
+    };
     let mut model = d.clone();
     let mut changes = vec![Vec::new(); d.columns];
     for (j, rows) in changes.iter_mut().enumerate() {
@@ -221,12 +233,20 @@ fn adverse_domain(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<Factore
                         continue;
                     }
                     let signed = if retire { value.clone() } else { value.neg() };
-                    let scale = if signed.is_negative() { &high } else { &low };
+                    let coefficient = if signed.is_negative() {
+                        if neg_scale == Q::one() {
+                            signed
+                        } else {
+                            signed.mul(&neg_scale)
+                        }
+                    } else {
+                        signed
+                    };
                     scope.terms.push(FactoredTerm {
                         row,
                         world,
                         legs: vec![index],
-                        coefficient: signed.mul(scale),
+                        coefficient,
                     });
                 }
             }
@@ -277,17 +297,17 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
     let mut parts = Vec::new();
     let groups = components(&model, Some(&p.portfolio_a));
     let count = groups.len();
-    for group in groups {
+    let screen_group = |group: Component| -> Result<(Vec<usize>, Option<Support>, bool)> {
         check_deadline()?;
         if group.scopes.is_empty() {
-            continue;
+            return Ok((group.scopes, None, false));
         }
         let required = group.scopes.iter().any(|&s| {
             d.scopes[s].legs.iter().any(|leg| protected[leg.column])
         });
         if !required {
             if group.rows.iter().all(|&r| !q_lt(&activity[r], &model.bounds[r])) {
-                continue;
+                return Ok((group.scopes, None, false));
             }
             let local = group.domain(&model);
             // The relaxed LP may give inconsistent joint events. Accept
@@ -298,17 +318,70 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
             };
             let witness = linear(&local, &ends, true)?;
             if let Some(support) = witness {
-                parts.push(Marginal {
-                    scopes: group.scopes,
-                    support,
-                    cursor: 0,
-                    end: Q::zero(),
-                });
-                continue;
+                return Ok((group.scopes, Some(support), false));
             }
         }
-        for s in group.scopes {
-            active[s] = true;
+        Ok((group.scopes, None, true))
+    };
+    let threads = worker_threads();
+    // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on small problems
+    let parallel_threshold = 32usize;
+    let screened: Vec<(Vec<usize>, Option<Support>, bool)> =
+        if threads > 1 && groups.len() >= parallel_threshold {
+            let deadline = current_deadline();
+            let chunk_size = groups.len().div_ceil(threads);
+            let mut indexed: Vec<Vec<Component>> = Vec::new();
+            let mut iter = groups.into_iter();
+            loop {
+                let batch: Vec<Component> = iter.by_ref().take(chunk_size).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                indexed.push(batch);
+            }
+            let results: Vec<Result<Vec<_>>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(indexed.len());
+                for batch in indexed {
+                    let run = &screen_group;
+                    handles.push(s.spawn(move || {
+                        with_deadline(deadline, || {
+                            let mut out = Vec::with_capacity(batch.len());
+                            for group in batch {
+                                out.push(run(group)?);
+                            }
+                            Ok(out)
+                        })
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("support screen thread panicked"))
+                    .collect()
+            });
+            let mut flat = Vec::with_capacity(count);
+            for batch in results {
+                flat.extend(batch?);
+            }
+            flat
+        } else {
+            let mut flat = Vec::with_capacity(count);
+            for group in groups {
+                flat.push(screen_group(group)?);
+            }
+            flat
+        };
+    for (scopes, witness, keep) in screened {
+        if let Some(support) = witness {
+            parts.push(Marginal {
+                scopes,
+                support,
+                cursor: 0,
+                end: Q::zero(),
+            });
+        } else if keep {
+            for s in scopes {
+                active[s] = true;
+            }
         }
     }
     if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
@@ -330,14 +403,15 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
     let zero = vec![Q::zero(); d.columns];
     let activity = evaluate(d, &zero, &contact)?.2;
     let mut parts = Vec::new();
-    for group in components(d, None) {
+    let groups = components(d, None);
+    let solve_group = |group: Component| -> Result<Option<Option<Marginal>>> {
         check_deadline()?;
         if group
             .rows
             .iter()
             .all(|&r| !q_lt(&activity[r], &d.bounds[r]))
         {
-            continue;
+            return Ok(Some(None));
         }
         if group.scopes.is_empty() {
             return Ok(None);
@@ -346,12 +420,67 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
         let Some(support) = phase_one(&local)? else {
             return Ok(None);
         };
-        parts.push(Marginal {
+        Ok(Some(Some(Marginal {
             scopes: group.scopes,
             support,
             cursor: 0,
             end: Q::zero(),
+        })))
+    };
+    let threads = worker_threads();
+    // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on small problems
+    let parallel_threshold = 32usize;
+    if threads > 1 && groups.len() >= parallel_threshold {
+        let deadline = current_deadline();
+        let chunk_size = groups.len().div_ceil(threads);
+        let mut batches: Vec<Vec<Component>> = Vec::new();
+        let mut iter = groups.into_iter();
+        loop {
+            let batch: Vec<Component> = iter.by_ref().take(chunk_size).collect();
+            if batch.is_empty() {
+                break;
+            }
+            batches.push(batch);
+        }
+        let results: Vec<Result<Option<Vec<Marginal>>>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(batches.len());
+            for batch in batches {
+                let run = &solve_group;
+                handles.push(s.spawn(move || {
+                    with_deadline(deadline, || {
+                        let mut out = Vec::new();
+                        for group in batch {
+                            let Some(part) = run(group)? else {
+                                return Ok(None);
+                            };
+                            if let Some(marginal) = part {
+                                out.push(marginal);
+                            }
+                        }
+                        Ok(Some(out))
+                    })
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("support solve thread panicked"))
+                .collect()
         });
+        for batch in results {
+            let Some(chunk_parts) = batch? else {
+                return Ok(None);
+            };
+            parts.extend(chunk_parts);
+        }
+    } else {
+        for group in groups {
+            let Some(part) = solve_group(group)? else {
+                return Ok(None);
+            };
+            if let Some(marginal) = part {
+                parts.push(marginal);
+            }
+        }
     }
     couple(contact, parts).map(Some)
 }
@@ -422,17 +551,16 @@ fn linear(d: &FactoredDomain, suffix: &[Vec<bool>], screen: bool) -> Result<Opti
     }
     let mut cost = Vec::new();
     let events = direction::price_worlds(&mut matrix, &mut cost, d, None)?;
-    let lp = if screen {
-        // A failed numerical basis cannot justify elimination. Keep
-        // that component rather than pivoting a rational tableau.
-        let native = cost.len();
-        let (a, b, c) = matrix.standard(cost);
-        let Some(face) = crate::sparse_portfolio::numerical::checked_face(&a, &b, &c, native, true)? else {
+    let native = cost.len();
+    let (a, b, c) = matrix.standard(cost);
+    let lp = match crate::sparse_portfolio::numerical::checked_face(&a, &b, &c, native, true)? {
+        Some(face) => face,
+        None if screen => {
+            // A failed numerical basis cannot justify elimination. Keep
+            // that component rather than pivoting a rational tableau.
             return Ok(None);
-        };
-        face
-    } else {
-        matrix.minimize(cost, &mut GrowingMaster::default())?
+        }
+        None => GrowingMaster::default().solve(&a, &b, &c, native)?,
     };
     if !lp.objective.is_zero() {
         return Ok(None);
