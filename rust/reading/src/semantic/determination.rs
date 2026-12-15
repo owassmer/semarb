@@ -482,17 +482,22 @@ pub fn program_edges(
     Ok(edges)
 }
 
-/// Every operator under `node` that reads a slot: from the slot's bytes, the operator in the
-/// slot's role (`at least: right`), to the operator's own part of the program.
+/// Bind each operand's slots to its role at this operator, including slots read through
+/// another expression. For example, two thresholds can share exactly the same difference
+/// and put it on opposite sides of a comparison. The comparison must see the strike's span.
 fn operator_edges(node: &BindingTarget, edges: &mut Vec<TypedEdge>) {
     let BindingTarget::Composed { head, parts } = node else {
         return;
     };
     for (role, part) in parts {
-        if let BindingTarget::Span { layer, bytes } = part {
+        let mut spans = Vec::new();
+        part.spans(&mut spans);
+        spans.sort_unstable();
+        spans.dedup();
+        for (layer, bytes) in spans {
             edges.push(TypedEdge {
-                source_layer: layer.clone(),
-                source_bytes: *bytes,
+                source_layer: layer.to_owned(),
+                source_bytes: bytes,
                 relation: format!("{head}: {role}"),
                 target: node.clone(),
             });

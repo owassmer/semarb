@@ -4,7 +4,7 @@
 //! (`--no-default-features`) and the trainable Burn encoder (`--features encoder`) share
 //! one canonical representation of typed semantic edges and joint partition choices.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// Feed `text` to `h`, its length first.
@@ -158,18 +158,36 @@ impl GraphChoice {
         if self.alternatives.len() < 2 || self.alternatives.len() != self.compatible.len() {
             return Err(format!("malformed graph choice `{}`", self.id));
         }
-        let mut shared: BTreeSet<&TypedEdge> = self.alternatives[0].iter().collect();
+        // Energy sums every occurrence. Only the common multiplicity cancels when one
+        // program reads the same subexpression in several branches.
+        let mut shared = BTreeMap::new();
+        for edge in &self.alternatives[0] {
+            *shared.entry(edge).or_insert(0usize) += 1;
+        }
         for alt in &self.alternatives[1..] {
-            let current: BTreeSet<&TypedEdge> = alt.iter().collect();
-            shared.retain(|edge| current.contains(edge));
+            let mut counts = BTreeMap::new();
+            for edge in alt {
+                *counts.entry(edge).or_insert(0usize) += 1;
+            }
+            shared.retain(|edge, n| {
+                let Some(count) = counts.get(edge) else {
+                    return false;
+                };
+                *n = (*n).min(*count);
+                true
+            });
         }
         let mut pruned = Vec::with_capacity(self.alternatives.len());
         for alt in &self.alternatives {
-            let diff: Vec<TypedEdge> = alt
-                .iter()
-                .filter(|edge| !shared.contains(edge))
-                .cloned()
-                .collect();
+            let mut remaining = shared.clone();
+            let mut diff = Vec::new();
+            for edge in alt {
+                if let Some(n) = remaining.get_mut(edge).filter(|n| **n > 0) {
+                    *n -= 1;
+                } else {
+                    diff.push(edge.clone());
+                }
+            }
             if diff.is_empty() {
                 return Err(format!(
                     "graph choice `{}` has an alternative indistinguishable from the shared core",
@@ -210,13 +228,13 @@ mod tests {
             id: "cmp-boundary".into(),
             task: "execution".into(),
             alternatives: vec![
-                vec![common.clone(), a_only.clone()],
+                vec![common.clone(), a_only.clone(), common.clone()],
                 vec![common.clone(), b_only.clone()],
             ],
             compatible: vec![true, false],
         };
         let pruned = choice.distinguishing().unwrap();
-        assert_eq!(pruned.alternatives, vec![vec![a_only], vec![b_only]]);
+        assert_eq!(pruned.alternatives, vec![vec![a_only, common.clone()], vec![b_only]]);
 
         // Indistinguishable alternatives fail closed.
         let identical = GraphChoice {

@@ -647,6 +647,7 @@ fn every_settlement_teaches_the_reader_a_choice_among_readings_of_its_market() {
         lessons.len(),
         "every lesson counted by its task"
     );
+    let mut nested = 0;
     let mut layers_read = BTreeSet::new();
     for lesson in &lessons {
         let c = &lesson.choice;
@@ -659,6 +660,23 @@ fn every_settlement_teaches_the_reader_a_choice_among_readings_of_its_market() {
                 assert!(lesson.bodies.contains_key(&edge.source_layer), "{}", c.id);
                 let mut spans = Vec::new();
                 edge.target.spans(&mut spans);
+                if edge.relation == "if at most: left" || edge.relation == "if at most: right" {
+                    use reading::semantic::graph::BindingTarget;
+                    let BindingTarget::Composed { parts, .. } = &edge.target else {
+                        panic!("comparison without operands");
+                    };
+                    let source = (edge.source_layer.as_str(), edge.source_bytes);
+                    assert!(spans.contains(&source));
+                    for (role, operand) in parts {
+                        if edge.relation == format!("if at most: {role}") && matches!(operand, BindingTarget::Composed { .. }) {
+                            let mut leaves = Vec::new();
+                            operand.spans(&mut leaves);
+                            if leaves.contains(&source) {
+                                nested += 1;
+                            }
+                        }
+                    }
+                }
                 for (layer, bytes) in spans {
                     let body = lesson.bodies.get(layer).expect("a span's layer is carried");
                     assert!(bytes.end <= body.len());
@@ -667,6 +685,7 @@ fn every_settlement_teaches_the_reader_a_choice_among_readings_of_its_market() {
             }
         }
     }
+    assert!(nested > 0, "no comparison was grounded in a strike");
     // A lesson's slots are the bytes its own market's text writes.
     assert!(!layers_read.is_empty());
     // Taken once: the next take is empty until another settlement teaches.
