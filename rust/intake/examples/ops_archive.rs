@@ -50,6 +50,10 @@ use intake::ops::{advance, Counted, Keep, Store};
 use intake::predecode::{Pending, Pool};
 use intake::{Fold, FoldOutcome};
 use tape::record::Envelope;
+
+// classified(estimated_band): steps the archive fold's market lane may leave untaken before publication waits for it, as capture's own lane
+/// How many published steps may wait for the market lane before publication waits for it.
+const STEP_QUEUE: usize = 65_536;
 use tape::store::TapeReader;
 
 /// The allocator capture folds with, so this tool's time and memory are capture's.
@@ -130,7 +134,7 @@ fn main() -> Result<()> {
     // applies the published steps' market halves to the market (intake::lane).
     let lane = publisher.hand_market_to_lane();
     let mut publication = publisher.publication();
-    let to_lane = publication.local();
+    let to_lane = publication.local(STEP_QUEUE);
     let (to_publish, publishing) = mpsc::sync_channel::<Taken>(pool.width());
     let chain = thread::scope(|scope| -> Result<Option<[u8; 32]>> {
         let (to_store, storing_steps) = mpsc::sync_channel::<(Arc<Published>, Counted, Option<Vec<u8>>)>(pool.width());

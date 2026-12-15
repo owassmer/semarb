@@ -2692,7 +2692,7 @@ mod guard_cancel_drills {
         // Spawn the real fold applier and seed the exact production source bundle + word.
         let (fold_handle, ledger) = crate::applier::spawn(
             Arc::clone(&writer),
-            writer.tap().expect("tap"),
+            writer.tap(usize::MAX).expect("tap"),
             None,
             None,
             run_id,
@@ -3100,7 +3100,7 @@ mod guard_cancel_drills {
 
         let (fold_handle, ledger) = crate::applier::spawn(
             Arc::clone(&writer),
-            writer.tap().expect("tap"),
+            writer.tap(usize::MAX).expect("tap"),
             None,
             None,
             run_id,

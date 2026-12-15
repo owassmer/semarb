@@ -488,7 +488,7 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
     // and everything after it from the sequencer, and everything before it from the tape.
     let latency_registry = Arc::new(latency::LatencyRegistry::new());
     let started = writer
-        .tap()
+        .tap(applier::TAP_WINDOW)
         .map_err(|err| format!("tap the sequencer: {err}"))
         .and_then(|tap| {
             applier::spawn(

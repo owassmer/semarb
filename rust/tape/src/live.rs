@@ -3,7 +3,12 @@
 //!
 //! The sequencer never refuses a receipt because the disk is slow. What the disk has not yet
 //! taken stays in memory, in order, and how far behind it is ([`ArchiveLag`]) is a quantity
-//! anyone can read, in receipts and in time. The machine's memory is the only bound.
+//! anyone can read, in receipts and in time.
+//!
+//! A tap's holder that falls behind is not held in memory: a tap holds at most its window of
+//! receipts ([`Tap::behind_bytes`]), and past it holds none and says from where its holder reads
+//! the tape instead ([`Taken::Spilled`]), until the holder rejoins it ([`Tap::rejoin`]). The tape
+//! holds every receipt, so a holder that falls behind costs time, never memory.
 //!
 //! Another process reads what was sequenced as the fold's steps on the bus
 //! (`intake::bus`), never as a second copy of the receipts.
@@ -32,8 +37,40 @@ fn broken() -> io::Error {
 
 type Receipt = Arc<Envelope>;
 
+/// What a receipt held in a tap counts against the tap's window: the envelope and what its
+/// record carries on the heap, its payload and its frame's names. A record that carries no
+/// payload counts its envelope alone.
+fn weight(env: &Envelope) -> usize {
+    let carried = match &env.record {
+        Record::Frame {
+            origin,
+            channel,
+            account,
+            payload,
+            ..
+        } => origin.len() + channel.len() + account.len() + payload.len(),
+        Record::OrderIntent { payload, .. } | Record::EconomicDecision { payload, .. } => payload.len(),
+        Record::Began { .. }
+        | Record::OrderOutcome { .. }
+        | Record::Forecast { .. }
+        | Record::Word { .. }
+        | Record::Stopped { .. } => 0,
+    };
+    std::mem::size_of::<Envelope>() + carried
+}
+
 struct TapQueue {
     receipts: VecDeque<Receipt>,
+    /// What the receipts held here weigh ([`weight`]).
+    held: usize,
+    /// The most the receipts held here may weigh: a receipt that would take them past it is not
+    /// held, and nor is any after it until the holder rejoins.
+    window: usize,
+    /// The first receipt this tap did not hold since its holder fell its window behind: the
+    /// holder reads it, and everything after it, from the tape until it rejoins.
+    spilled: Option<Seq>,
+    /// The next receipt the sequencer publishes, held here or not.
+    next: Seq,
     nudged: bool,
     /// The sequencer is gone, or revoked its prefix: no further receipt will be queued.
     ended: bool,
@@ -68,6 +105,10 @@ pub enum Taken {
     Nudged,
     /// Every receipt has been taken and the sequencer will publish no more.
     Ended,
+    /// The holder fell the tap's window behind, and the tap holds nothing from this receipt on:
+    /// the holder reads it and those after it from the tape, then rejoins ([`Tap::rejoin`]).
+    /// Reported once the holder has taken every receipt held before it.
+    Spilled(Seq),
 }
 
 /// A way to wake a tap's holder from another thread without a receipt.
@@ -98,10 +139,14 @@ impl Tap {
             queue.nudged = false;
             return Some(Taken::Nudged);
         }
-        match queue.receipts.pop_front() {
-            Some(receipt) => Some(Taken::Receipt(receipt)),
-            None => queue.ended.then_some(Taken::Ended),
+        if let Some(receipt) = queue.receipts.pop_front() {
+            queue.held -= weight(&receipt);
+            return Some(Taken::Receipt(receipt));
         }
+        if let Some(from) = queue.spilled {
+            return Some(Taken::Spilled(from));
+        }
+        queue.ended.then_some(Taken::Ended)
     }
     /// What is next, waiting for it. A nudge is reported before a waiting receipt.
     pub fn take(&mut self) -> Taken {
@@ -118,9 +163,25 @@ impl Tap {
     pub fn try_take(&mut self) -> Option<Taken> {
         Self::look(&mut self.shared.lock())
     }
-    /// How many published receipts this tap has not taken yet.
+    /// How many published receipts this tap holds that its holder has not taken yet.
     pub fn behind(&self) -> usize {
         self.shared.lock().receipts.len()
+    }
+    /// What the receipts this tap holds weigh, against its window.
+    pub fn behind_bytes(&self) -> usize {
+        self.shared.lock().held
+    }
+    /// After [`Taken::Spilled`]: hold receipts again from the sequencer's next on, and say which
+    /// receipt that is. The holder reads every receipt before it from the tape.
+    pub fn rejoin(&mut self) -> Seq {
+        let mut queue = self.shared.lock();
+        queue.spilled = None;
+        queue.next
+    }
+    /// Whether the sequencer has ended this tap: it publishes nothing more, and everything it
+    /// published is on the tape unless its prefix was revoked.
+    pub fn ended(&self) -> bool {
+        self.shared.lock().ended
     }
 }
 impl Drop for Tap {
@@ -209,24 +270,38 @@ impl Front {
         }
     }
     fn fanout(&mut self, env: Receipt) {
-        // A tap whose holder is gone is forgotten; one that is merely behind keeps everything.
+        // A tap whose holder is gone is forgotten. One that is behind holds up to its window;
+        // past it, it holds nothing until its holder, reading the tape, rejoins.
         self.taps.retain(|tap| {
             let mut queue = tap.lock();
             if queue.dropped {
                 return false;
             }
-            queue.receipts.push_back(Arc::clone(&env));
+            queue.next = env.seq.next();
+            if queue.spilled.is_none() {
+                let weight = weight(&env);
+                if !queue.receipts.is_empty() && queue.held + weight > queue.window {
+                    queue.spilled = Some(env.seq);
+                } else {
+                    queue.held += weight;
+                    queue.receipts.push_back(Arc::clone(&env));
+                }
+            }
             drop(queue);
             tap.ready.notify_one();
             true
         });
         self.next = env.seq.next();
     }
-    fn tap(&mut self) -> io::Result<Tap> {
+    fn tap(&mut self, window: usize) -> io::Result<Tap> {
         self.check()?;
         let shared = Arc::new(TapShared {
             queue: Mutex::new(TapQueue {
                 receipts: VecDeque::new(),
+                held: 0,
+                window,
+                spilled: None,
+                next: self.next,
                 nudged: false,
                 ended: false,
                 dropped: false,
@@ -400,9 +475,10 @@ impl Hub {
         f.fanout(Arc::clone(&env));
         Ok(env)
     }
-    /// An in-process tap on everything sequenced from now on.
-    pub(crate) fn tap(&self) -> io::Result<Tap> {
-        self.lock().tap()
+    /// An in-process tap on everything sequenced from now on, holding at most `window` of
+    /// receipt weight its holder has not taken ([`Taken::Spilled`]).
+    pub(crate) fn tap(&self, window: usize) -> io::Result<Tap> {
+        self.lock().tap(window)
     }
     pub(crate) fn visible(&self) -> io::Result<Seq> {
         let reply = self.lock().barrier()?;

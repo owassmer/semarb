@@ -188,6 +188,20 @@ const CELL_SERIES: u32 = 65_536;
 /// behind the fold stops there ([`StoreStopped`]): the store is a cache of what the tape holds, so
 /// the fold neither waits for it nor holds its backlog, and a restart resumes it where it stopped.
 const STORE_QUEUE: usize = 262_144;
+// classified(measured_machine): receipt weight the fold may leave untaken before it reads the tape instead; 2320Z held about 65 MB a second of lag, so this is about a minute of it, inside capture's 100 GiB beside its state
+/// How much receipt weight the sequencer's tap holds for the fold ([`Tap::behind_bytes`]). A
+/// fold that falls this far behind reads the tape from there ([`Taken::Spilled`]) and rejoins
+/// the tap once level with the archive: its lag shows as time, never as memory.
+pub const TAP_WINDOW: usize = 4 << 30;
+// classified(measured_machine): the session stage's wait for the archive to write a receipt it is level with; the archive writes what waits in one batch, well inside this on probe-2's disk
+/// How long the session stage waits for the archive when it has read everything written short
+/// of where the tap rejoined.
+const ARCHIVE_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
+// classified(estimated_band): about two seconds of steps at 2320Z's 30,000 a second, which carries a stage's jitter; past it the stage before waits, and the tap's window turns the wait into a read of the tape
+/// How many steps may wait for the publication thread, and how many published steps for the
+/// market lane. A stage this far behind makes the one before it wait, and the fold that waits
+/// leaves its receipts on the tape ([`TAP_WINDOW`]), so no queue between them grows past this.
+const STEP_QUEUE: usize = 65_536;
 
 /// Why the ops store stopped taking steps while the fold went on.
 #[derive(Debug)]
@@ -750,14 +764,14 @@ fn follow(
         lane.publish_cells(books, series, CELL_DEPTH);
     }
     let mut publication = publisher.publication();
-    let to_lane = publication.local();
+    let to_lane = publication.local(STEP_QUEUE);
     let storing = store.is_some();
-    let (to_publish, publishing) = mpsc::channel::<ToPublish>();
+    let (to_publish, publishing) = mpsc::sync_channel::<ToPublish>(STEP_QUEUE);
     thread::scope(|scope| {
         let stage = thread::Builder::new()
             .name("session".to_owned())
             .spawn_scoped(scope, move || {
-                if let Err(reason) = read_ahead(session, &pool, &dir, from, tap, &staged, marks) {
+                if let Err(reason) = read_ahead(session, &pool, writer, &dir, from, tap, &staged, marks) {
                     // The fold is told why; if it is gone there is no one to tell.
                     let _ = staged.send(Staged::Failed(reason));
                 }
@@ -885,11 +899,26 @@ fn follow(
     })
 }
 
+/// Where the session stage reads its next receipts.
+enum Source {
+    /// The tape on disk: what it held when this run began, or what the tap stopped holding when
+    /// the fold fell its window behind. `until` is where the tap takes over again: the run's first
+    /// record, or the receipt the tap rejoined at, `None` until the reader is level with the disk.
+    Tape { reader: Box<TapeReader>, until: Option<Seq> },
+    /// The sequencer's tap.
+    Tap,
+}
+
 /// The session stage: read the tape this run found from `from`, then the sequencer's receipts,
 /// each in order through `session`, with the pool decoding ahead the frames that read alone.
+/// Where the tap stopped holding receipts because the fold fell its window behind
+/// ([`Taken::Spilled`]), the stage reads them from the tape, up to what the archive has written,
+/// and rejoins the tap: a fold that falls behind reads the tape instead of holding it in memory.
+#[allow(clippy::too_many_arguments)]
 fn read_ahead(
     mut session: Session,
     pool: &Pool,
+    writer: &TapeWriter,
     dir: &std::path::Path,
     from: Seq,
     mut tap: Tap,
@@ -898,8 +927,21 @@ fn read_ahead(
 ) -> Result<(), String> {
     let mut window: VecDeque<(Arc<Envelope>, Pending, bool)> = VecDeque::new();
     let first = tap.first();
-    let mut reader = TapeReader::open_at(dir, from)
-        .map_err(|err| format!("open the tape at {from:?}: {err}"))?;
+    let open = |at: Seq| {
+        TapeReader::open_at(dir, at)
+            .map(Box::new)
+            .map_err(|err| format!("open the tape at {at:?}: {err}"))
+    };
+    // Where the tap stopped holding: a reader opened there before the archive has written that
+    // receipt would start short of it, so the stage waits for the tape's published cut to pass
+    // it. A closed tape states no cut and holds everything its sequencer published.
+    let reopen = |at: Seq| {
+        while matches!(writer.published_cut(), Ok(cut) if cut <= at) {
+            thread::sleep(ARCHIVE_WAIT);
+        }
+        eprintln!("capture: the fold is a window behind the sequencer at {at:?}: it reads the tape from there");
+        open(at)
+    };
     let mut hand = |env: Arc<Envelope>, sessioned: Sessioned, live: bool, session: &Session| {
         let at = match &mut marks {
             Some(marks) => marks.at(&env, session),
@@ -912,47 +954,65 @@ fn read_ahead(
             session: at,
         })
     };
-    // What was on the tape when this run began, read once, before the first live receipt.
-    loop {
-        while window.len() < pool.width() && reader.next_seq() < first {
-            let Some(env) = reader
-                .read_next()
-                .map_err(|err| format!("read the tape at {:?}: {err}", reader.next_seq()))?
-            else {
-                return Err(format!(
-                    "the tape ends at {:?}, before this run's first record {first:?}",
-                    reader.next_seq()
-                ));
-            };
-            let env = Arc::new(env);
-            let pending = pool.submit(Arc::clone(&env), session.codecs());
-            window.push_back((env, pending, false));
-        }
-        let Some((env, pending, live)) = window.pop_front() else {
-            break;
-        };
-        let sessioned = session.take(&env, false, pending.wait());
-        if hand(env, sessioned, live, &session).is_err() {
-            return Ok(());
-        }
-    }
-    drop(reader);
+    // What was on the tape when this run began, up to the run's first record; then the
+    // sequencer's receipts, and the tape again wherever the tap stopped holding them.
+    let mut source = Source::Tape {
+        reader: open(from)?,
+        until: Some(first),
+    };
     let mut ended = false;
     loop {
-        // Hand out what the sequencer has already published, without waiting for more.
-        while window.len() < pool.width() && !ended {
-            match tap.try_take() {
-                Some(Taken::Receipt(env)) => {
-                    let pending = pool.submit(Arc::clone(&env), session.codecs());
-                    window.push_back((env, pending, true));
-                }
-                Some(Taken::Nudged) => {
-                    if staged.send(Staged::Nudged).is_err() {
-                        return Ok(());
+        // Hand the decoders what the source has now, without waiting for more.
+        let mut dry = false;
+        while window.len() < pool.width() && !ended && !dry {
+            match &mut source {
+                Source::Tape { reader, until } => {
+                    let at = reader.next_seq();
+                    if until.is_some_and(|until| at >= until) {
+                        source = Source::Tap;
+                        continue;
+                    }
+                    match reader
+                        .read_next()
+                        .map_err(|err| format!("read the tape at {at:?}: {err}"))?
+                    {
+                        Some(env) => {
+                            let live = env.seq >= first;
+                            let env = Arc::new(env);
+                            let pending = pool.submit(Arc::clone(&env), session.codecs());
+                            window.push_back((env, pending, live));
+                        }
+                        None if at < first => {
+                            return Err(format!(
+                                "the tape ends at {at:?}, before this run's first record {first:?}"
+                            ));
+                        }
+                        // Level with what the archive has written: the tap holds receipts again
+                        // from the sequencer's next, and the tape is read up to it.
+                        None if until.is_none() => *until = Some(tap.rejoin()),
+                        // The archive has yet to write what comes before the tap's rejoin.
+                        None => dry = true,
                     }
                 }
-                Some(Taken::Ended) => ended = true,
-                None => break,
+                Source::Tap => match tap.try_take() {
+                    Some(Taken::Receipt(env)) => {
+                        let pending = pool.submit(Arc::clone(&env), session.codecs());
+                        window.push_back((env, pending, true));
+                    }
+                    Some(Taken::Nudged) => {
+                        if staged.send(Staged::Nudged).is_err() {
+                            return Ok(());
+                        }
+                    }
+                    Some(Taken::Spilled(at)) => {
+                        source = Source::Tape {
+                            reader: reopen(at)?,
+                            until: None,
+                        };
+                    }
+                    Some(Taken::Ended) => ended = true,
+                    None => dry = true,
+                },
             }
         }
         if let Some((env, pending, live)) = window.pop_front() {
@@ -960,12 +1020,16 @@ fn read_ahead(
             if hand(env, sessioned, live, &session).is_err() {
                 return Ok(());
             }
-        } else if ended {
+            continue;
+        }
+        if ended {
             // The sequencer ends the tap when the tape closes.
             let _ = staged.send(Staged::Ended);
             return Ok(());
-        } else {
-            match tap.take() {
+        }
+        // Nothing to hand on: wait for the source.
+        match &mut source {
+            Source::Tap => match tap.take() {
                 Taken::Receipt(env) => {
                     let pending = pool.submit(Arc::clone(&env), session.codecs());
                     window.push_back((env, pending, true));
@@ -975,7 +1039,34 @@ fn read_ahead(
                         return Ok(());
                     }
                 }
+                Taken::Spilled(at) => {
+                    source = Source::Tape {
+                        reader: reopen(at)?,
+                        until: None,
+                    };
+                }
                 Taken::Ended => ended = true,
+            },
+            Source::Tape { reader, until } => {
+                // A sequencer that has ended has had everything it published written, unless its
+                // prefix was revoked; one more read after seeing the end says which.
+                if tap.ended() {
+                    let at = reader.next_seq();
+                    let Some(env) = reader
+                        .read_next()
+                        .map_err(|err| format!("read the tape at {at:?}: {err}"))?
+                    else {
+                        return Err(format!(
+                            "the sequencer ended, and the tape holds only up to {at:?} of the {until:?} it published"
+                        ));
+                    };
+                    let live = env.seq >= first;
+                    let env = Arc::new(env);
+                    let pending = pool.submit(Arc::clone(&env), session.codecs());
+                    window.push_back((env, pending, live));
+                } else {
+                    thread::sleep(ARCHIVE_WAIT);
+                }
             }
         }
     }

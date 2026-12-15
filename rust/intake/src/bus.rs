@@ -833,7 +833,7 @@ pub struct Publisher {
     /// The chain's digest through the last receipt folded.
     chain: [u8; 32],
     ring: Option<RingWriter>,
-    locals: Vec<mpsc::Sender<Arc<Published>>>,
+    locals: Vec<mpsc::SyncSender<Arc<Published>>>,
     bytes: Vec<u8>,
 }
 
@@ -964,9 +964,10 @@ impl Publisher {
     }
 
     /// A follower in this process, from the next step on. It is never skipped past a step:
-    /// one it has not taken yet stays in memory.
-    pub fn local(&mut self) -> Local {
-        let (tx, rx) = mpsc::channel();
+    /// it holds at most `bound` steps it has not taken, and a publisher with one more to hand it
+    /// waits for it to take one.
+    pub fn local(&mut self, bound: usize) -> Local {
+        let (tx, rx) = mpsc::sync_channel(bound);
         self.locals.push(tx);
         Local { rx }
     }
@@ -1107,7 +1108,7 @@ impl Publisher {
 pub struct Publication {
     chain: [u8; 32],
     ring: Option<RingWriter>,
-    locals: Vec<mpsc::Sender<Arc<Published>>>,
+    locals: Vec<mpsc::SyncSender<Arc<Published>>>,
     bytes: Vec<u8>,
 }
 
@@ -1118,9 +1119,10 @@ impl Publication {
     }
 
     /// A follower in this process, from the next step published on. It is never skipped past a
-    /// step: one it has not taken yet stays in memory.
-    pub fn local(&mut self) -> Local {
-        let (tx, rx) = mpsc::channel();
+    /// step: it holds at most `bound` steps it has not taken, and publication with one more to
+    /// hand it waits for it to take one.
+    pub fn local(&mut self, bound: usize) -> Local {
+        let (tx, rx) = mpsc::sync_channel(bound);
         self.locals.push(tx);
         Local { rx }
     }
@@ -1137,7 +1139,7 @@ fn publish_step(
     chain: &mut [u8; 32],
     bytes: &mut Vec<u8>,
     ring: &mut Option<RingWriter>,
-    locals: &mut Vec<mpsc::Sender<Arc<Published>>>,
+    locals: &mut Vec<mpsc::SyncSender<Arc<Published>>>,
     receipt: Receipt,
     outcome: FoldOutcome,
 ) -> io::Result<Arc<Published>> {

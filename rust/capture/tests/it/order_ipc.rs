@@ -19,7 +19,7 @@ fn boundary(test: impl FnOnce(&Submitter, &TapeWriter, &StopSignal)) {
     // The one fold of this tape, as capture starts it: tapped before the run's first record.
     let (fold, ledger) = applier::spawn(
         Arc::clone(&writer),
-        writer.tap().expect("tap"),
+        writer.tap(usize::MAX).expect("tap"),
         None,
         None,
         run_id,
