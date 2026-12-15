@@ -814,7 +814,9 @@ impl Public {
             else {
                 continue;
             };
-            if party.id().registry() != super::PUBLISHER {
+            if party.id().registry() != super::PUBLISHER
+                || party.id().code() != quantity.id().registry()
+            {
                 continue;
             }
             let series = Series {
@@ -829,11 +831,17 @@ impl Public {
             };
             // Revisions of either training inputs or labels invalidate
             // the learned response. A fresh fit spends a new risk share.
-            if path.disputed.contains(&at_ms) {
+            if path.disputed.contains(&at_ms)
+                || units.get(&series).is_some_and(|original| {
+                    original.numerator() != unit.numerator()
+                        || original.denominator() != unit.denominator()
+                })
+            {
                 self.invalidate_publisher(&series);
                 continue;
             }
             if spot <= 0.0 || !spot.is_finite() {
+                self.invalidate_publisher(&series);
                 continue;
             }
             // Layer A: Tick-0 declared metadata links with continuous prospective e-process accountability.
@@ -1016,6 +1024,7 @@ impl Public {
             units,
             surfaces,
             leads: std::cell::RefCell::default(),
+            bases: Default::default(),
         }
     }
 }
@@ -1028,9 +1037,17 @@ pub(super) struct Market<'a> {
     units: &'a BTreeMap<Series, UnitSpec>,
     surfaces: Arc<Surfaces>,
     leads: std::cell::RefCell<BTreeMap<LeadKey, Lead>>,
+    bases: std::cell::RefCell<BTreeMap<(Series, i64, u64), BasisPool>>,
 }
 
-#[derive(Default)]
+struct BasisPool {
+    lead: Lead,
+    lower: f64,
+    upper: f64,
+    weight: f64,
+}
+
+#[derive(Default, Clone)]
 struct Lead {
     mean: Option<(f64, f64)>,
     engines: BTreeSet<String>,
@@ -1276,7 +1293,7 @@ impl Market<'_> {
         self.lead(series, law).mean
     }
 
-    fn lead(&self, series: &Series, law: &Law) -> Lead {
+    fn basis_pool(&self, series: &Series, law: &Law) -> BasisPool {
         let series_counter = unit_counter(self.units, series);
         let mut out = Lead::default();
         let mut lower = 0.0;
@@ -1341,6 +1358,21 @@ impl Market<'_> {
                 collect_basis(origin, key, &b, "empirical lead");
             }
         }
+        BasisPool {
+            lead: out,
+            lower,
+            upper,
+            weight,
+        }
+    }
+
+    fn lead(&self, series: &Series, law: &Law) -> Lead {
+        let mut bases = self.bases.borrow_mut();
+        let pool = bases
+            .entry((series.clone(), law.reference_ms, law.reference.to_bits()))
+            .or_insert_with(|| self.basis_pool(series, law));
+        let mut out = pool.lead.clone();
+        let (lower, upper, weight) = (pool.lower, pool.upper, pool.weight);
         // The book vintage that issued a forward signal is distinct
         // from the post-anchor updates used above. A new book supersedes
         // the issued input; never count the same price twice.

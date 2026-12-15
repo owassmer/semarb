@@ -49,19 +49,14 @@ pub(super) struct Responses {
 #[derive(Clone, Default)]
 struct Horizon {
     fits: BTreeMap<Source, Fit>,
-    pending: Option<Batch>,
+    pending: BTreeMap<i64, BTreeMap<Source, Trial>>,
     live: BTreeMap<Source, Prediction>,
     own: Option<f64>,
 }
 
 #[derive(Clone)]
-struct Batch {
-    anchor: Anchor,
-    trials: BTreeMap<Source, Trial>,
-}
-
-#[derive(Clone)]
 struct Trial {
+    anchor: Anchor,
     change: f64,
     forecast: Option<f64>,
     benchmark: Option<f64>,
@@ -70,6 +65,7 @@ struct Trial {
 
 #[derive(Clone)]
 struct Fit {
+    pending: bool,
     alpha: f64,
     xx: f64,
     xy: f64,
@@ -115,53 +111,53 @@ pub(super) fn block(reference_ms: i64, horizon: i64) -> Option<(i64, i64)> {
 impl Horizon {
     fn resolve(&mut self, horizon: i64, now: Anchor, path: &Path) {
         self.own = None;
-        let Some(batch) = self.pending.as_ref() else {
-            return;
-        };
-        let Some((first, last)) = block(batch.anchor.at_ms, horizon) else {
-            return;
-        };
-        if last > now.at_ms {
-            return;
-        }
-        let batch = self.pending.take().expect("due response batch");
-        if now.cut <= batch.anchor.cut
-            || now.stamp.monotonic_ns <= batch.anchor.stamp.monotonic_ns
-            || i128::from(last) * 1_000_000 > i128::from(now.stamp.wall_ns)
+        while self
+            .pending
+            .first_key_value()
+            .is_some_and(|(&last, _)| last <= now.at_ms)
         {
-            return;
+            let (last, trials) = self.pending.pop_first().expect("due forecasts");
+            let first = last - (horizon / 2 - 1).max(0) * SECOND;
+            // All trials due together share the same label, even when
+            // different publishers issued at different subsecond cuts.
+            let label = Self::label(path, first, last);
+            for (source, trial) in trials {
+                let fit = self.fits.get_mut(&source).expect("issued response fit");
+                fit.pending = false;
+                let Some(value) = label else {
+                    continue;
+                };
+                if now.cut > trial.issued.cut.max(trial.anchor.cut)
+                    && now.stamp.monotonic_ns
+                        > trial
+                            .issued
+                            .monotonic_ns
+                            .max(trial.anchor.stamp.monotonic_ns)
+                    && i128::from(last) * 1_000_000 <= i128::from(now.stamp.wall_ns)
+                    && i128::from(first) * 1_000_000
+                        > i128::from(trial.issued.wall_ns.max(trial.anchor.stamp.wall_ns))
+                {
+                    let actual = value.ln() - trial.anchor.spot.ln();
+                    fit.score(trial, actual);
+                }
+            }
+        }
+    }
+
+    fn label(path: &Path, first: i64, last: i64) -> Option<f64> {
+        if path.disputed.range(first..=last).next().is_some() {
+            return None;
         }
         let label = if first == last {
-            let Some(value) = path.value(first) else {
-                return;
-            };
-            super::q_f64(value)
+            super::q_f64(path.value(first)?)
         } else {
             let (observed, sum) = path.count_and_sum_in(first, last);
-            if i64::try_from(observed) != Ok(horizon / 2) {
-                return;
+            if i64::try_from(observed) != Ok((last - first) / SECOND + 1) {
+                return None;
             }
             sum / f(observed)
         };
-        if path.disputed.range(first..=last).next().is_some() {
-            return;
-        }
-        if !(label > 0.0 && label.is_finite()) {
-            return;
-        }
-        let actual = label.ln() - batch.anchor.spot.ln();
-        for (source, trial) in batch.trials {
-            if now.cut > trial.issued.cut
-                && now.stamp.monotonic_ns > trial.issued.monotonic_ns
-                && i128::from(first) * 1_000_000
-                    > i128::from(trial.issued.wall_ns.max(batch.anchor.stamp.wall_ns))
-            {
-                self.fits
-                    .get_mut(&source)
-                    .expect("issued response fit")
-                    .score(trial, actual);
-            }
-        }
+        (label > 0.0 && label.is_finite()).then_some(label)
     }
 
     fn issue(
@@ -170,12 +166,14 @@ impl Horizon {
         input: Midpoint,
         change: f64,
         anchor: Anchor,
+        last: i64,
         allocate: &mut impl FnMut() -> Result<f64, String>,
     ) -> Result<(), String> {
         let fit = match self.fits.entry(source.clone()) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => e.insert(Fit {
                 alpha: allocate()?,
+                pending: false,
                 xx: 0.0,
                 xy: 0.0,
                 score: EProcess::default(),
@@ -217,17 +215,18 @@ impl Horizon {
         }
         // Only the first issue in a non-overlapping interval enters
         // calibration. Live replacements never rewrite the held-out trial.
-        let batch = self.pending.get_or_insert_with(|| Batch {
-            anchor,
-            trials: BTreeMap::new(),
-        });
-        if batch.anchor.cut == anchor.cut && batch.anchor.at_ms == anchor.at_ms {
-            batch.trials.entry(source.clone()).or_insert(Trial {
-                change,
-                forecast,
-                benchmark,
-                issued: input,
-            });
+        if !fit.pending {
+            fit.pending = true;
+            self.pending.entry(last).or_default().insert(
+                source.clone(),
+                Trial {
+                    anchor,
+                    change,
+                    forecast,
+                    benchmark,
+                    issued: input,
+                },
+            );
         }
         Ok(())
     }
@@ -297,13 +296,14 @@ impl Responses {
             .at_ms
             .abs_diff(self.first_ms.expect("anchored response history"));
         let mut horizon = NEXT;
-        while let Some((first, _)) = block(anchor.at_ms, horizon) {
+        while let Some((first, last)) = block(anchor.at_ms, horizon) {
             if i128::from(first) * 1_000_000 > i128::from(input.wall_ns.max(anchor.stamp.wall_ns)) {
                 self.horizons.entry(horizon).or_default().issue(
                     source,
                     input,
                     change,
                     anchor,
+                    last,
                     &mut allocate,
                 )?;
             }
@@ -361,9 +361,10 @@ impl Responses {
         self.last.retain(|source, _| !remove(source));
         let mut changed = false;
         for (&h, state) in &mut self.horizons {
-            if let Some(batch) = &mut state.pending {
-                batch.trials.retain(|source, _| !remove(source));
-            }
+            state.pending.retain(|_, trials| {
+                trials.retain(|source, _| !remove(source));
+                !trials.is_empty()
+            });
             state.live.retain(|source, _| {
                 if !remove(source) {
                     return true;
@@ -536,5 +537,72 @@ impl Public {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{q_f64, tests::rows};
+    use super::*;
+
+    #[test]
+    fn staggered_sources_freeze_independent_trials_and_require_every_sample() {
+        let tape = rows();
+        let rows = &tape[1..];
+        let anchor = |i: usize| {
+            let cut = u64::try_from(i + 1).unwrap();
+            Anchor {
+                cut,
+                stamp: Stamp {
+                    wall_ns: cut * 1_000_000_000,
+                    monotonic_ns: cut,
+                },
+                at_ms: i64::try_from(cut).unwrap() * SECOND,
+                spot: q_f64(&rows[i].value),
+            }
+        };
+        let mut path = Path::default();
+        let mut state = Horizon::default();
+        let own = Source::Publication;
+        let other = Source::Stream(Series {
+            publisher: (b"publisher".to_vec(), b"control".to_vec()),
+            id: b"opaque".to_vec(),
+        });
+        for i in 0..=5 {
+            let now = anchor(i);
+            path.note(now.at_ms, &rows[i].value);
+            state.resolve(4, now, &path);
+            if i == 0 || i == 1 {
+                let end = block(now.at_ms, 4).unwrap().1;
+                let change = now.spot.ln() - q_f64(&tape[i].value).ln();
+                state
+                    .issue(&own, now.point(), change, now, end, &mut || Ok(0.01))
+                    .unwrap();
+                if i == 1 {
+                    state
+                        .issue(&other, now.point(), change, now, end, &mut || Ok(0.01))
+                        .unwrap();
+                    assert_eq!(state.pending.len(), 2);
+                }
+            }
+            if i == 4 {
+                assert!(!state.fits[&own].pending && state.fits[&other].pending);
+                assert_eq!(state.pending.len(), 1);
+            }
+        }
+        assert!(state.pending.is_empty());
+        assert!(!state.fits[&other].pending);
+        let mut sparse = Path::default();
+        sparse.note(anchor(3).at_ms, &rows[3].value);
+        let first = anchor(3).at_ms;
+        let last = anchor(4).at_ms;
+        assert!(Horizon::label(&sparse, first, last).is_none());
+        sparse.note(last, &rows[4].value);
+        assert_eq!(
+            Horizon::label(&sparse, first, last),
+            Some((anchor(3).spot + anchor(4).spot) / 2.0)
+        );
+        sparse.note(last, &rows[4].value.add(&exact::num::Q::one()));
+        assert!(Horizon::label(&sparse, first, last).is_none());
     }
 }
