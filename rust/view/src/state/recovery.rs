@@ -72,6 +72,28 @@ pub struct ClaimCash {
 }
 
 impl ClaimCash {
+    /// A later round trip may append rows to this listing, but may not
+    /// rewrite a settled order or reuse any of its cash or unit identities.
+    fn includes(&self, closed: &Self) -> bool {
+        closed.orders.iter().all(|(id, rows)| self.orders.get(id) == Some(rows))
+            && closed.trades.is_subset(&self.trades)
+            && closed.trades.is_disjoint(&self.without_principal)
+            && closed.trades.is_disjoint(&self.without_matching_commission)
+            && closed.discharges.is_subset(&self.discharges)
+            && closed.postings.iter().all(|(id, amount)| self.postings.get(id) == Some(amount))
+    }
+
+    fn exclude(&mut self, closed: &Self) -> bool {
+        if !self.includes(closed) {
+            return false;
+        }
+        for id in closed.orders.keys() { self.orders.remove(id); }
+        for id in &closed.trades { self.trades.remove(id); }
+        for id in &closed.discharges { self.discharges.remove(id); }
+        for id in closed.postings.keys() { self.postings.remove(id); }
+        true
+    }
+
     pub fn net(&self) -> Q {
         sum_postings(&self.postings.values().cloned().collect::<Vec<_>>())
     }
@@ -288,7 +310,7 @@ impl CapitalRelease {
 }
 
 enum Disposition<'a> {
-    Orders(&'a BTreeSet<String>),
+    Orders(&'a BTreeSet<String>, &'a ClaimCash),
     DeletedTicket(&'a ReserveKey),
 }
 
@@ -326,8 +348,8 @@ fn position_partition(
     ledger: &AccountLedger,
     inventory: &AccountPositions,
     listing: &Key,
-    trades: &BTreeSet<String>,
-    discharges: &BTreeSet<String>,
+    cash: &ClaimCash,
+    historical: bool,
 ) -> bool {
     let Some(position) = inventory.positions.get(listing) else {
         return false;
@@ -337,6 +359,7 @@ fn position_partition(
     }
     let mut seen = BTreeSet::new();
     let mut retired = BTreeSet::new();
+    let mut amounts = Vec::new();
     for (id, delta) in &position.postings {
         let Some(p) = inventory.posting_inputs.get(id) else {
             return false;
@@ -344,6 +367,16 @@ fn position_partition(
         if p.posting_id != *id || p.listing != position.listing {
             return false;
         }
+        if historical {
+            let belongs = match &p.order_id {
+                Some(_) => cash.trades.contains(&p.record_id),
+                None => cash.discharges.contains(&p.record_id),
+            };
+            if !belongs {
+                continue;
+            }
+        }
+        amounts.push(delta.clone());
         if let Some(order) = &p.order_id {
             let Some(f) = ledger.fills.get(&p.record_id) else {
                 return false;
@@ -368,12 +401,12 @@ fn position_partition(
             return false;
         }
     }
-    if &seen != trades || &retired != discharges {
+    if seen != cash.trades || retired != cash.discharges {
         return false;
     }
-    let total = sum_postings(&position.postings.values().cloned().collect::<Vec<_>>());
-    if !discharges.is_empty() && !total.is_zero() {
-        return false;
+    let total = sum_postings(&amounts);
+    if historical {
+        return total.is_zero();
     }
     match (&position.attestation, &inventory.inventory) {
         (mark, Some(items))
@@ -1367,7 +1400,7 @@ impl View {
             || inventory < latest
             || inventory != positions.inventory_cut?
             || !ledger.attestation_sources.contains_key(&coverage.available?)
-            || !position_partition(ledger, positions, &listing, &cash.trades, &cash.discharges)
+            || !position_partition(ledger, positions, &listing, cash, false)
         {
             return None;
         }
@@ -1411,7 +1444,13 @@ impl View {
         let mut clients = BTreeSet::new();
         let mut reserves = Vec::new();
         match disposition {
-            Disposition::Orders(order_ids) => {
+            Disposition::Orders(order_ids, complete) => {
+                if !cash.trades.is_empty()
+                    && (!position_partition(ledger, positions, listing, complete, false)
+                        || !position_partition(ledger, positions, listing, &cash, true))
+                {
+                    return None;
+                }
                 for order_id in order_ids {
                     if !ledger.orders.get(order_id)?.terminal {
                         return None;
@@ -1441,9 +1480,6 @@ impl View {
             // can extinguish the entire position without a settlement row;
             // equal purchases of complementary claims cannot.
             if !ledger.discharged_units(&cash) {
-                return None;
-            }
-            if !position_partition(ledger, positions, listing, &cash.trades, &cash.discharges) {
                 return None;
             }
             for id in cash.postings.keys() {
@@ -1534,7 +1570,7 @@ impl View {
                         .any(|key| self.recoveries.contradicted.contains(key))
                     || (!r.cash.trades.is_empty()
                         && (!ledger.discharged_units(&r.cash)
-                            || groups.is_none_or(|g| g.get(&r.listing) != Some(&r.cash))
+                            || groups.and_then(|g| g.get(&r.listing)).is_none_or(|all| !all.includes(&r.cash))
                             || self
                                 .account_positions(origin, account)
                                 .is_none_or(|inventory| {
@@ -1542,8 +1578,8 @@ impl View {
                                         ledger,
                                         inventory,
                                         &r.listing,
-                                        &r.cash.trades,
-                                        &r.cash.discharges,
+                                        &r.cash,
+                                        true,
                                     )
                                 })))
                     || r.clients.iter().any(|k| {
@@ -1606,7 +1642,7 @@ impl View {
                     &scoped_key(order.listing.id()),
                     ClaimCash::default(),
                     cut,
-                    Disposition::Orders(&BTreeSet::from([order.order_id.clone()])),
+                    Disposition::Orders(&BTreeSet::from([order.order_id.clone()]), &ClaimCash::default()),
                     &coverage,
                 ) {
                     new.push(r);
@@ -1639,9 +1675,16 @@ impl View {
                             }
                         }
                     }
-                    let ids = cash.orders.keys().cloned().collect();
+                    let mut remaining_cash = cash.clone();
+                    let mut previous = self.recoveries.history.iter().filter(|r| {
+                        &r.pool == pool && r.listing == listing && r.retracted_at.is_none()
+                    });
+                    if !previous.all(|r| remaining_cash.exclude(&r.cash)) || remaining_cash.orders.is_empty() {
+                        continue;
+                    }
+                    let ids = remaining_cash.orders.keys().cloned().collect();
                     if let Some(r) =
-                        self.closed_group(ledger, &listing, cash.clone(), cut, Disposition::Orders(&ids), &coverage)
+                        self.closed_group(ledger, &listing, remaining_cash, cut, Disposition::Orders(&ids, cash), &coverage)
                     {
                         new.push(r);
                     }
@@ -1695,6 +1738,42 @@ impl View {
             }
             self.recoveries.history.push(r);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subsequent_round_trip_excludes_closed_cash_once_and_preserves_corrections() {
+        let first = ClaimCash {
+            orders: BTreeMap::from([("a".into(), BTreeSet::from(["principal".into(), "fee".into()]))]),
+            trades: BTreeSet::from(["fill-a".into()]),
+            discharges: BTreeSet::from(["settle-a".into()]),
+            postings: BTreeMap::from([
+                ("principal".into(), Q::from_u64(7).neg()),
+                ("fee".into(), Q::one().neg()),
+                ("payout".into(), Q::from_u64(10)),
+            ]),
+            ..ClaimCash::default()
+        };
+        let mut full = first.clone();
+        full.orders.insert("b".into(), BTreeSet::from(["buy".into()]));
+        full.trades.insert("fill-b".into());
+        full.postings.insert("buy".into(), Q::from_u64(5).neg());
+        let mut revised = full.clone();
+        revised.postings.insert("fee".into(), Q::from_u64(2).neg());
+        assert!(!revised.exclude(&first));
+        let mut late = full.clone();
+        late.orders.get_mut("a").unwrap().insert("late".into());
+        assert!(!late.exclude(&first));
+        let total = full.net();
+        assert!(full.exclude(&first));
+        assert!(full.net().add(&first.net()) == total);
+        assert!(full.orders.len() == 1 && full.orders.contains_key("b"));
+        assert!(full.discharges.is_empty());
+        assert!(!full.exclude(&first));
     }
 }
 
