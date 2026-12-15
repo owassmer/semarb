@@ -289,7 +289,7 @@ fn leg_cash(
     domain: &WorldDomain,
     w: usize,
     leg: &Leg,
-) -> Result<Q, String> {
+) -> Result<(Q, Option<Q>), String> {
     let world = &domain.worlds[w];
     let resolution = resolution_of(domain, world, leg)?;
     let (postings, _) = least_role_course(leg, &leg.quantity, &resolution)?;
@@ -317,7 +317,43 @@ fn leg_cash(
             cash = cash.add(&discounted(&value.neg(), release.as_ref(), rate, &clock.precision)?);
         }
     }
-    Ok(cash.over(Sign::Pos, total))
+    Ok((cash.over(Sign::Pos, total), release))
+}
+
+/// A delivery settles at execution in exactly two assets. Other marks
+/// cannot change its postings. Reuse the exact value for the same two
+/// rates while retaining the full joint world order in the certificate.
+fn leg_profile(
+    bankroll: &BankrollState,
+    total: &PosQ,
+    clock: &Clock<'_>,
+    domain: &WorldDomain,
+    leg: &Leg,
+) -> Result<(Vec<Q>, Option<Q>), String> {
+    let mut cash: Vec<Q> = Vec::with_capacity(domain.worlds.len());
+    let mut latest = Some(Q::zero());
+    let pair = match leg.venue().map(|v| &**v) {
+        Some(crate::markout::cash::Venue::Delivery(_, exchange)) if domain.claims.is_empty() => {
+            Some((view::scoped_key(exchange.base.id()), view::scoped_key(exchange.quote.id())))
+        }
+        _ => None,
+    };
+    let mut seen: Vec<(_, usize)> = Vec::new();
+    for (w, world) in domain.worlds.iter().enumerate() {
+        if let Some((base, quote)) = &pair {
+            let mark = |key: &view::Key| world.asset_marks.iter().find(|m| &m.asset == key);
+            let rates = (mark(base), mark(quote));
+            if let Some((_, prior)) = seen.iter().find(|(key, _)| *key == rates) {
+                cash.push(cash[*prior].clone());
+                continue;
+            }
+            seen.push((rates, w));
+        }
+        let (value, release) = leg_cash(bankroll, total, clock, domain, w, leg)?;
+        cash.push(value);
+        latest = latest.zip(release).map(|(a, b)| a.max(&b));
+    }
+    Ok((cash, latest))
 }
 
 /// The wealth the scope's held claims carry at world `w`, valued now at their release, in
@@ -1147,25 +1183,8 @@ pub fn assemble(
         for &c in &on_scope[s] {
             let mut latest: Option<Q> = Some(Q::zero());
             for (i,leg) in columns[c].unit.iter().enumerate() {
-                let mut cash = Vec::with_capacity(worlds);
-                let mut last: Option<Q> = None;
-                let mut stated = true;
-                for w in 0..worlds {
-                    cash.push(leg_cash(bankroll, &total, &clock, &menu.domain, w, leg)?);
-                    match leg_release(&clock, &menu.domain, w, leg)? {
-                        Some(seconds) => {
-                            last = Some(match last {
-                                Some(previous) => previous.max(&seconds),
-                                None => seconds,
-                            })
-                        }
-                        None => stated = false,
-                    }
-                }
-                latest = match (latest, last) {
-                    (Some(a), Some(b)) if stated => Some(a.max(&b)),
-                    (Some(_), Some(_)) | (None, _) | (_, None) => None,
-                };
+                let (cash, last) = leg_profile(bankroll, &total, &clock, &menu.domain, leg)?;
+                latest = latest.zip(last).map(|(a, b)| a.max(&b));
                 legs.push(FactoredLeg { column: c, cash });
                 // Match a forecast against the order it was issued for,
                 // including the original account binding and full size.

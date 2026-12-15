@@ -470,7 +470,7 @@ impl RouteLadder {
         book: &LiveBook,
         side: Side,
         levels: &[BookLevel],
-        routes: &BTreeMap<NativeRouteKey, u64>,
+        routes: &LiquidityInventory,
     ) -> Self {
         let mut total = Q::zero();
         let mut entries = Vec::with_capacity(levels.len());
@@ -482,9 +482,9 @@ impl RouteLadder {
                 price: level.price.clone(),
             };
             // No order may skip a missing native route to reach deeper liquidity.
-            let Some(&id) = routes.get(&key) else { break };
+            let Some(route) = routes.route(&key) else { break };
             total = total.add(&level.qty);
-            entries.push((id, total.clone()));
+            entries.push((route.id, total.clone()));
         }
         Self(entries.into())
     }
@@ -517,7 +517,7 @@ fn bind_leg(
     limit: Q,
     qty: Q,
     closing: bool,
-    routes: &BTreeMap<NativeRouteKey, u64>,
+    routes: &LiquidityInventory,
 ) -> Result<BoundLeg, String> {
     let order = Order {
         origin: m.origin.clone(),
@@ -631,7 +631,7 @@ fn fee_floor(m: &LiveBook, price: &Q) -> Result<Q, String> {
 fn surplus_basket(
     domain: &WorldDomain,
     claim_books: &[&LiveBook],
-    routes: &BTreeMap<NativeRouteKey, u64>,
+    routes: &LiquidityInventory,
 ) -> Result<Option<Alternative>, String> {
     use proposer::bracket::{solve_tier1_bracket, BookLevel as BracketLevel, InstrumentBook};
     if claim_books.is_empty() {
@@ -1057,10 +1057,6 @@ impl Scoped {
         let roster = markets.iter().filter(|m| m.immediate).map(|m| (m.origin.clone(), m.agreement.clone()));
         let inventory = Arc::new(LiquidityInventory::for_orders(view, &now, roster));
         let reserved = Arc::new(reserved_uses(view, &inventory).map_err(|e| format!("{e:?}"))?);
-        let mut routes: BTreeMap<NativeRouteKey, u64> = BTreeMap::new();
-        for rb in &inventory.route_bindings {
-            routes.insert(rb.key.clone(), rb.id);
-        }
         lap("inventory", &mut timing);
         // Claim nodes: books first, then held claims and working orders with no book.
         let mut nodes: Vec<Node> = (0..markets.len()).map(Node::Book).collect();
@@ -1237,7 +1233,6 @@ impl Scoped {
                     let lowered_ref = lowered;
                     let factors_ref = &factors_by_claim;
                     let markets_ref = &markets;
-                    let routes_ref = &routes;
                     let now_ref = &now;
                     let at_ref = &at;
                     let inventory_ref = &inventory;
@@ -1255,7 +1250,6 @@ impl Scoped {
                                 books,
                                 holdings.clone(),
                                 scope_working.clone(),
-                                routes_ref,
                                 now_ref,
                                 cut,
                                 at_ref,
@@ -1298,7 +1292,6 @@ impl Scoped {
                     &books,
                     holdings,
                     scope_working,
-                    &routes,
                     &now,
                     cut,
                     &at,
@@ -1332,6 +1325,7 @@ impl Scoped {
         books: &[&LiveBook],
         claims: &[ClaimEntry],
         working: &[BoundWorking],
+        alternatives: &[Alternative],
         rewards: &Anchors,
     ) -> Vec<(Key, [Q; 2])> {
         // Project only variables that no posting in this scope can read.
@@ -1353,16 +1347,19 @@ impl Scoped {
                         bounds.entry(base.clone()).or_insert([Q::zero(), bid.price.clone()]);
                     }
                 }
-                used.insert(base);
-                used.insert(quote);
             }
         }
-        for (order, _) in working {
-            if let Some(Venue::Delivery(_, exchange)) = order.leg.venue().map(|v| &**v) {
+        // A book may price another leg even if none of its own orders
+        // clears the lot and funding rules. Retain its bid only when an
+        // actual leg, working order, claim or reward reads that mark.
+        let proposed = alternatives.iter().flat_map(|alt| &alt.legs);
+        for leg in proposed.chain(working.iter().map(|(order, _)| &order.leg)) {
+            if let Some(Venue::Delivery(_, exchange)) = leg.venue().map(|v| &**v) {
                 used.insert(scoped_key(exchange.base.id()));
                 used.insert(scoped_key(exchange.quote.id()));
             }
         }
+        bounds.retain(|asset, _| used.contains(asset));
         Self::include_pool_marks(bankroll, &used, &mut bounds);
         bounds.into_iter().collect()
     }
@@ -1390,7 +1387,6 @@ impl Scoped {
         scope: &[usize],
         holdings: Vec<usize>,
         working: Vec<BoundWorking>,
-        routes: &BTreeMap<NativeRouteKey, u64>,
         now: &exact::instant::UtcInstant,
         cut: u64,
         at: &Stamp,
@@ -1425,9 +1421,6 @@ impl Scoped {
             }
         }
         let factors = scope_factors(lowered, factors_by_claim, &claims, refusals)?;
-        let bounds = Self::asset_bounds(bankroll, &books, &claims, &working, reward_anchors);
-        let domain = WorldDomain::compile(claims, &factors, &bounds)
-            .map_err(|e| format!("world domain: {e}"))?;
         let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
 
         let mut alternatives = vec![Alternative::hold()];
@@ -1477,7 +1470,7 @@ impl Scoped {
                     if !range.contains(&range.last) {
                         continue;
                     }
-                    match bind_leg(m, exit, LimitMode::IOC, limit, lot_mul(&m.lot, &range.last), true, routes)
+                    match bind_leg(m, exit, LimitMode::IOC, limit, lot_mul(&m.lot, &range.last), true, inventory)
                         .and_then(|(leg, lot, uses)| {
                             Alternative::orders(ActKind::UnwindPosition, vec![leg], vec![lot], uses)
                         }) {
@@ -1542,7 +1535,7 @@ impl Scoped {
                         if !range.contains(&range.last) {
                             continue;
                         }
-                        match bind_leg(m, side, LimitMode::IOC, limit, lot_mul(&m.lot, &range.last), false, routes)
+                        match bind_leg(m, side, LimitMode::IOC, limit, lot_mul(&m.lot, &range.last), false, inventory)
                             .and_then(|(leg, lot, uses)| {
                                 Alternative::orders(ActKind::Take, vec![leg], vec![lot], uses)
                             }) {
@@ -1606,7 +1599,7 @@ impl Scoped {
                     if crosses {
                         continue;
                     }
-                    let one = match bind_leg(m, side, mode, limit.clone(), m.lot.to_q(), false, routes) {
+                    let one = match bind_leg(m, side, mode, limit.clone(), m.lot.to_q(), false, inventory) {
                         Ok(bound) => bound,
                         Err(reason) => {
                             refuse(format!("quote: {reason}"));
@@ -1659,7 +1652,7 @@ impl Scoped {
                         }
                         Some(_) | None => range.last,
                     };
-                    match bind_leg(m, side, mode, limit, lot_mul(&m.lot, &chosen_lots), false, routes)
+                    match bind_leg(m, side, mode, limit, lot_mul(&m.lot, &chosen_lots), false, inventory)
                         .and_then(|(leg, lot, uses)| {
                             Alternative::orders(ActKind::PassiveQuote, vec![leg], vec![lot], uses)
                         }) {
@@ -1669,24 +1662,27 @@ impl Scoped {
                 }
             }
         }
-        // The scope's Tier-1 surplus, where its books admit one.
-        let claim_books: Vec<&LiveBook> = books
-            .iter()
-            .copied()
-            .filter(|m| m.immediate && m.settlement.is_some())
-            .collect();
-        match surplus_basket(&domain, &claim_books, routes) {
-            Ok(Some(alt)) => alternatives.push(alt),
-            Ok(None) => {}
-            Err(reason) => refuse(format!("surplus: {reason}")),
-        }
         // Conversion circuits across the scope's spot books.
         let spot: Vec<&LiveBook> = books
             .iter()
             .copied()
             .filter(|m| m.immediate && matches!(&*m.venue, Venue::Delivery(..)))
             .collect();
-        alternatives.extend(circuits(&spot, bankroll, routes, refusals));
+        alternatives.extend(circuits(&spot, bankroll, inventory, refusals));
+        let bounds = Self::asset_bounds(bankroll, &books, &claims, &working, &alternatives, reward_anchors);
+        let domain = WorldDomain::compile(claims, &factors, &bounds)
+            .map_err(|e| format!("world domain: {e}"))?;
+        // The scope's Tier-1 surplus, where its books admit one.
+        let claim_books: Vec<&LiveBook> = books
+            .iter()
+            .copied()
+            .filter(|m| m.immediate && m.settlement.is_some())
+            .collect();
+        match surplus_basket(&domain, &claim_books, inventory) {
+            Ok(Some(alt)) => alternatives.push(alt),
+            Ok(None) => {}
+            Err(reason) => *refusals.entry(format!("surplus: {reason}")).or_default() += 1,
+        }
         Menu::build(
             cut,
             *at,
@@ -1741,7 +1737,7 @@ fn vertex(vertices: &mut Vec<view::state::AccountKey>, book: &LiveBook, asset: K
 fn circuits(
     markets: &[&LiveBook],
     bankroll: &BankrollState,
-    routes: &BTreeMap<NativeRouteKey, u64>,
+    routes: &LiquidityInventory,
     refusals: &mut BTreeMap<String, u64>,
 ) -> Vec<Alternative> {
     let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
@@ -1970,7 +1966,7 @@ mod tests {
         assert!(can_spend(&bankroll, "venue", "wallet", &token));
         assert!(!can_spend(&bankroll, "venue", "other", &token));
         assert!(!can_spend(&bankroll, "venue", "wallet", &key(b"absent")));
-        let empty = Scoped::asset_bounds(&bankroll, &[], &[], &[], &Anchors::default());
+        let empty = Scoped::asset_bounds(&bankroll, &[], &[], &[], &[], &Anchors::default());
         assert!(empty.is_empty());
         let used = BTreeSet::from([usd, token.clone(), credit.clone()]);
         let bid = Q::from_u64(2);
