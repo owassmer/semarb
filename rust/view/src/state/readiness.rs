@@ -84,6 +84,13 @@ impl CustodyBinding {
 }
 
 impl Bindings {
+    pub(super) fn account_changed(&mut self, origin: &str, account: &str) {
+        let inputs = self.0.get_mut().expect("custody bindings");
+        if !inputs.is_empty() {
+            inputs.remove(&Input::Account(origin.to_owned(), account.to_owned()));
+        }
+    }
+
     pub(super) fn tender(&mut self, key: &(String, String)) {
         let index = self.0.get_mut().expect("custody bindings");
         if !index.is_empty() {
@@ -118,10 +125,9 @@ impl Bindings {
                 Input::Source(scoped_key(source.id())),
             Event::VenueTermDeclared(term) => Input::Venue(term.origin.clone()),
             Event::Maintenance { origin, .. } => Input::Venue(origin.clone()),
-            Event::AccountLifecycle { origin, account, .. }
-            | Event::AccountTerms { origin, account, .. } => Input::Account(origin.clone(), account.clone()),
-            // The RFQ fold distinguishes repeated sightings from changed terms.
-            Event::RfqSignal { .. } => return,
+            // The account and RFQ folds distinguish repeated sightings from revisions.
+            Event::AccountLifecycle { .. } | Event::AccountTerms { .. }
+            | Event::RfqSignal { .. } => return,
             Event::WordStated { .. } => Input::Word,
             // Funding, exposure and depth are checked at the actual admission
             // cut, including the part of the WAL still ahead of the fold.
