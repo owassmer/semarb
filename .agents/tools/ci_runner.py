@@ -223,6 +223,11 @@ def base_env(
     if test_threads is not None:
         env["NEXTEST_TEST_THREADS"] = str(max(1, test_threads))
     env.pop("CI", None)
+    # A gate's kind comes from its job's mode alone (run_ci_job sets this for a land gate), never
+    # from the environment the runner or a gate's own Python suite was started in: a land gate's
+    # suite runs under it, and a release gate built from that environment took it (15 Dec, every
+    # land after 15afe544 red on its own test).
+    env.pop("SEMARB_XTASK_GATE_LAND", None)
 
     # No compiler wrapper: a wrapper that returns rustc's output at the end of the compile (sccache)
     # hides each library's metadata from cargo until its codegen is done, so nothing pipelines.

@@ -1469,6 +1469,9 @@ def test_a_land_gate_compiles_incrementally_in_its_own_targets_and_publishes_not
 
 def test_a_release_gate_keeps_the_shipping_target_and_publishes_what_it_tested(tmp_path: Path, monkeypatch) -> None:
     runner, fast, steps, published = _gate_world(tmp_path, monkeypatch)
+    # The suite itself runs inside a land gate, whose environment states the land build: a
+    # release gate started from it is a release gate still.
+    monkeypatch.setenv("SEMARB_XTASK_GATE_LAND", "1")
     sha = "b" * 40
     verdict = runner.run_ci_job({"sha": sha, "mode": "release-gate"})
     assert verdict["status"] == "PASS"
