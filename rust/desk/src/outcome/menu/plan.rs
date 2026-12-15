@@ -1,9 +1,6 @@
-//! Reuse sizing and executable price grids across cuts. Route ids and the
-//! currently cited settlement are always rebound from the issuing cut.
-use super::{
-    bind_leg, ActKind, Alternative, Anchors, Arc, BTreeMap, BookLevel, LimitMode, LiveBook,
-    PortfolioInventory, Side, Q,
-};
+//! Immutable native alternatives live as long as the funding, depth,
+//! terms and sizing inputs that established them.
+use super::{Alternative, Anchors, Arc, BTreeMap, BookLevel, LiveBook};
 use crate::outcome::{reward::AnchorQuote, world::PoolAccount, Holding};
 use std::sync::Mutex;
 
@@ -21,73 +18,13 @@ struct Plan {
     exposed: bool,
     holdings: Vec<Holding>,
     anchors: [Vec<AnchorQuote>; 2],
-    basis: Arc<Basis>,
-    orders: Vec<Arc<OrderShape>>,
+    orders: Vec<Alternative>,
     refusals: BTreeMap<String, u64>,
 }
 
-struct Basis {
-    account: String,
-    venue: Arc<crate::markout::cash::Venue>,
-    lot: super::PosQ,
-    settlement: Option<Arc<super::Settlement>>,
-}
-
-impl Basis {
-    fn matches(&self, settlement: Option<&Arc<super::Settlement>>) -> bool {
-        match (self.settlement.as_ref(), settlement) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.origin == b.origin
-                    && a.listing == b.listing
-                    && a.asset == b.asset
-                    && a.law == b.law
-                    && a.fixing == b.fixing
-                    && a.schedule == b.schedule
-                    && a.quotation_multiplier == b.quotation_multiplier
-            }
-            _ => false,
-        }
-    }
-}
-
-pub(super) struct OrderShape {
-    basis: Arc<Basis>,
-    pub id: super::OnceLock<super::AlternativeId>,
-    pub column: super::super::joint::CompiledOrder,
-    kind: ActKind,
-    side: Side,
-    mode: LimitMode,
-    closing: bool,
-    limit: Q,
-    quantity: Q,
-}
-
-impl OrderShape {
-    // Alternative legs are also resized and rebound by contingent callers.
-    // Only the original native claim may reuse its unit, postings or digest.
-    pub fn matches(&self, act: &Alternative) -> bool {
-        let ([leg], [lot]) = (act.legs.as_slice(), act.lots.as_slice()) else {
-            return false;
-        };
-        let Some(settlement) = leg.settlement() else {
-            return false;
-        };
-        self.kind == act.kind
-            && leg.quote.is_none()
-            && self.side == leg.side
-            && self.mode == leg.mode
-            && self.closing == leg.closing
-            && self.limit == leg.limit
-            && self.quantity == leg.quantity
-            && self.basis.lot == *lot
-            && leg.account.as_ref() == Some(&self.basis.account)
-            && leg.origin == settlement.origin
-            && leg.listing == settlement.listing
-            && leg
-                .venue()
-                .is_some_and(|v| Arc::ptr_eq(v, &self.basis.venue))
-            && self.basis.matches(Some(settlement))
+impl Plans {
+    pub(super) fn invalidate(&self) {
+        *self.0.lock().expect("order plan poisoned") = None;
     }
 }
 
@@ -114,7 +51,6 @@ impl Inputs<'_> {
 
     pub fn reuse(
         &self,
-        inventory: &PortfolioInventory,
         alternatives: &mut Vec<Alternative>,
         refusals: &mut BTreeMap<String, u64>,
     ) -> Result<bool, String> {
@@ -123,8 +59,7 @@ impl Inputs<'_> {
         let Some(plan) = plans.as_ref() else {
             return Ok(false);
         };
-        if !plan.basis.matches(m.settlement.as_ref())
-            || !Arc::ptr_eq(&plan.bids, &m.bids)
+        if !Arc::ptr_eq(&plan.bids, &m.bids)
             || !Arc::ptr_eq(&plan.asks, &m.asks)
             || plan.immediate != m.immediate
             || plan.resting != m.resting
@@ -138,26 +73,7 @@ impl Inputs<'_> {
         {
             return Ok(false);
         }
-        let start = alternatives.len();
-        for order in &plan.orders {
-            let bound = bind_leg(
-                m,
-                order.side,
-                order.mode,
-                order.limit.clone(),
-                order.quantity.clone(),
-                order.closing,
-                inventory,
-            );
-            let Ok((leg, lot, uses)) = bound else {
-                // Rebuild with the current route refusal and its exact reason.
-                alternatives.truncate(start);
-                return Ok(false);
-            };
-            let mut act = Alternative::orders(order.kind, vec![leg], vec![lot], uses)?;
-            act.shape = Some(order.clone());
-            alternatives.push(act);
-        }
+        alternatives.extend_from_slice(&plan.orders);
         for (reason, count) in &plan.refusals {
             *refusals.entry(reason.clone()).or_default() += count;
         }
@@ -166,37 +82,10 @@ impl Inputs<'_> {
 
     pub fn remember(
         self,
-        acts: &mut [Alternative],
+        acts: &[Alternative],
         refusals: BTreeMap<String, u64>,
     ) -> Result<(), String> {
         let m = self.book;
-        let basis = Arc::new(Basis {
-            account: m.account.clone(),
-            venue: m.venue.clone(),
-            lot: m.lot.clone(),
-            settlement: m.settlement.clone(),
-        });
-        let orders = acts
-            .iter_mut()
-            .map(|act| {
-                let [leg] = act.legs.as_slice() else {
-                    return Err("one leg per native book order");
-                };
-                let order = Arc::new(OrderShape {
-                    basis: basis.clone(),
-                    id: Default::default(),
-                    column: Default::default(),
-                    kind: act.kind,
-                    side: leg.side,
-                    mode: leg.mode,
-                    closing: leg.closing,
-                    limit: leg.limit.clone(),
-                    quantity: leg.quantity.clone(),
-                });
-                act.shape = Some(order.clone());
-                Ok(order)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         let plan = Plan {
             bids: m.bids.clone(),
             asks: m.asks.clone(),
@@ -208,8 +97,7 @@ impl Inputs<'_> {
             exposed: self.exposed,
             anchors: [self.anchors(true).to_vec(), self.anchors(false).to_vec()],
             holdings: self.held,
-            basis,
-            orders,
+            orders: acts.to_vec(),
             refusals,
         };
         *m.plans.0.lock().map_err(|_| "order plan poisoned")? = Some(plan);
@@ -220,6 +108,7 @@ impl Inputs<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::Q;
     use crate::outcome::{
         credal::CredalSet,
         joint::assemble,
@@ -255,8 +144,9 @@ mod tests {
             sell_routes: Default::default(),
         };
         let alt = &mut scope.menus[0].alternatives[1];
-        alt.legs[0] = order;
-        let cold = alt.clone();
+        *alt = Alternative::orders(alt.kind, vec![order], alt.lots.clone(), Vec::new()).unwrap();
+        let mut cold = alt.clone();
+        let _ = std::ops::DerefMut::deref_mut(&mut cold);
         let funding = funds.pools.clone().into();
         Inputs {
             book: &book,
@@ -265,7 +155,7 @@ mod tests {
             held: Vec::new(),
             rewards: &Anchors::default(),
         }
-        .remember(std::slice::from_mut(alt), BTreeMap::new())
+        .remember(std::slice::from_ref(alt), BTreeMap::new())
         .unwrap();
         assert!(alt.compiled().is_some());
         assert!(alt.id() == cold.id());
