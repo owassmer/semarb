@@ -18,6 +18,8 @@
 //! portfolio's worst case rests on, and the search ends. Every step is finite: there are finitely
 //! many joint worlds.
 
+mod bounds;
+pub use bounds::Bounds;
 pub mod envelope;
 
 use exact::factored::{
@@ -127,7 +129,7 @@ fn invalid(message: &str) -> ProposerError {
 pub struct FactoredProblem {
     pub domain: FactoredDomain,
     pub portfolio_a: std::sync::Arc<SparseMatrix>,
-    pub portfolio_b: Vec<Q>,
+    pub portfolio_b: Bounds,
 }
 
 /// The adversary's answer at one portfolio: a certified lower bound with its dual, and a law of
@@ -518,7 +520,7 @@ pub fn master_problem(
     }
     Ok(SparseGrowthProblem {
         portfolio_a: problem.portfolio_a.as_ref().clone(),
-        portfolio_b: problem.portfolio_b.clone(),
+        portfolio_b: problem.portfolio_b.copy_rows(),
         credal: ProjectedCredalDomain { a, b, projection },
         bankroll: PosQ::one(),
         base_cash,

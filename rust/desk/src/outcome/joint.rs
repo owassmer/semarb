@@ -1419,7 +1419,7 @@ struct Geometry {
     columns: Arc<Vec<Column>>,
     reserved: Arc<Vec<Debits>>,
     depth: Arc<depth::Depth>,
-    bounds: Vec<Q>,
+    bounds: proposer::factored::Bounds,
     pool_rows: Vec<Option<usize>>,
     free: Q,
     tick: Option<Q>,
@@ -1909,7 +1909,7 @@ fn compile_geometry(
         columns: Arc::new(columns),
         reserved: Arc::new(reserved),
         depth: Arc::new(depth),
-        bounds: rows.bounds,
+        bounds: rows.bounds.into(),
         pool_rows,
         free: free.over(Sign::Pos, scale),
         tick,
@@ -2426,7 +2426,8 @@ pub fn decide_remaining(
             return Err("invalid armed reservation or unacknowledged release".into());
         }
     }
-    let remaining = joint.exposure.remaining(added, &joint.problem.portfolio_b)?;
+    let changed = joint.exposure.remaining(added, &joint.problem.portfolio_b)?;
+    let remaining = joint.problem.portfolio_b.revised(changed)?;
     let residual = fast::Residual {
         added,
         unavailable,

@@ -15,7 +15,7 @@ fn problem(scopes: Vec<FactoredScope>, bounds: Vec<Q>, columns: usize) -> Factor
             columns,
             coefficients: Vec::new(),
         }.into(),
-        portfolio_b: Vec::new(),
+        portfolio_b: Vec::new().into(),
     }
 }
 fn test_solve(p: &FactoredProblem) -> Result<Allocation> {
@@ -496,7 +496,7 @@ fn same_law_selects_a_different_portfolio_with_stochastic_held_wealth() {
         vec![Q::one()],
         2,
     );
-    p.portfolio_b = vec![Q::one()];
+    p.portfolio_b = vec![Q::one()].into();
     p.portfolio_a = SparseMatrix {
         rows: 1,
         columns: 3,
@@ -605,7 +605,7 @@ fn unobserved_surplus_competes_for_depth_even_when_no_execution_is_possible_unde
         4,
     );
     // Three units of depth. The second order uses two units for one lot.
-    p.portfolio_b = vec![Q::from_u64(3)];
+    p.portfolio_b = vec![Q::from_u64(3)].into();
     p.portfolio_a = SparseMatrix {
         rows: 1,
         columns: 5,
@@ -654,7 +654,7 @@ fn independent_zero_directions_leave_only_the_funded_winner() {
         }],
     }).collect();
     let mut p = problem(scopes, vec![Q::one(); 3], 3);
-    p.portfolio_b.push(Q::one());
+    p.portfolio_b = vec![Q::one()].into();
     p.portfolio_a = SparseMatrix {
         rows: 1,
         columns: 4,
@@ -672,12 +672,12 @@ fn independent_zero_directions_leave_only_the_funded_winner() {
     assert!(result.gain.is_positive());
     // Funding can force zero even when the residual has positive
     // marginal value. The witness must still satisfy the removed rows.
-    p.portfolio_b[0] = Q::zero();
+    p.portfolio_b = p.portfolio_b.revised([(0, Q::zero())].into()).unwrap();
     let (held, result) = direction::incumbent(&p, &hold, &upper, 8, &law).unwrap().unwrap();
     assert!(result.units == hold);
     assert!(result.upper.is_zero());
     assert!(held.support.iter().all(|point| point.fills[0][0] && point.fills[2][0]));
-    p.portfolio_b[0] = Q::one();
+    p.portfolio_b = p.portfolio_b.revised([(0, Q::one())].into()).unwrap();
     std::sync::Arc::make_mut(&mut p.portfolio_a).coefficients[0].value = Q::one().neg();
     assert!(matches!(screen(&p), support::Reduction::Active(v, _) if v == [true; 3]));
     std::sync::Arc::make_mut(&mut p.portfolio_a).coefficients[0].value = Q::one();
