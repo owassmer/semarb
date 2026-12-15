@@ -293,4 +293,70 @@ mod tests {
         assert_eq!(validate(&good, &reader, 13, 83), Err("market_series_changed"));
         std::fs::remove_dir_all(dir).expect("temporary cells");
     }
+
+    #[test]
+    fn calm_book_with_stream_continuity_admits_until_deadline_and_rejects_on_retire_or_epoch_gap() {
+        let dir = std::env::temp_dir().join(format!("exercise-calm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temporary cells");
+        let path = dir.join("cells");
+        let cells = Cells::create(&path, 21).expect("cells");
+        let listing = Agreement::of(Scoped::of(b"kalshi market", b"KXCALM"));
+        let slot = cells.slot("kalshi", b"kalshi market", b"KXCALM").expect("book");
+        // Calm book last changed at 4s while its contiguous WS stream (stream_id = 3)
+        // is verified active at 10s -> continuity max_age = (10 - 4) + 2 = 8s -> valid until 12s.
+        let snapshot = CellBook {
+            book_sequence: 10, receipt: 100, epoch: 4, wall_ns: 4_000, monotonic_ns: 4_000_000_000,
+            stream_id: 3, bid_scales: (2, 0), ask_scales: (2, 0), flags: 0,
+            bids: &[(45, 10)], asks: &[(47, 5)],
+        };
+        cells.write(slot, &snapshot).expect("publish calm book");
+        let reader = Arc::new(Mutex::new(CellsReader::open(&path).expect("reader")));
+        let target = MarketRead {
+            source: GuardSource::Book { origin: "kalshi".into(), listing: listing.clone() },
+            stream_label: None, run: 21, slot, cell_sequence: 2, epoch: Some(4),
+            stream_id: Some(3), generation: 105, version: [3; 32], cut: 101,
+            stamp: Stamp { wall_ns: 4_000, monotonic_ns: 4_000_000_000 },
+            valid_ns: None, max_age_ns: 8_000_000_000,
+        };
+        let request = OrderRequest {
+            client_order_id: "calm-take".into(), origin: "kalshi".into(), account: None,
+            act: Act::Enter {
+                listing, intent: OrderIntent::BuyLong, quantity: Q::one(),
+                limit: scaled_i64_to_q(47, 2).expect("limit"), immediate: true, post_only: false,
+            },
+            deadline_monotonic_ns: 12_000_000_000,
+            decision: Some(DecisionRef { menu: [3; 32], alternative: 0, chain: [5; 32], cut: 105 }),
+            guards: Vec::new(),
+        };
+        let good = Exercise { request, reads: vec![target] };
+        // Positive: calm 4s-old book executes cleanly at 10.5s (inside 12s continuity deadline).
+        assert_eq!(validate(&good, &reader, 21, 10_500_000_000), Ok(()));
+        // Positive + Adversarial: an earlier binding deadline (e.g. fixing/grant at 11s)
+        // remains strictly enforced ahead of raw_stamp + max_age_ns (12s).
+        let mut earlier = good.clone();
+        earlier.request.deadline_monotonic_ns = 11_000_000_000;
+        assert_eq!(validate(&earlier, &reader, 21, 10_500_000_000), Ok(()));
+        assert_eq!(
+            validate(&earlier, &reader, 21, 11_000_000_000),
+            Err("market_read_expired_or_extended")
+        );
+        // Adversarial: extending deadline past raw_stamp + max_age_ns is refused.
+        let mut extended = good.clone();
+        extended.request.deadline_monotonic_ns = 12_000_000_001;
+        assert_eq!(validate(&extended, &reader, 21, 10_500_000_000), Err("market_read_expired_or_extended"));
+        // Adversarial: stream disconnect / epoch bump immediately invalidates the calm book.
+        let mut bumped = snapshot;
+        bumped.epoch = 5;
+        cells.write(slot, &bumped).expect("epoch bump");
+        assert_eq!(validate(&good, &reader, 21, 10_500_000_000), Err("market_book_changed"));
+        // Adversarial: stream retirement clears the book (`NO_BOOK`) and rejects exercise.
+        let retired = CellBook {
+            book_sequence: 11, receipt: 102, epoch: 6, wall_ns: 11_000,
+            monotonic_ns: 11_000_000_000, stream_id: 3, bid_scales: (2, 0), ask_scales: (2, 0),
+            flags: tape::shm::cells::NO_BOOK, bids: &[], asks: &[],
+        };
+        cells.write(slot, &retired).expect("retire");
+        assert_eq!(validate(&good, &reader, 21, 11_100_000_000), Err("market_book_changed"));
+        std::fs::remove_dir_all(dir).expect("temporary cells");
+    }
 }

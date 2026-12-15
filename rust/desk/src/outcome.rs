@@ -32,7 +32,7 @@ use exact::{
 use intake::admission::LimitMode;
 use reading::outcome::{Schedule, Settlement};
 use std::sync::Arc;
-use view::{scoped_key, Key, OrderIntent, ResolvedVenueTerms, TermRole};
+use view::{scoped_key, Key, OrderIntent, TermRole};
 
 /// When a posting becomes spendable.
 #[derive(Clone, PartialEq, Eq)]
@@ -161,26 +161,6 @@ pub fn opposite(side: Side) -> Side {
         Side::Buy => Side::Sell,
         Side::Sell => Side::Buy,
     }
-}
-
-fn fee_schedules_for_roles(
-    terms: &ResolvedVenueTerms,
-    roles: &[TermRole],
-) -> Result<Vec<exact::fees::FeeSchedule>, String> {
-    let mut schedules = Vec::with_capacity(roles.len());
-    for role in roles {
-        match role {
-            TermRole::Taker => schedules.push(terms.taker_fee.clone()),
-            TermRole::Maker => {
-                let maker = terms
-                    .maker_fee
-                    .as_ref()
-                    .ok_or("missing maker fee schedule")?;
-                schedules.push(maker.clone());
-            }
-        }
-    }
-    Ok(schedules)
 }
 
 impl Leg {
@@ -453,6 +433,17 @@ impl Leg {
         }
     }
 
+    /// A spot sale delivers base from the selling account. Other entries draw on
+    /// the settlement asset or quote balance.
+    pub fn funding_asset(&self) -> Result<Key, String> {
+        if let Instrument::Delivery(venue) = &self.instrument {
+            if let (Side::Sell, Venue::Delivery(_, exchange)) = (self.side, &**venue) {
+                return Ok(scoped_key(exchange.base.id()));
+            }
+        }
+        self.asset()
+    }
+
     /// Exact worst-case entry reservation required across pools when this leg
     /// is submitted (as negative postings at [`Due::Execution`]), computed
     /// directly by `#![no_std]` `exact::funding` across every admissible role.
@@ -486,13 +477,15 @@ impl Leg {
                     return Ok(Vec::new());
                 }
                 let terms = venue.terms();
-                let schedules = fee_schedules_for_roles(terms, self.roles())?;
+                let schedules = terms.fee_schedules(self.mode.immediate(), self.mode.post_only)?;
                 let spec = OrderSpec {
                     side: self.side,
                     quantity: self.quantity.clone(),
                     limit: self.limit.clone(),
                     least_fill: terms.least_fill.clone(),
-                    price_tick: terms.price_tick.clone(),
+                    // The limit must be valid in its band, while an improved fill can
+                    // land in any finer band. Custody bounds the same rounding exposure.
+                    price_tick: terms.finest_tick(),
                 };
                 let Opt::Some { value: debit } =
                     terms
@@ -516,7 +509,7 @@ impl Leg {
                 let Venue::Delivery(terms, exchange) = &**venue else {
                     return Err("a delivery trades under an exchange's terms".into());
                 };
-                let schedules = fee_schedules_for_roles(terms, self.roles())?;
+                let schedules = terms.fee_schedules(self.mode.immediate(), self.mode.post_only)?;
                 let Opt::Some { value: res } = terms.spot_reserve(
                     self.side,
                     &self.quantity,

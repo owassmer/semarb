@@ -312,6 +312,74 @@ pub fn validity_ns(immediate: bool) -> u64 {
     }
 }
 
+/// Latest verified monotonic arrival per `(origin, stream_id)` for live delta streams
+/// (`stream_id != 0`). On a contiguous WebSocket feed, a calm book whose own levels
+/// have not moved remains current through its socket's latest verified update; any
+/// disconnect or sequence gap retires the stream's books via `Op::RetireStreamBooks`.
+pub fn book_liveness_map(market: &view::Market) -> BTreeMap<(String, u64), u64> {
+    let mut latest = BTreeMap::new();
+    for cell in market.cells() {
+        let stream_stamp = cell
+            .book
+            .as_ref()
+            .map(|b| (b.stream_id, b.updated_at.monotonic_ns))
+            .or_else(|| cell.top.as_ref().map(|t| (t.stream_id, t.updated_at.monotonic_ns)));
+        if let Some((stream_id, ns)) = stream_stamp {
+            if stream_id != 0 {
+                latest
+                    .entry((cell.origin.clone(), stream_id))
+                    .and_modify(|cur: &mut u64| *cur = (*cur).max(ns))
+                    .or_insert(ns);
+            }
+        }
+    }
+    latest
+}
+
+/// Observed liveness timestamp of a book: its own update timestamp on non-streamed
+/// (`stream_id == 0`) books, or its contiguous WebSocket stream's latest verified
+/// arrival when `stream_id != 0`.
+pub fn book_observed_ns(
+    liveness: &BTreeMap<(String, u64), u64>,
+    origin: &str,
+    stream_id: u64,
+    updated_ns: u64,
+) -> u64 {
+    if stream_id != 0 {
+        match liveness.get(&(origin.to_owned(), stream_id)) {
+            Some(&ns) => ns.max(updated_ns),
+            None => updated_ns,
+        }
+    } else {
+        updated_ns
+    }
+}
+
+#[cfg(test)]
+mod liveness_tests {
+    use super::*;
+
+    #[test]
+    fn stream_liveness_preserves_quiet_books_on_live_ws_and_fails_closed_when_stalled_or_rest() {
+        let mut liveness = BTreeMap::new();
+        liveness.insert(("kalshi".to_owned(), 7), 10_000_000_000);
+        // Calm book on a live delta WS (last delta 6s ago, stream active now): current!
+        let calm = book_observed_ns(&liveness, "kalshi", 7, 4_000_000_000);
+        assert_eq!(calm, 10_000_000_000);
+        assert!(current_at(calm, 10_500_000_000, true).is_ok());
+        // Adversarial: stalled WS (stream latest 3s old) still fails closed on 2s IOC!
+        assert!(current_at(calm, 12_000_000_000, true).is_err());
+        // Adversarial: non-streamed REST book (stream_id == 0) never inherits WS liveness!
+        let rest = book_observed_ns(&liveness, "kalshi", 0, 4_000_000_000);
+        assert_eq!(rest, 4_000_000_000);
+        assert!(current_at(rest, 10_500_000_000, true).is_err());
+        // Adversarial: unrelated origin's live stream never refreshes another origin!
+        let other = book_observed_ns(&liveness, "polymarket-us", 7, 4_000_000_000);
+        assert_eq!(other, 4_000_000_000);
+        assert!(current_at(other, 10_500_000_000, true).is_err());
+    }
+}
+
 /// A market the desk can act on at this cut: its displayed book, the terms it
 /// trades under and, for a claim, the settlement terms it pays under.
 struct LiveBook {
@@ -1038,13 +1106,14 @@ impl Scoped {
         let acting: BTreeSet<&str> = bankroll.pools.iter().map(|p| p.origin.as_str()).collect();
         // A cell is unique by (origin, agreement). Preserve canonical ordering
         // and full-book precedence without decoding rejected or shadowed levels.
+        let liveness = book_liveness_map(&view.market);
         let cells = view.market.cells_by_listing();
         let mut markets = Vec::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         for cell in &cells {
-            let (bids, asks, stamp) = match (&cell.book, &cell.top) {
-                (Some(book), _) => (&book.bids, &book.asks, book.updated_at),
-                (None, Some(top)) => (&top.bids, &top.asks, top.updated_at),
+            let (bids, asks, stream_id, stamp) = match (&cell.book, &cell.top) {
+                (Some(book), _) => (&book.bids, &book.asks, book.stream_id, book.updated_at),
+                (None, Some(top)) => (&top.bids, &top.asks, top.stream_id, top.updated_at),
                 (None, None) => continue,
             };
             if bids.is_empty() && asks.is_empty() {
@@ -1057,8 +1126,9 @@ impl Scoped {
                     .or_default() += 1;
                 continue;
             }
+            let observed_ns = book_observed_ns(&liveness, origin, stream_id, stamp.monotonic_ns);
             let mut eligible = |immediate| {
-                match current_at(stamp.monotonic_ns, at.monotonic_ns, immediate) {
+                match current_at(observed_ns, at.monotonic_ns, immediate) {
                     Ok(()) => true,
                     Err(reason) => {
                         let mode = if immediate { "immediate" } else { "resting" };
@@ -1098,7 +1168,7 @@ impl Scoped {
                 let form = view.order_endpoint_config(&rfq.origin, &now)
                     .and_then(|cfg| cfg.endpoints.iter().find_map(|rule| rule.quote.as_deref()))
                     .ok_or("undeclared quote endpoint")?;
-                let plan = super::rfq::price(view, rfq, form)?;
+                let plan = super::rfq::price(view, rfq, form, &liveness)?;
                 let indices = by_listing.entry(key).or_default();
                 if indices.is_empty() {
                     for book in live_books(view, bankroll, compiler, (&rfq.origin, &rfq.listing), (&empty, &empty), (false, false), &now)? {

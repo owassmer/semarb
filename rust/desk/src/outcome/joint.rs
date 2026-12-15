@@ -574,7 +574,7 @@ fn rate_of<'a>(rates: &'a BTreeMap<view::state::AccountKey, Q>, origin: &str, ac
 
 fn bind_account(bankroll: &BankrollState, leg: &mut Leg) -> Result<(), String> {
     if leg.account.is_none() {
-        let k = bankroll.pool_index(&leg.origin, None, &leg.asset()?)?;
+        let k = bankroll.pool_index(&leg.origin, None, &leg.funding_asset()?)?;
         leg.account = Some(bankroll.pools[k].account.clone());
     }
     Ok(())

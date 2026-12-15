@@ -459,6 +459,40 @@
         ],
         "brokerage_session": null
       }
+    },
+    {
+      "id": "kalshi-margin.capital_environment",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_margin_openapi",
+          "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab",
+          "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml",
+          "from": "  - url: https://external-api.kalshi.com/trade-api/v2",
+          "through": "    description: Production perps REST API server"
+        },
+        {
+          "doc_key": "kalshi_margin_openapi",
+          "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab",
+          "file": "sources/133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml",
+          "from": "  - url: https://external-api.demo.kalshi.co/trade-api/v2",
+          "through": "    description: Demo perps REST API server"
+        }
+      ],
+      "why": "Kalshi Margin OpenAPI specification binds TLS-verified external-api.kalshi.com to the production perps REST API server and external-api.demo.kalshi.co to the demo perps REST API server.",
+      "scope": {
+        "role": null,
+        "when": []
+      },
+      "rule": {
+        "kind": "capital_environment",
+        "domain": "Kalshi Margin API (TLS-verified server host)",
+        "hosts": {
+          "external-api.kalshi.com": "production",
+          "external-api.demo.kalshi.co": "sandbox"
+        }
+      }
     }
   ]
 }

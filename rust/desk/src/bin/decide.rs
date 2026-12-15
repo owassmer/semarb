@@ -29,7 +29,7 @@
 //! constraints with checked prices can enter the opportunity cost of capital.
 
 use desk::markout::{latency::Routes, Fold as Markout};
-use desk::outcome::menu::{current_at, validity_ns};
+use desk::outcome::menu::{book_liveness_map, book_observed_ns, current_at, validity_ns};
 use desk::outcome::{
     credal::{source_risk, CredalSet, JointRead},
     fills::Fills,
@@ -1132,7 +1132,7 @@ fn requests_with_sleeves(
     for (column, leg_index, leg) in send {
         let client_order_id = id(column, if leg.quote.is_some() { 0 } else { leg_index });
         let intent = leg.order_intent()?;
-        let pool = bankroll.pool_index(&leg.origin, leg.account.as_deref(), &leg.asset()?)?;
+        let pool = bankroll.pool_index(&leg.origin, leg.account.as_deref(), &leg.funding_asset()?)?;
         let funding_account = bankroll.pools[pool].account.clone();
         let is_short_leg = intent.is_short_leg();
         let is_buy = intent.is_buy();
@@ -1294,6 +1294,12 @@ fn economics(
         }
         _ => None,
     };
+    let recovery_hourly = match (&estimate, &lock) {
+        (Some(delta), Some(seconds)) if seconds.is_positive() => {
+            Some(proposer::qmath::q_div(&delta.mul(&Q::from_u64(3600)), seconds).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
     Ok(json!({
         "priced_by_engine":upstream,
         "priced_incentive_orders":incentives.len(),
@@ -1302,6 +1308,7 @@ fn economics(
         "new_reserve_usd":ratio(&cash_used),
         "modeled_discounted_net_lower_usd":estimate.as_ref().map(ratio),
         "modeled_discounted_net_lower_usd_per_exposure_hour":hourly.as_ref().map(ratio),
+        "modeled_discounted_net_lower_usd_per_recovery_hour":recovery_hourly.as_ref().map(ratio),
         "latest_declared_reuse_seconds":lock.filter(Q::is_positive).as_ref().map(ratio),
     }))
 }
@@ -2158,17 +2165,19 @@ struct InputTimes {
 
 impl InputTimes {
     fn at(view: &Folded) -> Self {
+        let liveness = book_liveness_map(&view.market);
         let mut books = BTreeMap::new();
         for cell in view.market.cells() {
-            let time = cell
+            let stream_stamp = cell
                 .book
                 .as_ref()
-                .map(|b| b.updated_at)
-                .or_else(|| cell.top.as_ref().map(|b| b.updated_at));
-            if let Some(at) = time {
+                .map(|b| (b.stream_id, b.updated_at.monotonic_ns))
+                .or_else(|| cell.top.as_ref().map(|b| (b.stream_id, b.updated_at.monotonic_ns)));
+            if let Some((stream_id, ns)) = stream_stamp {
+                let observed = book_observed_ns(&liveness, &cell.origin, stream_id, ns);
                 books.insert(
                     (cell.origin.clone(), scoped_key(cell.listing.id())),
-                    at.monotonic_ns,
+                    observed,
                 );
             }
         }

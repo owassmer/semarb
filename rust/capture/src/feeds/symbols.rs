@@ -103,6 +103,7 @@ enum Owner {
 pub(crate) struct Demand {
     key: (String, String),
     symbols: Vec<String>,
+    missing_listing: Option<String>,
 }
 
 impl Demand {
@@ -117,10 +118,18 @@ impl Demand {
             let view::Event::RfqSignal { origin, rfq_id, .. } = event else { continue };
             let key = (origin.clone(), rfq_id.clone());
             let mut symbols = Vec::new();
+            let mut missing_listing = None;
             if let Some(open) = view.open_rfqs().get(&key) {
                 if open.cut != transition.cut {
                     // A restatement only updated the walk's membership stamp.
                     continue;
+                }
+                if view.listing(&open.listing).is_none() {
+                    if let Ok(code) = std::str::from_utf8(open.listing.id().code()) {
+                        if !code.is_empty() && !code.as_bytes().contains(&b',') {
+                            missing_listing = Some(code.to_owned());
+                        }
+                    }
                 }
                 if open.details.legs.is_empty() {
                     if let Ok(code) = std::str::from_utf8(open.listing.id().code()) {
@@ -138,7 +147,7 @@ impl Demand {
                     }
                 }
             }
-            tx.send(Self { key, symbols }).map_err(|_| "RFQ discovery stopped")?;
+            tx.send(Self { key, symbols, missing_listing }).map_err(|_| "RFQ discovery stopped")?;
         }
         Ok(())
     }
@@ -158,10 +167,11 @@ impl Demand {
             };
             let mut latest = BTreeMap::new();
             for demand in std::iter::once(first).chain(rx.try_iter()) {
-                latest.insert(demand.key, demand.symbols);
+                latest.insert(demand.key, (demand.symbols, demand.missing_listing));
             }
-            for ((origin, id), symbols) in latest {
+            for ((origin, id), (symbols, missing_listing)) in latest {
                 if let Some(bus) = buses.get(&origin) {
+                    bus.set_rfq_declaration(&id, missing_listing.as_deref());
                     bus.set_owner(Owner::Invitation(id), symbols.into_iter().filter(|s| !s.is_empty()).collect());
                 }
             }
@@ -181,6 +191,11 @@ pub struct SymbolBus {
     page_ready: std::sync::Condvar,
     nominations: Mutex<BTreeMap<String, LifecycleTarget>>,
     nominated: std::sync::Condvar,
+    /// Open RFQs awaiting a missing parent listing declaration (`rfq_id -> symbol`)
+    /// and reference counts (`symbol -> open rfq count`), feeding declared
+    /// `LifecycleQuery::Symbol` endpoints without creating unused book subscriptions.
+    rfq_declaration_owners: Mutex<BTreeMap<String, String>>,
+    rfq_declaration_counts: RwLock<BTreeMap<String, usize>>,
     // REST walks compare only with their own source. Never hold the catalog
     // while building or comparing a whole page sequence.
     sources: Mutex<BTreeMap<Owner, BTreeSet<String>>>,
@@ -348,6 +363,54 @@ impl SymbolBus {
         }
     }
 
+    /// Nominate a missing RFQ parent listing into the venue's declared symbol lookup
+    /// endpoint (`LifecycleQuery::Symbol`) while open invitations reference it,
+    /// without adding unnecessary orderbook subscriptions on the parent combo ticker.
+    pub(super) fn set_rfq_declaration(&self, rfq_id: &str, missing_symbol: Option<&str>) {
+        let mut owners = self.rfq_declaration_owners.lock().expect("rfq declaration owners");
+        let previous = owners.get(rfq_id).cloned();
+        if previous.as_deref() == missing_symbol {
+            return;
+        }
+        let mut counts = self.rfq_declaration_counts.write().expect("rfq declaration counts");
+        if let Some(old) = previous {
+            owners.remove(rfq_id);
+            if let Some(count) = counts.get_mut(&old) {
+                if *count <= 1 {
+                    counts.remove(&old);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        let Some(symbol) = missing_symbol.filter(|s| !s.is_empty() && !s.as_bytes().contains(&b',')) else {
+            return;
+        };
+        owners.insert(rfq_id.to_owned(), symbol.to_owned());
+        let entry = counts.entry(symbol.to_owned()).or_insert(0);
+        *entry += 1;
+        let first_holder = *entry == 1;
+        drop(counts);
+        drop(owners);
+        if !first_holder {
+            return;
+        }
+        let target = self.lookups.iter().find_map(|(channel, query)| {
+            matches!(query, view::terms::LifecycleQuery::Symbol { .. }).then(|| LifecycleTarget {
+                channel: channel.clone(),
+                key: symbol.to_owned(),
+                follow: None,
+            })
+        });
+        if let Some(target) = target {
+            self.nominations
+                .lock()
+                .expect("lifecycle requests")
+                .insert(symbol.to_owned(), target);
+            self.nominated.notify_one();
+        }
+    }
+
     pub(super) fn wait_for_nominations(
         &self,
         stop: &crate::StopSignal,
@@ -371,7 +434,11 @@ impl SymbolBus {
     pub(super) fn take_nominations(&self, pending: &mut BTreeMap<String, LifecycleTarget>) {
         pending.append(&mut self.nominations.lock().expect("lifecycle requests"));
         let catalog = self.catalog.read().expect("catalog");
+        let rfq_counts = self.rfq_declaration_counts.read().expect("rfq declaration counts");
         pending.retain(|symbol, target| {
+            if rfq_counts.contains_key(symbol) {
+                return true;
+            }
             let unlisted_only = matches!(
                 self.lookups.get(&target.channel),
                 Some(view::terms::LifecycleQuery::Symbol {
@@ -685,5 +752,67 @@ mod tests {
         bus.publish_complete(&[]);
         assert!(bus.is_empty());
         assert!(bus.sources.lock().expect("sources").is_empty());
+    }
+
+    #[test]
+    fn rfq_nominates_missing_parent_listing_and_withdraws_when_closed() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../rows/evidence/fixtures/kalshi/comm_rfq_created.json"
+        ))
+        .expect("recorded invitation");
+        let wire = serde_json::to_vec(&fixture["payload"]).expect("payload");
+        let events = codec::declared()
+            .expect("declarations")
+            .decode("kalshi", "ws/v2", "", 1, &wire)
+            .expect("decode invitation");
+        let created = events
+            .into_iter()
+            .find(|ev| matches!(ev, Event::RfqSignal { .. }))
+            .expect("RFQ");
+        let parent_ticker = fixture["payload"]["msg"]["market_ticker"]
+            .as_str()
+            .expect("market_ticker")
+            .to_owned();
+        let terms = codec::terms::decode_venue_terms(include_bytes!(
+            "../../../../rows/sources/kalshi.json"
+        ))
+        .expect("kalshi venue terms");
+        let manifest = terms
+            .iter()
+            .find_map(|event| {
+                let view::Event::VenueTermDeclared(term) = event else {
+                    return None;
+                };
+                let view::VenueTermRule::FeedManifest(manifest) = &term.rule else {
+                    return None;
+                };
+                Some(manifest)
+            })
+            .expect("kalshi manifest");
+        let bus = Arc::new(SymbolBus::for_manifest(manifest));
+        let mut state = Folded::default();
+        deliver(&bus, &mut state, std::slice::from_ref(&created));
+        let mut nominated = BTreeMap::new();
+        bus.take_nominations(&mut nominated);
+        let target = nominated
+            .get(&parent_ticker)
+            .expect("missing RFQ parent nominated");
+        assert_eq!(target.channel, "rest/markets");
+        assert_eq!(target.key, parent_ticker);
+        // Nominating parent declaration must not subscribe the combo parent as a WS book.
+        let all = WsSlotAssignment::HashShard {
+            shard_idx: 0,
+            shard_count: 1,
+        };
+        assert!(!bus.snapshot_for(all).contains(&parent_ticker));
+        // Closing the RFQ withdraws the declaration hold cleanly.
+        let mut closed = created;
+        let Event::RfqSignal { action, .. } = &mut closed else {
+            panic!("invitation")
+        };
+        *action = RfqAction::Deleted;
+        deliver(&bus, &mut state, &[closed]);
+        bus.take_nominations(&mut nominated);
+        assert!(!nominated.contains_key(&parent_ticker));
     }
 }
