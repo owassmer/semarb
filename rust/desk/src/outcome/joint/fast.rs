@@ -186,6 +186,7 @@ pub(super) fn decide_exact(
             }
         }
     }
+    let holding = std::sync::Arc::new(holding);
     Ok(Decision {
         tier,
         changed,
@@ -195,7 +196,7 @@ pub(super) fn decide_exact(
             joint.hold.clone()
         },
         chosen: Some(if acts {
-            solution.worst
+            std::sync::Arc::new(solution.worst)
         } else {
             holding.clone()
         }),

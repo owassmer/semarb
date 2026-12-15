@@ -574,6 +574,9 @@ pub struct QuoteForm {
     pub short_bid: String,
     pub rest: String,
     pub post_only: String,
+    /// Whether the venue requires a maker-only quote. The field name above
+    /// only describes how the instruction is sent.
+    pub requires_post_only: bool,
     pub subaccount: Option<String>,
     pub leg_misses: Option<String>,
     pub short_as_ask: bool,

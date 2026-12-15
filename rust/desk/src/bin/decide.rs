@@ -786,7 +786,7 @@ fn prepare_at(
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
-    let fill_law_count = fill_laws.laws.len();
+    let fill_law_count = fill_laws.law_count();
 
     // Latent reads and incentives are contemporaneous. Only the settlement
     // and fill prefix can be conditioned on a future observation.
@@ -877,10 +877,10 @@ fn prepare_at(
                 ActKind::UnwindPosition | ActKind::Hold | ActKind::CancelOrder => Sleeve::SpreadMm,
             }
         };
-        let laws = desk::outcome::joint::LawBook::new(
+        let laws = desk::outcome::joint::LawBook::with_fills(
             credal.laws.iter()
-                .chain(forecast_delta.segments().values().flat_map(|rows| rows.iter()))
-                .chain(&fill_laws.laws),
+                .chain(forecast_delta.segments().values().flat_map(|rows| rows.iter())),
+            Some(&fill_laws),
             &active_only.laws,
         );
         conditional::publish(conditional::Pricing {
@@ -4323,35 +4323,45 @@ mod tests {
             },
         );
         assert_eq!(listings.len(), 1);
+        let funding = desk::outcome::joint::FundingState::default();
+        let admissions = conditional::Selections::default();
         let price = |interrupted_branches: Vec<usize>, force_budget_hit: bool,
                      times: &InputTimes,
                      scoped: &Scoped,
                      prior: &CredalSet,
-                     contingent: &[desk::outcome::observation::ConditionalLaw]| conditional::price(conditional::Pricing {
-            funding: &desk::outcome::joint::FundingState::default(),
-            scoped,
-            listings: &listings,
-            admissions: &conditional::Selections::default(),
-            bankroll: &bankroll,
-            credal: &desk::outcome::joint::LawBook::new(&prior.laws, &[]),
-            rates: &rates,
-            contingent,
-            selection_limit: None,
-            interrupted_branches,
-            repriced_branches: BTreeMap::new(),
-            sleeves: &SleeveLedger::new(),
-            sleeve_of: &|_| Sleeve::CertifiedSurplus,
-            search_budget: None,
-            replay_after: force_budget_hit.then_some(0),
-            times,
-            fixings: &Fixings::new(),
-            dependencies: &BTreeMap::from([(claim.clone(), contingent[1].guards.clone())]),
-            issued: stamp,
-            menu: [0; 32],
-            chain: [0; 32],
-            cut: 1,
-            deadline_monotonic_ns: 0,
-        }).expect("price the guarded unwind");
+                     contingent: &[desk::outcome::observation::ConditionalLaw]| {
+            let run = |funding: &desk::outcome::joint::FundingState, admissions: &conditional::Selections| conditional::price(conditional::Pricing {
+                funding,
+                scoped,
+                listings: &listings,
+                admissions,
+                bankroll: &bankroll,
+                credal: &desk::outcome::joint::LawBook::new(&prior.laws, &[]),
+                rates: &rates,
+                contingent,
+                selection_limit: None,
+                interrupted_branches: interrupted_branches.clone(),
+                repriced_branches: BTreeMap::new(),
+                sleeves: &SleeveLedger::new(),
+                sleeve_of: &|_| Sleeve::CertifiedSurplus,
+                search_budget: None,
+                replay_after: force_budget_hit.then_some(0),
+                times,
+                fixings: &Fixings::new(),
+                dependencies: &BTreeMap::from([(claim.clone(), contingent[1].guards.clone())]),
+                issued: stamp,
+                menu: [0; 32],
+                chain: [0; 32],
+                cut: 1,
+                deadline_monotonic_ns: 0,
+            }).expect("price the guarded unwind");
+            let warm = run(&funding, &admissions);
+            let cold = run(&Default::default(), &Default::default());
+            assert!(warm.requests == cold.requests);
+            assert_eq!(warm.branches, cold.branches);
+            assert_eq!(warm.acts, cold.acts);
+            warm
+        };
         let armed = price(vec![], false, &times, &scoped, &prior, &contingent);
         assert_eq!(armed.active, 0);
         assert_eq!(armed.requests.len(), 1);
@@ -4360,6 +4370,12 @@ mod tests {
         assert!(armed.requests[0].guards == contingent[0].guards);
         assert_eq!(armed.requests[0].deadline_monotonic_ns, contingent[0].valid_until_ns);
         assert_eq!(armed.branches[1]["refusal"], "shared exposure or depth");
+        // Same funding and rank. Reuse admission but bind new guard evidence.
+        let renewed = [branch(q(57, 100)), branch(q(58, 100))];
+        let fresh = price(vec![], false, &times, &scoped, &prior, &renewed);
+        assert!(armed.priced.joint.shares_exposure(&fresh.priced.joint));
+        assert_eq!(fresh.requests.len(), 1);
+        assert!(renewed.iter().any(|law| fresh.requests[0].guards == law.guards));
         let survivor = price(vec![0], false, &times, &scoped, &prior, &contingent);
         assert_eq!(survivor.requests.len(), 1);
         assert!(survivor.requests[0].guards == contingent[1].guards);
@@ -4420,7 +4436,12 @@ mod tests {
             upper: Q::one(),
         });
         let split = price(vec![], false, &times, &scoped, &measured, &bands);
+        assert!(!armed.priced.joint.shares_exposure(&split.priced.joint));
         assert_eq!(split.requests.len(), 2, "{:?}", split.branches);
+        let retained = price(vec![], false, &times, &scoped, &measured, &bands);
+        assert!(split.priced.joint.shares_exposure(&retained.priced.joint));
+        assert!(retained.requests == split.requests);
+        assert_eq!(retained.branches, split.branches);
         for (order, expected) in split.requests.iter().zip([10, 15]) {
             assert!(matches!(&order.act, Act::Enter { quantity, .. } if *quantity == Q::from_u64(expected)));
         }

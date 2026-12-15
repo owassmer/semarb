@@ -613,9 +613,24 @@ pub(super) mod decision {
                 .assemble_bounded(&laws, rates, None).unwrap().unwrap()
         };
         let rates = BTreeMap::new();
+        let solve = |rates: &BTreeMap<_, _>| {
+            PricingCut::for_family(&scoped, &bankroll, &laws, &[])
+                .maintain(&state)
+                .price_until(
+                    &laws, rates, proposer::factored::envelope::Goal::Publish,
+                    &crate::outcome::sleeve::SleeveLedger::new(), None, Default::default(),
+                ).unwrap().decision
+        };
+        let first = solve(&rates);
+        let second = solve(&rates);
+        assert!(first.tier == Some(Tier::CredalGrowth));
+        assert!(Arc::ptr_eq(first.chosen.as_ref().unwrap(), second.chosen.as_ref().unwrap()));
         let original = price(&scoped, &bankroll, &rates);
         let scarce = BTreeMap::from([(bankroll.pools[0].key(), Q::one())]);
         let repriced = price(&scoped, &bankroll, &scarce);
+        let displaced = solve(&scarce);
+        assert!(displaced.tier.is_none());
+        assert!(!Arc::ptr_eq(first.chosen.as_ref().unwrap(), displaced.chosen.as_ref().unwrap()));
         assert!(original.shares_exposure(&repriced));
         let cold = assemble(&scoped, &bankroll, &evidence, &scarce).unwrap();
         assert!(repriced.problem.domain == cold.problem.domain);

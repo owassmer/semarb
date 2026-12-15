@@ -136,6 +136,12 @@ pub(super) fn bind(
         (None, Some(cash)) => QuoteSize::SpendCap { cash: cash.clone() },
         _ => return Err("ambiguous RFQ quantity".into()),
     };
+    let mode = if form.requires_post_only {
+        LimitMode::POST_ONLY
+    } else {
+        LimitMode::GTC
+    };
+    terms.conditions.limit_mode(mode.post_only, false)?;
     let mut legs = Vec::new();
     for (side, bid) in [(Side::Buy, &mut plan.yes_bid), (Side::Sell, &mut plan.no_bid)] {
         if side == Side::Sell && !terms.admits_sell { *bid = Q::zero(); }
@@ -150,11 +156,10 @@ pub(super) fn bind(
         let Opt::Some { value: spec } = quote_order(
             side, bid, &size, payout, &terms.least_fill, &terms.finest_tick(),
         ) else { return Err("unrepresentable RFQ size".into()); };
-        terms.conditions.limit_mode(false, false)?;
         terms.conditions.check_limit(&spec.least_fill, &spec.limit, &spec.quantity)?;
         let order = Order {
             origin: rfq.origin.clone(), listing: scoped_key(rfq.listing.id()),
-            side, mode: LimitMode::GTC, limit: spec.limit, quantity: spec.quantity, closing: false,
+            side, mode, limit: spec.limit, quantity: spec.quantity, closing: false,
         };
         legs.push(Leg::claim(order, venue.clone(), settlement.clone())?.in_account(account));
     }

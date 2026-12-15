@@ -463,7 +463,7 @@ impl Search<'_> {
         let p = self.problem;
         let n = p.domain.columns;
         let mut rows = Rows {
-            rhs: p.portfolio_b.clone(),
+            rhs: p.portfolio_b.copy_rows(),
             ..Rows::default()
         };
         for e in &p.portfolio_a.coefficients {
@@ -769,7 +769,7 @@ fn maximize(p: &FactoredProblem, gradient: &[Q], upper: &[Q]) -> Result<(Vec<Q>,
     }
     let rows = eliminate::Index::keep(&keep_row);
     let mut reduced = Rows {
-        rhs: rows.select(&p.portfolio_b),
+        rhs: rows.old.iter().map(|&i| p.portfolio_b[i].clone()).collect(),
         ..Rows::default()
     };
     for e in &p.portfolio_a.coefficients {
