@@ -1635,6 +1635,7 @@ pub struct View {
     lifecycle_signals: BTreeMap<Key, Vec<LifecycleRecord>>,
     clock_truths: BTreeMap<Key, ClockTruth>,
     accounts: BTreeMap<AccountKey, AccountLedger>,
+    funding_index: funding::FundingIndex,
     account_positions: BTreeMap<(String, String), AccountPositions>,
     source_lineages: BTreeMap<Key, SourceLineage>,
     /// Private account-scoped documentary evidence (`Event::AccountSourceServed`), completely
@@ -1941,6 +1942,7 @@ impl View {
     /// later, and custody keeps the newer. Custody's own view takes the life `held` states as the
     /// venue stated it, at the cut and stamp it was stated at, not the pin record's.
     pub(crate) fn hold_pin(&mut self, held: &crate::custody::Pinned) {
+        self.funding_index.clear();
         let key = scoped_key(held.listing.id());
         if self
             .pinned
@@ -2310,6 +2312,7 @@ impl View {
         key: ReserveKey,
         reservation: crate::liquidity::RecordedLiquidityReservation,
     ) -> Result<(), crate::liquidity::LiquidityReservationConflict> {
+        self.funding_index.clear();
         for route in &reservation.uses {
             self.pin(&route.native.listing);
         }
@@ -2431,6 +2434,7 @@ impl View {
         if self.custody_only && !self.keeps_in_custody(event) {
             return;
         }
+        self.funding_index.observe(event);
         self.retire_ended(cut);
         // Recorded for a retired listing too, so a crawl restating it is told apart from news.
         if let Some((entity, digest)) = event.declares() {
@@ -6697,84 +6701,22 @@ impl View {
         candidate_debit: &Q,
         pending: impl Iterator<Item = (&'a str, &'a str, &'a Asset, &'a Q)>,
     ) -> Funded {
-        let Ok(component) = self.funding_component(origin, account, asset) else {
-            return Funded::Invalid {
-                reason: FundingInvalid::ConservationRefused,
-            };
+        let basis = match self.funding_basis(origin, account, asset) {
+            Ok(basis) => basis,
+            Err(reason) => return Funded::Invalid { reason },
         };
-        let coverage=self.keeper_coverage(origin,account,asset);
-        // A unit's available figure can count cash other units hold: the units it is liable to
-        // (its component), and the units liable for it with the rest of their accounts (a futures
-        // account's buying power counts the spot cash that backs it). Every
-        // posting in those units must be placed within the statement. An
-        // open order on a backer may encumber the same cash.
-        let root = (origin.to_owned(), account.to_owned(), scoped_key(asset.id()));
-        let backers: BTreeSet<(&str, &str)> = self
-            .accounts
-            .values()
-            .filter(|unit| unit.recourse.contains(&root))
-            .map(|unit| (unit.origin.as_str(), unit.account.as_str()))
-            .collect();
-        let restated = |reporting: &AccountLedger, cut: u64| {
-            let own = |unit: &AccountLedger| {
-                unit.origin == origin && unit.account == account && unit.asset == *asset
-            };
-            let none_since = |unit: &AccountLedger| {
-                self.unreflected(unit, reporting, cut).is_empty()
-            };
-            component.iter().all(|unit| own(unit) || none_since(unit)) && self
-                .accounts
-                .values()
-                .filter(|unit| backers.contains(&(unit.origin.as_str(), unit.account.as_str())))
-                .all(|unit| none_since(unit) && unit.orders.values().all(|order| order.terminal))
-        };
-        // The balance an order is funded from: the latest available figure, less every debit
-        // its statement cannot reflect, or the figure itself, whichever is lower.
-        let attested = match self.account(origin,account,asset) {
-            Some(ledger) if ledger.holds_covered(&coverage) => match coverage
-                .available
-                .filter(|cut| restated(ledger, *cut))
-                .and_then(|cut| ledger.available_at(cut).map(|held| (cut, held)))
-            {
-                Some((cut, held)) => {
-                    let latest = match &ledger.attested_available {
-                        Some(avail) => Opt::Some { value: avail.clone() },
-                        None => Opt::None,
-                    };
-                    established_or_lower(
-                        &less_debits(&Opt::Some { value: held.clone() }, &self.unreflected(ledger, ledger, cut)),
-                        &latest,
-                    )
-                }
-                None => Opt::None,
-            },
-            Some(_) | None=>Opt::None,
-        };
-        let groups = std::cell::LazyCell::new(|| self.collateral_groups());
-        let mut reserves = Vec::new();
-        let folded = self.open_reserves.values().map(|r| {
-            (r.origin.as_str(), r.account.as_str(), &r.asset, &r.worst_debit)
-        });
-        for (venue, owner, unit, debit) in folded.chain(pending) {
+        let mut reserves = std::borrow::Cow::Borrowed(basis.reserves.as_slice());
+        for (venue, owner, unit, debit) in pending {
             if debit.is_zero() {
                 continue;
             }
-            let same_account = (venue, owner) == (origin, account);
-            if same_account && unit == asset {
-                reserves.push(Opt::Some { value: debit.clone() });
-            } else if same_account || groups.iter().any(|group| {
-                group.contains(&(origin, account)) && group.contains(&(venue, owner))
-            }) {
+            if (venue, owner) == (origin, account) && unit == asset {
+                reserves.to_mut().push(Opt::Some { value: debit.clone() });
+            } else if basis.shares(venue, owner) {
                 return Funded::Invalid { reason: FundingInvalid::ReserveMissing };
             }
         }
-        funded(
-            &attested,
-            &reserves,
-            &Opt::Some {
-                value: candidate_debit.clone(),
-            },
-        )
+        funded(&basis.attested, &reserves, &Opt::Some { value: candidate_debit.clone() })
     }
 
     /// Derive exact post-cancel encumbrance for canceling a tracked active order (`target_id` may
@@ -7053,6 +6995,7 @@ impl View {
     /// A run began or stopped: what the ledger held of the session goes. The market's half is
     /// [`crate::market::Market::retire_all`]; [`crate::Folded`] applies both.
     pub(crate) fn retire_session(&mut self, cut: u64) {
+        self.funding_index.clear();
         self.rfqs.clear();
         // The previous ledger step can precede a run of market-only receipts.
         self.session_start = cut;
@@ -7066,6 +7009,7 @@ impl View {
     /// A socket closed or overflowed: the keeper reports it carried end at this cut. The books it
     /// carried are the market's ([`crate::market::Market::retire_stream_books`]).
     pub(crate) fn retire_stream_keeper(&mut self, origin: &str, stream_id: u64, cut: u64) {
+        self.funding_index.clear();
         self.keeper_reports.retire(origin, stream_id, cut);
     }
 
@@ -10774,5 +10718,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index });
 crate::encoding::record!(OpenSet { members, completed, closed });
