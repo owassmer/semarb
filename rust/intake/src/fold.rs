@@ -797,7 +797,10 @@ fn price_held_order(
         .map_err(|_| refuse("listing code is not UTF-8"))?;
     let at = utc_from_wall_ns(stamp.wall_ns);
     let tags = [("order_entry".to_owned(), "api".to_owned())];
-    if view.resolve_venue_terms(origin, account, listing_code, None, &tags, &at).is_err() {
+    if view.resolve_venue_terms(origin, account, listing_code, None, &tags, &at)
+        .and_then(|terms| terms.require_fees(false, false))
+        .is_err()
+    {
         return Ok(None);
     }
     let intent = codec::order_wire::OutboundOrderIntent {

@@ -7769,13 +7769,7 @@ impl View {
             }
         }
 
-        if fold_tied
-            || bal_tied
-            || lf_tied
-            || pt_tied
-            || taker_tied
-            || rebate_tied
-        {
+        if fold_tied || bal_tied || lf_tied || pt_tied {
             return Err("ambiguous_venue_terms");
         }
 
@@ -7803,12 +7797,13 @@ impl View {
                     .ok_or("invalid_listing_quote_increment")?
             }
         };
-        let Some((_, tf_id, t_formula)) = taker_formula else {
-            return Err("missing_venue_terms: no taker fee formula applies to the listing");
-        };
-
-        let mut fee_term_roles = BTreeMap::from([(tf_id.clone(), TermRole::Taker)]);
-        term_ids_used.push(tf_id);
+        // A post-only wire never pays the taker formula or its rebate.
+        let mut fee_term_roles = BTreeMap::new();
+        let taker_formula = taker_formula.filter(|_| !taker_tied).map(|(_, id, formula)| {
+            fee_term_roles.insert(id.clone(), TermRole::Taker);
+            term_ids_used.push(id);
+            formula
+        });
 
         let price_tick = match find_scalar(b"price_tick") {
             Some(q) => to_pos_q(q).ok_or("invalid_listing_price_tick")?,
@@ -7893,7 +7888,7 @@ impl View {
             self.resolve_rate(origin, account, &listing.agreement, src, find_scalar)
         };
 
-        let active_rebate = match taker_rebate {
+        let active_rebate = match taker_rebate.filter(|_| !rebate_tied) {
             Some((_, r_id, spec)) => {
                 fee_term_roles.insert(r_id.clone(), TermRole::Taker);
                 term_ids_used.push(r_id);
@@ -7901,19 +7896,23 @@ impl View {
             }
             None => None,
         };
-        let inst_taker = instantiate_fee_schedule(
-            &t_formula,
-            &fold_spec,
-            &balance_grid,
-            active_rebate.as_ref(),
-            &resolve_rate,
-        )?;
-        let (taker_fee, taker_rate, taker_trade_rounding, flat_ticket_fee) = (
-            inst_taker.schedule,
-            inst_taker.rate,
-            inst_taker.trade_rounding,
-            inst_taker.order_slack,
-        );
+        let taker = if taker_tied || rebate_tied {
+            Err("ambiguous_venue_terms")
+        } else if let Some(formula) = taker_formula {
+            instantiate_fee_schedule(
+                &formula,
+                &fold_spec,
+                &balance_grid,
+                active_rebate.as_ref(),
+                &resolve_rate,
+            )
+        } else {
+            Err("missing_venue_terms: no taker fee formula applies to the listing")
+        };
+        let (taker_fee, taker_rate, taker_trade_rounding, flat_ticket_fee) = match taker {
+            Ok(fee) => (Ok(fee.schedule), fee.rate, fee.trade_rounding, fee.order_slack),
+            Err(reason) => (Err(reason), Q::zero(), None, Q::zero()),
+        };
 
         let maker = match maker_formula {
             Some(_) if maker_tied => Err("ambiguous_venue_terms"),

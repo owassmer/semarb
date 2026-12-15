@@ -213,7 +213,7 @@ fn eval_order_fees_from_terms(
 ) -> Result<Vec<Q>, &'static str> {
     let (sched, rate, trade_rounding) = if is_taker {
         (
-            &terms.taker_fee,
+            terms.taker_fee.as_ref().map_err(|&reason| reason)?,
             &terms.taker_rate,
             terms.taker_trade_rounding.clone(),
         )
@@ -518,6 +518,10 @@ fn replay_pmus_with_terms(pmus_terms_json: &[u8]) -> VenueReport {
             }
         }
         if !taker_terms.is_empty() {
+            if let Err(reason) = terms.require_fees(true, false) {
+                rep.fee_equality_mismatches.push(format!("PMUS taker: {reason}"));
+                continue;
+            }
             // Independently verify every recorded PMUS taker prefix obeys the published global
             // cumulative cap `cum_collected <= rounding(quantum, sum_raw)` (0 breaches across all
             // 244 recorded taker prefixes).
@@ -1198,8 +1202,12 @@ fn replay_coinbase_with_terms(coinbase_terms_json: &[u8]) -> VenueReport {
         };
         let quote_notional = parse_q_val(&f["size"]);
         let venue_comm = parse_q_val(&f["commission"]);
+        let Ok(schedule) = &terms.taker_fee else {
+            rep.fee_equality_mismatches.push("missing Coinbase taker terms".to_owned());
+            continue;
+        };
         let Opt::Some { value: model_comm } = fill_fee(
-            &terms.taker_fee,
+            schedule,
             &quote_notional,
             &Q::one(),
             &terms.contract_size,
@@ -1429,8 +1437,12 @@ fn replay_ibkr_with_terms(ibkr_terms_bytes: &[u8]) -> VenueReport {
             return rep;
         }
     };
+    let Ok(schedule) = &terms.taker_fee else {
+        rep.gate_errors.push(format!("missing ibkr taker terms for {listing_code}"));
+        return rep;
+    };
     let Opt::Some { value: model_fee } =
-        exact::fees::fill_fee(&terms.taker_fee, &qty, &limit_px, terms.full_payout.as_ref().expect("declared finite settlement"))
+        exact::fees::fill_fee(schedule, &qty, &limit_px, terms.full_payout.as_ref().expect("declared finite settlement"))
     else {
         rep.fee_equality_mismatches
             .push(format!("ibkr fill_fee returned None for {listing_code}"));

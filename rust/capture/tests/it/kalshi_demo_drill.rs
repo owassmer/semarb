@@ -746,6 +746,7 @@ fn replay_reviewer_kalshi_demo_capture_through_our_stack() {
             &at_11,
         )
         .expect("resolve demo market terms");
+    terms_11.require_fees(true, false).expect("Kalshi taker terms");
     let (tr_mode, tr_q) = terms_11.taker_trade_rounding.expect("trade_rounding");
     let Opt::Some { value: fees } = eval_accumulator_order_fees(
         &terms_11.taker_rate,
@@ -1018,6 +1019,7 @@ fn replay_rust_custodian_kalshi_demo_capture_through_our_stack() {
             &at_ioc,
         )
         .expect("resolve KXNBAREB terms");
+    terms_ioc.require_fees(true, false).expect("Kalshi taker terms");
     let (tr_mode, tr_q) = terms_ioc.taker_trade_rounding.expect("trade_rounding");
     let Opt::Some { value: fees } = eval_accumulator_order_fees(
         &terms_ioc.taker_rate,
@@ -2017,6 +2019,7 @@ fn live_kalshi_demo_order_drill() {
                 &now_utc2,
             )
             .expect("resolve IOC terms");
+        terms_ioc.require_fees(true, false).expect("Kalshi taker terms");
         let (tr_mode, tr_q) = terms_ioc.taker_trade_rounding.expect("trade_rounding");
         let mut fts = Vec::new();
         for f in &matching_fills {

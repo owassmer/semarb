@@ -615,11 +615,16 @@ impl crate::View {
         let tags = inputs.fee_tags(entry)?;
         // A listing or term the terms need and the view lacks is, for this posting, a term not
         // there to hold it to.
-        let Ok(terms) =
+        let Ok(mut terms) =
             self.resolve_venue_terms(&ledger.origin, &ledger.account, code, None, &tags, at)
         else {
             return Err(RejectReason::PostingTermMissing);
         };
+        if let Some(role) = inputs.role {
+            terms.term_ids_used = terms
+                .reachable_term_ids(role == crate::TermRole::Taker, role == crate::TermRole::Maker)
+                .map_err(|_| RejectReason::PostingTermMissing)?;
+        }
         // A fee is held to a term only while the publisher's bytes it cites are retained, as a
         // posting formula is ([`Self::retained_governing_sources`]): the formula, the order's
         // fold and any rebate the fill is charged by.
