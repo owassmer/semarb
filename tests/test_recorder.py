@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import urllib.error
 
@@ -272,11 +273,12 @@ def test_the_retention_index_is_stored_by_content_and_its_receipt_names_the_late
         assert receipt['sha256'] == hashlib.sha256(b'sealed 0, sealed 1').hexdigest()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux inotify")
 def test_live_verification_tracks_replacements_receipts_and_pruning(tmp_path, monkeypatch):
     name = 'seg_00000000.zst'
     root = tape(tmp_path, {name: b'ab', 'seg_00000001.zst': b'open'})
     stored = bucket(Store())
-    verified = {}
+    changes = recorder.Changes(root)
     reads = []
     digest = recorder.digests
 
@@ -285,21 +287,26 @@ def test_live_verification_tracks_replacements_receipts_and_pruning(tmp_path, mo
         return digest(f)
 
     monkeypatch.setattr(recorder, 'digests', count)
-    assert recorder.archive_once(root, stored, verified=verified) == [name]
-    assert recorder.archive_once(root, stored, verified=verified) == []
+    assert recorder.archive_once(root, stored, changes=changes) == [name]
+    assert recorder.archive_once(root, stored, changes=changes) == []
+    # Publishing the receipt wakes the watcher but never rereads the payload.
     assert len(reads) == 1
+    reads.clear()
+    assert recorder.archive_once(root, stored, changes=changes) == []
+    assert not reads
     (root / name).write_bytes(b'cd')
-    assert recorder.archive_once(root, stored, verified=verified) == [name]
+    assert recorder.archive_once(root, stored, changes=changes) == [name]
     (root / 'compact').write_bytes(b'ef')
     (root / 'compact').replace(root / name)
-    assert recorder.archive_once(root, stored, verified=verified) == [name]
+    assert recorder.archive_once(root, stored, changes=changes) == [name]
     recorder.receipt_path(root, name).unlink()
-    assert recorder.archive_once(root, stored, verified=verified) == [name]
-    assert recorder.archive_once(root, stored, verified={}) == []
-    assert len(reads) == 5
+    assert recorder.archive_once(root, stored, changes=changes) == [name]
+    assert recorder.archive_once(root, stored, changes=None) == []
+    assert len(reads) == 4
     (root / name).unlink()
-    assert recorder.archive_once(root, stored, verified=verified) == []
-    assert verified == {}
+    assert recorder.archive_once(root, stored, changes=changes) == []
+    assert changes.verified == {}
+    os.close(changes.fd)
 
 
 def test_remote_receipt_failure_does_not_authorize_pruning(tmp_path, monkeypatch):

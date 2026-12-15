@@ -66,6 +66,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import struct
 import sys
 import threading
@@ -222,15 +223,14 @@ def identity(stat):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def archive_once(tape, bucket, tape_closed=False, *, verified=None):
+def archive_once(tape, bucket, tape_closed=False, *, changes=None):
     """Reuse only digests of unchanged descriptors within this tape's recording session."""
+    verified = changes.current() if changes else {}
     names = sealed(os.listdir(tape), tape_closed)
     if tape_closed:
         # Preserve progress across frequent releases even on very large tapes:
         # upload missing tails before revalidating previously receipted data.
         names.sort(key=lambda name: receipt_path(tape, name).exists())
-    if verified is None:
-        verified = {}
     for name in verified.keys() - set(names):
         del verified[name]
     done = []
@@ -240,8 +240,12 @@ def archive_once(tape, bucket, tape_closed=False, *, verified=None):
         uri = f'gs://{bucket.bucket}/{bucket.name(file_name)}'
         try:
             if file_name in verified and target.exists():
-                if verified[file_name] == (identity(path.stat()), identity(target.stat())):
-                    continue
+                source, stamp, receipt = verified[file_name]
+                if source == identity(path.stat()):
+                    current = identity(target.stat())
+                    if current == stamp or read_receipt(target) == receipt:
+                        verified[file_name] = source, current, receipt
+                        continue
             f = path.open('rb')
         except FileNotFoundError:
             continue  # the writer pruned it after an earlier receipt
@@ -253,11 +257,12 @@ def archive_once(tape, bucket, tape_closed=False, *, verified=None):
                 stamp = identity(target.stat())
                 prior = read_receipt(target)
                 if all(prior[k] == value for k, value in receipt.items()):
-                    verified[file_name] = source, stamp
+                    verified[file_name] = source, stamp, prior
                     continue
             stored = bucket.store(file_name, f, md5, size)
-        write_receipt(tape, bucket, file_name, dict(receipt, generation=stored['generation']))
-        verified[file_name] = source, identity(target.stat())
+        receipt['generation'] = str(stored['generation'])
+        write_receipt(tape, bucket, file_name, receipt)
+        verified[file_name] = source, identity(target.stat()), receipt
         done.append(file_name)
     return done
 
@@ -346,28 +351,54 @@ def archive_manifest(tape, bucket):
 
 
 class Changes:
-    """Block until the directory gains or replaces a file (Linux inotify)."""
-    CREATE, MOVED_TO, CLOSE_WRITE = 0x100, 0x80, 0x8
+    """Track writes as well as renames. Multiple writes can share a filesystem timestamp."""
+    CLOSE_WRITE, MOVED_FROM, MOVED_TO, CREATE, DELETE = 8, 64, 128, 256, 512
+    OVERFLOW, IGNORED = 0x4000, 0x8000
 
     def __init__(self, directory):
+        self.verified = {}
         libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
-        self.fd = libc.inotify_init1(0)
+        self.fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
         if self.fd < 0:
             raise OSError(ctypes.get_errno(), 'inotify_init1')
-        mask = self.CREATE | self.MOVED_TO | self.CLOSE_WRITE
-        if libc.inotify_add_watch(self.fd, os.fsencode(directory), mask) < 0:
-            raise OSError(ctypes.get_errno(), 'inotify_add_watch')
+        mask = self.CLOSE_WRITE | self.MOVED_FROM | self.MOVED_TO | self.CREATE | self.DELETE
+        archive = directory / 'archive'
+        archive.mkdir(mode=0o700, exist_ok=True)
+        for path in (directory, archive):
+            if libc.inotify_add_watch(self.fd, os.fsencode(path), mask) < 0:
+                raise OSError(ctypes.get_errno(), 'inotify_add_watch')
 
     def wait(self):
-        data = os.read(self.fd, 65536)
-        offset = 0
-        while offset < len(data):
-            _, _, _, length = struct.unpack_from('iIII', data, offset)
-            offset += 16 + length
+        select.select([self.fd], [], [])
+
+    def current(self):
+        while True:
+            try:
+                data = os.read(self.fd, 65536)
+            except BlockingIOError:
+                return self.verified
+            offset = 0
+            while offset < len(data):
+                _, mask, _, length = struct.unpack_from('iIII', data, offset)
+                offset += 16
+                name = os.fsdecode(data[offset:offset + length].rstrip(b'\0'))
+                offset += length
+                if mask & self.IGNORED:
+                    raise RuntimeError('recorder lost its directory watch')
+                if mask & self.OVERFLOW:
+                    self.verified.clear()
+                else:
+                    if name.endswith('.receipt'):
+                        key = name.removesuffix('.receipt')
+                        if key in self.verified:
+                            source, _, receipt = self.verified[key]
+                            self.verified[key] = source, None, receipt
+                    else:
+                        self.verified.pop(name, None)
 
 
-def archive_pass(tape, bucket, blobs, tape_closed, verified):
-    for name in archive_once(tape, bucket, tape_closed, verified=verified):
+def archive_pass(tape, bucket, blobs, tape_closed, changes=None):
+    for name in archive_once(tape, bucket, tape_closed, changes=changes):
         print(f'{tape.name} archived {name}', flush=True)
     for name in archive_blobs(tape, blobs):
         print(f'{tape.name} archived blob {name}', flush=True)
@@ -379,7 +410,7 @@ def archive_pass(tape, bucket, blobs, tape_closed, verified):
 def finish(tape, bucket, blobs):
     if bucket.stored(bucket.name(MANIFEST)) is None:
         # Closed tapes are immutable. One complete pass includes every tail.
-        archive_pass(tape, bucket, blobs, True, {})
+        archive_pass(tape, bucket, blobs, True)
         archive_manifest(tape, bucket)
     print(f'{tape.name} is closed and wholly archived', flush=True)
 
@@ -417,9 +448,8 @@ def run(argv):
     with (live.parent / 'recorder.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         threading.Thread(target=drain, args=(live, prefix, blobs), daemon=True).start()
-        verified = {}
         while True:
-            archive_pass(live, bucket, blobs, False, verified)
+            archive_pass(live, bucket, blobs, False, changes)
             changes.wait()
 
 
