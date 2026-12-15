@@ -548,14 +548,9 @@ fn live_books(
     if !listing_active(view, origin, agreement, at) {
         return Err("book: listing not open for trading".into());
     }
-    let listing = Arc::new(view.listing(agreement).ok_or("book: no listing declaration")?);
-    let eligible = bankroll.pools.iter().filter(|p| p.origin == origin).map(|p| p.account.as_str());
-    let accounts = intake::clearing::clearing_accounts(view, origin, &listing, at, eligible)
-        .map_err(|reason| format!("book: {reason}"))?;
-    let mut settlement_at_cut = None;
-    let for_account = |account: &str| {
-        let books::Course { venue, lot, tick, units, admits_sell, plans } =
-            courses.resolve(view, origin, &listing, account, at)?;
+    let binding = courses.bind(view, origin, agreement, bankroll, at, compiler)?;
+    let for_account = |(account, course): &(String, Result<books::Course, String>)| {
+        let books::Course { venue, lot, tick, units, admits_sell, plans } = course.clone()?;
         let (admits_buy, admits_sell) = match &*venue {
             Venue::Claim(_) => (true, admits_sell),
             Venue::Delivery(_, exchange) => {
@@ -567,13 +562,7 @@ fn live_books(
                 (buy, sell)
             }
         };
-        let settlement = match &*venue {
-            Venue::Claim(_) => Some(settlement_at_cut.get_or_insert_with(|| {
-                compiler.compile(view, &listing).map(Arc::new)
-                    .map_err(|e| format!("book: settlement terms: {e}"))
-            }).clone()?),
-            Venue::Delivery(..) => None,
-        };
+        let settlement = binding.settlement.clone();
         // Stale markets still contribute their settlement worlds and
         // coupling. Only executable orders need a materialized ladder.
         let (bids, asks) = if immediate || resting {
@@ -589,7 +578,7 @@ fn live_books(
             origin: origin.to_owned(),
             agreement: agreement.clone(),
             key: scoped_key(agreement.id()),
-            listing: listing.clone(),
+            listing: binding.listing.clone(),
             bids,
             asks,
             venue,
@@ -604,7 +593,7 @@ fn live_books(
             sell_routes: OnceLock::new(),
         })
     };
-    Ok(accounts.into_iter().map(for_account).collect())
+    Ok(binding.accounts.iter().map(for_account).collect())
 }
 
 /// One order bound to a live book: the leg, its least fill, and the displayed levels it takes.
@@ -974,7 +963,10 @@ fn working_leg(
 /// come any time up to it, so its release is counted from it. `None` where it declares neither,
 /// or more than one of either.
 pub(crate) fn declared_release(view: &View, agreement: &Agreement) -> Option<exact::instant::UtcInstant> {
-    let listing = view.listing(agreement)?;
+    release_of(&view.listing(agreement)?)
+}
+
+fn release_of(listing: &view::Listing) -> Option<exact::instant::UtcInstant> {
     let mut latest: Vec<exact::instant::UtcInstant> = Vec::new();
     for p in &listing.params {
         // classified(venue_cited): Kalshi's market declaration states latest_expiration_time, a term of the listing
@@ -994,7 +986,7 @@ pub(crate) fn declared_release(view: &View, agreement: &Agreement) -> Option<exa
         [] => {}
         _ => return None,
     }
-    match view.scheduled_trading_close(agreement) {
+    match listing.scheduled_trading_close() {
         view::state::ScheduledTradingClose::Declared(close) => Some(close),
         view::state::ScheduledTradingClose::Conflicting(_)
         | view::state::ScheduledTradingClose::Absent => None,
@@ -1179,6 +1171,7 @@ impl Scoped {
         let build_books = |chunk: &[(&(String, Key), &books::IndexedBook)], compiler: &mut Compiler| {
             let mut markets = Vec::new();
             let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
+            let mut fresh = Vec::new();
             for &(name, entry) in chunk {
                 let cell = &view.market.cells()[entry.slot];
                 let (bids, asks) = match (&cell.book, &cell.top) {
@@ -1208,6 +1201,9 @@ impl Scoped {
                     }
                 };
                 let modes = (eligible(true), eligible(false));
+                if !state.courses[entry.slot].compiled() {
+                    fresh.push(entry.slot);
+                }
                 let alternatives = match live_books(
                     view, bankroll, compiler, (&cell.origin, &cell.listing),
                     &state.courses[entry.slot], (bids, asks, &entry.levels), modes, &now,
@@ -1225,7 +1221,7 @@ impl Scoped {
                     }
                 }
             }
-            (markets, refusals)
+            (markets, refusals, fresh)
         };
         let threads = match std::thread::available_parallelism() {
             Ok(count) => count.get(),
@@ -1233,7 +1229,7 @@ impl Scoped {
         };
         // Workers see one immutable cut. Merge in listing order before binding
         // RFQs or assigning route and scope indices.
-        let (mut markets, mut refusals) = if threads == 1 || cells.len() < threads {
+        let (mut markets, mut refusals, fresh) = if threads == 1 || cells.len() < threads {
             build_books(&cells, compiler)
         } else {
             std::thread::scope(|scope| {
@@ -1242,23 +1238,26 @@ impl Scoped {
                     let mut local = compiler.fork();
                     let build = &build_books;
                     workers.push(scope.spawn(move || {
-                        let (books, rejected) = build(chunk, &mut local);
-                        (local, books, rejected)
+                        let (books, rejected, fresh) = build(chunk, &mut local);
+                        (local, books, rejected, fresh)
                     }));
                 }
                 let mut books = Vec::with_capacity(cells.len());
                 let mut rejected = BTreeMap::new();
+                let mut fresh = Vec::new();
                 for worker in workers {
-                    let (local, batch, counts) = worker.join().expect("book compiler panicked");
+                    let (local, batch, counts, slots) = worker.join().expect("book compiler panicked");
+                    fresh.extend(slots);
                     compiler.merge(local);
                     books.extend(batch);
                     for (reason, count) in counts {
                         *rejected.entry(reason).or_default() += count;
                     }
                 }
-                (books, rejected)
+                (books, rejected, fresh)
             })
         };
+        state.register(&view.market, fresh);
         // A bilateral solicitation has its own liquidity. Bind its listing
         // even when no public book exists, once per clearing account.
         let mut by_listing = BTreeMap::<_, Vec<usize>>::new();
@@ -1665,7 +1664,10 @@ impl Scoped {
         };
         for m in &books {
             if let Some(s) = &m.settlement {
-                add(&mut claims, claim_entry(view, &m.origin, &m.key, &m.venue, s));
+                add(&mut claims, ClaimEntry {
+                    origin: m.origin.clone(), listing: m.key.clone(), venue: m.venue.clone(),
+                    settlement: s.clone(), admits_void_refund: true, close: release_of(&m.listing),
+                });
             }
         }
         for &h in &holdings {
