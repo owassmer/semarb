@@ -1583,12 +1583,14 @@ impl SystemOne {
         Ok(())
     }
 
+    /// The agreement a claim names, where the view holds its listing: asked of the view without
+    /// resolving the listing, whose lineage a walk's restatements make long.
     fn agreement_of(&self, view: &View, claim: &ClaimKey) -> Option<exact::name::Agreement> {
         let agreement = exact::name::Agreement::of(exact::name::Scoped::of(
             claim.registry.as_bytes(),
             claim.code.as_bytes(),
         ));
-        view.listing(&agreement).map(|l| l.agreement)
+        view.holds_listing(&agreement).then_some(agreement)
     }
 
     /// A listing declared, amended or withdrawn: read it again and restate what changed. A number
@@ -1954,7 +1956,7 @@ impl SystemOne {
         };
         if !self.listings.contains_key(&claim) {
             // Declared before this fold began, or never: read what the view holds now.
-            if view.listing(agreement).is_some() && !self.unread.contains_key(&claim) {
+            if view.holds_listing(agreement) && !self.unread.contains_key(&claim) {
                 return self.declared(view, agreement);
             }
             return Ok(());
