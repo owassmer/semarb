@@ -1408,6 +1408,42 @@ def test_a_red_batchs_green_prefix_lands_before_the_bisection_gates_what_follows
     assert [out[s]["status"] if out[s] else None for s in shas] == ["PASS", "PASS", "PASS", "FAIL", None]
 
 
+@pytest.mark.parametrize("arrival", ["release-gate", "next", "hold", "held-next", "ordinary"])
+def test_bisection_rechecks_the_queue_after_landing_a_green_prefix(tmp_path: Path, monkeypatch, arrival: str) -> None:
+    world = _land_world(tmp_path, monkeypatch)
+    runner, mirror = world["runner"], world["mirror"]
+    shas = [_branch(world, f"work/b{i}", {f"b{i}.txt": f"{i}\n"}) for i in range(5)]
+    jobs = _land_jobs(*shas)
+    gates = []
+    incoming = {**jobs[0], "sha": "f" * 40, "submitted_by": "work/urgent@wt"}
+
+    def submit_during_second_gate():
+        if len(gates) != 2:
+            return
+        if arrival == "hold":
+            runner.set_hold(shas[3], "owner", "withdrawn")
+            return
+        if arrival == "release-gate":
+            incoming.update(mode="release-gate", priority=-1, merge=True)
+        if arrival in ("next", "held-next"):
+            incoming["next"] = True
+        if arrival == "held-next":
+            runner.set_hold(incoming["sha"], "owner", "pending")
+        runner.atomic_write_json(runner.QUEUE_DIR / "incoming.json", incoming)
+
+    gate = _fake_gate(runner, mirror, gates, red_if_tree_has="b3.txt", on_gate=submit_during_second_gate)
+    monkeypatch.setattr(runner, "run_ci_job", gate)
+    results = runner.run_land_batch(jobs)
+    if arrival in ("held-next", "ordinary"):
+        assert len(gates) == 4 and results[shas[3]]["status"] == "FAIL"
+        return
+    assert len(gates) == 2 and runner.integration_tip() == gates[1]
+    assert [results[sha]["status"] if results[sha] else None for sha in shas] == ["PASS", "PASS", None, None, None]
+    queued = {job["sha"]: job["submitted_utc"] for _, job in runner._read_queue() if job["sha"] in shas}
+    assert queued == {job["sha"]: job["submitted_utc"] for job in jobs[2:]}
+    assert runner.pick_next_job()[1]["sha"] == (shas[2] if arrival == "hold" else incoming["sha"])
+
+
 def test_every_verdict_names_the_quarantine_the_tree_states() -> None:
     import tomllib
 

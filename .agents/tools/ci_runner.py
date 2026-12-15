@@ -1718,7 +1718,8 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
     commit ck whose gate is red, with c(k-1) green (the tip is green, being integration):
     integration moves to c(k-1), change k is red with ck's verdict, and the changes after it go
     back to the queue at their places, to be replayed onto the new tip. One gate when all are
-    green; 1 + ceil(log2 n) when one is red.
+    green; 1 + ceil(log2 n) when one is red. Between gates, a higher-priority job or
+    a hold on a suspect change returns the unresolved suffix to the scheduler.
 
     Returns each submitted sha's land verdict, or None for a change put back in the queue.
     """
@@ -1816,6 +1817,14 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
     else:
         green, red = 0, n
         while red - green > 1:
+            # Only a single suspect can inherit a failed gate. Until then, keep
+            # the landed prefix and let the queue schedule the rest in order.
+            waiting = pick_next_job()
+            if (waiting and queue_rank(waiting[1]) < queue_rank(jobs[0])) or any(
+                held_by(job) for job, _, _ in chain[green:red]
+            ):
+                red = None
+                break
             mid = (green + red) // 2
             if gate(mid):
                 green = mid
@@ -2096,8 +2105,7 @@ def queue_rank(data: dict[str, Any]) -> tuple[int, int]:
     `--next` is the release lane: a change the live desk is waiting for, which the integrator
     sends to gate alone and ahead of everything queued (twice on 14 Dec a release stack waited
     behind ordinary batches until the queue was held by hand: avior's at 17:27Z, liesma's at
-    18:41Z, room #2755). It waits for the job already running, which for a red batch is every gate
-    of its bisection (15 Dec 01:38-02:07Z, one bisection held gloas's refusal fix half an hour). A
+    18:41Z, room #2755). A running gate finishes before the lane takes over. A
     build is about a minute of compile that moves no ref, and a
     read of a real tape waits on its binary; ranked behind lands, three builds waited 75-85 minutes
     on 14 Dec while every new land entered ahead of them (room #2622)."""
