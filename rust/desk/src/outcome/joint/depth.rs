@@ -1,5 +1,6 @@
 //! A smaller IOC still walks from the best price. A linear bound for
 //! the touch relaxes that walk, but is never a certificate for it.
+use crate::outcome::menu::RouteLadder;
 use super::{Column, Scoped, Source};
 use exact::{
     certificate::{Verdict, WitnessKind, WitnessLoc},
@@ -11,18 +12,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use view::liquidity::LiquidityInventory;
 
-struct Slice {
+struct Walk {
     column: usize,
     per_unit: Q,
-    before: Q,
-    route: RouteUse,
+    routes: RouteLadder,
+    touch: RouteUse,
 }
 
 #[derive(Default)]
 pub(super) struct Depth {
     inventory: Arc<LiquidityInventory>,
     reserved: Arc<Vec<RouteUse>>,
-    ladder: Vec<Slice>,
+    ladder: Vec<Walk>,
 }
 
 fn invalid(reason: &str) -> ProposerError {
@@ -46,21 +47,14 @@ impl Depth {
             let mut routes = alt.route_uses.iter();
             for leg in col.unit.iter().filter(|l| l.mode.immediate()) {
                 let total = leg.quantity.mul(&col.units);
-                let mut before = Q::zero();
-                while before != total {
-                    let route = routes.next().ok_or("IOC slices end inside a leg")?;
-                    let next = before.add(&route.quantity);
-                    if !route.quantity.is_positive() || total.sub(&next).is_negative() {
-                        return Err("native slice crosses an order boundary".into());
-                    }
-                    ladder.push(Slice {
-                        column: c,
-                        per_unit: leg.quantity.clone(),
-                        before,
-                        route: route.clone(),
-                    });
-                    before = next;
-                }
+                let path = routes.next().ok_or("IOC lacks its native ladder")?;
+                let (_, touch) = path.prefix(&total).next().ok_or("empty IOC prefix")?;
+                ladder.push(Walk {
+                    column: c,
+                    per_unit: leg.quantity.clone(),
+                    routes: path.clone(),
+                    touch,
+                });
             }
             if routes.next().is_some() {
                 return Err("extra depth after the last leg".into());
@@ -79,8 +73,7 @@ impl Depth {
     pub(super) fn touches(&self) -> impl Iterator<Item = (usize, &RouteUse)> {
         self.ladder
             .iter()
-            .filter(|s| s.before.is_zero())
-            .map(|s| (s.column, &s.route))
+            .map(|s| (s.column, &s.touch))
     }
 
     /// An exact refutation gives an excess e in native route or resource
@@ -89,21 +82,20 @@ impl Depth {
     pub(super) fn conflict(&self, x: &[Q]) -> Result<BTreeMap<usize, Q>, ProposerError> {
         let mut proposed = Vec::new();
         let mut selected = Vec::new();
-        for slice in &self.ladder {
-            let units = &x[slice.column];
+        for walk in &self.ladder {
+            let units = &x[walk.column];
             if !units.is_positive() {
                 continue;
             }
-            let take = units
-                .mul(&slice.per_unit)
-                .sub(&slice.before)
-                .min(&slice.route.quantity);
-            if take.is_positive() {
-                proposed.push(RouteUse {
-                    route_id: slice.route.route_id,
-                    quantity: take,
-                });
-                selected.push(slice);
+            let total = units.mul(&walk.per_unit);
+            let mut covered = Q::zero();
+            for (before, usage) in walk.routes.prefix(&total) {
+                covered = before.add(&usage.quantity);
+                proposed.push(usage);
+                selected.push((walk, before));
+            }
+            if covered != total {
+                return Err(invalid("selected quantity exceeds native ladder"));
             }
         }
         if proposed.is_empty() {
@@ -168,16 +160,16 @@ impl Depth {
             u64::try_from(participants.len()).map_err(|_| invalid("depth participant count"))?;
         let share = q_div(&excess, &Q::from_u64(count))?;
         let mut splits = BTreeMap::<usize, Q>::new();
-        for (slice, used, scale) in participants {
+        for ((walk, before), used, scale) in participants {
             let reduced = used.sub(&q_div(&share, &scale)?);
             if reduced.is_negative() {
                 continue;
             }
-            let limit = q_div(&slice.before.add(&reduced), &slice.per_unit)?
+            let limit = q_div(&before.add(&reduced), &walk.per_unit)?
                 .floored()
                 .floor
                 .to_q();
-            let cap = splits.entry(slice.column).or_insert_with(|| limit.clone());
+            let cap = splits.entry(walk.column).or_insert_with(|| limit.clone());
             *cap = (*cap).max(&limit);
         }
         if splits.is_empty() {
@@ -213,11 +205,11 @@ mod tests {
         };
         let route_id = inventory.route(&key).unwrap().id;
         let half = q_div(&first.qty, &Q::from_u64(2)).unwrap();
-        let at_touch = |column| Slice {
+        let at_touch = |column| Walk {
             column,
             per_unit: half.clone(),
-            before: Q::zero(),
-            route: RouteUse {
+            routes: RouteLadder::single(route_id, first.qty.clone()),
+            touch: RouteUse {
                 route_id,
                 quantity: first.qty.clone(),
             },

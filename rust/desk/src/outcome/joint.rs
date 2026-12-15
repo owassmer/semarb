@@ -1053,8 +1053,11 @@ pub fn assemble(
             for leg in column.unit.iter().filter(|leg| leg.closing) {
                 let Source::Menu { scope, alternative } = column.source else { continue };
                 let menu = &scoped.menus[scope];
-                let slices: Vec<_> = menu.alternatives[alternative].route_uses.iter()
-                    .map(|r| (r.route_id, q_f64(&r.quantity))).collect();
+                let alt = &menu.alternatives[alternative];
+                let slices: Vec<_> = alt.route_uses.iter()
+                    .zip(alt.legs.iter().filter(|l| l.mode.immediate()))
+                    .flat_map(|(path, order)| path.prefix(&order.quantity))
+                    .map(|(_, r)| (r.route_id, q_f64(&r.quantity))).collect();
                 eprintln!("exit {c} {} {} {:?} price {} qty {} depth {slices:?}",
                     leg.origin, String::from_utf8_lossy(&leg.listing.1), leg.order_intent()?,
                     q_f64(&leg.limit), q_f64(&leg.quantity.mul(&column.units)));

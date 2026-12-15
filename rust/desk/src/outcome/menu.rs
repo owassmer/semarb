@@ -7,7 +7,7 @@ use super::{
     world::{BankrollState, ClaimEntry, ScopeFactor, WorldDomain},
     Course, Leg, Order, Position, Posting, Resolution,
 };
-use crate::markout::{cash::Venue, field, sweep, Fold, Sha256};
+use crate::markout::{cash::Venue, field, Fold, Sha256};
 use exact::{
     amount::Rounding,
     funding::least_fills,
@@ -25,7 +25,7 @@ use reading::outcome::{Compiler, Settlement};
 use reading::semantic::egraph::{Allowed, ClaimKey, LoweredJointRelation, NormativeOutcome};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use view::Stamp;
 use view::{
@@ -75,7 +75,7 @@ pub struct Alternative {
     /// Least fill (`lot`) per leg in `legs`.
     pub lots: Vec<PosQ>,
     /// Shared-liquidity route consumptions for `exact::liquidity::check_shared_liquidity`.
-    pub route_uses: Vec<RouteUse>,
+    pub route_uses: Vec<RouteLadder>,
 }
 
 /// A working order of the bankroll, as the order it is.
@@ -140,7 +140,7 @@ impl Alternative {
         kind: ActKind,
         legs: Vec<Leg>,
         lots: Vec<PosQ>,
-        route_uses: Vec<RouteUse>,
+        route_uses: Vec<RouteLadder>,
     ) -> Result<Self, String> {
         if legs.is_empty() {
             return Err("an act sends at least one order".into());
@@ -299,6 +299,8 @@ struct LiveBook {
     tick: PosQ,
     units: Q,
     admits_sell: bool,
+    buy_routes: OnceLock<RouteLadder>,
+    sell_routes: OnceLock<RouteLadder>,
 }
 
 /// One alternative per eligible clearing account. They share every
@@ -354,13 +356,63 @@ fn live_books(
             tick,
             units,
             admits_sell,
+            buy_routes: OnceLock::new(),
+            sell_routes: OnceLock::new(),
         })
     };
     Ok(accounts.into_iter().map(for_account).collect())
 }
 
 /// One order bound to a live book: the leg, its least fill, and the displayed levels it takes.
-type BoundLeg = (Leg, PosQ, Vec<RouteUse>);
+/// One immutable ladder per side and cut. The endpoint is cumulative
+/// quantity, so any executable prefix needs just the leg's own quantity.
+#[derive(Clone)]
+pub struct RouteLadder(Arc<[(u64, Q)]>);
+
+impl RouteLadder {
+    fn build(
+        book: &LiveBook,
+        side: Side,
+        levels: &[BookLevel],
+        routes: &BTreeMap<NativeRouteKey, u64>,
+    ) -> Self {
+        let mut total = Q::zero();
+        let mut entries = Vec::with_capacity(levels.len());
+        for level in levels {
+            let key = NativeRouteKey {
+                origin: book.origin.clone(),
+                listing: book.agreement.clone(),
+                side,
+                price: level.price.clone(),
+            };
+            // No order may skip a missing native route to reach deeper liquidity.
+            let Some(&id) = routes.get(&key) else { break };
+            total = total.add(&level.qty);
+            entries.push((id, total.clone()));
+        }
+        Self(entries.into())
+    }
+
+    pub(super) fn prefix<'a>(&'a self, amount: &'a Q) -> impl Iterator<Item = (Q, RouteUse)> + 'a {
+        let mut before = Q::zero();
+        self.0.iter().map_while(move |(id, end)| {
+            if before.compare(amount) != Cmp::Less {
+                return None;
+            }
+            let next = (*end).min(amount);
+            let quantity = next.sub(&before);
+            let start = std::mem::replace(&mut before, next);
+            Some((start, RouteUse { route_id: *id, quantity }))
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn single(route_id: u64, quantity: Q) -> Self {
+        Self(Arc::from([(route_id, quantity)]))
+    }
+}
+
+type BoundLeg = (Leg, PosQ, Vec<RouteLadder>);
 
 fn bind_leg(
     m: &LiveBook,
@@ -386,23 +438,24 @@ fn bind_leg(
     }?.in_account(&m.account);
     let mut uses = Vec::new();
     if mode.immediate() {
-        let levels = if side == Side::Buy { &m.asks } else { &m.bids };
-        let (covered, slices) = sweep(levels, side == Side::Buy, &limit, &qty);
-        if covered != qty {
+        let (levels, cache, outside) = if side == Side::Buy {
+            (&m.asks, &m.buy_routes, Cmp::Greater)
+        } else {
+            (&m.bids, &m.sell_routes, Cmp::Less)
+        };
+        let ladder = cache.get_or_init(|| RouteLadder::build(m, side, levels, routes));
+        let last = ladder.0.partition_point(|(_, end)| end.compare(&qty) == Cmp::Less);
+        if last == ladder.0.len() {
+            return Err(if last < levels.len() {
+                "taking slice has no authoritative route"
+            } else {
+                "taking quantity exceeds the executable ladder"
+            }.into());
+        }
+        if levels[last].price.compare(&limit) == outside {
             return Err("taking quantity exceeds the executable ladder".into());
         }
-        // NativeRouteKey.side names the order crossing the book. Mirrors
-        // have already been normalized by LiquidityInventory.
-        for sl in slices {
-            let rk = NativeRouteKey {
-                origin: m.origin.clone(),
-                listing: m.agreement.clone(),
-                side,
-                price: sl.price,
-            };
-            let &route_id = routes.get(&rk).ok_or("taking slice has no authoritative route")?;
-            uses.push(RouteUse { route_id, quantity: sl.qty });
-        }
+        uses.push(ladder.clone());
     }
     Ok((leg, m.lot.clone(), uses))
 }
@@ -1528,7 +1581,7 @@ fn circuits(
     let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
     let mut vertices: Vec<view::state::AccountKey> = Vec::new();
     let mut arcs: Vec<ConvArc> = Vec::new();
-    let mut arc_legs: Vec<(Leg, PosQ, Vec<RouteUse>)> = Vec::new();
+    let mut arc_legs: Vec<(Leg, PosQ, Vec<RouteLadder>)> = Vec::new();
     for (res_idx, m) in markets.iter().enumerate() {
         let Venue::Delivery(_, exch) = &*m.venue else {
             continue;
@@ -1660,12 +1713,7 @@ fn circuits(
             }
         }
         lots.push(lot.clone());
-        for u in base_uses {
-            uses.push(RouteUse {
-                route_id: u.route_id,
-                quantity: u.quantity.mul(&step.lots),
-            });
-        }
+        uses.extend(base_uses.iter().cloned());
     }
     match Alternative::orders(ActKind::ConversionCircuit, legs, lots, uses) {
         Ok(alt) => vec![alt],
