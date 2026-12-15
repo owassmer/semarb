@@ -49,12 +49,11 @@ pruned tape without it. The writer appends to it, so each pass stores the bytes
 it read under PREFIX/retention/<sha256>.zst and the receipt for retention.zst
 names the latest.
 
-The process wakes when the directory changes (inotify), not on a timer, and ends
-once the tape is closed and wholly archived: one recorder runs per tape.
+One desk service watches the configured tape and drains closed predecessors serially
+on a separate thread. The tape directories and bucket manifests are the durable queue.
+Only a later cutover retires the configured tape, even if capture temporarily restarts.
 
-    recorder.py TAPE gs://BUCKET/PREFIX [gs://BUCKET/BLOBS]
-
-BLOBS is PREFIX/blobs unless given: one blob store can serve several tapes.
+    recorder.py LIVE_TAPE gs://BUCKET/TAPES gs://BUCKET/BLOBS
 """
 from __future__ import annotations
 
@@ -69,6 +68,9 @@ import os
 from pathlib import Path
 import struct
 import sys
+import threading
+import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -193,7 +195,7 @@ def read_receipt(path):
     return receipt
 
 
-def write_receipt(tape, file_name, receipt):
+def write_receipt(tape, bucket, file_name, receipt):
     target = receipt_path(tape, file_name)
     target.parent.mkdir(mode=0o700, exist_ok=True)
     staged = target.with_suffix('.tmp')
@@ -203,6 +205,11 @@ def write_receipt(tape, file_name, receipt):
         out.write(''.join(f'{name}={value}\n' for name, value in receipt.items()))
         out.flush()
         os.fsync(out.fileno())
+    # A local receipt authorizes pruning. Publish its remote copy first so an
+    # interrupted upload cannot leave a local success that suppresses a retry.
+    content = staged.read_bytes()
+    md5 = base64.b64encode(hashlib.md5(content).digest()).decode()
+    bucket.store(f'archive/{target.name}', io.BytesIO(content), md5, len(content))
     os.replace(staged, target)
     fd = os.open(target.parent, os.O_RDONLY)
     try:
@@ -211,36 +218,46 @@ def write_receipt(tape, file_name, receipt):
         os.close(fd)
 
 
-def store_receipt(tape, bucket, file_name):
-    """Put a receipt in the bucket beside what it names. A reader of the bucket alone maps a
-    sealed name to its stored object through these, as the tape writer does through its own."""
-    path = receipt_path(tape, file_name)
-    content = path.read_bytes()
-    md5 = base64.b64encode(hashlib.md5(content).digest()).decode()
-    bucket.store(f'archive/{path.name}', io.BytesIO(content), md5, len(content))
+def identity(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def archive_once(tape, bucket, tape_closed=False):
-    """Archive every sealed file that has no receipt for its current bytes. Returns the names."""
-    names = set(os.listdir(tape))
+def archive_once(tape, bucket, tape_closed=False, *, verified=None):
+    """Reuse only digests of unchanged descriptors within this tape's recording session."""
+    names = sealed(os.listdir(tape), tape_closed)
+    if tape_closed:
+        # Preserve progress across frequent releases even on very large tapes:
+        # upload missing tails before revalidating previously receipted data.
+        names.sort(key=lambda name: receipt_path(tape, name).exists())
+    if verified is None:
+        verified = {}
+    for name in verified.keys() - set(names):
+        del verified[name]
     done = []
-    for file_name in sealed(names, tape_closed):
+    for file_name in names:
+        path = tape / file_name
+        target = receipt_path(tape, file_name)
+        uri = f'gs://{bucket.bucket}/{bucket.name(file_name)}'
         try:
-            f = (tape / file_name).open('rb')
+            if file_name in verified and target.exists():
+                if verified[file_name] == (identity(path.stat()), identity(target.stat())):
+                    continue
+            f = path.open('rb')
         except FileNotFoundError:
             continue  # the writer pruned it after an earlier receipt
         with f:
+            source = identity(os.fstat(f.fileno()))
             sha256, md5, size = digests(f)
-            target = receipt_path(tape, file_name)
+            receipt = {'uri': uri, 'bytes': str(size), 'sha256': sha256, 'md5': md5}
             if target.exists():
+                stamp = identity(target.stat())
                 prior = read_receipt(target)
-                if prior['sha256'] == sha256 and prior['bytes'] == str(size):
+                if all(prior[k] == value for k, value in receipt.items()):
+                    verified[file_name] = source, stamp
                     continue
             stored = bucket.store(file_name, f, md5, size)
-        write_receipt(tape, file_name, {
-            'uri': f'gs://{bucket.bucket}/{bucket.name(file_name)}', 'bytes': size,
-            'sha256': sha256, 'md5': md5, 'generation': stored.get('generation')})
-        store_receipt(tape, bucket, file_name)
+        write_receipt(tape, bucket, file_name, dict(receipt, generation=stored['generation']))
+        verified[file_name] = source, identity(target.stat())
         done.append(file_name)
     return done
 
@@ -302,10 +319,9 @@ def archive_retention(tape, bucket):
     md5 = base64.b64encode(hashlib.md5(content).digest()).decode()
     name = f'retention/{sha256}.zst'
     stored = bucket.store(name, io.BytesIO(content), md5, len(content), create_only=True)
-    write_receipt(tape, path.name, {
+    write_receipt(tape, bucket, path.name, {
         'uri': f'gs://{bucket.bucket}/{bucket.name(name)}', 'bytes': len(content),
         'sha256': sha256, 'md5': md5, 'generation': stored.get('generation')})
-    store_receipt(tape, bucket, path.name)
     return name
 
 
@@ -350,35 +366,61 @@ class Changes:
             offset += 16 + length
 
 
+def archive_pass(tape, bucket, blobs, tape_closed, verified):
+    for name in archive_once(tape, bucket, tape_closed, verified=verified):
+        print(f'{tape.name} archived {name}', flush=True)
+    for name in archive_blobs(tape, blobs):
+        print(f'{tape.name} archived blob {name}', flush=True)
+    name = archive_retention(tape, bucket)
+    if name is not None:
+        print(f'{tape.name} archived {name}', flush=True)
+
+
+def finish(tape, bucket, blobs):
+    if bucket.stored(bucket.name(MANIFEST)) is None:
+        # Closed tapes are immutable. One complete pass includes every tail.
+        archive_pass(tape, bucket, blobs, True, {})
+        archive_manifest(tape, bucket)
+    print(f'{tape.name} is closed and wholly archived', flush=True)
+
+
+def drain(live, prefix, blobs):
+    # Snapshot the predecessors once. The next release starts a new recorder
+    # with the next tape excluded, even after a crash during a cutover.
+    pending = sorted((t for t in live.parent.glob('tape-*')
+                      if t != live and not t.is_symlink() and (t / 'LOCK').is_file()), reverse=True)
+    while pending:
+        retry = []
+        for tape in pending:
+            try:
+                if closed(tape):
+                    finish(tape, Bucket(f'{prefix}/{tape.name}'), blobs)
+                    continue
+            except Exception:
+                print(f'archive failed for {tape}', file=sys.stderr, flush=True)
+                traceback.print_exc()
+            retry.append(tape)
+        pending = retry
+        if pending:
+            time.sleep(10)
+
+
 def run(argv):
-    if len(argv) not in (3, 4):
+    if len(argv) != 4:
         print(__doc__, file=sys.stderr)
         return 2
-    tape, bucket = Path(argv[1]).resolve(strict=True), Bucket(argv[2])
-    blobs = Bucket(argv[3] if len(argv) == 4 else argv[2].rstrip('/') + '/blobs')
-    changes = Changes(tape)
-    while True:
-        # Read before the pass: what a writer adds after this is the next pass's.
-        tape_closed = closed(tape)
-        archived = 0
-        for name in archive_once(tape, bucket, tape_closed=tape_closed):
-            print(f'archived {name}', flush=True)
-            archived += 1
-        for name in archive_blobs(tape, blobs):
-            print(f'archived blob {name}', flush=True)
-            archived += 1
-        name = archive_retention(tape, bucket)
-        if name is not None:
-            print(f'archived {name}', flush=True)
-            archived += 1
-        if tape_closed:
-            if archived == 0:
-                if archive_manifest(tape, bucket) is not None:
-                    print(f'archived {MANIFEST}', flush=True)
-                print(f'{tape.name} is closed and wholly archived', flush=True)
-                return 0
-            continue
-        changes.wait()
+    live = Path(argv[1]).resolve(strict=True)
+    prefix = argv[2].rstrip('/')
+    bucket = Bucket(f'{prefix}/{live.name}')
+    blobs = Bucket(argv[3])
+    changes = Changes(live)
+    with (live.parent / 'recorder.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        threading.Thread(target=drain, args=(live, prefix, blobs), daemon=True).start()
+        verified = {}
+        while True:
+            archive_pass(live, bucket, blobs, False, verified)
+            changes.wait()
 
 
 if __name__ == '__main__':

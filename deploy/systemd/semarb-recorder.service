@@ -1,0 +1,22 @@
+[Unit]
+Description=SemArb desk recorder
+After=network-online.target semarb-capture.service
+Wants=network-online.target
+
+[Service]
+# Capture is the desk; what follows or archives it takes the processor only when capture leaves it.
+CPUWeight=20
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+# recorder.env states where tapes and governing bodies are archived; a tape's prefix is its name.
+EnvironmentFile=/data/operating/config/capture.env
+EnvironmentFile=/data/operating/config/recorder.env
+ExecStart=/usr/bin/python3 -IS /opt/semarb/current/recorder.py ${SEMARB_TAPE} ${SEMARB_TAPES_ARCHIVE} ${SEMARB_BLOB_ARCHIVE}
+Restart=on-failure
+RestartSec=10s
+StandardOutput=append:/data/operating/recorder.log
+StandardError=append:/data/operating/recorder.err
+
+[Install]
+WantedBy=multi-user.target

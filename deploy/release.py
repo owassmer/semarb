@@ -198,6 +198,26 @@ for old in sorted(previous_units.glob('*.timer')):
         service.unlink(missing_ok=True)
 """
 
+# Both activation paths transfer all unfinished tapes to the singleton before
+# starting it. Also remove dormant boot links left by completed instances.
+START_FOLLOWERS = r"""
+template = units / 'semarb-recorder@.service'
+if template.exists():
+    instances = {path.name for path in (units / 'multi-user.target.wants').glob('semarb-recorder@*.service')}
+    listed = sh('systemctl', 'list-units', '--all', '--plain', '--no-legend', 'semarb-recorder@*.service')
+    instances.update(line.split()[0] for line in listed.splitlines() if line.strip())
+    if instances:
+        sh('systemctl', 'disable', '--now', *sorted(instances))
+    template.unlink()
+    sh('systemctl', 'daemon-reload')
+timed = {timer.stem for timer in (release / 'systemd').glob('*.timer')}
+followers = sorted([unit.stem for unit in (release / 'systemd').glob('*.service')
+                    if unit.stem != 'semarb-capture' and unit.stem not in timed]
+                   + [timer.name for timer in (release / 'systemd').glob('*.timer')])
+sh('systemctl', 'enable', 'semarb-capture', *followers)
+sh('systemctl', 'restart', *followers)
+"""
+
 # Runs on the desk as root: a new tape, its configuration, the launcher's check, the units.
 START = r"""
 import hashlib, json, os, re, shutil, subprocess, sys, time
@@ -359,25 +379,7 @@ else:
     # Every later start names this tape by its first envelope.
     mandate_path.write_text(json.dumps(dict(mandate, tape=str(tape), tape_sha256=first), sort_keys=True))
     (config / 'capture.env').write_text(environment(f'--mandate {mandate_path} --mandate-sha256 {sha256(mandate_path)}'))
-# Every other unit the release ships follows the tape capture records: it is enabled and (re)started
-# with it, so nothing a release carries is left off.
-# A unit shipped as `name@.service` runs once per tape, its instance the tape's directory name, so a
-# new tape's instance never stops an older tape's. The one unit it was before is retired.
-# A service with a timer of its name runs when its timer says (the ops store's checkpoints), so the
-# timer follows the tape and the service is not started with the others.
-timed = {timer.stem for timer in (release / 'systemd').glob('*.timer')}
-followers = sorted([unit.stem + (tape.name if unit.stem.endswith('@') else '')
-                    for unit in (release / 'systemd').glob('*.service')
-                    if unit.stem != 'semarb-capture' and unit.stem not in timed]
-                   + [timer.name for timer in (release / 'systemd').glob('*.timer')])
-for unit in (release / 'systemd').glob('*@.service'):
-    former = units / unit.name.replace('@.service', '.service')
-    if former.exists():
-        sh('systemctl', 'disable', '--now', former.stem, check=False)
-        former.unlink()
-        sh('systemctl', 'daemon-reload')
-sh('systemctl', 'enable', 'semarb-capture', *followers)
-sh('systemctl', 'restart', *followers)
+""" + START_FOLLOWERS + r"""
 former_store = None
 if first is not None and former_tape is not None and former_tape != tape and (former_tape / 'ops').is_dir():
     former_store = str(former_tape / 'ops')
@@ -466,19 +468,7 @@ if not stated:
     raise SystemExit('capture did not state its tape after the upgrade: ' + sh('tail', '-n', '15', str(root / 'capture.err'), check=False)[-1200:])
 if stated[0] != before[-1]:
     raise SystemExit(f'the tape states another first envelope: {stated[0]} after {before[-1]}')
-timed = {timer.stem for timer in (release / 'systemd').glob('*.timer')}
-followers = sorted([unit.stem + (Path(tape).name if unit.stem.endswith('@') else '')
-                    for unit in (release / 'systemd').glob('*.service')
-                    if unit.stem != 'semarb-capture' and unit.stem not in timed]
-                   + [timer.name for timer in (release / 'systemd').glob('*.timer')])
-for unit in (release / 'systemd').glob('*@.service'):
-    former = units / unit.name.replace('@.service', '.service')
-    if former.exists():
-        sh('systemctl', 'disable', '--now', former.stem, check=False)
-        former.unlink()
-        sh('systemctl', 'daemon-reload')
-sh('systemctl', 'enable', 'semarb-capture', *followers)
-sh('systemctl', 'restart', *followers)
+""" + START_FOLLOWERS + r"""
 print(json.dumps({'tape': tape, 'release': sha, 'first_envelope': stated[0],
                   'units': {unit: sh('systemctl', 'is-active', unit, check=False).strip()
                             for unit in ['semarb-capture', *followers]}}))
@@ -537,9 +527,7 @@ sh('systemctl', 'daemon-reload')
 placed = {}
 for plane in cores['planes']:
     for unit in plane['units']:
-        # A template's drop-in reaches every instance; each running instance is placed now.
-        pattern = unit.replace('@.service', '@*.service') if unit.endswith('@.service') else unit
-        names = [line.split()[0] for line in sh('systemctl', 'list-units', '--no-legend', '--plain', '--state=active', pattern, check=False).splitlines() if line.strip()]
+        names = [line.split()[0] for line in sh('systemctl', 'list-units', '--no-legend', '--plain', '--state=active', unit, check=False).splitlines() if line.strip()]
         for name in names:
             sh('systemctl', 'set-property', '--runtime', name, f"AllowedCPUs={plane['cpus']}")
             if plane.get('batch'):

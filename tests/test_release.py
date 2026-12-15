@@ -346,3 +346,26 @@ def test_release_score_uses_the_current_run_and_requires_recorded_progress(monke
         advance.summarize([first, row(11499, 45835, 30, 2)], 20)
     second["recorded"] = {"Err": "closed"}
     assert not advance.summarize([first, second], 20)["multiple_recorded_cuts"]
+
+
+def test_both_activations_replace_running_and_dormant_recorders_with_one_service(tmp_path):
+    wants = tmp_path / 'multi-user.target.wants'
+    wants.mkdir()
+    (wants / 'semarb-recorder@old.service').touch()
+    (tmp_path / 'semarb-recorder@.service').touch()
+    calls = []
+
+    def sh(*args):
+        calls.append(args)
+        if args[1] == 'list-units':
+            return 'semarb-recorder@live.service loaded active running'
+
+    for script in (release.START, release.UPGRADE):
+        assert release.START_FOLLOWERS in script
+        exec(release.START_FOLLOWERS, dict(units=tmp_path, release=ROOT / 'deploy', sh=sh))
+    assert calls[1] == ('systemctl', 'disable', '--now', 'semarb-recorder@live.service',
+                        'semarb-recorder@old.service')
+    assert not (tmp_path / 'semarb-recorder@.service').exists()
+    for call in calls:
+        if call[1] in ('enable', 'restart'):
+            assert [name for name in call if 'recorder' in name] == ['semarb-recorder']

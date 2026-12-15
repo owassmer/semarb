@@ -91,7 +91,7 @@ def test_a_tape_is_closed_when_its_writer_holds_no_lock_and_never_before_one_ope
         os.close(again)
 
 
-def test_a_closed_tape_is_archived_whole_and_the_recorder_ends(monkeypatch, capsys):
+def test_a_closed_tape_is_archived_whole_and_skipped_on_restart(capsys):
     with tempfile.TemporaryDirectory() as temp:
         root = tape(Path(temp), {
             'ledger_00000000.zst': b'L0', 'ledger_00000001.zst': b'the tail',
@@ -103,16 +103,13 @@ def test_a_closed_tape_is_archived_whole_and_the_recorder_ends(monkeypatch, caps
         assert recorder.archive_once(root, bucket(store), tape_closed=recorder.closed(root)) == [
             'ledger_00000000.zst']
         os.close(writer)
-        real = recorder.Bucket
-        monkeypatch.setattr(recorder, 'Bucket', lambda uri: real(uri, authorize=lambda: 't', open_url=store))
-        monkeypatch.setattr(recorder, 'Changes', lambda directory: None)
-        assert recorder.run(['recorder.py', str(root), 'gs://b/ashburn/tapes/t1']) == 0
+        recorder.finish(root, bucket(store), bucket(store))
         for name, body in [('custody_00000000.zst', b'C0'), ('ledger_00000001.zst', b'the tail'),
                            ('seg_00000000.zst', b'row form, never compacted')]:
             assert store.objects[f'ashburn%2Ftapes%2Ft1%2F{name}'] == body
             assert (root / 'archive' / f'{name}.receipt').exists()
         out = capsys.readouterr().out.splitlines()
-        assert out[-2:] == ['archived archive/whole.json', f'{root.name} is closed and wholly archived']
+        assert out[-1] == f'{root.name} is closed and wholly archived'
         # The manifest names every file by its receipt.
         whole = json.loads(store.objects['ashburn%2Ftapes%2Ft1%2Farchive%2Fwhole.json'])
         assert [f['name'] for f in whole['files']] == [
@@ -126,7 +123,7 @@ def test_a_closed_tape_is_archived_whole_and_the_recorder_ends(monkeypatch, caps
         # even one the columnar pass has rewritten since.
         store.objects['ashburn%2Ftapes%2Ft1%2Farchive%2Fwhole.json'] = b'rewritten by the columnar pass'
         generation = store.generation
-        assert recorder.run(['recorder.py', str(root), 'gs://b/ashburn/tapes/t1']) == 0
+        recorder.finish(root, bucket(store), bucket(store))
         assert store.generation == generation
         assert store.objects['ashburn%2Ftapes%2Ft1%2Farchive%2Fwhole.json'] == b'rewritten by the columnar pass'
         assert capsys.readouterr().out.splitlines() == [f'{root.name} is closed and wholly archived']
@@ -273,3 +270,70 @@ def test_the_retention_index_is_stored_by_content_and_its_receipt_names_the_late
         receipt = recorder.read_receipt(root / 'archive' / 'retention.zst.receipt')
         assert receipt['uri'] == f'gs://b/ashburn/tapes/t1/{second}'
         assert receipt['sha256'] == hashlib.sha256(b'sealed 0, sealed 1').hexdigest()
+
+
+def test_live_verification_tracks_replacements_receipts_and_pruning(tmp_path, monkeypatch):
+    name = 'seg_00000000.zst'
+    root = tape(tmp_path, {name: b'ab', 'seg_00000001.zst': b'open'})
+    stored = bucket(Store())
+    verified = {}
+    reads = []
+    digest = recorder.digests
+
+    def count(f):
+        reads.append(f.name)
+        return digest(f)
+
+    monkeypatch.setattr(recorder, 'digests', count)
+    assert recorder.archive_once(root, stored, verified=verified) == [name]
+    assert recorder.archive_once(root, stored, verified=verified) == []
+    assert len(reads) == 1
+    (root / name).write_bytes(b'cd')
+    assert recorder.archive_once(root, stored, verified=verified) == [name]
+    (root / 'compact').write_bytes(b'ef')
+    (root / 'compact').replace(root / name)
+    assert recorder.archive_once(root, stored, verified=verified) == [name]
+    recorder.receipt_path(root, name).unlink()
+    assert recorder.archive_once(root, stored, verified=verified) == [name]
+    assert recorder.archive_once(root, stored, verified={}) == []
+    assert len(reads) == 5
+    (root / name).unlink()
+    assert recorder.archive_once(root, stored, verified=verified) == []
+    assert verified == {}
+
+
+def test_remote_receipt_failure_does_not_authorize_pruning(tmp_path, monkeypatch):
+    name = 'seg_00000000.zst'
+    root = tape(tmp_path, {name: b'ab'})
+    stored = bucket(Store())
+    upload = stored.store
+
+    def interrupt(path, *args):
+        if path.endswith('.receipt'):
+            raise TimeoutError()
+        return upload(path, *args)
+
+    monkeypatch.setattr(stored, 'store', interrupt)
+    with pytest.raises(TimeoutError):
+        recorder.archive_once(root, stored, True)
+    assert not recorder.receipt_path(root, name).exists()
+    monkeypatch.setattr(stored, 'store', upload)
+    assert recorder.archive_once(root, stored, True) == [name]
+
+
+def test_restart_drains_only_unfinished_predecessors_even_when_live_lock_is_free(tmp_path, monkeypatch):
+    store = Store()
+    real = recorder.Bucket
+    monkeypatch.setattr(recorder, 'Bucket', lambda uri: real(uri, authorize=lambda: 't', open_url=store))
+    for name in ('tape-a', 'tape-b', 'tape-c'):
+        root = tmp_path / name
+        root.mkdir()
+        tape(root, {'LOCK': b'', 'seg_00000000.zst': name.encode()})
+    prefix = 'gs://b/desk'
+    blobs = recorder.Bucket('gs://b/blobs')
+    recorder.drain(tmp_path / 'tape-c', prefix, blobs)
+    assert {k for k in store.objects if k.endswith('whole.json')} == {
+        f'desk%2Ftape-{key}%2Farchive%2Fwhole.json' for key in 'ab'}
+    assert not (tmp_path / 'tape-c/archive').exists()
+    monkeypatch.setattr(recorder, 'digests', lambda f: pytest.fail('rehashing a completed tape'))
+    recorder.drain(tmp_path / 'tape-c', prefix, blobs)
