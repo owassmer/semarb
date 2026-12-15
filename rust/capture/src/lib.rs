@@ -1025,6 +1025,7 @@ fn run_with(
         },
     }
 
+    let mut book_buses = BTreeMap::new();
     let mut planned: Vec<PlannedWorker> = Vec::new();
     let mut declared_streams: Vec<serde_json::Value> = Vec::new();
 
@@ -1037,6 +1038,9 @@ fn run_with(
         let has_creds = config.credentials.get(&origin).is_some();
         manifest.rest_endpoints.retain(|ep| has_creds || !ep.auth_only);
         let symbol_bus = Arc::new(feeds::SymbolBus::for_manifest(&manifest));
+        if manifest.ws_streams.iter().any(|ws| ws.uses_discovered_symbols && ws.symbol_source.is_none()) {
+            book_buses.insert(origin.clone(), Arc::clone(&symbol_bus));
+        }
 
         // 1. Plan declared WebSocket streams (fixed or dynamically capacity-scaled pools).
         for (ws_idx, ws_spec) in manifest.ws_streams.iter().enumerate() {
@@ -1262,6 +1266,20 @@ fn run_with(
                 &writer,
                 format!("append runtime/streams declaration: {err}"),
             ));
+        }
+    }
+
+    if !book_buses.is_empty() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let stopping = stop.clone();
+        ledger.demand.set(send).expect("one demand reader per run");
+        match thread::Builder::new().name("rfq-books".to_owned())
+            .spawn(move || feeds::Demand::run(receive, book_buses, stopping))
+        {
+            Ok(handle) => handles.push(handle),
+            Err(error) => return Err(cleanup_on_startup_error(
+                handles, &stop, tape_sink, sink_handle, &writer, format!("start RFQ discovery: {error}"),
+            )),
         }
     }
 

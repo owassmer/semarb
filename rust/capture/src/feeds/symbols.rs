@@ -3,7 +3,7 @@
 use super::{shard_of_symbol, WakeHandle, WsSlotAssignment};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 
 #[derive(Default)]
 struct Catalog {
@@ -92,6 +92,83 @@ pub(super) struct LifecycleTarget {
     pub follow: Option<String>,
 }
 
+/// Each walk and each invitation owns its own references to the shared
+/// subscription slots. A withdrawal only releases the issuing source.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum Owner {
+    Walk(String),
+    Invitation(String),
+}
+
+pub(crate) struct Demand {
+    key: (String, String),
+    symbols: Vec<String>,
+}
+
+impl Demand {
+    /// Read the state after the entire receipt, including inherited terms and
+    /// deletions inferred from the completion of a venue's open invitation walk.
+    pub(crate) fn publish(
+        tx: &mpsc::Sender<Self>,
+        view: &view::View,
+        transition: &view::Transition,
+    ) -> Result<(), &'static str> {
+        for event in transition.events() {
+            let view::Event::RfqSignal { origin, rfq_id, .. } = event else { continue };
+            let key = (origin.clone(), rfq_id.clone());
+            let mut symbols = Vec::new();
+            if let Some(open) = view.open_rfqs().get(&key) {
+                if open.cut != transition.cut {
+                    // A restatement only updated the walk's membership stamp.
+                    continue;
+                }
+                if open.details.legs.is_empty() {
+                    if let Ok(code) = std::str::from_utf8(open.listing.id().code()) {
+                        symbols.push(code.to_owned());
+                    }
+                } else {
+                    for leg in &open.details.legs {
+                        if leg.yes_settlement_value.is_none() {
+                            if let Some(child) = &leg.listing {
+                                if let Ok(code) = std::str::from_utf8(child.id().code()) {
+                                    symbols.push(code.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            tx.send(Self { key, symbols }).map_err(|_| "RFQ discovery stopped")?;
+        }
+        Ok(())
+    }
+
+    /// Each message replaces one invitation in full. Coalesce queued changes
+    /// before taking any subscription locks or waking a socket.
+    pub(crate) fn run(
+        rx: mpsc::Receiver<Self>,
+        buses: BTreeMap<String, Arc<SymbolBus>>,
+        stop: crate::StopSignal,
+    ) {
+        while !stop.is_stopped() {
+            let first = match rx.recv_timeout(crate::StopSignal::POLL_INTERVAL) {
+                Ok(demand) => demand,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            let mut latest = BTreeMap::new();
+            for demand in std::iter::once(first).chain(rx.try_iter()) {
+                latest.insert(demand.key, demand.symbols);
+            }
+            for ((origin, id), symbols) in latest {
+                if let Some(bus) = buses.get(&origin) {
+                    bus.set_owner(Owner::Invitation(id), symbols.into_iter().filter(|s| !s.is_empty()).collect());
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SymbolBus {
     /// Streams that subscribe a different coordinate of the same REST pages
@@ -106,7 +183,7 @@ pub struct SymbolBus {
     nominated: std::sync::Condvar,
     // REST walks compare only with their own source. Never hold the catalog
     // while building or comparing a whole page sequence.
-    sources: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    sources: Mutex<BTreeMap<Owner, BTreeSet<String>>>,
     version: AtomicU64,
     wakes: Mutex<Vec<WakeHandle>>,
     // When each symbol expires, in seconds since the Unix epoch, where its source states it.
@@ -347,7 +424,7 @@ impl SymbolBus {
     /// another source's observations or establish absence before its own EOF.
     pub(super) fn publish_page(&self, source: &str, page: &[String]) {
         let mut sources = self.sources.lock().expect("source sets");
-        let held = sources.entry(source.to_owned()).or_default();
+        let held = sources.entry(Owner::Walk(source.to_owned())).or_default();
         let added: Vec<_> = page
             .iter()
             .filter(|s| !s.is_empty() && held.insert((*s).clone()))
@@ -378,32 +455,45 @@ impl SymbolBus {
     }
 
     pub(super) fn replace(&self, source: &str, next: BTreeSet<String>) {
-        let mut sources = self.sources.lock().expect("source sets");
-        let held = sources.entry(source.to_owned()).or_default();
-        let added: Vec<_> = next.difference(held).collect();
-        let removed: Vec<_> = held.difference(&next).collect();
-        if added.is_empty() && removed.is_empty() {
-            return;
-        }
-        self.update(|c| {
-            let mut changed = false;
-            for s in removed {
-                let n = c.references.get_mut(s).expect("source owns symbol");
-                *n -= 1;
-                if *n == 0 {
-                    c.references.remove(s);
-                    changed |= c.retire_unowned(s);
-                }
-            }
-            for s in added {
-                *c.references.entry(s.clone()).or_default() += 1;
-                changed |= c.activate(s);
-            }
-            changed
-        });
-        *held = next;
+        self.set_owner(Owner::Walk(source.to_owned()), next);
     }
 
+    fn set_owner(&self, owner: Owner, next: BTreeSet<String>) {
+        let mut sources = self.sources.lock().expect("source sets");
+        if next.is_empty() {
+            if let Some(held) = sources.remove(&owner) {
+                self.update(|c| c.replace_symbols(&held, &next));
+            }
+            return;
+        }
+        let held = sources.entry(owner).or_default();
+        if held != &next {
+            self.update(|c| c.replace_symbols(held, &next));
+            *held = next;
+        }
+    }
+}
+
+impl Catalog {
+    fn replace_symbols(&mut self, held: &BTreeSet<String>, next: &BTreeSet<String>) -> bool {
+        let mut changed = false;
+        for symbol in held.difference(next) {
+            let count = self.references.get_mut(symbol).expect("source owns symbol");
+            *count -= 1;
+            if *count == 0 {
+                self.references.remove(symbol);
+                changed |= self.retire_unowned(symbol);
+            }
+        }
+        for symbol in next.difference(held) {
+            *self.references.entry(symbol.clone()).or_default() += 1;
+            changed |= self.activate(symbol);
+        }
+        changed
+    }
+}
+
+impl SymbolBus {
     pub fn publish_live_declared_with_expiry(&self, symbol: &str, close: Option<u64>) {
         if symbol.is_empty() {
             return;
@@ -523,5 +613,77 @@ impl SymbolWalk<'_> {
 
     pub(super) fn complete(self, source: &str) {
         self.bus.replace(source, self.seen);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mpsc, Arc, BTreeMap, BTreeSet, Demand, SymbolBus, WsSlotAssignment};
+    use view::{Event, Folded, Op, RfqAction, Stamp, Transition};
+
+    fn deliver(bus: &Arc<SymbolBus>, state: &mut Folded, events: &[Event]) {
+        let (send, receive) = mpsc::channel();
+        for event in events {
+            let cut = state.view.cut_u64();
+            let transition = Transition {
+                cut,
+                stamp: Stamp { wall_ns: cut, monotonic_ns: cut },
+                ops: vec![Op::Apply { event: event.clone(), sequenced: false, sending_wall_ns: None }],
+            };
+            state.apply_transition(&transition);
+            Demand::publish(&send, &state.view, &transition).expect("queue");
+        }
+        drop(send);
+        let buses = BTreeMap::from([("kalshi".to_owned(), Arc::clone(bus))]);
+        Demand::run(receive, buses, crate::StopSignal::new());
+    }
+
+    #[test]
+    fn rfq_books_follow_open_terms_and_release_only_their_own_symbols() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../rows/evidence/fixtures/kalshi/comm_rfq_created.json"
+        )).expect("recorded invitation");
+        let wire = serde_json::to_vec(&fixture["payload"]).expect("payload");
+        let events = codec::declared().expect("declarations")
+            .decode("kalshi", "ws/v2", "", 1, &wire).expect("decode invitation");
+        let created = events.into_iter().find(|ev| matches!(ev, Event::RfqSignal { .. })).expect("RFQ");
+        let keys: BTreeSet<_> = fixture["payload"]["msg"]["mve_selected_legs"]
+            .as_array().expect("legs").iter()
+            .filter(|leg| leg.get("yes_settlement_value_dollars").is_none())
+            .map(|leg| leg["market_ticker"].as_str().expect("ticker").to_owned())
+            .collect();
+        let bus = Arc::new(SymbolBus::new());
+        let all = WsSlotAssignment::HashShard { shard_idx: 0, shard_count: 1 };
+        let mut state = Folded::default();
+        deliver(&bus, &mut state, std::slice::from_ref(&created));
+        assert_eq!(bus.snapshot_for(all), keys);
+
+        let mut changed = created.clone();
+        let Event::RfqSignal { details: Some(details), .. } = &mut changed else { panic!("missing terms") };
+        let settled = details.legs.first_mut().expect("recorded child");
+        settled.yes_settlement_value = Some(exact::num::Q::one());
+        let fixed = settled.market_id.clone();
+        let mut another = created.clone();
+        let Event::RfqSignal { rfq_id, .. } = &mut another else { panic!("invitation") };
+        rfq_id.push('2');
+        deliver(&bus, &mut state, &[another.clone(), changed]);
+        assert_eq!(bus.snapshot_for(all), keys);
+        let Event::RfqSignal { action, .. } = &mut another else { panic!("invitation") };
+        *action = RfqAction::Deleted;
+        deliver(&bus, &mut state, &[another]);
+        let mut remaining = keys.clone();
+        assert!(remaining.remove(&fixed));
+        assert_eq!(bus.snapshot_for(all), remaining);
+
+        let retained = remaining.first().expect("unsettled child").clone();
+        bus.publish_complete(std::slice::from_ref(&retained));
+        let mut withdrawn = created.clone();
+        let Event::RfqSignal { action, .. } = &mut withdrawn else { panic!("invitation") };
+        *action = RfqAction::Deleted;
+        deliver(&bus, &mut state, &[created, withdrawn]);
+        assert_eq!(bus.snapshot_for(all), BTreeSet::from([retained]));
+        bus.publish_complete(&[]);
+        assert!(bus.is_empty());
+        assert!(bus.sources.lock().expect("sources").is_empty());
     }
 }
