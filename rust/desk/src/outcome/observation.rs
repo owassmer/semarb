@@ -56,15 +56,17 @@ use std::collections::BTreeMap;
 use view::encoding::Encoded;
 use view::{scoped_key, terms::Fixing, Event, Key};
 
+mod commitment;
 mod delta;
 mod drivers;
 mod graph;
+mod maintenance;
 mod overlay;
 mod plans;
 mod pricing;
 mod regions;
 mod statistic;
-pub use delta::{ForecastDelta, ForecastOutput};
+pub use delta::{ForecastDelta, ForecastOutput, SegmentId};
 pub use regions::{ConditionalLaw, FixingRegion, Fixings, Forecast, CELL_PLACES};
 
 /// A published series: its publisher, by its key in the registry of publishers, and the
@@ -486,6 +488,11 @@ pub struct Path {
 }
 
 impl Path {
+    fn variance_lookback(shortest_ms: i64) -> i64 {
+        // classified(estimated_band): variance_band starts its first octave at a minute or the window span.
+        shortest_ms.max(60_000)
+    }
+
     fn rebuild_prefix(&mut self) {
         self.extrema = statistic::History::default();
         let mut vc = 0u64;
@@ -659,8 +666,7 @@ impl Path {
     /// fixing's own window) that the path holds: the least and the most of them. `None` where no
     /// lookback holds two returns. Evaluated in O(log N) per octave via inline prefix sums.
     pub fn variance_band(&self, at_ms: i64, shortest_ms: i64) -> Option<(f64, f64)> {
-        // classified(wire_fact): minimum variance estimation window is 60 seconds
-        let mut lookback_ms = shortest_ms.max(60_000);
+        let mut lookback_ms = Self::variance_lookback(shortest_ms);
         let first = self.first_ms()?;
         let hi = self.values.range(..=at_ms).next_back()?.1;
         // classified(wire_fact): variance requires at least two consecutive returns
@@ -1314,9 +1320,10 @@ fn statistic(label: &str) -> Option<Statistic> {
 /// The observation head.
 #[derive(Clone)]
 pub struct Head {
-    outputs: delta::Publisher,
+    commitment: commitment::Commitment,
+    outputs: maintenance::Engine,
+    signals: maintenance::Signals,
     plans: plans::Plans,
-    partitions: super::upstream::Partitions,
     public: drivers::Public,
     anchors: drivers::Anchors,
     pub paths: BTreeMap<Series, Path>,
@@ -1338,9 +1345,10 @@ impl Head {
     /// half for publication forecasts and half for adaptive relationship discovery.
     pub fn new(risk: &Q) -> Self {
         Self {
-            outputs: delta::Publisher::default(),
+            commitment: Default::default(),
+            outputs: maintenance::Engine::default(),
+            signals: maintenance::Signals::default(),
             plans: plans::Plans::default(),
-            partitions: super::upstream::Partitions::default(),
             public: drivers::Public::new(q_f64(risk) / 2.0),
             anchors: drivers::Anchors::default(),
             paths: BTreeMap::new(),
@@ -1398,10 +1406,9 @@ impl Head {
         if party == series.publisher {
             if ns.rem_euclid(1_000_000) == 0 {
                 self.bind(event, &series, unit);
-                self.paths
-                    .entry(series)
-                    .or_default()
-                    .note(at_ms, &unit.quantity(value));
+                let path = self.paths.entry(series.clone()).or_default();
+                path.note(at_ms, &unit.quantity(value));
+                self.commitment.path(&series, path);
             }
         } else if let Some(stat) = statistic(stream_label) {
             let program = Program {
@@ -1422,6 +1429,7 @@ impl Head {
     // Bind the actual decimals, units, publisher, instant and revisions in receipt order.
     // Two equal-length tapes with different prices must not share replay evidence.
     fn bind(&mut self, event: &Event, series: &Series, unit: &exact::unit::UnitSpec) {
+        self.signals.record(series);
         let original = self.units.entry(series.clone()).or_insert_with(|| unit.clone());
         if original.numerator() != unit.numerator() || original.denominator() != unit.denominator() {
             self.incompatible.insert(series.clone());
@@ -1458,15 +1466,17 @@ impl Head {
                 continue;
             };
             let mean = sum.over(Sign::Pos, &PosQ::whole(n));
+            self.signals.record(&series);
             let next = count(self.agreement.len());
             let key = (series, program.seconds, program.closure);
-            let agreement = self.agreement.entry(key).or_insert_with(|| Agreement {
+            let agreement = self.agreement.entry(key.clone()).or_insert_with(|| Agreement {
                 first: next,
                 ..Agreement::default()
             });
             // A statement whose rounding is not stated cannot be held to the mean exactly.
             let Some(places) = program.places else {
                 agreement.unstated += 1;
+                self.commitment.agreement(&key, agreement);
                 continue;
             };
             let (first, last) = program.window_bounds();
@@ -1479,6 +1489,7 @@ impl Head {
                 agreement.misses += miss;
                 agreement.last_sample_ms = Some(last);
             }
+            self.commitment.agreement(&key,agreement);
         }
         self.pending = keep;
     }
@@ -1548,6 +1559,7 @@ impl Head {
             agreement,
             trigger: None,
             market: BTreeMap::new(),
+            time_weighted: false,
             statistic,
             risk,
         })
@@ -1556,9 +1568,10 @@ impl Head {
     /// Snapshot of recorded paths and calibration state for passing off the tally thread.
     pub fn snapshot(&self) -> Self {
         Self {
+            commitment: self.commitment.clone(),
             outputs: self.outputs.clone(),
+            signals: self.signals.clone(),
             plans: self.plans.clone(),
-            partitions: self.partitions.clone(),
             public: self.public.clone(),
             anchors: self.anchors.clone(),
             paths: self.paths.clone(),
@@ -1576,30 +1589,10 @@ impl Head {
     /// A digest of the head's recorded paths and measurement counts for deterministic replay.
     pub fn digest(&self) -> [u8; 32] {
         let mut h = crate::markout::Sha256::new();
-        h.update(b"semarb:observation-head:v5");
+        h.update(b"semarb:observation-head:v6");
         h.update(self.public.digest());
         h.update(self.evidence.clone().finalize());
-        for (series, path) in &self.paths {
-            crate::markout::field(&mut h, &series.publisher.0);
-            crate::markout::field(&mut h, &series.publisher.1);
-            crate::markout::field(&mut h, &series.id);
-            h.update(count(path.len()).to_le_bytes());
-            if let Some(last) = path.last_ms() {
-                h.update(last.to_le_bytes());
-            }
-            h.update(path.conflicts.to_le_bytes());
-        }
-        for ((series, seconds, closure), a) in &self.agreement {
-            crate::markout::field(&mut h, &series.publisher.0);
-            crate::markout::field(&mut h, &series.publisher.1);
-            crate::markout::field(&mut h, &series.id);
-            h.update(seconds.to_le_bytes());
-            h.update([u8::from(*closure == Closure::StartOpenEndClosed)]);
-            h.update(a.compared.to_le_bytes());
-            h.update(a.disagreed.to_le_bytes());
-            h.update(a.trials.to_le_bytes());
-            h.update(a.misses.to_le_bytes());
-        }
+        h.update(self.commitment.root());
         h.finalize()
     }
 
@@ -1630,6 +1623,7 @@ impl Head {
         semantic: &reading::semantic::publication::Delta,
     ) -> Result<Forecast, String> {
         let changes = plans::Changes {
+            menu: delta, semantic,
             current: plans::Revision {
                 cut: delta.cut,
                 menu: delta.revision,
@@ -1638,7 +1632,9 @@ impl Head {
             parent_cut: delta.parent,
             parent_semantics: semantic.parent,
             names: &delta.changed_claims,
-            listings: semantic.changed_claims.iter().map(claim_key).collect(),
+            slots: &delta.changed_slots,
+            streams: &delta.changed_series,
+            declarations: &delta.changed_listings,
         };
         self.forecast(lowered, scoped, issued, kinds, view, Some(changes))
     }
@@ -1653,166 +1649,22 @@ impl Head {
         changes: Option<plans::Changes<'_>>,
     ) -> Result<Forecast, String> {
         // The market read can advance while the custody prefix stays fixed.
-        let at = &view::terms::utc_from_wall_ns(issued.wall_ns);
+        let aligned = match &changes {
+            Some(change) => change.menu.cut == scoped.cut && change.menu.valid_at(issued),
+            None => {
+                let at = view::terms::utc_from_wall_ns(issued.wall_ns);
+                scoped.menus.iter().all(|menu| menu.cut == scoped.cut && menu.at == issued && menu.now == at)
+            }
+        };
         if view.cut_u64() != scoped.cut
             || view
                 .last_stamp()
                 .is_none_or(|stamp| stamp.monotonic_ns > issued.monotonic_ns)
-            || scoped
-                .menus
-                .iter()
-                .any(|menu| menu.cut != scoped.cut || menu.at != issued || menu.now != *at)
+            || !aligned
         {
             return Err("observation: market and menu disagree on decision cut or clock".into());
         }
-        // The shared graph owns the actual trial history. Keep query-local
-        // stratum ordinals out of the writer so the frozen head can be borrowed.
-        let mut strata = self.strata.clone();
-        let plans::Snapshot { active, projection, mut refusals } = self.plans.resolve(lowered, scoped, &view.market, changes.as_ref())?;
-        let mut fixings = Fixings::new();
-        let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
-            .map_err(|_| "observation: decision time out of range")?;
-        let mut laws = Vec::new();
-        let mut dependencies = BTreeMap::new();
-        let mut by_engine = BTreeMap::new();
-        let drivers = self.public.at(view, &self.units);
-        let mut joint = Joint::default();
-        let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
-        for ((origin, listing_key), plan) in active.iter() {
-            let fixing = &plan.fixing;
-            let regions = &plan.regions;
-            let auth_err = plan.error;
-            for kind in &plan.kinds {
-                let next = u64::try_from(kinds.len()).map_err(|_| "kinds")?;
-                kinds.entry(kind.clone()).or_insert(next);
-            }
-            let mut calibrated = match Self::law_inner(
-                &self.paths,
-                &self.agreement,
-                &self.incompatible,
-                self.risk,
-                &mut strata,
-                fixing,
-                at,
-            ) {
-                Ok(c) => c,
-                Err(why) => {
-                    refuse(why);
-                    continue;
-                }
-            };
-            let series = Series::of_fixing(fixing);
-            let path = self
-                .paths
-                .get(&series)
-                .ok_or("observation: priced series missing")?;
-            let (engines, mut guards) =
-                drivers.condition(&series, &mut calibrated, &regions.knots)?;
-            let bounds = match region_resolution_bounds(regions, &calibrated, auth_err) {
-                Ok(b) => b,
-                Err(why) => {
-                    refuse(why);
-                    continue;
-                }
-            };
-            if bounds
-                .iter()
-                .any(|(_, (lo, hi))| lo.is_positive() || *hi != Q::one())
-            {
-                if calibrated.law.n_observed < calibrated.law.n_window {
-                    let guard = match regions::publication(&view.market, &series, path, &calibrated.law) {
-                        Ok(guard) => guard,
-                        Err(why) => {
-                            refuse(why);
-                            continue;
-                        }
-                    };
-                    let branches = if calibrated.statistic.arithmetic() {
-                        match regions::compile(
-                            path,
-                            &series,
-                            &calibrated.law,
-                            regions,
-                            at_ms,
-                        ) {
-                            Ok(branches) => branches,
-                            Err(why) => {
-                                refuse(why);
-                                Vec::new()
-                            }
-                        }
-                    } else {
-                        Vec::new()
-                    };
-                    if branches.is_empty() {
-                        guards.push(guard);
-                    } else {
-                        fixings.insert((origin.clone(), listing_key.clone()), branches);
-                    }
-                }
-                let name = String::from_utf8_lossy(&series.publisher.1).into_owned();
-                *by_engine.entry(name).or_default() += 1;
-                for engine in engines {
-                    *by_engine.entry(engine).or_default() += 1;
-                }
-                if !guards.is_empty() {
-                    dependencies.insert((origin.clone(), listing_key.clone()), guards);
-                }
-            }
-            joint.add(
-                series,
-                calibrated,
-                std::slice::from_ref(origin),
-                listing_key.clone(),
-                regions.clone(),
-                auth_err,
-            );
-            for (resolution, (lower, upper)) in bounds {
-                if !lower.is_positive() && upper == Q::one() {
-                    continue;
-                }
-                laws.push(CredalLaw::World {
-                    at: vec![(origin.clone(), listing_key.clone(), resolution)],
-                    lower,
-                    upper,
-                });
-            }
-        }
-        joint.prepare(&self.partitions)?;
-        let mut conditional = joint.conditional(
-            &fixings,
-            issued,
-            view.clock_bound_ns(),
-            &mut refuse,
-        );
-        joint.extend(&mut laws, &mut refuse);
-        drivers.transport(
-            lowered,
-            &projection,
-            &mut laws,
-            &mut dependencies,
-            &mut by_engine,
-            &mut refuse,
-        );
-        super::upstream::cross::project(
-            scoped,
-            &mut laws,
-            &mut dependencies,
-            &mut conditional,
-            refuse,
-        );
-        let delta = self.outputs.publish(
-            changes.as_ref(), &laws, &conditional, &dependencies, &fixings,
-        )?;
-        Ok(Forecast {
-            delta,
-            conditional,
-            credal: CredalSet { laws },
-            refusals,
-            regions: fixings,
-            dependencies,
-            by_engine,
-        })
+        self.outputs.issue(self, maintenance::Cut {lowered, scoped, issued, view, changes: changes.as_ref()}, kinds)
     }
 }
 
@@ -2025,6 +1877,7 @@ pub struct Calibrated {
     /// Keyed by the raw model boundary after contractual rounding. Joint
     /// projection uses each knot's smile even when a different claim added it.
     pub(super) market: BTreeMap<u64, super::upstream::Lognormal>,
+    time_weighted: bool,
     statistic: statistic::Statistic,
     pub law: Law,
     pub stratum: Stratum,

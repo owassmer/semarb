@@ -4,6 +4,8 @@
 //! immediate execution. Resting exposure is measured over its lifetime.
 
 mod resting;
+mod segments;
+pub use segments::FillLaws;
 
 use super::{
     bootstrap::{Trials, IOC},
@@ -334,8 +336,10 @@ impl Fills {
                 }
             }
         }
-        self.price_orders(view, scoped, &BookIndex::at(view), &mut FillIndex::default(),
-            |key| priced.contains(key))
+        let (groups, refusals) = self.price_orders(
+            view, scoped, &BookIndex::at(view), &mut FillIndex::default(), |key| priced.contains(key),
+        )?;
+        Ok((CredalSet { laws: groups.iter().cloned().collect() }, refusals))
     }
 
     /// The frozen publisher supplies complete current incidence, including
@@ -348,7 +352,7 @@ impl Fills {
         forecast: &super::observation::ForecastDelta,
         books: &BookIndex,
         index: &mut FillIndex,
-    ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
+    ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
         let incidence = forecast.incidence();
         self.price_orders(view, scoped, books, index, |key| {
             incidence.get(key).is_some_and(|output| !output.laws.is_empty())
@@ -362,7 +366,7 @@ impl Fills {
         books: &BookIndex,
         index: &mut FillIndex,
         priced: impl Fn(&(String, Key)) -> bool,
-    ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
+    ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
         index.update(&self.kinds)?;
         let mut bands = BTreeMap::new();
         let mut bilateral = BTreeMap::<_, QuoteContacts>::new();
@@ -378,12 +382,32 @@ impl Fills {
                 cohort.local.entry(offered.clone()).or_default().observe(&side.quantity, filled);
             }
         }
-        let mut laws = Vec::new();
+        let mut output = FillLaws::default();
+        let mut prior = std::mem::take(&mut index.segments);
+        let mut totals = BTreeMap::new();
         let mut seen = BTreeSet::new();
-        let mut refusals = BTreeMap::new();
         for menu in &scoped.menus {
+            if menu.alternatives.len() <= 1 {
+                continue;
+            }
+            let inputs = segments::Inputs::of(menu, &self.flow, view, books, &priced);
+            if let Some(key) = &inputs {
+                if let Some(reused) = prior.remove(&key.name) {
+                    if reused.matches(menu, key) {
+                        output.push(&reused.segment, &mut totals);
+                        index.segments.insert(key.name.clone(), reused);
+                        continue;
+                    }
+                }
+            }
+            let mut laws = Vec::new();
+            let mut refusals = BTreeMap::new();
+            // All settlement-bearing alternatives on a listing have one
+            // owning scope. Delivery and RFQ bundles retain joint deduplication.
+            let mut local_seen = BTreeSet::new();
+            let unique = if inputs.is_some() { &mut local_seen } else { &mut seen };
             for (alt, leg) in menu.alternatives.iter().flat_map(|alt| alt.legs.iter().map(move |leg| (alt, leg))) {
-                if !seen.insert(super::credal::OrderKey::sized(leg)) {
+                if !unique.insert(super::credal::OrderKey::sized(leg)) {
                     continue;
                 }
                 let order = OrderRef::of(leg);
@@ -500,9 +524,14 @@ impl Fills {
                     }
                 }
             }
+            let segment = std::sync::Arc::new(segments::Segment { laws: super::joint::FillBlock::new(laws), refusals });
+            output.push(&segment, &mut totals);
+            if let Some(inputs) = inputs {
+                index.segments.insert(inputs.name.clone(), inputs.bind(menu, segment));
+            }
         }
         index.bands = bands;
-        Ok((CredalSet { laws }, refusals))
+        Ok((output, totals))
     }
 }
 
@@ -578,6 +607,7 @@ impl Context {
 /// each affected sum in original Kind order to preserve numerical identity.
 #[derive(Default)]
 pub struct FillIndex {
+    segments: BTreeMap<(String, Key), segments::Cached>,
     bands: BTreeMap<BandInputs, (Q, Q, Q)>,
     counts: BTreeMap<Kind, Count>,
     contexts: BTreeMap<Context, DepthEvidence>,
@@ -618,6 +648,10 @@ impl FillIndex {
         for data in revised.values_mut() {
             data.samples.sort_unstable_by(|(a, _), (b, _)| OrderedQ(b).cmp(&OrderedQ(a)));
         }
+        // Sibling IOC priors depend on the entire origin-side cohort,
+        // including new sizes and the removal of a last observation.
+        let changed: BTreeSet<_> = contexts.iter().map(|context| &context.origin).collect();
+        self.segments.retain(|(origin, _), _| !changed.contains(origin));
         for context in contexts {
             self.contexts.remove(&context);
         }
@@ -637,6 +671,39 @@ mod tests {
     use crate::markout::bound::bound;
     use crate::outcome::credal::total_risk;
     use exact::num::{PosMag, PosQ, Sign};
+
+    #[test]
+    fn recorded_take_reuses_fill_rows_and_rebinds_after_withdrawal() {
+        use crate::outcome::{joint::{assemble, LawBook, PricingCut}, tests::{decision::one_take, eth_market}};
+        use exact::schema::{BookExtent, BookLevel};
+
+        let (scoped, bankroll, leg) = one_take(10);
+        let (_, listing, _, _, _, ask, bid) = eth_market();
+        let mut view = Folded::default();
+        let level = |price| BookLevel { price, qty: leg.quantity.clone() };
+        view.apply(1, scoped.menus[0].at, &Event::BookSnapshot {
+            origin: leg.origin.clone(), listing, stream_id: 1, extent: BookExtent::Full,
+            bids: vec![level(bid)], asks: vec![level(ask)], sequence: Some(1),
+        });
+        let books = BookIndex::at(&view);
+        let fills = Fills::default();
+        let mut cache = FillIndex::default();
+        let mut price = |priced| fills.price_orders(&view, &scoped, &books, &mut cache, |_| priced).unwrap();
+        let (first, _) = price(true);
+        let (second, counts) = price(true);
+        assert!(first.law_count() > 0);
+        assert!(std::ptr::eq(first.iter().next().unwrap(), second.iter().next().unwrap()));
+        let (fresh, expected) = fills.price_orders(&view, &scoped, &books, &mut FillIndex::default(), |_| true).unwrap();
+        assert_eq!(counts, expected);
+        let dense = CredalSet { laws: fresh.iter().cloned().collect() };
+        let rates = BTreeMap::new();
+        let cold = assemble(&scoped, &bankroll, &dense, &rates).unwrap();
+        let active = LawBook::with_fills(&[], Some(&second), &[]);
+        let warm = PricingCut::new(&scoped, &bankroll).assemble_bounded(&active, &rates, None).unwrap().unwrap();
+        assert!(cold.problem.domain == warm.problem.domain);
+        let (withdrawn, _) = price(false);
+        assert!(withdrawn.law_count() < second.law_count());
+    }
 
     #[test]
     fn settled_joint_counts_distinguish_clean_fills_from_adverse_selection_in_k() {

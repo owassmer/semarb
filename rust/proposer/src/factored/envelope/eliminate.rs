@@ -247,13 +247,13 @@ fn project(p: &FactoredProblem, hold: &[Q]) -> Result<Option<(FactoredProblem, E
             atoms,
             columns: n,
             bounds: rows.select(&d.bounds),
-        },
+        }.into(),
         portfolio_a: SparseMatrix {
             rows: count,
             columns: n + count,
             coefficients,
         }.into(),
-        portfolio_b: resources.select(&p.portfolio_b),
+        portfolio_b: resources.old.iter().map(|&i| p.portfolio_b[i].clone()).collect::<Vec<_>>().into(),
     };
     Ok(Some((
         problem,

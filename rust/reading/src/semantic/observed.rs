@@ -159,8 +159,27 @@ struct Held {
     windows: BTreeMap<Span, (Q, Q)>,
 }
 
+/// A second strike at the same published fixing supplies a determination
+/// but cannot distinguish any surviving windows that the first could not.
+struct Release {
+    instants: Vec<(String, i64)>,
+    value: Q,
+    decimals: u32,
+    held: bool,
+}
+
+impl Release {
+    fn matches(&self, stated: &Stated, value: &Q, decimals: u32) -> bool {
+        self.decimals == decimals && self.value == *value
+            && self.instants.iter().all(|(name, ms)| {
+                stated.instants.iter().any(|(n, _, at)| n == name && at == ms)
+            })
+    }
+}
+
 #[derive(Default)]
 struct Group {
+    release: Option<Release>,
     pool: String,
     /// Every window not refuted, once the group's first trial has stated them.
     windows: Option<BTreeMap<(Series, Shape), Held>>,
@@ -724,11 +743,14 @@ impl Observed {
                 entry.1 += u64::from(missed);
             }
         }
-        self.trial(&key, claim, value, decimals);
+        let evaluated = self.trial(&key, claim, value, decimals);
         if let Some(group) = self.groups.get_mut(&key) {
             group.tried.insert(claim.clone(), (value.clone(), decimals));
         }
         self.trialed.insert(claim.clone(), key.clone());
+        if !evaluated {
+            return false;
+        }
         let before = self.groups.get(&key).and_then(|g| g.reads.clone());
         self.refresh(&key);
         before != self.groups.get(&key).and_then(|g| g.reads.clone())
@@ -788,6 +810,7 @@ impl Observed {
         };
         let rest = std::mem::take(&mut group.tried);
         group.windows = None;
+        group.release = None;
         group.decimals.clear();
         group.determinations = 0;
         group.unheld = 0;
@@ -846,13 +869,22 @@ impl Observed {
     /// stated at its first trial: each series its listing names (every tracked series where it
     /// names none), ended at each instant it declares, as long as each whole number its text
     /// writes, at either closure.
-    fn trial(&mut self, key: &str, claim: &ClaimKey, value: &Q, decimals: u32) {
+    fn trial(&mut self, key: &str, claim: &ClaimKey, value: &Q, decimals: u32) -> bool {
         if self.stale.contains(key) {
             self.search_again(key);
         }
         let Some(stated) = self.listings.get(claim) else {
-            return;
+            return false;
         };
+        if let Some(group) = self.groups.get_mut(key) {
+            if let Some(release) = &group.release {
+                if release.matches(stated, value, decimals) {
+                    group.determinations += 1;
+                    group.unheld += u64::from(!release.held);
+                    return false;
+                }
+            }
+        }
         let fresh = match self.groups.get(key).map(|g| g.windows.is_some()) {
             Some(true) => None,
             Some(false) | None => {
@@ -973,6 +1005,23 @@ impl Observed {
         if !held_any {
             group.unheld += 1;
         }
+        // The next determination is evaluated only against survivors. A
+        // window just refuted can no longer count as held on that next one.
+        let mut needed = BTreeSet::new();
+        let mut held = false;
+        for ((_, shape), evidence) in group.windows.iter().flatten() {
+            needed.insert(&shape.end);
+            if let Some(running) = &shape.running {
+                needed.insert(&running.start);
+            }
+            held |= shape.span(stated).is_some_and(|span| evidence.windows.contains_key(&span));
+        }
+        let instants = stated.instants.iter()
+            .filter(|(name, _, _)| needed.contains(name))
+            .map(|(name, _, ms)| (name.clone(), *ms))
+            .collect();
+        group.release = Some(Release { instants, value: value.clone(), decimals, held });
+        true
     }
 
     /// The one term a group reads, and its issuer's terms kept with it. Its trials can leave

@@ -69,6 +69,10 @@ impl Flow {
         volume.units += q_f64(quantity);
     }
 
+    pub(super) fn tracks(&self, name: &(String, Key)) -> bool {
+        [true, false].iter().any(|&buy| self.prices.contains_key(&(name.0.clone(), name.1.clone(), buy)))
+    }
+
     pub fn contact(&self, view: &Folded, leg: &Leg, now: view::Stamp) -> Option<Contact> {
         let buy = leg.side == Side::Buy;
         let prices = self

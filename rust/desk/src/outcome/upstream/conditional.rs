@@ -12,7 +12,7 @@ use view::{Key, QuoteGuard, Stamp};
 
 type Claim = (String, Key);
 
-fn deadline(next_ms: i64, issued: Stamp, uncertainty: u64) -> Option<u64> {
+pub(in crate::outcome) fn deadline(next_ms: i64, issued: Stamp, uncertainty: u64) -> Option<u64> {
     let Ok(next) = u64::try_from(next_ms) else {
         return None;
     };
@@ -33,7 +33,26 @@ struct Exposure<'a> {
     next: Option<i64>,
 }
 
+pub(in crate::outcome) struct Template {
+    pub next: i64,
+    claims: Vec<Claim>,
+    guards: Vec<QuoteGuard>,
+    credal: CredalSet,
+}
+
+impl Template {
+    pub fn issue(&self, valid_until_ns: u64) -> ConditionalLaw {
+        ConditionalLaw {
+            claims: self.claims.clone(),
+            guards: self.guards.clone(),
+            valid_until_ns,
+            credal: self.credal.clone(),
+        }
+    }
+}
+
 impl Joint {
+    #[cfg(test)]
     pub(in crate::outcome) fn conditional(
         &self,
         fixings: &Fixings,
@@ -41,13 +60,21 @@ impl Joint {
         uncertainty: Option<u64>,
         mut refuse: impl FnMut(&str),
     ) -> Vec<ConditionalLaw> {
-        if fixings.is_empty() {
-            return Vec::new();
+        let mut live = Vec::new();
+        for template in self.templates(fixings, &mut refuse) {
+            if let Some(end) = uncertainty.and_then(|bound| deadline(template.next, issued, bound))
+            {
+                live.push(template.issue(end));
+            }
         }
-        let Some(bound) = uncertainty else {
-            refuse("conditional fixing lacks a measured clock bound");
-            return Vec::new();
-        };
+        live
+    }
+
+    pub(in crate::outcome) fn templates(
+        &self,
+        fixings: &Fixings,
+        mut refuse: impl FnMut(&str),
+    ) -> Vec<Template> {
         let mut streams = BTreeMap::<&Series, Exposure>::new();
         for ((series, ..), group) in &self.0 {
             let law = &group.calibrated.law;
@@ -79,10 +106,6 @@ impl Joint {
         let mut result = Vec::new();
         for stream in streams.into_values() {
             let Some(next) = stream.next else { continue };
-            let Some(valid_until_ns) = deadline(next, issued, bound) else {
-                refuse("conditional fixing overlaps the next sample");
-                continue;
-            };
             for guard in &stream.guards {
                 let low = guard.low.as_ref();
                 let high = guard.high.as_ref();
@@ -93,10 +116,10 @@ impl Joint {
                     }
                 }
                 if !laws.is_empty() {
-                    result.push(ConditionalLaw {
+                    result.push(Template {
+                        next,
                         claims: stream.affected.iter().cloned().collect(),
                         guards: vec![(**guard).clone()],
-                        valid_until_ns,
                         credal: CredalSet { laws },
                     });
                 }

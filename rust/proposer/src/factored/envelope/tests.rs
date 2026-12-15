@@ -9,13 +9,13 @@ fn problem(scopes: Vec<FactoredScope>, bounds: Vec<Q>, columns: usize) -> Factor
             scopes,
             bounds,
             columns,
-        },
+        }.into(),
         portfolio_a: SparseMatrix {
             rows: 0,
             columns,
             coefficients: Vec::new(),
         }.into(),
-        portfolio_b: Vec::new(),
+        portfolio_b: Vec::new().into(),
     }
 }
 fn test_solve(p: &FactoredProblem) -> Result<Allocation> {
@@ -88,7 +88,7 @@ fn an_adverse_contact_law_must_clear_every_marginal_and_joint_row() {
     assert!(best.gain.is_zero() && best.upper.is_zero());
     assert_eq!(best.rounds, 0);
     assert_eq!(best.worst.support.len(), 2);
-    p.domain.bounds.fill(Q::one());
+    std::sync::Arc::make_mut(&mut p.domain).bounds.fill(Q::one());
     let best = test_solve(&p).unwrap();
     let ratio = crate::qmath::q_ratio_u64(12, 11).unwrap();
     let Opt::Some { value: expected } = log_interval(&ratio, 8) else {
@@ -148,7 +148,7 @@ fn an_adverse_law_can_require_winning_fills_and_unequal_weights() {
         .unwrap()
         .1;
     assert!(held.upper.is_zero() && held.units == hold);
-    p.domain.scopes[0].legs[0].cash[0] = Q::from_u64(4);
+    std::sync::Arc::make_mut(&mut p.domain).scopes[0].legs[0].cash[0] = Q::from_u64(4);
     assert!(support::adverse(&p.domain, &hold, &upper)
         .unwrap()
         .is_none());
@@ -160,8 +160,8 @@ fn an_adverse_law_can_require_winning_fills_and_unequal_weights() {
     let dollars = cash_difference_floor(&p.domain, &upper, &hold, &winning.worst).unwrap();
     let exact = crate::qmath::q_ratio_u64(2, 3).unwrap();
     assert!(dollars.is_positive() && !q_lt(&exact, &dollars));
-    p.domain.scopes[0].base[1] = Q::from_u64(1000);
-    p.domain.scopes[0].continuation[0] = Q::one().neg();
+    std::sync::Arc::make_mut(&mut p.domain).scopes[0].base[1] = Q::from_u64(1000);
+    std::sync::Arc::make_mut(&mut p.domain).scopes[0].continuation[0] = Q::one().neg();
     assert!(cash_difference_floor(&p.domain, &upper, &hold, &winning.worst).unwrap() == dollars);
     let mut forged = winning.worst;
     forged.dual.rows[0] = Q::one().neg();
@@ -196,7 +196,7 @@ fn credited_unfilled_quotes_share_one_execution_law() {
         ],
     };
     let half = crate::qmath::q_ratio_u64(1, 2).unwrap();
-    let mut d = problem(vec![scope], vec![half; 3], 3).domain;
+    let mut d = std::sync::Arc::unwrap_or_clone(problem(vec![scope], vec![half; 3], 3).domain);
     let law = support::feasible(&d).unwrap();
     let hold = [Q::zero(), Q::zero(), Q::zero()];
     verdict_to_result(check_factored_upper(&d, &hold, &law.points, &law.masses, 8)).unwrap();
@@ -243,7 +243,7 @@ fn joint_fill_masses_split_each_world_and_cannot_exceed_its_mass() {
             bounds.push(sign.mul(&frac(mass)));
         }
     }
-    let mut d = problem(vec![scope], bounds, 3).domain;
+    let mut d = std::sync::Arc::unwrap_or_clone(problem(vec![scope], bounds, 3).domain);
     let law = support::feasible(&d).unwrap();
     assert_eq!(law.points.len(), 5);
     verdict_to_result(check_factored_upper(
@@ -291,7 +291,7 @@ fn phase_one_couples_disconnected_rows_without_imposing_independence() {
             ],
         });
     }
-    let mut d = problem(scopes, bounds, 1).domain;
+    let mut d = std::sync::Arc::unwrap_or_clone(problem(scopes, bounds, 1).domain);
     let law = support::feasible(&d).unwrap();
     assert_eq!(law.points.len(), 4);
     let check = |d: &FactoredDomain| {
@@ -351,7 +351,7 @@ fn publishing_competes_with_joint_settlement_and_conditional_execution() {
             worlds: vec![0],
         },
     ];
-    p.domain.atoms = vec![
+    std::sync::Arc::make_mut(&mut p.domain).atoms = vec![
         JointAtom {
             row: 2,
             tests: tests.clone(),
@@ -380,7 +380,7 @@ fn publishing_competes_with_joint_settlement_and_conditional_execution() {
         .unwrap()
             == best.gain
     );
-    p.domain.bounds[2] = Q::one();
+    std::sync::Arc::make_mut(&mut p.domain).bounds[2] = Q::one();
     assert!(
         matches!(allocate(&p,&hold,&upper,&tolerance,8,Goal::Publish),
         Err(ProposerError::InvalidInput(message)) if message=="no joint law satisfies the credal rows")
@@ -457,7 +457,7 @@ fn a_shared_row_can_require_nine_coupled_legs_and_a_second_scope() {
     let mut p = problem(vec![scope(9, 0), scope(1, 1)], vec![Q::from_u64(2)], 2);
     let best = test_solve(&p).unwrap();
     assert!(best.units == vec![Q::one(); 2]);
-    p.domain.bounds[0] = Q::from_u64(3);
+    std::sync::Arc::make_mut(&mut p.domain).bounds[0] = Q::from_u64(3);
     assert!(
         matches!(test_solve(&p),Err(ProposerError::InvalidInput(message)) if message == "no joint law satisfies the credal rows")
     );
@@ -496,7 +496,7 @@ fn same_law_selects_a_different_portfolio_with_stochastic_held_wealth() {
         vec![Q::one()],
         2,
     );
-    p.portfolio_b = vec![Q::one()];
+    p.portfolio_b = vec![Q::one()].into();
     p.portfolio_a = SparseMatrix {
         rows: 1,
         columns: 3,
@@ -555,14 +555,14 @@ fn conjunction_is_settled_once_across_scopes_and_contradictions_are_reported() {
             })
             .collect(),
     };
-    p.domain.atoms.push(both.clone());
+    std::sync::Arc::make_mut(&mut p.domain).atoms.push(both.clone());
     let best = test_solve(&p).unwrap();
     assert!(best.units == vec![Q::one(); 2]);
     // The conjunction is allowed to restrict K, never Gamma.
     assert!(best.worst.lower.wealth_min == Q::from_u64(8));
     assert!(best.worst.support.iter().all(|p| p.worlds == vec![1, 1]));
-    p.domain.bounds.push(Q::zero());
-    p.domain.atoms.push(JointAtom {
+    std::sync::Arc::make_mut(&mut p.domain).bounds.push(Q::zero());
+    std::sync::Arc::make_mut(&mut p.domain).atoms.push(JointAtom {
         row: 3,
         coefficient: Q::one().neg(),
         ..both
@@ -570,7 +570,7 @@ fn conjunction_is_settled_once_across_scopes_and_contradictions_are_reported() {
     assert!(
         matches!(test_solve(&p),Err(ProposerError::InvalidInput(message)) if message == "no joint law satisfies the credal rows")
     );
-    p.domain.atoms[0].tests[1].scope = 0;
+    std::sync::Arc::make_mut(&mut p.domain).atoms[0].tests[1].scope = 0;
     assert!(verdict_to_result(check_domain(&p.domain, &[Q::one(), Q::one()])).is_err());
 }
 
@@ -605,7 +605,7 @@ fn unobserved_surplus_competes_for_depth_even_when_no_execution_is_possible_unde
         4,
     );
     // Three units of depth. The second order uses two units for one lot.
-    p.portfolio_b = vec![Q::from_u64(3)];
+    p.portfolio_b = vec![Q::from_u64(3)].into();
     p.portfolio_a = SparseMatrix {
         rows: 1,
         columns: 5,
@@ -654,7 +654,7 @@ fn independent_zero_directions_leave_only_the_funded_winner() {
         }],
     }).collect();
     let mut p = problem(scopes, vec![Q::one(); 3], 3);
-    p.portfolio_b.push(Q::one());
+    p.portfolio_b = vec![Q::one()].into();
     p.portfolio_a = SparseMatrix {
         rows: 1,
         columns: 4,
@@ -672,16 +672,16 @@ fn independent_zero_directions_leave_only_the_funded_winner() {
     assert!(result.gain.is_positive());
     // Funding can force zero even when the residual has positive
     // marginal value. The witness must still satisfy the removed rows.
-    p.portfolio_b[0] = Q::zero();
+    p.portfolio_b = p.portfolio_b.revised([(0, Q::zero())].into()).unwrap();
     let (held, result) = direction::incumbent(&p, &hold, &upper, 8, &law).unwrap().unwrap();
     assert!(result.units == hold);
     assert!(result.upper.is_zero());
     assert!(held.support.iter().all(|point| point.fills[0][0] && point.fills[2][0]));
-    p.portfolio_b[0] = Q::one();
+    p.portfolio_b = p.portfolio_b.revised([(0, Q::one())].into()).unwrap();
     std::sync::Arc::make_mut(&mut p.portfolio_a).coefficients[0].value = Q::one().neg();
     assert!(matches!(screen(&p), support::Reduction::Active(v, _) if v == [true; 3]));
     std::sync::Arc::make_mut(&mut p.portfolio_a).coefficients[0].value = Q::one();
-    p.domain.scopes[1].legs[0].cash[0] = Q::zero();
+    std::sync::Arc::make_mut(&mut p.domain).scopes[1].legs[0].cash[0] = Q::zero();
     assert!(matches!(screen(&p), support::Reduction::Stationary(_)));
     let (_, held) = direction::incumbent(&p, &hold, &upper, 8, &law).unwrap().unwrap();
     assert!(held.units == hold && held.upper.is_zero());

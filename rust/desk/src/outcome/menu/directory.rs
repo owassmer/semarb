@@ -1,0 +1,239 @@
+//! A heartbeat advances one clock regardless of the number of sibling books.
+//! Fan it out only when the executable modes actually change. Ledger time
+//! boundaries and monotonic evidence deadlines are independent.
+use super::{
+    current_at, validity_ns, Arc, BTreeMap, BTreeSet, BookIndex, Folded, Key, LiveBook, Stamp,
+};
+use exact::num::{Int, Sign};
+
+type Name = (String, Key);
+type Refusals = BTreeMap<String, u64>;
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+enum Clock {
+    Stream(String, u64, u64),
+    Receipt(usize),
+}
+
+#[derive(Default)]
+struct Group {
+    members: BTreeSet<usize>,
+    modes: Option<[Result<(), String>; 2]>,
+    next: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct Entry {
+    pub books: Vec<Arc<LiveBook>>,
+    pub refused: Refusals,
+}
+
+#[derive(Default)]
+pub(super) struct Directory {
+    last: Option<Stamp>,
+    groups: BTreeMap<Clock, Group>,
+    members: BTreeMap<usize, Clock>,
+    deadlines: BTreeSet<(u64, Clock)>,
+    lifecycle: BTreeSet<(u64, usize)>,
+    scheduled: BTreeMap<usize, u64>,
+    by_key: BTreeMap<Key, BTreeSet<usize>>,
+    pub dirty: BTreeSet<usize>,
+    admitted: BTreeMap<Name, Vec<Arc<LiveBook>>>,
+    refusals: BTreeMap<Name, Refusals>,
+    changed: BTreeSet<Name>,
+    pub rebased: bool,
+    totals: Refusals,
+}
+
+impl Directory {
+    pub fn invalidate(&mut self, key: &Key) {
+        if let Some(slots) = self.by_key.get(key) {
+            self.dirty.extend(slots);
+        }
+    }
+
+    pub fn take_changes(&mut self) -> BTreeSet<Name> {
+        std::mem::take(&mut self.changed)
+    }
+
+    pub fn active(&self, name: &Name) -> impl Iterator<Item = &Arc<LiveBook>> + Clone {
+        self.admitted.get(name).into_iter().flatten().filter(|m| m.immediate)
+    }
+
+    fn remove(&mut self, name: &Name) {
+        if self.admitted.remove(name).is_some() {
+            self.changed.insert(name.clone());
+        }
+        if let Some(refused) = self.refusals.remove(name) {
+            for (reason, count) in refused {
+                let total = self.totals.get_mut(&reason).expect("recorded refusal");
+                *total -= count;
+                if *total == 0 {
+                    self.totals.remove(&reason);
+                }
+            }
+        }
+    }
+
+    pub fn insert(&mut self, name: Name, entry: Entry) {
+        self.remove(&name);
+        for (reason, count) in &entry.refused {
+            *self.totals.entry(reason.clone()).or_default() += count;
+        }
+        if !entry.refused.is_empty() {
+            self.refusals.insert(name.clone(), entry.refused);
+        }
+        if !entry.books.is_empty() {
+            self.changed.insert(name.clone());
+            self.admitted.insert(name, entry.books);
+        }
+    }
+
+    pub fn clear_routes(&mut self, name: &Name) {
+        if let Some(books) = self.admitted.get_mut(name) {
+            for book in books {
+                if book.buy_routes.get().is_some() || book.sell_routes.get().is_some() {
+                    let book = Arc::make_mut(book);
+                    book.buy_routes.take();
+                    book.sell_routes.take();
+                }
+            }
+        }
+    }
+
+    pub fn materialize(&self) -> (Vec<Arc<LiveBook>>, Refusals) {
+        let books = self
+            .admitted
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        (books, self.totals.clone())
+    }
+
+    pub fn advance(
+        &mut self,
+        view: &Folded,
+        index: &BookIndex,
+        pending: &BTreeSet<usize>,
+        at: Stamp,
+    ) -> BTreeSet<usize> {
+        let name = |slot: usize| {
+            let cell = &view.market.cells()[slot];
+            (cell.origin.clone(), view::scoped_key(cell.listing.id()))
+        };
+        let reset = self
+            .last
+            .is_none_or(|last| at.monotonic_ns < last.monotonic_ns || at.wall_ns < last.wall_ns);
+        if reset {
+            *self = Self::default();
+            self.rebased = true;
+            self.dirty
+                .extend(index.books.values().map(|entry| entry.slot));
+        }
+        self.last = Some(at);
+        let mut changed = BTreeSet::new();
+        while self
+            .deadlines
+            .first()
+            .is_some_and(|(time, _)| *time <= at.monotonic_ns)
+        {
+            changed.insert(self.deadlines.pop_first().expect("due clock").1);
+        }
+        while self
+            .lifecycle
+            .first()
+            .is_some_and(|(time, _)| *time <= at.wall_ns)
+        {
+            let (_, slot) = self.lifecycle.pop_first().expect("due lifecycle");
+            self.scheduled.remove(&slot);
+            self.dirty.insert(slot);
+        }
+        let mut dirty = std::mem::take(&mut self.dirty);
+        dirty.extend(pending);
+        for &slot in &dirty {
+            let key = name(slot);
+            if let Some(time) = self.scheduled.remove(&slot) {
+                self.lifecycle.remove(&(time, slot));
+            }
+            if let Some(clock) = self.members.remove(&slot) {
+                self.groups
+                    .get_mut(&clock)
+                    .expect("clock membership")
+                    .members
+                    .remove(&slot);
+                changed.insert(clock);
+            }
+            if !index.books.contains_key(&key) {
+                self.remove(&key);
+                if let Some(slots) = self.by_key.get_mut(&key.1) {
+                    slots.remove(&slot);
+                    if slots.is_empty() {
+                        self.by_key.remove(&key.1);
+                    }
+                }
+                continue;
+            }
+            self.by_key.entry(key.1.clone()).or_default().insert(slot);
+            let clock = match index.clocks.continuity(&key) {
+                Some((stream, epoch)) => Clock::Stream(key.0.clone(), stream, epoch),
+                None => Clock::Receipt(slot),
+            };
+            self.groups
+                .entry(clock.clone())
+                .or_default()
+                .members
+                .insert(slot);
+            self.members.insert(slot, clock.clone());
+            changed.insert(clock);
+            let agreement = &view.market.cells()[slot].listing;
+            if let Some(time) = view
+                .lifecycle(&key.0, agreement)
+                .and_then(|record| record.effective_at.as_ref())
+            {
+                if let Int::Of {
+                    sign: Sign::Pos,
+                    mag,
+                } = time.ticks_ns()
+                {
+                    let ticks = mag.as_mag();
+                    let ns = ticks.limb_at(0);
+                    if ticks.limb_len() == 1 && ns > at.wall_ns {
+                        self.lifecycle.insert((ns, slot));
+                        self.scheduled.insert(slot, ns);
+                    }
+                }
+            }
+        }
+        for clock in changed {
+            let group = self.groups.get_mut(&clock).expect("known deadline");
+            if let Some(next) = group.next.take() {
+                self.deadlines.remove(&(next, clock.clone()));
+            }
+            let Some(&first) = group.members.first() else {
+                self.groups.remove(&clock);
+                continue;
+            };
+            let observed = index.observed(&name(first)).expect("selected book clock");
+            let modes = [true, false].map(|mode| current_at(observed, at.monotonic_ns, mode));
+            if group.modes.as_ref() != Some(&modes) {
+                dirty.extend(&group.members);
+                group.modes = Some(modes);
+            }
+            let next = [
+                Some(observed),
+                observed.checked_add(validity_ns(true)),
+                observed.checked_add(validity_ns(false)),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&ns| ns > at.monotonic_ns)
+            .min();
+            if let Some(ns) = next {
+                group.next = Some(ns);
+                self.deadlines.insert((ns, clock));
+            }
+        }
+        dirty
+    }
+}

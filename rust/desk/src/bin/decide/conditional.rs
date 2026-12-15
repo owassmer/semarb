@@ -2,8 +2,8 @@
 //! Replay restores only the physical cell address from the WAL. The price,
 //! epoch, source, clock and dependency order come from the replayed market.
 use super::{
-    reaction, requests_with_sleeves, validity_ns, BankrollState, Column, Fixings,
-    InputTimes, Key, Made, Priced, QuoteGuard, Scoped, Sleeve, SleeveLedger, SleeveOrderRecord, Q,
+    reaction, requests_with_sleeves, validity_ns, BankrollState, Column, Fixings, InputTimes, Key,
+    Made, Priced, QuoteGuard, Scoped, Sleeve, SleeveLedger, SleeveOrderRecord, Q,
 };
 use desk::hot_path::market::{Bindings, Dependency, Input, Publication, Source};
 use desk::outcome::{
@@ -22,8 +22,13 @@ use std::time::{Duration, Instant};
 use view::market::MarketClocks;
 use view::{Act, DecisionRef, GuardSource, Market, OrderRequest};
 
+pub(super) type Listings = BTreeMap<Key, BTreeSet<String>>;
+
 pub(super) struct Pricing<'a> {
+    pub listings: &'a Listings,
+    pub admissions: &'a Selections,
     pub scoped: &'a Scoped,
+    pub funding: &'a desk::outcome::joint::FundingState,
     pub bankroll: &'a BankrollState,
     pub credal: &'a LawBook<'a>,
     pub contingent: &'a [ConditionalLaw],
@@ -221,7 +226,7 @@ fn dependents<'a>(laws: impl Iterator<Item = &'a Law>) -> BTreeMap<&'a Key, Vec<
 fn affected_claims<'a>(
     law: &'a ConditionalLaw,
     outputs: &BTreeMap<&'a Key, Vec<&'a Key>>,
-    listings: &BTreeMap<&'a Key, BTreeSet<&'a String>>,
+    listings: &'a Listings,
 ) -> BTreeSet<(&'a String, &'a Key)> {
     let mut affected = BTreeSet::new();
     let mut pending = Vec::new();
@@ -244,7 +249,7 @@ fn affected_claims<'a>(
         if let Some(next) = outputs.get(key) {
             for &output in next {
                 if let Some(origins) = listings.get(output) {
-                    affected.extend(origins.iter().map(|&origin| (origin, output)));
+                    affected.extend(origins.iter().map(|origin| (origin, output)));
                 }
                 pending.push(output);
             }
@@ -264,35 +269,11 @@ fn coordinates(joint: &Joint, next: &Joint) -> Result<(), String> {
 
 type Armed = BTreeMap<usize, Q>;
 
-// The reversible search state contains only new positive obligations.
-// Working positions stay in the index even if an active order cancels them.
-fn reserve(joint: &Joint, armed: &mut Armed, bid: &Bid) -> Result<bool, String> {
-    if bid
-        .units
-        .iter()
-        .any(|(column, _)| armed.contains_key(column))
-    {
-        return Ok(false);
-    }
-    armed.extend(bid.units.iter().cloned());
-    if joint.can_arm(armed)? {
-        return Ok(true);
-    }
-    release(armed, bid);
-    Ok(false)
-}
-
-fn release(armed: &mut Armed, bid: &Bid) {
-    for (column, _) in &bid.units {
-        armed.remove(column);
-    }
-}
-
 // A bid is a complete, independently certified portfolio. Its legs are
 // indivisible at admission even when the venue can fill only part of it.
 struct Bid {
     index: Option<usize>,
-    units: Vec<(usize, Q)>,
+    units: Armed,
     gain: Q,
     key: Vec<u8>,
     orders: Vec<OrderRequest>,
@@ -413,43 +394,116 @@ impl Search {
     }
 }
 
+// A frontier proves only feasibility and rank among freshly priced bids.
+// Neither guards, grants nor economics cross a valuation boundary.
+#[derive(Default)]
+pub(super) struct Selections {
+    initial: std::sync::Mutex<Option<Frontier>>,
+    resized: std::sync::Mutex<Option<Frontier>>,
+}
+
+struct Frontier {
+    exposure: desk::outcome::joint::ExposureKey,
+    base: Armed,
+    bids: Vec<Armed>,
+    pending: Vec<(usize, usize)>,
+    chosen: Vec<usize>,
+    best: Vec<usize>,
+    steps: usize,
+}
+
+impl Frontier {
+    fn new(joint: &Joint, base: &Armed, bids: Vec<Armed>) -> Self {
+        Self {
+            exposure: joint.exposure_key(),
+            base: base.clone(),
+            bids,
+            pending: vec![(0, 0)],
+            chosen: Vec::new(),
+            best: Vec::new(),
+            steps: 0,
+        }
+    }
+
+    fn advance(&mut self, joint: &Joint, search: &mut Search) -> Result<Vec<usize>, String> {
+        // The WAL counts the equivalent cold traversal, even after a resume.
+        search.completed += self.steps;
+        if self.pending.is_empty() {
+            return Ok(self.best.clone());
+        }
+        let mut reserved = joint.admissions(&self.base)?;
+        for &index in &self.chosen {
+            if !reserved.push(&self.bids[index])? {
+                return Err("retained exposure no longer admits its search prefix".into());
+            }
+        }
+        let count = self.bids.len();
+        while let Some((mut i, prefix)) = self.pending.pop() {
+            for _ in self.chosen.drain(prefix..) {
+                reserved.pop();
+            }
+            while i < count && self.chosen.len() + count - i > self.best.len() {
+                if !self.best.is_empty() && search.stopped() {
+                    self.pending.push((i, self.chosen.len()));
+                    return Ok(if self.chosen.len() > self.best.len() {
+                        self.chosen.clone()
+                    } else {
+                        self.best.clone()
+                    });
+                }
+                search.completed += 1;
+                self.steps += 1;
+                if reserved.push(&self.bids[i])? {
+                    self.pending.push((i + 1, self.chosen.len()));
+                    self.chosen.push(i);
+                }
+                i += 1;
+            }
+            // Include first in economic order. The first solution of each
+            // cardinality wins all ties, including after a suspension.
+            if self.chosen.len() > self.best.len() {
+                self.best.clone_from(&self.chosen);
+            }
+        }
+        Ok(self.best.clone())
+    }
+}
+
 fn select(
+    slot: &std::sync::Mutex<Option<Frontier>>,
     joint: &Joint,
     base: &Armed,
     bids: &[Bid],
     search: &mut Search,
 ) -> Result<Vec<usize>, String> {
-    let mut best = Vec::new();
-    let mut chosen: Vec<usize> = Vec::new();
-    let mut reserved = base.clone();
-    let mut pending = vec![(0, 0)];
-    while let Some((mut i, prefix)) = pending.pop() {
-        for index in chosen.drain(prefix..) {
-            release(&mut reserved, &bids[index]);
-        }
-        while i < bids.len() && chosen.len() + bids.len() - i > best.len() {
-            if !best.is_empty() && search.stopped() {
-                return Ok(if chosen.len() > best.len() {
-                    chosen
-                } else {
-                    best
-                });
-            }
-            search.completed += 1;
-            let bid = &bids[i];
-            if reserve(joint, &mut reserved, bid)? {
-                pending.push((i + 1, chosen.len()));
-                chosen.push(i);
-            }
-            i += 1;
-        }
-        // Include-first traversal in economic order visits the preferred
-        // solution first at each cardinality.
-        if chosen.len() > best.len() {
-            best.clone_from(&chosen);
-        }
+    if bids.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(best)
+    let prior = slot
+        .lock()
+        .map_err(|_| "admission frontier poisoned")?
+        .take();
+    let retained = prior.filter(|previous| {
+        previous.exposure.matches(joint)
+            && previous.base == *base
+            && previous.bids.iter().eq(bids.iter().map(|bid| &bid.units))
+            && search.limit.is_none_or(|limit| {
+                limit
+                    .checked_sub(search.completed)
+                    .is_some_and(|left| previous.steps <= left)
+            })
+    });
+    let mut frontier = match retained {
+        Some(frontier) => frontier,
+        None => Frontier::new(
+            joint,
+            base,
+            bids.iter().map(|bid| bid.units.clone()).collect(),
+        ),
+    };
+    let chosen = frontier.advance(joint, search)?;
+    *slot.lock().map_err(|_| "admission frontier poisoned")? = Some(frontier);
+    Ok(chosen)
 }
 
 fn hold(priced: &mut Priced) {
@@ -661,6 +715,38 @@ pub(super) fn assert_ready_before_straggler(priced: Priced) {
         assert!(funded && joint.shared_depth_available(&dense).unwrap());
         assert!(joint.can_arm(entries).unwrap());
     }
+    let mut search = joint.admissions(&Armed::new()).unwrap();
+    assert!(search.push(&added).unwrap());
+    assert!(!search.push(&added).unwrap());
+    search.pop();
+    assert!(search.push(&added).unwrap());
+    let bids = vec![added.clone(); 3];
+    let mut warm = Frontier::new(joint, &Armed::new(), bids.clone());
+    let mut cold = Frontier::new(joint, &Armed::new(), bids);
+    let mut interrupted = Search {
+        deadline: None,
+        limit: Some(3),
+        completed: 0,
+    };
+    assert_eq!(warm.advance(joint, &mut interrupted).unwrap(), vec![0]);
+    assert!(!warm.pending.is_empty());
+    let mut resumed = Search {
+        deadline: None,
+        limit: None,
+        completed: 0,
+    };
+    let mut replay = Search {
+        deadline: None,
+        limit: None,
+        completed: 0,
+    };
+    assert_eq!(
+        warm.advance(joint, &mut resumed).unwrap(),
+        cold.advance(joint, &mut replay).unwrap()
+    );
+    assert!(warm.pending.is_empty());
+    assert_eq!(resumed.completed, replay.completed);
+    assert!(resumed.completed > interrupted.completed);
     let column = priced.decision.changed[0];
     let excess = joint.columns[column].units.add(&Q::one());
     assert!(!joint.can_arm(&Armed::from([(column, excess)])).unwrap());
@@ -702,22 +788,9 @@ pub(super) fn publish(
     finish: impl FnOnce(Bundle) -> Result<(), String>,
 ) -> Result<(), String> {
     let start = Instant::now();
-    let mut listings = BTreeMap::<_, BTreeSet<_>>::new();
     let outputs = if input.contingent.is_empty() {
         BTreeMap::new()
     } else {
-        for leg in input
-            .scoped
-            .menus
-            .iter()
-            .flat_map(|menu| &menu.alternatives)
-            .flat_map(|a| &a.legs)
-        {
-            listings
-                .entry(&leg.listing)
-                .or_default()
-                .insert(&leg.origin);
-        }
         dependents(input.credal.base_settlement())
     };
     let mut branches = Vec::new();
@@ -727,7 +800,7 @@ pub(super) fn publish(
         if law.claims.is_empty() || law.guards.is_empty() || law.valid_until_ns <= at {
             return Err("invalid contingent observation horizon or coverage".into());
         }
-        let affected = affected_claims(law, &outputs, &listings);
+        let affected = affected_claims(law, &outputs, input.listings);
         let status = if input.interrupted_branches.contains(&index) {
             json!({"index":index, "search_budget_hit":true})
         } else if affected.is_empty() {
@@ -741,7 +814,7 @@ pub(super) fn publish(
         branches.push(status);
     }
     let auction = Auction {
-        cut: PricingCut::for_family(input.scoped, input.bankroll, input.credal, input.contingent),
+        cut: PricingCut::for_family(input.scoped, input.bankroll, input.credal, input.contingent).maintain(input.funding),
         stop: Arc::default(),
         funded: OnceLock::new(),
         sleeves: OnceLock::new(),
@@ -856,9 +929,9 @@ pub(super) fn publish(
             completed: 0,
         };
         let mut armed = Armed::new();
-        let chosen = select(joint, &armed, &bids, &mut search)?;
+        let chosen = select(&input.admissions.initial, joint, &armed, &bids, &mut search)?;
         for &i in &chosen {
-            armed.extend(bids[i].units.iter().cloned());
+            armed.extend(bids[i].units.clone());
         }
         let mut displaced = None;
         let mut selected = Vec::new();
@@ -904,7 +977,10 @@ pub(super) fn publish(
                     let mut handles = Vec::new();
                     for (index, rates) in batch.iter().take(remaining) {
                         let law = &input.contingent[*index];
-                        let affected = affected_claims(law, &outputs, &listings);
+                        let slot = work
+                            .binary_search_by_key(index, |(i, _)| *i)
+                            .map_err(|_| "resize without a priced branch")?;
+                        let affected = &work[slot].1;
                         let input = &input;
                         let reserved = &armed;
                         handles.push(scope.spawn(move || {
@@ -928,7 +1004,7 @@ pub(super) fn publish(
                                 rates: rates.clone(),
                                 searches: 1,
                             };
-                            input.classify(&priced, *index, &affected)
+                            input.classify(&priced, *index, affected)
                         }));
                     }
                     handles
@@ -950,10 +1026,16 @@ pub(super) fn publish(
             }
             smaller.sort_by(rank);
             if !smaller.is_empty() && !search.stopped() {
-                let chosen = select(joint, &armed, &smaller, &mut search)?;
+                let chosen = select(
+                    &input.admissions.resized,
+                    joint,
+                    &armed,
+                    &smaller,
+                    &mut search,
+                )?;
                 for (i, bid) in smaller.into_iter().enumerate() {
                     if chosen.binary_search(&i).is_ok() {
-                        armed.extend(bid.units.iter().cloned());
+                        armed.extend(bid.units.clone());
                         selected.push(bid);
                     }
                 }
@@ -1279,7 +1361,9 @@ mod tests {
         };
         let book = LawBook::new(&prior, &[]);
         let revised = book.replace(&branch).unwrap();
-        assert!(matches!(revised.settlement().collect::<Vec<_>>().as_slice(), [Law::World { at, .. }] if at == &[event("other")]));
+        assert!(
+            matches!(revised.settlement().collect::<Vec<_>>().as_slice(), [Law::World { at, .. }] if at == &[event("other")])
+        );
         branch.credal.laws.push(bound(vec![event("other")]));
         assert!(book.replace(&branch).is_err());
     }
