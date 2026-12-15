@@ -4620,12 +4620,17 @@ mod plane1_custody_drills {
                 payload: evidence::read(&format!("20261205T0700Z/kalshi/catalog_{kind}.json")),
             }).expect("recorded Kalshi catalog");
         }
-        let read = |dir: &std::path::Path| {
+        // A live durable append commits custody before the archive thread
+        // exposes that receipt to an independent catalog reader.
+        let archive = Arc::clone(&writer);
+        let read = move |dir: &std::path::Path| {
+            let visible = archive.published_cut().expect("catalog publication");
             let mut tape = TapeReader::open(dir).expect("catalog tape");
             let mut catalog = Publisher::new(intake::Fold::new().for_plane(codec::Plane::Catalog));
             while let Some(env) = tape.read_next().expect("catalog receipt") {
                 catalog.take(&env).expect("fold");
             }
+            assert!(catalog.taken() >= visible.0, "catalog missed a published receipt");
             catalog
         };
         let catalog = read(&dir);
