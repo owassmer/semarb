@@ -8,8 +8,16 @@ use exact::{
 use std::collections::BTreeMap;
 use view::{GuardSource, Key, QuoteGuard};
 
+pub struct ConditionalLaw {
+    pub claims: Vec<(String, Key)>,
+    pub guards: Vec<QuoteGuard>,
+    pub valid_until_ns: u64,
+    pub credal: CredalSet,
+}
+
 pub struct Forecast {
     pub credal: CredalSet,
+    pub conditional: Vec<ConditionalLaw>,
     pub refusals: BTreeMap<String, u64>,
     pub regions: Fixings,
     pub dependencies: BTreeMap<(String, Key), Vec<QuoteGuard>>,
@@ -46,7 +54,7 @@ impl FixingRegion {
 pub const CELL_PLACES: u8 = 18;
 
 /// When an arithmetic payoff partition cannot describe the path, bind
-/// valuation to the exact publication in the guard reader's native unit.
+/// valuation to the exact publication in the cell writer's normalized unit.
 pub(super) fn publication(
     market: &view::Market,
     series: &Series,
@@ -80,8 +88,8 @@ pub(super) fn publication(
             party: tick.party.clone(),
             quantity: tick.quantity.clone(),
         },
-        low: Some(tick.value.clone()),
-        high: Some(tick.value.clone()),
+        low: Some(reference.clone()),
+        high: Some(reference.clone()),
     })
 }
 

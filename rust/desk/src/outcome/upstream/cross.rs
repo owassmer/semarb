@@ -87,9 +87,11 @@ pub(in crate::outcome) fn project(
     scoped: &Scoped,
     laws: &mut Vec<Law>,
     dependencies: &mut BTreeMap<(String, Key), Vec<view::QuoteGuard>>,
+    branches: &mut [super::super::observation::ConditionalLaw],
     mut refuse: impl FnMut(&str),
 ) {
     let direct = dependencies.clone();
+    let mut outputs = BTreeMap::<_, Vec<_>>::new();
     let mut sources = BTreeMap::<(&String, &Key), Vec<Mass<'_>>>::new();
     for law in laws.iter() {
         if let Law::World { at, lower, upper } = law {
@@ -147,10 +149,18 @@ pub(in crate::outcome) fn project(
                             continue;
                         }
                     };
-                    if lo.compare(&bound.lower) == Cmp::Greater || hi.compare(&bound.upper) == Cmp::Less {
+                    if lo.compare(&bound.lower) == Cmp::Greater
+                        || hi.compare(&bound.upper) == Cmp::Less
+                    {
                         improved = true;
                         let source = &domain.claims[i];
-                        if let Some(guards) = direct.get(&(source.origin.clone(), source.listing.clone())) {
+                        outputs
+                            .entry((&source.origin, &source.listing))
+                            .or_default()
+                            .push((target.origin.clone(), target.listing.clone()));
+                        if let Some(guards) =
+                            direct.get(&(source.origin.clone(), source.listing.clone()))
+                        {
                             inputs.extend(guards);
                         }
                     }
@@ -160,7 +170,9 @@ pub(in crate::outcome) fn project(
                 if !bound.consistent() {
                     refuse("upstream: conflicting cross-claim forecasts");
                 } else if improved {
-                    let needed = dependencies.entry((target.origin.clone(), target.listing.clone())).or_default();
+                    let needed = dependencies
+                        .entry((target.origin.clone(), target.listing.clone()))
+                        .or_default();
                     for input in inputs {
                         if !needed.contains(input) {
                             needed.push(input.clone());
@@ -178,6 +190,18 @@ pub(in crate::outcome) fn project(
                 }
             }
         }
+    }
+    // Only direct laws were used for projection. Withdraw all their derived
+    // bounds when the event changes, even if the new marginal is vacuous.
+    for branch in branches {
+        let mut affected = std::collections::BTreeSet::new();
+        for (origin, key) in &branch.claims {
+            if let Some(targets) = outputs.get(&(origin, key)) {
+                affected.extend(targets.iter().cloned());
+            }
+        }
+        affected.extend(std::mem::take(&mut branch.claims));
+        branch.claims = affected.into_iter().collect();
     }
     laws.extend(derived);
 }

@@ -2,7 +2,7 @@
 //! conditional path. Only a model in K: future observations share a random
 //! level in the conditional-mean approximation. Realized observations retain
 //! their own ranks and weights. A completed trimmed window uses rational sums.
-use super::{f, fu, q_f64, Law, Path, Refusal, StatisticKey};
+use super::{f, fu, q_f64, Law, Path, Refusal};
 use crate::outcome::upstream::Lognormal;
 use exact::num::{Cmp, PosMag, PosQ, Sign, Q};
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 /// Decision snapshots share the reductions. The tally writer never locks
 /// them. A correction or a late insertion forks a fresh history in Path.
-pub(super) type History = Arc<Mutex<BTreeMap<(u64, u64), Extrema>>>;
+pub(super) type History = Arc<Mutex<BTreeMap<(u64, [u64; 2]), Extrema>>>;
 
 fn order(a: &Q, b: &Q) -> std::cmp::Ordering {
     match a.compare(b) {
@@ -20,9 +20,10 @@ fn order(a: &Q, b: &Q) -> std::cmp::Ordering {
     }
 }
 
-fn trimmed(sorted: &[Q], tail: u64) -> Result<Q, Refusal> {
-    let trim = usize::try_from(tail).map_err(|_| "trim count overflow")?;
-    let center = &sorted[trim..sorted.len() - trim];
+fn trimmed(sorted: &[Q], tail: [u64; 2]) -> Result<Q, Refusal> {
+    let lower = usize::try_from(tail[0]).map_err(|_| "lower trim count overflow")?;
+    let upper = usize::try_from(tail[1]).map_err(|_| "upper trim count overflow")?;
+    let center = &sorted[lower..sorted.len() - upper];
     let sum = center.iter().fold(Q::zero(), |s, x| s.add(x));
     let n = u64::try_from(center.len()).map_err(|_| "window length overflow")?;
     let count = PosMag::from_u64(n).ok_or("empty trimmed window")?;
@@ -43,7 +44,7 @@ impl Extrema {
     fn observed(
         path: &Path,
         law: &Law,
-        tail: u64,
+        tail: [u64; 2],
         first: i64,
         last: i64,
         up: bool,
@@ -123,7 +124,7 @@ impl Extrema {
 
 #[derive(Clone, Default)]
 pub(super) struct Statistic {
-    tail: u64,
+    tail: [u64; 2],
     running_maximum: Option<(bool, i64)>,
     realized: Option<Q>,
     complete: bool,
@@ -135,15 +136,15 @@ impl Statistic {
         path: &Path,
         law: &Law,
         at_ms: i64,
-        tail: u64,
+        tail: [u64; 2],
         running_maximum: Option<(bool, i64)>,
     ) -> Result<Self, Refusal> {
-        if tail >= law.n_window - tail.min(law.n_window) {
+        if tail[0] >= law.n_window.saturating_sub(tail[1]) {
             return Err("trimming removes the whole fixing");
         }
         let (start, end) = law.program.window_bounds();
         let mut known = Vec::new();
-        if tail > 0 && start <= at_ms {
+        if tail != [0, 0] && start <= at_ms {
             known.extend(
                 path.values
                     .range(start..=end.min(at_ms))
@@ -178,10 +179,6 @@ impl Statistic {
         Ok(statistic)
     }
 
-    pub(super) fn key(&self) -> StatisticKey {
-        (self.tail, self.running_maximum)
-    }
-
     /// The observed maximum is a lower bound, the minimum an upper bound.
     /// A half-grid tie remains ambiguous when rounding is declared.
     pub(super) fn crossed(&self, c: &Q, exclude_tie: Option<bool>) -> Option<bool> {
@@ -195,7 +192,7 @@ impl Statistic {
     }
 
     pub(super) fn arithmetic(&self) -> bool {
-        self.tail == 0 && self.running_maximum.is_none()
+        self.tail == [0, 0] && self.running_maximum.is_none()
     }
 
     pub(super) fn exact(&self, law: &Law) -> Result<Option<Q>, Refusal> {
@@ -210,7 +207,7 @@ impl Statistic {
     }
 
     fn terminal(&self, law: &Law) -> Result<Option<Q>, Refusal> {
-        if self.tail == 0 || law.n_observed < law.n_window {
+        if self.tail == [0, 0] || law.n_observed < law.n_window {
             return Ok(law.exact_mean());
         }
         trimmed(&self.known, self.tail).map(Some)
@@ -221,13 +218,14 @@ impl Statistic {
     /// is exactly the number of copies of x that survive trimming.
     pub(super) fn thresholds(&self, law: &Law, c: f64) -> Result<(f64, f64), Refusal> {
         let remaining = law.n_window - law.n_observed;
-        if self.tail == 0 || self.known.is_empty() {
+        if self.tail == [0, 0] || self.known.is_empty() {
             let x = (c * f(law.n_window) - law.observed_sum_f64) / f(remaining);
             return Ok((x, x));
         }
-        let tail = usize::try_from(self.tail).map_err(|_| "trim count overflow")?;
+        let tail = usize::try_from(self.tail[0]).map_err(|_| "lower trim count overflow")?;
+        let upper = usize::try_from(self.tail[1]).map_err(|_| "upper trim count overflow")?;
         let n = usize::try_from(remaining).map_err(|_| "window length overflow")?;
-        let end = self.known.len() + n - tail;
+        let end = self.known.len() + n - upper;
         let target = c * fu(end - tail);
         let mut y = self
             .known
@@ -293,6 +291,11 @@ impl Statistic {
         // Conditional on still being live: a terminal crossing suffices.
         // An excursion of the unfiltered path is necessary. If the current
         // rolling window is already in progress it can carry a prior excursion.
+        if law.n_observed == law.n_window && !self.complete {
+            // An unobserved earlier crossing can decide either way. The
+            // terminal window can still establish a crossing on its own.
+            return Ok(if up { (0.0, hi) } else { (lo, 1.0) });
+        }
         let elapsed = super::fi(law.program.last_second_ms() - law.reference_ms) / 1000.0;
         let hit = if law.exposure_seconds > 0.0 && law.n_observed == 0 {
             model.passage_ceiling(c, up, (elapsed / law.exposure_seconds).max(1.0))

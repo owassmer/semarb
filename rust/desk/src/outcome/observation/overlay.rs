@@ -1,10 +1,7 @@
 //! One consumer of ordered market changes, shared with the decision tally.
 //! Every published value contributes to its own fixing, even if the latest
 //! cell has already advanced by the time this process reads the batch.
-use super::{
-    drivers::{Anchors, Public},
-    Head,
-};
+use super::{drivers::Anchors, Head};
 use exact::{
     instant::{Precision, UtcInstant},
     name::{Clock, Party, Quantity, Scoped},
@@ -76,14 +73,17 @@ impl Head {
                         top,
                         made,
                         ..
-                    } => anchors.book(origin, listing, *top, *made),
+                    } => {
+                        anchors.book(origin, listing, *top, *made);
+                        self.public.index_book(origin, &view::scoped_key(listing.id()));
+                    }
                     Observed::Series(tick) => batch.push(self.consume(tick.clone(), &anchors)),
                     Observed::Discontinuity { .. } => {
                         // An overwrite invalidates the old book basis. The observations
                         // already established on tape are retained. Never fill a missing
                         // second with a neighboring tick.
                         anchors = Anchors::new(None);
-                        self.public = Public::default();
+                        self.public.reset_basis();
                     }
                     Observed::Origin { origin, .. } => {
                         self.public.retire(&mut anchors, origin, None)
@@ -120,7 +120,7 @@ impl Head {
         let (event, cut, stamp) = publication(tick)?;
         self.observe(&event)?;
         self.public
-            .publication(anchors, &event, cut, stamp, &self.paths)?;
+            .publication(anchors, &event, cut, stamp, &self.paths, &self.units)?;
         Ok((event, cut, stamp))
     }
 
@@ -197,6 +197,7 @@ impl Head {
         }
         current.sort_by_key(|tick| tick.made.receipt);
         let anchors = Anchors::new(Some(market));
+        anchors.index(&mut self.public);
         for tick in current {
             Self::apply(market, self.consume(tick, &anchors)?)?
         }

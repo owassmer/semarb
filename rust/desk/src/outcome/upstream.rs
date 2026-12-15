@@ -1,17 +1,19 @@
 //! Push forward ONE distribution on a published fixing through every claim reading it.
 //! The joint atoms are the refinement of their payout partitions, never the Cartesian
 //! product of independently priced claims. All statements here belong to K, not Γ.
+mod conditional;
 pub(super) mod cross;
 mod lognormal;
 pub use lognormal::Lognormal;
 
 use super::{
     credal::{At, Law},
-    observation::{up, Calibrated, ClaimRegions, Program, Refusal, Series, StatisticKey},
+    observation::{up, Calibrated, ClaimRegions, Program, Refusal, Series},
     Resolution,
 };
 use exact::num::{Cmp, Q};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use view::{encoding::Encoded, Key};
 
 /// One boundary of a CDF box. Entry i is the CDF immediately before elementary cell i.
@@ -101,10 +103,7 @@ pub(super) fn marginal(
     }
     // On measurement failure the entire fixing can move. Its probability bounds
     // lost mass once for any event, including both tails of a range.
-    let mut error = up(error).add(&up(calibrated.measurement()));
-    if let Some((_,risk))=calibrated.schedule_risk(){
-        error=error.add(&risk);
-    }
+    let error = up(error).add(&up(calibrated.measurement()));
     Ok(distinct
         .into_iter()
         .map(|outcome| {
@@ -128,20 +127,38 @@ pub(super) fn marginal(
         .collect())
 }
 
+#[derive(Clone, PartialEq)]
 struct Reading {
     claims: Vec<(String, Key)>,
     regions: ClaimRegions,
-    error: Q,
+    error: f64,
 }
 
 /// Claims on a common declared publisher, series, sampling window and rounding law.
 struct Group {
     calibrated: Calibrated,
     readings: Vec<Reading>,
-    schedules:BTreeMap<(String,Vec<u8>),Q>,
+    partition: OnceLock<Arc<Partition>>,
 }
 
-type GroupKey = (Series, Program, StatisticKey);
+type GroupKey = (Series, Program);
+
+/// A branch's payout geometry is independent of prices, clock, guards
+/// and calibration. Exact structural equality authorizes reuse across cuts.
+#[derive(Clone, Default)]
+pub(super) struct Partitions(Arc<Mutex<BTreeMap<GroupKey, Arc<Partition>>>>);
+
+struct Partition {
+    readings: Vec<Reading>,
+    knots: Vec<Q>,
+    atoms: Vec<Atom>,
+}
+
+#[derive(Default)]
+struct Atom {
+    at: Vec<At>,
+    intervals: Vec<(usize, usize)>,
+}
 
 #[derive(Default)]
 pub(super) struct Joint(BTreeMap<GroupKey, Group>);
@@ -156,30 +173,62 @@ impl Joint {
         regions: ClaimRegions,
         error: f64,
     ) {
-        let schedule=calibrated.schedule_risk().map(|(k,p)|(k.clone(),p));
         let group = self
             .0
-            .entry((series, calibrated.law.program.clone(),calibrated.statistic_key()))
+            .entry((series, calibrated.law.program.clone()))
             .and_modify(|group| group.calibrated.market.extend(&calibrated.market))
             .or_insert_with(|| Group {
                 calibrated,
                 readings: Vec::new(),
-                schedules:BTreeMap::new(),
+                partition: OnceLock::new(),
             });
-        if let Some((key,risk))=schedule {
-            group.schedules.insert(key,risk);
-        }
         group.readings.push(Reading {
             claims: origins.iter().map(|o| (o.clone(), key.clone())).collect(),
             regions,
-            error: up(error),
+            error,
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_partition(&self, other: &Self) -> bool {
+        self.0.iter().any(|(key, group)| {
+            group
+                .partition
+                .get()
+                .zip(other.0.get(key).and_then(|g| g.partition.get()))
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        })
+    }
+
+    pub(super) fn prepare(&self, retained: &Partitions) -> Result<(), Refusal> {
+        let mut next = BTreeMap::new();
+        for (key, group) in &self.0 {
+            if group.readings.len() < 2 {
+                continue;
+            }
+            let existing = retained
+                .0
+                .lock()
+                .map_err(|_| "joint partition interrupted")?
+                .get(key)
+                .filter(|p| p.readings == group.readings)
+                .cloned();
+            let partition = group
+                .partition
+                .get_or_init(|| existing.unwrap_or_else(|| group.compile()));
+            next.insert(key.clone(), partition.clone());
+        }
+        *retained
+            .0
+            .lock()
+            .map_err(|_| "joint partition interrupted")? = next;
+        Ok(())
     }
 
     pub(super) fn extend(self, laws: &mut Vec<Law>, mut refuse: impl FnMut(&str)) {
         for group in self.0.into_values() {
             if group.readings.len() > 1 {
-                if let Err(why) = group.push_forward(laws) {
+                if let Err(why) = group.push_forward(&group.calibrated, laws) {
                     refuse(why);
                 }
             }
@@ -196,12 +245,46 @@ fn order(a: &Q, b: &Q) -> std::cmp::Ordering {
 }
 
 impl Group {
-    fn push_forward(self, laws: &mut Vec<Law>) -> Result<(), Refusal> {
-        let common=self.schedules.values().fold(up(self.calibrated.measurement()), |e,risk|e.add(risk));
-        let error = self.readings.iter().fold(common, |e, r| e.add(&r.error));
+    fn push_forward(&self, calibrated: &Calibrated, laws: &mut Vec<Law>) -> Result<(), Refusal> {
+        let common = up(calibrated.measurement());
+        let error = self
+            .readings
+            .iter()
+            .fold(common, |e, r| e.add(&up(r.error)));
         if error.compare(&Q::one()) != Cmp::Less {
             return Err("joint fixing measurement and authority errors cover the unit interval");
         }
+        let partition = self.partition.get_or_init(|| self.compile());
+        let distribution = Distribution::of(&partition.knots, calibrated)?;
+        let masses: Vec<_> = partition
+            .atoms
+            .iter()
+            .map(|atom| {
+                atom.intervals.iter().fold(Q::zero(), |sum, &(start, end)| {
+                    sum.add(&distribution.interval(start, end))
+                })
+            })
+            .collect();
+        // Ambiguous cells place no forced mass. The upper bound leaves that mass free.
+        let total = masses.iter().fold(Q::zero(), |s, p| s.add(p));
+        if total.compare(&Q::one()) == Cmp::Greater {
+            return Err("inconsistent joint probability mass");
+        }
+        for (atom, mass) in partition.atoms.iter().zip(masses) {
+            let lower = mass.sub(&error).max(&Q::zero());
+            let upper = Q::one().sub(&total.sub(&mass)).add(&error).min(&Q::one());
+            if lower.is_positive() || upper != Q::one() {
+                laws.push(Law::World {
+                    at: atom.at.clone(),
+                    lower,
+                    upper,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn compile(&self) -> Arc<Partition> {
         let mut knots: Vec<Q> = self
             .readings
             .iter()
@@ -209,46 +292,37 @@ impl Group {
             .collect();
         knots.sort_by(order);
         knots.dedup();
-        let distribution = Distribution::of(&knots, &self.calibrated)?;
-        let mut rows = BTreeMap::<Vec<u8>, (Vec<At>, Q)>::new();
+        let mut atoms = BTreeMap::<Vec<u8>, Atom>::new();
+        // Merge adjacent identical cells before differencing their CDF
+        // bounds. Ambiguous cells break the run and force no mass.
         let mut previous: Option<Vec<u8>> = None;
         let mut start = 0;
-        // Sweep the ordered cells. Coalesce adjacent equal outcomes before differencing;
-        // splitting a run at someone else's strike can otherwise lose its entire lower bound.
-        for boundary in 0..distribution.edges.len() {
-            let row = if boundary + 1 == distribution.edges.len() {
-                None
-            } else {
-                self.row(&knots, boundary)
-            };
-            let key = row.as_ref().map(|(key, _)| key);
-            if previous.as_ref() == key {
+        let cells = 2 * knots.len() + 1;
+        for boundary in 0..=cells {
+            let row = (boundary < cells)
+                .then(|| self.row(&knots, boundary))
+                .flatten();
+            if previous.as_ref() == row.as_ref().map(|(id, _)| id) {
                 continue;
             }
             if let Some(id) = previous.take() {
-                let forced = distribution.interval(start, boundary);
-                let (_, mass) = rows.get_mut(&id).ok_or("unindexed joint atom")?;
-                *mass = mass.add(&forced);
+                atoms
+                    .entry(id)
+                    .or_default()
+                    .intervals
+                    .push((start, boundary));
             }
             start = boundary;
             if let Some((id, at)) = row {
-                previous = Some(id.clone());
-                rows.entry(id).or_insert((at, Q::zero()));
+                atoms.entry(id.clone()).or_default().at = at;
+                previous = Some(id);
             }
         }
-        // Ambiguous cells place no forced mass. The upper bound leaves that mass free.
-        let total = rows.values().fold(Q::zero(), |s, (_, p)| s.add(p));
-        if total.compare(&Q::one()) == Cmp::Greater {
-            return Err("inconsistent joint probability mass");
-        }
-        for (at, mass) in rows.into_values() {
-            let lower = mass.sub(&error).max(&Q::zero());
-            let upper = Q::one().sub(&total.sub(&mass)).add(&error).min(&Q::one());
-            if lower.is_positive() || upper != Q::one() {
-                laws.push(Law::World { at, lower, upper });
-            }
-        }
-        Ok(())
+        Arc::new(Partition {
+            readings: self.readings.clone(),
+            knots,
+            atoms: atoms.into_values().collect(),
+        })
     }
 
     fn row(&self, knots: &[Q], i: usize) -> Option<(Vec<u8>, Vec<At>)> {
