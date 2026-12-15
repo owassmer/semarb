@@ -569,7 +569,7 @@ def nextest_config_args(work_dir: Path, tmp_dir: Path) -> list[str]:
 
 # Every Cargo target the runner's jobs build in. The pre-warm's own (/fast/ci-prewarm) is repaired
 # by the pre-warm, under its lock.
-CI_TARGET_DIRS = ("ci-release", "ci-release-test", "ci-test", "ci-clippy", "ci-formal", "ci-land", "ci-clippy-land")
+CI_TARGET_DIRS = ("ci-artifacts", "ci-clippy-branch", "ci-release", "ci-release-test", "ci-test", "ci-clippy", "ci-formal", "ci-land", "ci-clippy-land")
 # Directories of a Cargo target that hold no unit fingerprints, so the scan never walks them.
 _NOT_UNITS = {"out", "deps", "incremental", "examples", ".fingerprint", "cargo-timings", "doc", "tmp", "lib", "package"}
 
@@ -1143,6 +1143,10 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
     try:
         if mode in GATE_TARGETS:
             target_name, clippy_name = GATE_TARGETS[mode]
+            # A historical build of a crate has the same Cargo output path
+            # as its current revision. Never let one overwrite the other.
+            if mode == "release-gate" and not job.get("merge") and not job.get("land_candidate"):
+                target_name, clippy_name = "ci-artifacts", "ci-clippy-branch"
             if mode == "release-gate" and job.get("force"):
                 cold = tempfile.TemporaryDirectory(dir=FAST_ROOT, prefix="cold-gate-")
                 rel_target = Path(cold.name) / "release"
@@ -1282,7 +1286,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             target_kind = str(job.get("bin_kind", "bin"))
             pkg = str(job.get("package", ""))
             features = str(job.get("features", ""))
-            rel_target = FAST_ROOT / "ci-release"
+            rel_target = seeded_target("ci-artifacts", "ci-release")
             env = base_env(
                 WORK_DIR,
                 rel_target,
@@ -1339,7 +1343,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
         nextest_profile_args = ["--cargo-profile", "ci"] if use_ci_profile else ["--cargo-profile", "release"]
         cargo_profile_args = ["--profile", "ci"] if use_ci_profile else ["--release"]
         test_target = FAST_ROOT / ("ci-test" if use_ci_profile else "ci-release-test")
-        clippy_target = FAST_ROOT / "ci-clippy"
+        clippy_target = seeded_target("ci-clippy-branch", "ci-clippy")
         formal_target = FAST_ROOT / "ci-formal"
 
         cpus = os.cpu_count() or 4
@@ -1896,6 +1900,7 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
             finish(job, {"status": "FAIL", "exit_code": 2, "reason": f"the mirror has no {INTEGRATION_REF}"})
         return results
 
+    published: dict[str, int] = {}
     chain: list[tuple[dict[str, Any], str, int]] = []
     cur = tip
     for job in jobs:
@@ -1929,6 +1934,7 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
             chain.append((job, cur, 0))
         else:
             cur = str(replay["candidate"])
+            published.setdefault(cur, time.time_ns())
             chain.append((job, cur, int(replay.get("replayed", 0))))
     if not chain:
         return results
@@ -1945,7 +1951,9 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
         if commit not in gated:
             gated[commit] = run_ci_job({
                 "sha": commit, "mode": "release-gate", "merge": False,
-                "all_lanes": all_lanes, "published_ns": time.time_ns(),
+                "land_candidate": True, "priority": 0, "all_lanes": all_lanes,
+                "force": any(job.get("force") for job, _, _ in chain[:k]),
+                "published_ns": published[commit],
             })
         gates[k] = gated[commit]
         green_here = gates[k].get("exit_code") == 0
