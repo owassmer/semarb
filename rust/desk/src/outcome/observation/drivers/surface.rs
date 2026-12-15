@@ -64,7 +64,79 @@ fn asset(params: &[Param], name: &[u8]) -> Option<String> {
 
 #[derive(Default)]
 pub(super) struct Surfaces {
-    curves: BTreeMap<(String, String), BTreeMap<u64, Vec<Node>>>,
+    curves: BTreeMap<(String, String), BTreeMap<u64, Smile>>,
+}
+
+/// Within each slice the ordering is independent of the fixing's current
+/// reference. Only the two strikes bracketing the requested move and their
+/// tied observations have to be read for each CDF endpoint.
+#[derive(Default)]
+struct Smile {
+    forwards: Vec<Node>,
+    spot: Vec<Node>,
+}
+
+impl Smile {
+    fn insert(&mut self, node: Node) {
+        if node.forward.is_some() {
+            self.forwards.push(node);
+        } else {
+            self.spot.push(node);
+        }
+    }
+
+    fn index(&mut self) {
+        for nodes in [&mut self.forwards, &mut self.spot] {
+            nodes.sort_by(|a, b| a.x(1.0).total_cmp(&b.x(1.0)));
+        }
+    }
+
+    fn at(&self, reference: f64, x: f64, guards: &mut Vec<QuoteGuard>) -> Option<(f64, f64)> {
+        let slices = [self.forwards.as_slice(), self.spot.as_slice()];
+        let mut left = None::<f64>;
+        let mut right = None::<f64>;
+        for nodes in slices {
+            let i = nodes.partition_point(|n| n.x(reference) < x);
+            if let Some(node) = nodes.get(i) {
+                let m = node.x(reference);
+                if m == x {
+                    left = Some(x)
+                }
+                if right.is_none_or(|r| m < r) {
+                    right = Some(m)
+                }
+            }
+            if let Some(node) = nodes[..i].last() {
+                let m = node.x(reference);
+                if left.is_none_or(|l| m > l) {
+                    left = Some(m)
+                }
+            }
+        }
+        let (a, b) = (left.or(right)?, right.or(left)?);
+        let mut at = |point: f64| {
+            let mut v = (f64::INFINITY, 0.0_f64);
+            for nodes in slices {
+                let i = nodes.partition_point(|n| n.x(reference) < point);
+                for n in nodes[i..]
+                    .iter()
+                    .take_while(|node| node.x(reference) == point)
+                {
+                    v.0 = v.0.min(n.range.0.powi(2));
+                    v.1 = v.1.max(n.range.1.powi(2));
+                    guards.extend(n.guards.clone());
+                }
+            }
+            v
+        };
+        let l = at(a);
+        if a == b {
+            return Some(l);
+        }
+        let r = at(b);
+        let w = (x - a) / (b - a);
+        Some((lerp(l.0, r.0, w), lerp(l.1, r.1, w)))
+    }
 }
 
 struct Node {
@@ -117,7 +189,7 @@ impl Node {
             Some(r) => r.number,
             None => reference,
         };
-        (self.strike / forward).ln()
+        self.strike.ln() - forward.ln()
     }
 }
 
@@ -213,12 +285,25 @@ impl Surfaces {
                 .or_default()
                 .entry(expiry)
                 .or_default()
-                .push(node);
+                .insert(node);
+        }
+        for smile in result
+            .curves
+            .values_mut()
+            .flat_map(|curve| curve.values_mut())
+        {
+            smile.index();
         }
         result
     }
 
-    pub fn at(&self, exposure: &Exposure, law: &Law) -> Option<Implied> {
+    pub fn at(&self, exposure: &Exposure, law: &Law, level: f64) -> Option<Implied> {
+        // Match the required move in the fixing to the same relative move
+        // from each option's own forward, then interpolate variance in time.
+        let x = level.ln() - law.reference.ln();
+        if !x.is_finite() {
+            return None;
+        }
         let curve = self
             .curves
             .get(&(exposure.base.clone(), exposure.counter.clone()))?;
@@ -239,11 +324,11 @@ impl Surfaces {
         let (t0, nodes0) = near.or(far)?;
         let (t1, nodes1) = far.or(near)?;
         let y = |t: u64| super::f(t - now) / 1e9 / YEAR;
-        let v0 = smile(nodes0, law.reference, 0.0, &mut guards)?;
+        let v0 = nodes0.at(law.reference, x, &mut guards)?;
         let annual = if t0 == t1 {
             v0
         } else {
-            let v1 = smile(nodes1, law.reference, 0.0, &mut guards)?;
+            let v1 = nodes1.at(law.reference, x, &mut guards)?;
             let (t0, t1, t) = (y(*t0), y(*t1), y(end));
             // A decreasing total variance cannot define a calendar-consistent
             // curve. Retain the hull as model uncertainty in that case.
@@ -266,37 +351,4 @@ impl Surfaces {
         );
         Some(Implied { variance, guards })
     }
-}
-
-fn smile(
-    nodes: &[Node],
-    reference: f64,
-    x: f64,
-    guards: &mut Vec<QuoteGuard>,
-) -> Option<(f64, f64)> {
-    let xs = || {
-        nodes
-            .iter()
-            .map(|n| n.x(reference))
-            .filter(|m| m.is_finite())
-    };
-    let left = xs().filter(|v| *v <= x).max_by(f64::total_cmp);
-    let right = xs().filter(|v| *v >= x).min_by(f64::total_cmp);
-    let (a, b) = (left.or(right)?, right.or(left)?);
-    let mut at = |point: f64| {
-        let mut v = (f64::INFINITY, 0.0_f64);
-        for n in nodes.iter().filter(|node| node.x(reference) == point) {
-            v.0 = v.0.min(n.range.0.powi(2));
-            v.1 = v.1.max(n.range.1.powi(2));
-            guards.extend(n.guards.clone());
-        }
-        v
-    };
-    let l = at(a);
-    if a == b {
-        return Some(l);
-    }
-    let r = at(b);
-    let w = (x - a) / (b - a);
-    Some((lerp(l.0, r.0, w), lerp(l.1, r.1, w)))
 }

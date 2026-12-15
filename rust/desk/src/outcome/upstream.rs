@@ -139,6 +139,7 @@ impl Joint {
         let group = self
             .0
             .entry((series, calibrated.law.program.clone(),calibrated.statistic_key()))
+            .and_modify(|group| group.calibrated.market.extend(&calibrated.market))
             .or_insert_with(|| Group {
                 calibrated,
                 readings: Vec::new(),

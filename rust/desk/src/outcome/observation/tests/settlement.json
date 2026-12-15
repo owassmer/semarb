@@ -1,0 +1,312 @@
+[
+  {
+    "active": true,
+    "archived": false,
+    "assetPriceTerms": {
+      "asset": {
+        "assetClass": "ASSET_CLASS_CRYPTO",
+        "symbol": "btc"
+      },
+      "assetName": "",
+      "chart": {
+        "axis": {
+          "contractRate": 0.03,
+          "expandRate": 0.22,
+          "headroom": 0.15,
+          "minSpan": null,
+          "snap": 0.001,
+          "tickCount": 5
+        },
+        "color": {
+          "dark": "#F7931A",
+          "light": "#F7931A"
+        },
+        "ranges": [
+          {
+            "bucket": "ASSET_PRICE_BUCKET_1M",
+            "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+            "span": "86400s"
+          },
+          {
+            "bucket": "ASSET_PRICE_BUCKET_15M",
+            "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+            "span": "604800s"
+          },
+          {
+            "bucket": "ASSET_PRICE_BUCKET_1H",
+            "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+            "span": "2592000s"
+          }
+        ],
+        "resolved": {
+          "bucket": "ASSET_PRICE_BUCKET_15M",
+          "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+          "span": "604800s"
+        }
+      },
+      "contractMonth": "",
+      "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+      "horizon": "weekly",
+      "indexSymbol": "BRTI",
+      "marketType": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW",
+      "nextWindowStart": null,
+      "pendingPriceToBeat": null,
+      "priceDecimals": 2,
+      "priceToBeat": null,
+      "priceUnit": "",
+      "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+      "rangeLower": null,
+      "rangeUpper": null,
+      "settlementPrice": null,
+      "strike": {
+        "currency": "USD",
+        "value": "36000"
+      },
+      "windowEnd": "2026-12-18T22:00:00Z",
+      "windowStart": null
+    },
+    "bestAskQuote": {
+      "currency": "USD",
+      "value": "0.9900"
+    },
+    "bestBidQuote": {
+      "currency": "USD",
+      "value": "0.9500"
+    },
+    "category": "crypto",
+    "closed": false,
+    "comboEnabled": false,
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPC.pdf",
+    "createdAt": "2026-12-11T23:03:43Z",
+    "description": "This market will settle to Yes if the price of Bitcoin is at or above $36,000 at 5:00PM ET on Dec 18, 2026. Otherwise, this market will settle to No. Outcome sourced from CF Benchmarks' Bitcoin Real-Time Index (BRTI), available at https://www.cfbenchmarks.com/data/indices/BRTI. The settlement value is determined as follows: in the last minute before 5:00PM ET on Dec 18, 2026, 60 BRTI prices are collected. The official and final value is the simple average of these prices, rounded to the nearest 2 decimal places. The market settles to Yes if the settlement value is greater than or equal to $36,000. A settlement value exactly equal to $36,000 settles to Yes. Please note that this market is about the price according to CF Benchmarks' BRTI, not according to other sources or spot markets.",
+    "endDate": "2026-12-18T22:30:00Z",
+    "ep3Status": "OPEN",
+    "ep3SyncedAt": "2026-12-11T23:03:43Z",
+    "eventSubcategory": "BTC",
+    "feeCoefficient": 0.11,
+    "gameStartTime": "2026-12-11T23:00:08Z",
+    "hidden": false,
+    "id": "3434454",
+    "manualActivation": false,
+    "marketSides": [
+      {
+        "createdAt": "2026-12-11T23:03:43Z",
+        "description": "Yes",
+        "id": "6868174",
+        "identifier": "cpc-btc-above-wk-2026-12-18-36000",
+        "long": true,
+        "marketId": 3434454,
+        "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+        "price": "0.9500",
+        "quote": {
+          "currency": "USD",
+          "value": "0.9900"
+        },
+        "tradable": true,
+        "updatedAt": "2026-12-11T23:03:43Z"
+      },
+      {
+        "createdAt": "2026-12-11T23:03:43Z",
+        "description": "No",
+        "id": "6868175",
+        "identifier": "cpc-btc-above-wk-2026-12-18-36000",
+        "long": false,
+        "marketId": 3434454,
+        "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+        "price": "0.9900",
+        "quote": {
+          "currency": "USD",
+          "value": "0.05"
+        },
+        "tradable": true,
+        "updatedAt": "2026-12-11T23:03:43Z"
+      }
+    ],
+    "marketType": "",
+    "minimumTradeQty": 0.01,
+    "orderPriceMinTickSize": 0.01,
+    "outcomePrices": "[\"0.9500\",\"0.9900\"]",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "politics": null,
+    "protectedMarketAvailable": false,
+    "question": "BTC Price at 5:00PM ET on Fri, Dec 18",
+    "singlesRfqConfig": {
+      "enabled": true,
+      "maxQuoteAgeSeconds": 30,
+      "midpointDeviation": 0.2,
+      "minOrderValueUsd": 500,
+      "quoteWindows": [
+        {
+          "windowMs": "400"
+        }
+      ],
+      "ruleName": "singles-rfq-half-markets",
+      "version": "singles-half-markets-v3"
+    },
+    "slug": "cpc-btc-above-wk-2026-12-18-36000",
+    "sortOrder": 23,
+    "sportsMarketType": "",
+    "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+    "startDate": "2026-12-11T23:03:43Z",
+    "status": "MARKET_STATUS_OPEN",
+    "tags": [],
+    "title": "$36,000 or above",
+    "titleShort": "$36,000 or above",
+    "updatedAt": "2026-12-14T22:11:35Z"
+  },
+  {
+    "active": true,
+    "archived": false,
+    "assetPriceTerms": {
+      "asset": {
+        "assetClass": "ASSET_CLASS_CRYPTO",
+        "symbol": "btc"
+      },
+      "assetName": "",
+      "chart": {
+        "axis": {
+          "contractRate": 0.03,
+          "expandRate": 0.22,
+          "headroom": 0.15,
+          "minSpan": null,
+          "snap": 0.001,
+          "tickCount": 5
+        },
+        "color": {
+          "dark": "#F7931A",
+          "light": "#F7931A"
+        },
+        "ranges": [
+          {
+            "bucket": "ASSET_PRICE_BUCKET_1S",
+            "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+            "span": "60s"
+          },
+          {
+            "bucket": "ASSET_PRICE_BUCKET_1M",
+            "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+            "span": "86400s"
+          },
+          {
+            "bucket": "ASSET_PRICE_BUCKET_15M",
+            "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+            "span": "604800s"
+          }
+        ],
+        "resolved": {
+          "bucket": "ASSET_PRICE_BUCKET_1M",
+          "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+          "span": "86400s"
+        }
+      },
+      "contractMonth": "",
+      "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+      "horizon": "1d",
+      "indexSymbol": "BRTI",
+      "marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+      "nextWindowStart": "2026-12-15T22:00:00Z",
+      "pendingPriceToBeat": null,
+      "priceDecimals": 2,
+      "priceToBeat": {
+        "currency": "USD",
+        "value": "46331.30"
+      },
+      "priceUnit": "",
+      "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+      "rangeLower": null,
+      "rangeUpper": null,
+      "settlementPrice": null,
+      "strike": null,
+      "windowEnd": "2026-12-15T22:00:00Z",
+      "windowStart": "2026-12-14T22:00:00Z"
+    },
+    "bestAskQuote": {
+      "currency": "USD",
+      "value": "0.3600"
+    },
+    "bestBidQuote": {
+      "currency": "USD",
+      "value": "0.3500"
+    },
+    "category": "crypto",
+    "closed": false,
+    "comboEnabled": true,
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPC.pdf",
+    "createdAt": "2026-12-13T21:34:05Z",
+    "description": "This market will settle to Up if the Bitcoin price at 5:00PM ET on Dec 15, 2026 is greater than or equal to the price at 5:00PM ET on Dec 14, 2026. Otherwise, this market will settle to Down. Outcome sourced from CF Benchmarks' Bitcoin Real-Time Index (BRTI), available at https://www.cfbenchmarks.com/data/indices/BRTI. The price at the beginning and at the end of the time range is determined the same way: in the last minute before each of those two times, 60 BRTI prices are collected. The official value for that time is the simple average of these prices, rounded to the nearest 2 decimal places. Please note that this market is about the price according to CF Benchmarks' BRTI, not according to other sources or spot markets.",
+    "endDate": "2026-12-15T22:30:00Z",
+    "ep3Status": "OPEN",
+    "ep3SyncedAt": "2026-12-14T22:00:00Z",
+    "eventSubcategory": "BTC",
+    "feeCoefficient": 0.11,
+    "gameStartTime": "2026-12-14T22:00:00Z",
+    "hidden": false,
+    "id": "3494403",
+    "manualActivation": false,
+    "marketSides": [
+      {
+        "createdAt": "2026-12-13T21:34:05Z",
+        "description": "Yes",
+        "id": "6988040",
+        "identifier": "cpc-btc-updown-1d-2026-12-14-2200z",
+        "long": true,
+        "marketId": 3494403,
+        "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+        "price": "0.3500",
+        "quote": {
+          "currency": "USD",
+          "value": "0.3600"
+        },
+        "tradable": true,
+        "updatedAt": "2026-12-13T21:34:05Z"
+      },
+      {
+        "createdAt": "2026-12-13T21:34:05Z",
+        "description": "No",
+        "id": "6988041",
+        "identifier": "cpc-btc-updown-1d-2026-12-14-2200z",
+        "long": false,
+        "marketId": 3494403,
+        "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+        "price": "0.3600",
+        "quote": {
+          "currency": "USD",
+          "value": "0.65"
+        },
+        "tradable": true,
+        "updatedAt": "2026-12-13T21:34:05Z"
+      }
+    ],
+    "marketType": "",
+    "minimumTradeQty": 0.01,
+    "orderPriceMinTickSize": 0.01,
+    "outcomePrices": "[\"0.3500\",\"0.3600\"]",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "politics": null,
+    "protectedMarketAvailable": false,
+    "question": "BTC Up or Down Daily",
+    "singlesRfqConfig": {
+      "enabled": true,
+      "maxQuoteAgeSeconds": 30,
+      "midpointDeviation": 0.2,
+      "minOrderValueUsd": 500,
+      "quoteWindows": [
+        {
+          "windowMs": "400"
+        }
+      ],
+      "ruleName": "singles-rfq-half-markets",
+      "version": "singles-half-markets-v3"
+    },
+    "slug": "cpc-btc-updown-1d-2026-12-14-2200z",
+    "sportsMarketType": "",
+    "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+    "startDate": "2026-12-13T21:00:18Z",
+    "status": "MARKET_STATUS_OPEN",
+    "subtitle": "Dec 14, 5:00PM - Dec 15, 5:00PM",
+    "tags": [],
+    "title": "BTC Up or Down Daily",
+    "titleShort": "BTC Up or Down Daily",
+    "updatedAt": "2026-12-15T00:40:57Z"
+  }
+]

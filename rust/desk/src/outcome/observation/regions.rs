@@ -45,6 +45,46 @@ impl FixingRegion {
 // classified(wire_fact): Decimal64's finest supported grid is 10^-18.
 pub const CELL_PLACES: u8 = 18;
 
+/// When an arithmetic payoff partition cannot describe the path, bind
+/// valuation to the exact publication in the guard reader's native unit.
+pub(super) fn publication(
+    market: &view::Market,
+    series: &Series,
+    path: &Path,
+    law: &Law,
+) -> Result<QuoteGuard, Refusal> {
+    let q = (series.publisher.1.clone(), series.id.clone());
+    let reference = path
+        .value(law.reference_ms)
+        .or_else(|| path.intermediate.get(&law.reference_ms))
+        .ok_or("fixing reference missing")?;
+    let start = (series.publisher.clone(), q.clone(), String::new());
+    let mut matched = market
+        .stream_ticks()
+        .range(start..)
+        .take_while(|((p, quantity, _), _)| *p == series.publisher && *quantity == q)
+        .map(|(_, tick)| tick)
+        .filter(|tick| {
+            tick.valid_at.as_ref().is_some_and(|t| {
+                super::instant_ns(t) == Ok(i128::from(law.reference_ms) * 1_000_000)
+            }) && tick.unit.quantity(&tick.value) == *reference
+        });
+    let tick = matched
+        .next()
+        .ok_or("observation: absent or superseded guard publication")?;
+    if matched.any(|other| other.value != tick.value || other.unit != tick.unit) {
+        return Err("observation: conflicting native units for guard publication");
+    }
+    Ok(QuoteGuard {
+        source: GuardSource::Stream {
+            party: tick.party.clone(),
+            quantity: tick.quantity.clone(),
+        },
+        low: Some(tick.value.clone()),
+        high: Some(tick.value.clone()),
+    })
+}
+
 struct Remaining<'a> {
     law: &'a Law,
     sum: Q,

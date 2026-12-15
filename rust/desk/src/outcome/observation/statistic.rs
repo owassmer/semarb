@@ -219,7 +219,7 @@ impl Statistic {
     /// With an unknown common level x the trimmed sum is a continuous
     /// piecewise-affine function. Between adjacent known values its slope
     /// is exactly the number of copies of x that survive trimming.
-    fn thresholds(&self, law: &Law, c: f64) -> Result<(f64, f64), Refusal> {
+    pub(super) fn thresholds(&self, law: &Law, c: f64) -> Result<(f64, f64), Refusal> {
         let remaining = law.n_window - law.n_observed;
         if self.tail == 0 || self.known.is_empty() {
             let x = (c * f(law.n_window) - law.observed_sum_f64) / f(remaining);

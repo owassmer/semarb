@@ -266,7 +266,48 @@ pub(super) struct Price {
 }
 
 impl Market<'_> {
-    pub(super) fn price(&self, series: &Series, law: &Law) -> Price {
+    pub(super) fn condition(
+        &self,
+        series: &Series,
+        calibrated: &mut super::Calibrated,
+        knots: &[exact::num::Q],
+    ) -> Result<(BTreeSet<String>, Vec<QuoteGuard>), super::Refusal> {
+        let mut engines = BTreeSet::new();
+        let mut guards = Vec::new();
+        let law = &calibrated.law;
+        if law.n_observed == law.n_window {
+            return Ok((engines, guards));
+        }
+        for k in knots {
+            for strict in [true, false] {
+                let cut = law.boundary(k, strict)?;
+                let tie = law.program.places.is_none().then_some(strict);
+                if calibrated.statistic.crossed(&cut, tie).is_some() {
+                    continue;
+                }
+                let c = q_f64(&cut);
+                if calibrated.market.contains_key(&c.to_bits()) {
+                    continue;
+                }
+                // The remaining samples can have a very different break-even
+                // level from the final strike, especially in the last seconds.
+                let levels = calibrated.statistic.thresholds(law, c)?;
+                let price = self.price(series, law, levels);
+                if let Some(model) = price.model {
+                    calibrated.market.insert(c.to_bits(), model);
+                    engines.extend(price.engines);
+                    for guard in price.guards {
+                        if !guards.contains(&guard) {
+                            guards.push(guard)
+                        }
+                    }
+                }
+            }
+        }
+        Ok((engines, guards))
+    }
+
+    pub(super) fn price(&self, series: &Series, law: &Law, levels: (f64, f64)) -> Price {
         let mut out = Price::default();
         if law.n_window == law.n_observed {
             return out;
@@ -275,11 +316,21 @@ impl Market<'_> {
             return out;
         };
         let mut variance = (law.s2_lo, law.s2_hi);
-        if let Some(iv) = self.surfaces.at(exposure, law) {
-            // An IV is a proposal for dispersion. Enclose both the historical
-            // estimate and option-implied variance after a premium stress.
-            variance.0 = variance.0.min(iv.variance.0);
-            variance.1 = variance.1.max(iv.variance.1);
+        for (i, level) in [levels.0, levels.1].into_iter().enumerate() {
+            if i > 0 && level == levels.0 {
+                continue;
+            }
+            let Some(iv) = self.surfaces.at(exposure, law, level) else {
+                continue;
+            };
+            // A real smile supersedes the initial volatility prior. Retain
+            // disagreement with observed variance and both ends of a flat rank.
+            if !law.realized_variance && out.engines.is_empty() {
+                variance = iv.variance;
+            } else {
+                variance.0 = variance.0.min(iv.variance.0);
+                variance.1 = variance.1.max(iv.variance.1);
+            }
             out.guards.extend(iv.guards);
             out.engines.insert("options surface".into());
         }

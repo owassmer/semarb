@@ -615,6 +615,8 @@ pub struct Law {
     /// The band of the log-variance of the mean of the unpublished values.
     pub s2_lo: f64,
     pub s2_hi: f64,
+    /// True when the band above comes from actual consecutive returns.
+    realized_variance: bool,
     /// Sum of common exposure times divided by the square of the remaining sample count.
     exposure_seconds: f64,
 }
@@ -691,6 +693,7 @@ impl Law {
                 reference,
                 s2_lo: 0.0,
                 s2_hi: 0.0,
+                realized_variance: false,
                 exposure_seconds: 0.0,
             });
         }
@@ -736,7 +739,8 @@ impl Law {
             }
             (f_sum, shared_sum(&mut ahead) + shared_sum(&mut behind))
         };
-        let (v_lo, v_hi) = match path.variance_band(at_ms, program.seconds * sec_ms) {
+        let realized = path.variance_band(at_ms, program.seconds * sec_ms);
+        let (v_lo, v_hi) = match realized {
             Some(variance) => variance,
             None => drivers::INITIAL_VARIANCE,
         };
@@ -752,6 +756,7 @@ impl Law {
             reference,
             s2_lo,
             s2_hi,
+            realized_variance: realized.is_some(),
             exposure_seconds: shared / (n * n),
         })
     }
@@ -1346,7 +1351,7 @@ impl Head {
             law,
             stratum,
             agreement,
-            market: None,
+            market: BTreeMap::new(),
             statistic: statistic::Statistic::default(),
             inferred_schedule:None,
             risk: self.risk,
@@ -1506,8 +1511,7 @@ impl Head {
                 calibrated.statistic=statistic::Statistic::at(path,&calibrated.law,at_ms,p.tail,p.running_maximum)?;
                 calibrated.inferred_schedule=Some((claim.origin.clone(),listing_key.0.clone()));
             }
-            let price = drivers.price(&series, &calibrated.law);
-            calibrated.market = price.model;
+            let (engines,mut guards) = drivers.condition(&series,&mut calibrated,&regions.knots)?;
             let bounds = match region_resolution_bounds(&regions, &calibrated, auth_err) {
                 Ok(b) => b,
                 Err(why) => {
@@ -1516,22 +1520,38 @@ impl Head {
                 }
             };
             if bounds.iter().any(|(_, (lo,hi))| lo.is_positive() || *hi != Q::one()) {
+                if calibrated.law.n_observed < calibrated.law.n_window {
+                    let branches = if calibrated.statistic.arithmetic() {
+                        match regions::compile(path, &series, &calibrated.law, &regions, at_ms) {
+                            Ok(branches) => branches,
+                            Err(why) => {
+                                refuse(why);
+                                Vec::new()
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    if branches.is_empty() {
+                        match regions::publication(&view.market,&series,path,&calibrated.law) {
+                            Ok(guard) => guards.push(guard),
+                            Err(why) => {
+                                refuse(why);
+                                continue;
+                            }
+                        }
+                    } else {
+                        fixings.insert((claim.origin.clone(),listing_key.clone()), branches);
+                    }
+                }
                 let name = String::from_utf8_lossy(&series.publisher.1).into_owned();
                 *by_engine.entry(name).or_default() += 1;
-                for engine in price.engines {
+                for engine in engines {
                     *by_engine.entry(engine).or_default() += 1;
                 }
-                if !price.guards.is_empty() {
-                    dependencies.insert((claim.origin.clone(),listing_key.clone()),price.guards);
+                if !guards.is_empty() {
+                    dependencies.insert((claim.origin.clone(),listing_key.clone()),guards);
                 }
-            }
-            if calibrated.statistic.arithmetic() {
-              match regions::compile(path, &series, &calibrated.law, &regions, at_ms) {
-                Ok(branches) => {
-                    fixings.insert((claim.origin.clone(), listing_key.clone()), branches);
-                }
-                Err(why) => refuse(why),
-              }
             }
             joint.add(
                 series, calibrated, std::slice::from_ref(&claim.origin),
@@ -1757,7 +1777,9 @@ fn agrees(mean: &Q, stated: &Q, places: u32) -> bool {
 /// A law with its calibration and measurement, ready to state bounds.
 #[derive(Clone)]
 pub struct Calibrated {
-    market: Option<super::upstream::Lognormal>,
+    /// Keyed by the raw model boundary after contractual rounding. Joint
+    /// projection uses each knot's smile even when a different claim added it.
+    pub(super) market: BTreeMap<u64,super::upstream::Lognormal>,
     statistic: statistic::Statistic,
     // All strikes determined by one publisher, sample program and collection
     // procedure at this issuer share a single possible misreading of that rule.
@@ -1819,7 +1841,9 @@ impl Calibrated {
                 exact::num::Cmp::Equal => (0.0, 1.0),
             }
         } else {
-            let model = self.statistic.forecast(&self.law,self.market,q_f64(&c))?;
+            let boundary = q_f64(&c);
+            let market = self.market.get(&boundary.to_bits()).copied();
+            let model = self.statistic.forecast(&self.law,market,boundary)?;
             self.stratum.calibrated(model.0, model.1, self.log_inv(self.stratum.first))
         };
         Ok((down(lo), up(hi)))

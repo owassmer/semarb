@@ -123,7 +123,7 @@ pub(in crate::outcome::observation) fn read(
     paths: &BTreeMap<Series, Path>,
     full: Option<&Q>,
 ) -> Option<Prediction> {
-    let mut words = Vec::new();
+    let mut texts = Vec::new();
     let mut until = None;
     let mut precision = BTreeSet::new();
     let mut index = None;
@@ -136,11 +136,7 @@ pub(in crate::outcome::observation) fn read(
                 let Ok(body) = std::str::from_utf8(text.bytes()) else {
                     return None;
                 };
-                words.extend(
-                    body.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '%')
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_ascii_lowercase),
-                );
+                texts.push(body.to_ascii_lowercase());
             }
             (b"window_end", ParamValue::Instant { value }) => {
                 if until.is_some_and(|prior| prior != value) {
@@ -172,16 +168,30 @@ pub(in crate::outcome::observation) fn read(
         };
         Some(value)
     })?;
-    let has = |word: &str| words.iter().any(|w| w == word);
+    // Issuer-native predictions below require the explicitly typed price
+    // predicate. Generic measured claims instead supply their own regions.
+    if full.is_some() && field(listing, b"asset_price_market_type").is_none() {
+        return None;
+    }
+    let words: Vec<_> = texts
+        .iter()
+        .flat_map(|body| {
+            body.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '%')
+                .filter(|word| !word.is_empty())
+        })
+        .collect();
+    let has = |word: &str| words.contains(&word);
+    // classified(wire_fact): rest/events_open 104833 and 118231 express the publisher and comparator as sequences of whole words (tests/settlement.json).
+    let phrase = |parts: &[&str]| words.windows(parts.len()).any(|s| s == parts);
     let trimmed = has("trimmed") && has("mean");
     let mut spans = BTreeSet::new();
     for pair in words.windows(2) {
-        let scale = match pair[1].as_str() {
+        let scale = match pair[1] {
             "seconds" | "second" => 1,
             "minute" | "minutes" => 60,
             _ => continue,
         };
-        if let Some(n) = number(&pair[0]) {
+        if let Some(n) = number(pair[0]) {
             spans.insert(n.checked_mul(scale)?);
         }
         if pair[0] == "last" && pair[1] == "minute" {
@@ -191,10 +201,10 @@ pub(in crate::outcome::observation) fn read(
     let mut counts = BTreeSet::new();
     for group in words.windows(3) {
         if group[1] == "decimal" && group[2] == "places" {
-            precision.insert(number(&group[0])?);
+            precision.insert(number(group[0])?);
         }
         if group[2] == "prices" {
-            if let Some(n) = number(&group[0]) {
+            if let Some(n) = number(group[0]) {
                 counts.insert(n);
             }
         }
@@ -217,10 +227,7 @@ pub(in crate::outcome::observation) fn read(
         let mut percentages = BTreeMap::new();
         for pair in words.windows(2) {
             if let Some((percent, "")) = pair[1].split_once('%') {
-                if percentages
-                    .insert(pair[0].as_str(), number(percent)?)
-                    .is_some()
-                {
+                if percentages.insert(pair[0], number(percent)?).is_some() {
                     return None;
                 }
             }
@@ -246,15 +253,10 @@ pub(in crate::outcome::observation) fn read(
         let Ok(publisher) = std::str::from_utf8(&series.publisher.1) else {
             return false;
         };
-        let name: Vec<_> = publisher
-            .split_whitespace()
-            .map(str::to_ascii_lowercase)
-            .collect();
+        let name = publisher.to_ascii_lowercase();
+        let name: Vec<_> = name.split_whitespace().collect();
         !name.is_empty()
-            && words
-                .iter()
-                .enumerate()
-                .any(|(i, _)| words.get(i..i + name.len()) == Some(name.as_slice()))
+            && phrase(&name)
             && (index == Some(series.id.as_slice()) || has(&id.to_ascii_lowercase()))
     });
     let series = sources.next()?;
@@ -300,24 +302,41 @@ pub(in crate::outcome::observation) fn read(
     let mut running_maximum = None;
     let mut inclusive = true;
     let mut regions = None;
+    let beginning = || {
+        let ParamValue::Instant { value } = field(listing, b"window_start")? else {
+            return None;
+        };
+        let (Ok(start), Ok(end)) = (super::instant_ns(value), super::instant_ns(end)) else {
+            return None;
+        };
+        if start >= end || start.rem_euclid(1_000_000) != 0 {
+            return None;
+        }
+        let Ok(ms) = i64::try_from(start.div_euclid(1_000_000)) else {
+            return None;
+        };
+        Some(ms)
+    };
     if let Some(scale) = full {
         let exposure = super::exposures().get(series)?;
+        let kind = named(listing, b"asset_price_market_type")?;
         if named(listing, b"asset_price_currency")? != exposure.counter.as_bytes()
             || !named(listing, b"asset_symbol")?.eq_ignore_ascii_case(exposure.base.as_bytes())
-            || named(listing, b"long_side_description")? != b"Yes"
-            || named(listing, b"short_side_description")? != b"No"
         {
+            return None;
+        }
+        let sides = (
+            named(listing, b"long_side_description")?,
+            named(listing, b"short_side_description")?,
+        );
+        let relative = kind == b"ASSET_PRICE_MARKET_TYPE_UP_DOWN";
+        if !matches!(sides, (b"Yes", b"No")) && !(relative && matches!(sides, (b"Up", b"Down"))) {
             return None;
         }
         let lower = scalar(listing, b"range_lower");
         let upper = scalar(listing, b"range_upper");
         let strike = scalar(listing, b"strike");
-        let (lo, hi) = match (
-            named(listing, b"asset_price_market_type")?,
-            lower,
-            upper,
-            strike,
-        ) {
+        let (lo, hi) = match (kind, lower, upper, strike) {
             (b"ASSET_PRICE_MARKET_TYPE_RANGE", low, high, None) => {
                 let valid = matches!(
                     (
@@ -335,9 +354,26 @@ pub(in crate::outcome::observation) fn read(
                 (low, high)
             }
             (b"ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW", None, None, Some(k))
-                if has("above") && !has("below") =>
+                if phrase(&["at", "or", "above"]) && !has("below") =>
             {
                 (Some(k), None)
+            }
+            (b"ASSET_PRICE_MARKET_TYPE_UP_DOWN", None, None, None)
+                if phrase(&["settle", "to", "up", "if"])
+                    && phrase(&["settle", "to", "down"])
+                    && phrase(&["greater", "than", "or", "equal", "to", "the", "price", "at"])
+                    && phrase(&["beginning", "and", "at", "the", "end"])
+                    && !has("less")
+                    && !trimmed =>
+            {
+                // Use the issuer's stated starting fixing. An exchange spot
+                // observation cannot stand in for the preceding rounded mean.
+                beginning()?;
+                let baseline = scalar(listing, b"price_to_beat")?;
+                if !baseline.is_positive() {
+                    return None;
+                }
+                (Some(baseline), None)
             }
             (b"ASSET_PRICE_MARKET_TYPE_ONE_TOUCH", None, None, Some(k))
                 if (has("crosses") || has("exceeds")) && has("any") && trimmed =>
@@ -347,23 +383,8 @@ pub(in crate::outcome::observation) fn read(
                     b"ASSET_PRICE_DIRECTION_DOWN" if has("below") && !has("above") => false,
                     _ => return None,
                 };
-                let ParamValue::Instant { value } = field(listing, b"window_start")? else {
-                    return None;
-                };
-                let Ok(start) = super::instant_ns(value) else {
-                    return None;
-                };
-                let Ok(end) = super::instant_ns(end) else {
-                    return None;
-                };
-                if start >= end || start.rem_euclid(1_000_000) != 0 {
-                    return None;
-                }
-                let Ok(start_ms) = i64::try_from(start.div_euclid(1_000_000)) else {
-                    return None;
-                };
                 inclusive = includes_strike(listing, upward, &k, places)?;
-                running_maximum = Some((upward, start_ms));
+                running_maximum = Some((upward, beginning()?));
                 if upward {
                     (Some(k), None)
                 } else {
