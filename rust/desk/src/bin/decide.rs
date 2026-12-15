@@ -712,7 +712,7 @@ fn prepare_at(
     // Opportunity costs come from marginal constraints on today's actions.
     let rates = BTreeMap::new();
     let t0 = Instant::now();
-    let anchors = rewards.anchors(view, &now, issued.monotonic_ns);
+    let anchors = rewards.anchors(view, &books, &now, issued.monotonic_ns);
     let mut scoped = Scoped::from_view_cached(view, compiler, lowered, chain, &bankroll, &anchors, issued, &mut state.menus, &books)?;
     let t1 = Instant::now();
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second

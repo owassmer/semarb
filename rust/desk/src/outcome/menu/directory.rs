@@ -36,7 +36,6 @@ pub(super) struct Directory {
     deadlines: BTreeSet<(u64, Clock)>,
     lifecycle: BTreeSet<(u64, usize)>,
     scheduled: BTreeMap<usize, u64>,
-    by_key: BTreeMap<Key, BTreeSet<usize>>,
     pub by_origin: BTreeMap<String, BTreeSet<usize>>,
     pub dirty: BTreeSet<usize>,
     admitted: BTreeMap<Name, Vec<Arc<LiveBook>>>,
@@ -50,12 +49,6 @@ pub(super) struct Directory {
 }
 
 impl Directory {
-    pub fn invalidate(&mut self, key: &Key) {
-        if let Some(slots) = self.by_key.get(key) {
-            self.dirty.extend(slots);
-        }
-    }
-
     pub fn take_changes(&mut self) -> BTreeSet<Name> {
         std::mem::take(&mut self.changed)
     }
@@ -212,15 +205,8 @@ impl Directory {
                         self.by_origin.remove(&key.0);
                     }
                 }
-                if let Some(slots) = self.by_key.get_mut(&key.1) {
-                    slots.remove(&slot);
-                    if slots.is_empty() {
-                        self.by_key.remove(&key.1);
-                    }
-                }
                 continue;
             }
-            self.by_key.entry(key.1.clone()).or_default().insert(slot);
             self.by_origin.entry(key.0.clone()).or_default().insert(slot);
             let clock = match index.clocks.continuity(&key) {
                 Some((stream, epoch)) => Clock::Stream(key.0.clone(), stream, epoch),
