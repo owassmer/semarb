@@ -2,6 +2,7 @@
 # a return in its own units. No cash conversion or identity follows from a row.
 # publisher, index, base, counter, origin, registry, native instrument, quote
 cf benchmarks	BRTI	BTC	USD	coinbase	coinbase product	BTC-USD	USD
+cf benchmarks	BRTI	BTC	USD	coinbase	coinbase product	BTC-USDT	USDT
 cf benchmarks	BRTI	BTC	USD	kraken	kraken	XXBTZUSD	USD
 cf benchmarks	BRTI	BTC	USD	okx	okx	BTC-USD	USD
 cf benchmarks	BRTI	BTC	USD	okx	okx	BTC-USDT	USDT
@@ -18,3 +19,50 @@ cf benchmarks	XRPUSD_RTI	XRP	USD	okx	okx	XRP-USDT	USDT
 cf benchmarks	DOGEUSD_RTI	DOGE	USD	coinbase	coinbase product	DOGE-USD	USD
 cf benchmarks	DOGEUSD_RTI	DOGE	USD	kraken	kraken	XDGUSD	USD
 cf benchmarks	DOGEUSD_RTI	DOGE	USD	okx	okx	DOGE-USDT	USDT
+cf benchmarks	AAVEUSD_RTI	AAVE	USD	coinbase	coinbase product	AAVE-USD	USD
+cf benchmarks	AAVEUSD_RTI	AAVE	USD	okx	okx	AAVE-USDT	USDT
+cf benchmarks	ADAUSD_RTI	ADA	USD	coinbase	coinbase product	ADA-USD	USD
+cf benchmarks	ADAUSD_RTI	ADA	USD	okx	okx	ADA-USDT	USDT
+cf benchmarks	BCHUSD_RTI	BCH	USD	coinbase	coinbase product	BCH-USD	USD
+cf benchmarks	BCHUSD_RTI	BCH	USD	okx	okx	BCH-USDT	USDT
+cf benchmarks	BNBUSD_RTI	BNB	USD	coinbase	coinbase product	BNB-USD	USD
+cf benchmarks	BNBUSD_RTI	BNB	USD	okx	okx	BNB-USDT	USDT
+cf benchmarks	DOTUSD_RTI	DOT	USD	coinbase	coinbase product	DOT-USD	USD
+cf benchmarks	DOTUSD_RTI	DOT	USD	okx	okx	DOT-USDT	USDT
+cf benchmarks	HBARUSD_RTI	HBAR	USD	coinbase	coinbase product	HBAR-USD	USD
+cf benchmarks	HBARUSD_RTI	HBAR	USD	okx	okx	HBAR-USDT	USDT
+cf benchmarks	HYPEUSD_RTI	HYPE	USD	coinbase	coinbase product	HYPE-USD	USD
+cf benchmarks	HYPEUSD_RTI	HYPE	USD	okx	okx	HYPE-USDT	USDT
+cf benchmarks	LINKUSD_RTI	LINK	USD	coinbase	coinbase product	LINK-USD	USD
+cf benchmarks	LINKUSD_RTI	LINK	USD	okx	okx	LINK-USDT	USDT
+cf benchmarks	LTCUSD_RTI	LTC	USD	coinbase	coinbase product	LTC-USD	USD
+cf benchmarks	LTCUSD_RTI	LTC	USD	okx	okx	LTC-USDT	USDT
+cf benchmarks	NEARUSD_RTI	NEAR	USD	coinbase	coinbase product	NEAR-USD	USD
+cf benchmarks	NEARUSD_RTI	NEAR	USD	okx	okx	NEAR-USDT	USDT
+cf benchmarks	PEPEUSD_RTI	PEPE	USD	coinbase	coinbase product	PEPE-USD	USD
+cf benchmarks	PEPEUSD_RTI	PEPE	USD	okx	okx	PEPE-USDT	USDT
+cf benchmarks	SHIBUSD_RTI	SHIB	USD	coinbase	coinbase product	SHIB-USD	USD
+cf benchmarks	SHIBUSD_RTI	SHIB	USD	okx	okx	SHIB-USDT	USDT
+cf benchmarks	SUIUSD_RTI	SUI	USD	coinbase	coinbase product	SUI-USD	USD
+cf benchmarks	SUIUSD_RTI	SUI	USD	okx	okx	SUI-USDT	USDT
+cf benchmarks	UNIUSD_RTI	UNI	USD	coinbase	coinbase product	UNI-USD	USD
+cf benchmarks	UNIUSD_RTI	UNI	USD	okx	okx	UNI-USDT	USDT
+cf benchmarks	VVVUSD_RTI	VVV	USD	coinbase	coinbase product	VVV-USD	USD
+cf benchmarks	VVVUSD_RTI	VVV	USD	okx	okx	VVV-USDT	USDT
+cf benchmarks	WLDUSD_RTI	WLD	USD	coinbase	coinbase product	WLD-USD	USD
+cf benchmarks	WLDUSD_RTI	WLD	USD	okx	okx	WLD-USDT	USDT
+cf benchmarks	XLMUSD_RTI	XLM	USD	coinbase	coinbase product	XLM-USD	USD
+cf benchmarks	XLMUSD_RTI	XLM	USD	okx	okx	XLM-USDT	USDT
+cf benchmarks	ZECUSD_RTI	ZEC	USD	coinbase	coinbase product	ZEC-USD	USD
+cf benchmarks	ZECUSD_RTI	ZEC	USD	okx	okx	ZEC-USDT	USDT
+cf benchmarks	ADAUSD_RTI	ADA	USD	coinbase	coinbase product	ADA-USDT	USDT
+cf benchmarks	DOGEUSD_RTI	DOGE	USD	coinbase	coinbase product	DOGE-USDT	USDT
+cf benchmarks	DOTUSD_RTI	DOT	USD	coinbase	coinbase product	DOT-USDT	USDT
+cf benchmarks	ETHUSD_RTI	ETH	USD	coinbase	coinbase product	ETH-USDT	USDT
+cf benchmarks	HBARUSD_RTI	HBAR	USD	coinbase	coinbase product	HBAR-USDT	USDT
+cf benchmarks	LINKUSD_RTI	LINK	USD	coinbase	coinbase product	LINK-USDT	USDT
+cf benchmarks	NEARUSD_RTI	NEAR	USD	coinbase	coinbase product	NEAR-USDT	USDT
+cf benchmarks	SHIBUSD_RTI	SHIB	USD	coinbase	coinbase product	SHIB-USDT	USDT
+cf benchmarks	SOLUSD_RTI	SOL	USD	coinbase	coinbase product	SOL-USDT	USDT
+cf benchmarks	XLMUSD_RTI	XLM	USD	coinbase	coinbase product	XLM-USDT	USDT
+cf benchmarks	XRPUSD_RTI	XRP	USD	coinbase	coinbase product	XRP-USDT	USDT

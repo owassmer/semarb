@@ -435,6 +435,58 @@ fn first_publication_prices_and_leads_are_conditional_on_the_recorded_book() {
 }
 
 #[test]
+fn aave_lead_uses_its_own_quote_basis_and_publisher() {
+    // 0501Z ledger 0 CF value and segment 0 OKX spot fields, in source units.
+    let codecs = intake::declared_codecs().unwrap();
+    let ms = 1_797_310_898_000_i64;
+    let raw = br#"{"type":"cfbenchmarks_value_5hz","sid":2,"msg":{"data":"{\"type\":\"value\",\"time\":1797310898000,\"id\":\"AAVEUSD_RTI\",\"value\":\"85.3978\"}"}}"#;
+    let events = codecs.decode("kalshi", "ws/v2", "k", 1, raw).unwrap();
+    let mut head = Head::new(&risk());
+    for event in &events {
+        head.observe(event).unwrap();
+    }
+    let mut program = fixing(ms + 61_000);
+    program.series.id = "AAVEUSD_RTI".into();
+    let series = Series::of_fixing(&program);
+    let law = head.law(&program, &instant(ms)).unwrap().law;
+    let mut folded = view::Folded::default();
+    let apply = |state: &mut view::Folded, seq, time: u64, bid: &str, ask: &str| {
+        let frame = serde_json::json!({"code":"0","data":[{
+            "instType":"SPOT","instId":"AAVE-USDT","last":"85.52",
+            "askPx":"85.46","askSz":ask,"bidPx":"85.44","bidSz":bid,"ts":time.to_string()
+        }]});
+        let bytes = serde_json::to_vec(&frame).unwrap();
+        let ticks = codecs.decode("okx", "rest/tickers_spot", "", 1, &bytes).unwrap();
+        for tick in &ticks {
+            state.apply(seq, view::Stamp { wall_ns: time * 1_000_000, monotonic_ns: seq }, tick);
+        }
+    };
+    apply(&mut folded, 1, 1_797_310_897_075, "0.515", "0.643144");
+    let stamp = view::Stamp { wall_ns: 1_797_310_898_000_000_000, monotonic_ns: 2 };
+    head.public.record(&folded, &events, 2, stamp, &head.paths).unwrap();
+    let levels = (law.reference, law.reference);
+    assert!(head.public.at(&folded).price(&series, &law, levels).model.is_none());
+    apply(&mut folded, 3, 1_797_310_902_869, "2.487968", "0.641907");
+    let market = head.public.at(&folded);
+    let price = market.price(&series, &law, levels);
+    assert!(price.engines.contains("okx lead"));
+    // The bid and ask are unchanged. Reusing a USDT level as USD shifts both endpoints.
+    let basis = 85.45 / law.reference;
+    let expected = super::super::upstream::Lognormal::new(
+        (
+            law.reference.midpoint(85.44 / basis * (-0.0003_f64).exp()),
+            law.reference.midpoint(85.46 / basis * 0.0003_f64.exp()),
+        ),
+        (law.s2_lo, law.s2_hi),
+    ).unwrap().cdf(law.reference);
+    let actual = price.model.unwrap().cdf(law.reference);
+    assert!((expected.0 - actual.0).abs() < 1e-10 && (expected.1 - actual.1).abs() < 1e-10);
+    let mut other = series;
+    other.publisher.1 = b"pyth".to_vec();
+    assert!(market.price(&other, &law, levels).model.is_none());
+}
+
+#[test]
 fn each_spot_publication_updates_the_lead_from_the_benchmark_instant() {
     use intake::markets::Markets;
     use tape::shm::{
