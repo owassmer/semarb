@@ -657,6 +657,7 @@ type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 
 #[derive(Default)]
 struct EconomicState {
+    admissions: Arc<conditional::Selections>,
     menus: desk::outcome::menu::MenuState,
     fills: desk::outcome::fills::FillIndex,
 }
@@ -811,6 +812,7 @@ fn prepare_at(
     }).collect();
     active_only = active_only.with(reward_laws);
 
+    let admissions = Arc::clone(&state.admissions);
     let selection_limit = evidence.selection_limit;
     let interrupted_branches = evidence.interrupted_branches;
     let repriced_branches = evidence.repriced_branches;
@@ -880,6 +882,7 @@ fn prepare_at(
                 credal: &laws,
                 contingent: &conditional,
                 listings: &listings,
+                admissions: &admissions,
                 selection_limit,
                 interrupted_branches,
                 repriced_branches,
@@ -4313,6 +4316,7 @@ mod tests {
                      contingent: &[desk::outcome::observation::ConditionalLaw]| conditional::price(conditional::Pricing {
             scoped,
             listings: &listings,
+            admissions: &conditional::Selections::default(),
             bankroll: &bankroll,
             credal: &desk::outcome::joint::LawBook::new(&prior.laws, &[]),
             rates: &rates,
