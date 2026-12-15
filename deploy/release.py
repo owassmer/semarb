@@ -562,12 +562,15 @@ print(json.dumps({'placed': placed}, sort_keys=True))
 # the ring's steps refuses it and exits, and then the link goes back to the decide that was
 # running, which is restarted, and the refusal is the answer.
 DESK = r'''
-import hashlib, json, os, subprocess, sys, time
+import fcntl, hashlib, json, os, runpy, subprocess, sys, time
 from pathlib import Path
 host, sha, digest = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
 desk = host['desk']
 release = Path(desk['releases']) / sha
 link = Path(desk['decide'])
+root = Path(desk['root'])
+lock = (root / 'release.lock').open('a')
+fcntl.flock(lock, fcntl.LOCK_EX)
 def sh(*argv, check=True):
     return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=check).stdout.decode()
 if hashlib.sha256((release / 'binaries.sha256').read_bytes()).hexdigest() != digest:
@@ -576,35 +579,58 @@ if sh('systemctl', 'is-active', 'semarb-capture', check=False).strip() != 'activ
     raise SystemExit('no capture is recording, so there is no ring to follow: start a release instead')
 if not link.is_symlink():
     raise SystemExit(f'{link} is not a link yet: the next start or upgrade places it')
-before = link.resolve()
+before = link.resolve(strict=True)
+for directory in (before, release):
+    subprocess.run(['sha256sum', '--quiet', '-c', 'binaries.sha256'], cwd=directory, check=True)
+if before == release:
+    raise SystemExit('this decision release is already installed')
+env = dict(line.split('=', 1) for line in (root / 'config/capture.env').read_text().splitlines())
+tape = Path(env['SEMARB_TAPE'])
+health = runpy.run_path(str(release / 'desk_health.py'))
+inspect_desk = health['inspect_desk']
+previous = inspect_desk(root, tape, 120_000_000_000, False)
+
 def point(target):
     staged = link.with_name(link.name + '.next')
     if staged.is_symlink():
         staged.unlink()
     staged.symlink_to(target)
     os.replace(staged, link)
-def restarts():
-    return int(sh('systemctl', 'show', 'semarb-desk', '-p', 'NRestarts', '--value').strip() or 0)
-err = Path(desk['root']) / 'desk.err'
-mark = err.stat().st_size if err.exists() else 0
+def restart_and_check(target):
+    sh('systemctl', 'restart', 'semarb-desk')
+    deadline = time.monotonic() + 240
+    pid = None
+    while True:
+        status = inspect_desk(root, tape, 120_000_000_000, False)
+        current = status['desk']['MainPID']
+        if current == '0' or (pid is not None and pid != current):
+            raise RuntimeError('decision process exited or restarted')
+        pid = current
+        if not (Path('/proc') / pid / 'exe').samefile(target / 'decide'):
+            raise RuntimeError('unexpected running decision binary')
+        if status['health'] == 'advancing':
+            return status
+        if status['health'] in ('discontinuous', 'invalid_receipt', 'recording_failed',
+                                'custody_unavailable', 'tape_changed', 'clock_error'):
+            raise RuntimeError(status['health'])
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'no current priced decision: {status}')
+        time.sleep(1)
+
 point(release)
-count = restarts()
-sh('systemctl', 'restart', 'semarb-desk')
-# A refusal of the ring comes at attach, seconds after the start; a decide still up and not
-# restarted after this long has attached.
-deadline = time.monotonic() + 20
-refused = None
-while time.monotonic() < deadline and refused is None:
-    time.sleep(1)
-    said = err.read_bytes()[mark:].decode(errors='replace').strip().splitlines() if err.exists() else []
-    state = sh('systemctl', 'is-active', 'semarb-desk', check=False).strip()
-    if restarts() > count or state not in ('active', 'activating'):
-        refused = (said or [f'semarb-desk is {state}'])[-1][-400:]
+try:
+    status = restart_and_check(release)
+    refused = None
+except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
+    refused = str(error)
 if refused is not None:
     point(before)
-    sh('systemctl', 'restart', 'semarb-desk')
-    raise SystemExit(f'decide at {sha} did not stay up on the running capture; decide is back on {before}: {refused}')
-print(json.dumps({'decide': sha, 'was': str(before), 'state': sh('systemctl', 'is-active', 'semarb-desk', check=False).strip()}))
+    try:
+        restored = restart_and_check(before)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f'{sha} failed: {refused}; rollback to {before} also unavailable: {error}')
+    raise SystemExit(f'{sha} failed: {refused}; restored {before} at {restored["last"]}')
+print(json.dumps({'decide': sha, 'was': str(before), 'previous': previous, 'availability': status}))
 '''
 
 # Runs on the desk as root: what each capture is doing and what the new tape holds.

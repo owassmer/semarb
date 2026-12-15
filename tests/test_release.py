@@ -207,7 +207,10 @@ def test_a_decide_only_release_moves_decide_alone_and_switches_back_on_a_refused
     assert release.DESK.count("semarb-capture") == 1
     assert "sh('systemctl', 'is-active', 'semarb-capture', check=False)" in release.DESK
     assert "sh('systemctl', 'restart', 'semarb-desk')" in release.DESK
-    assert "point(before)" in release.DESK.split("if refused is not None:")[1]
+    rollback = release.DESK.split("if refused is not None:")[1]
+    assert rollback.index("point(before)") < rollback.index("restart_and_check(before)")
+    assert "status['health'] == 'advancing'" in release.DESK
+    assert "fcntl.flock(lock, fcntl.LOCK_EX)" in release.DESK
 
 
 def test_captures_threads_are_placed_by_role_on_captures_own_cores():
