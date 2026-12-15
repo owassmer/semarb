@@ -500,9 +500,62 @@ pub struct BankrollState {
     pub pools: Vec<PoolAccount>,
     pub holdings: Vec<HeldClaim>,
     pub working_orders: Vec<WorkingOrder>,
-    /// Ledgers, positions and orders the view holds that are not in this
-    /// state, by reason. Nothing the view holds is left out unnamed.
+    /// One reason per excluded keeper coordinate, in the same key space as the pools.
+    pub excluded: BTreeMap<view::state::AccountKey, String>,
+    /// Position and order refusals on the consuming path.
     pub refusals: BTreeMap<String, u64>,
+}
+
+/// The decision report and the optimizer use the same keeper verdict.
+/// A clearing line can extend buying power beyond cash owned by that line.
+fn funded_pool(
+    view: &view::View,
+    ledger: &view::state::AccountLedger,
+    numeraire: &Key,
+    spot_marks: &BTreeMap<(String, Key), Q>,
+) -> Result<(PoolAccount, Q), String> {
+    let domain = intake::clearing::domain(view, ledger)
+        .map_err(|reason| format!("clearing domain: {reason}"))?;
+    if domain.environment != "production" {
+        return Err(format!("clearing environment {}", domain.environment));
+    }
+    let left = match view.check_funded(&ledger.origin, &ledger.account, &ledger.asset, &Q::zero()) {
+        Funded::Admits { left } => left,
+        Funded::Short { by } => {
+            return Err(format!("reserve shortfall {}", intake::order_wire::format_ratio(&by)));
+        }
+        Funded::Invalid { reason } => {
+            use exact::funding::FundingInvalid;
+            let reason = match reason {
+                FundingInvalid::ConservationRefused => "conservation refused",
+                FundingInvalid::BalanceMissing => "available balance lacks current keeper coverage",
+                FundingInvalid::ReserveMissing => "missing reserve",
+                FundingInvalid::ReserveNegative => "negative reserve",
+                FundingInvalid::DebitMissing => "missing debit",
+                FundingInvalid::DebitNegative => "negative debit",
+            };
+            return Err(reason.to_owned());
+        }
+    };
+    if left.is_negative() {
+        return Err("funded balance below zero".into());
+    }
+    let owned = ledger.attested_total_cash.clone().ok_or("missing cash attestation")?;
+    let asset = scoped_key(ledger.asset.id());
+    let numeraire_rate = if &asset == numeraire {
+        Q::one()
+    } else {
+        spot_marks.get(&(ledger.origin.clone(), asset.clone()))
+            .ok_or("no executable bid in the numeraire")?.clone()
+    };
+    Ok((PoolAccount {
+        origin: ledger.origin.clone(),
+        account: ledger.account.clone(),
+        asset,
+        available_cash: left,
+        numeraire_rate,
+        maintenance_floor: Q::zero(),
+    }, owned))
 }
 
 impl BankrollState {
@@ -531,6 +584,7 @@ impl BankrollState {
         Ok(Self {
             numeraire,
             cash_limits: BTreeMap::new(),
+            excluded: BTreeMap::new(),
             shared: Vec::new(),
             pools,
             holdings,
@@ -573,57 +627,20 @@ impl BankrollState {
         let mut pools = Vec::new();
         let mut holdings = Vec::new();
         let mut cash_limits = BTreeMap::new();
-        let mut seen_pools = BTreeSet::new();
+        let mut excluded = BTreeMap::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
 
-        for ledger in view.accounts().values() {
-            let domain = match intake::clearing::domain(view, ledger) {
-                Ok(domain) => domain,
+        for (key, ledger) in view.accounts() {
+            match funded_pool(view, ledger, &numeraire, &spot_marks) {
+                Ok((pool, owned)) => {
+                    cash_limits.insert(key.clone(), owned);
+                    pools.push(pool);
+                }
                 Err(reason) => {
-                    refuse(format!("ledger: clearing domain: {reason}"));
+                    excluded.insert(key.clone(), reason);
                     continue;
                 }
-            };
-            if domain.environment != "production" {
-                refuse("ledger: not a production clearing domain".into());
-                continue;
-            }
-            let Funded::Admits { left } =
-                view.check_funded(&ledger.origin, &ledger.account, &ledger.asset, &Q::zero())
-            else {
-                refuse("ledger: funding not established".into());
-                continue;
-            };
-            let asset_key = scoped_key(ledger.asset.id());
-            let rate = if asset_key == numeraire {
-                Q::one()
-            } else if let Some(mark) = spot_marks.get(&(ledger.origin.clone(), asset_key.clone())) {
-                mark.clone()
-            } else {
-                refuse("ledger: no executable bid for its asset in the numeraire".into());
-                continue;
-            };
-            if left.is_negative() {
-                refuse("ledger: funded balance below zero".into());
-                continue;
-            }
-            let pool_id = (
-                ledger.origin.clone(),
-                ledger.account.clone(),
-                asset_key.clone(),
-            );
-            let owned = ledger.attested_total_cash.as_ref().ok_or("funded pool without cash attestation")?;
-            if seen_pools.insert(pool_id.clone()) {
-                cash_limits.insert(pool_id, owned.clone());
-                pools.push(PoolAccount {
-                    origin: ledger.origin.clone(),
-                    account: ledger.account.clone(),
-                    asset: asset_key,
-                    available_cash: left,
-                    numeraire_rate: rate,
-                    maintenance_floor: Q::zero(),
-                });
             }
 
             // Collect held claim positions on this production ledger.
@@ -724,6 +741,7 @@ impl BankrollState {
 
         let mut state = Self::new(numeraire, pools, holdings, working_orders)?;
         state.cash_limits = cash_limits;
+        state.excluded = excluded;
         state.shared = shared_collateral(view, &state.pools);
         state.refusals = refusals;
         Ok(state)

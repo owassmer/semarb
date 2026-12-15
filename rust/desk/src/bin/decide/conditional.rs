@@ -93,7 +93,7 @@ fn dependencies(
     let observed = made.record["evidence"]["market"]["monotonic_ns"].as_u64();
     for request in entries(made) {
         let decision = request.decision.as_ref().ok_or("entry missing decision")?;
-        let age = validity_ns(&request.act);
+        let age = validity_ns(matches!(request.act, Act::Enter { immediate: true, .. }));
         let mut require = |source: &GuardSource| -> Result<(), String> {
             if let Some(d) = inputs.iter_mut().find(|d| d.source == *source) {
                 d.max_age_ns = d.max_age_ns.min(age);

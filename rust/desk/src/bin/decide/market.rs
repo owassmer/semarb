@@ -90,8 +90,16 @@ impl Feed {
                         made,
                     } => {
                         record(made);
+                        use tape::shm::changes::Side;
+                        let taker = match print.side {
+                            Side::Buy => Some(super::Side::Buy),
+                            Side::Sell => Some(super::Side::Sell),
+                            Side::Unstated => None,
+                        };
                         let price = view::q_at(print.price, print.price_scale);
                         let size = view::q_at(print.quantity, print.quantity_scale);
+                        tally.fills.start_flow(made.monotonic_ns);
+                        tally.fills.print(&origin, scoped_key(listing.id()), taker, &price, &size);
                         tally
                             .rewards
                             .print(&origin, &scoped_key(listing.id()), &price, &size);

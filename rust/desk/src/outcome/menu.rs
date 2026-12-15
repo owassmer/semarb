@@ -816,6 +816,24 @@ fn scope_factors(
 }
 
 impl Scoped {
+    /// Remove whole new actions when any required leg lacks authority.
+    /// A stale book never removes its settlement worlds or existing exposure.
+    pub fn require_inputs(&mut self, mut check: impl FnMut(&Leg) -> Result<(), String>) {
+        for menu in &mut self.menus {
+            let before = menu.alternatives.len();
+            menu.alternatives.retain(|alternative| {
+                if let Err(why) = alternative.legs.iter().try_for_each(&mut check) {
+                    *self.refusals.entry(why).or_default() += 1;
+                    return false;
+                }
+                true
+            });
+            if menu.alternatives.len() != before {
+                menu.id = compute_menu_id(menu.cut, &menu.chain, &menu.numeraire, &menu.alternatives);
+            }
+        }
+    }
+
     /// Every coupled scope's menu at the view's cut. A claim node is a displayed book, a held
     /// claim with no book, or a working order with no book; a scope is the claim nodes System
     /// One's factors join (certified or credal: a credal factor's law is over its claims' joint

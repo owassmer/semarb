@@ -133,6 +133,93 @@ struct Ledger {
     first_ns: Option<Q>,
 }
 
+fn keeper_evidence(view: &View, ledger: &view::AccountLedger) -> Value {
+    use exact::certificate::Verdict;
+    use view::PoolCause;
+
+    let status = |check| match check {
+        Verdict::Established { .. } => json!("established"),
+        Verdict::Rejected { reason } => json!({"rejected": view::names::reject_reason(reason)}),
+        Verdict::Refuted { kind, violation, .. } => json!({
+            "refuted": view::names::witness_kind(kind),
+            "violation": ratio(&violation),
+        }),
+    };
+    let (origin, account, asset) = (&ledger.origin, &ledger.account, &ledger.asset);
+    let coverage = view.keeper_coverage(origin, account, asset);
+    let opening = view.opening(ledger);
+    let cause = match view.pool_cause(origin, account, asset) {
+        None => Value::Null,
+        Some(PoolCause::NoStatement) => json!("missing statement"),
+        Some(PoolCause::PhysicalDelivery(reason)) => json!({"delivery": reason}),
+        Some(PoolCause::Conflict) => json!("conflicting ledger records"),
+        Some(PoolCause::NoCustody) => json!("no custody word"),
+        Some(PoolCause::NoOpening { statements, unplaced }) => {
+            json!({"no_opening": {"statements": statements, "unplaced": unplaced.len()}})
+        }
+        Some(PoolCause::OpeningSourceMissing { opening }) => json!({"missing_source_at": opening}),
+        Some(PoolCause::Unexplained(gap)) => json!({"cash": {
+            "cut": gap.cut, "expected": ratio(&gap.expected),
+            "stated": ratio(&gap.stated), "difference": ratio(&gap.difference),
+        }}),
+        Some(PoolCause::DuplicateApplication) => json!("duplicate posting"),
+        Some(PoolCause::Posting { id, amount }) => json!({
+            "posting_sha256": hex(&Sha256::digest(id.as_bytes())),
+            "amount": ratio(&amount),
+        }),
+        Some(PoolCause::SettlementUnapplied) => json!("unapplied settlement"),
+        Some(PoolCause::Positions) => json!("positions"),
+    };
+    json!({
+        "coverage": {
+            "total": coverage.total, "available": coverage.available,
+            "hold": coverage.hold, "inventory": coverage.inventory,
+            "net_liquidation": coverage.net_liquidation,
+        },
+        "opening_cut": opening,
+        "opening_amount": opening.and_then(|cut| ledger.cash_attestations.get(&cut))
+            .map(|statement| ratio(&statement.total_cash)),
+        "opening_cash": status(view.check_opening_cash(ledger)),
+        "conservation": status(view.check_pool_conservation(origin, account, asset)),
+        "cause": cause,
+    })
+}
+
+/// Account-level keeper evidence stays out of the predictive inputs.
+/// Preserve native units and identify the exact cut of each attestation.
+fn ledger_report(view: &View, bankroll: &BankrollState) -> Result<Vec<Value>, String> {
+    let pools: BTreeMap<_, _> = bankroll.pools.iter().enumerate()
+        .map(|(index, pool)| (pool.key(), (index, pool))).collect();
+    let mut entries = Vec::with_capacity(view.accounts().len());
+    for (key, ledger) in view.accounts() {
+        let mut entry = json!({
+            "origin": ledger.origin,
+            "account_sha256": hex(&Sha256::digest(ledger.account.as_bytes())),
+            "asset": String::from_utf8_lossy(&key.2.1),
+            "asset_key_hex": [hex(&key.2.0), hex(&key.2.1)],
+            "attested_cash": ledger.attested_total_cash.as_ref().map(ratio),
+            "cash_cut": ledger.attested_cut,
+            "attested_available": ledger.attested_available.as_ref().map(ratio),
+            "available_cut": ledger.available_cut,
+            "attested_hold": ledger.attested_hold.as_ref().map(ratio),
+            "hold_cut": ledger.hold_cut,
+            "keeper": keeper_evidence(view, ledger),
+        });
+        match (pools.get(key), bankroll.excluded.get(key)) {
+            (Some((i, pool)), None) => {
+                entry["pool"] = json!(i);
+                entry["buying_power"] = json!(ratio(&pool.available_cash));
+                entry["owned_liquid"] = json!(ratio(&bankroll.owned_cash(pool, &Q::zero())));
+                entry["numeraire_rate"] = json!(ratio(&pool.numeraire_rate));
+            }
+            (None, Some(reason)) => entry["exclusion"] = json!(reason),
+            _ => return Err("keeper coordinate has no unique funding verdict".into()),
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
 fn account_equity(view: &View, bankroll: &BankrollState) -> AccountEquity {
     let mut eq: BTreeMap<(String, String), Q> = BTreeMap::new();
     let mut reserved: BTreeMap<view::state::AccountKey, Q> = BTreeMap::new();
@@ -563,7 +650,11 @@ fn prepare_at(
     let now = view::terms::utc_from_wall_ns(issued.wall_ns);
     let at_ns = now.ticks_ns().to_q();
     let bankroll = BankrollState::from_view(view, compiler, numeraire())?;
+    let ledgers = ledger_report(&view.view, &bankroll)?;
     if bankroll.pools.is_empty() {
+        if !ledgers.is_empty() {
+            eprintln!("decide cut {cut} has no funded pool: {}", Value::Array(ledgers));
+        }
         return Ok(None);
     }
     let cash = bankroll.total_liquid_numeraire()?.to_q();
@@ -576,7 +667,6 @@ fn prepare_at(
     let anchors = rewards.anchors(view);
     let mut scoped = Scoped::from_view(view, compiler, lowered, chain, &bankroll, &anchors)?;
     let t1 = Instant::now();
-    let menu = menu_digest(&scoped);
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
     // source of the desk's risk (`source_risk(1)`).
     let mut obs = evidence.obs.clone();
@@ -590,6 +680,10 @@ fn prepare_at(
     for (reason, n) in obs_refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
+    let issued_at = issued.monotonic_ns;
+    let times = InputTimes::at(view);
+    scoped.require_inputs(|leg| times.require_current(leg, &fixings, &dependencies, issued));
+    let menu = menu_digest(&scoped);
     let obs_law_count = obs_laws.laws.len();
     // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
     let (credal, refused) = CredalSet::from_system_one(lowered, &source_risk(2), kinds)?;
@@ -614,7 +708,7 @@ fn prepare_at(
         credal = credal.with(z_laws);
     }
     // Retained reward and adverse fills refer to the same exposure horizon.
-    let (reward_laws, refused) = rewards.laws(view, &scoped)?;
+    let (reward_laws, refused) = rewards.laws(view, &scoped, fills)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
@@ -631,7 +725,6 @@ fn prepare_at(
     }).collect();
     credal = credal.with(reward_laws);
 
-    let issued_at = issued.monotonic_ns;
     let mut ev_obj = json!({
         "cut": evidence.cut,
         "gaps": evidence.gaps,
@@ -643,7 +736,6 @@ fn prepare_at(
     if let Some(read) = evidence.market {
         ev_obj["market"] = serde_json::to_value(read).map_err(|e| e.to_string())?;
     }
-    let times = InputTimes::at(view);
     let system_one = lowered_summary(&evidence.census, lowered, &credal);
     let sleeves = evidence.sleeves.clone();
     let series = obs.paths.len();
@@ -691,6 +783,7 @@ fn prepare_at(
             &bankroll,
             &credal,
             &rates,
+            proposer::factored::envelope::Goal::Publish,
             &sleeves,
             Some(&sleeve_of),
             search_budget,
@@ -746,7 +839,12 @@ fn prepare_at(
                 );
             }
         }
-        record["capital"] = json!({"searches": searches, "rates_per_second": capital});
+        record["capital"] = json!({
+            "searches": searches,
+            "rates_per_second": capital,
+            "ledgers": ledgers,
+            "exposure_refusals": bankroll.refusals,
+        });
         record["observation"] = json!({
             "series": series,
             "laws": obs_law_count,
@@ -1139,18 +1237,15 @@ fn economics(
             "credit_due_seconds":terms.and_then(|c| c.release.as_ref()).map(ratio),
         }));
     }
-    // Translate the verified same-law log floor to an arithmetic
-    // dollar floor. With R = X/H, E[R-1] >= E[log R]. For random H
-    // bound the residual (H-Hmin)(R-1) using the verified wealth range.
-    // The feasible law pricing the upper tangent may credit every
-    // reward. It is not a forecast of the amount paid.
-    let estimate = match (&decision.chosen,&decision.holding,&decision.same_law_lower) {
-        (Some(chosen),Some(holding),Some(gain)) if !selected.is_empty() => {
-            let base = &holding.lower;
-            let relative = chosen.lower.wealth_min.over(Sign::Pos,&positive(&base.wealth_max)?);
-            let residual = base.wealth_max.sub(&base.wealth_min)
-                .mul(&relative.sub(&Q::one()).min(&Q::zero()));
-            Some(base.wealth_min.mul(gain).add(&residual).mul(&joint.bankroll.to_q()))
+    let estimate = match &decision.chosen {
+        Some(chosen) if !selected.is_empty() => {
+            let lower = proposer::factored::envelope::cash_difference_floor(
+                &joint.problem.domain,
+                &decision.units,
+                &joint.hold,
+                chosen,
+            ).map_err(|error| error.to_string())?;
+            Some(lower.mul(&joint.bankroll.to_q()))
         }
         _ => None,
     };
@@ -1583,7 +1678,15 @@ impl Tally {
         }
         self.obs.observe_market(view, step)?;
         self.panel.routes_mut().observe(receipt, step)?;
-        let items = self.panel.step(view, &step.transition)?;
+        if step.transition.ops.iter().any(|op| matches!(op, view::Op::RetireSessionBooks)) {
+            self.fills.interrupt();
+        }
+        self.fills.start_flow(step.stamp.monotonic_ns);
+        let items = self.panel.step_with_prints(view, &step.transition, |event| {
+            if let view::Event::TradePrint {origin, listing, side, price, qty, ..} = event {
+                self.fills.print(origin, scoped_key(listing.id()), *side, price, qty);
+            }
+        })?;
         for item in &items {
             self.fills.observe(item, self.panel.routes_mut());
         }
@@ -1928,23 +2031,18 @@ impl InputTimes {
         Self { books, streams }
     }
 
-    fn observed(&self, req: &OrderRequest, at: u64) -> Result<u64, String> {
-        let book = |origin: &str, listing: &Agreement| {
-            self.books
-                .get(&(origin.to_owned(), scoped_key(listing.id())))
-                .copied()
-                .ok_or_else(|| format!("no current book at {origin}"))
-        };
-        let mut oldest = match &req.act {
-            Act::Enter { listing, .. } => book(&req.origin, listing)?,
-            Act::Cancel { .. } => at,
-        };
-        if oldest > at {
+    fn book(&self, origin: &str, listing: &Agreement) -> Result<u64, String> {
+        self.books.get(&(origin.to_owned(), scoped_key(listing.id())))
+            .copied().ok_or_else(|| format!("no current book at {origin}"))
+    }
+
+    fn oldest(&self, mut first: u64, guards: &[QuoteGuard], at: u64) -> Result<u64, String> {
+        if first > at {
             return Err("order cites a future book".into());
         }
-        for guard in &req.guards {
+        for guard in guards {
             let observed = match &guard.source {
-                GuardSource::Book { origin, listing } => book(origin, listing)?,
+                GuardSource::Book { origin, listing } => self.book(origin, listing)?,
                 GuardSource::Stream { party, quantity } => self
                     .streams
                     .get(&(scoped_key(party.id()), scoped_key(quantity.id())))
@@ -1955,20 +2053,61 @@ impl InputTimes {
             if observed > at {
                 return Err("guard cites future evidence".into());
             }
-            oldest = oldest.min(observed);
+            first = first.min(observed);
         }
-        Ok(oldest)
+        Ok(first)
+    }
+
+    fn observed(&self, req: &OrderRequest, at: u64) -> Result<u64, String> {
+        let first = match &req.act {
+            Act::Enter { listing, .. } => self.book(&req.origin, listing)?,
+            Act::Cancel { .. } => at,
+        };
+        self.oldest(first, &req.guards, at)
+    }
+
+    fn require_current(
+        &self,
+        leg: &desk::outcome::Leg,
+        fixings: &Fixings,
+        dependencies: &BTreeMap<(String, Key), Vec<QuoteGuard>>,
+        issued: view::Stamp,
+    ) -> Result<(), String> {
+        let key = (leg.origin.clone(), leg.listing.clone());
+        let at = issued.monotonic_ns;
+        let mut first = *self.books.get(&key).ok_or("order lacks a book")?;
+        if let Some(inputs) = dependencies.get(&key) {
+            first = self.oldest(first, inputs, at)?;
+        }
+        if fixings.contains_key(&key) {
+            let (guards, deadline) = order_guards(leg, fixings, issued, 0)?;
+            first = self.oldest(first, &guards, at)?;
+            if deadline <= at {
+                return Err("fixing expired at decision cut".into());
+            }
+        }
+        current_at(first, at, leg.mode.immediate())
     }
 }
 
-fn validity_ns(act: &Act) -> u64 {
-    // classified(measured_machine): IOC and cancel validity from the observed input
-    let immediate = 2_000_000_000u64;
-    // classified(measured_machine): guarded resting validity from the observed input
-    let resting = 5_000_000_000u64;
-    match act {
-        Act::Enter { immediate: false, .. } => resting,
-        Act::Enter { immediate: true, .. } | Act::Cancel { .. } => immediate,
+fn current_at(observed: u64, at: u64, immediate: bool) -> Result<(), String> {
+    if observed > at {
+        return Err("order cites future evidence".into());
+    }
+    let deadline = observed.checked_add(validity_ns(immediate)).ok_or("deadline overflow")?;
+    if deadline <= at {
+        return Err("order evidence expired at decision cut".into());
+    }
+    Ok(())
+}
+
+fn validity_ns(immediate: bool) -> u64 {
+    if immediate {
+        // classified(measured_machine): IOC and cancellation window at observed input
+        2_000_000_000
+    } else {
+        // classified(measured_machine): guarded resting window at observed input
+        5_000_000_000
     }
 }
 
@@ -1979,7 +2118,7 @@ fn authorize_requests(
 ) -> Result<Vec<Value>, String> {
     let mut witnesses = Vec::with_capacity(requests.len());
     for req in requests {
-        let window = validity_ns(&req.act);
+        let window = validity_ns(!matches!(req.act, Act::Enter { immediate: false, .. }));
         let ceiling = observed(req)?
             .checked_add(window)
             .ok_or("deadline overflow")?;
@@ -3753,6 +3892,19 @@ mod tests {
         tampered.rewards[0].1.filled = 99;
         assert!(apply_seed_evidence(&mut t2, &tampered).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_fresh_unrelated_receipt_cannot_renew_an_expiring_leg() {
+        for immediate in [true, false] {
+            let observed = 123;
+            let deadline = observed + validity_ns(immediate);
+            assert!(current_at(observed, deadline - 1, immediate).is_ok());
+            assert!(current_at(observed, deadline, immediate).is_err());
+            assert!(current_at(observed, deadline + 1, immediate).is_err());
+            assert!(current_at(observed, observed - 1, immediate).is_err());
+            assert!(current_at(u64::MAX, u64::MAX, immediate).is_err());
+        }
     }
 
     #[test]

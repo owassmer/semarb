@@ -3,11 +3,13 @@
 //! different evidentiary weight. No opposing quote means no displayed
 //! immediate execution. Resting exposure is measured over its lifetime.
 
+mod resting;
+
 use super::{
     bootstrap::{Trials, IOC},
     credal::{CredalSet, Law, OrderRef, Part},
     menu::Scoped,
-    observation::down,
+    observation::{down, q_f64},
 };
 use crate::markout::{latency::Routes, ActionId, Emitted, Kind as LabelKind};
 use exact::{
@@ -63,6 +65,7 @@ struct Open {
 #[derive(Default)]
 pub struct Fills {
     open: BTreeMap<ActionId, Open>,
+    flow: resting::Flow,
     /// First labelled arrival trial per `(listing, kind)` awaiting that listing's final settlement
     /// (at most one trial per distinct market and kind so correlated same-market orders never
     /// inflate settlement counts).
@@ -88,6 +91,19 @@ fn spread(bid: Option<&Q>, ask: Option<&Q>) -> Option<String> {
 }
 
 impl Fills {
+    /// The clock begins with observed coverage, not the first success.
+    pub fn start_flow(&mut self, at: u64) {
+        self.flow.start(at);
+    }
+
+    pub fn print(&mut self, origin: &str, listing: Key, side: Option<Side>, price: &Q, size: &Q) {
+        self.flow.print(origin, listing, side, price, size);
+    }
+
+    pub(crate) fn contact(&self, view: &Folded, leg: &super::Leg, at: view::Stamp) -> Option<resting::Contact> {
+        self.flow.contact(view, leg, at)
+    }
+
     /// Take one item the markout fold emitted, with the routes as measured at its cut.
     pub fn observe(&mut self, item: &Emitted, routes: &Routes) {
         match item {
@@ -219,6 +235,7 @@ impl Fills {
     pub fn counts(&self) -> Fills {
         Fills {
             open: BTreeMap::new(),
+            flow: self.flow.clone(),
             pending_settlement: BTreeMap::new(),
             kinds: self.kinds.clone(),
             unmeasured: self.unmeasured,
@@ -228,7 +245,8 @@ impl Fills {
     /// A digest of every count: the kinds in order, each with what was counted of it.
     pub fn digest(&self) -> [u8; 32] {
         let mut h = crate::markout::Sha256::new();
-        h.update(b"semarb:fill-counts:v5");
+        h.update(b"semarb:fill-counts:v6");
+        h.update(self.flow.digest());
         h.update(self.unmeasured.to_le_bytes());
         for (kind, count) in &self.kinds {
             crate::markout::field(&mut h, format!("{kind:?}").as_bytes());
@@ -245,6 +263,7 @@ impl Fills {
 
     /// A gap in the tape: every order awaiting its label is left unlabelled.
     pub fn interrupt(&mut self) {
+        self.flow = resting::Flow::default();
         self.open.clear();
     }
 
@@ -354,13 +373,21 @@ impl Fills {
                         conditional(unpaid, !order.buy),
                     )
                 } else {
-                    // A through-print is evidence only on its measured
-                    // horizon. IOC assumptions never price a parked bid.
-                    (
-                        down(local.band(0.0).0),
-                        down(paid.band(0.0).0),
-                        down(unpaid.band(0.0).0),
-                    )
+                    let contact = self.contact(view, leg, menu.at);
+                    let prior = match contact {
+                        Some(flow) => flow.whole,
+                        None => 0.0,
+                    };
+                    let marginal = resting::floor(local, prior);
+                    let conditional = |sample: Trials, favorable: bool| {
+                        if !conditions && sample.n == 0.0 {
+                            return Q::zero();
+                        }
+                        // classified(estimated_band): thin the winning-side launch intensity for adverse selection
+                        let center = if favorable { prior * 0.80 } else { prior };
+                        resting::floor(sample, center)
+                    };
+                    (marginal, conditional(paid, order.buy), conditional(unpaid, !order.buy))
                 };
                 if marginal.is_positive() {
                     laws.push(Law::Event {

@@ -1520,6 +1520,7 @@ impl Rewards {
         &self,
         view: &Folded,
         scoped: &Scoped,
+        fills: &super::fills::Fills,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
         let mut laws = Vec::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
@@ -1637,6 +1638,7 @@ impl Rewards {
                     continue;
                 }
                 let tail_price = is_tail_price(&leg.limit, &tick);
+                let printed = fills.contact(view, leg, menu.at);
                 let mut best: Option<(Q, Q, Accrual)> = None;
                 let mut octave = 0u32;
                 while let Some(horizon) = horizon_ns(octave) {
@@ -1655,7 +1657,7 @@ impl Rewards {
                     {
                         break;
                     }
-                    let (fill_most, accrued) = match confidence.entry(kind) {
+                    let (adverse, retention) = match confidence.entry(kind) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
                         std::collections::btree_map::Entry::Vacant(entry) => {
                             let kind = entry.key();
@@ -1671,10 +1673,17 @@ impl Rewards {
                             let hours = q_f64(&seconds) / 3600.0;
                             let adverse = up(adverse_contact(kind.tail_price, hours, windows, fills));
                             let retention = down(local.band(cohort.siblings(local, RETENTION)).0);
-                            let accrued = Q::one().sub(&adverse).mul(&retention);
-                            entry.insert((adverse, accrued)).clone()
+                            entry.insert((adverse, retention)).clone()
                         }
                     };
+                    // Any contact depletes retained credit. The same
+                    // public flow that can fill a passive quote must also
+                    // widen its adverse execution envelope.
+                    let fill_most = match printed {
+                        Some(contact) => adverse.max(&up(contact.any)),
+                        None => adverse,
+                    };
+                    let accrued = Q::one().sub(&fill_most).mul(&retention);
                     let mut amount = Q::zero();
                     let mut asset: Option<Key> = None;
                     let mut release: Option<Q> = Some(Q::zero());

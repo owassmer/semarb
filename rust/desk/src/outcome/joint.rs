@@ -1607,6 +1607,7 @@ pub fn decide_priced(
         bankroll,
         credal,
         base,
+        Goal::CloseGap,
         &SleeveLedger::new(),
         None,
         None,
@@ -1629,6 +1630,7 @@ pub fn decide_priced_bounded(
         bankroll,
         credal,
         base,
+        Goal::Publish,
         &SleeveLedger::new(),
         None,
         search_budget,
@@ -1643,6 +1645,7 @@ pub fn decide_priced_with_sleeves(
     bankroll: &BankrollState,
     credal: &CredalSet,
     base: &BTreeMap<view::state::AccountKey, Q>,
+    goal: Goal,
     sleeves: &SleeveLedger,
     sleeve_of: Option<&dyn Fn(&Column) -> Sleeve>,
     search_budget: Option<Duration>,
@@ -1673,7 +1676,7 @@ pub fn decide_priced_with_sleeves(
             Some(f) => joint.columns.iter().map(f).collect(),
             None => Vec::new(),
         };
-        let decision = fast::decide_exact(&joint, sleeves, &col_sleeves, deadline, Goal::Publish)?;
+        let decision = fast::decide_exact(&joint, sleeves, &col_sleeves, deadline, goal)?;
         searches += 1;
         if decision.timed_out {
             return Ok(match acted {

@@ -582,7 +582,7 @@ impl Trial {
 }
 /// A limit, ordered by its value.
 #[derive(Clone, PartialEq, Eq)]
-struct Limit(Q);
+pub(crate) struct Limit(pub(crate) Q);
 impl Ord for Limit {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match self.0.compare(&other.0) {
@@ -2279,6 +2279,17 @@ impl Fold {
 
     /// Step once after the canonical transition, using the view at exactly its cut.
     pub fn step(&mut self, folded: &Folded, t: &Transition) -> Result<Vec<Emitted>, String> {
+        self.step_with_prints(folded, t, |_| {})
+    }
+
+    /// Let the execution model see the same identified prints as the
+    /// markout experiment, after de-duplication across market streams.
+    pub fn step_with_prints(
+        &mut self,
+        folded: &Folded,
+        t: &Transition,
+        mut on_print: impl FnMut(&Event),
+    ) -> Result<Vec<Emitted>, String> {
         let view = &folded.view;
         if t.cut.checked_add(1) != Some(view.cut_u64()) {
             return Err("future view for market observation".into());
@@ -2485,6 +2496,7 @@ impl Fold {
                     continue;
                 }
                 self.print_order.push_back((now, key.1.clone(), digest));
+                on_print(event);
                 self.live.insert(origin.clone());
                 self.last.insert(key.clone(), price.clone());
                 if let Some(w) = self.windows.get_mut(&key).filter(|_| qty.is_positive()) {

@@ -44,12 +44,37 @@ impl Trials {
         Self { n, hits }.mean(initial)
     }
 
+    /// Lower sensitivity in log-odds coordinates for sparse passive fills.
+    /// An observed queue has a continuous response even in the thin tail.
+    pub fn contact_floor(self, center: f64) -> f64 {
+        let p = self.mean(center);
+        let shift = (WIDTH / (self.n + STRENGTH).sqrt()).exp();
+        p / (p + (1.0 - p) * shift)
+    }
+
     pub fn band(self, center: f64) -> (f64, f64) {
         let mean = self.mean(center);
         let deviation = (mean * (1.0 - mean) / (self.n + STRENGTH + 1.0)).sqrt();
         let half = WIDTH * deviation;
         ((mean - half).max(0.0), (mean + half).min(1.0))
     }
+}
+
+/// Gamma–Poisson probability of at least one depleting print. Express
+/// exposure as a fraction of the observed span. The prior has one
+/// event-equivalent at the sample rate. Under exponential print marks the
+/// chance that one print can clear the queue is exp(-required / mean_size).
+/// Ignoring fills across multiple smaller trades makes this a conservative
+/// launch model. Neither the mark law nor its uncertainty constrains Γ.
+pub(super) fn print_probability(prints: u64, volume: f64, required: f64, span: f64) -> f64 {
+    let n = u64_to_f64(prints);
+    if n == 0.0 || volume <= 0.0 || !volume.is_finite() || span <= 0.0 {
+        return 0.0;
+    }
+    let shape = n + 1.0;
+    let weight = (-required * n / volume).exp();
+    let relative_rate = n / shape;
+    -(-shape * (span * relative_rate * weight).ln_1p()).exp_m1()
 }
 
 /// Upper probability of contact over this exposure. A Gamma prior with
@@ -72,6 +97,20 @@ pub(super) fn adverse_contact(tail: bool, hours: f64, windows: u64, contacts: u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passive_contact_responds_to_size_time_flow_and_first_label() {
+        let small = print_probability(3, 90.0, 10.0, 0.1);
+        assert!(small > 0.0 && small < 1.0);
+        assert!(print_probability(3, 90.0, 20.0, 0.1) < small);
+        assert!(print_probability(3, 90.0, 10.0, 0.2) > small);
+        assert!(print_probability(3, 120.0, 10.0, 0.1) > small);
+        assert_eq!(print_probability(3, 90.0, 10.0, 0.0), 0.0);
+        let cold = Trials::default().contact_floor(small);
+        assert!(cold > 0.0 && cold < small);
+        assert!(Trials::counts(1, 1).contact_floor(small) > cold);
+        assert!(Trials::counts(1, 0).contact_floor(small) < cold);
+    }
 
     #[test]
     fn continuous_launch_first_contact_and_exposure() {

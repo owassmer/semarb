@@ -1,0 +1,136 @@
+//! A queue is depleted by aggressive flow on its own side. Treat market
+//! prints as evidence about that flow, never as fills of our own order.
+use super::{q_f64, Side, Trials};
+use crate::outcome::{bootstrap::print_probability, sleeve::u64_to_f64, Leg};
+use exact::{
+    name::{Agreement, Scoped},
+    num::{Cmp, Q},
+};
+use std::collections::BTreeMap;
+use view::{Folded, Key};
+
+#[derive(Clone, Default)]
+struct Volume {
+    count: u64,
+    units: f64,
+}
+
+use crate::markout::Limit as Price;
+
+#[derive(Clone, Default)]
+pub(super) struct Flow {
+    start: Option<u64>,
+    // One key for each *resting* side. An aggressive buy consumes an ask.
+    prices: BTreeMap<(String, Key, bool), BTreeMap<Price, Volume>>,
+    evidence: sha2::Sha256,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Contact {
+    pub whole: f64,
+    pub any: f64,
+}
+
+impl Flow {
+    pub fn start(&mut self, monotonic_ns: u64) {
+        self.start.get_or_insert(monotonic_ns);
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        use sha2::Digest;
+        let mut digest = self.evidence.clone();
+        if let Some(start) = self.start {
+            digest.update(start.to_le_bytes());
+        }
+        digest.finalize().into()
+    }
+
+    pub fn print(&mut self, origin: &str, key: Key, taker: Option<Side>, price: &Q, quantity: &Q) {
+        use sha2::Digest;
+        use view::encoding::Encoded;
+        let Some(taker) = taker else { return };
+        if !quantity.is_positive() {
+            return;
+        }
+        let mut bytes = Vec::new();
+        origin.to_owned().encode(&mut bytes);
+        key.encode(&mut bytes);
+        taker.encode(&mut bytes);
+        price.encode(&mut bytes);
+        quantity.encode(&mut bytes);
+        self.evidence.update(&bytes);
+        let volume = self
+            .prices
+            .entry((origin.to_owned(), key, taker == Side::Sell))
+            .or_default()
+            .entry(Price(price.clone()))
+            .or_default();
+        volume.count += 1;
+        volume.units += q_f64(quantity);
+    }
+
+    pub fn contact(&self, view: &Folded, leg: &Leg, now: view::Stamp) -> Option<Contact> {
+        let buy = leg.side == Side::Buy;
+        let prices = self
+            .prices
+            .get(&(leg.origin.clone(), leg.listing.clone(), buy))?;
+        let listing = Agreement::of(Scoped::of(&leg.listing.0, &leg.listing.1));
+        let book = view.market.book(&leg.origin, &listing)?;
+        let mut volume = Volume::default();
+        let crosses = |price: &Q| match price.compare(&leg.limit) {
+            Cmp::Less => buy,
+            Cmp::Equal => true,
+            Cmp::Greater => !buy,
+        };
+        for (price, v) in prices {
+            if crosses(&price.0) {
+                volume.count += v.count;
+                volume.units += v.units;
+            }
+        }
+        if volume.count == 0 {
+            return None;
+        }
+        let ahead = if buy { &book.bids } else { &book.asks };
+        let queue: f64 = ahead
+            .iter()
+            .take_while(|l| {
+                if buy {
+                    l.price.compare(&leg.limit) != Cmp::Less
+                } else {
+                    l.price.compare(&leg.limit) != Cmp::Greater
+                }
+            })
+            .map(|l| q_f64(&l.qty))
+            .sum();
+        let elapsed = u64_to_f64(now.monotonic_ns.checked_sub(self.start?)?);
+        if elapsed <= 0.0 {
+            return None;
+        }
+        // A full-fill floor uses no more future time than the flow
+        // observed. Do not extrapolate today's rate to an annual expiry.
+        let ns = match view.scheduled_trading_close(&listing) {
+            view::state::ScheduledTradingClose::Declared(t) => {
+                q_f64(&t.ticks_ns().to_q().sub(&Q::from_u64(now.wall_ns))).min(elapsed)
+            }
+            view::state::ScheduledTradingClose::Absent => elapsed,
+            view::state::ScheduledTradingClose::Conflicting(_) => return None,
+        };
+        if ns <= 0.0 {
+            return None;
+        }
+        Some(Contact {
+            whole: print_probability(
+                volume.count,
+                volume.units,
+                queue + q_f64(&leg.quantity),
+                ns / elapsed,
+            ),
+            any: print_probability(volume.count, volume.units, 0.0, ns / elapsed),
+        })
+    }
+}
+
+pub(super) fn floor(trials: Trials, center: f64) -> Q {
+    super::down(trials.contact_floor(center))
+}
