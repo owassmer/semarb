@@ -3,7 +3,8 @@
   "private": true,
   "scripts": {
     "test": "node checks/browser.cjs",
-    "format": "prettier --write 'ui/*.{js,css}' 'lab/*.{js,css}' 'shadow/*.{js,css}' 'checks/*.cjs'"
+    "format": "prettier --write 'ui/*.{js,css}' 'lab/*.{js,css}' 'shadow/*.{js,css}' 'checks/*.cjs'",
+    "test:offline": "LAB_ONLY=1 node checks/browser.cjs && node checks/browser_session.cjs && FIXTURE=full node checks/browser_ashburn.cjs && FIXTURE=full BALANCES=1 node checks/browser_ashburn.cjs && FIXTURE=single node checks/browser_ashburn.cjs && FIXTURE=empty node checks/browser_ashburn.cjs && FIXTURE=invalid node checks/browser_ashburn.cjs"
   },
   "devDependencies": {
     "playwright-core": "1.66.0",

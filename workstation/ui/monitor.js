@@ -12,6 +12,7 @@ function secondary() {
     return;
   }
   const d = child.document;
+  d.documentElement.lang = "en";
   d.title = document.title + " / Monitor";
   d.head.append($("style").cloneNode(true));
   d.body.className = document.body.className + " monitor";
@@ -28,32 +29,59 @@ function secondary() {
         ["alerts", "Exceptions"],
         ["books", "Portfolio"],
       ];
-  d.body.innerHTML = `<header><div class="brand">${logo}SemArb</div><span class="mode">${document.body.classList.contains("shadow") ? "OBSERVER" : "SIMULATION"}</span><div class="spacer"></div><select aria-label="Monitor panel">${options
+  d.body.innerHTML = `<header><div class="brand">${logo}SemArb</div><span class="mode">${document.body.classList.contains("shadow") ? "OBSERVER" : "SIMULATION"}</span><div class="spacer"></div><span class="sample"></span><select aria-label="Monitor panel">${options
     .map(([id, n]) => `<option value="${id}">${n}</option>`)
     .join("")}</select></header><div class="display"></div><footer></footer>`;
   const select = d.querySelector("select");
   const area = d.querySelector(".display");
   const footer = d.querySelector("footer");
+  const swatch = d.querySelector(".sample");
   const observer = new MutationObserver(paint);
   function paint() {
     if (child.closed) return release();
-    const src = $("#" + select.value);
-    if (!src) return;
-    const copy = src.cloneNode(true),
-      old = area.querySelector(".scroll,.qd-canvas,.qd-inspBody");
-    const x = old?.scrollLeft || 0,
-      y = old?.scrollTop || 0;
+    if (document.body.classList.contains("ashburn") !== isAsh) {
+      // A different source mode has different panels. Never leave an old
+      // observation on screen under the next session's status.
+      child.close();
+      return release();
+    }
     d.body.className = document.body.className + " monitor";
     d.body.style.cssText = document.body.style.cssText;
-    copy.querySelectorAll("button,[data-act]").forEach((t) => {
-      t.tabIndex = -1;
-      t.removeAttribute("data-act");
-    });
-    area.replaceChildren(copy);
-    const list = area.querySelector(".scroll,.qd-canvas,.qd-inspBody");
-    if (list) {
-      list.scrollTop = y;
-      list.scrollLeft = x;
+    d.documentElement.style.colorScheme =
+      document.documentElement.style.colorScheme;
+    const theme = document.body.dataset.theme;
+    if (d.body.dataset.theme !== theme) {
+      d.body.dataset.theme = theme;
+      swatch.title = "Theme · " + themes[theme].name;
+      swatch.innerHTML = pigments
+        .slice(0, 3)
+        .map((role) => `<i style="background:var(--${role})"></i>`)
+        .join("");
+    }
+    const src = $("#" + select.value);
+    if (!src || (select.value === "qdInspector" && !qd.inspectorOpen)) {
+      area.innerHTML =
+        '<p class="none">Open an item in the primary window to see its details here.</p>';
+    } else {
+      const scrolls =
+        ".scroll,.qd-canvas,.qd-inspBody,.qd-tableWrap,.qd-logBox";
+      const positions = [...area.querySelectorAll(scrolls)].map((el) => [
+        el.scrollLeft,
+        el.scrollTop,
+      ]);
+      const copy = src.cloneNode(true);
+      copy
+        .querySelectorAll("button,a,input,select,[tabindex],[data-act]")
+        .forEach((t) => {
+          t.tabIndex = -1;
+          t.removeAttribute("data-act");
+          t.removeAttribute("href");
+          t.setAttribute("aria-disabled", "true");
+        });
+      area.replaceChildren(copy);
+      area.querySelectorAll(scrolls).forEach((el, i) => {
+        if (positions[i]) el.scrollTo(...positions[i]);
+      });
     }
     footer.textContent = [
       $(".qd-livePill")?.textContent ||
@@ -70,13 +98,14 @@ function secondary() {
     const targets = [
       $("#" + select.value),
       $("#qdTopbar") || $("header"),
+      $("#qdBody"),
       $("#qdFooter") || $("footer"),
       document.body,
     ].filter(Boolean);
     for (const el of targets)
       observer.observe(
         el,
-        el === document.body
+        el === document.body || el.id === "qdBody"
           ? { attributes: true }
           : {
               childList: true,

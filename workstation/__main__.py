@@ -52,7 +52,7 @@ def document(*, lab=False, connected=True):
             ]
         )
     else:
-        css.extend(["shadow/activity", "shadow/desk"])
+        css.extend(["shadow/activity", "shadow/desk", "shadow/charts"])
         js.extend(
             [
                 "shadow/firm",

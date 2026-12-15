@@ -38,7 +38,8 @@ const iconPaths = {
   download: "M12 3v12m-5-4 5 5 5-5M4 20h16",
   terminal: "M4 17l6-5-6-5m8 11h8",
   filter: "M3 5h18l-7 8v6l-4-2v-4z",
-  globe: "M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20ZM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z",
+  globe:
+    "M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20ZM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z",
   copy: "M8 8h11v12H8zM5 16H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h11a1 1 0 0 1 1 1v1",
   sidebar: "M3 4h18v16H3zM9 4v16",
   inspector: "M3 4h18v16H3zM15 4v16",
@@ -52,7 +53,7 @@ const $ = (s) => document.querySelector(s),
   $$ = (s) => [...document.querySelectorAll(s)];
 const fmt = new Intl.NumberFormat("en-US");
 const route = (action, body, cls = "") =>
-  `<button type="button" data-act="${action}" class="${cls}">${body}</button>`;
+  `<button type="button" data-act="${action}" class="${cls}"${action === "search" ? ' aria-label="Search" aria-keyshortcuts="/ Meta+k Control+k"' : ""}>${body}</button>`;
 const link = (key, text) => route(key, text + icon("next", 14), "link");
 const tool = (key, text, ic) =>
   `<button class="tool" data-act="${key}" title="${text}" aria-label="${text}">${icon(ic, 16)}</button>`;

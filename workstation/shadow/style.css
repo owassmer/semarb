@@ -86,10 +86,9 @@
 }
 .level {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 50px minmax(80px, 0.45fr) minmax(
-      63px,
-      0.42fr
-    ) 14px;
+  grid-template-columns:
+    minmax(0, 1fr) 50px minmax(80px, 0.45fr) minmax(63px, 0.42fr)
+    14px;
   min-height: 0;
   gap: 14px;
   padding-block: 6px;
@@ -222,17 +221,8 @@
 .shadow #firm:empty {
   display: none;
 }
-.shadow #app:has(#firm:empty) {
-  grid-template-rows: 52px 0 minmax(0, 1fr) 27px;
-}
 .shadow main {
   grid-row: 3;
-}
-.shadow #app:has(#firm:empty) #chart {
-  grid-column: 1/-1;
-}
-.shadow #app:has(#firm:empty) .splitter {
-  display: none;
 }
 @media (max-width: 1120px) {
   .shadow .flags .symbol {
@@ -347,9 +337,6 @@
     order: 8;
     width: 100%;
   }
-  .shadow #app:has(#firm:empty) {
-    grid-template-rows: 66px 0 minmax(0, 1fr) 34px;
-  }
   .shadow .mode {
     font-size: 9px;
   }
@@ -381,5 +368,269 @@
   }
   .shadow .stat strong {
     font-size: 13px;
+  }
+}
+
+/* Keep the source state visible without a board of blank panes or controls
+   that have no observation to operate on. */
+body.shadow.waiting:not(.ashburn) #app {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.waiting #app > header {
+  min-height: 54px;
+}
+.waiting
+  #app
+  > header
+  :is(
+    .search,
+    .lablink,
+    [data-act="monitor"],
+    [data-act="reset"],
+    [data-act="export"]
+  ),
+.waiting #app > :is(#firm, footer),
+.waiting #app main > :not(#chart) {
+  display: none;
+}
+.waiting #app main {
+  grid-row: 2;
+  display: flex;
+}
+.waiting #app main #chart {
+  display: flex;
+  height: 100%;
+  width: 100%;
+  padding: 18px;
+  overflow: auto;
+  border: none;
+}
+.waiting .empty {
+  width: min(100%, 440px);
+  align-items: flex-start;
+  gap: 18px;
+  line-height: 1.6;
+}
+.connection-icon {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  color: var(--focus);
+  background: color-mix(in srgb, currentColor 8%, var(--panel));
+  border: 1px solid color-mix(in srgb, currentColor 24%, var(--rule));
+  border-radius: 10px;
+}
+.empty h1 {
+  margin: 0 0 9px;
+  color: var(--ink);
+  font-size: clamp(22px, 4vw, 29px);
+  line-height: 1.25;
+  font-weight: 620;
+  letter-spacing: -0.035em;
+}
+.empty p {
+  font-size: 14px;
+}
+.connection-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 3px;
+}
+.connection-actions :is(.lablink, .outline) {
+  gap: 7px;
+  font:
+    540 13px Inter,
+    sans-serif;
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 6px;
+  width: auto;
+  margin: 0;
+  color: var(--ink);
+  background: var(--chrome);
+  letter-spacing: normal;
+  text-transform: none;
+}
+.connection-actions .lablink {
+  color: var(--base);
+  background: var(--focus);
+}
+.connection-actions :is(.lablink, .outline):hover {
+  background: var(--ink);
+  color: var(--base);
+}
+.waiting #app .utilities .tool[data-act="help"] {
+  display: flex;
+}
+.shadow:not(.ashburn) .stat strong {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.08;
+}
+.shadow:not(.ashburn) .stat:first-child strong {
+  font-size: clamp(14px, 1.3vw, 24px);
+}
+.shadow:not(.ashburn) .stat small {
+  overflow-wrap: anywhere;
+}
+.shadow:not(.ashburn) .stat .label {
+  white-space: normal;
+}
+.shadow:not(.ashburn) .stat,
+.shadow:not(.ashburn) .market > div {
+  min-width: 0;
+}
+.shadow:not(.ashburn) .flags .issue {
+  overflow-wrap: anywhere;
+}
+.shadow:not(.ashburn) .flags .issue strong,
+.shadow:not(.ashburn) .flags .issue small {
+  white-space: normal;
+}
+.shadow:not(.ashburn) footer .footbtn {
+  text-transform: none;
+  font-size: 12px;
+  letter-spacing: 0;
+}
+.shadow:not(.ashburn) footer input {
+  height: 22px;
+}
+.shadow:not(.ashburn) footer .tool:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.shadow:not(.ashburn) .sourceState {
+  color: var(--ink);
+  letter-spacing: 0.01em;
+  text-transform: none;
+  font-size: 12px;
+}
+.shadow:not(.ashburn) .sourceState span {
+  color: var(--muted);
+}
+.shadow:not(.ashburn) .witness p {
+  color: var(--muted);
+}
+.shadow:not(.ashburn) .witness .funding {
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr);
+}
+@media (max-width: 1180px) {
+  .shadow:not(.ashburn) .stat {
+    padding-inline: 9px;
+  }
+  .shadow:not(.ashburn) .stat strong {
+    font-size: 17px;
+  }
+}
+@media (max-width: 960px) {
+  .shadow:not(.ashburn) .sourceState {
+    font-size: 11px;
+  }
+  .shadow:not(.ashburn) .stat small {
+    font-size: 9px;
+  }
+}
+@media (max-width: 820px) {
+  .shadow:not(.ashburn) .stat {
+    height: auto;
+    min-height: 64px;
+  }
+  .shadow:not(.ashburn) .stat .label {
+    font-size: 10px;
+  }
+  .shadow:not(.ashburn) .market {
+    min-height: 42px;
+  }
+  .shadow:not(.ashburn) footer .tool {
+    width: 28px;
+  }
+  .shadow:not(.ashburn) .window {
+    font-size: 11px;
+  }
+}
+@media (max-width: 640px) {
+  .shadow:not(.ashburn) header {
+    flex-wrap: wrap;
+    gap: 2px 6px;
+    padding: 5px 9px;
+    height: auto;
+  }
+  .shadow:not(.ashburn) #app {
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
+  }
+  .shadow:not(.ashburn) .sourceState {
+    order: 8;
+    width: 100%;
+  }
+  .shadow:not(.ashburn) footer {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+    grid-template-rows: 34px;
+    gap: 1px;
+    padding-inline: 4px;
+  }
+  .shadow:not(.ashburn) footer .window {
+    grid-row: 1;
+    grid-column: 2;
+    text-align: center;
+    pointer-events: none;
+    font-size: 10px;
+  }
+  .shadow:not(.ashburn) footer input {
+    grid-column: 1/-1;
+    grid-row: 2;
+    width: 100%;
+    margin: 0;
+  }
+  .shadow:not(.ashburn) footer input:disabled {
+    display: none;
+  }
+  .shadow:not(.ashburn) footer .footbtn {
+    font-size: 11px;
+  }
+}
+@media (max-width: 520px) {
+  .shadow:not(.ashburn) .stat {
+    padding: 6px;
+  }
+  .shadow:not(.ashburn) .stat .label {
+    font-size: 9px;
+  }
+  .shadow:not(.ashburn) .stat strong {
+    font-size: 15px;
+  }
+  .shadow:not(.ashburn) .stat:first-child strong {
+    font-size: 12px;
+  }
+}
+@media (max-width: 370px) {
+  .shadow:not(.ashburn) .mode {
+    display: none;
+  }
+  .shadow:not(.ashburn) footer .tool {
+    width: 24px;
+  }
+  .connection-actions :is(.lablink, .outline) {
+    font-size: 12px;
+    padding-inline: 10px;
+  }
+}
+.shadow:not(.ashburn) #chart {
+  container-type: size;
+}
+.shadow:not(.ashburn) footer .tool {
+  min-height: 22px;
+}
+@media (max-height: 530px) {
+  .shadow:not(.ashburn) #app:not(:has(#firm:empty)) {
+    display: grid;
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
+  }
+  .shadow:not(.ashburn) #firm .stat {
+    min-height: 44px;
+    height: auto;
   }
 }

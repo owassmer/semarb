@@ -212,27 +212,5 @@ function search() {
       "Evidence",
     ]),
   ];
-  showDialog(
-    "Shadow",
-    "Search",
-    `<input autofocus type="search" aria-label="Search" placeholder="Contract, market or requirement"><div id="results"></div>`,
-  );
-  const input = $("#sheet input");
-  input.oninput = () => {
-    const term = input.value.toLowerCase();
-    const matches = items.filter(([, name, kind]) =>
-      (name + " " + kind).toLowerCase().includes(term),
-    );
-    $("#results").innerHTML =
-      matches
-        .map(([id, s, t]) =>
-          route(id, `<span>${esc(s)}</span>${lab(esc(t))}`, "listitem"),
-        )
-        .join("") || "<p>No matches in scope</p>";
-  };
-  input.oninput();
-  input.onkeydown = (e) => {
-    if (e.key === "Enter") $("#results button")?.click();
-  };
-  input.focus();
+  searchDialog("Supervised desk", "Contract, market or requirement", items);
 }

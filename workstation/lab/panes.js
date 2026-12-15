@@ -93,14 +93,14 @@ function ordersTable() {
       row(
         "order:" + i,
         [
-          o.time,
           o.id,
           books[o.book].name,
+          `<span class="state ${i === 0 || i === 2 ? "warn" : o.state === "Filled" ? "settled" : ""}">${o.state}</span>`,
+          o.qty,
           o.act,
           o.side,
-          o.qty,
+          o.time,
           cash(o.cost),
-          `<span class="state ${i === 0 || i === 2 ? "warn" : o.state === "Filled" ? "settled" : ""}">${o.state}</span>`,
         ],
         inspector === "order:" + i ? "picked" : "",
       ),
@@ -119,19 +119,19 @@ function ordersTable() {
     content: entries
       ? grid(
           [
-            "Time ET",
             "Order",
             "Book",
+            "Status",
+            "Filled",
             "Action",
             "Side",
-            "Filled",
+            "Time ET",
             "Shortfall",
-            "Status",
           ],
           entries,
           "orders",
         )
-      : `<div class="none">No ${orderView} orders · ${scope()} ${link("orders:all", "All orders")}</div>`,
+      : `<div class="none">No ${orderView === "all" ? "" : orderView + " "}orders · ${scope()} ${link("orders:all", "All orders")}</div>`,
   };
 }
 function positionTable() {
@@ -323,5 +323,5 @@ function blotter() {
   )}<div class="subtools">${tools}</div></div>${content}${lowerDetail()}`;
 }
 function statusBar() {
-  return `<div class="statusinfo"><span class="led ${paused ? "warn" : ""}"></span>${paused ? "Entries paused" : "Automated"}<span class="split">/</span> US rates · entry blocked</div><div class="spacer"></div>${route("tray", "Exceptions · 3", "openTray")}<span class="source">USD · Simulated</span>${route("simulation", icon("keys", 14) + " Shortcuts", "footbtn")}`;
+  return `<div class="statusinfo"><span class="led ${paused ? "warn" : ""}"></span>${paused ? "Entries paused" : "Automated"}<span class="split">/</span> US rates · entry blocked</div><div class="spacer"></div>${route("tray", "Exceptions · " + issues.length, "openTray")}<span class="source">USD · Simulated</span>${route("simulation", icon("keys", 14) + " Shortcuts", "footbtn")}`;
 }

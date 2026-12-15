@@ -21,6 +21,9 @@ function context() {
 }
 function focusBook(i, key) {
   $("#app").classList.remove("showTray");
+  // Allocation is a comparison across books, except the CPI funding window.
+  // When a book outside that scenario is chosen, show its positions.
+  if (tab === 3 && i >= 0 && i !== 2) tab = 1;
   book = i;
   context();
   $("#books").innerHTML = portfolios();
@@ -46,17 +49,19 @@ function lower() {
 }
 function setTool(n) {
   tab = n;
+  if (tab === 3 && book !== 2 && book !== -1) focusBook(-1);
   updateTiming();
-  if (timing()) {
-    historyKeys = [];
-    inspect("window", false);
-  } else if (
-    inspector === "window" ||
-    inspector === "assumptions" ||
-    inspector.startsWith("route:")
-  )
-    inspect("book:2", false);
-  else lower();
+  historyKeys = [];
+  inspect(
+    timing()
+      ? "window"
+      : tab === 3
+        ? "plan:" + plan
+        : book >= 0
+          ? "book:" + book
+          : "",
+    false,
+  );
   $("#app").classList.remove("showTray", "showDetail");
   $(".modules [aria-pressed=true]").scrollIntoView({
     block: "nearest",
@@ -68,14 +73,15 @@ function customDetail(key) {
   if (key === "window" || key === "assumptions" || key.startsWith("route:"))
     return timingDetail(key);
   if (key.startsWith("stress:")) {
-    const [title, sub, value] = scenarios[risk];
+    const n = +key.split(":")[1];
+    const [title, sub, value] = scenarios[n];
     return [
       "Firm stress · USD",
       title,
       big("Change vs. current marks", cash(value)) +
         `<p>${sub}</p>` +
         books
-          .map((b, i) => listItem("book:" + i, b.name, signed(b.stress[risk])))
+          .map((b, i) => listItem("book:" + i, b.name, signed(b.stress[n])))
           .join("") +
         link("limits", "Loss limits"),
     ];
@@ -122,25 +128,7 @@ function search() {
     ["closeout", "Liquidation estimate", "Firm"],
     ["costs", "Fees & execution costs", "Firm"],
   ];
-  showDialog(
-    "SemArb",
-    "Search",
-    `<input autofocus aria-label="Search" type="search" placeholder="Book, order ID, pool or tool"><div id="matches"></div>`,
-  );
-  const input = $("#sheet input");
-  input.oninput = () => {
-    const q = input.value.toLowerCase().trim();
-    $("#matches").innerHTML =
-      choices
-        .filter((e) => e.slice(1).join(" ").toLowerCase().includes(q))
-        .map((a) => listItem(...a))
-        .join("") || "<p>No matches</p>";
-  };
-  input.oninput();
-  input.onkeydown = (e) => {
-    if (e.key === "Enter") $("#matches button")?.click();
-  };
-  input.focus();
+  searchDialog("Scenario lab", "Book, order ID, pool or tool", choices);
 }
 function selectOrder(i) {
   tab = 0;
@@ -207,21 +195,22 @@ function act(key) {
     case "findorder":
       return selectOrder(n);
     case "findplan":
-    case "select":
       return reviewPlan(n);
+    case "select":
+      reviewPlan(n);
+      $("#app").classList.remove("showDetail");
+      $("#chart .marker[aria-pressed=true]")?.focus();
+      return;
     case "duration":
       return chooseDuration(n);
     case "window":
       return openFunding();
     case "issue": {
       const a = issues[n];
-      if (n === 1) return openFunding();
+      if (a.action.startsWith("plan:")) return openFunding();
       if (a.action.startsWith("order:")) selectOrder(+a.action.split(":")[1]);
       else {
-        if (a.action.startsWith("plan:")) {
-          tab = 3;
-          plan = +a.action.split(":")[1];
-        } else tab = 1;
+        tab = 1;
         focusBook(a.book, a.action);
       }
       break;
@@ -229,7 +218,9 @@ function act(key) {
     case "plan":
       return reviewPlan(n);
     case "frontier":
-      return reviewPlan(plan);
+      reviewPlan(plan);
+      $("#app").classList.remove("showDetail");
+      return;
     case "impact":
       risk = Number(arg.split("-")[1]);
       updateTiming();
@@ -252,9 +243,8 @@ document.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if ($("#sheet").open || e.altKey) return;
-  if ($("#colors") && e.key === "Escape") {
-    hideColors();
-    $("[data-act=color]").focus();
+  if ($("#colors")) {
+    if (e.key === "Escape") hideColors();
     return;
   }
   if ((e.metaKey || e.ctrlKey) && e.key !== "k") return;
@@ -264,9 +254,12 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (/^[1-6]$/.test(e.key)) return setTool(Number(e.key) - 1);
+  if (e.key === "?") return popup("simulation");
   if (e.key === "0") return focusBook(-1);
   if (e.key === "Escape") {
     if ($("#app").classList.contains("showTray")) act("tray");
+    else if (mobile.matches && $("#app").classList.contains("showDetail"))
+      act("dismiss");
     else if (inspector) act("back");
     else focusBook(-1);
   }

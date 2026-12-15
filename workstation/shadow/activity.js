@@ -13,12 +13,16 @@ function activityMap() {
       0,
     ),
   );
+  const left = 18 + count(max).length * 10;
   const samples = entries.map((m, i) => ({
     m,
-    x: entries.length === 1 ? 550 : 25 + (i * 525) / (entries.length - 1),
+    x:
+      entries.length === 1
+        ? 550
+        : left + (i * (550 - left)) / (entries.length - 1),
   }));
   const label = (n, y) =>
-    `<text x="15" y="${y + 4}" text-anchor="end">${n}</text>`;
+    `<text x="${left - 10}" y="${y + 4}" text-anchor="end">${count(n)}</text>`;
   const y = (v) => 143 - (125 * v) / max;
   const lines = [
     ["resources", "var(--prior)"],
@@ -32,11 +36,11 @@ function activityMap() {
       return `<path d="${points}" stroke="${c}" fill="none" stroke-width="2.2"/><circle cx="550" cy="${y(samples.at(-1).m[k])}" r="4" fill="${c}"/>`;
     })
     .join("");
-  return `<div class="flow"><div class="flowhead">${lab("Joint allocation")}<b>${entries.length} observations</b></div>
+  return `<div class="flow"><div class="flowhead">${lab("Joint allocation")}<b>${count(entries.length)} ${entries.length === 1 ? "observation" : "observations"}</b></div>
  <svg viewBox="0 0 570 165" aria-label="Resources, native buy and sell candidates, and selected actions by observation" role="img">
- ${[0, max].map((n) => `${label(n, y(n))}<path d="M24 ${y(n)}H555" stroke="var(--rule)"/>`).join("")}${lines}
- <text x="25" y="163">${time(entries[0].at)} UTC</text><text x="550" y="163" text-anchor="end">${time(entries.at(-1).at)} UTC</text></svg>
- <div class="flowkey"><span>Resources ${entries.at(-1).resources}</span><span>Orders in model ${entries.at(-1).candidates}</span><span>Selected ${entries.at(-1).selected}</span></div></div>`;
+ ${[0, max].map((n) => `${label(n, y(n))}<path d="M${left} ${y(n)}H555" stroke="var(--rule)"/>`).join("")}${lines}
+ <text x="${left}" y="163">${time(entries[0].at)} UTC</text><text x="550" y="163" text-anchor="end">${time(entries.at(-1).at)} UTC</text></svg>
+ <div class="flowkey"><span>Resources ${count(entries.at(-1).resources)}</span><span>Candidates ${count(entries.at(-1).candidates)}</span><span>Selected ${count(entries.at(-1).selected)}</span></div></div>`;
 }
 function exposureLinks() {
   const resourceGroups = new Map();

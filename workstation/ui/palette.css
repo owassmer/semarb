@@ -252,7 +252,7 @@ footer {
   gap: 7px;
 }
 #legend button {
-  height: 22px;
+  height: 100%;
   color: var(--muted);
   font-weight: 450;
 }
@@ -448,5 +448,280 @@ footer {
   #colors {
     max-height: calc(100dvh - 54px);
     overflow: auto;
+  }
+}
+
+/* Workstation dock. A narrow set of type sizes keeps dense data columns
+   aligned without squeezing the text of controls into the same space. */
+body:not(.ashburn) {
+  --line: color-mix(in srgb, var(--edge) 86%, var(--ink) 14%);
+  --subtle: color-mix(in srgb, var(--ink) 70%, var(--surface));
+  --hair: color-mix(in srgb, var(--edge) 82%, var(--surface));
+}
+body:not(.ashburn) * {
+  scrollbar-color: var(--line) transparent;
+}
+body:not(.ashburn)
+  :is(button, a, input, summary, select, [tabindex="0"]):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+body:not(.ashburn) :is(header, .head, .modalhead, footer) {
+  border-color: var(--rule);
+}
+body:not(.ashburn) .head {
+  background: color-mix(in srgb, var(--chrome) 68%, var(--panel));
+}
+body:not(.ashburn)
+  :is(
+    .head h2,
+    .modalhead h2,
+    .link,
+    .control,
+    .tabs button,
+    .footbtn,
+    .openTray,
+    .closeTray,
+    .scope,
+    .lablink,
+    .statusinfo
+  ) {
+  text-transform: none;
+  letter-spacing: -0.01em;
+}
+body:not(.ashburn) :is(.head h2, .detailtitle h2) {
+  font-size: 13px;
+  font-weight: 610;
+}
+body:not(.ashburn) :is(.metrics, .modules) button {
+  font-size: 12px;
+  font-weight: 550;
+}
+body:not(.ashburn) :is(.link, .openTray, .closeTray) {
+  font-size: 12px;
+  font-weight: 500;
+}
+body:not(.ashburn) .link {
+  min-height: 28px;
+}
+body:not(.ashburn) .link:hover {
+  color: var(--ink);
+}
+body:not(.ashburn) .search {
+  justify-content: flex-start;
+  border-radius: 6px;
+  font-size: 12px;
+}
+body:not(.ashburn) :is(.control, .tool, .search) {
+  min-height: 32px;
+}
+body:not(.ashburn) .tool:not([data-act="color"]) {
+  width: 30px;
+}
+body:not(.ashburn) .control {
+  font-size: 12px;
+}
+body:not(.ashburn) .search:focus-visible,
+body:not(.ashburn) .search:hover,
+body:not(.ashburn) .control:hover {
+  border-color: var(--line);
+}
+body:not(.ashburn) .paused .control,
+body.paused:not(.ashburn) .control {
+  color: var(--alert);
+}
+body:not(.ashburn) .brand {
+  letter-spacing: -0.04em;
+}
+body:not(.ashburn) .stat strong,
+body:not(.ashburn) .preview strong {
+  letter-spacing: -0.035em;
+  font-weight: 560;
+}
+body:not(.ashburn) .stat:hover {
+  background: var(--hover);
+}
+body:not(.ashburn)
+  :is(
+    .book,
+    .issue,
+    .release,
+    .stat,
+    .rowkey,
+    .scenario,
+    .modules button,
+    .listitem
+  ) {
+  transition:
+    background 0.12s,
+    color 0.12s;
+}
+body:not(.ashburn) .grid tr[data-act]:focus-within {
+  background: var(--hover);
+}
+body:not(.ashburn) :is(.grid th, .grid td) {
+  border-bottom-color: var(--hair);
+}
+body:not(.ashburn) .grid th {
+  background: var(--panel);
+  height: 32px;
+  color: var(--subtle);
+  letter-spacing: 0.01em;
+  text-transform: none;
+  font:
+    500 11.5px Inter,
+    sans-serif;
+}
+body:not(.ashburn) .rowkey {
+  text-align: left;
+  min-height: 28px;
+}
+body:not(.ashburn) .grid th .scenario {
+  height: 30px;
+}
+body:not(.ashburn) .grid th .scenario:hover {
+  color: var(--focus);
+}
+body:not(.ashburn) :is(.details, .modalbody) p {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+body:not(.ashburn) .details .pair {
+  min-height: 37px;
+  font-size: 12.5px;
+}
+body:not(.ashburn) .details .pair b {
+  font-size: 12.5px;
+}
+body:not(.ashburn) .stamp,
+body:not(.ashburn) .split {
+  color: var(--muted);
+}
+body:not(.ashburn) .detailtitle {
+  min-height: var(--head);
+  height: auto;
+  padding-block: 3px;
+}
+body:not(.ashburn) #sheet {
+  border-color: var(--line);
+}
+body:not(.ashburn) #sheet pre {
+  overflow-wrap: anywhere;
+}
+#colors {
+  border-radius: 10px;
+  background: var(--surface);
+}
+#colors > .head {
+  height: 42px;
+}
+#colors > button {
+  min-height: 62px;
+}
+#colors > button[aria-pressed="true"] {
+  background: var(--active);
+}
+@media (max-width: 1150px) {
+  body:not(.ashburn) .stat strong {
+    font-size: 18px;
+  }
+  body:not(.ashburn) .metrics button {
+    font-size: 11px;
+  }
+  body:not(.ashburn) .search {
+    min-width: 91px;
+  }
+}
+@media (max-width: 820px) {
+  body:not(.ashburn) .search {
+    min-width: 32px;
+    justify-content: center;
+    border-color: transparent;
+    background: none;
+  }
+  body:not(.ashburn) .head .tabs:not(.modules, .metrics) button {
+    min-height: 31px;
+  }
+  body:not(.ashburn) .modules {
+    gap: 16px;
+  }
+  body:not(.ashburn) .head .label {
+    white-space: normal;
+  }
+  body:not(.ashburn) #app:is(.showDetail, .showTray) main::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: #02061177;
+    z-index: 3;
+  }
+  body:not(.ashburn) #app.showDetail #inspector,
+  body:not(.ashburn) #app.showTray #alerts {
+    border: 1px solid var(--line);
+    border-radius: 12px 12px 0 0;
+    background: var(--panel);
+  }
+  body:not(.ashburn) .details .pair {
+    min-height: 41px;
+  }
+  body:not(.ashburn) :is(.grid .rowkey, .details .listitem) {
+    min-height: 32px;
+  }
+  body:not(.ashburn) #app.showTray #alerts .head .link {
+    margin-left: auto;
+  }
+  body:not(.ashburn) .openTray {
+    padding-inline: 6px;
+    font-size: 11px;
+    min-height: 31px;
+  }
+}
+@media (max-width: 560px) {
+  body:not(.ashburn) .stat strong {
+    font-size: 16px;
+  }
+  body:not(.ashburn) .stat .label {
+    font-size: 9px;
+    letter-spacing: 0.025em;
+  }
+  body:not(.ashburn) .stat small {
+    font-size: 9.5px;
+  }
+  body:not(.ashburn) .modules button {
+    font-size: 11px;
+  }
+  body:not(.ashburn) .head h2 {
+    font-size: 12px;
+  }
+  body:not(.ashburn) .blothead {
+    padding-block: 0;
+    row-gap: 0;
+  }
+  body:not(.ashburn) .blothead .modules {
+    width: 100%;
+    gap: 14px;
+    min-height: 38px;
+  }
+  body:not(.ashburn) .subtools {
+    padding-block: 3px;
+  }
+}
+@media (max-width: 375px) {
+  body:not(.ashburn) .stat .label {
+    font-size: 8.5px;
+  }
+  body:not(.ashburn) .stat strong {
+    font-size: 14px;
+  }
+  body:not(.ashburn) .stat small {
+    font-size: 9px;
+  }
+  body:not(.ashburn) .detailtitle h2 {
+    overflow-wrap: anywhere;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  body:not(.ashburn) * {
+    transition: none !important;
   }
 }

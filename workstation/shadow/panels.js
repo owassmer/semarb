@@ -49,7 +49,7 @@ let shown = null,
 let origins = [],
   levels = [];
 function commandBar() {
-  return `<div class="brand">${logo}SemArb</div><span class="mode">${icon("lock", 13)} Observer</span><span id="targetMeta"></span><div class="sourceState"></div><div class="spacer"></div>${route("search", icon("search", 15) + "<span>Search</span><kbd>/</kbd>", "search")}<div class="utilities">${tool("export", "Export sanitized snapshot JSON", "download")}${tool("monitor", "Open linked display", "desk")}${tool("color", "Palette", "palette")}${tool("reset", "Reset dividers", "layout")}${tool("help", "Session and shortcuts", "keys")}</div><a class="sim lablink" href="lab" target="_blank" rel="noopener">Lab ${icon("open", 13)}</a>`;
+  return `<div class="brand">${logo}SemArb</div><span class="mode">${icon("lock", 13)} Observer</span><div class="sourceState" aria-label="Observation status"></div><div class="spacer"></div>${route("search", icon("search", 15) + "<span>Search</span><kbd>/</kbd>", "search")}<div class="utilities">${tool("export", "Export supervised desk JSON without private balances", "download")}${tool("monitor", "Open linked display", "desk")}${tool("color", "Palette", "palette")}${tool("reset", "Reset dividers", "layout")}${tool("help", "Session and shortcuts", "keys")}</div><a class="sim lablink" href="lab" target="_blank" rel="noopener">Lab ${icon("open", 13)}</a>`;
 }
 function stat(label, value, sub, key, style = "") {
   return route(

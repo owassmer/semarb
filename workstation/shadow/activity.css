@@ -48,9 +48,6 @@
 .interrupted #firm {
   border-bottom-color: var(--alert);
 }
-.interrupted #chart {
-  opacity: 0.78;
-}
 .flow {
   flex: 1;
   min-height: 0;
@@ -105,9 +102,9 @@
   gap: 5px;
 }
 .flowlabels {
-  grid-template-columns: 106px minmax(0, 1fr) 50px calc(18% - 16px) calc(
-      15% - 13px
-    ) 20px;
+  grid-template-columns:
+    106px minmax(0, 1fr) 50px calc(18% - 16px) calc(15% - 13px)
+    20px;
   padding: 10px 10px 10px var(--pad);
   border-bottom: 1px solid var(--rule);
 }

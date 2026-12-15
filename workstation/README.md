@@ -1,46 +1,70 @@
-# SemArb Quant Desk Workstation
+# SemArb workstation
 
-Run `python3 -m workstation` from the repository root, or double-click `workstation/Launch.command` (masked balances) / `workstation/Launch-Balances.command` (private balances included in this local browser session). Stop with Ctrl-C. Zero CDN, zero npm install required to run.
+Run `python3 -m workstation` from the repository root. The workstation opens a loopback URL in your browser. Stop it with Ctrl-C. On macOS, `workstation/Launch.command` starts the same masked session.
+
+The workstation reads observations. It cannot submit an order, move funds or start or stop the recorder. It serves the interface, fonts and charts locally. Node is only needed for browser tests.
+
+## Choose a source
+
+The default `--source auto` follows the local supervised desk when it is active and otherwise connects to the Ashburn probe over SSH. To restrict the session to one source, use one of these commands.
 
 ```sh
-# Auto-detect (local supervised desk if active, else live Ashburn probe-2 over read-only SSH)
-python3 -m workstation --balances
+python3 -m workstation --source local
+python3 -m workstation --source probe-2
+python3 -m workstation --snapshot path/to/semarb-masked-cut-123.json
+```
 
-# Explicit live Ashburn probe-2 stream (read-only, zero files written on probe-2)
-python3 -m workstation --source probe-2 --balances
+The probe uses your configured Google Cloud access or a direct `--ssh-target user@host`. A saved probe frame or exported Ashburn snapshot opens offline. Its timestamp stays fixed and the observer never contacts a live source. A supervised desk export is a separate report format.
 
-# Explicit local supervised desk observer
-python3 -m workstation --source local --balances
+To explore the interface without a recorder or SSH access, generate a synthetic snapshot or open the standalone Scenario Lab.
 
-# Offline inspection of a sanitized JSON snapshot
-python3 -m workstation --snapshot path/to/semarb-desk-snapshot.json
+```sh
+python3 -m workstation.checks.snapshot full > /tmp/semarb-test.json
+python3 -m workstation --snapshot /tmp/semarb-test.json
+```
 
-# Export the standalone offline Scenario Lab
+```sh
 python3 -m workstation --export-lab docs/local/workstation/Lab.html
 ```
 
-## Architecture & Epistemic Boundaries
+## Review a decision
 
-- **Strictly read-only:** Zero order, transfer, or config-mutation channel. Never starts, stops, or modifies the supervisor, `capture`, or `decide`.
-- **Zero proxy conflation:** Refusals are explicitly partitioned into **Economic Rejections**, **Missing Inputs / Pools / Terms**, and **Software / Runtime Blocks**. Pipeline lag (`ring.next` vs `catalog.receipt` vs `decision.cut`) is surfaced continuously so stalled consumers cannot hide behind a healthy global heartbeat.
-- **Exact rational arithmetic:** Arbitrary-precision `BigInt` formatting on the client and exact `fractions.Fraction` summation on the server (only over verified, conserved, fundable USD pools) — never rounding nonzero edges to zero and never mixing unverified or multi-asset balances.
-- **Privacy boundary:** Raw venue account identifiers are hashed to 8-character SHA-256 prefixes at collection time and never enter browser memory. Private balances (`funds`, `cash`, `usdFundable`) are omitted by default unless `--balances` is explicitly passed.
-- **Zero-impact Ashburn telemetry (`probe.py`):** Runs one persistent `nice -n 19` read-only collector over SSH, performing seqlock-verified 88-byte `SEMRING2` header reads and byte-offset incremental log tailing (`desk-decisions.jsonl`, `desk-decisions.state.json`, `capture.err`, `order-audit.log`, `catalog.log`, `recorder.log`, `desk.err`, `checkpoint.err`, `systemctl show`). Zero disk writes, zero tape locks, zero `.zst` segment reads.
+In **Overview**, start with the alerts and compare the capture, catalog and decision cuts. The venue filter narrows venue records. Desk totals, pipeline health and alerts still cover the whole desk. An empty audit means the observer received no records.
 
-## Shortcuts & Navigation
+In **Decisions**, select a cut on the chart or in the table. Selecting a record pins the observation so the next refresh cannot replace what you are inspecting. Closing the inspector leaves the sample pinned. Press `End` or choose Resume to follow the newest observation. Opening search also holds the current sample while you choose a result.
 
-- `1`–`6`: Switch primary workspaces (`Overview`, `Decisions`, `Capital`, `Intelligence`, `Universe`, `Systems`)
-- `/` or `⌘K`: Spotlight command palette across workspaces, venues, pools, systemd units, blockers, and refusals (`↑` / `↓` + `Enter`)
-- `b`: Toggle sidebar collapse (compact icon rail ↔ labeled rail)
-- `i`: Toggle contextual right Forensic Inspector drawer
-- `0`: Clear active venue cross-filter (`All Venues`)
-- `[` / `]`: Time-travel backward/forward through cached session snapshots; `End` resumes live following
-- `Esc`: Close inspector, modal, or inline filter; click any digest or order ID copy button for clipboard copy
+The menu breakdown is already included in menu time. Selected legs show the dispatch replies for their column. The inspector pairs each order with its reply by client order ID. An OK reply alone does not establish a fill.
+
+In **Capital**, the USD total includes only conserved, fundable USD pools with a reported amount. The pool count covers all assets. The linked display mirrors the current view and privacy setting.
+
+| Ashburn shortcut | Action |
+| --- | --- |
+| `1`–`6` | Overview, Decisions, Capital, Intelligence, Universe, Systems |
+| `/`, `⌘K`, `Ctrl+K` | Search the desk. Use arrow keys and Enter to choose a result. |
+| `B`, `I`, `0` | Toggle the sidebar, toggle the inspector, clear the venue filter |
+| `Space`, `[`, `]`, `End` | Pause or resume, step backward, step forward, follow latest |
+| `Esc`, `?` | Dismiss the current panel or dialog, show session details and shortcuts |
+
+## Balances and exports
+
+Sessions start with balances masked. Use `--balances` or `workstation/Launch-Balances.command` to include available private amounts. The Ashburn export defaults to masked JSON even in a private session. Choose **Include private balances** to save a private copy. Both copies contain trading activity and logs. Keep the session URL and downloads private.
+
+Ashburn exports preserve integer timestamps from the observer. Reopening a private file without `--balances` masks it before it reaches the browser. A masked file cannot recover the original amounts. Local supervisor exports always mask private amounts.
 
 ## Checks
 
+From the repository root, run the offline checks with Python, Node and Chrome. Set `CHROMIUM_PATH` to use another Chromium executable. The browser suite starts its own loopback servers, exercises changing decision and order windows, and covers full, sparse, empty and invalid snapshots.
+
 ```sh
-python3 -m unittest workstation.checks.test_probe workstation.checks.test_observer -v
+python3 -m unittest workstation.checks.test_probe workstation.checks.test_observer.SelectorLog workstation.checks.test_snapshot -v
+npm --prefix workstation ci
+npm --prefix workstation run test:offline
+```
+
+For integration checks, run the first two commands with a pinned local recorder and the third with read access to the Ashburn probe.
+
+```sh
+python3 -m unittest workstation.checks.test_observer.LiveDesk -v
+npm --prefix workstation test
 node workstation/checks/browser_ashburn.cjs
-.venv/bin/python -m ruff check workstation
 ```

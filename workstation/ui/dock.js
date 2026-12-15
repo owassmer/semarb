@@ -41,8 +41,9 @@ function splitter(key, name) {
 }
 function mount(commandBar, limitsBar, init, draw) {
   $("#app").innerHTML =
-    `<header>${commandBar()}</header><div id="firm" aria-label="Firm totals">${limitsBar()}</div><div id="pipeline" aria-label="Live pipeline"></div><main><section id="books" aria-label="Portfolio"></section><section id="chart" aria-label="Performance"></section><section id="alerts" aria-label="Firm exceptions"></section><section id="blotter" aria-label="Blotter"></section><aside id="inspector" aria-label="Details"></aside>${splitter("left", "Portfolio width")}${splitter("right", "Inspector width")}${splitter("top", "Chart height")}</main><footer></footer>`;
+    `<header>${commandBar()}</header><div id="firm" aria-label="Firm totals">${limitsBar()}</div><main><section id="books" aria-label="Portfolio"></section><section id="chart" aria-label="Performance"></section><section id="alerts" aria-label="Firm exceptions"></section><section id="blotter" aria-label="Blotter"></section><aside id="inspector" aria-label="Details"></aside>${splitter("left", "Portfolio width")}${splitter("right", "Inspector width")}${splitter("top", "Chart height")}</main><footer></footer>`;
   applyTheme(layout.theme);
+  bindDockPanels();
   init();
   const board = $("main");
   const observer = new ResizeObserver(() => {
@@ -95,10 +96,11 @@ function mount(commandBar, limitsBar, init, draw) {
   }
 }
 function resize(changed) {
-  if (mobile.matches) return;
+  if (mobile.matches || document.body.classList.contains("ashburn")) return;
   const board = $("main"),
     w = board.clientWidth,
     h = board.clientHeight;
+  if (!w || !h) return;
   const clamp = (x, min, max) => Math.min(max, Math.max(min, x));
   let left = clamp(layout.left * w, Math.min(228, w * 0.236), w * 0.32),
     right = clamp(layout.right * w, Math.min(325, w * 0.322), w * 0.415);
@@ -124,6 +126,7 @@ function resize(changed) {
   }
 }
 function showDialog(tag, title, body) {
+  hideColors();
   const d = $("#sheet");
   d.innerHTML = `<div class="modalhead"><div>${lab(tag)}<h2 id="dialogTitle">${title}</h2></div>${tool("close", "Close dialog", "close")}</div><div class="modalbody">${body}</div>`;
   d.showModal();
@@ -134,14 +137,18 @@ function commonAction(key) {
   const [action, arg] = key.split(":");
   switch (action) {
     case "monitor":
+      if ($("#sheet").open) $("#sheet").close();
       return secondary();
+    case "close-colors":
+      return hideColors();
     case "color":
+      if ($("#sheet").open) $("#sheet").close();
       return showColors();
     case "theme":
       layout.theme = arg;
       hideColors();
       save();
-      $("[data-act=color]").focus();
+      activeColorBtn()?.focus();
       return;
     case "reset":
       layout = { ...defaults, theme: layout.theme, compare: layout.compare };
@@ -158,4 +165,142 @@ function commonAction(key) {
     default:
       return false;
   }
+}
+
+// Keep keyboard focus in the input. Render large result sets in batches as the
+// operator scrolls or moves the active option. Every match stays reachable.
+function searchDialog(tag, placeholder, items) {
+  showDialog(
+    tag,
+    "Search",
+    `<div class="query">${icon("search")}<input autofocus type="search" role="combobox" aria-expanded="true" aria-controls="results" aria-autocomplete="list" aria-label="Search" autocomplete="off" spellcheck="false"></div>
+    <div id="results" role="listbox" aria-label="Matches"></div>
+    <div class="queryHint"><span role="status"></span><span>↑ ↓ Select &nbsp; ↵ Open</span></div>`,
+  );
+  const input = $("#sheet input"),
+    list = $("#results"),
+    status = $(".queryHint [role=status]");
+  input.placeholder = placeholder;
+  let filtered = [],
+    index = 0;
+  function more() {
+    const start = list.childElementCount;
+    const fragment = document.createDocumentFragment();
+    for (const [action, title, group] of filtered.slice(start, start + 80)) {
+      const option = document.createElement("button");
+      option.type = "button";
+      option.tabIndex = -1;
+      option.id = "match-" + (start + fragment.childElementCount);
+      option.className = "listitem";
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", "false");
+      option.dataset.act = action;
+      const label = document.createElement("span"),
+        category = document.createElement("small");
+      label.textContent = title;
+      category.textContent = group;
+      option.append(label, category);
+      fragment.append(option);
+    }
+    list.append(fragment);
+  }
+  function highlight(next) {
+    if (!filtered.length) return;
+    list.children[index]?.setAttribute("aria-selected", "false");
+    index = Math.max(0, Math.min(filtered.length - 1, next));
+    if (list.childElementCount <= index) more();
+    const option = list.children[index];
+    option.setAttribute("aria-selected", "true");
+    option.scrollIntoView({ block: "nearest" });
+    input.setAttribute("aria-activedescendant", option.id);
+  }
+  list.onscroll = () => {
+    if (
+      list.childElementCount < filtered.length &&
+      list.scrollTop + list.clientHeight >= list.scrollHeight - 150
+    )
+      more();
+  };
+  input.oninput = () => {
+    const terms = input.value.toLowerCase().trim().split(/\s+/);
+    filtered = items.filter(([, title, kind]) => {
+      const text = (title + " " + kind).toLowerCase();
+      return terms.every((term) => text.includes(term));
+    });
+    input.removeAttribute("aria-activedescendant");
+    list.replaceChildren();
+    status.textContent = filtered.length
+      ? `${fmt.format(filtered.length)} ${filtered.length === 1 ? "match" : "matches"}`
+      : "No matches";
+    if (!filtered.length) {
+      const empty = document.createElement("p");
+      empty.textContent = "Try a different name or a shorter search.";
+      list.append(empty);
+      return;
+    }
+    more();
+    list.scrollTop = 0;
+    highlight(0);
+  };
+  input.onkeydown = (e) => {
+    if (e.isComposing) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      highlight(index + (e.key === "ArrowDown" ? 1 : -1));
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (filtered.length) list.children[index].click();
+    }
+  };
+  input.oninput();
+  input.focus();
+}
+
+// On narrow screens these panels overlap the board. Only the visible sheet
+// should participate in tab navigation. Preserve a return target by action,
+// because a freshly rendered board may have replaced the original button.
+function bindDockPanels() {
+  const app = $("#app"),
+    board = $("main");
+  let last = null,
+    origin = "";
+  function sync() {
+    const panel =
+      mobile.matches && !document.body.classList.contains("ashburn")
+        ? app.classList.contains("showTray")
+          ? $("#alerts")
+          : app.classList.contains("showDetail")
+            ? $("#inspector")
+            : null
+        : null;
+    if (panel === last) return;
+    last = panel;
+    for (const node of board.children) node.inert = !!panel && node !== panel;
+    if (panel) {
+      panel
+        .querySelector(".closeTray, [data-act=dismiss], button")
+        ?.focus({ preventScroll: true });
+    } else if (origin && !document.body.classList.contains("ashburn")) {
+      app
+        .querySelector(`button[data-act="${CSS.escape(origin)}"]`)
+        ?.focus({ preventScroll: true });
+      origin = "";
+    }
+  }
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (!mobile.matches || document.body.classList.contains("ashburn"))
+        return;
+      if (!last) origin = e.target.closest("[data-act]")?.dataset.act || "";
+      else if (e.target === board)
+        act(last.id === "alerts" ? "tray" : "dismiss");
+    },
+    true,
+  );
+  new MutationObserver(sync).observe(app, {
+    attributes: true,
+    attributeFilter: ["class"],
+  });
+  mobile.addEventListener("change", sync);
 }

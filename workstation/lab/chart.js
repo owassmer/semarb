@@ -65,7 +65,7 @@ function chartPanel() {
     "period",
     series.map((s, i) => [i, s.key]),
     period,
-  )}</div><div class="plotvalue" id="plotvalue"></div><div id="legend"></div><div id="chartbox"><svg id="plot" role="img" aria-label="${scope()} ${metric === "net" ? "realized P&L" : "drawdown"}, ${series[period].label}, USD"></svg></div>`;
+  )}</div><div class="plotvalue" id="plotvalue"></div><div id="legend"></div><div id="chartbox" role="slider" tabindex="0" aria-valuemin="1" aria-label="${scope()} ${metric === "net" ? "realized P&L" : "drawdown"}, ${series[period].label}, USD" title="Use the arrow keys to inspect each sample"><svg id="plot" aria-hidden="true"></svg></div>`;
 }
 function draw() {
   const box = $("#chartbox");
@@ -118,13 +118,16 @@ function draw() {
         " ET"
       );
     }
-    return s.time[Math.round((i * 4) / end)];
+    const x = (i * (s.time.length - 1)) / end;
+    return Number.isInteger(x)
+      ? s.time[x]
+      : `${s.time[Math.floor(x)]} – ${s.time[Math.ceil(x)]}`;
   }
   s.time.forEach((t, i) => {
     if (w < 495 && i % 2 && i !== s.time.length - 1) return;
     const x = dx(period ? (end * i) / (s.time.length - 1) : i * 12);
     grid.push(
-      `<text x="${x}" y="${h - 5}" text-anchor="${i === 0 ? "start" : i === s.time.length - 1 ? "end" : "middle"}">${t}</text>`,
+      `<text x="${x}" y="${h - 5}" text-anchor="${i === 0 ? "start" : period && i === s.time.length - 1 ? "end" : "middle"}">${t}</text>`,
     );
   });
   const stroke = down || v.at(-1) < 0 ? "var(--minus)" : "var(--gain)";
@@ -137,8 +140,19 @@ function draw() {
   const plot = $("#plot");
   plot.setAttribute("viewBox", `0 0 ${w} ${h}`);
   plot.innerHTML = `<defs><linearGradient id="field" x1="0" y1="${down ? 1 : 0}" x2="0" y2="${down ? 0 : 1}"><stop offset="0" stop-color="${stroke}" stop-opacity=".24"/><stop offset="1" stop-color="${stroke}" stop-opacity="0"/></linearGradient></defs>${grid.join("")}<path d="${path}L${dx(end)} ${dy(0)}H9Z" fill="url(#field)"/>${layout.compare ? `<path d="${ref}" stroke="var(--prior)" stroke-width="1.75" stroke-dasharray="5 3.5" stroke-linecap="round" opacity=".94" fill="none"/><circle id="refpoint" cx="${dx(end)}" cy="${dy(previous[end])}" r="3" fill="var(--prior)"/>` : ""}<path d="${path}" fill="none" stroke="${stroke}" stroke-width="2" stroke-linejoin="round"/><g id="cursor"></g>`;
+  let index = end;
+  box.setAttribute("aria-valuemax", String(end + 1));
   function mark(i, hover) {
-    let x = dx(i),
+    index = i;
+    box.setAttribute("aria-valuenow", String(i + 1));
+    box.setAttribute(
+      "aria-valuetext",
+      time(i) +
+        ", " +
+        signed(v[i]) +
+        (layout.compare ? ", prior " + signed(previous[i]) : ""),
+    );
+    const x = dx(i),
       y = dy(v[i]);
     if (layout.compare) {
       $("#previous").textContent = signed(previous[i]);
@@ -146,7 +160,7 @@ function draw() {
       $("#refpoint").setAttribute("cy", dy(previous[i]));
     }
     $("#cursor").innerHTML =
-      `${hover ? `<path d="M${x} 6V${h - 27}" stroke="#b3bab4" stroke-dasharray="3 5"/>` : ""}<circle cx="${x}" cy="${y}" r="9" fill="${stroke}" opacity=".14"/><circle cx="${x}" cy="${y}" r="4.5" stroke="#101410" stroke-width="1.5" fill="${stroke}"/>`;
+      `${hover ? `<path d="M${x} 6V${h - 27}" stroke="var(--muted)" stroke-dasharray="3 5"/>` : ""}<circle cx="${x}" cy="${y}" r="9" fill="${stroke}" opacity=".14"/><circle cx="${x}" cy="${y}" r="4.5" stroke="var(--base)" stroke-width="1.5" fill="${stroke}"/>`;
     $(".plotvalue").innerHTML =
       `<strong>${gain(v[i])}</strong>${!hover && !down && book === -1 ? `<span class="return">+${s.pc}</span>` : ""}<div class="spacer"></div>${lab(hover ? time(i) : down ? "Max " + cash(Math.min(...v)) : scope() + " · USD")}`;
   }
@@ -166,4 +180,19 @@ function draw() {
   box.onpointermove = showAt;
   box.onpointerdown = showAt;
   box.onpointerleave = () => mark(end, false);
+  box.onblur = () => mark(end, false);
+  box.onkeydown = (event) => {
+    const target = {
+      ArrowLeft: index - 1,
+      ArrowRight: index + 1,
+      ArrowUp: index + 1,
+      ArrowDown: index - 1,
+      Home: 0,
+      End: end,
+    }[event.key];
+    if (target === undefined) return;
+    event.preventDefault();
+    event.stopPropagation();
+    mark(Math.min(end, Math.max(0, target)), true);
+  };
 }

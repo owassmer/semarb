@@ -832,11 +832,11 @@ tr.picked {
 .scenario.on {
   color: var(--mint);
 }
-.orders :is(th, td):nth-child(3),
+.orders :is(th, td):nth-child(2),
 .positions :is(th, td):nth-child(2) {
   text-align: left;
 }
-.orders td:nth-child(3),
+.orders td:nth-child(2),
 .grid table:not(.orders) .rowkey {
   font:
     490 12.5px Inter,
@@ -1188,9 +1188,6 @@ pre {
   }
   .modules button {
     font-size: 10px;
-  }
-  .orders :is(th, td):nth-child(2) {
-    display: none;
   }
 }
 @media (min-width: 1650px) {

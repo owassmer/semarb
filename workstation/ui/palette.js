@@ -9,7 +9,7 @@ const themes = {
     chrome: "#131923",
     ink: "#f3f6fb",
     muted: "#9aa6b8",
-    dim: "#68768a",
+    dim: "#798597",
     edge: "#202a38",
     gain: "#34d399",
     prior: "#a78bfa",
@@ -26,7 +26,7 @@ const themes = {
     chrome: "#13161c",
     ink: "#f5f7fa",
     muted: "#9aa3b2",
-    dim: "#677080",
+    dim: "#7b8391",
     edge: "#222730",
     gain: "#2ee59d",
     prior: "#c084fc",
@@ -43,7 +43,7 @@ const themes = {
     chrome: "#161f33",
     ink: "#f1f5ff",
     muted: "#9eb0cc",
-    dim: "#6b7e9e",
+    dim: "#788aa7",
     edge: "#24324d",
     gain: "#4ade80",
     prior: "#b794f4",
@@ -60,7 +60,7 @@ const themes = {
     chrome: "#1d1b18",
     ink: "#f6f2ea",
     muted: "#b3ab9e",
-    dim: "#827a6e",
+    dim: "#8c857a",
     edge: "#302c26",
     gain: "#5eead4",
     prior: "#e5c07b",
@@ -95,14 +95,14 @@ const themes = {
     chrome: "#eaeef4",
     ink: "#0f172a",
     muted: "#475569",
-    dim: "#64748b",
+    dim: "#5c6b80",
     edge: "#d5dde8",
-    gain: "#059669",
+    gain: "#047854",
     prior: "#7c3aed",
-    estimate: "#2563eb",
-    alert: "#d97706",
-    loss: "#dc2626",
-    focus: "#0284c7",
+    estimate: "#2460e4",
+    alert: "#9e5704",
+    loss: "#cd2323",
+    focus: "#026fa7",
   },
 };
 const pigments = ["gain", "prior", "estimate", "alert", "loss"];
@@ -114,13 +114,18 @@ function activeColorBtn() {
 }
 function applyTheme(key) {
   const t = themes[key] || themes[defaults.theme] || themes.aether;
-  for (const [role, value] of Object.entries(t))
-    if (typeof value === "string" && value.startsWith("#"))
-      document.body.style.setProperty("--" + role, value);
-  document.documentElement.style.colorScheme = t.light ? "light" : "dark";
-  document.body.classList.toggle("light", Boolean(t.light));
-  $("body").dataset.theme = Object.hasOwn(themes, key) ? key : defaults.theme;
+  const theme = Object.hasOwn(themes, key) ? key : defaults.theme;
+  if (document.body.dataset.theme !== theme) {
+    for (const [role, value] of Object.entries(t))
+      if (typeof value === "string" && value.startsWith("#"))
+        document.body.style.setProperty("--" + role, value);
+    document.documentElement.style.colorScheme = t.light ? "light" : "dark";
+    document.body.classList.toggle("light", Boolean(t.light));
+    document.body.dataset.theme = theme;
+  }
   for (const btn of $$("[data-act=color]")) {
+    if (btn.dataset.swatch === theme) continue;
+    btn.dataset.swatch = theme;
     btn.innerHTML = `<span class="sample">${pigments
       .slice(0, 3)
       .map((c) => `<i style="background:${t[c]}"></i>`)
@@ -128,15 +133,19 @@ function applyTheme(key) {
         "",
       )}</span><span class="themeName">${t.name}</span>${icon("down", 12)}`;
     btn.title = "Palette · " + t.name;
+    btn.setAttribute("aria-label", "Theme · " + t.name);
+    btn.setAttribute("aria-expanded", String(Boolean($("#colors"))));
   }
 }
 function hideColors() {
   const menu = $("#colors");
   if (!menu) return;
+  const restore = menu.contains(document.activeElement);
   menu.remove();
   applyTheme(layout.theme);
   for (const btn of $$("[data-act=color]"))
     btn.setAttribute("aria-expanded", "false");
+  if (restore) activeColorBtn()?.focus({ preventScroll: true });
 }
 function showColors() {
   if ($("#colors")) return hideColors();
@@ -148,7 +157,7 @@ function showColors() {
   menu.setAttribute("role", "group");
   menu.setAttribute("aria-label", "Color palette");
   menu.innerHTML =
-    `<div class="head"><h2>Theme & Scheme</h2>${tool("color", "Close palette", "close")}</div>` +
+    `<div class="head"><h2>Theme</h2>${tool("close-colors", "Close palette", "close")}</div>` +
     Object.entries(themes)
       .map(
         ([key, t]) =>
@@ -184,8 +193,15 @@ function showColors() {
     };
   }
   menu.onpointerleave = () => applyTheme(layout.theme);
-  if (btn.matches(":focus-visible"))
-    menu.querySelector("[aria-pressed=true]").focus();
+  menu.addEventListener("focusout", (e) => {
+    if (
+      e.relatedTarget &&
+      e.relatedTarget !== btn &&
+      !menu.contains(e.relatedTarget)
+    )
+      hideColors();
+  });
+  menu.querySelector("[aria-pressed=true]").focus({ preventScroll: true });
 }
 document.addEventListener("pointerdown", (e) => {
   if (!e.target.closest("#colors,[data-act=color]")) hideColors();
