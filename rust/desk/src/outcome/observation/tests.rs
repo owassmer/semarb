@@ -2310,6 +2310,20 @@ fn empirical_return_coherence_discovers_cde_futures_and_rejects_distinct_assets(
         view::GuardSource::Book { listing, .. } if listing == &cde_id
     ));
     assert!(price.model.unwrap().cdf(law.reference).0 < law.band(law.reference).0);
+    let correction = Event::StreamTick {
+        party: Party::of(Scoped::of(&s.publisher.0, &s.publisher.1)),
+        quantity: Quantity::of(Scoped::of(&s.publisher.1, &s.id)),
+        stream_label: f_spec.series.id.clone(),
+        valid_at: Some(instant(last_ms)),
+        unit: head.units[&s].clone(),
+        value: Q::one(),
+    };
+    head.observe(&correction).unwrap();
+    seq += 1;
+    head.public.record(&folded, &[correction], seq, stamp(last_ms + 501, seq), &head.paths, &head.units).unwrap();
+    head.public.check_commitment();
+    assert!(!head.public.at(&folded, &head.units).lead_inputs(&s)
+        .contains(&(String::from("coinbase"), scoped_key(cde_id.id()))));
 }
 
 #[test]

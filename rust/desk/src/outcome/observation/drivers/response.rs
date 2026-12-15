@@ -449,6 +449,32 @@ impl Public {
     }
 
     pub(super) fn invalidate_publisher(&mut self, series: &Series) {
+        // The same corrected measurement trained the book basis and
+        // the signed responses. Retire only this publisher's incident rows.
+        let start = (series.clone(), String::new(), (Vec::new(), Vec::new()));
+        let keys = self
+            .basis
+            .range(start.clone()..)
+            .take_while(|((s, ..), _)| s == series)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in keys {
+            self.basis.remove(&id);
+            self.commitment.set(lead_id(b"basis", &id), None);
+        }
+        for rows in [&mut self.coherence, &mut self.studies] {
+            let keys = rows
+                .range(start.clone()..)
+                .take_while(|((s, ..), _)| s == series)
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            for id in keys {
+                if rows.remove(&id).is_some_and(|c| c.is_promoted()) {
+                    self.commitment.set(lead_id(b"coherence", &id), None);
+                }
+            }
+        }
+        self.leads.record(series);
         let net = &mut self.network;
         if let Some((id, old)) = net.latest.remove(series) {
             net.order.remove(&(old.cut, id));
@@ -464,7 +490,6 @@ impl Public {
         }
         if let Some(mut old) = self.responses.remove(series) {
             old.withdraw(series, &mut self.commitment);
-            self.leads.record(series);
         }
     }
 
