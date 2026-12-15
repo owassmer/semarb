@@ -370,6 +370,8 @@ struct Catalog {
 pub(super) struct Public {
     catalog: Arc<Catalog>,
     pub(super) discontinuity: u64,
+    pub(super) aliases: super::maintenance::Signals<Vec<u8>>,
+    pub(super) leads: super::maintenance::Signals,
     indexed: bool,
     risk: f64,
     nominations: u64,
@@ -393,6 +395,8 @@ impl Public {
         Self {
             catalog: Arc::default(),
             discontinuity: 0,
+            aliases: Default::default(),
+            leads: Default::default(),
             indexed: false,
             risk,
             nominations: 0,
@@ -462,10 +466,12 @@ impl Public {
                 Some(c) => c.to_ascii_uppercase(),
                 None => String::new(),
             };
-            cat.series_aliases.insert(
-                idx.to_ascii_lowercase().into_bytes(),
-                (sym.to_ascii_uppercase(), ccy),
-            );
+            let alias = idx.to_ascii_lowercase().into_bytes();
+            let pair = (sym.to_ascii_uppercase(), ccy);
+            if cat.series_aliases.get(&alias) != Some(&pair) {
+                self.aliases.record(&alias);
+                cat.series_aliases.insert(alias, pair);
+            }
         }
         if cat.book_meta.get(&key) == Some(&meta) {
             return;
@@ -493,11 +499,22 @@ impl Public {
             if let Some(generation) = self.latest.remove(&pair) {
                 self.updates.remove(&generation);
             }
-            self.basis.retain(|(_, _, k), _| k != &key);
-            self.coherence.retain(|(_, _, k), _| k != &key);
+            self.invalidate_leads(|_, k| *k == key);
             self.opaque_last.retain(|(_, _, k), _| k != &key);
             self.index_book(&origin, &key);
         }
+    }
+
+    fn invalidate_leads(&mut self, applies: impl Fn(&str, &Key) -> bool) {
+        let mut keep = |(series, origin, key): &(Series, String, Key)| {
+            if !applies(origin, key) {
+                return true;
+            }
+            self.leads.record(series);
+            false
+        };
+        self.basis.retain(|id, _| keep(id));
+        self.coherence.retain(|id, _| keep(id));
     }
 
     pub(super) fn reset_basis(&mut self) {
@@ -521,8 +538,7 @@ impl Public {
                 && listing.is_none_or(|id| id.id().registry() == key.0 && id.id().code() == key.1)
         };
         anchors.0.retain(|(who, key), _| !applies(who, key));
-        self.basis.retain(|(_, who, key), _| !applies(who, key));
-        self.coherence.retain(|(_, who, key), _| !applies(who, key));
+        self.invalidate_leads(applies);
         self.opaque_last
             .retain(|(_, who, key), _| !applies(who, key));
         self.latest.retain(|(who, key), _| !applies(who, key));
@@ -930,6 +946,7 @@ struct Lead {
 
 #[derive(Default)]
 pub(super) struct Price {
+    time_weighted: bool,
     pub model: Option<Lognormal>,
     pub engines: BTreeSet<String>,
     pub guards: Vec<QuoteGuard>,
@@ -1049,6 +1066,7 @@ impl Market<'_> {
                 }
                 let levels = calibrated.statistic.thresholds(law, c)?;
                 let price = self.price(series, law, levels);
+                calibrated.time_weighted |= price.time_weighted;
                 if let Some(model) = price.model {
                     calibrated.market.insert(c.to_bits(), model);
                     engines.extend(price.engines);
@@ -1077,6 +1095,7 @@ impl Market<'_> {
             if !law.realized_variance {
                 variance = iv;
             } else {
+                out.time_weighted = true;
                 let span = law.history_seconds.max(0.0);
                 let denom = span + law.exposure_seconds.max(0.0);
                 let w_rv = if denom > 0.0 { span / denom } else { 0.0 };
@@ -1098,7 +1117,10 @@ impl Market<'_> {
                 None => (law.reference, law.reference),
             };
             let Ok(model) = Lognormal::new(mean, variance) else {
-                return Price::default();
+                return Price {
+                    time_weighted: out.time_weighted,
+                    ..Price::default()
+                };
             };
             out.model = Some(model);
         }

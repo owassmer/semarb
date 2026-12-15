@@ -1,5 +1,5 @@
-//! Replacement incidence for dense forecast vectors. A shifted row changes
-//! every participant's index even when its probability interval is identical.
+//! Stable membership in ordered forecast segments. Conditional exercise
+//! retains a contiguous slice for the policy compiler.
 use super::{ConditionalLaw, CredalLaw, Fixings, Forecast, Refusal};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,7 +15,7 @@ type Dependencies = BTreeMap<Claim, Vec<QuoteGuard>>;
 pub struct ForecastOutput {
     /// Complete current membership. Replace the old vectors, including
     /// when one of the new vectors is empty.
-    pub laws: Vec<usize>,
+    pub laws: BTreeMap<SegmentId, Vec<usize>>,
     pub conditional: Vec<usize>,
     pub dependencies_changed: bool,
     pub regions_changed: bool,
@@ -84,9 +84,8 @@ impl Block {
 
 #[derive(Default)]
 struct Location {
-    first: usize,
     trigger: usize,
-    rows: Incidence,
+    rows: BTreeMap<Claim, LocalRows>,
     block: Block,
 }
 
@@ -102,7 +101,7 @@ pub(super) struct Publisher {
     regions: Arc<Fixings>,
     engines: Counts,
     refusals: Counts,
-    branch_count: usize,
+    conditional: super::regions::Branches,
 }
 
 fn count(total: &mut Counts, counts: &Counts, add: bool) {
@@ -126,7 +125,7 @@ pub(super) fn same_world(left: &CredalLaw, right: &CredalLaw) -> bool {
         if at == a && lower == l && upper == u)
 }
 
-fn same_branch(left: &ConditionalLaw, right: &ConditionalLaw) -> bool {
+pub(super) fn same_branch(left: &ConditionalLaw, right: &ConditionalLaw) -> bool {
     left.valid_until_ns == right.valid_until_ns
         && left.claims == right.claims
         && left.guards == right.guards
@@ -139,13 +138,19 @@ fn same_branch(left: &ConditionalLaw, right: &ConditionalLaw) -> bool {
             .all(|(l, r)| same_world(l, r))
 }
 
+#[derive(Default)]
+struct LocalRows {
+    laws: Vec<usize>,
+    conditional: Vec<usize>,
+}
+
 fn incidence(
     laws: &[CredalLaw],
     branches: &[ConditionalLaw],
     guards: &Dependencies,
     regions: &Fixings,
-) -> Result<Incidence, Refusal> {
-    let mut rows = Incidence::new();
+) -> Result<BTreeMap<Claim, LocalRows>, Refusal> {
+    let mut rows = BTreeMap::<Claim, LocalRows>::new();
     for (i, law) in laws.iter().enumerate() {
         let CredalLaw::World { at, .. } = law else {
             return Err("observation: non-settlement law in forecast");
@@ -172,18 +177,18 @@ fn incidence(
             }
         }
     }
-    for claim in guards.keys() {
-        rows.entry(claim.clone()).or_default().dependencies_changed = true;
-    }
-    for claim in regions.keys() {
-        rows.entry(claim.clone()).or_default().regions_changed = true;
+    for claim in guards.keys().chain(regions.keys()) {
+        rows.entry(claim.clone()).or_default();
     }
     Ok(rows)
 }
 
 impl Publisher {
     pub fn reset(&mut self) {
-        *self = Self {revision: self.revision, ..Self::default()};
+        *self = Self {
+            revision: self.revision,
+            ..Self::default()
+        };
     }
 
     pub fn block(&self, id: &SegmentId) -> Option<&Block> {
@@ -214,11 +219,11 @@ impl Publisher {
         let mut replacements = Segments::new();
         let mut removed = BTreeSet::new();
         let mut shift = None;
+        let mut branch_edits = Vec::new();
         for (id, update) in updates {
             let old = self.locations.remove(&id);
             let mut loc = Location::default();
             if let Some(old) = &old {
-                loc.first = old.first;
                 loc.trigger = old.trigger;
                 count(&mut self.refusals, &old.block.refusals, false);
                 count(&mut self.engines, &old.block.engines, false);
@@ -231,9 +236,8 @@ impl Publisher {
                 }
             }
             let existed = update.is_some();
-            if old.is_none() && existed {
-                if let Some((before, prior)) = self.locations.range(..id.clone()).next_back() {
-                    loc.first = prior.first + self.laws(before).len();
+            if old.is_none() && existed && matches!(id, SegmentId::Triggers(_)) {
+                if let Some((_, prior)) = self.locations.range(..id.clone()).next_back() {
                     loc.trigger = prior.trigger + prior.block.branches.len();
                 }
             }
@@ -246,8 +250,8 @@ impl Publisher {
                 None => &[],
             };
             let next = &loc.block;
-            let moved =
-                old_laws.len() != next.laws.len() || old_branches.len() != next.branches.len();
+            let old_len = old_laws.len();
+            let moved = old_branches.len() != next.branches.len();
             if moved && shift.is_none() {
                 shift = Some(id.clone());
             }
@@ -261,6 +265,16 @@ impl Publisher {
                     .iter()
                     .zip(&next.branches)
                     .all(|(a, b)| same_branch(a, b));
+            if branch_change {
+                let start = match &old {
+                    Some(prior) => prior.trigger,
+                    None => match self.locations.range(id.clone()..).next() {
+                        Some((_, following)) => following.trigger,
+                        None => self.conditional.len(),
+                    },
+                };
+                branch_edits.push((start, old_branches.len(), next.branches.clone()));
+            }
             let changed = price_change || branch_change;
             // A dependency edit does not reprice siblings in a joint segment.
             if !changed {
@@ -297,6 +311,7 @@ impl Publisher {
                 }
             }
             if price_change {
+                self.law_count = self.law_count - old_len + next.laws.len();
                 if next.laws.is_empty() {
                     Arc::make_mut(&mut self.segments).remove(&id);
                     removed.insert(id.clone());
@@ -313,27 +328,24 @@ impl Publisher {
             }
         }
 
+        // All offsets refer to the parent. Apply edits back to front so
+        // insertions and withdrawals never move a pending edit.
+        for (start, len, rows) in branch_edits.into_iter().rev() {
+            Arc::make_mut(&mut self.conditional.0).splice(start..start + len, rows);
+        }
         if let Some(start) = shift {
-            let (mut first, mut trigger) = match self.locations.range(..start.clone()).next_back() {
-                Some((id, prior)) => (
-                    prior.first + self.laws(id).len(),
-                    prior.trigger + prior.block.branches.len(),
-                ),
-                None => (0, 0),
+            let mut trigger = match self.locations.range(..start.clone()).next_back() {
+                Some((_, prior)) => prior.trigger + prior.block.branches.len(),
+                None => 0,
             };
-            for (id, loc) in self.locations.range_mut(start..) {
-                if loc.first != first || loc.trigger != trigger {
+            for (_, loc) in self.locations.range_mut(start..) {
+                if loc.trigger != trigger {
                     affected.extend(loc.rows.keys().cloned());
-                    loc.first = first;
                     loc.trigger = trigger;
-                }
-                if let Some(rows) = self.segments.get(id) {
-                    first += rows.len();
                 }
                 trigger += loc.block.branches.len();
             }
-            self.branch_count = trigger;
-            self.law_count = first;
+            debug_assert_eq!(self.conditional.len(), trigger);
         }
         let mut changed = Incidence::new();
         let mut withdrawn = BTreeSet::new();
@@ -351,7 +363,9 @@ impl Publisher {
             for id in owners {
                 let loc = &self.locations[id];
                 let local = &loc.rows[&claim];
-                row.laws.extend(local.laws.iter().map(|i| i + loc.first));
+                if !local.laws.is_empty() {
+                    row.laws.insert(id.clone(), local.laws.clone());
+                }
                 row.conditional
                     .extend(local.conditional.iter().map(|i| i + loc.trigger));
                 if let Some(inputs) = loc.block.guards.get(&claim) {
@@ -386,18 +400,9 @@ impl Publisher {
             segments: self.segments.clone(),
             law_count: self.law_count,
         };
-        let mut conditional = Vec::with_capacity(self.branch_count);
-        for (_, loc) in self.locations.range(
-            SegmentId::Triggers(super::Series {
-                publisher: (Vec::new(), Vec::new()),
-                id: Vec::new(),
-            })..,
-        ) {
-            conditional.extend_from_slice(&loc.block.branches);
-        }
         Ok(Forecast {
             delta,
-            conditional,
+            conditional: self.conditional.clone(),
             regions: self.regions.clone(),
             dependencies: self.guards.clone(),
             refusals,

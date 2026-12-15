@@ -39,6 +39,8 @@ pub(super) struct Directory {
     by_key: BTreeMap<Key, BTreeSet<usize>>,
     pub dirty: BTreeSet<usize>,
     entries: BTreeMap<Name, Entry>,
+    changed: BTreeSet<Name>,
+    pub rebased: bool,
     totals: Refusals,
 }
 
@@ -49,8 +51,17 @@ impl Directory {
         }
     }
 
+    pub fn take_changes(&mut self) -> BTreeSet<Name> {
+        std::mem::take(&mut self.changed)
+    }
+
+    pub fn active(&self, name: &Name) -> impl Iterator<Item = &Arc<LiveBook>> + Clone {
+        self.entries.get(name).into_iter().flat_map(|entry| entry.books.iter()).filter(|m| m.immediate)
+    }
+
     fn remove(&mut self, name: &Name) {
         if let Some(entry) = self.entries.remove(name) {
+            self.changed.insert(name.clone());
             for (reason, count) in entry.refused {
                 let total = self.totals.get_mut(&reason).expect("recorded refusal");
                 *total -= count;
@@ -66,6 +77,7 @@ impl Directory {
         for (reason, count) in &entry.refused {
             *self.totals.entry(reason.clone()).or_default() += count;
         }
+        self.changed.insert(name.clone());
         self.entries.insert(name, entry);
     }
 
@@ -106,6 +118,7 @@ impl Directory {
             .is_none_or(|last| at.monotonic_ns < last.monotonic_ns || at.wall_ns < last.wall_ns);
         if reset {
             *self = Self::default();
+            self.rebased = true;
             self.dirty
                 .extend(index.books.values().map(|entry| entry.slot));
         }

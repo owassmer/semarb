@@ -33,6 +33,24 @@ struct Exposure<'a> {
     next: Option<i64>,
 }
 
+pub(in crate::outcome) struct Template {
+    pub next: i64,
+    claims: Vec<Claim>,
+    guards: Vec<QuoteGuard>,
+    credal: CredalSet,
+}
+
+impl Template {
+    pub fn issue(&self, valid_until_ns: u64) -> ConditionalLaw {
+        ConditionalLaw {
+            claims: self.claims.clone(),
+            guards: self.guards.clone(),
+            valid_until_ns,
+            credal: self.credal.clone(),
+        }
+    }
+}
+
 impl Joint {
     #[cfg(test)]
     pub(in crate::outcome) fn conditional(
@@ -43,10 +61,10 @@ impl Joint {
         mut refuse: impl FnMut(&str),
     ) -> Vec<ConditionalLaw> {
         let mut live = Vec::new();
-        for (next, mut branch) in self.templates(fixings, &mut refuse) {
-            if let Some(end) = uncertainty.and_then(|bound| deadline(next, issued, bound)) {
-                branch.valid_until_ns = end;
-                live.push(branch);
+        for template in self.templates(fixings, &mut refuse) {
+            if let Some(end) = uncertainty.and_then(|bound| deadline(template.next, issued, bound))
+            {
+                live.push(template.issue(end));
             }
         }
         live
@@ -56,7 +74,7 @@ impl Joint {
         &self,
         fixings: &Fixings,
         mut refuse: impl FnMut(&str),
-    ) -> Vec<(i64, ConditionalLaw)> {
+    ) -> Vec<Template> {
         let mut streams = BTreeMap::<&Series, Exposure>::new();
         for ((series, ..), group) in &self.0 {
             let law = &group.calibrated.law;
@@ -98,15 +116,12 @@ impl Joint {
                     }
                 }
                 if !laws.is_empty() {
-                    result.push((
+                    result.push(Template {
                         next,
-                        ConditionalLaw {
-                            claims: stream.affected.iter().cloned().collect(),
-                            guards: vec![(**guard).clone()],
-                            valid_until_ns: 0,
-                            credal: CredalSet { laws },
-                        },
-                    ));
+                        claims: stream.affected.iter().cloned().collect(),
+                        guards: vec![(**guard).clone()],
+                        credal: CredalSet { laws },
+                    });
                 }
             }
         }

@@ -26,11 +26,12 @@ pub(super) struct Links {
 }
 
 impl Links {
-    fn refresh_factors(&mut self, cut: &Cut<'_>, reset: bool) -> BTreeSet<Key> {
-        let mut touched = BTreeSet::new();
-        if let Some(changes) = cut.changes {
-            touched.clone_from(&changes.listings);
-        }
+    fn refresh_factors(
+        &mut self,
+        cut: &Cut<'_>,
+        reset: bool,
+        mut touched: BTreeSet<Key>,
+    ) -> BTreeSet<Key> {
         if !reset && touched.is_empty() {
             return touched;
         }
@@ -49,40 +50,52 @@ impl Links {
                 }
             }
         }
-        for factor in cut
-            .lowered
-            .factors
-            .iter()
-            .chain(&cut.lowered.credal_factors)
-        {
-            if !matches!(factor.allowed, Allowed::Rows(_)) {
-                continue;
+        if let Some(changes) = cut.changes.filter(|_| !reset) {
+            // All indexed rows borrow one immutable relation for this cut.
+            // Pointer identity is local to this fold, never a published key.
+            let mut shared = BTreeMap::new();
+            for target in &touched {
+                for factor in changes.semantic.factors(target) {
+                    if matches!(factor.allowed, Allowed::Rows(_)) {
+                        let row = shared
+                            .entry(std::ptr::from_ref(factor))
+                            .or_insert_with(|| Arc::new(factor.clone()));
+                        self.attach(target, row.clone());
+                    }
+                }
             }
-            let keys: BTreeSet<_> = factor.claims.iter().map(claim_key).collect();
-            let mut shared = None;
-            for target in &keys {
-                if !reset && !touched.contains(target) {
+        } else {
+            for factor in cut
+                .lowered
+                .factors
+                .iter()
+                .chain(&cut.lowered.credal_factors)
+            {
+                if !matches!(factor.allowed, Allowed::Rows(_)) {
                     continue;
                 }
-                touched.insert(target.clone());
-                let row = shared.get_or_insert_with(|| Arc::new(factor.clone()));
-                self.factors
-                    .entry(target.clone())
-                    .or_default()
-                    .push(row.clone());
-                for source in &keys {
-                    self.by_source
-                        .entry(source.clone())
-                        .or_default()
-                        .insert(target.clone());
-                    self.by_label
-                        .entry(source.1.clone())
-                        .or_default()
-                        .insert(source.clone());
+                let shared = Arc::new(factor.clone());
+                for key in factor.claims.iter().map(claim_key).collect::<BTreeSet<_>>() {
+                    self.attach(&key, shared.clone());
+                    touched.insert(key);
                 }
             }
         }
         touched
+    }
+
+    fn attach(&mut self, target: &Key, factor: Arc<JointFactor>) {
+        for source in factor.claims.iter().map(claim_key) {
+            self.by_source
+                .entry(source.clone())
+                .or_default()
+                .insert(target.clone());
+            self.by_label
+                .entry(source.1.clone())
+                .or_default()
+                .insert(source);
+        }
+        self.factors.entry(target.clone()).or_default().push(factor);
     }
 
     fn refresh_domains(&mut self, cut: &Cut<'_>, reset: bool) -> BTreeSet<Name> {
@@ -105,20 +118,29 @@ impl Links {
                 }
             }
         }
-        for menu in &cut.scoped.menus {
+        let positions: BTreeSet<_> = cut
+            .changes
+            .into_iter()
+            .filter(|_| !reset)
+            .flat_map(|change| {
+                change
+                    .names
+                    .iter()
+                    .flat_map(|name| change.menu.positions(name))
+            })
+            .map(|&(scope, _)| scope)
+            .collect();
+        let all = cut
+            .scoped
+            .menus
+            .iter()
+            .take(if reset { cut.scoped.menus.len() } else { 0 });
+        for menu in all.chain(positions.into_iter().map(|i| &cut.scoped.menus[i])) {
             let domain = &menu.domain;
             if domain.claims.len() <= 1 {
                 continue;
             }
             let key = |c: &crate::outcome::world::ClaimEntry| (c.origin.clone(), c.listing.clone());
-            if !reset
-                && !domain
-                    .claims
-                    .iter()
-                    .any(|c| names.is_some_and(|set| set.contains(&key(c))))
-            {
-                continue;
-            }
             let id = key(&domain.claims[0]);
             for claim in &domain.claims {
                 self.incident
@@ -143,8 +165,12 @@ impl Links {
     ) -> BTreeSet<Name> {
         let (market_keys, labels) = inputs;
         let (prior, updates) = publication;
-        let mut targets = self.refresh_factors(cut, reset);
-        let mut dirty = self.refresh_domains(cut, reset);
+        let mut targets = self.refresh_factors(cut, reset, snapshot.listings.clone());
+        let mut dirty = if snapshot.menu_changed {
+            self.refresh_domains(cut, reset)
+        } else {
+            BTreeSet::new()
+        };
         for name in &snapshot.touched {
             if self.factors.contains_key(&name.1) {
                 targets.insert(name.1.clone());

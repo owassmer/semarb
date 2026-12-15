@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import importlib.util
 import json
 import os
@@ -579,19 +580,17 @@ def test_merge_queue_fast_forwards_integration_only_onto_a_candidate_that_contai
     # The old tip no longer fast-forwards anything onto the new one.
     assert runner.advance_integration(r["tip"])["advanced"] is False
 
-    # A gate that already passed without --merge merges when asked again, once.
-    second = _commit(repo, "f.txt", "another\n")
-    vpath = tmp_path / "verdict.json"
-    runner.atomic_write_json(vpath, {"sha": second, "mode": "release-gate", "exit_code": 0, "status": "PASS"})
-    v = runner.merge_onto_cached_verdict(vpath, second)
-    assert v["integration"]["advanced"] is True and runner.integration_tip() == second
-    again = runner.merge_onto_cached_verdict(vpath, second)
-    assert again["integration"] == v["integration"]
-    # A red gate never merges.
-    third = _commit(repo, "g.txt", "red\n")
-    runner.atomic_write_json(vpath, {"sha": third, "mode": "release-gate", "exit_code": 1, "status": "FAIL"})
-    assert "integration" not in runner.merge_onto_cached_verdict(vpath, third)
-    assert runner.integration_tip() == second
+    # A SHA-only pass or failure cannot resolve a new publication with
+    # potentially changed runtime evidence, tools or artifacts.
+    for name in ("VERDICTS_DIR", "DROPPED_DIR", "QUEUE_DIR", "IN_PROGRESS_DIR"):
+        monkeypatch.setattr(runner, name, tmp_path / name)
+    for code in (0, 1):
+        second = _commit(repo, f"f{code}.txt", "another\\n")
+        vpath = runner.VERDICTS_DIR / "release-gate" / f"{second}.json"
+        runner.atomic_write_json(vpath, {"sha": second, "mode": "release-gate", "exit_code": code})
+        job = {"sha": second, "mode": "release-gate", "merge": True}
+        assert runner.enqueue_job(job)["state"] == "queued"
+        assert not vpath.exists() and runner.integration_tip() == candidate
 
 
 def test_ci_py_brings_the_workers_integration_up_to_the_merge_queue(tmp_path: Path) -> None:
@@ -874,13 +873,13 @@ def _fake_gate(runner, mirror: Path, gates: list, *, red_if_tree_has: str = "", 
     """A land gate that is red exactly when the commit's tree holds `red_if_tree_has`."""
 
     def fake_run_ci_job(job):
-        assert job["mode"] == "land-gate" and job["merge"] is False
+        assert job["mode"] == "release-gate" and job["merge"] is False
         gates.append(job["sha"])
         if on_gate is not None:
             on_gate()
         names = _git(mirror, "ls-tree", "--name-only", job["sha"]).split()
         red = bool(red_if_tree_has) and red_if_tree_has in names
-        return {"sha": job["sha"], "mode": "land-gate", "status": "FAIL" if red else "PASS", "exit_code": 1 if red else 0, "lanes": {}}
+        return {"sha": job["sha"], "mode": "release-gate", "status": "FAIL" if red else "PASS", "exit_code": 1 if red else 0, "lanes": {}}
 
     return fake_run_ci_job
 
@@ -1498,6 +1497,7 @@ def _gate_world(tmp_path: Path, monkeypatch):
         "TEST_PRIORITIES": tmp_path / "priorities.toml",
     }.items():
         monkeypatch.setattr(runner, name, value)
+    monkeypatch.setattr(runner, "WORK_DIR", tmp_path / "checkout")
     monkeypatch.setattr(runner, "checkout_commit", lambda sha, log_dir: {"ok": True, "elapsed_ms": 1})
     monkeypatch.setattr(runner, "base_rustflags", lambda work_dir, path_env: ("mold", ""))
     monkeypatch.setattr(runner, "repair_torn_units", lambda dirs: [])
@@ -1548,7 +1548,7 @@ def test_a_release_gate_keeps_the_shipping_target_and_publishes_what_it_tested(t
     assert verdict["status"] == "PASS"
     env = steps[0]["env"]
     assert "SEMARB_XTASK_GATE_LAND" not in env
-    # A release gate runs every test on the binaries it publishes: it reads no record of passes.
+    # Incremental land receipts cannot authorize a shipping binary.
     assert "SEMARB_XTASK_TEST_CACHE" not in env
     assert env["CARGO_TARGET_DIR"] == str(fast / "ci-release")
     assert env["SEMARB_XTASK_CLIPPY_DIR"] == str(fast / "ci-clippy")
@@ -1690,3 +1690,39 @@ def test_shipping_job_reclaims_the_slot_from_a_running_branch(tmp_path, monkeypa
         assert runner.yield_branch_to_release(branch, stop, [lane]) == release["sha"]
         assert lane.result(timeout=5)["stopped"] == stop.reason
     assert (tmp_path / "release.json").exists()
+
+def test_only_an_unheld_descendant_supersedes_an_integration(tmp_path, monkeypatch):
+    world = _land_world(tmp_path, monkeypatch)
+    runner = world["runner"]
+    active = {"mode": "release-gate", "merge": True, "priority": -2, "sha": world["first"]}
+    pending = runner.QUEUE_DIR / "pending.json"
+    runner.atomic_write_json(pending, dict(active, sha=world["base"]))
+    assert runner.release_successor(active) is None
+    runner.atomic_write_json(pending, dict(active, sha=world["second"], merge=False))
+    assert runner.release_successor(active) is None
+    runner.atomic_write_json(pending, dict(active, sha=world["second"]))
+    assert runner.release_successor(active) == world["second"]
+    assert runner.release_successor(dict(active, sha=world["tip"])) is None
+    assert runner.release_successor(dict(active, force=True)) is None
+    assert runner.release_successor(dict(active, all_lanes=True)) is None
+    runner.atomic_write_json(runner.QUEUE_DIR / "active.json", active)
+    assert runner.pick_next_job()[1]["sha"] == world["second"]
+    assert runner.dropped_record_path("release-gate", world["first"]).exists()
+
+
+def test_verified_products_reject_a_different_revision_and_file(tmp_path):
+    runner = _load("ci_runner")
+    binary = tmp_path / "desk"
+    binary.write_bytes(b"product")
+    manifest = tmp_path / "verified.json"
+    sha = "a" * 40
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    payload = {"git_head": sha, "release_binaries": {"executables": {"desk": digest}}}
+    runner.atomic_write_json(manifest, payload)
+    targets = {"desk": "bin"}
+    assert runner.verify_products(manifest, sha, tmp_path, targets) == payload
+    with pytest.raises(ValueError, match="different source"):
+        runner.verify_products(manifest, "b" * 40, tmp_path, targets)
+    binary.write_bytes(b"altered")
+    with pytest.raises(ValueError, match="changed"):
+        runner.verify_products(manifest, sha, tmp_path, targets)

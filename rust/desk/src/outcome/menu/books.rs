@@ -235,6 +235,7 @@ pub struct MenuState {
     pending_listings: BTreeSet<Key>,
     lost_parent: bool,
     roster: BTreeMap<Name, Roster>,
+    exposed: BTreeSet<Name>,
     depth_funding: Arc<[super::super::world::PoolAccount]>,
     prior: BTreeMap<Name, super::WorldDomain>,
     delta: MenuDelta,
@@ -332,8 +333,6 @@ impl MenuState {
         view: &view::Folded,
         now: &UtcInstant,
         bankroll: &super::BankrollState,
-        by_listing: BTreeMap<Name, Vec<usize>>,
-        markets: &mut [Arc<super::LiveBook>],
     ) -> Arc<super::PortfolioInventory> {
         let exposed: BTreeSet<_> = bankroll
             .holdings
@@ -348,26 +347,26 @@ impl MenuState {
             .collect();
         let changed_funding = !Arc::ptr_eq(&self.depth_funding, &self.funding);
         let mut changes = Vec::new();
-        self.roster.retain(|name, old| {
-            let retained = by_listing
-                .get(name)
-                .is_some_and(|ids| ids.iter().any(|&i| markets[i].immediate));
-            if !retained {
-                for account in &old.accounts {
-                    account.plans.invalidate();
-                }
-                changes.push((name.0.clone(), old.agreement.clone(), Vec::new()));
-            }
-            retained
-        });
-        for (name, ids) in &by_listing {
-            let active = ids.iter().map(|&i| &markets[i]).filter(|m| m.immediate);
+        let mut affected = self.directory.take_changes();
+        if std::mem::take(&mut self.directory.rebased) {
+            affected.extend(self.roster.keys().cloned());
+        }
+        affected.extend(exposed.symmetric_difference(&self.exposed).cloned());
+        self.exposed = exposed;
+        for name in affected {
+            let active = self.directory.active(&name);
             let Some(first) = active.clone().next() else {
+                if let Some(old) = self.roster.remove(&name) {
+                    for account in &old.accounts {
+                        account.plans.invalidate();
+                    }
+                    changes.push((name.0, old.agreement, Vec::new()));
+                }
                 continue;
             };
-            let held = exposed.contains(name);
+            let held = self.exposed.contains(&name);
             if !changed_funding
-                && self.roster.get(name).is_some_and(|old| {
+                && self.roster.get(&name).is_some_and(|old| {
                     old.exposed == held
                         && old.accounts.len() == active.clone().count()
                         && old
@@ -414,15 +413,6 @@ impl MenuState {
         // A mirror, standing reservation or authority change can replace a
         // native route even if this listing received no price update.
         for name in self.depth.changed_books() {
-            if let Some(ids) = by_listing.get(name) {
-                for &i in ids {
-                    if markets[i].buy_routes.get().is_some() || markets[i].sell_routes.get().is_some() {
-                        let book = Arc::make_mut(&mut markets[i]);
-                        book.buy_routes.take();
-                        book.sell_routes.take();
-                    }
-                }
-            }
             self.directory.clear_routes(name);
             if let Some(roster) = self.roster.get(name) {
                 for account in &roster.accounts {
