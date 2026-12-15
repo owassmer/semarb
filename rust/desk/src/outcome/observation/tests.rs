@@ -1267,6 +1267,12 @@ fn fixing_boundaries_select_different_wings_and_share_the_interpolated_expiry() 
     let (engines, guards) = market.condition(&brti(), &mut forecast, &knots).unwrap();
     assert!(engines.contains("options surface"));
     assert_eq!(forecast.market.len(), 6);
+    assert!(!forecast.time_weighted);
+    let mut mixed = forecast.clone();
+    mixed.market.clear();
+    mixed.law.realized_variance = true;
+    market.condition(&brti(), &mut mixed, &knots).unwrap();
+    assert!(mixed.time_weighted);
     assert_eq!(guards.len(), 8);
     let law = &forecast.law;
     for (k, left, right) in [

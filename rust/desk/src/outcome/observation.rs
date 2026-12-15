@@ -1551,6 +1551,7 @@ impl Head {
             agreement,
             trigger: None,
             market: BTreeMap::new(),
+            time_weighted: false,
             statistic,
             risk,
         })
@@ -1887,6 +1888,7 @@ pub struct Calibrated {
     /// Keyed by the raw model boundary after contractual rounding. Joint
     /// projection uses each knot's smile even when a different claim added it.
     pub(super) market: BTreeMap<u64, super::upstream::Lognormal>,
+    time_weighted: bool,
     statistic: statistic::Statistic,
     pub law: Law,
     pub stratum: Stratum,

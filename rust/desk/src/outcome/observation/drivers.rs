@@ -946,6 +946,7 @@ struct Lead {
 
 #[derive(Default)]
 pub(super) struct Price {
+    time_weighted: bool,
     pub model: Option<Lognormal>,
     pub engines: BTreeSet<String>,
     pub guards: Vec<QuoteGuard>,
@@ -1065,6 +1066,7 @@ impl Market<'_> {
                 }
                 let levels = calibrated.statistic.thresholds(law, c)?;
                 let price = self.price(series, law, levels);
+                calibrated.time_weighted |= price.time_weighted;
                 if let Some(model) = price.model {
                     calibrated.market.insert(c.to_bits(), model);
                     engines.extend(price.engines);
@@ -1093,6 +1095,7 @@ impl Market<'_> {
             if !law.realized_variance {
                 variance = iv;
             } else {
+                out.time_weighted = true;
                 let span = law.history_seconds.max(0.0);
                 let denom = span + law.exposure_seconds.max(0.0);
                 let w_rv = if denom > 0.0 { span / denom } else { 0.0 };
@@ -1114,7 +1117,10 @@ impl Market<'_> {
                 None => (law.reference, law.reference),
             };
             let Ok(model) = Lognormal::new(mean, variance) else {
-                return Price::default();
+                return Price {
+                    time_weighted: out.time_weighted,
+                    ..Price::default()
+                };
             };
             out.model = Some(model);
         }
