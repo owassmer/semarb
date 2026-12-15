@@ -227,7 +227,7 @@ impl Handle {
         if let Some(plan) = plan {
             let mut withdrawn = Vec::new();
             for (region, column) in plan.columns.iter().enumerate() {
-                if !columns
+                if !*columns
                     .get(column)
                     .ok_or("custody omitted a priced alternative")?
                     || prepared.unavailable.contains_key(column)
