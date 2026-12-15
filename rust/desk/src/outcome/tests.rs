@@ -610,7 +610,7 @@ pub(super) mod decision {
             let (mut input, _, _) = one_take(10);
             let mut menu = input.menus.remove(0);
             menu.alternatives.truncate(1);
-            let key = &mut menu.domain.claims[0].listing;
+            let key = &mut Arc::make_mut(&mut menu.domain).claims[0].listing;
             key.1.push(suffix);
             keys.push(key.clone());
             scoped.menus.push(menu);

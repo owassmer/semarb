@@ -4172,7 +4172,7 @@ mod tests {
             at: stamp,
             chain: [0u8; 32],
             numeraire: usd.clone(),
-            domain,
+            domain: domain.into(),
             inventory: Arc::new(view::liquidity::PortfolioInventory::default()),
             reserved_uses: Arc::new(Vec::new()),
             alternatives: vec![Alternative::hold(), unwind_alt].into(),
