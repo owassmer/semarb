@@ -2183,7 +2183,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     // restore. Authority still comes exclusively from recorded decisions.
     let reactor = reaction::Handle::start(&tape, &ring)?;
     let mut snapshot = reactor.snapshot(&ring)?;
-    let mut market = None;
+    let mut market: Option<market::Feed> = None;
     let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
         .map_err(|e| format!("ring: {e}"))?;
     let mut tally = Tally::new_live()?;
@@ -2319,6 +2319,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             if let Some(made) = finished {
                 searching = None;
                 let made = made.and_then(|mut decision| {
+                    let market = market.as_mut().ok_or("valuation missing market feed")?;
                     conditional::prepare(&mut decision, &mut market.source, &mut snapshot)?;
                     Ok(decision)
                 });
