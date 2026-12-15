@@ -161,6 +161,21 @@ impl OrderRef {
         }
     }
 
+    /// Existential coverage for attribution only. For identical order keys
+    /// the largest read covers the union of covered quantities. Each law
+    /// still contributes its own constraints at its own size.
+    pub fn coverage(orders: &[Self]) -> impl Fn(&Leg) -> bool + '_ {
+        let mut largest = BTreeMap::<_, &Q>::new();
+        for order in orders {
+            let size = largest.entry(order.key()).or_insert(&order.quantity);
+            if order.quantity.compare(size) == Cmp::Greater {
+                *size = &order.quantity;
+            }
+        }
+        move |leg| !largest.is_empty() && largest.get(&OrderKey::of(leg))
+            .is_some_and(|size| leg.quantity.compare(size) != Cmp::Greater)
+    }
+
     /// Whether `leg` is this order at no more than the quantity read.
     pub fn covers(&self, leg: &Leg) -> bool {
         self.key() == OrderKey::of(leg) && leg.quantity.compare(&self.quantity) != Cmp::Greater

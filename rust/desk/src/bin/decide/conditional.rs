@@ -69,7 +69,6 @@ struct Auction<'a> {
     cut: PricingCut<'a>,
     stop: Arc<AtomicBool>,
     funded: OnceLock<Joint>,
-    sleeves: OnceLock<Vec<Sleeve>>,
 }
 
 impl Pricing<'_> {
@@ -87,7 +86,7 @@ impl Pricing<'_> {
             self.rates,
             proposer::factored::envelope::Goal::Publish,
             self.sleeves,
-            Some(self.sleeve_of),
+            None,
             SearchBudget {
                 duration: self
                     .search_budget
@@ -109,7 +108,6 @@ impl Pricing<'_> {
         {
             let interrupted = priced.decision.interrupted_after;
             priced.decision = self.search_remaining(
-                auction,
                 &mut priced.joint,
                 &Armed::new(),
                 self.search_budget.map(|limit| start + limit),
@@ -130,7 +128,7 @@ impl Pricing<'_> {
             self.rates,
             proposer::factored::envelope::Goal::Publish,
             self.sleeves,
-            Some(self.sleeve_of),
+            None,
             SearchBudget {
                 replay_after: Some(0),
                 ..SearchBudget::default()
@@ -164,20 +162,17 @@ impl Pricing<'_> {
     // original problem for the final all-exercised certificate.
     fn search_remaining(
         &self,
-        auction: &Auction<'_>,
         joint: &mut Joint,
         reserved: &Armed,
         deadline: Option<Instant>,
         branch: Option<&ConditionalLaw>,
     ) -> Result<super::Decision, String> {
-        let sleeves = auction
-            .sleeves
-            .get_or_init(|| joint.columns.iter().map(self.sleeve_of).collect());
+        let sleeves = joint.classifications();
         desk::outcome::joint::decide_remaining(
             joint,
             reserved,
             self.sleeves,
-            sleeves,
+            &sleeves,
             &|column| self.unavailable(column, branch),
             deadline,
         )
@@ -846,10 +841,11 @@ pub(super) fn publish(
         branches.push(status);
     }
     let auction = Auction {
-        cut: PricingCut::for_family(input.scoped, input.bankroll, input.credal, input.contingent).maintain(input.funding),
+        cut: PricingCut::for_family(input.scoped, input.bankroll, input.credal, input.contingent)
+            .maintain(input.funding)
+            .with_classifier(input.sleeve_of),
         stop: Arc::default(),
         funded: OnceLock::new(),
-        sleeves: OnceLock::new(),
     };
     if work.is_empty() {
         let priced = input.solve(input.credal, None, start, &auction, |_| {})?;
@@ -1039,7 +1035,6 @@ pub(super) fn publish(
                             };
                             coordinates(joint, &residual)?;
                             let decision = input.search_remaining(
-                                auction,
                                 &mut residual,
                                 reserved,
                                 cutoff,

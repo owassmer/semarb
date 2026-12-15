@@ -90,6 +90,7 @@ pub struct Column {
 
 /// A decision problem assembled from a cut's scopes, ready for the factored search.
 pub struct Joint {
+    classifications: Arc<[Sleeve]>,
     exposure: Arc<ExposureIndex>,
     depth: Arc<depth::Depth>,
     projected: Arc<adverse::Projection>,
@@ -117,6 +118,11 @@ pub struct Joint {
 }
 
 impl Joint {
+    /// Same retained coordinates for all prices and residual resizes of this cut.
+    pub fn classifications(&self) -> Arc<[Sleeve]> {
+        self.classifications.clone()
+    }
+
     pub fn projected_columns(&self) -> usize {
         self.projected.columns()
     }
@@ -1449,6 +1455,7 @@ pub struct PricingCut<'a> {
     funding: std::sync::Mutex<Option<Arc<Funding>>>,
     family: Option<adverse::Family<'a>>,
     state: Option<&'a FundingState>,
+    classifier: Option<&'a (dyn Fn(&Column) -> Sleeve + Sync)>,
 }
 
 /// A completed matrix may outlive its evidence cut. No predictive law,
@@ -1534,6 +1541,7 @@ impl Geometry {
 }
 
 struct Funding {
+    classifications: Arc<[Sleeve]>,
     // One incidence index per immutable menu cut. Every scenario binds
     // through the same native coordinates, including duplicate listings.
     claims: Arc<incidence::Index>,
@@ -1555,7 +1563,7 @@ impl std::ops::Deref for Funding {
 
 impl<'a> PricingCut<'a> {
     pub fn new(scoped: &'a Scoped, bankroll: &'a BankrollState) -> Self {
-        Self { scoped, bankroll, funding: Default::default(), family: None, state: None }
+        Self { scoped, bankroll, funding: Default::default(), family: None, state: None, classifier: None }
     }
 
     pub fn for_family(
@@ -1568,6 +1576,14 @@ impl<'a> PricingCut<'a> {
             family: Some(adverse::Family { active, branches }),
             ..Self::new(scoped, bankroll)
         }
+    }
+
+    /// Classification reads this cut's prediction and incentive evidence.
+    /// It expires with the cut even when the underlying funding matrix survives.
+    pub fn with_classifier(mut self, classify: &'a (dyn Fn(&Column) -> Sleeve + Sync)) -> Self {
+        self.classifier = Some(classify);
+        self.funding = Default::default();
+        self
     }
 
     pub fn maintain(mut self, state: &'a FundingState) -> Self {
@@ -1597,19 +1613,30 @@ impl<'a> PricingCut<'a> {
         if let Some(funding) = &*cache {
             return Ok(funding.clone());
         }
-        let funding = Arc::new(build_funding(self.scoped, self.bankroll, self.family.as_ref(), self.state, budget)?);
+        let funding = Arc::new(build_funding(self, budget)?);
         *cache = Some(funding.clone());
         Ok(funding)
     }
 }
 
-fn build_funding(
-    scoped: &Scoped,
-    bankroll: &BankrollState,
-    family: Option<&adverse::Family<'_>>,
-    state: Option<&FundingState>,
+fn classify_columns(
+    columns: &[Column],
+    classify: &dyn Fn(&Column) -> Sleeve,
     budget: &Budget<'_>,
-) -> Result<Funding, BuildError> {
+) -> Result<Arc<[Sleeve]>, BuildError> {
+    let mut result = Vec::with_capacity(columns.len());
+    for column in columns {
+        budget.check()?;
+        result.push(classify(column));
+    }
+    Ok(result.into())
+}
+
+fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, BuildError> {
+    let scoped = cut.scoped;
+    let bankroll = cut.bankroll;
+    let family = cut.family.as_ref();
+    let state = cut.state;
     let total = bankroll.total_liquid_numeraire()?;
     let scale = power_of_two_scale(&total)?;
     let mut refusals: BTreeMap<String, u64> = scoped.refusals.clone();
@@ -1826,7 +1853,12 @@ fn build_funding(
         Some(value) => value,
         None => Q::one(),
     };
+    let classifications = match cut.classifier {
+        Some(classify) => classify_columns(&geometry.columns, classify, budget)?,
+        None => Arc::default(),
+    };
     Ok(Funding {
+        classifications,
         projected: Arc::new(projected.bind(&claims)),
         claims,
         held,
@@ -2476,6 +2508,7 @@ fn assemble_until(
                   scopes.len(), t_funded - t_start, t_funded.elapsed());
     }
     Ok(Joint {
+        classifications: funding.classifications.clone(),
         exposure: Arc::clone(&funding.exposure),
         depth: funding.depth.clone(),
         projected: funding.projected.clone(),
@@ -2863,7 +2896,11 @@ impl PricingCut<'_> {
         let mut searches = 0usize;
         let mut acted: Option<Priced> = None;
         let mut taken = Vec::new();
-        'pricing: loop {
+        if self.classifier.is_some() && sleeve_of.is_some() {
+            return Err("pricing cut already binds its sleeve classifier".into());
+        }
+        let mut local_sleeves = None;
+        loop {
             let build = if replay_after == Some(searches) {
                 Err(BuildError::Interrupted)
             } else {
@@ -2874,16 +2911,17 @@ impl PricingCut<'_> {
                 Err(BuildError::Invalid(reason)) => return Err(reason),
                 Err(BuildError::Interrupted) => break,
             };
-            let mut col_sleeves = Vec::new();
-            if let Some(classify) = sleeve_of {
-                col_sleeves.reserve(joint.columns.len());
-                for column in joint.columns.iter() {
-                    if budget.check().is_err() {
-                        break 'pricing;
-                    }
-                    col_sleeves.push(classify(column));
-                }
+            if let Some(classify) = sleeve_of.filter(|_| searches == 0) {
+                local_sleeves = match classify_columns(&joint.columns, classify, &budget) {
+                    Ok(rows) => Some(rows),
+                    Err(BuildError::Interrupted) => break,
+                    Err(BuildError::Invalid(reason)) => return Err(reason),
+                };
             }
+            let col_sleeves = match &local_sleeves {
+                Some(rows) => rows.as_ref(),
+                None => joint.classifications.as_ref(),
+            };
             if budget.check().is_err() {
                 break;
             }
@@ -2892,7 +2930,7 @@ impl PricingCut<'_> {
             let reusable = searches == 0 && self.state.is_some() && !joint.columns.is_empty()
                 && self.family.as_ref().is_some_and(|family| std::ptr::eq(family.active, credal));
             let solve = || proposer::factored::with_interrupt(interrupt.clone(), || {
-                fast::decide_exact(&joint, sleeves, &col_sleeves, deadline, goal, None)
+                fast::decide_exact(&joint, sleeves, col_sleeves, deadline, goal, None)
             });
             let decision = if reusable {
                 let funding = match self.funding(&budget) {

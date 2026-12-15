@@ -857,8 +857,9 @@ fn prepare_at(
     let funding = state.funding.clone();
     let concurrent = search_budget.is_some() && !conditional.is_empty();
     Ok(Some(conditional::valuation(concurrent, move |ready| {
+        let covered = desk::outcome::credal::OrderRef::coverage(&predicted_orders);
         let sleeve_of = |col: &Column| -> Sleeve {
-            if col.unit.iter().any(|leg| predicted_orders.iter().any(|order| order.covers(leg))) {
+            if col.unit.iter().any(&covered) {
                 return Sleeve::ZStarLatent;
             }
             match col.kind {
