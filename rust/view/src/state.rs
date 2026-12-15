@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod funding;
 mod readiness;
-pub use readiness::CustodyBinding;
+pub use readiness::{CustodyBinding, CustodyValidity};
 mod orders;
 pub use orders::Executions;
 pub mod keeper;
@@ -8864,11 +8864,15 @@ mod tests {
             price: None,
             details: None,
         };
-        let bind = |v: &View| v.bind_custody(
-            "venue", "account", &[mkt("combo"), mkt("component")], Some("offer"),
-        );
+        let bind = |v: &View| {
+            let inputs = v.bind_custody(
+                "venue", "account", &[mkt("combo"), mkt("component")], Some("offer"),
+            );
+            CustodyBinding::subscribe(std::iter::once(&inputs))
+        };
         state.apply(1, stamp(1), &tender("offer", RfqAction::Created, 2));
         let active = bind(&state.view);
+        state.view.prune_custody_bindings();
         state.apply(2, stamp(2), &tender("other", RfqAction::Created, 1));
         state.apply(3, stamp(3), &tender("offer", RfqAction::Created, 2));
         assert!(active.current());

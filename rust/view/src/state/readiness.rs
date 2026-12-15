@@ -2,6 +2,7 @@
 //! A restored or cloned view cannot prolong an outstanding authorization.
 use super::*;
 use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Ord, PartialOrd, Eq, PartialEq)]
 enum Input {
@@ -14,7 +15,20 @@ enum Input {
 }
 
 #[derive(Default)]
-pub(super) struct Bindings(Mutex<BTreeMap<Input, Arc<()>>>);
+pub(super) struct Bindings(Mutex<BTreeMap<Input, Arc<Subscribers>>>);
+
+#[derive(Default)]
+struct Subscribers(Mutex<Vec<Weak<AtomicBool>>>);
+
+impl Drop for Subscribers {
+    fn drop(&mut self) {
+        for ticket in self.0.get_mut().expect("custody subscriptions").drain(..) {
+            if let Some(valid) = ticket.upgrade() {
+                valid.store(false, Ordering::Release);
+            }
+        }
+    }
+}
 
 impl Clone for Bindings {
     fn clone(&self) -> Self {
@@ -22,12 +36,34 @@ impl Clone for Bindings {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct CustodyBinding(Vec<Weak<()>>);
+pub struct CustodyBinding(Vec<Weak<Subscribers>>);
+
+/// Every member of one alternative observes the same irreversible withdrawal.
+pub struct CustodyValidity(Arc<AtomicBool>);
+
+impl CustodyValidity {
+    pub fn current(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 impl CustodyBinding {
-    pub fn current(&self) -> bool {
-        self.0.iter().all(|token| token.strong_count() != 0)
+    /// A revision between the ledger read and subscription drops the
+    /// publisher. Never attach to a replacement at the same coordinate.
+    pub fn subscribe<'a>(inputs: impl Iterator<Item = &'a Self>) -> CustodyValidity {
+        let valid = Arc::new(AtomicBool::new(true));
+        let mut seen = BTreeSet::new();
+        for input in inputs.flat_map(|binding| binding.0.iter()) {
+            if !seen.insert(input.as_ptr()) {
+                continue;
+            }
+            let Some(publisher) = input.upgrade() else {
+                valid.store(false, Ordering::Release);
+                break;
+            };
+            publisher.0.lock().expect("custody subscriptions").push(Arc::downgrade(&valid));
+        }
+        CustodyValidity(valid)
     }
 }
 
@@ -83,7 +119,11 @@ impl View {
     /// decision. Retain any evidence still referenced by an in-flight write.
     pub fn prune_custody_bindings(&self) {
         self.bindings.0.lock().expect("custody bindings")
-            .retain(|_, token| Arc::weak_count(token) != 0);
+            .retain(|_, token| {
+                let mut watchers = token.0.lock().expect("custody subscriptions");
+                watchers.retain(|weak| weak.strong_count() != 0);
+                !watchers.is_empty() || Arc::weak_count(token) != 0
+            });
     }
 
     pub fn bind_venue(&self, origin: &str, at: &UtcInstant) -> (CustodyBinding, Option<UtcInstant>) {
