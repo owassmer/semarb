@@ -14,7 +14,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use view::{scoped_key, Event, Folded, GuardSource, Key, QuoteGuard};
 
-pub(super) mod hypothesis;
 mod surface;
 mod transport;
 
@@ -24,8 +23,6 @@ const YEAR: f64 = 31_536_000.0;
 pub(super) const INITIAL_VARIANCE: (f64, f64) = (0.20 * 0.20 / YEAR, 1.20 * 1.20 / YEAR);
 // classified(estimated_band): prior precision of empirical calibration, in independent windows.
 pub(super) const PRIOR_WINDOWS: f64 = 32.0;
-// classified(estimated_band): 50 bp residual schedule-alignment risk prior to System One confirmation.
-pub(super) const SCHEDULE_RISK: f64 = 0.005;
 // classified(estimated_band): 50 bp non-executable quote priority and staleness buffer.
 pub(super) const QUOTE_EXECUTION_BUFFER: f64 = 0.005;
 // classified(estimated_band): short-horizon jump/model-failure prior floor (50 bp).
@@ -321,15 +318,13 @@ impl EProcess {
         self.sum_x2 += x * x;
         self.sum_r2 += r2;
         self.sum_e2 += e2;
-        let alpha = risk;
-        if self.log_e <= alpha.ln() {
+        if self.log_e <= risk.ln() {
             self.refuted = true;
         }
     }
 
     fn is_promoted(&self, alpha: f64) -> bool {
-        !self.refuted && self.trials > 0 && self.sum_e2 < self.sum_r2
-            && self.log_e >= -alpha.ln()
+        !self.refuted && self.trials > 0 && self.sum_e2 < self.sum_r2 && self.log_e >= -alpha.ln()
     }
 }
 
@@ -383,10 +378,6 @@ impl Coherence {
 struct Catalog {
     book_meta: BTreeMap<Key, BookMeta>,
     series_aliases: BTreeMap<Vec<u8>, (String, String)>,
-    asset_price_listings: BTreeSet<Key>,
-    fixing_hint_listings: BTreeSet<Key>,
-    agreement_fixing_hint: BTreeSet<Key>,
-    agreement_parents: BTreeMap<Key, Vec<Key>>,
     origins_of_key: BTreeMap<Key, BTreeSet<String>>,
     price_books: BTreeSet<(String, Key)>,
     opaque_books: BTreeSet<(String, Key)>,
@@ -426,77 +417,6 @@ impl Public {
         }
     }
 
-    pub(super) fn has_declarations(&self) -> bool {
-        !self.catalog.book_meta.is_empty()
-    }
-
-    pub(super) fn is_asset_price_listing(&self, key: &Key) -> bool {
-        self.catalog.asset_price_listings.contains(key)
-    }
-
-    pub(super) fn has_fixing_hint(&self, key: &Key) -> bool {
-        if self.catalog.fixing_hint_listings.contains(key)
-            || self.catalog.agreement_fixing_hint.contains(key)
-        {
-            return true;
-        }
-        let mut pending = vec![key];
-        let mut visited = BTreeSet::new();
-        while let Some(current) = pending.pop() {
-            if visited.insert(current) {
-                if self.catalog.agreement_fixing_hint.contains(current) {
-                    return true;
-                }
-                if let Some(parents) = self.catalog.agreement_parents.get(current) {
-                    pending.extend(parents);
-                }
-            }
-        }
-        false
-    }
-
-    pub(super) fn declare_agreement(&mut self, agreement: &Agreement, params: &[Param]) {
-        let key = scoped_key(agreement.id());
-        let mut has_hint = false;
-        let mut parents = Vec::new();
-        for p in params {
-            if matches!(
-                p.quantity.id().code(),
-                b"asset_price_market_type"
-                    | b"index_symbol"
-                    | b"underlying_ticker"
-                    | b"settlement_sources"
-                    | b"settlement_source"
-                    | b"settlement source"
-                    | b"primary rules"
-                    | b"secondary rules"
-            ) {
-                has_hint = true;
-            }
-            if let ParamValue::Agreement { agreement: parent } = &p.value {
-                let pk = scoped_key(parent.id());
-                if pk != key && !parents.contains(&pk) {
-                    parents.push(pk);
-                }
-            }
-        }
-        if !has_hint && parents.is_empty() {
-            return;
-        }
-        let cat = Arc::make_mut(&mut self.catalog);
-        if has_hint {
-            cat.agreement_fixing_hint.insert(key.clone());
-        }
-        if !parents.is_empty() {
-            let entry = cat.agreement_parents.entry(key).or_default();
-            for pk in parents {
-                if !entry.contains(&pk) {
-                    entry.push(pk);
-                }
-            }
-        }
-    }
-
     pub(super) fn index_book(&mut self, origin: &str, key: &Key, wall_ns: u64) {
         let entry = (origin.to_owned(), key.clone());
         if self.catalog.price_books.contains(&entry) {
@@ -505,12 +425,7 @@ impl Public {
             }
             return;
         }
-        if self
-            .catalog
-            .book_meta
-            .get(key)
-            .is_some_and(|m| m.has_legs)
-        {
+        if self.catalog.book_meta.get(key).is_some_and(|m| m.has_legs) {
             return;
         }
         let cat = Arc::make_mut(&mut self.catalog);
@@ -558,51 +473,15 @@ impl Public {
         self.recent_opaque.insert(entry, wall_ns);
     }
 
-    pub(super) fn declare_listing(&mut self, listing: &Agreement, params: &[Param], has_legs: bool) {
+    pub(super) fn declare_listing(
+        &mut self,
+        listing: &Agreement,
+        params: &[Param],
+        has_legs: bool,
+    ) {
         let key = scoped_key(listing.id());
-        let mut has_apt = false;
-        let mut has_hint = false;
-        let mut parents = Vec::new();
-        for p in params {
-            match p.quantity.id().code() {
-                b"asset_price_market_type" => {
-                    has_apt = true;
-                    has_hint = true;
-                }
-                b"index_symbol"
-                | b"underlying_ticker"
-                | b"settlement_sources"
-                | b"settlement_source"
-                | b"settlement source"
-                | b"primary rules"
-                | b"secondary rules" => {
-                    has_hint = true;
-                }
-                _ => {}
-            }
-            if let ParamValue::Agreement { agreement: parent } = &p.value {
-                let pk = scoped_key(parent.id());
-                if pk != key && !parents.contains(&pk) {
-                    parents.push(pk);
-                }
-            }
-        }
         let meta = extract_book_meta(params, has_legs);
         let cat = Arc::make_mut(&mut self.catalog);
-        if has_apt {
-            cat.asset_price_listings.insert(key.clone());
-        }
-        if has_hint {
-            cat.fixing_hint_listings.insert(key.clone());
-        }
-        if !parents.is_empty() {
-            let entry = cat.agreement_parents.entry(key.clone()).or_default();
-            for pk in parents {
-                if !entry.contains(&pk) {
-                    entry.push(pk);
-                }
-            }
-        }
         if let (Some(idx), Some(sym)) = (
             param_text(params, b"index_symbol"),
             param_text(params, b"asset_symbol").or_else(|| param_text(params, b"base_currency")),
@@ -625,7 +504,8 @@ impl Public {
                     let pair = (o, key.clone());
                     cat.price_books.remove(&pair);
                     cat.opaque_books.remove(&pair);
-                    self.opaque_last.retain(|(_, who, k), _| (who, k) != (&pair.0, &pair.1));
+                    self.opaque_last
+                        .retain(|(_, who, k), _| (who, k) != (&pair.0, &pair.1));
                     self.recent_opaque.remove(&pair);
                 }
                 for books in cat.by_base.values_mut() {
@@ -688,8 +568,10 @@ impl Public {
         anchors.0.retain(|(who, key), _| !applies(who, key));
         self.basis.retain(|(_, who, key), _| !applies(who, key));
         self.coherence.retain(|(_, who, key), _| !applies(who, key));
-        self.opaque_last.retain(|(_, who, key), _| !applies(who, key));
-        self.recent_opaque.retain(|(who, key), _| !applies(who, key));
+        self.opaque_last
+            .retain(|(_, who, key), _| !applies(who, key));
+        self.recent_opaque
+            .retain(|(who, key), _| !applies(who, key));
         let cat = Arc::make_mut(&mut self.catalog);
         cat.price_books.retain(|(who, key)| !applies(who, key));
         cat.opaque_books.retain(|(who, key)| !applies(who, key));
@@ -813,8 +695,7 @@ impl Public {
         let ratio_unit = book_mid / spot;
         let ratio_scaled = meta.contract_size.map(|cs| (book_mid / cs) / spot);
         let in_band = |lo: f64, hi: f64| {
-            (lo..=hi).contains(&ratio_unit)
-                || ratio_scaled.is_some_and(|r| (lo..=hi).contains(&r))
+            (lo..=hi).contains(&ratio_unit) || ratio_scaled.is_some_and(|r| (lo..=hi).contains(&r))
         };
         if let (Some(sc), Some(bq)) = (series_counter, meta.quote.as_deref()) {
             if sc == bq {
@@ -853,12 +734,7 @@ impl Public {
             }
             for cell in view.market.cells() {
                 let key = scoped_key(cell.listing.id());
-                if !self
-                    .catalog
-                    .book_meta
-                    .get(&key)
-                    .is_some_and(|m| m.has_legs)
-                {
+                if !self.catalog.book_meta.get(&key).is_some_and(|m| m.has_legs) {
                     self.index_book(&cell.origin, &key, stamp.wall_ns);
                 }
             }
@@ -872,8 +748,6 @@ impl Public {
             } = event
             {
                 self.declare_listing(listing, params, !legs.is_empty());
-            } else if let Event::AgreementTerms { agreement, params } = event {
-                self.declare_agreement(agreement, params);
             } else if let Event::BookSnapshot {
                 origin, listing, ..
             }
@@ -882,12 +756,7 @@ impl Public {
             } = event
             {
                 let key = scoped_key(listing.id());
-                if !self
-                    .catalog
-                    .book_meta
-                    .get(&key)
-                    .is_some_and(|m| m.has_legs)
-                {
+                if !self.catalog.book_meta.get(&key).is_some_and(|m| m.has_legs) {
                     self.index_book(origin, &key, stamp.wall_ns);
                 }
             }
@@ -980,19 +849,10 @@ impl Public {
                 if t.cut >= cut || t.wall_ns > stamp.wall_ns || t.value <= 0.0 {
                     continue;
                 }
-                if !self.quote_compatible(
-                    &series,
-                    series_counter.as_deref(),
-                    &key,
-                    t.value,
-                    spot,
-                ) {
+                if !self.quote_compatible(&series, series_counter.as_deref(), &key, t.value, spot) {
                     continue;
                 }
-                let basis = self
-                    .basis
-                    .entry((series.clone(), origin, key))
-                    .or_default();
+                let basis = self.basis.entry((series.clone(), origin, key)).or_default();
                 if basis.cut != 0 && basis.reference_ms >= at_ms {
                     continue;
                 }
@@ -1067,24 +927,31 @@ impl Public {
                         }
                     } else {
                         let previous = self.opaque_last.insert(coh_key.clone(), (at_ms, t.value));
-                        let (Some(r), Some((ms, pb))) = (r_series, previous) else { continue };
+                        let (Some(r), Some((ms, pb))) = (r_series, previous) else {
+                            continue;
+                        };
                         if prev_disc.is_none_or(|(last, _)| last != ms) || pb <= 0.0 {
                             continue;
                         }
                         let error = (t.value / pb).ln() - r;
                         if error * error < r * r {
                             let alpha = self.risk / super::fk(self.nominations);
-                            self.nominations = self.nominations.checked_add(1)
+                            self.nominations = self
+                                .nominations
+                                .checked_add(1)
                                 .ok_or("observation hypothesis count overflow")?;
                             self.opaque_last.remove(&coh_key);
-                            self.coherence.insert(coh_key, Coherence {
-                                alpha,
-                                last_ms: at_ms,
-                                cut: t.cut,
-                                last_spot: spot,
-                                last_ratio: ratio,
-                                eproc: EProcess::default(),
-                            });
+                            self.coherence.insert(
+                                coh_key,
+                                Coherence {
+                                    alpha,
+                                    last_ms: at_ms,
+                                    cut: t.cut,
+                                    last_spot: spot,
+                                    last_ratio: ratio,
+                                    eproc: EProcess::default(),
+                                },
+                            );
                         }
                     }
                 }
@@ -1093,7 +960,11 @@ impl Public {
         Ok(())
     }
 
-    pub(super) fn at<'a>(&'a self, view: &'a Folded, units: &'a BTreeMap<Series, UnitSpec>) -> Market<'a> {
+    pub(super) fn at<'a>(
+        &'a self,
+        view: &'a Folded,
+        units: &'a BTreeMap<Series, UnitSpec>,
+    ) -> Market<'a> {
         Market {
             view,
             public: self,
@@ -1271,7 +1142,11 @@ impl Market<'_> {
             let Some(t) = touch(&self.view.market, origin, &instrument) else {
                 return;
             };
-            if b.reference_ms != law.reference_ms || t.cut <= b.cut || t.bid <= 0.0 || b.price <= 0.0 {
+            if b.reference_ms != law.reference_ms
+                || t.cut <= b.cut
+                || t.bid <= 0.0
+                || b.price <= 0.0
+            {
                 return;
             }
             let same_quote = match (&series_counter, self.quote_asset_of(key)) {
@@ -1350,5 +1225,33 @@ impl Market<'_> {
             out.model = Some(model);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_small_returns_and_quiet_ticks_count_against_the_same_null() {
+        let rows = super::super::tests::rows();
+        let mut tracking = EProcess::default();
+        let mut reversed = EProcess::default();
+        let alpha = q_f64(&crate::outcome::credal::source_risk(1)) / super::super::fk(0);
+        let prices: Vec<_> = rows.iter().map(|row| q_f64(&row.value)).collect();
+        for pair in prices.windows(2) {
+            let r = (pair[1] / pair[0]).ln();
+            tracking.update(r, r, alpha);
+            reversed.update(r, -r, alpha);
+        }
+        assert!(tracking.is_promoted(alpha));
+        assert!(!reversed.is_promoted(alpha));
+        let before = tracking.log_e;
+        tracking.update(0.0, 0.001, alpha);
+        assert!(tracking.log_e < before);
+        let mut public = Public::new(alpha);
+        public.nominations = tracking.trials;
+        public.reset_basis();
+        assert_eq!(public.nominations, tracking.trials);
     }
 }

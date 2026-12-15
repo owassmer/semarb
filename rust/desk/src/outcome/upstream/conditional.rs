@@ -16,7 +16,10 @@ fn deadline(next_ms: i64, issued: Stamp, uncertainty: u64) -> Option<u64> {
     let next = u64::try_from(next_ms).ok()?.checked_mul(1_000_000)?;
     let latest = issued.wall_ns.checked_add(uncertainty)?;
     let remaining = next.checked_sub(latest)?.checked_sub(1)?;
-    issued.monotonic_ns.checked_add(remaining).filter(|&t| t > issued.monotonic_ns)
+    issued
+        .monotonic_ns
+        .checked_add(remaining)
+        .filter(|&t| t > issued.monotonic_ns)
 }
 
 #[derive(Default)]
@@ -56,8 +59,14 @@ impl Joint {
                 if let Some(regions) = fixings.get(claim) {
                     for region in regions {
                         guarded = true;
-                        stream.next = Some(stream.next.map_or(region.next_sample_ms, |t| t.min(region.next_sample_ms)));
-                        if !region.contains(&region.reference) && !stream.guards.contains(&&region.guard) {
+                        stream.next = Some(
+                            stream
+                                .next
+                                .map_or(region.next_sample_ms, |t| t.min(region.next_sample_ms)),
+                        );
+                        if !region.contains(&region.reference)
+                            && !stream.guards.contains(&&region.guard)
+                        {
                             stream.guards.push(&region.guard);
                         }
                     }
@@ -103,7 +112,12 @@ impl Joint {
 }
 
 impl Group {
-    fn reprice(&self, low: Option<&Q>, high: Option<&Q>, laws: &mut Vec<Law>) -> Result<(), Refusal> {
+    fn reprice(
+        &self,
+        low: Option<&Q>,
+        high: Option<&Q>,
+        laws: &mut Vec<Law>,
+    ) -> Result<(), Refusal> {
         let forecast = self.calibrated.triggered(low, high)?;
         let mut priced = Vec::new();
         for reading in &self.readings {

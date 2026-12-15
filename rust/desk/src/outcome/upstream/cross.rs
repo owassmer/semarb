@@ -149,12 +149,18 @@ pub(in crate::outcome) fn project(
                             continue;
                         }
                     };
-                    if lo.compare(&bound.lower) == Cmp::Greater || hi.compare(&bound.upper) == Cmp::Less {
+                    if lo.compare(&bound.lower) == Cmp::Greater
+                        || hi.compare(&bound.upper) == Cmp::Less
+                    {
                         improved = true;
                         let source = &domain.claims[i];
-                        outputs.entry((&source.origin, &source.listing)).or_default()
+                        outputs
+                            .entry((&source.origin, &source.listing))
+                            .or_default()
                             .push((target.origin.clone(), target.listing.clone()));
-                        if let Some(guards) = direct.get(&(source.origin.clone(), source.listing.clone())) {
+                        if let Some(guards) =
+                            direct.get(&(source.origin.clone(), source.listing.clone()))
+                        {
                             inputs.extend(guards);
                         }
                     }
@@ -164,7 +170,9 @@ pub(in crate::outcome) fn project(
                 if !bound.consistent() {
                     refuse("upstream: conflicting cross-claim forecasts");
                 } else if improved {
-                    let needed = dependencies.entry((target.origin.clone(), target.listing.clone())).or_default();
+                    let needed = dependencies
+                        .entry((target.origin.clone(), target.listing.clone()))
+                        .or_default();
                     for input in inputs {
                         if !needed.contains(input) {
                             needed.push(input.clone());
