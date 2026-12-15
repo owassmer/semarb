@@ -3,7 +3,7 @@
 //! displayed depth each act takes.
 use super::{
     opposite,
-    reward::AnchorQuote,
+    reward::Anchors,
     world::{BankrollState, ClaimEntry, ScopeFactor, WorldDomain},
     Course, Leg, Order, Position, Posting, Resolution,
 };
@@ -319,11 +319,31 @@ struct LiveBook {
     lot: PosQ,
     tick: PosQ,
     units: Q,
+    admits_buy: bool,
     admits_sell: bool,
     immediate: bool,
     resting: bool,
     buy_routes: OnceLock<RouteLadder>,
     sell_routes: OnceLock<RouteLadder>,
+}
+
+impl LiveBook {
+    fn admits(&self, side: Side) -> bool {
+        match side {
+            Side::Buy => self.admits_buy,
+            Side::Sell => self.admits_sell,
+        }
+    }
+}
+
+/// Exact spot reservation debits quote for a purchase and base for a
+/// sale. Every leg needs its own clearing coordinate even in a circuit:
+/// another leg's uncertain execution cannot finance this one.
+fn can_spend(bankroll: &BankrollState, origin: &str, account: &str, asset: &Key) -> bool {
+    bankroll.pools.iter().any(|pool| {
+        pool.origin == origin && pool.account == account && &pool.asset == asset
+            && pool.available_cash.compare(&pool.maintenance_floor) == Cmp::Greater
+    })
 }
 
 /// One alternative per eligible clearing account. They share every
@@ -356,6 +376,17 @@ fn live_books(
         let (venue, lot, tick, units, admits_sell) =
             Fold::venue_for(view, origin, &listing, Some(account), at).map_err(|e| format!("book: venue terms: {e}"))?;
         let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
+        let (admits_buy, admits_sell) = match &venue {
+            Venue::Claim(_) => (true, admits_sell),
+            Venue::Delivery(_, exchange) => {
+                let buy = can_spend(bankroll, origin, account, &scoped_key(exchange.quote.id()));
+                let sell = admits_sell && can_spend(bankroll, origin, account, &scoped_key(exchange.base.id()));
+                if !buy && !sell {
+                    return Err("book: neither delivery debit has spendable collateral".into());
+                }
+                (buy, sell)
+            }
+        };
         let settlement = match &venue {
             Venue::Claim(_) => Some(Arc::new(
                 compiler
@@ -388,6 +419,7 @@ fn live_books(
             lot,
             tick,
             units,
+            admits_buy,
             admits_sell,
             buy_routes: OnceLock::new(),
             sell_routes: OnceLock::new(),
@@ -929,7 +961,7 @@ impl Scoped {
         lowered: &LoweredJointRelation,
         chain: [u8; 32],
         bankroll: &BankrollState,
-        reward_anchors: &BTreeMap<(String, Key, bool), Vec<AnchorQuote>>,
+        reward_anchors: &Anchors,
         at: Stamp,
     ) -> Result<Self, String> {
         let now = view::terms::utc_from_wall_ns(at.wall_ns);
@@ -1264,29 +1296,57 @@ impl Scoped {
     /// over `Γ`: from nothing to the bid displayed now. An asset held to the horizon can be worth
     /// anything down to nothing, and no declaration bounds it above zero; only evidence values
     /// it higher. Its upper end is the bid where a book displays one, and its pool's rate else.
-    fn asset_bounds<'a>(
+    fn asset_bounds(
         bankroll: &BankrollState,
-        markets: impl Iterator<Item = &'a LiveBook>,
+        books: &[&LiveBook],
+        claims: &[ClaimEntry],
+        working: &[BoundWorking],
+        rewards: &Anchors,
     ) -> Vec<(Key, [Q; 2])> {
-        let mut bounds: BTreeMap<Key, [Q; 2]> = BTreeMap::new();
-        for m in markets {
-            if let Venue::Delivery(_, exch) = &*m.venue {
-                let base = scoped_key(exch.base.id());
-                if scoped_key(exch.quote.id()) == bankroll.numeraire && base != bankroll.numeraire {
+        // Project only variables that no posting in this scope can read.
+        // A wallet elsewhere cannot double every local claim's world set.
+        let mut used = BTreeSet::new();
+        let mut bounds = BTreeMap::new();
+        for claim in claims {
+            used.insert(scoped_key(claim.settlement.asset.id()));
+        }
+        for m in books {
+            if let Some(assets) = rewards.assets.get(&m.key) {
+                used.extend(assets.iter().cloned());
+            }
+            if let Venue::Delivery(_, exchange) = &*m.venue {
+                let base = scoped_key(exchange.base.id());
+                let quote = scoped_key(exchange.quote.id());
+                if quote == bankroll.numeraire && base != bankroll.numeraire {
                     if let Some(bid) = m.bids.first() {
-                        bounds.entry(base).or_insert([Q::zero(), bid.price.clone()]);
+                        bounds.entry(base.clone()).or_insert([Q::zero(), bid.price.clone()]);
                     }
                 }
+                used.insert(base);
+                used.insert(quote);
             }
         }
-        for p in &bankroll.pools {
-            if p.asset != bankroll.numeraire {
-                bounds
-                    .entry(p.asset.clone())
-                    .or_insert([Q::zero(), p.numeraire_rate.clone()]);
+        for (order, _) in working {
+            if let Some(Venue::Delivery(_, exchange)) = order.leg.venue().map(|v| &**v) {
+                used.insert(scoped_key(exchange.base.id()));
+                used.insert(scoped_key(exchange.quote.id()));
             }
         }
+        Self::include_pool_marks(bankroll, &used, &mut bounds);
         bounds.into_iter().collect()
+    }
+
+    fn include_pool_marks(
+        bankroll: &BankrollState,
+        used: &BTreeSet<Key>,
+        bounds: &mut BTreeMap<Key, [Q; 2]>,
+    ) {
+        for pool in &bankroll.pools {
+            if pool.asset != bankroll.numeraire && used.contains(&pool.asset) {
+                bounds.entry(pool.asset.clone())
+                    .or_insert_with(|| [Q::zero(), pool.numeraire_rate.clone()]);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1307,7 +1367,7 @@ impl Scoped {
         inventory: &Arc<LiquidityInventory>,
         reserved: &Arc<Vec<RouteUse>>,
         refusals: &mut BTreeMap<String, u64>,
-        reward_anchors: &BTreeMap<(String, Key, bool), Vec<AnchorQuote>>,
+        reward_anchors: &Anchors,
     ) -> Result<Menu, String> {
         let books: Vec<&LiveBook> = scope.iter().map(|&i| &markets[i]).collect();
         let mut claims: Vec<ClaimEntry> = Vec::new();
@@ -1334,7 +1394,7 @@ impl Scoped {
             }
         }
         let factors = scope_factors(lowered, factors_by_claim, &claims, refusals)?;
-        let bounds = Self::asset_bounds(bankroll, books.iter().copied());
+        let bounds = Self::asset_bounds(bankroll, &books, &claims, &working, reward_anchors);
         let domain = WorldDomain::compile(claims, &factors, &bounds)
             .map_err(|e| format!("world domain: {e}"))?;
         let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
@@ -1399,7 +1459,7 @@ impl Scoped {
                 }
             }
             for side in [Side::Buy, Side::Sell] {
-                if side == Side::Sell && !m.admits_sell {
+                if !m.admits(side) {
                     continue;
                 }
                 // Takes at every displayed level: the order at each level's
@@ -1471,7 +1531,7 @@ impl Scoped {
                     candidate_limits.push((inside, None));
                 }
                 if let Some(anchors) =
-                    reward_anchors.get(&(m.origin.clone(), m.key.clone(), side == Side::Buy))
+                    reward_anchors.quotes.get(&(m.origin.clone(), m.key.clone(), side == Side::Buy))
                 {
                     for a in anchors {
                         let aligned = round.apply(&m.tick, &a.limit);
@@ -1503,27 +1563,31 @@ impl Scoped {
                             continue;
                         }
                     };
-                    // What one least fill reserves, and how many the pool covers.
-                    let mut per_lot = Q::zero();
-                    let mut pool_cash = None;
-                    for p in one.0.reserve()? {
-                        if p.amount.is_negative() {
-                            per_lot = per_lot.add(&p.amount.neg());
-                            pool_cash = bankroll
-                                .pools
-                                .iter()
-                                .find(|pool| pool.origin == p.origin && pool.account == m.account && pool.asset == p.asset)
-                                .map(|pool| pool.available_cash.sub(&pool.maintenance_floor));
+                    // A base debit and a quote fee draw on different
+                    // pools. Intersect their affordable counts in lots.
+                    let debits = match super::joint::reservation(bankroll, std::slice::from_ref(&one.0)) {
+                        Ok(debits) => debits,
+                        Err(reason) => {
+                            refuse(format!("quote: {reason}"));
+                            continue;
+                        }
+                    };
+                    let mut capacity: Option<Q> = None;
+                    for (pool, debit) in bankroll.pools.iter().zip(&debits) {
+                        if debit.is_positive() {
+                            let available = pool.available_cash.sub(&pool.maintenance_floor);
+                            let lots = proposer::qmath::q_div(&available, debit).map_err(|e| e.to_string())?;
+                            capacity = Some(match capacity {
+                                Some(prior) => prior.min(&lots),
+                                None => lots,
+                            });
                         }
                     }
-                    let (Some(cash), true) = (pool_cash, per_lot.is_positive()) else {
+                    let Some(capacity) = capacity else {
                         refuse("quote: no pool reserves it".into());
                         continue;
                     };
-                    let most = Rounding::Down.apply(
-                        &PosQ::one(),
-                        &proposer::qmath::q_div(&cash, &per_lot).map_err(|e| e.to_string())?,
-                    );
+                    let most = Rounding::Down.apply(&PosQ::one(), &capacity);
                     let max_qty = lot_mul(&m.lot, &most);
                     let range = match conditions.lots(&m.lot, &limit, &max_qty) {
                         Ok(range) => range,
@@ -1644,7 +1708,7 @@ fn circuits(
             (Side::Buy, m.asks.first(), quote_v, base_v),
             (Side::Sell, m.bids.first(), base_v, quote_v),
         ] {
-            if side == Side::Sell && !m.admits_sell {
+            if !m.admits(side) {
                 continue;
             }
             let Some(level) = level else {
@@ -1773,5 +1837,46 @@ fn circuits(
             refuse(format!("circuit: {reason}"));
             Vec::new()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outcome::world::PoolAccount;
+
+    #[test]
+    fn only_posting_assets_expand_the_scope_and_displayed_marks_take_precedence() {
+        let key = |name: &[u8]| (b"asset".to_vec(), name.to_vec());
+        let usd = key(b"USD");
+        let token = key(b"token");
+        let credit = key(b"credit");
+        let pools = [usd.clone(), token.clone(), credit.clone(), key(b"unrelated")]
+            .into_iter()
+            .map(|asset| PoolAccount {
+                origin: "venue".into(),
+                account: "wallet".into(),
+                asset,
+                available_cash: Q::one(),
+                numeraire_rate: Q::one(),
+                maintenance_floor: Q::zero(),
+            })
+            .collect();
+        let bankroll = BankrollState::new(usd.clone(), pools, vec![], vec![]).unwrap();
+        assert!(can_spend(&bankroll, "venue", "wallet", &token));
+        assert!(!can_spend(&bankroll, "venue", "other", &token));
+        assert!(!can_spend(&bankroll, "venue", "wallet", &key(b"absent")));
+        let empty = Scoped::asset_bounds(&bankroll, &[], &[], &[], &Anchors::default());
+        assert!(empty.is_empty());
+        let used = BTreeSet::from([usd, token.clone(), credit.clone()]);
+        let bid = Q::from_u64(2);
+        let mut bounds = BTreeMap::from([(token.clone(), [Q::zero(), bid.clone()])]);
+        Scoped::include_pool_marks(&bankroll, &used, &mut bounds);
+        assert_eq!(bounds.len(), 2);
+        assert!(bounds[&token][1] == bid);
+        assert!(bounds[&credit][1] == Q::one());
+        let marks: Vec<_> = bounds.into_iter().collect();
+        let domain = WorldDomain::compile(vec![], &[], &marks).unwrap();
+        assert_eq!(domain.worlds.len(), 4);
     }
 }

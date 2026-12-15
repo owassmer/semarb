@@ -98,7 +98,7 @@ pub struct WorldPoint {
     /// Per claim in [`WorldDomain::claims`].
     pub basis_tags: Vec<RuleBasisTag>,
     /// Per non-numeraire asset in [`WorldDomain::assets`].
-    pub asset_marks: Vec<AssetMark>,
+    pub asset_marks: Arc<[AssetMark]>,
 }
 
 /// Coupled admissible world set `Γ` for a decision scope.
@@ -342,6 +342,8 @@ impl WorldDomain {
             mark_combos = next;
         }
 
+        let mark_combos: Vec<Arc<[AssetMark]>> =
+            mark_combos.into_iter().map(Arc::from).collect();
         let mut worlds = Vec::with_capacity(assignments.len() * mark_combos.len());
         for assign in &assignments {
             let mut resolutions = Vec::with_capacity(n_claims);

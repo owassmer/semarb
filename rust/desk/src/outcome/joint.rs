@@ -530,8 +530,44 @@ fn rate_of<'a>(rates: &'a BTreeMap<view::state::AccountKey, Q>, origin: &str, ac
     }
 }
 
+fn bind_account(bankroll: &BankrollState, leg: &mut Leg) -> Result<(), String> {
+    if leg.account.is_none() {
+        let k = bankroll.pool_index(&leg.origin, None, &leg.asset()?)?;
+        leg.account = Some(bankroll.pools[k].account.clone());
+    }
+    Ok(())
+}
+
+/// Bind funding before adding a column. An unavailable debit or an
+/// unmarked receipt rejects the complete new alternative, including
+/// every leg in a conversion circuit. Existing obligations stay binding.
+fn funded_unit(
+    bankroll: &BankrollState,
+    domain: &WorldDomain,
+    legs: &[Leg],
+    lots: &[PosQ],
+) -> Result<(Vec<Leg>, Q, Vec<Q>), String> {
+    let (mut unit, units) = unit_of(legs, lots)?;
+    for leg in &mut unit {
+        bind_account(bankroll, leg)?;
+        if let Some(crate::markout::cash::Venue::Delivery(_, exchange)) =
+            leg.venue().map(|venue| &**venue)
+        {
+            for asset in [exchange.base.id(), exchange.quote.id()] {
+                let key = view::scoped_key(asset);
+                if key != bankroll.numeraire && !domain.assets.contains(&key) {
+                    bankroll.pool_index(&leg.origin, leg.account.as_deref(), &key)
+                        .map_err(|_| "delivery lacks a numeraire mark")?;
+                }
+            }
+        }
+    }
+    let debits = reservation(bankroll, &unit)?;
+    Ok((unit, units, debits))
+}
+
 /// Every pool's worst-case debit for one unit of an act.
-fn reservation(bankroll: &BankrollState, unit: &[Leg]) -> Result<Vec<Q>, String> {
+pub(super) fn reservation(bankroll: &BankrollState, unit: &[Leg]) -> Result<Vec<Q>, String> {
     let mut reserved = vec![Q::zero(); bankroll.pools.len()];
     for leg in unit {
         for p in leg.reserve()? {
@@ -870,6 +906,7 @@ pub fn assemble(
         by_order.get(&key).into_iter().flatten().copied()
     };
     let mut columns: Vec<Column> = Vec::new();
+    let mut reserved = Vec::new();
     // Per scope: the columns on it, in column order.
     let mut on_scope: Vec<Vec<usize>> = vec![Vec::new(); scoped.menus.len()];
     for (s, menu) in scoped.menus.iter().enumerate() {
@@ -877,8 +914,9 @@ pub fn assemble(
             if alt.kind == ActKind::Hold {
                 continue;
             }
-            match unit_of(&alt.legs, &alt.lots) {
-                Ok((unit, units)) => {
+            match funded_unit(bankroll, &menu.domain, &alt.legs, &alt.lots) {
+                Ok((unit, units, debits)) => {
+                    reserved.push(debits);
                     on_scope[s].push(columns.len());
                     columns.push(Column {
                         source: Source::Menu {
@@ -895,6 +933,9 @@ pub fn assemble(
             }
         }
         for working in &menu.working {
+            let mut leg = working.leg.clone();
+            bind_account(bankroll, &mut leg)?;
+            reserved.push(reservation(bankroll, std::slice::from_ref(&leg))?);
             on_scope[s].push(columns.len());
             columns.push(Column {
                 source: Source::Working {
@@ -902,21 +943,10 @@ pub fn assemble(
                     order: working.order,
                 },
                 kind: ActKind::CancelOrder,
-                unit: vec![working.leg.clone()],
+                unit: vec![leg],
                 units: Q::one(),
                 hold: Q::one(),
             });
-        }
-    }
-
-    // A leg carried from an account-free constructor may only be bound
-    // implicitly if its funding coordinate is unique.
-    for column in &mut columns {
-        for leg in &mut column.unit {
-            if leg.account.is_none() {
-                let k = bankroll.pool_index(&leg.origin, None, &leg.asset()?)?;
-                leg.account = Some(bankroll.pools[k].account.clone());
-            }
         }
     }
 
@@ -925,11 +955,9 @@ pub fn assemble(
         entries: BTreeMap::new(),
         bounds: Vec::new(),
     };
-    let mut reserved: Vec<Vec<Q>> = Vec::with_capacity(columns.len());
     for (c, column) in columns.iter().enumerate() {
         let r = rows.row(column.units.clone());
         rows.add(r, c, Q::one());
-        reserved.push(reservation(bankroll, &column.unit)?);
     }
     constrain_exits(&mut rows, bankroll, &columns)?;
     let mut pool_rows: Vec<Option<usize>> = vec![None; bankroll.pools.len()];

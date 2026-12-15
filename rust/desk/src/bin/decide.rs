@@ -683,7 +683,7 @@ fn prepare_at(
     // Opportunity costs come from marginal constraints on today's actions.
     let rates = BTreeMap::new();
     let t0 = Instant::now();
-    let anchors = rewards.anchors(view, &now);
+    let anchors = rewards.anchors(view, &now, issued.monotonic_ns);
     let mut scoped = Scoped::from_view(view, compiler, lowered, chain, &bankroll, &anchors, issued)?;
     let t1 = Instant::now();
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
@@ -781,7 +781,7 @@ fn prepare_at(
                 ActKind::ConversionCircuit | ActKind::CoupledBasket => Sleeve::CrossVenueIntl,
                 ActKind::PassiveQuote => {
                     if let Some(leg) = col.unit.first() {
-                        if anchors.contains_key(&(
+                        if anchors.quotes.contains_key(&(
                             leg.origin.clone(),
                             leg.listing.clone(),
                             leg.side == Side::Buy,

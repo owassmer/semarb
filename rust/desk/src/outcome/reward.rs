@@ -825,6 +825,14 @@ fn best_reserve_efficient_price(
     best_p
 }
 
+/// A credit can settle in a different asset from the traded claim.
+/// Include those marks even for prices chosen away from the anchor.
+#[derive(Default)]
+pub struct Anchors {
+    pub quotes: BTreeMap<(String, Key, bool), Vec<AnchorQuote>>,
+    pub(super) assets: BTreeMap<Key, BTreeSet<Key>>,
+}
+
 /// One active reward program's anchor price and concave sizing knee (`S / m`: matching the
 /// competing book's score for 50% pool share, raised where needed to clear `minimum_payout` over
 /// the remaining period, and capped at `target_size` where declared).
@@ -892,7 +900,7 @@ struct Window {
     filled: bool,
 }
 
-type Seat = (String, Key, bool);
+type Windows = BTreeMap<(String, bool), Vec<Option<Window>>>;
 
 /// The programs the tape has stated and the counts of what a quote joining the touch retained.
 #[derive(Default)]
@@ -904,7 +912,7 @@ pub struct Rewards {
     programs: BTreeMap<Key, Program>,
     of_market: BTreeMap<Key, Vec<Key>>,
     // Per origin, program and side: the open window of each octave.
-    open: BTreeMap<Seat, Vec<Option<Window>>>,
+    open: BTreeMap<Key, Windows>,
     pub kinds: BTreeMap<Kind, Count>,
     // Origins whose prints have been observed since the last interruption.
     printed: BTreeSet<String>,
@@ -1175,13 +1183,15 @@ impl Rewards {
     /// clock or an unrelated update cannot extend a resting trial.
     pub fn observe_book(&mut self, view: &Folded, origin: &str, listing: &exact::name::Agreement) {
         let key = scoped_key(listing.id());
-        if !self.of_market.contains_key(&key) {
+        let Some(programs) = self.of_market.get(&key) else {
             return;
-        }
+        };
         let Some(book) = view.market.book(origin, listing) else {
-            self.open.retain(|(venue, id, _), _| {
-                venue != origin || !self.programs.get(id).is_some_and(|p| p.market == key)
-            });
+            for id in programs {
+                if let Some(seats) = self.open.get_mut(id) {
+                    seats.retain(|(venue, _), _| venue != origin);
+                }
+            }
             return;
         };
         let at = book.updated_at;
@@ -1224,7 +1234,9 @@ impl Rewards {
                 continue;
             };
             if !program.active(now) {
-                self.open.retain(|(at, of, _), _| at != origin || of != &id);
+                if let Some(seats) = self.open.get_mut(&id) {
+                    seats.retain(|(at, _), _| at != origin);
+                }
                 continue;
             }
             self.score(origin, &id, &program, &tick, &bids, &asks, now_ns, now);
@@ -1233,16 +1245,26 @@ impl Rewards {
 
     /// State a program under the name of its agreement.
     pub fn state(&mut self, id: Key, program: Program) {
+        if let Some(previous) = self.programs.get(&id) {
+            if previous == &program {
+                return;
+            }
+            // Keep completed counts, discard just this agreement's trials.
+            self.open.remove(&id);
+            if previous.market != program.market {
+                if let Some(ids) = self.of_market.get_mut(&previous.market) {
+                    ids.retain(|key| key != &id);
+                    if ids.is_empty() {
+                        self.of_market.remove(&previous.market);
+                    }
+                }
+            }
+        }
         let listed = self.of_market.entry(program.market.clone()).or_default();
         if !listed.contains(&id) {
             listed.push(id.clone());
         }
-        if self.programs.get(&id) != Some(&program) {
-            // Restated terms: what was counted under the old ones stands, and the windows open
-            // under them are let go.
-            self.open.retain(|(_, of, _), _| of != &id);
-            self.programs.insert(id, program);
-        }
+        self.programs.insert(id, program);
     }
 
     /// A print on `market` at `origin`: every open window whose quote it traded at or through
@@ -1256,10 +1278,11 @@ impl Rewards {
             return;
         };
         for program in programs {
+            let Some(seats) = self.open.get_mut(program) else {
+                continue;
+            };
             for buy in [true, false] {
-                let Some(windows) = self
-                    .open
-                    .get_mut(&(origin.to_owned(), program.clone(), buy))
+                let Some(windows) = seats.get_mut(&(origin.to_owned(), buy))
                 else {
                     continue;
                 };
@@ -1310,7 +1333,9 @@ impl Rewards {
             let mut closed: Vec<(u32, bool, bool, u128, Option<u8>)> = Vec::new();
             let windows = self
                 .open
-                .entry((origin.to_owned(), id.clone(), buy))
+                .entry(id.clone())
+                .or_default()
+                .entry((origin.to_owned(), buy))
                 .or_default();
             let mut octave = 0u32;
             while let Some(horizon) = horizon_ns(octave) {
@@ -1415,9 +1440,9 @@ impl Rewards {
     /// by `(origin, market, buy)`. `Scoped::from_view` includes these beside `[touch, touch + 1 tick]`
     /// sized to the pool's concave efficiency knee `S / m` rather than saturating a thin pool with
     /// 100% of cash.
-    pub fn anchors(&self, view: &Folded, at: &UtcInstant) -> BTreeMap<(String, Key, bool), Vec<AnchorQuote>> {
+    pub fn anchors(&self, view: &Folded, at: &UtcInstant, issued_ns: u64) -> Anchors {
         let now = &at.ticks_ns().to_q();
-        let mut out: BTreeMap<(String, Key, bool), Vec<AnchorQuote>> = BTreeMap::new();
+        let mut out = Anchors::default();
         if self.of_market.is_empty() {
             return out;
         }
@@ -1428,10 +1453,22 @@ impl Rewards {
             let Some(book) = &cell.book else {
                 continue;
             };
+            // The menu records the book refusal. No resting alternative
+            // can consume an anchor from this observation.
+            if super::menu::current_at(book.updated_at.monotonic_ns, issued_ns, false).is_err() {
+                continue;
+            }
             let market = scoped_key(cell.listing.id());
             let Some(ids) = self.of_market.get(&market) else {
                 continue;
             };
+            for id in ids {
+                if let Some(program) = self.programs.get(id) {
+                    if program.active(now) {
+                        out.assets.entry(market.clone()).or_default().insert(program.asset.clone());
+                    }
+                }
+            }
             let Some((tick, step_info)) =
                 Self::venue_grid(view, &cell.origin, &cell.listing, at)
             else {
@@ -1494,7 +1531,7 @@ impl Rewards {
                         }
                         q_target.is_positive().then_some(q_target)
                     });
-                    let entry = out
+                    let entry = out.quotes
                         .entry((cell.origin.clone(), market.clone(), buy))
                         .or_default();
                     if let Some(existing) = entry.iter_mut().find(|a| a.limit == limit) {
@@ -1535,15 +1572,15 @@ impl Rewards {
             cohorts.entry(group(kind)).or_default().include(count.retained()?);
         }
         let mut seen = BTreeSet::new();
-        // Every full book of a market some program names, by where it is and its listing.
-        let mut books: BTreeMap<(String, Key), &view::market::Cell> = BTreeMap::new();
-        for cell in view.market.cells() {
-            let listing = scoped_key(cell.listing.id());
-            if cell.book.is_some() && self.of_market.contains_key(&listing) {
-                books.insert((cell.origin.clone(), listing), cell);
-            }
+        // Scope-local lifetime bounds depth storage. One walk serves
+        // all quote prices and sizes on this book, program and tick grid.
+        struct Display {
+            bids: Vec<BookLevel>,
+            asks: Vec<BookLevel>,
+            walks: BTreeMap<Key, (PosQ, Walk, Walk)>,
         }
         for menu in &scoped.menus {
+            let mut displays = BTreeMap::new();
             for alternative in &menu.alternatives {
                 let [leg] = alternative.legs.as_slice() else {
                     continue;
@@ -1551,19 +1588,24 @@ impl Rewards {
                 if alternative.kind != ActKind::PassiveQuote || leg.mode.immediate() {
                     continue;
                 }
-                let Some(programs) = self.of_market.get(&leg.listing).cloned() else {
+                let Some(programs) = self.of_market.get(&leg.listing) else {
                     continue;
                 };
                 let buy = leg.side == Side::Buy;
-                let Some(book) = books
-                    .get(&(leg.origin.clone(), leg.listing.clone()))
-                    .and_then(|cell| cell.book.as_ref())
-                else {
+                let display = displays.entry((&leg.origin, &leg.listing)).or_insert_with(|| {
+                    let listing = exact::name::Agreement::of(exact::name::Scoped::of(
+                        &leg.listing.0, &leg.listing.1,
+                    ));
+                    view.market.book(&leg.origin, &listing).map(|book| Display {
+                        bids: book.bids.iter().collect(),
+                        asks: book.asks.iter().collect(),
+                        walks: BTreeMap::new(),
+                    })
+                });
+                let Some(Display { bids, asks, walks }) = display else {
                     refuse("reward: a program's market shows no full book to walk");
                     continue;
                 };
-                let bids: Vec<BookLevel> = book.bids.iter().collect();
-                let asks: Vec<BookLevel> = book.asks.iter().collect();
                 // The funded leg already resolved the applicable grid
                 // for its clearing account at this precise decision cut.
                 let Some(venue) = leg.venue() else {
@@ -1589,9 +1631,9 @@ impl Rewards {
                 // Per program active now where `leg.limit` earns positive score (`m > 0`, covering
                 // both anchor and `#2869` ceil-to-cent reserve-optimal prices): what the whole
                 // quote earns per second at full retention, the seconds left, and its period end.
-                let mut active: Vec<(Program, Q, Q, Q)> = Vec::new();
+                let mut active: Vec<(&Program, Q, Q, Q)> = Vec::new();
                 let mut any_active_program = false;
-                for id in &programs {
+                for id in programs {
                     let Some(program) = self.programs.get(id) else {
                         continue;
                     };
@@ -1599,23 +1641,28 @@ impl Rewards {
                         continue;
                     };
                     any_active_program = true;
-                    let (own, other, levels) = {
-                        let bid_walk = walk(program, &tick, true, &bids);
-                        let ask_walk = walk(program, &tick, false, &asks);
-                        if buy {
-                            (bid_walk, ask_walk, &bids)
-                        } else {
-                            (ask_walk, bid_walk, &asks)
-                        }
+                    let score = || (
+                        tick.clone(),
+                        walk(program, &tick, true, bids),
+                        walk(program, &tick, false, asks),
+                    );
+                    let pair = walks.entry(id.clone()).or_insert_with(score);
+                    if pair.0 != tick {
+                        *pair = score();
+                    }
+                    let (own, other, levels) = if buy {
+                        (&pair.1, &pair.2, bids.as_slice())
+                    } else {
+                        (&pair.2, &pair.1, asks.as_slice())
                     };
                     if own.anchor.is_none() {
                         continue;
                     }
-                    if !counts(program, &own, &other) {
+                    if !counts(program, own, other) {
                         refuse("reward: the book's snapshot does not count for its program now");
                         continue;
                     }
-                    let m = multiplier(program, &tick, buy, levels, &own, &leg.limit);
+                    let m = multiplier(program, &tick, buy, levels, own, &leg.limit);
                     if !m.is_positive() {
                         continue;
                     }
@@ -1628,7 +1675,7 @@ impl Rewards {
                         .mul(&mine.over(Sign::Pos, &all))
                         .over(Sign::Pos, &program.snapshot_seconds);
                     let left = effective_end_ns.sub(now).over(Sign::Pos, &per_second);
-                    active.push((program.clone(), rate, left, period_end_ns));
+                    active.push((program, rate, left, period_end_ns));
                 }
                 if active.is_empty() {
                     if any_active_program {
@@ -1894,6 +1941,30 @@ mod tests {
     }
 
     #[test]
+    fn restatement_removes_only_its_own_trials_and_previous_market_binding() {
+        let mut rewards = Rewards::default();
+        let mut p = program(1000, q(1, 2), Q::zero(), false, None);
+        let id = scoped_key(Agreement::of(Name::of(b"program", b"first")).id());
+        let other = scoped_key(Agreement::of(Name::of(b"program", b"second")).id());
+        let bids = [level(q(50, 100), 1000)];
+        let asks = [level(q(52, 100), 1000)];
+        let now = Q::from_u64(NS_PER_SECOND);
+        rewards.print("control", &market(), &q(51, 100), &Q::zero());
+        for key in [&id, &other] {
+            rewards.state(key.clone(), p.clone());
+            rewards.score("control", key, &p, &cent(), &bids, &asks, NS_PER_SECOND, &now);
+        }
+        rewards.state(id.clone(), p.clone());
+        assert!(rewards.open.contains_key(&id));
+        p.market = scoped_key(Agreement::of(Name::of(b"control market", b"new")).id());
+        rewards.state(id.clone(), p.clone());
+        assert!(!rewards.open.contains_key(&id));
+        assert!(rewards.open.contains_key(&other));
+        assert_eq!(rewards.of_market[&market()], vec![other]);
+        assert_eq!(rewards.of_market[&p.market], vec![id]);
+    }
+
+    #[test]
     fn a_followed_quote_retains_its_share_as_the_others_scores_grow_and_nothing_once_it_may_have_filled(
     ) {
         let p = program(1000, q(1, 2), Q::zero(), false, None);
@@ -1906,7 +1977,7 @@ mod tests {
         let second = NS_PER_SECOND;
         let t = |k: u64| Q::from_u64(k * second);
         rewards.score("control", &id, &p, &cent(), &bids, &asks, second, &t(1));
-        assert!(rewards.open.values().all(|w| w.iter().all(Option::is_none)));
+        assert!(rewards.open.values().flat_map(|seats| seats.values()).all(|w| w.iter().all(Option::is_none)));
         rewards.print("control", &market(), &q(51, 100), &Q::zero());
         rewards.score("control", &id, &p, &cent(), &bids, &asks, second, &t(1));
         // A second later the others at the bid have doubled: the quote's share is at least half.
