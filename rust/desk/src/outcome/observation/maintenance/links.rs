@@ -49,40 +49,51 @@ impl Links {
                 }
             }
         }
-        for factor in cut
-            .lowered
-            .factors
-            .iter()
-            .chain(&cut.lowered.credal_factors)
-        {
-            if !matches!(factor.allowed, Allowed::Rows(_)) {
-                continue;
+        if let Some(changes) = cut.changes.filter(|_| !reset) {
+            for target in &touched {
+                for factor in changes.semantic.factors(target) {
+                    if matches!(factor.allowed, Allowed::Rows(_))
+                        && factor
+                            .claims
+                            .iter()
+                            .any(|claim| claim_key(claim) == *target)
+                    {
+                        self.attach(target, Arc::new(factor.clone()));
+                    }
+                }
             }
-            let keys: BTreeSet<_> = factor.claims.iter().map(claim_key).collect();
-            let mut shared = None;
-            for target in &keys {
-                if !reset && !touched.contains(target) {
+        } else {
+            for factor in cut
+                .lowered
+                .factors
+                .iter()
+                .chain(&cut.lowered.credal_factors)
+            {
+                if !matches!(factor.allowed, Allowed::Rows(_)) {
                     continue;
                 }
-                touched.insert(target.clone());
-                let row = shared.get_or_insert_with(|| Arc::new(factor.clone()));
-                self.factors
-                    .entry(target.clone())
-                    .or_default()
-                    .push(row.clone());
-                for source in &keys {
-                    self.by_source
-                        .entry(source.clone())
-                        .or_default()
-                        .insert(target.clone());
-                    self.by_label
-                        .entry(source.1.clone())
-                        .or_default()
-                        .insert(source.clone());
+                let shared = Arc::new(factor.clone());
+                for key in factor.claims.iter().map(claim_key).collect::<BTreeSet<_>>() {
+                    self.attach(&key, shared.clone());
+                    touched.insert(key);
                 }
             }
         }
         touched
+    }
+
+    fn attach(&mut self, target: &Key, factor: Arc<JointFactor>) {
+        for source in factor.claims.iter().map(claim_key) {
+            self.by_source
+                .entry(source.clone())
+                .or_default()
+                .insert(target.clone());
+            self.by_label
+                .entry(source.1.clone())
+                .or_default()
+                .insert(source);
+        }
+        self.factors.entry(target.clone()).or_default().push(factor);
     }
 
     fn refresh_domains(&mut self, cut: &Cut<'_>, reset: bool) -> BTreeSet<Name> {

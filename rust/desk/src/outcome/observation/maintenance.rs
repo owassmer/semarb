@@ -22,15 +22,25 @@ type Name = (String, Key);
 type Pair = (String, String);
 type Updates = BTreeMap<SegmentId, Option<Block>>;
 
-#[derive(Default, Clone)]
-pub(super) struct Signals {
+#[derive(Clone)]
+pub(super) struct Signals<T = Series> {
     revision: u64,
-    latest: BTreeMap<Series, u64>,
-    order: BTreeMap<u64, Series>,
+    latest: BTreeMap<T, u64>,
+    order: BTreeMap<u64, T>,
 }
 
-impl Signals {
-    pub fn record(&mut self, series: &Series) {
+impl<T> Default for Signals<T> {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            latest: BTreeMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T: Clone + Ord> Signals<T> {
+    pub fn record(&mut self, series: &T) {
         self.revision += 1;
         if let Some(old) = self.latest.insert(series.clone(), self.revision) {
             self.order.remove(&old);
@@ -58,6 +68,9 @@ struct State {
     wall_ms: Option<i64>,
     signals: u64,
     discontinuity: u64,
+    aliases: BTreeMap<Vec<u8>, BTreeSet<Series>>,
+    alias_revision: u64,
+    lead_revision: u64,
     prices: BTreeMap<Name, Price>,
     streams: BTreeMap<Series, Stream>,
     books: BTreeMap<Name, BTreeSet<Series>>,
@@ -130,7 +143,9 @@ impl Engine {
         let previous = state.previous.take();
         let reset = !matches!((cut.changes,previous),(Some(change),Some(old)) if change.follows(old))
             || state.wall_ms.is_some_and(|last| at_ms < last)
-            || head.signals.revision < state.signals;
+            || head.signals.revision < state.signals
+            || head.public.aliases.revision < state.alias_revision
+            || head.public.leads.revision < state.lead_revision;
         if reset {
             state.publisher.reset();
             let publisher = std::mem::take(&mut state.publisher);
@@ -221,20 +236,20 @@ impl State {
             affected.extend(self.streams.keys().cloned());
             self.discontinuity = head.public.discontinuity;
         }
-        if !declarations.is_empty() {
-            // Aliases and contract metadata can rebind an existing surface
-            // or withdraw a lead even with no corresponding book publication.
-            for (series, stream) in &self.streams {
-                if stream.pair != market.resolve_surface_pair(series)
-                    || stream
-                        .books
-                        .iter()
-                        .any(|(_, key)| declarations.contains(key))
-                {
-                    affected.insert(series.clone());
-                }
+        for (_, alias) in head.public.aliases.order.range((self.alias_revision + 1)..) {
+            if let Some(users) = self.aliases.get(alias) {
+                affected.extend(users.iter().cloned());
             }
         }
+        self.alias_revision = head.public.aliases.revision;
+        affected.extend(
+            head.public
+                .leads
+                .order
+                .range((self.lead_revision + 1)..)
+                .map(|(_, s)| s.clone()),
+        );
+        self.lead_revision = head.public.leads.revision;
         if self.signals < head.signals.revision {
             affected.extend(
                 head.signals
@@ -308,6 +323,7 @@ impl State {
                 dirty.extend(stream.members.iter().cloned());
             }
         }
+        let mut triggers = groups.clone();
         let mut strata = BTreeMap::new();
         let at = view::terms::utc_from_wall_ns(cut.issued.wall_ns);
         #[cfg(test)]
@@ -329,6 +345,7 @@ impl State {
                 &price.plan.fixing,
                 &at,
             );
+            let previous = price.calibrated.take();
             price.calibrated = match result {
                 Ok(mut calibrated) => {
                     let result =
@@ -351,12 +368,32 @@ impl State {
             if let Some(t) = price.next {
                 self.timers.insert((t, name.clone()));
             }
+            let id = SegmentId::Marginal(name.clone());
+            // A conditional exercise replaces the entire live smile. A book
+            // update alone cannot change its law or its precomputed bounds.
+            let same_fixing = match (&previous, &price.calibrated) {
+                (Some(old), Some(new)) => {
+                    Arc::ptr_eq(&old.node, &new.node)
+                        && old.agreement.trials == new.agreement.trials
+                        && old.agreement.misses == new.agreement.misses
+                        && old.risk.to_bits() == new.risk.to_bits()
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_fixing
+                || self
+                    .publisher
+                    .block(&id)
+                    .is_none_or(|old| old.regions != output.regions)
+            {
+                triggers.insert(price.series.clone());
+            }
             groups.insert(price.series.clone());
-            updates.insert(SegmentId::Marginal(name.clone()), Some(output));
+            updates.insert(id, Some(output));
         }
-        let mut triggers = groups.clone();
         for series in groups {
-            self.rebuild(&series, &market, &mut updates)?;
+            self.rebuild(&series, &market, &mut updates, triggers.contains(&series))?;
         }
         let projections = self.links.advance(
             cut,
@@ -548,6 +585,7 @@ impl State {
         series: &Series,
         market: &Market<'_>,
         updates: &mut Updates,
+        refresh_templates: bool,
     ) -> Result<(), Refusal> {
         let Some(stream) = self.streams.get_mut(series) else {
             return Ok(());
@@ -558,18 +596,25 @@ impl State {
         if let Some(pair) = &stream.pair {
             unlink(&mut self.pairs, pair, series);
         }
-        self.scheduled.remove(series);
-        if let Some(t) = stream.expires.take() {
-            self.expirations.remove(&(t, series.clone()));
+        if refresh_templates {
+            self.scheduled.remove(series);
+            if let Some(t) = stream.expires.take() {
+                self.expirations.remove(&(t, series.clone()));
+            }
         }
         let previous = std::mem::take(&mut stream.programs);
         if stream.members.is_empty() {
             for program in previous {
                 updates.insert(SegmentId::Joint(series.clone(), program), None);
             }
+            unlink(&mut self.aliases, &series.id.to_ascii_lowercase(), series);
             self.streams.remove(series);
             return Ok(());
         }
+        self.aliases
+            .entry(series.id.to_ascii_lowercase())
+            .or_default()
+            .insert(series.clone());
         stream.books = market.lead_inputs(series);
         for book in &stream.books {
             self.books
@@ -619,6 +664,9 @@ impl State {
                 SegmentId::Joint(series.clone(), program.clone()),
                 Some(output),
             );
+        }
+        if !refresh_templates {
+            return Ok(());
         }
         stream.refusals.clear();
         stream.templates = joint.templates(&fixings, |why| {

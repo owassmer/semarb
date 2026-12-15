@@ -2580,8 +2580,8 @@ fn check_output_deltas(branches: &[ConditionalLaw], fixings: &Fixings) {
     let joint = laws.iter().find(|law| matches!(law, CredalLaw::World {at, ..} if at.len() == 2)).unwrap().clone();
     laws.insert(0, joint);
     let shifted = publish(false, &laws, &different, &empty, fixings);
-    assert!(shifted.changed[&claim].laws.contains(&0));
-    assert!(shifted.changed[&sibling].laws.contains(&0));
+    assert!(shifted.changed[&claim].laws[&SegmentId::Marginal(claim.clone())].contains(&0));
+    assert!(shifted.changed[&sibling].laws[&SegmentId::Marginal(claim.clone())].contains(&0));
     let CredalLaw::World { lower, upper, .. } = &mut laws[0] else { panic!() };
     *lower = Q::zero();
     *upper = Q::one();
