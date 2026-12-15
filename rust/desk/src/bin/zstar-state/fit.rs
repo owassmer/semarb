@@ -17,7 +17,7 @@
 //! At `--rate 0` the reader and its pooling are fixed for the run, and every step and every read
 //! takes each text's reading from one coder of those weights, found where `--readings` keeps them
 //! or read once: the steps teach the rest of the network over the readings the set's pass read.
-use super::score::{label, Filled, Outcome, Report};
+use super::score::{label, Report};
 use latent::world::{
     dataset::{Reader, Reference, Row},
     device, Architecture, Example, Lesson, Query, Target, Trainer,
@@ -176,7 +176,7 @@ fn order(epoch: u64, segment: u64, rows: &[Option<Row>]) -> Result<Vec<usize>, S
 /// A forecast and the outcome it will be scored on.
 struct Held {
     query: Query,
-    outcome: Outcome,
+    outcome: super::score::Outcome,
     table: Option<Reference>,
 }
 
@@ -438,6 +438,7 @@ fn score_held_out(
     through: u64,
     report: &mut Report,
 ) -> Result<(), String> {
+    use super::score::{Filled, Outcome};
     let segments = set.extent().segments;
     for segment in train_segments..segments {
         let mut held = Vec::new();
