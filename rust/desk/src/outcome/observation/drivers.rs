@@ -810,7 +810,10 @@ impl Public {
                         candidates.insert((origin.clone(), key.clone()));
                     }
                 }
-                let first_change = prev_disc.map_or(0, |(_, _, last)| last + 1);
+                let first_change = match prev_disc {
+                    Some((_, _, last)) => last + 1,
+                    None => 0,
+                };
                 for (_, pair) in self.updates.range(first_change..) {
                     if !declared_set.contains(pair) {
                         candidates.insert(pair.clone());
@@ -1049,7 +1052,10 @@ impl Market<'_> {
         out.engines.extend(lead.engines.iter().cloned());
         out.guards.extend(lead.guards.iter().cloned());
         if !out.engines.is_empty() {
-            let mean = lead.mean.unwrap_or((law.reference, law.reference));
+            let mean = match lead.mean {
+                Some(interval) => interval,
+                None => (law.reference, law.reference),
+            };
             let Ok(model) = Lognormal::new(mean, variance) else {
                 return Price::default();
             };

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use view::{terms::Fixing, Key};
 
 type Name = (String, Key);
+type Active = Arc<BTreeMap<Name, Arc<Plan>>>;
 
 pub(super) struct Plan {
     pub(super) fixing: Fixing,
@@ -50,7 +51,7 @@ pub(super) struct Plans(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     revision: Option<Revision>,
-    active: Arc<BTreeMap<Name, Arc<Plan>>>,
+    active: Active,
     rejected: BTreeMap<Name, Refusal>,
     counts: BTreeMap<String, u64>,
 }
@@ -81,7 +82,7 @@ impl Changes<'_> {
 }
 
 pub(super) struct Snapshot {
-    pub(super) active: Arc<BTreeMap<Name, Arc<Plan>>>,
+    pub(super) active: Active,
     pub(super) refusals: BTreeMap<String, u64>,
 }
 
@@ -200,7 +201,10 @@ impl Plans {
                     continue;
                 }
                 state.remove(&name);
-                let candidates = readings.get(listing).map_or(&[][..], Vec::as_slice);
+                let candidates = match readings.get(listing) {
+                    Some(rows) => rows.as_slice(),
+                    None => &[],
+                };
                 match pricing::bind(listing, award, candidates).and_then(Plan::compile) {
                     Ok(plan) => {
                         Arc::make_mut(&mut state.active).insert(name, Arc::new(plan));
