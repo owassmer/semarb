@@ -2096,6 +2096,86 @@ fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart
 }
 
 #[test]
+fn inherited_revision_reaches_indexed_valuation_through_a_shadowed_parent() -> Result<(), String> {
+    use exact::name::{Agreement, Quantity, Scoped};
+    use exact::schema::{Param, ParamValue};
+    use reading::semantic::publication::Publication;
+    use view::Event;
+
+    let events = codec::declared_frame("kalshi", "rest/markets", "", 1, REPLY.as_bytes())
+        .expect("recorded markets");
+    let listing = events.iter().find(|e| matches!(e, Event::ListingDeclared { .. })).ok_or("listing")?;
+    let Event::ListingDeclared { listing: target, params, .. } = listing else {
+        return Err("expected listing".into());
+    };
+    let key = (target.id().registry().to_vec(), target.id().code().to_vec());
+    let (quantity, parent) = params.iter().find_map(|p| {
+        if let ParamValue::Agreement { agreement } = &p.value {
+            return Some((p.quantity.clone(), agreement.clone()));
+        }
+        None
+    }).ok_or("market parent")?;
+    // Reuse the nearer link's quantity so the resolved parameters hide
+    // the second link, while the inheritance walk still visits its target.
+    let ancestor = Agreement::of(Scoped::of(b"issuer", b"amendments"));
+    let link = Event::AgreementTerms {
+        agreement: parent,
+        params: vec![Param { quantity, value: ParamValue::Agreement { agreement: ancestor.clone() } }],
+    };
+    let text = params.iter().find(|p| matches!(p.value, ParamValue::Inline { .. })).ok_or("text")?;
+    let amendment = Event::AgreementTerms {
+        agreement: ancestor,
+        params: vec![Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"additional wording")),
+            value: text.value.clone(),
+        }],
+    };
+    let (mut view, mut one) = folded(REPLY.as_bytes());
+    let (mut replay, mut cold) = folded(REPLY.as_bytes());
+    let mut kept = Publication::start(&mut one)?;
+    let mut subscriber = Publication::attach(view.cut_u64(), kept.snapshot().as_ref().clone());
+    let apply = |view: &mut view::Folded, one: &mut SystemOne, event: &Event| {
+        let seq = view.cut_u64();
+        view.apply(seq, Stamp { monotonic_ns: seq, wall_ns: 1_797_134_400_000_000_000 }, event);
+        one.apply(view, event)?;
+        Ok::<_, String>(view.declaration_changed_at(event, seq))
+    };
+    for (event, changed) in [(listing, false), (&link, true), (&link, false), (&amendment, true), (&amendment, false)] {
+        let prior = kept.delta().clone();
+        assert_eq!(apply(&mut view, &mut one, event)?, changed);
+        apply(&mut replay, &mut cold, event)?;
+        let mut scope = kept.update(&mut one)?;
+        one.expand_scope(&mut scope);
+        let from = subscriber.through();
+        let to = view.cut_u64();
+        let held = subscriber.delta().clone();
+        assert!(subscriber.advance(to, to, &scope, kept.project(&scope)).is_err());
+        if !scope.is_empty() {
+            let mut conflict = kept.project(&scope);
+            if let Some(first) = conflict.claims.first().cloned() {
+                conflict.claims.push(first);
+                assert!(subscriber.advance(from, to, &scope, conflict).is_err());
+            }
+        }
+        assert_eq!(subscriber.through(), from);
+        assert!(std::sync::Arc::ptr_eq(&held, subscriber.delta()));
+        subscriber.advance(from, to, &scope, kept.project(&scope))?;
+        let whole = cold.lowered()?;
+        same_relation(kept.snapshot(), &whole)?;
+        same_relation(subscriber.snapshot(), &whole)?;
+        if !changed {
+            assert!(std::sync::Arc::ptr_eq(&prior, kept.delta()));
+        } else if std::ptr::eq(event, &amendment) {
+            let before = prior.readings(&key).next().ok_or("initial valuation")?;
+            let after = subscriber.delta().readings(&key).next().ok_or("revised valuation")?;
+            assert!(subscriber.delta().changed_claims.contains(&before.claim));
+            assert!(before.clause != after.clause);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_parent_can_supply_the_first_text_without_a_second_listing() -> Result<(), String> {
     use exact::schema::ParamValue;
     let (mut view, mut one) = folded_on(&[]);

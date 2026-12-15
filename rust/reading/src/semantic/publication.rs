@@ -214,6 +214,8 @@ impl Delta {
 /// A single writer publishes immutable cuts to concurrent readers.
 #[derive(Default)]
 pub struct Publication {
+    // Receipt coverage advances even when semantic identity does not.
+    through: u64,
     totals: Totals,
     delta: Arc<Delta>,
     clauses: BTreeMap<ClaimKey, ClauseId>,
@@ -226,12 +228,91 @@ pub struct Publication {
 
 impl Publication {
     pub fn start(one: &mut SystemOne) -> Result<Self, String> {
-        let mut publication = Self::default();
-        let initial = one.lowered()?;
-        Arc::make_mut(&mut publication.delta).lowered_claims = initial.claims.len();
-        publication.replace(&BTreeSet::new(), initial);
+        let publication = Self::attach(0, one.lowered()?);
         one.track_changes();
         Ok(publication)
+    }
+
+    /// Install a complete Factors snapshot at its verified source prefix.
+    pub fn attach(through: u64, initial: LoweredJointRelation) -> Self {
+        let mut publication = Self { through, ..Self::default() };
+        let delta = Arc::make_mut(&mut publication.delta);
+        delta.revision = through;
+        delta.lowered_claims = initial.claims.len();
+        publication.replace(&BTreeSet::new(), initial);
+        publication
+    }
+
+    pub fn through(&self) -> u64 {
+        self.through
+    }
+
+    /// Apply a verified FactorsSince reply. Reject discontinuities before
+    /// moving either the indexes or the subscriber cursor.
+    pub fn advance(
+        &mut self,
+        from: u64,
+        to: u64,
+        removed: &BTreeSet<ClauseId>,
+        replaced: LoweredJointRelation,
+    ) -> Result<(), String> {
+        if from != self.through || to < from {
+            return Err(format!("semantic cursor {} cannot accept {from}..{to}", self.through));
+        }
+        if to == from && !removed.is_empty() {
+            return Err("semantic change at an unchanged cursor".into());
+        }
+        self.check_scope(removed, &replaced)?;
+        if !removed.is_empty() {
+            self.begin_revision(to, replaced.claims.len());
+            self.replace(removed, replaced);
+        }
+        self.through = to;
+        Ok(())
+    }
+
+    // Mirror the ownership keys used by replace. An out-of-scope insertion
+    // would retain the old row beside its successor.
+    fn check_scope(&self, scope: &BTreeSet<ClauseId>, rows: &LoweredJointRelation) -> Result<(), String> {
+        let mut claims = BTreeSet::new();
+        let mut edges = BTreeSet::new();
+        for row in &rows.claims {
+            claims.insert(&row.claim);
+            if !scope.contains(&row.clause)
+                || self.clauses.get(&row.claim).is_some_and(|old| !scope.contains(old))
+                || !edges.insert((&row.claim, &row.clause, &row.edge))
+            {
+                return Err("conflicting semantic claim or incomplete withdrawal".into());
+            }
+        }
+        for factor in rows.factors.iter().chain(&rows.credal_factors) {
+            let owned = match &factor.declared_by {
+                Some(clause) => scope.contains(clause),
+                None => factor.claims.iter().any(|key| claims.contains(key)),
+            };
+            if !owned {
+                return Err("factor outside semantic replacement".into());
+            }
+        }
+        let layers: BTreeSet<_> = scope.iter().map(|c| &c.layer).collect();
+        if rows.walls.iter().chain(&rows.credal_walls).any(|wall| !scope.contains(&wall.clause))
+            || rows.normative_programs.iter().any(|(id, _, _)| !scope.contains(id))
+            || rows.unlowered.iter().any(|(span, _)| !layers.contains(&span.layer))
+            || rows.coordinate_classes.values().any(|members| {
+                !members.iter().any(|span| layers.contains(&span.layer))
+            })
+        {
+            return Err("clause evidence outside semantic replacement".into());
+        }
+        Ok(())
+    }
+
+    fn begin_revision(&mut self, revision: u64, lowered_claims: usize) {
+        let delta = Arc::make_mut(&mut self.delta);
+        delta.parent = Some(delta.revision);
+        delta.revision = revision;
+        delta.changed_claims.clear();
+        delta.lowered_claims = lowered_claims;
     }
 
     pub fn delta(&self) -> &Arc<Delta> {
@@ -295,11 +376,7 @@ impl Publication {
                     || self.delta.credal_factors.contains_key(&owner)
             })
         {
-            let delta = Arc::make_mut(&mut self.delta);
-            delta.parent = Some(parent);
-            delta.revision = revision;
-            delta.changed_claims.clear();
-            delta.lowered_claims = replacement.claims.len();
+            self.begin_revision(revision, replacement.claims.len());
             if !scope.is_empty() {
                 self.replace(&scope, replacement);
             }

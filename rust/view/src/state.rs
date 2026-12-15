@@ -2365,6 +2365,19 @@ impl View {
         self.declared.get(entity)
     }
 
+    /// Test local declaration evidence at the paired receipt before expanding
+    /// inheritance. A missing record cannot establish an unchanged declaration.
+    pub fn declaration_changed_at(&self, event: &Event, cut: u64) -> bool {
+        let last = if let Event::ListingDeclared { listing, .. } = event {
+            self.listings.get(&scoped_key(listing.id())).and_then(|entry| entry.records.last())
+        } else if let Event::AgreementTerms { agreement, .. } = event {
+            self.agreements.get(&scoped_key(agreement.id())).and_then(|entry| entry.records.last())
+        } else {
+            return true;
+        };
+        last.and_then(record_cut).is_none_or(|record| record >= cut)
+    }
+
     pub fn record_decision_receipt(&mut self, seq: u64, valuation: u64) {
         self.decision_receipt = Some((seq, valuation));
     }

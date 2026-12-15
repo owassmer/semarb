@@ -259,7 +259,7 @@ mod tests {
         else {
             return Err("opening lowering".into());
         };
-        let mut held = relation_of(&relation, &form)?;
+        let mut subscriber = Publication::attach(from, relation_of(&relation, &form)?);
         while let Some(env) = reader.read_next()? {
             let step = fold.take(&env);
             assert!(step.decode_error.is_none(), "{:?}", step.decode_error);
@@ -278,10 +278,12 @@ mod tests {
             return Err("expected changes".into());
         };
         assert_eq!(to, cut);
-        held.replace(&scope_of(&removed, &form)?, relation_of(&replaced, &form)?);
+        subscriber.advance(from, to, &scope_of(&removed, &form)?, relation_of(&replaced, &form)?)?;
+        assert_eq!(subscriber.through(), cut);
+        let held = subscriber.snapshot();
         assert_eq!(held.claims.len(), 120);
         assert_eq!(held.credal_factors.len(), 40);
-        assert!(wire::relation_bytes(&held) == wire::relation_bytes(&book.one.lowered()?));
+        assert!(wire::relation_bytes(held) == wire::relation_bytes(&book.one.lowered()?));
         assert!(book
             .answer(&CatalogRequest::FactorsSince { cut: cut + 1 }, cut)
             .is_err());

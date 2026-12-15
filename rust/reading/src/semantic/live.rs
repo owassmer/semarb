@@ -1359,7 +1359,10 @@ pub struct SystemOne {
     scope_index: BTreeMap<String, ScopeIndex>,
     listings: BTreeMap<ClaimKey, Listed>,
     unread: BTreeMap<ClaimKey, Unread>,
-    inherited_without_text: BTreeMap<ClaimKey, BTreeSet<Parent>>,
+    // Inheritance follows even shadowed links. These extra edges invalidate
+    // terms without making the ancestor a sibling grouping for inference.
+    hidden: BTreeMap<ClaimKey, BTreeSet<view::Key>>,
+    inheritors: BTreeMap<view::Key, BTreeSet<ClaimKey>>,
     constructions: BTreeMap<String, Construction>,
     decision: DecisionCensus,
     recount: BTreeSet<String>,
@@ -1610,7 +1613,8 @@ impl SystemOne {
             graph: CredalEGraph::default(),
             listings: BTreeMap::new(),
             unread: BTreeMap::new(),
-            inherited_without_text: BTreeMap::new(),
+            hidden: BTreeMap::new(),
+            inheritors: BTreeMap::new(),
             constructions: BTreeMap::new(),
             decision: DecisionCensus::default(),
             recount: BTreeSet::new(),
@@ -2086,22 +2090,31 @@ impl SystemOne {
             self.observed.tick(event);
             return Ok(());
         }
-        if let Event::ListingDeclared { listing, .. } = event {
-            return self.declared(view, listing, false);
-        }
-        if let Event::AgreementTerms { agreement, .. } = event {
-            let parent = match scoped(agreement.id()) {
-                Ok(p) => p,
-                Err(_) => return Ok(()),
-            };
-            let under: Vec<ClaimKey> = self
-                .under
-                .get(&parent)
-                .into_iter()
-                .flatten()
-                .cloned()
-                .collect();
-            for claim in under {
+        if let Event::ListingDeclared { listing: target, .. }
+            | Event::AgreementTerms { agreement: target, .. } = event
+        {
+            if let Some(cut) = view.cut_u64().checked_sub(1) {
+                if !view.declaration_changed_at(event, cut) {
+                    return Ok(());
+                }
+            }
+            let key = name_bytes(target.id());
+            let mut affected = BTreeSet::new();
+            if let Ok(parent) = scoped(target.id()) {
+                if let Some(children) = self.under.get(&parent) {
+                    affected.extend(children.iter().cloned());
+                }
+            }
+            if let Some(children) = self.inheritors.get(&key) {
+                affected.extend(children.iter().cloned());
+            }
+            if matches!(event, Event::ListingDeclared { .. }) || view.holds_listing(target) {
+                self.declared(view, target, false)?;
+            }
+            for claim in affected {
+                if claim.registry.as_bytes() == key.0 && claim.code.as_bytes() == key.1 {
+                    continue;
+                }
                 if let Some(agreement) = self.agreement_of(view, &claim) {
                     self.declared(view, &agreement, false)?;
                 }
@@ -2368,22 +2381,12 @@ impl SystemOne {
         if let Some(listing) = &held {
             self.scope_index.entry(claim.registry.clone()).or_default().record(&claim, listing);
         }
-        let mut inherited = BTreeSet::new();
         let fresh = match &held {
             Some(listing) => match read(view, listing, &mut |name, value| {
                 intern(&mut self.names, &mut self.values, name, value)
             }) {
                 Ok(r) => Some(r),
                 Err(why) => {
-                    // A parent can supply the first governing text. Its edge
-                    // exists as soon as the listing names that agreement.
-                    for param in &listing.params {
-                        if let ParamValue::Agreement { agreement } = &param.value {
-                            if let Ok(parent) = scoped(agreement.id()) {
-                                inherited.insert(parent);
-                            }
-                        }
-                    }
                     set_reason(&mut self.unread, &mut self.decision.unread, &claim, Some(why));
                     None
                 }
@@ -2399,15 +2402,30 @@ impl SystemOne {
                 None
             }
         };
-        if let Some(old) = self.inherited_without_text.remove(&claim) {
+        let mut hidden = BTreeSet::new();
+        for ancestor in view.agreement_lineage(agreement).into_iter().skip(1) {
+            if fresh.as_ref().is_some_and(|read| read.parents.iter().any(|(registry, code)| {
+                registry.as_bytes() == ancestor.id().registry() && code.as_bytes() == ancestor.id().code()
+            })) {
+                continue;
+            }
+            hidden.insert(name_bytes(ancestor.id()));
+        }
+        if let Some(old) = self.hidden.remove(&claim) {
             for parent in old {
-                if let Some(children) = self.under.get_mut(&parent) {
+                if let Some(children) = self.inheritors.get_mut(&parent) {
                     children.remove(&claim);
                     if children.is_empty() {
-                        self.under.remove(&parent);
+                        self.inheritors.remove(&parent);
                     }
                 }
             }
+        }
+        if !hidden.is_empty() {
+            for parent in &hidden {
+                self.inheritors.entry(parent.clone()).or_default().insert(claim.clone());
+            }
+            self.hidden.insert(claim.clone(), hidden);
         }
         if let Some(previous) = self.listings.get(&claim) {
             if Some(&previous.read) == fresh.as_ref() {
@@ -2453,12 +2471,6 @@ impl SystemOne {
         // An identical read already returned above.
         if fresh.is_some() || self.listings.contains_key(&claim) {
             self.restate_listing(view, agreement, &claim, fresh, held)?;
-        }
-        if !inherited.is_empty() {
-            for parent in &inherited {
-                self.under.entry(parent.clone()).or_default().insert(claim.clone());
-            }
-            self.inherited_without_text.insert(claim.clone(), inherited);
         }
         // Every other listing of a family whose constructions name other coordinates now: its
         // written numbers again, from what it was read with. Nothing it declares is counted
