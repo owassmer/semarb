@@ -1,0 +1,90 @@
+//! Cold-start assumptions for execution, separate from custody and the
+//! sequential evidence against each source. Inputs to these models are
+//! measurements available before the evaluated order. The intervals are
+//! model sensitivity bands, not frequentist coverage guarantees.
+use super::sleeve::u64_to_f64;
+
+// classified(estimated_band): inherited six-trial launch distribution
+const STRENGTH: f64 = 6.0;
+// classified(estimated_band): launch sensitivity in posterior standard deviations
+const WIDTH: f64 = 1.5;
+// classified(estimated_band): whole displayed IOC at the observed arrival
+pub(super) const IOC: f64 = 0.72;
+// classified(estimated_band): fraction retained by a program-eligible resting order
+pub(super) const RETENTION: f64 = 0.55;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Trials {
+    pub n: f64,
+    pub hits: f64,
+}
+
+impl Trials {
+    pub fn counts(trials: u64, hits: u64) -> Self {
+        Self {
+            n: u64_to_f64(trials),
+            hits: u64_to_f64(hits),
+        }
+    }
+
+    pub fn include(&mut self, other: Self) {
+        self.hits += other.hits;
+        self.n += other.n;
+    }
+
+    fn mean(self, center: f64) -> f64 {
+        (center + (self.hits - center * self.n) / (self.n + STRENGTH)).clamp(0.0, 1.0)
+    }
+
+    /// Estimate the shrinkage target from sibling strata. Remove the
+    /// local sample first so no contact becomes its own prior evidence.
+    pub fn siblings(self, local: Self, initial: f64) -> f64 {
+        let n = (self.n - local.n).max(0.0);
+        let hits = (self.hits - local.hits).clamp(0.0, n);
+        Self { n, hits }.mean(initial)
+    }
+
+    pub fn band(self, center: f64) -> (f64, f64) {
+        let mean = self.mean(center);
+        let deviation = (mean * (1.0 - mean) / (self.n + STRENGTH + 1.0)).sqrt();
+        let half = WIDTH * deviation;
+        ((mean - half).max(0.0), (mean + half).min(1.0))
+    }
+}
+
+/// Upper probability of contact over this exposure. A Gamma prior with
+/// one event-equivalent has a cold upper intensity equal to the launch
+/// intensity. An observed event immediately widens to include the rate
+/// measured on the actual exposure, even for a very thin prior.
+pub(super) fn adverse_contact(tail: bool, hours: f64, windows: u64, contacts: u64) -> f64 {
+    // classified(estimated_band): launch adverse-contact intensity per hour for guarded quotes
+    let hourly = if tail { 0.0001 } else { 0.0005 };
+    let exposure = u64_to_f64(windows) * hours;
+    let events = u64_to_f64(contacts);
+    let shape = 1.0 + events;
+    let mut rate = (shape + WIDTH * shape.sqrt()) / (exposure + (1.0 + WIDTH) / hourly);
+    if events > 0.0 && exposure > 0.0 {
+        rate = rate.max((events + WIDTH * events.sqrt()) / exposure);
+    }
+    -(-rate * hours).exp_m1()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuous_launch_first_contact_and_exposure() {
+        let base = Trials::default().band(IOC);
+        assert!(base.0 > 0.0 && base.1 <= 1.0);
+        assert!(Trials::counts(1, 0).band(IOC).0 < base.0);
+        assert!(Trials::counts(1, 1).band(IOC).0 > base.0);
+        let first = Trials::counts(1, 1);
+        assert_eq!(first.siblings(first, IOC), IOC);
+        let hour = adverse_contact(true, 1.0, 0, 0);
+        let second = adverse_contact(true, 1.0 / 3600.0, 0, 0);
+        assert!(second > 0.0 && second < hour);
+        assert!(adverse_contact(true, 1.0, 1, 0) < hour);
+        assert!(adverse_contact(true, 1.0, 1, 1) > 0.8);
+    }
+}

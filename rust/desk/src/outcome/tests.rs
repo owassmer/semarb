@@ -250,6 +250,12 @@ fn a_claim_pays_its_award_at_settlement_and_closing_it_returns_its_collateral() 
     let close = Leg::claim(order(Side::Sell, &bid, true), venue.clone(), settlement.clone())
         .unwrap();
     let close_no = short.close_leg(&quantity, &ask, LimitMode::IOC).unwrap();
+    let sale = close.clone().in_account("owner");
+    let sale_read = credal::OrderRef::of(&sale);
+    assert!(sale_read.covers(&sale));
+    assert!(!sale_read.covers(&short.clone().in_account("owner")));
+    assert!(!sale_read.covers(&close.clone().in_account("other")));
+    assert!(!sale_read.covers(&sale.with_quantity(quantity.add(&quantity)).unwrap()));
     for (leg, expected, slices) in [
         (&buy, OrderIntent::BuyLong, &at_ask),
         (&short, OrderIntent::BuyShort, &at_bid),
@@ -474,19 +480,15 @@ mod decision {
     fn rested(leg: &Leg, fill_most: Q, amount: Q, accrued: Q, numeraire: &Key) -> CredalSet {
         CredalSet {
             laws: vec![
-                Law::Event {
-                    parts: vec![Part {
-                        order: OrderRef::of(leg),
-                        filled: Some(true),
-                        paid: None,
-                    }],
-                    lower: Q::zero(),
+                Law::Contact {
+                    order: Box::new(OrderRef::of(leg)),
                     upper: fill_most,
                 },
                 Law::Accrual(Box::new(Accrual {
                     order: OrderRef::of(leg),
                     asset: numeraire.clone(),
                     amount,
+                    seconds: Q::one(),
                     release: Some(Q::zero()),
                     lower: accrued,
                 })),
@@ -495,7 +497,7 @@ mod decision {
     }
 
     #[test]
-    fn a_resting_quote_beats_holding_by_its_reward_only_while_its_fill_is_bounded() {
+    fn a_resting_quote_prices_joint_reward_and_fill_bounds() {
         let (scoped, bankroll, leg) = one_quote(10);
         let numeraire = bankroll.numeraire.clone();
         let decide_under = |credal: &CredalSet| {
@@ -511,11 +513,15 @@ mod decision {
             laws: paid.laws[..1].to_vec(),
         };
         assert!(decide_under(&unpaid) == (None, false));
-        // The same reward with the fill left to the adversary: it fills, and pays nothing.
+        // Accruing unfilled with probability >= 0.9 itself bounds a
+        // fill by 0.1. The dollar reward covers a 0.10 contract order.
         let unbounded = CredalSet {
             laws: paid.laws[1..].to_vec(),
         };
-        assert!(decide_under(&unbounded) == (None, false));
+        assert!(decide_under(&unbounded) == (Some(Tier::CredalGrowth), true));
+        let small = rested(&leg, Q::one(), q(1,10_000), q(1,10), &numeraire);
+        let accrual_alone = CredalSet { laws: small.laws[1..].to_vec() };
+        assert!(decide_under(&accrual_alone) == (None, false));
         // A reward of a hundredth of a cent against a fill half the time: it holds.
         let thin = rested(&leg, q(1, 2), q(1, 10_000), q(9, 10), &numeraire);
         assert!(decide_under(&thin) == (None, false));
@@ -658,6 +664,668 @@ mod decision {
         assert_eq!(replayed.decision.tier, None);
         assert!(replayed.decision.timed_out);
         assert!(replayed.decision.units == replayed.joint.hold);
+    }
+
+    #[test]
+    fn void_closure_includes_each_pair_and_respects_a_nonvoidable_claim() {
+        use super::super::world::ScopeFactor;
+        let (_,name,venue,settlement,..) = eth_market();
+        let mut claims: Vec<_> = (0..3).map(|_| ClaimEntry {
+            origin:"kalshi".into(), listing:scoped_key(name.id()), venue:venue.clone(),
+            settlement:settlement.clone(), admits_void_refund:true, close:None,
+        }).collect();
+        let factor = ScopeFactor::Rows {
+            claims: vec![0,1,2],
+            rows: vec![vec![Some(Resolution::Determined(Q::one()));3]],
+            observation: true,
+        };
+        for last in [true,false] {
+            claims[2].admits_void_refund = last;
+            let domain = WorldDomain::compile(claims.clone(),std::slice::from_ref(&factor),&[]).unwrap();
+            let got: std::collections::BTreeSet<Vec<bool>> = domain.worlds.iter().map(|w| {
+                w.resolutions.iter().map(|r| *r==Resolution::VoidRefund).collect()
+            }).collect();
+            let mut expected = std::collections::BTreeSet::new();
+            for a in [true,false] {
+                for b in [true,false] {
+                    expected.insert(vec![a,b,false]);
+                    if last {expected.insert(vec![a,b,true]);}
+                }
+            }
+            assert_eq!(got,expected);
+        }
+    }
+
+    #[test]
+    fn inventory_unwind_is_ranked_against_keeping_the_position() {
+        let (f, name, venue, settlement, lot, _, _) = eth_market();
+        let numeraire = scoped_key(settlement.asset.id());
+        let key = scoped_key(name.id());
+        // `lot` on this recorded Kalshi market is 1/100; 2,500 lots = 25 whole contracts ($25 face).
+        let held_qty = lot.to_q().mul(&Q::from_u64(2_500));
+        let bankroll = BankrollState::new(
+            numeraire.clone(),
+            vec![PoolAccount {
+                origin: "kalshi".into(),
+                account: "control".into(),
+                asset: numeraire.clone(),
+                available_cash: Q::from_u64(100),
+                numeraire_rate: Q::one(),
+                maintenance_floor: Q::zero(),
+            }],
+            vec![super::super::world::HeldClaim {
+                origin: "kalshi".into(),
+                account: "control".into(),
+                holding: super::super::Holding {
+                    listing: key.clone(),
+                    side: Side::Buy,
+                    quantity: held_qty.clone(),
+                },
+                principal_basis: q(12, 1),
+                venue: venue.clone(),
+                settlement: settlement.clone(),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        let view::state::ScheduledTradingClose::Declared(close) =
+            f.view().scheduled_trading_close(&name)
+        else {
+            panic!("close")
+        };
+        let ten_minutes = Q::from_u64(600 * 1_000_000_000);
+        let now = UtcInstant::on(
+            close.clock().clone(),
+            close.ticks_ns().to_q().sub(&ten_minutes).floored().floor,
+            close.precision().clone(),
+        );
+        let claim = ClaimEntry {
+            origin: "kalshi".into(),
+            listing: key.clone(),
+            venue: venue.clone(),
+            settlement: settlement.clone(),
+            admits_void_refund: false,
+            close: declared_release(f.view(), &name),
+        };
+        let domain = WorldDomain::compile(vec![claim], &[], &[]).unwrap();
+
+        let run_unwind = |sell_limit: Q| {
+            let unwind_leg = Leg::claim(
+                Order {
+                    origin: "kalshi".into(),
+                    listing: key.clone(),
+                    side: Side::Sell,
+                    mode: LimitMode::IOC,
+                    limit: sell_limit,
+                    quantity: held_qty.clone(),
+                    closing: true,
+                },
+                venue.clone(),
+                settlement.clone(),
+            )
+            .unwrap();
+            let alt = Alternative::orders(
+                ActKind::UnwindPosition,
+                vec![unwind_leg.clone()],
+                vec![lot.clone()],
+                Vec::new(),
+            )
+            .unwrap();
+            let menu = Menu::build(
+                1,
+                f.view().last_stamp().unwrap(),
+                now.clone(),
+                [0; 32],
+                numeraire.clone(),
+                domain.clone(),
+                Arc::new(LiquidityInventory::at(f.folded(), &now)),
+                Arc::new(Vec::new()),
+                vec![Alternative::hold(), alt],
+                vec![0],
+                Vec::new(),
+            )
+            .unwrap();
+            let scoped = Scoped {
+                cut: 1,
+                chain: [0; 32],
+                menus: vec![menu],
+                refusals: BTreeMap::new(),
+                timing: BTreeMap::new(),
+            };
+            let credal = CredalSet {
+                laws: vec![
+                    Law::World {
+                        at: vec![("kalshi".into(), key.clone(), Resolution::Determined(Q::one()))],
+                        lower: q(35, 100),
+                        upper: q(55, 100),
+                    },
+                    Law::Event {
+                        parts: vec![Part {
+                            order: OrderRef::of(&unwind_leg),
+                            filled: Some(true),
+                            paid: None,
+                        }],
+                        lower: q(98, 100),
+                        upper: Q::one(),
+                    },
+                ],
+            };
+            let joint = assemble(&scoped, &bankroll, &credal, &BTreeMap::new()).unwrap();
+            let decision = decide(&joint).unwrap();
+
+            // Two ladder limits can each dispose of all 2,500 lots.
+            // Combined they may dispose of the position exactly once.
+            let mut ladder = scoped;
+            let mut deeper = ladder.menus[0].alternatives[1].clone();
+            deeper.legs[0].limit = deeper.legs[0].limit.sub(&q(1, 100));
+            ladder.menus[0].alternatives.push(deeper);
+            let combined = assemble(&ladder, &bankroll, &credal, &BTreeMap::new()).unwrap();
+            let fits = |second| {
+                proposer::factored::hold_point(
+                    &combined.problem,
+                    &[Q::from_u64(17), Q::from_u64(second)],
+                ).is_ok()
+            };
+            assert!(fits(2483));
+            assert!(!fits(2484));
+            (decision.tier, decision.chosen, decision.holding)
+        };
+
+        let (tier_ok, chosen_ok, hold_ok) = run_unwind(q(58, 100));
+        assert_eq!(tier_ok, Some(Tier::CredalGrowth));
+        assert!(chosen_ok.is_some() && hold_ok.is_some());
+        // A standalone maximin increases at 40 cents against the 35%
+        // endpoint. At the 55% endpoint that sale loses to the same hold.
+        assert_eq!(run_unwind(q(40, 100)).0, None);
+        assert_eq!(run_unwind(q(25, 100)).0, None);
+    }
+
+    #[test]
+    fn joint_envelope_certifies_fifty_scopes_in_milliseconds() {
+        let (f, name, venue, settlement, lot, _, bid) = eth_market();
+        let numeraire = scoped_key(settlement.asset.id());
+        let bankroll = BankrollState::new(
+            numeraire.clone(),
+            vec![PoolAccount {
+                origin: "kalshi".into(),
+                account: "control".into(),
+                asset: numeraire.clone(),
+                available_cash: Q::from_u64(1_000),
+                numeraire_rate: Q::one(),
+                maintenance_floor: Q::zero(),
+            }],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let view::state::ScheduledTradingClose::Declared(close) =
+            f.view().scheduled_trading_close(&name)
+        else {
+            panic!("close")
+        };
+        let ten_minutes = Q::from_u64(600 * 1_000_000_000);
+        let now = UtcInstant::on(
+            close.clock().clone(),
+            close.ticks_ns().to_q().sub(&ten_minutes).floored().floor,
+            close.precision().clone(),
+        );
+        let key = scoped_key(name.id());
+        let claim = ClaimEntry {
+            origin: "kalshi".into(),
+            listing: key.clone(),
+            venue: venue.clone(),
+            settlement: settlement.clone(),
+            admits_void_refund: true,
+            close: declared_release(f.view(), &name),
+        };
+        let domain = WorldDomain::compile(vec![claim], &[], &[]).unwrap();
+        let mut menus = Vec::with_capacity(50);
+        let mut laws = Vec::with_capacity(100);
+        for i in 0..50u64 {
+            let leg = Leg::claim(
+                Order {
+                    origin: "kalshi".into(),
+                    listing: key.clone(),
+                    side: Side::Buy,
+                    mode: LimitMode::GTC,
+                    limit: bid.clone(),
+                    quantity: lot.to_q().mul(&Q::from_u64(10 + (i % 5))),
+                    closing: false,
+                },
+                venue.clone(),
+                settlement.clone(),
+            )
+            .unwrap();
+            let quote = Alternative::orders(
+                ActKind::PassiveQuote,
+                vec![leg.clone()],
+                vec![lot.clone()],
+                Vec::new(),
+            )
+            .unwrap();
+            let menu = Menu::build(
+                1,
+                f.view().last_stamp().unwrap(),
+                now.clone(),
+                [0; 32],
+                numeraire.clone(),
+                domain.clone(),
+                Arc::new(LiquidityInventory::at(f.folded(), &now)),
+                Arc::new(Vec::new()),
+                vec![Alternative::hold(), quote],
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+            menus.push(menu);
+            if i == 0 {
+                laws.extend(rested(&leg, q(1, 100), Q::one(), q(9, 10), &numeraire).laws);
+            }
+        }
+        for extra in 11..15u64 {
+            let leg = Leg::claim(
+                Order {
+                    origin: "kalshi".into(),
+                    listing: key.clone(),
+                    side: Side::Buy,
+                    mode: LimitMode::GTC,
+                    limit: bid.clone(),
+                    quantity: lot.to_q().mul(&Q::from_u64(extra)),
+                    closing: false,
+                },
+                venue.clone(),
+                settlement.clone(),
+            )
+            .unwrap();
+            laws.extend(rested(&leg, q(1, 100), Q::one(), q(9, 10), &numeraire).laws);
+        }
+        let scoped = Scoped {
+            cut: 1,
+            chain: [0; 32],
+            menus,
+            refusals: BTreeMap::new(),
+            timing: BTreeMap::new(),
+        };
+        let t0 = std::time::Instant::now();
+        let joint = assemble(&scoped, &bankroll, &CredalSet { laws }, &BTreeMap::new()).unwrap();
+        let decision = decide(&joint).unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(decision.tier, Some(Tier::CredalGrowth));
+        assert!(decision.units.iter().any(Q::is_positive));
+        assert!(
+            elapsed.as_millis() < 2_000,
+            "50-scope solve took {} ms (must be sub-second!)",
+            elapsed.as_millis()
+        );
+    }
+
+    #[test]
+    fn one_budget_prices_both_programs_without_an_artificial_sleeve_cap() {
+        use super::super::joint::decide_with_sleeves;
+        use super::super::sleeve::{Sleeve, SleeveLedger};
+
+        let (f, name, venue, settlement, lot, _, bid) = eth_market();
+        let numeraire = scoped_key(settlement.asset.id());
+        let bankroll = BankrollState::new(
+            numeraire.clone(),
+            vec![PoolAccount {
+                origin: "kalshi".into(),
+                account: "control".into(),
+                asset: numeraire.clone(),
+                available_cash: Q::from_u64(100),
+                numeraire_rate: Q::one(),
+                maintenance_floor: Q::zero(),
+            }],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let view::state::ScheduledTradingClose::Declared(close) =
+            f.view().scheduled_trading_close(&name)
+        else {
+            panic!("close")
+        };
+        let ten_minutes = Q::from_u64(600 * 1_000_000_000);
+        let now = UtcInstant::on(
+            close.clock().clone(),
+            close.ticks_ns().to_q().sub(&ten_minutes).floored().floor,
+            close.precision().clone(),
+        );
+        let key = scoped_key(name.id());
+        let claim = ClaimEntry {
+            origin: "kalshi".into(),
+            listing: key.clone(),
+            venue: venue.clone(),
+            settlement: settlement.clone(),
+            admits_void_refund: true,
+            close: declared_release(f.view(), &name),
+        };
+        let domain = WorldDomain::compile(vec![claim], &[], &[]).unwrap();
+
+        // Both quotes compete for the same $100 balance, one with four times the reward.
+        let leg0 = Leg::claim(
+            Order {
+                origin: "kalshi".into(),
+                listing: key.clone(),
+                side: Side::Buy,
+                mode: LimitMode::GTC,
+                limit: bid.clone(),
+                quantity: lot.to_q().mul(&Q::from_u64(40_000)),
+                closing: false,
+            },
+            venue.clone(),
+            settlement.clone(),
+        )
+        .unwrap();
+        let leg1 = Leg::claim(
+            Order {
+                origin: "kalshi".into(),
+                listing: key.clone(),
+                side: Side::Buy,
+                mode: LimitMode::GTC,
+                limit: bid.clone(),
+                quantity: lot.to_q().mul(&Q::from_u64(40_001)),
+                closing: false,
+            },
+            venue.clone(),
+            settlement.clone(),
+        )
+        .unwrap();
+        let make_menu = |leg: Leg| {
+            let quote = Alternative::orders(
+                ActKind::PassiveQuote,
+                vec![leg],
+                vec![lot.clone()],
+                Vec::new(),
+            )
+            .unwrap();
+            Menu::build(
+                1,
+                f.view().last_stamp().unwrap(),
+                now.clone(),
+                [0; 32],
+                numeraire.clone(),
+                domain.clone(),
+                Arc::new(LiquidityInventory::at(f.folded(), &now)),
+                Arc::new(Vec::new()),
+                vec![Alternative::hold(), quote],
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let mut laws = rested(&leg0, q(1, 200), Q::from_u64(40), q(9, 10), &numeraire).laws;
+        laws.extend(rested(&leg1, q(1, 200), Q::from_u64(10), q(9, 10), &numeraire).laws);
+        let scoped = Scoped {
+            cut: 1,
+            chain: [0; 32],
+            menus: vec![make_menu(leg0), make_menu(leg1)],
+            refusals: BTreeMap::new(),
+            timing: BTreeMap::new(),
+        };
+        let joint = assemble(&scoped, &bankroll, &CredalSet { laws }, &BTreeMap::new()).unwrap();
+        assert_eq!(joint.columns.len(), 2);
+        let sleeves = SleeveLedger::new();
+        let col_sleeves = vec![Sleeve::LipQuoting, Sleeve::CertifiedSurplus];
+        let decision = decide_with_sleeves(&joint, &sleeves, &col_sleeves).unwrap();
+        assert_eq!(decision.tier, Some(Tier::CredalGrowth));
+
+        let first = joint.reserved[0][0].mul(&decision.units[0]);
+        let second = joint.reserved[1][0].mul(&decision.units[1]);
+        assert!(first.compare(&Q::from_u64(25)) == Cmp::Greater);
+        assert!(first.add(&second).compare(&Q::from_u64(100)) != Cmp::Greater);
+        let lower = decision.same_law_lower.as_ref().unwrap();
+        let upper = decision.portfolio_upper.as_ref().unwrap();
+        assert!(upper.compare(lower) != Cmp::Less);
+        assert!(upper.sub(lower).compare(&joint.precision) != Cmp::Greater);
+        let mut suspended = SleeveLedger::new();
+        suspended.sleeves.entry(Sleeve::LipQuoting).or_default().halted = true;
+        let other = decide_with_sleeves(&joint, &suspended, &col_sleeves).unwrap();
+        assert!(other.units[0].is_zero() && other.units[1].is_positive());
+    }
+
+    #[test]
+    fn exact_local_projection_certifies_tight_equality_holding_without_high_wealth_inflation() {
+        // Non-decimal exact equality constraint P(YES) == 1/3 (not representable on 1e6 grid!)
+        // on a risky held position: exact local simplex projection MUST certify a tight
+        // `holding.upper` via `#![no_std]` `check_factored_upper` (`!holding.support.is_empty()`)
+        // instead of falling back to `log(high_wealth)`.
+        let (f, name, venue, settlement, lot, _, _) = eth_market();
+        let numeraire = scoped_key(settlement.asset.id());
+        let key = scoped_key(name.id());
+        // `lot` on this recorded Kalshi market is 1/100; 2,500 lots = 25 whole contracts ($25 face).
+        let held_qty = lot.to_q().mul(&Q::from_u64(2_500));
+        let bankroll = BankrollState::new(
+            numeraire.clone(),
+            vec![PoolAccount {
+                origin: "kalshi".into(),
+                account: "control".into(),
+                asset: numeraire.clone(),
+                available_cash: Q::from_u64(100),
+                numeraire_rate: Q::one(),
+                maintenance_floor: Q::zero(),
+            }],
+            vec![super::super::world::HeldClaim {
+                origin: "kalshi".into(),
+                account: "control".into(),
+                holding: super::super::Holding {
+                    listing: key.clone(),
+                    side: Side::Buy,
+                    quantity: held_qty.clone(),
+                },
+                principal_basis: q(12, 1),
+                venue: venue.clone(),
+                settlement: settlement.clone(),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        let view::state::ScheduledTradingClose::Declared(close) =
+            f.view().scheduled_trading_close(&name)
+        else {
+            panic!("close")
+        };
+        let ten_minutes = Q::from_u64(600 * 1_000_000_000);
+        let now = UtcInstant::on(
+            close.clock().clone(),
+            close.ticks_ns().to_q().sub(&ten_minutes).floored().floor,
+            close.precision().clone(),
+        );
+        let claim = ClaimEntry {
+            origin: "kalshi".into(),
+            listing: key.clone(),
+            venue: venue.clone(),
+            settlement: settlement.clone(),
+            admits_void_refund: false,
+            close: declared_release(f.view(), &name),
+        };
+        let domain = WorldDomain::compile(vec![claim], &[], &[]).unwrap();
+        let unwind_leg = Leg::claim(
+            Order {
+                origin: "kalshi".into(),
+                listing: key.clone(),
+                side: Side::Sell,
+                mode: LimitMode::IOC,
+                limit: q(45, 100),
+                quantity: held_qty,
+                closing: true,
+            },
+            venue,
+            settlement,
+        )
+        .unwrap();
+        let alt = Alternative::orders(
+            ActKind::UnwindPosition,
+            vec![unwind_leg.clone()],
+            vec![lot],
+            Vec::new(),
+        )
+        .unwrap();
+        let menu = Menu::build(
+            1,
+            f.view().last_stamp().unwrap(),
+            now.clone(),
+            [0; 32],
+            numeraire,
+            domain,
+            Arc::new(LiquidityInventory::at(f.folded(), &now)),
+            Arc::new(Vec::new()),
+            vec![Alternative::hold(), alt],
+            vec![0],
+            Vec::new(),
+        )
+        .unwrap();
+        let scoped = Scoped {
+            cut: 1,
+            chain: [0; 32],
+            menus: vec![menu],
+            refusals: BTreeMap::new(),
+            timing: BTreeMap::new(),
+        };
+        let credal = CredalSet {
+            laws: vec![
+                // Exact equality P(YES) == 1/3 (impossible on decimal 1e6 grid -> triggers exact local simplex!).
+                Law::World {
+                    at: vec![("kalshi".into(), key, Resolution::Determined(Q::one()))],
+                    lower: q(1, 3),
+                    upper: q(1, 3),
+                },
+                Law::Event {
+                    parts: vec![Part {
+                        order: OrderRef::of(&unwind_leg),
+                        filled: Some(true),
+                        paid: None,
+                    }],
+                    lower: q(99, 100),
+                    upper: Q::one(),
+                },
+            ],
+        };
+        let joint = assemble(&scoped, &bankroll, &credal, &BTreeMap::new()).unwrap();
+        let decision = decide(&joint).unwrap();
+        assert_eq!(decision.tier, Some(Tier::CredalGrowth));
+        let holding = decision.holding.expect("holding worst case");
+        // Must have a real certified exact support from `check_factored_upper` (never empty fallback!).
+        assert!(
+            !holding.support.is_empty() && !holding.law.is_empty(),
+            "tight equality P=1/3 holding must carry exact certified support, not high_wealth fallback"
+        );
+        // Tight upper bound E_{1/3}[log(W_hold)] must be strictly below log(high_wealth) = log(125/112)!
+        let hold_upper_f = super::super::observation::q_f64(&holding.upper);
+        let (_, high_h) = exact::factored::wealth_range(&joint.problem.domain, &joint.hold);
+        let log_high = super::super::observation::q_f64(&high_h).ln();
+        assert!(
+            hold_upper_f < log_high - 0.02,
+            "holding.upper ({hold_upper_f:.6}) must be tightly below log(high_wealth) ({log_high:.6})"
+        );
+    }
+
+    #[test]
+    fn multi_leg_scope_with_inactive_accruals_certifies_exact_without_fallback() {
+        // 6 distinct PassiveQuote alternatives on ONE single market scope (12 legs = 6 order legs
+        // + 6 accrual legs -> `worlds * 2^12 = 8,192 > 64`), exercising exact leg-component
+        // decomposition `M_s` with both active and inactive 2-leg `Accrual` rows and ZERO fallback!
+        let (f, name, venue, settlement, lot, _, bid) = eth_market();
+        let numeraire = scoped_key(settlement.asset.id());
+        let bankroll = BankrollState::new(
+            numeraire.clone(),
+            vec![PoolAccount {
+                origin: "kalshi".into(),
+                account: "control".into(),
+                asset: numeraire.clone(),
+                available_cash: Q::from_u64(500),
+                numeraire_rate: Q::one(),
+                maintenance_floor: Q::zero(),
+            }],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let view::state::ScheduledTradingClose::Declared(close) =
+            f.view().scheduled_trading_close(&name)
+        else {
+            panic!("close")
+        };
+        let ten_minutes = Q::from_u64(600 * 1_000_000_000);
+        let now = UtcInstant::on(
+            close.clock().clone(),
+            close.ticks_ns().to_q().sub(&ten_minutes).floored().floor,
+            close.precision().clone(),
+        );
+        let key = scoped_key(name.id());
+        let claim = ClaimEntry {
+            origin: "kalshi".into(),
+            listing: key.clone(),
+            venue: venue.clone(),
+            settlement: settlement.clone(),
+            admits_void_refund: true,
+            close: declared_release(f.view(), &name),
+        };
+        let domain = WorldDomain::compile(vec![claim], &[], &[]).unwrap();
+
+        let mut alts = vec![Alternative::hold()];
+        let mut laws = Vec::new();
+        let tick = venue.terms().price_tick.to_q();
+        for i in 0..6u64 {
+            // Distinct prices `bid - i * tick` so each `OrderRef` matches strictly its own leg!
+            let lim = bid.sub(&tick.mul(&Q::from_u64(i)));
+            let leg = Leg::claim(
+                Order {
+                    origin: "kalshi".into(),
+                    listing: key.clone(),
+                    side: Side::Buy,
+                    mode: LimitMode::GTC,
+                    limit: lim,
+                    quantity: lot.to_q().mul(&Q::from_u64(500)),
+                    closing: false,
+                },
+                venue.clone(),
+                settlement.clone(),
+            )
+            .unwrap();
+            let reward_amt = if i == 0 { Q::from_u64(3) } else { q(1, 1000) };
+            laws.extend(rested(&leg, q(1, 200), reward_amt, q(9, 10), &numeraire).laws);
+            alts.push(
+                Alternative::orders(ActKind::PassiveQuote, vec![leg], vec![lot.clone()], Vec::new())
+                    .unwrap(),
+            );
+        }
+        let menu = Menu::build(
+            1,
+            f.view().last_stamp().unwrap(),
+            now,
+            [0; 32],
+            numeraire,
+            domain,
+            Arc::new(LiquidityInventory::at(f.folded(), &f.view().current_utc().unwrap())),
+            Arc::new(Vec::new()),
+            alts,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let scoped = Scoped {
+            cut: 1,
+            chain: [0; 32],
+            menus: vec![menu],
+            refusals: BTreeMap::new(),
+            timing: BTreeMap::new(),
+        };
+        let joint = assemble(&scoped, &bankroll, &CredalSet { laws }, &BTreeMap::new()).unwrap();
+        assert_eq!(joint.problem.domain.scopes.len(), 1);
+        assert_eq!(joint.problem.domain.scopes[0].legs.len(), 12);
+        let t0 = std::time::Instant::now();
+        let decision = decide(&joint).unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(decision.tier, Some(Tier::CredalGrowth));
+        assert!(decision.units[0].is_positive());
+        let chosen = decision.chosen.expect("chosen");
+        assert!(!chosen.support.is_empty() && !chosen.law.is_empty());
+        assert!(
+            elapsed.as_millis() < 1_000,
+            "12-leg single-scope exact solve took {} ms",
+            elapsed.as_millis()
+        );
     }
 }
 

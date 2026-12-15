@@ -25,21 +25,18 @@
 //! `--from` it decides at no record before that one, and with `--until` it stops there. `replay`
 //! re-runs the decision at every recorded decision's cut and holds its bytes to the record's.
 //!
-//! The rate of capital: a dollar locked forgoes what the bankroll compounds at. Each decision
-//! records the bankroll's cash in the numeraire and the time; the rate at a cut is the realized
-//! log growth per second since the first recorded decision, at its lower enclosure, and never below
-//! zero. Every pool's flows are discounted at no less; a pool whose budget binds at the decision is
-//! priced above it by the decision itself (`joint::decide_priced`), so the first decision already
-//! weighs five minutes of lock against ninety days.
+//! Keep the observed equity series out of valuation. Only binding resource
+//! constraints with checked prices can enter the opportunity cost of capital.
 
 use desk::markout::{latency::Routes, Fold as Markout};
 use desk::outcome::{
-    credal::{source_risk, CredalSet},
+    credal::{source_risk, CredalSet, JointRead},
     fills::Fills,
-    joint::{decide_priced_bounded, orders, Decision, Joint, Priced, Source, Tier},
-    menu::Scoped,
-    observation::Head as ObservationHead,
+    joint::{decide_priced_with_sleeves, orders, Column, Decision, Joint, Priced, Source, Tier},
+    menu::{ActKind, Scoped},
+    observation::{q_f64, Fixings, Forecast, Head as ObservationHead},
     reward::Rewards,
+    sleeve::{Sleeve, SleeveLedger, SleeveOrderRecord},
     world::BankrollState,
 };
 use exact::{
@@ -51,6 +48,7 @@ use exact::{
 };
 use intake::{
     bus::{Followed, Follower, Replica},
+    forecast::number as parse_ratio,
     order_wire::format_ratio,
     Fold as Intake,
 };
@@ -77,8 +75,8 @@ use tape::{
     submission::Submitter,
 };
 use view::{
-    encoding::Encoded, scoped_key, Act, DecisionRef, Folded, GuardSource, Key,
-    OrderRequest, QuoteGuard, View,
+    encoding::Encoded, scoped_key, Act, DecisionRef, Folded, GuardSource, Key, OrderRequest,
+    QuoteGuard, View,
 };
 
 /// Match `capture`'s multi-threaded allocator so `decide live`'s 3 threads (Ring-Tip, Decider,
@@ -86,8 +84,9 @@ use view::{
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "decide live --ring RING --tape TAPE --report FILE [--state FILE]\n\
-                     decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--state FILE]\n\
+const USAGE: &str = "decide live --ring RING --tape TAPE --report FILE [--state FILE] [--zstar-reads FILE]\n\
+                     decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--state FILE] [--zstar-reads FILE]\n\
+                     decide learn --tape TAPE --state-out FILE [--state FILE] [--until RECORD]\n\
                      decide replay --tape TAPE [--state FILE]";
 
 /// The numeraire the bankroll is counted in.
@@ -117,11 +116,8 @@ fn current_rss_mib() -> u64 {
     0
 }
 
-/// What the desk's earlier decisions say of its capital: each established `(origin, account)`
-/// pool's opening total numeraire equity (liquid cash + open-order reserves + held-position
-/// principal basis) and the earliest time, so a second venue completing its opening walk,
-/// cancelling resting working orders, or unwinding existing inventory back to cash never
-/// registers as fake trading profit.
+/// Observed balances at cost. These can move when external capital
+/// arrives or leaves. The keeper's reconciled postings score trading.
 type AccountEquity = BTreeMap<(String, String), Q>;
 
 #[derive(Clone, Default)]
@@ -143,12 +139,10 @@ fn account_equity(view: &View, bankroll: &BankrollState) -> AccountEquity {
     for pool in &bankroll.pools {
         let restored = reserved.entry(pool.key()).or_insert_with(Q::zero);
         let cash = bankroll.owned_cash(pool, restored).mul(&pool.numeraire_rate);
-        if cash.is_positive() {
-            let entry = eq
-                .entry((pool.origin.clone(), pool.account.clone()))
-                .or_insert_with(Q::zero);
-            *entry = entry.add(&cash);
-        }
+        let entry = eq
+            .entry((pool.origin.clone(), pool.account.clone()))
+            .or_insert_with(Q::zero);
+        *entry = entry.add(&cash);
     }
     for held in &bankroll.holdings {
         if held.principal_basis.is_positive() {
@@ -166,13 +160,11 @@ impl Ledger {
     fn note(&mut self, equity: &AccountEquity, at_ns: &Q) {
         let mut added = false;
         for (key, value) in equity {
-            if value.is_positive() {
-                if let std::collections::btree_map::Entry::Vacant(e) =
-                    self.opening.entry(key.clone())
-                {
-                    e.insert(value.clone());
-                    added = true;
-                }
+            if let std::collections::btree_map::Entry::Vacant(e) =
+                self.opening.entry(key.clone())
+            {
+                e.insert(value.clone());
+                added = true;
             }
         }
         if added && self.first_ns.is_none() {
@@ -180,23 +172,22 @@ impl Ledger {
         }
     }
 
-    /// The realized log growth per second from the baseline of the currently established accounts
-    /// to their current total numeraire equity at `at_ns`, at its lower enclosure; zero before any
-    /// and never below zero.
-    fn rate(&self, equity: &AccountEquity, at_ns: &Q) -> Result<Q, String> {
+    /// Losing accounts and accounts reaching zero stay in the denominator.
+    /// An absent account is different from an attested zero balance.
+    fn rate(&self, equity: &AccountEquity, at_ns: &Q) -> Result<Option<Q>, String> {
+        if self.opening.keys().any(|account| !equity.contains_key(account)) {
+            return Ok(None);
+        }
         let Some(first_ns) = &self.first_ns else {
-            return Ok(Q::zero());
+            return Ok(None);
         };
         let elapsed = at_ns.sub(first_ns);
         if !elapsed.is_positive() {
-            return Ok(Q::zero());
+            return Ok(None);
         }
         let mut total_now = Q::zero();
         let mut baseline = Q::zero();
         for (key, eq_now) in equity {
-            if !eq_now.is_positive() {
-                continue;
-            }
             total_now = total_now.add(eq_now);
             let open = match self.opening.get(key) {
                 Some(v) => v,
@@ -205,11 +196,11 @@ impl Ledger {
             baseline = baseline.add(open);
         }
         if !total_now.is_positive() || !baseline.is_positive() {
-            return Ok(Q::zero());
+            return Ok(None);
         }
         let ratio = total_now.over(Sign::Pos, &positive(&baseline)?);
-        if ratio.compare(&Q::one()) != exact::num::Cmp::Greater {
-            return Ok(Q::zero());
+        if ratio == Q::one() {
+            return Ok(Some(Q::zero()));
         }
         // classified(wire_fact): enclosure terms of the realized growth's logarithm
         let Opt::Some { value } = log_interval(&ratio, 32) else {
@@ -218,10 +209,7 @@ impl Ledger {
         // classified(wire_fact): nanoseconds in a second
         let ns_per_sec = PosMag::from_u64(1_000_000_000).ok_or("ns")?;
         let seconds = elapsed.over(Sign::Pos, &PosQ::whole(ns_per_sec));
-        Ok(value
-            .lower
-            .max(&Q::zero())
-            .over(Sign::Pos, &positive(&seconds)?))
+        Ok(Some(value.lower.over(Sign::Pos, &positive(&seconds)?)))
     }
 }
 
@@ -252,6 +240,7 @@ fn menu_digest(scoped: &Scoped) -> [u8; 32] {
 struct Made {
     record: Value,
     requests: Vec<OrderRequest>,
+    sleeve_orders: Vec<SleeveOrderRecord>,
     equity: AccountEquity,
     at_ns: Q,
     /// Seconds each stage took: no fact of the tape, so never in the record.
@@ -271,73 +260,48 @@ struct S1Batch {
     at_cut: u64,
 }
 
-/// One lazy chunk of `SystemOne` view-resume listings/determinations drained after a gap at
-/// `gap_to`, applied against `view` at `at_cut`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct S1ResumeBatch {
-    gap_to: u64,
-    count: u64,
-    at_cut: u64,
-}
-
 /// Persisted empirical `fills` + `rewards` state carried across restarts and releases so a
 /// fresh tape starts warm with real observed arrival-fill and retention counts while keeping
 /// exact SHA-256 provenance (`evidence.seed`) for deterministic `decide replay`.
+type SeedFillCount = desk::outcome::fills::Count;
+
+/// The publisher chain is over a single recording. The parent digest
+/// commits to all observations contributed by strictly earlier recordings.
 #[derive(Clone, Serialize, Deserialize)]
-struct SeedFillCount {
-    first: u64,
-    labels: u64,
-    whole: u64,
-    paid_labels: u64,
-    paid_whole: u64,
-    unpaid_labels: u64,
-    unpaid_whole: u64,
-    least: String,
+struct SeedSource {
+    first_ns: u64,
+    through_ns: u64,
+    cut: u64,
+    chain: [u8; 32],
+    parent: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct SeedEvidence {
     schema: u32,
-    source_cut: u64,
+    source: SeedSource,
     fills: Vec<(desk::outcome::fills::Kind, SeedFillCount)>,
     rewards: Vec<(desk::outcome::reward::Kind, desk::outcome::reward::Count)>,
+    sleeves: SleeveLedger,
     digest: String,
 }
 
-fn parse_ratio(s: &str) -> Result<Q, String> {
-    let trimmed = s.trim();
-    if trimmed == "0" {
-        return Ok(Q::zero());
-    }
-    let (sign, rest) = match trimmed.as_bytes().first() {
-        Some(b'-') => (Sign::Neg, &trimmed[1..]),
-        Some(_) | None => (Sign::Pos, trimmed),
-    };
-    let (num_s, den_s) = match rest.split_once('/') {
-        Some((n, d)) => (n, d),
-        None => (rest, "1"),
-    };
-    let num: u128 = num_s
-        .parse()
-        .map_err(|e| format!("invalid rational numerator {s:?}: {e}"))?;
-    let den: u128 = den_s
-        .parse()
-        .map_err(|e| format!("invalid rational denominator {s:?}: {e}"))?;
-    let Some(den_pos) = PosMag::from_mag(exact::num::Mag::from_u128(den)) else {
-        return Err(format!("zero rational denominator in {s:?}"));
-    };
-    if num == 0 {
-        return Ok(Q::zero());
-    }
-    Ok(Q::from_ratio(sign, exact::num::Mag::from_u128(num), den_pos))
-}
-
 fn seed_digest(
+    source: &SeedSource,
     fills: &[(desk::outcome::fills::Kind, SeedFillCount)],
     rewards: &[(desk::outcome::reward::Kind, desk::outcome::reward::Count)],
+    sleeves: &SleeveLedger,
 ) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"semarb:seed-evidence:v1");
+    h.update(b"semarb:seed-evidence:v3");
+    h.update(source.first_ns.to_le_bytes());
+    h.update(source.through_ns.to_le_bytes());
+    h.update(source.cut.to_le_bytes());
+    h.update(source.chain);
+    h.update([u8::from(source.parent.is_some())]);
+    if let Some(parent) = source.parent {
+        h.update(parent);
+    }
     for (k, c) in fills {
         h.update(format!("{k:?}").as_bytes());
         h.update(c.first.to_le_bytes());
@@ -347,7 +311,6 @@ fn seed_digest(
         h.update(c.paid_whole.to_le_bytes());
         h.update(c.unpaid_labels.to_le_bytes());
         h.update(c.unpaid_whole.to_le_bytes());
-        h.update(c.least.as_bytes());
     }
     for (k, c) in rewards {
         h.update(format!("{k:?}").as_bytes());
@@ -356,29 +319,23 @@ fn seed_digest(
         h.update(c.filled.to_le_bytes());
         h.update(c.retained.to_le_bytes());
     }
+    h.update(sleeves.digest());
     h.finalize().into()
 }
 
-fn snapshot_seed_evidence(tally: &Tally) -> SeedEvidence {
+fn snapshot_seed_evidence(tally: &Tally, chain: [u8; 32]) -> SeedEvidence {
+    let source = SeedSource {
+        first_ns: tally.first_ns,
+        through_ns: tally.through_ns,
+        cut: tally.cut,
+        chain,
+        parent: tally.seed_digest,
+    };
     let fills: Vec<(desk::outcome::fills::Kind, SeedFillCount)> = tally
         .fills
         .kinds
         .iter()
-        .map(|(k, c)| {
-            (
-                k.clone(),
-                SeedFillCount {
-                    first: c.first,
-                    labels: c.labels,
-                    whole: c.whole,
-                    paid_labels: c.paid_labels,
-                    paid_whole: c.paid_whole,
-                    unpaid_labels: c.unpaid_labels,
-                    unpaid_whole: c.unpaid_whole,
-                    least: format_ratio(&c.least),
-                },
-            )
-        })
+        .map(|(k, c)| (k.clone(), c.clone()))
         .collect();
     let rewards: Vec<(desk::outcome::reward::Kind, desk::outcome::reward::Count)> = tally
         .rewards
@@ -386,24 +343,31 @@ fn snapshot_seed_evidence(tally: &Tally) -> SeedEvidence {
         .iter()
         .map(|(k, c)| (k.clone(), c.clone()))
         .collect();
-    let digest = hex(&seed_digest(&fills, &rewards));
+    let sleeves = tally.sleeves.clone();
+    let digest = hex(&seed_digest(&source, &fills, &rewards, &sleeves));
     SeedEvidence {
-        schema: 1,
-        source_cut: tally.cut,
+        schema: 3,
+        source,
         fills,
         rewards,
+        sleeves,
         digest,
     }
 }
 
 fn load_seed_evidence(path: &Path) -> Result<SeedEvidence, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read seed {}: {e}", path.display()))?;
-    let seed: SeedEvidence =
-        serde_json::from_slice(&bytes).map_err(|e| format!("parse seed {}: {e}", path.display()))?;
-    if seed.schema != 1 {
+    let seed: SeedEvidence = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("parse seed {}: {e}", path.display()))?;
+    if seed.schema != 3 {
         return Err(format!("unsupported seed schema {}", seed.schema));
     }
-    let expected = hex(&seed_digest(&seed.fills, &seed.rewards));
+    let expected = hex(&seed_digest(
+        &seed.source,
+        &seed.fills,
+        &seed.rewards,
+        &seed.sleeves,
+    ));
     if seed.digest != expected {
         return Err(format!(
             "seed {} digest mismatch: stated {}, computed {expected}",
@@ -415,32 +379,68 @@ fn load_seed_evidence(path: &Path) -> Result<SeedEvidence, String> {
 }
 
 fn apply_seed_evidence(tally: &mut Tally, seed: &SeedEvidence) -> Result<[u8; 32], String> {
-    let computed = seed_digest(&seed.fills, &seed.rewards);
+    let computed = seed_digest(&seed.source, &seed.fills, &seed.rewards, &seed.sleeves);
     if hex(&computed) != seed.digest {
         return Err("seed evidence digest mismatch".into());
     }
-    tally.fills.kinds.clear();
-    for (k, c) in &seed.fills {
-        tally.fills.kinds.insert(
-            k.clone(),
-            desk::outcome::fills::Count {
-                first: c.first,
-                labels: c.labels,
-                whole: c.whole,
-                paid_labels: c.paid_labels,
-                paid_whole: c.paid_whole,
-                unpaid_labels: c.unpaid_labels,
-                unpaid_whole: c.unpaid_whole,
-                least: parse_ratio(&c.least)?,
-            },
-        );
+    let mut measured = BTreeMap::new();
+    let mut ranks = std::collections::BTreeSet::new();
+    for (kind, count) in &seed.fills {
+        let size = parse_ratio(&kind.quantity)?;
+        if !size.is_positive()
+            || format_ratio(&size) != kind.quantity
+            || count.whole > count.labels
+            || count.paid_whole > count.paid_labels
+            || count.unpaid_whole > count.unpaid_labels
+            || count
+                .paid_labels
+                .checked_add(count.unpaid_labels)
+                .is_none_or(|n| n > count.labels)
+            || !ranks.insert(count.first)
+            || count.first >= u64::try_from(seed.fills.len()).map_err(|_| "fill count overflow")?
+            || measured.insert(kind.clone(), count.clone()).is_some()
+        {
+            return Err("inconsistent measured fill counts".into());
+        }
     }
-    tally.rewards.kinds.clear();
-    for (k, c) in &seed.rewards {
-        tally.rewards.kinds.insert(k.clone(), c.clone());
+    if seed.sleeves.pending_orders.values().any(|order| {
+        order.is_short_leg
+            && order
+                .complement_scale
+                .is_none_or(|full| !full.is_finite() || full <= 0.0)
+    }) || seed.sleeves.open_lots.iter().any(|(key, lots)| {
+        key.3
+            && lots.iter().any(|lot| {
+                lot.complement_scale
+                    .is_none_or(|full| !full.is_finite() || full <= 0.0)
+            })
+    }) {
+        return Err("short exposure without declared complementary payoff".into());
     }
+    tally.fills.kinds = measured;
+    tally.rewards.kinds = seed.rewards.iter().cloned().collect();
+    tally.sleeves = seed.sleeves.clone();
     tally.seed_digest = Some(computed);
+    tally.parent_through_ns = Some(seed.source.through_ns);
     Ok(computed)
+}
+
+// Keep the exact parent named by the WAL even as the live checkpoint
+// advances. One immutable file per recording, never one per decision.
+fn seed_archive(path: &Path, digest: &str) -> PathBuf {
+    path.with_file_name(format!("seed-{digest}.json"))
+}
+
+fn load_cited_seed(path: &Path, digest: &str) -> Result<SeedEvidence, String> {
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid seed citation".into());
+    }
+    let archive = seed_archive(path, digest);
+    let seed = load_seed_evidence(if archive.exists() { &archive } else { path })?;
+    if seed.digest != digest {
+        return Err("empirical seed differs from the cited digest".into());
+    }
+    Ok(seed)
 }
 
 fn save_seed_evidence(path: &Path, seed: &SeedEvidence) -> Result<(), String> {
@@ -464,13 +464,14 @@ struct EvidenceRef<'a> {
     gaps: &'a [(u64, u64)],
     s1_deferred_mode: bool,
     s1_deferred: &'a [S1Batch],
-    s1_resume: &'a [S1ResumeBatch],
     seed_digest: Option<[u8; 32]>,
     lowered: &'a LoweredJointRelation,
     census: Value,
     obs: &'a ObservationHead,
     fills: &'a Fills,
     rewards: &'a Rewards,
+    sleeves: &'a SleeveLedger,
+    zstar_reads: &'a [JointRead],
     digest: [u8; 32],
 }
 
@@ -481,13 +482,14 @@ impl Evidence {
             gaps: &self.gaps,
             s1_deferred_mode: self.s1_deferred_mode,
             s1_deferred: &self.s1_deferred,
-            s1_resume: &self.s1_resume,
             seed_digest: self.seed_digest,
             lowered: &self.lowered,
             census: self.census.clone(),
             obs: &self.obs,
             fills: &self.fills,
             rewards: &self.rewards,
+            sleeves: &self.sleeves,
+            zstar_reads: &[],
             digest: self.digest,
         }
     }
@@ -507,6 +509,37 @@ fn decide_at(
     search_budget: Option<Duration>,
     force_budget_hit: bool,
 ) -> Result<Option<Made>, String> {
+    prepare_at(
+        view,
+        compiler,
+        evidence,
+        kinds,
+        chain,
+        ledger,
+        deadline_monotonic_ns,
+        search_budget,
+        force_budget_hit,
+    )?
+    .map(|work| work())
+    .transpose()
+}
+
+/// Freeze the economic inputs at their linked cut. The search owns this
+/// snapshot and cannot refresh an expiring order by reading a later book.
+type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_at(
+    view: &Folded,
+    compiler: &mut Compiler,
+    evidence: EvidenceRef<'_>,
+    kinds: &mut BTreeMap<String, u64>,
+    chain: [u8; 32],
+    ledger: &Ledger,
+    deadline_monotonic_ns: u64,
+    search_budget: Option<Duration>,
+    force_budget_hit: bool,
+) -> Result<Option<Valuation>, String> {
     let cut = view.cut_u64();
     if evidence.cut > cut {
         return Err("evidence read past the decision's cut".into());
@@ -521,10 +554,9 @@ fn decide_at(
     let cash = bankroll.total_liquid_numeraire()?.to_q();
     let equity = account_equity(&view.view, &bankroll);
     let rate = ledger.rate(&equity, &at_ns)?;
-    let mut rates = BTreeMap::new();
-    for pool in &bankroll.pools {
-        rates.insert(pool.key(), rate.clone());
-    }
+    // A realized change in account equity is a performance observation.
+    // Opportunity costs come from marginal constraints on today's actions.
+    let rates = BTreeMap::new();
     let t0 = Instant::now();
     let anchors = rewards.anchors(view);
     let mut scoped = Scoped::from_view(view, compiler, lowered, chain, &bankroll, &anchors)?;
@@ -533,10 +565,10 @@ fn decide_at(
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
     // source of the desk's risk (`source_risk(1)`).
     let mut obs = evidence.obs.clone();
-    let desk::outcome::observation::Forecast {
+    let Forecast {
         credal: obs_laws,
         refusals: obs_refused,
-        regions: _,
+        regions: fixings,
         dependencies,
         by_engine,
     } = obs.laws(lowered, &scoped, &now, kinds, view)?;
@@ -544,24 +576,30 @@ fn decide_at(
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let obs_law_count = obs_laws.laws.len();
-    if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
-        eprintln!("observation cut={cut} laws={obs_law_count} priced={by_engine:?} refusals={:?}", scoped.refusals);
-    }
     // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
     let (credal, refused) = CredalSet::from_system_one(lowered, &source_risk(2), kinds)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
-    // The counted fill laws (marginal arrival floors + settlement-conditioned joint `(filled,
-    // paid)` adverse-selection laws combining `obs_laws`), the fourth source (`source_risk(3)`).
-    let (fill_laws, refused) = fills.laws(view, &scoped, &source_risk(3), &obs_laws)?;
+    // Pricing and arrival share the same contingent settlement coordinates.
+    let mut credal = credal.with(obs_laws);
+    let (fill_laws, refused) = fills.laws(view, &scoped, &credal)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let fill_law_count = fill_laws.laws.len();
-    let credal = credal.with(obs_laws).with(fill_laws);
-    // What venues pay resting quotes at their programs' anchors, the fifth source (`source_risk(4)`).
-    let (reward_laws, refused) = rewards.laws(view, &scoped, &source_risk(4))?;
+    credal = credal.with(fill_laws);
+    // Optional live Z* `JointRead`s (strictly opt-in via `--zstar-reads`, zero auto-discover).
+    let mut zstar_law_count = 0usize;
+    let mut predicted_orders = Vec::new();
+    if !evidence.zstar_reads.is_empty() && evidence.sleeves.is_active(Sleeve::ZStarLatent) {
+        let z_laws = CredalSet::from_reads(evidence.zstar_reads, cut)?;
+        zstar_law_count = z_laws.laws.len();
+        predicted_orders.extend(evidence.zstar_reads.iter().flat_map(|read| read.orders.iter().cloned()));
+        credal = credal.with(z_laws);
+    }
+    // Retained reward and adverse fills refer to the same exposure horizon.
+    let (reward_laws, refused) = rewards.laws(view, &scoped)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
@@ -569,272 +607,382 @@ fn decide_at(
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let reward_law_count = reward_laws.laws.len();
-    let credal = credal.with(reward_laws);
-    let t1b = Instant::now();
-    let Priced {
-        joint,
-        decision,
-        rates: priced,
-        searches,
-    } = decide_priced_bounded(
-        &scoped,
-        &bankroll,
-        &credal,
-        &rates,
-        search_budget,
-        force_budget_hit,
-    )?;
-    let t2 = Instant::now();
-    let t3 = t2;
-    let timing = json!({
-        "menus": (t1 - t0).as_secs_f64(),
-        "credal": (t1b - t1).as_secs_f64(),
-        "searches": (t2 - t1b).as_secs_f64(),
-        "decide": (t3 - t2).as_secs_f64(),
-        "columns": joint.columns.len(),
-        "scopes_kept": joint.problem.domain.scopes.len(),
-        "menu_stages": scoped.timing,
-    });
-    let requests = requests(
-        &joint,
-        &decision,
-        &bankroll,
-        lowered,
-        &obs,
-        &dependencies,
-        &now,
-        menu,
-        chain,
-        cut,
-        deadline_monotonic_ns,
-    )?;
-    let mut record = record(&joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests);
-    record["system_one"] = lowered_summary(&evidence.census, lowered, &credal);
+    let incentives: Vec<_> = reward_laws.laws.iter().filter_map(|law| {
+        if let desk::outcome::credal::Law::Accrual(credit) = law {
+            Some(credit.clone())
+        } else {
+            None
+        }
+    }).collect();
+    credal = credal.with(reward_laws);
+
+    let issued = view.last_stamp().ok_or("decision without a receipt stamp")?;
+    let issued_at = issued.monotonic_ns;
     let mut ev_obj = json!({
         "cut": evidence.cut,
         "gaps": evidence.gaps,
         "counts": hex(&evidence.digest),
         "s1_mode": if evidence.s1_deferred_mode { "deferred" } else { "sync" },
         "s1_deferred": evidence.s1_deferred,
-        "s1_resume": evidence.s1_resume,
         "seed": evidence.seed_digest.map(|d| hex(&d)),
     });
-    if decision.timed_out {
-        ev_obj["search_budget_hit"] = json!(true);
-    }
-    record["evidence"] = ev_obj;
-    // The rate each pool's capital was priced at, where it is not the ledger's.
-    let mut capital: BTreeMap<String, String> = BTreeMap::new();
-    for ((origin, account, asset), at) in &priced {
-        if at != &rate {
-            let pool = bankroll.pool_index(origin, Some(account), asset)?;
-            capital.insert(
-                format!("{origin} pool {pool} {}:{}", String::from_utf8_lossy(&asset.0), String::from_utf8_lossy(&asset.1)),
-                ratio(at),
-            );
-        }
-    }
-    record["capital"] = json!({"searches": searches, "rates_per_second": capital});
-    record["observation"] = json!({
-        "series": obs.paths.len(),
-        "laws": obs_law_count,
-        "by_engine": by_engine,
-    });
-    record["fill_laws"] = json!({
-        "kinds_counted": fills.kinds.len(),
-        "unmeasured_orders": fills.unmeasured,
-        "laws": fill_law_count,
-    });
-    record["rewards"] = json!({
-        "programs": rewards.programs(),
-        "kinds_counted": rewards.kinds.len(),
-        "laws": reward_law_count,
-    });
-    Ok(Some(Made {
-        record,
-        requests,
-        equity,
-        at_ns,
-        timing,
-    }))
-}
-
-fn utc_ms(at: &exact::instant::UtcInstant) -> Option<i64> {
-    match at.ticks_ns() {
-        exact::num::Int::Zero => Some(0),
-        exact::num::Int::Of { sign, mag } => {
-            let m = mag.as_mag();
-            // classified(wire_fact): i128 holds two 64-bit limbs (limb index 2 must be zero)
-            let high_limb = 2usize;
-            if m.limb_at(high_limb) != 0 {
-                return None;
-            }
-            // classified(wire_fact): 64-bit limb shift in exact::num::Mag
-            let limb_bits = 64u32;
-            let raw = u128::from(m.limb_at(0)) | (u128::from(m.limb_at(1)) << limb_bits);
-            let Ok(ns) = i128::try_from(raw) else {
-                return None;
-            };
-            let signed = match sign {
-                Sign::Pos => ns,
-                Sign::Neg => -ns,
-            };
-            // classified(wire_fact): nanoseconds in a millisecond
-            let ns_per_ms = 1_000_000i128;
-            let Ok(ms) = i64::try_from(signed.div_euclid(ns_per_ms)) else {
-                return None;
-            };
-            Some(ms)
-        }
-    }
-}
-
-/// Extract simple binary threshold `(strike, yes_above)` from a lowered claim when its compiled
-/// program compares the fixing against one fixed threshold slot.
-fn binary_fixing_strike(claim: &LoweredClaim) -> Option<(Q, bool)> {
-    let strike = claim.fixed.values().next()?.clone();
-    let p = claim.programs.first()?;
-    let eval = |x: &Q| -> Option<bool> {
-        let mut facts = claim.fixed.clone();
-        facts.insert(
-            reading::semantic::determination::port_name(
-                reading::semantic::determination::Port::Stated,
-            ),
-            x.clone(),
+    let times = InputTimes::at(view);
+    let system_one = lowered_summary(&evidence.census, lowered, &credal);
+    let sleeves = evidence.sleeves.clone();
+    let series = obs.paths.len();
+    let fill_kinds = fills.kinds.len();
+    let unmeasured = fills.unmeasured;
+    let programs = rewards.programs();
+    let reward_kinds = rewards.kinds.len();
+    let t1b = Instant::now();
+    if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
+        eprintln!(
+            "decision {cut} menu {:?} pricing {:?} fills {fill_law_count} rewards {reward_law_count} observations {obs_law_count} latent {zstar_law_count}",
+            t1 - t0, t1b - t1
         );
-        let mut sum = Q::zero();
-        for f in &p.flows {
-            if let Ok(Some(v)) = (reading::formula::Statement::Award {
-                when: f.when.clone(),
-                amount: f.amount.clone(),
-            })
-            .evaluate(&facts)
-            {
-                sum = sum.add(&v);
+    }
+    Ok(Some(Box::new(move || {
+        let sleeve_of = |col: &Column| -> Sleeve {
+            if col.unit.iter().any(|leg| predicted_orders.iter().any(|order| order.covers(leg))) {
+                return Sleeve::ZStarLatent;
+            }
+            match col.kind {
+                ActKind::ConversionCircuit | ActKind::CoupledBasket => Sleeve::CrossVenueIntl,
+                ActKind::PassiveQuote => {
+                    if let Some(leg) = col.unit.first() {
+                        if anchors.contains_key(&(
+                            leg.origin.clone(),
+                            leg.listing.clone(),
+                            leg.side == Side::Buy,
+                        )) {
+                            return Sleeve::LipQuoting;
+                        }
+                    }
+                    Sleeve::SpreadMm
+                }
+                ActKind::Take => Sleeve::CryptoUpstream,
+                ActKind::UnwindPosition | ActKind::Hold | ActKind::CancelOrder => Sleeve::SpreadMm,
+            }
+        };
+        let Priced {
+            joint,
+            decision,
+            rates: priced,
+            searches,
+        } = decide_priced_with_sleeves(
+            &scoped,
+            &bankroll,
+            &credal,
+            &rates,
+            &sleeves,
+            Some(&sleeve_of),
+            search_budget,
+            force_budget_hit,
+        )?;
+        let t2 = Instant::now();
+        let t3 = t2;
+        let timing = json!({
+            "menus": (t1 - t0).as_secs_f64(),
+            "credal": (t1b - t1).as_secs_f64(),
+            "searches": (t2 - t1b).as_secs_f64(),
+            "decide": (t3 - t2).as_secs_f64(),
+            "columns": joint.columns.len(),
+            "scopes_kept": joint.problem.domain.scopes.len(),
+            "menu_stages": scoped.timing,
+        });
+        let (mut requests, sleeve_orders) = requests_with_sleeves(
+            &joint,
+            &decision,
+            &bankroll,
+            &fixings,
+            &dependencies,
+            issued,
+            menu,
+            chain,
+            cut,
+            deadline_monotonic_ns,
+            &sleeve_of,
+        )?;
+        let authorizations =
+            authorize_requests(&mut requests, |request| times.observed(request, issued_at))?;
+        let mut record = record(
+            &joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests,
+        );
+        record["economics"] = economics(&joint, &decision, &bankroll, &requests, &incentives, &by_engine)?;
+        record["authorizations"] = Value::Array(authorizations);
+        record["system_one"] = system_one;
+        if decision.timed_out {
+            ev_obj["search_budget_hit"] = json!(true);
+        }
+        record["evidence"] = ev_obj;
+        // Only shadow prices from binding portfolio rows price the capital here.
+        let mut capital: BTreeMap<String, String> = BTreeMap::new();
+        for ((origin, account, asset), at) in &priced {
+            if !at.is_zero() {
+                capital.insert(
+                    format!(
+                        "{origin} {account} {}:{}",
+                        String::from_utf8_lossy(&asset.0),
+                        String::from_utf8_lossy(&asset.1)
+                    ),
+                    ratio(at),
+                );
             }
         }
-        Some(sum.is_positive())
-    };
-    let below = eval(&strike.sub(&Q::one()))?;
-    let above = eval(&strike.add(&Q::one()))?;
-    match (below, above) {
-        (false, true) => Some((strike, true)),
-        (true, false) => Some((strike, false)),
-        (false, false) | (true, true) => None,
+        record["capital"] = json!({"searches": searches, "rates_per_second": capital});
+        record["observation"] = json!({
+            "series": series,
+            "laws": obs_law_count,
+            "by_engine": by_engine,
+        });
+        record["fill_laws"] = json!({
+            "kinds_counted": fill_kinds,
+            "unmeasured_orders": unmeasured,
+            "laws": fill_law_count,
+        });
+        record["rewards"] = json!({
+            "programs": programs,
+            "kinds_counted": reward_kinds,
+            "laws": reward_law_count,
+        });
+        record["sleeves"] = json!({
+            "open_lots": sleeves.open_lots.values().map(VecDeque::len).sum::<usize>(),
+            "pending_orders": sleeves.pending_orders.len(),
+            "halted": Sleeve::ALL
+                .iter()
+                .filter(|&&s| !sleeves.is_active(s))
+                .map(|s| s.name())
+                .collect::<Vec<_>>(),
+        });
+        record["zstar"] = json!({
+            "laws": zstar_law_count,
+        });
+        Ok(Made {
+            record,
+            requests,
+            sleeve_orders,
+            equity,
+            at_ns,
+            timing,
+        })
+    })))
+}
+
+/// Incremental non-blocking tailer for optional `--zstar-reads FILE` (explicitly passed by
+/// release config once a promoted Z* checkpoint beats the baseline table).
+struct ZStarTailer {
+    path: PathBuf,
+    offset: u64,
+    reads: Vec<JointRead>,
+}
+
+impl ZStarTailer {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            offset: 0,
+            reads: Vec::new(),
+        }
+    }
+
+    fn poll(&mut self, max_cut: u64) -> &[JointRead] {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = File::open(&self.path) else {
+            return &self.reads;
+        };
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return &self.reads;
+        }
+        let mut len_buf = [0u8; 8];
+        while file.read_exact(&mut len_buf).is_ok() {
+            let len = u64::from_le_bytes(len_buf);
+            // classified(measured_machine): 4 MiB max single Z* read row guard
+            if len == 0 || len > 4_194_304 {
+                break;
+            }
+            let Ok(len_usize) = usize::try_from(len) else {
+                break;
+            };
+            let mut payload = vec![0u8; len_usize];
+            if file.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if let Some(next_off) = self.offset.checked_add(8).and_then(|o| o.checked_add(len)) {
+                self.offset = next_off;
+            }
+            if let Ok(val) = serde_json::from_slice::<Value>(&payload) {
+                if let Some(jr) = parse_zstar_joint_read(&val, max_cut) {
+                    self.reads.push(jr);
+                }
+            }
+        }
+        // classified(measured_machine): bound retained Z* JointReads to latest 1024 entries
+        if self.reads.len() > 1_024 {
+            let drain = self.reads.len() - 1_024;
+            self.reads.drain(..drain);
+        }
+        &self.reads
     }
 }
 
-/// Fast-path cancel guards for one resting order:
-/// 1. Own-book adverse-move & retirement/halt guard (`GuardSource::Book`): cancels a resting buy
-///    if `best_bid < limit` or a resting sell if `best_ask > limit`, or if the book retires/halts.
-/// 2. Upstream fixing stream guard (`GuardSource::Stream`): whenever System One identifies a
-///    fixing series and binary threshold for this claim, computes the exact break-even 1 Hz stream
-///    crossing `S_break = (n_window * boundary - observed_sum) / n_unobserved` from the live
-///    trailing-mean window and guards the adverse side directly on `Event::StreamTick`.
-fn quote_guards_for_leg(
-    leg: &desk::outcome::Leg,
-    lowered: &LoweredJointRelation,
-    obs: &ObservationHead,
-    now: &exact::instant::UtcInstant,
-) -> Vec<QuoteGuard> {
-    if leg.mode.immediate() {
-        return Vec::new();
+fn parse_zstar_joint_read(val: &Value, max_cut: u64) -> Option<JointRead> {
+    let cut = val
+        .get("cut")
+        .or_else(|| val.get("evidence"))
+        .and_then(Value::as_u64)?;
+    if cut > max_cut {
+        return None;
     }
-    let listing = Agreement::of(Name::of(&leg.listing.0, &leg.listing.1));
-    let (low, high) = match leg.side {
-        Side::Buy => (Some(leg.limit.clone()), None),
-        Side::Sell => (None, Some(leg.limit.clone())),
+    let orders_val = val.get("orders")?.as_array()?;
+    let cells_val = val.get("cells")?.as_array()?;
+    let radius_str = val.get("radius")?.as_str()?;
+    let Ok(radius) = parse_ratio(radius_str) else {
+        return None;
     };
-    let mut guards = vec![QuoteGuard {
-        source: GuardSource::Book {
-            origin: leg.origin.clone(),
-            listing,
-        },
-        low,
-        high,
-    }];
-    let Some(claim) = lowered
-        .claims
-        .iter()
-        .find(|c| desk::outcome::menu::claim_key(&c.claim) == leg.listing)
-    else {
-        return guards;
-    };
-    let (Some(rf), Some((strike, yes_above))) =
-        (&claim.observation_term, binary_fixing_strike(claim))
-    else {
-        return guards;
-    };
-    let Ok(program) = desk::outcome::observation::Program::of(&rf.fixing) else {
-        return guards;
-    };
-    let series = desk::outcome::observation::Series::of_fixing(&rf.fixing);
-    let Some(path) = obs.paths.get(&series) else {
-        return guards;
-    };
-    let Some(at_ms) = utc_ms(now) else {
-        return guards;
-    };
-    let Ok(law) = desk::outcome::observation::Law::at(&program, path, at_ms) else {
-        return guards;
-    };
-    let n_unobserved = law.n_window - law.n_observed;
-    if n_unobserved == 0 {
-        return guards;
-    }
-    let (Ok(boundary), Some(nu_mag)) = (
-        law.boundary(&strike, true),
-        PosMag::from_u64(n_unobserved),
-    ) else {
-        return guards;
-    };
-    let mut obs_sum = Q::zero();
-    for s in program.window() {
-        if s <= at_ms {
-            if let Some(v) = path.value(s) {
-                obs_sum = obs_sum.add(v);
-            }
-        }
-    }
-    let needed = boundary.mul(&Q::from_u64(law.n_window)).sub(&obs_sum);
-    let s_break = needed.over(Sign::Pos, &PosQ::whole(nu_mag));
-    if s_break.is_positive() {
-        let wants_high = (leg.side == Side::Buy) == yes_above;
-        let (s_low, s_high) = if wants_high {
-            (Some(s_break), None)
-        } else {
-            (None, Some(s_break))
+    let mut orders = Vec::with_capacity(orders_val.len());
+    for ov in orders_val {
+        let origin = ov.get("origin")?.as_str()?.to_owned();
+        let reg = ov.get("registry")?.as_str()?.as_bytes().to_vec();
+        let code = ov.get("code")?.as_str()?.as_bytes().to_vec();
+        let buy = ov.get("buy")?.as_bool()?;
+        let immediate = ov.get("immediate")?.as_bool()?;
+        let post_only = ov.get("post_only")?.as_bool()?;
+        let limit = ov.get("limit")?.as_str()?.to_owned();
+        let Ok(quantity) = parse_ratio(ov.get("quantity")?.as_str()?) else {
+            return None;
         };
-        guards.push(QuoteGuard {
-            source: GuardSource::Stream {
-                party: exact::name::Party::of(Name::of(
-                    &series.publisher.0,
-                    &series.publisher.1,
-                )),
-                quantity: exact::name::Quantity::of(Name::of(&series.publisher.1, &series.id)),
-            },
-            low: s_low,
-            high: s_high,
+        orders.push(desk::outcome::credal::OrderRef {
+            origin,
+            account: Some(ov.get("account")?.as_str()?.to_owned()),
+            closing: ov.get("closing")?.as_bool()?,
+            listing: (reg, code),
+            buy,
+            immediate,
+            post_only,
+            limit,
+            quantity,
         });
     }
-    guards
+    let mut cells = Vec::with_capacity(cells_val.len());
+    for cv in cells_val {
+        let arr = cv.as_array()?;
+        if arr.len() != 2 {
+            return None;
+        }
+        let bits_arr = arr[0].as_array()?;
+        let mut bits = Vec::with_capacity(bits_arr.len());
+        for bv in bits_arr {
+            let pair = bv.as_array()?;
+            if pair.len() != 2 {
+                return None;
+            }
+            bits.push((pair[0].as_bool()?, pair[1].as_bool()?));
+        }
+        let Ok(mass) = parse_ratio(arr[1].as_str()?) else {
+            return None;
+        };
+        cells.push((bits, mass));
+    }
+    Some(JointRead {
+        cut,
+        orders,
+        cells,
+        radius,
+    })
+}
+
+/// Bind the very branch used at valuation. Side and terminal payoff
+/// cannot identify which interval contains the observed reference.
+fn order_guards(
+    leg: &desk::outcome::Leg,
+    fixings: &Fixings,
+    issued: view::Stamp,
+    mut deadline: u64,
+) -> Result<(Vec<QuoteGuard>, u64), String> {
+    let mut guards = Vec::new();
+    if !leg.mode.immediate() {
+        let listing = Agreement::of(Name::of(&leg.listing.0, &leg.listing.1));
+        let (low, high) = match leg.side {
+            Side::Buy => (Some(leg.limit.clone()), None),
+            Side::Sell => (None, Some(leg.limit.clone())),
+        };
+        guards.push(QuoteGuard {
+            source: GuardSource::Book {
+                origin: leg.origin.clone(),
+                listing,
+            },
+            low,
+            high,
+        });
+    }
+    if let Some(regions) = fixings.get(&(leg.origin.clone(), leg.listing.clone())) {
+        let mut active = regions.iter().filter(|r| r.contains(&r.reference));
+        let branch = active.next().ok_or("reference outside certified fixing regions")?;
+        if active.next().is_some() {
+            return Err("overlapping fixing guards at reference".into());
+        }
+        let next_ms = u64::try_from(branch.next_sample_ms).map_err(|_| "invalid sample clock")?;
+        let remaining = Duration::from_millis(next_ms)
+            .checked_sub(Duration::from_nanos(issued.wall_ns))
+            .ok_or("fixing guard expired at valuation")?;
+        let remaining = u64::try_from(remaining.as_nanos())
+            .map_err(|_| "sample clock overflow")?
+            .checked_sub(1)
+            .ok_or("sample at valuation instant")?;
+        let last = issued.monotonic_ns.checked_add(remaining).ok_or("sample deadline overflow")?;
+        if last == 0 {
+            return Err("sample deadline collides with unset wire deadline".into());
+        }
+        deadline = if deadline == 0 { last } else { deadline.min(last) };
+        guards.push(branch.guard.clone());
+    }
+    Ok((guards, deadline))
+}
+
+/// Compute the certified lower-bound return on newly deployed risk capital for this decision.
+fn decision_predicted_return(joint: &Joint, decision: &Decision) -> f64 {
+    let Some(gain) = &decision.same_law_lower else {
+        return 0.0;
+    };
+    let gain_f = q_f64(gain);
+    if !gain_f.is_finite() || gain_f <= 0.0 {
+        return 0.0;
+    }
+    let bankroll_usd = q_f64(&joint.bankroll.to_q());
+    let mut new_risk_usd = 0.0;
+    for (c, u) in decision.units.iter().enumerate() {
+        let delta = u.sub(&joint.hold[c]);
+        if !delta.is_positive() {
+            continue;
+        }
+        let delta_f = q_f64(&delta);
+        let unit_res: f64 = joint.reserved[c].iter().map(q_f64).sum();
+        new_risk_usd += delta_f * unit_res;
+    }
+    if new_risk_usd <= 0.0 {
+        return 0.0;
+    }
+    // classified(measured_machine): cap predicted return-on-risk at 1.0 to match e-CUSUM unit scale
+    let max_pred = 1.0f64;
+    (bankroll_usd * gain_f / new_risk_usd).clamp(0.0, max_pred)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn requests(
+fn requests_with_sleeves(
     joint: &Joint,
     decision: &Decision,
     bankroll: &BankrollState,
-    lowered: &LoweredJointRelation,
-    obs: &ObservationHead,
-    dependencies: &BTreeMap<(String, view::Key), Vec<QuoteGuard>>,
-    now: &exact::instant::UtcInstant,
+    fixings: &Fixings,
+    dependencies: &BTreeMap<(String, Key), Vec<QuoteGuard>>,
+    issued: view::Stamp,
     menu: [u8; 32],
     chain: [u8; 32],
     cut: u64,
     deadline_monotonic_ns: u64,
-) -> Result<Vec<OrderRequest>, String> {
+    sleeve_of: &dyn Fn(&Column) -> Sleeve,
+) -> Result<(Vec<OrderRequest>, Vec<SleeveOrderRecord>), String> {
     let (send, cancel) = orders(joint, decision)?;
+    let pred_return = decision_predicted_return(joint, decision);
     let id = |column: usize, leg: usize| {
         let mut h = Sha256::new();
         h.update(menu);
@@ -844,22 +992,43 @@ fn requests(
         hex(&digest[..16])
     };
     let mut out = Vec::new();
+    let mut sleeve_orders = Vec::new();
     for (column, leg_index, leg) in send {
-        let mut guards = quote_guards_for_leg(&leg, lowered, obs, now);
-        if !leg.mode.immediate() {
-            if let Some(inputs) = dependencies.get(&(leg.origin.clone(), leg.listing.clone())) {
-                guards.extend_from_slice(inputs);
-            }
+        let client_order_id = id(column, leg_index);
+        let (mut guards, deadline_monotonic_ns) =
+            order_guards(&leg, fixings, issued, deadline_monotonic_ns)?;
+        if let Some(inputs) = dependencies.get(&(leg.origin.clone(), leg.listing.clone())) {
+            guards.extend_from_slice(inputs);
         }
-        out.push(OrderRequest {
-            client_order_id: id(column, leg_index),
+        let intent = leg.order_intent()?;
+        let pool = bankroll.pool_index(&leg.origin, leg.account.as_deref(), &leg.asset()?)?;
+        let funding_account = bankroll.pools[pool].account.clone();
+        let is_short_leg = intent.is_short_leg();
+        let is_buy = intent.is_buy();
+        sleeve_orders.push(SleeveOrderRecord {
+            client_order_id: client_order_id.clone(),
+            sleeve: if decision.tier == Some(Tier::CertifiedSurplus) {
+                Sleeve::CertifiedSurplus
+            } else {
+                sleeve_of(&joint.columns[column])
+            },
+            account: funding_account.clone(),
             origin: leg.origin.clone(),
-            account: Some(bankroll.pools[bankroll.pool_index(
-                &leg.origin, leg.account.as_deref(), &leg.asset()?,
-            )?].account.clone()),
+            listing: leg.listing.clone(),
+            is_short_leg,
+            is_buy,
+            complement_scale: leg.complement_scale()?.as_ref().map(q_f64),
+            remaining_qty: q_f64(&leg.quantity),
+            limit: q_f64(&leg.limit),
+            predicted_return: pred_return,
+        });
+        out.push(OrderRequest {
+            client_order_id,
+            origin: leg.origin.clone(),
+            account: Some(funding_account),
             act: Act::Enter {
                 listing: Agreement::of(Name::of(&leg.listing.0, &leg.listing.1)),
-                intent: leg.order_intent()?,
+                intent,
                 quantity: leg.quantity.clone(),
                 limit: leg.limit.clone(),
                 immediate: leg.mode.immediate(),
@@ -894,7 +1063,96 @@ fn requests(
             guards: Vec::new(),
         });
     }
-    Ok(out)
+    Ok((out, sleeve_orders))
+}
+
+/// Lower estimates under the same family used to certify this decision.
+/// A horizon is the term of the quotation or the latest stated release
+/// of a take. Reconciliation supplies actual recovery times separately.
+fn economics(
+    joint: &Joint,
+    decision: &Decision,
+    bankroll: &BankrollState,
+    requests: &[OrderRequest],
+    incentives: &[Box<desk::outcome::credal::Accrual>],
+    upstream: &BTreeMap<String, u64>,
+) -> Result<Value, String> {
+    let mut activity = BTreeMap::<&str,usize>::new();
+    for request in requests {
+        if matches!(request.act, Act::Enter { .. }) {
+            *activity.entry(&request.origin).or_default() += 1;
+        }
+    }
+    let mut duration = Some(Q::zero());
+    let mut lock = Some(Q::zero());
+    let mut cash_used = Q::zero();
+    let mut selected = Vec::new();
+    let combine = |a:&Option<Q>, b:&Option<Q>| match (a,b) {
+        (Some(a),Some(b)) => Some(a.max(b)),
+        _ => None,
+    };
+    for (j,(column,units)) in joint.columns.iter().zip(&decision.units).enumerate() {
+        let added = units.sub(&column.hold);
+        if !added.is_positive() { continue; }
+        let terms = column.unit.iter().find_map(|leg| {
+            incentives.iter().find(|credit| credit.order.covers(leg))
+        });
+        let exposure = match terms {
+            Some(credit) => Some(credit.seconds.clone()),
+            None => joint.release[j].clone(),
+        };
+        let recover = combine(&exposure,&joint.release[j]);
+        duration = combine(&duration,&exposure);
+        lock = combine(&lock,&recover);
+        for (pool, use_per_lot) in joint.reserved[j].iter().enumerate() {
+            cash_used = cash_used.add(&use_per_lot.mul(&added).mul(&bankroll.pools[pool].numeraire_rate));
+        }
+        selected.push(json!({
+            "column":j, "exposure_seconds":exposure.as_ref().map(ratio),
+            "legs": column.unit.iter().map(|leg| json!({
+                "origin":leg.origin,
+                "listing": String::from_utf8_lossy(&leg.listing.1),
+                "quantity":ratio(&leg.quantity.mul(&added)),
+                "limit":ratio(&leg.limit),
+                "closing":leg.closing,
+                "buys_listing":leg.side == Side::Buy,
+            })).collect::<Vec<_>>(),
+            "filled_release_seconds":joint.release[j].as_ref().map(ratio),
+            "credit_due_seconds":terms.and_then(|c| c.release.as_ref()).map(ratio),
+        }));
+    }
+    // Translate the verified same-law log floor to an arithmetic
+    // dollar floor. With R = X/H, E[R-1] >= E[log R]. For random H
+    // bound the residual (H-Hmin)(R-1) using the verified wealth range.
+    // The feasible law pricing the upper tangent may credit every
+    // reward. It is not a forecast of the amount paid.
+    let estimate = match (&decision.chosen,&decision.holding,&decision.same_law_lower) {
+        (Some(chosen),Some(holding),Some(gain)) if !selected.is_empty() => {
+            let base = &holding.lower;
+            let relative = chosen.lower.wealth_min.over(Sign::Pos,&positive(&base.wealth_max)?);
+            let residual = base.wealth_max.sub(&base.wealth_min)
+                .mul(&relative.sub(&Q::one()).min(&Q::zero()));
+            Some(base.wealth_min.mul(gain).add(&residual).mul(&joint.bankroll.to_q()))
+        }
+        _ => None,
+    };
+    let hourly = match (&estimate,&duration) {
+        (Some(delta),Some(seconds)) if seconds.is_positive() => {
+            // classified(wire_fact): seconds per hour
+            Some(proposer::qmath::q_div(&delta.mul(&Q::from_u64(3600)), seconds).map_err(|e|e.to_string())?)
+        }
+        _ => None,
+    };
+    Ok(json!({
+        "priced_by_engine":upstream,
+        "priced_incentive_orders":incentives.len(),
+        "selected":selected,
+        "entries_by_venue":activity,
+        "new_reserve_usd":ratio(&cash_used),
+        "modeled_discounted_net_lower_usd":estimate.as_ref().map(ratio),
+        "modeled_discounted_net_lower_usd_per_exposure_hour":hourly.as_ref().map(ratio),
+        "latest_declared_reuse_seconds":lock.filter(Q::is_positive).as_ref().map(ratio),
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -907,7 +1165,7 @@ fn record(
     cut: u64,
     cash: &Q,
     at_ns: &Q,
-    rate: &Q,
+    rate: &Option<Q>,
     requests: &[OrderRequest],
 ) -> Value {
     let tier = match decision.tier {
@@ -924,7 +1182,9 @@ fn record(
             Source::Menu { scope, alternative } => {
                 json!({"menu": hex(&scoped.menus[*scope].id), "alternative": alternative})
             }
-            Source::Working { scope, order } => json!({"menu": hex(&scoped.menus[*scope].id), "working": order}),
+            Source::Working { scope, order } => {
+                json!({"menu": hex(&scoped.menus[*scope].id), "working": order})
+            }
         };
         columns.push(json!({
             "column": c,
@@ -941,11 +1201,14 @@ fn record(
         "menu": hex(&menu),
         "at_ns": ratio(at_ns),
         "cash": ratio(cash),
-        "rate_per_second": ratio(rate),
+        "observed_equity_log_rate_per_second": rate.as_ref().map(ratio),
         "tier": tier,
         "chosen": decision.chosen.as_ref().map(|w| json!({"lower": ratio(&w.lower.lower), "upper": ratio(&w.upper)})),
         "holding": decision.holding.as_ref().map(|w| json!({"lower": ratio(&w.lower.lower), "upper": ratio(&w.upper)})),
         "precision": ratio(&joint.precision),
+        "portfolio_upper": decision.portfolio_upper.as_ref().map(ratio),
+        "same_law_lower": decision.same_law_lower.as_ref().map(ratio),
+        "search_interrupted": decision.timed_out,
         "scopes": scoped.menus.len(),
         "columns_total": joint.columns.len(),
         "credal_rows": joint.problem.domain.bounds.len(),
@@ -973,7 +1236,12 @@ fn lowered_summary(census: &Value, lowered: &LoweredJointRelation, credal: &Cred
     let competing = lowered
         .claims
         .iter()
-        .filter(|c| matches!(c.reading, reading::semantic::egraph::LoweredReading::Competing { .. }))
+        .filter(|c| {
+            matches!(
+                c.reading,
+                reading::semantic::egraph::LoweredReading::Competing { .. }
+            )
+        })
         .count();
     let mut unlowered: BTreeMap<String, u64> = BTreeMap::new();
     for (_, why) in &lowered.unlowered {
@@ -1000,18 +1268,17 @@ fn lowered_summary(census: &Value, lowered: &LoweredJointRelation, credal: &Cred
 /// own cut and of this; this is a pure function of the tape through `cut` and the gaps.
 struct Evidence {
     cut: u64,
-    /// Stretches of records `[from, to)` the tally did not take: it resumed at `to` from the
-    /// view as it stood there.
+    /// Ring ranges recovered from durable history, without dropping their evidence.
     gaps: Vec<(u64, u64)>,
     s1_deferred_mode: bool,
     s1_deferred: Vec<S1Batch>,
-    s1_resume: Vec<S1ResumeBatch>,
     seed_digest: Option<[u8; 32]>,
     lowered: LoweredJointRelation,
     census: Value,
     obs: ObservationHead,
     fills: Fills,
     rewards: Rewards,
+    sleeves: SleeveLedger,
     /// The digest of the counts, which a replay's own count must equal.
     digest: [u8; 32],
 }
@@ -1098,53 +1365,6 @@ impl S1Item {
     }
 }
 
-fn cmp_mag(a: &exact::num::Mag, b: &exact::num::Mag) -> std::cmp::Ordering {
-    a.limb_len().cmp(&b.limb_len()).then_with(|| {
-        for i in (0..a.limb_len()).rev() {
-            let ord = a.limb_at(i).cmp(&b.limb_at(i));
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        std::cmp::Ordering::Equal
-    })
-}
-
-/// Build the exact deterministic sorted queue of `SystemOne::read_view` listings and
-/// determinations in ~10 ms without blocking the hot ring loop for minutes during catalog bursts.
-fn build_s1_resume_queue(view: &View) -> Result<VecDeque<view::Event>, String> {
-    let mut order: Vec<(exact::num::Mag, u8, Agreement)> = Vec::new();
-    for l in view.resolved_listings() {
-        let Some(first) = l.records.iter().min_by(|a, b| cmp_mag(a, b)).cloned() else {
-            return Err("a listing the view holds by no record".into());
-        };
-        order.push((first, 0, l.agreement));
-    }
-    for fix in view.payout_fixes().values() {
-        order.push((fix.record.clone(), 1, fix.listing.clone()));
-    }
-    order.sort_by(|a, b| {
-        cmp_mag(&a.0, &b.0)
-            .then(a.1.cmp(&b.1))
-            .then_with(|| a.2.id().registry().cmp(b.2.id().registry()))
-            .then_with(|| a.2.id().code().cmp(b.2.id().code()))
-    });
-    let mut queue = VecDeque::with_capacity(order.len());
-    for (_, kind, listing) in order {
-        if kind == 0 {
-            queue.push_back(view::Event::ListingDeclared {
-                listing,
-                constituting_source: exact::name::Source::of(Name::of(b"", b"")),
-                params: Vec::new(),
-                legs: Vec::new(),
-            });
-        } else {
-            queue.push_back(view::Event::SettlementFinalized { listing });
-        }
-    }
-    Ok(queue)
-}
-
 /// Everything that is counted beside the view: System One's incremental fold (`ce70fac7`, either
 /// synchronous for `shadow` or time-sliced off the ring-drain loop for `live`), the observation
 /// head over published fixing series, the markout fold (at measured arrival delays only), the
@@ -1156,19 +1376,19 @@ struct Tally {
     panel: Markout,
     fills: Fills,
     rewards: Rewards,
+    sleeves: SleeveLedger,
     gaps: Vec<(u64, u64)>,
     /// Whether `live()`'s time-sliced deferred `SystemOne` queue is active.
     s1_deferred_mode: bool,
     s1_queue: VecDeque<(u64, Vec<S1Item>)>,
-    s1_resume_queue: VecDeque<view::Event>,
-    s1_resume_gap: Option<u64>,
     s1_deferred: Vec<S1Batch>,
-    s1_resume_log: Vec<S1ResumeBatch>,
     seed_digest: Option<[u8; 32]>,
+    first_ns: u64,
+    through_ns: u64,
+    parent_through_ns: Option<u64>,
+    checkpoint: Option<(PathBuf, SeedEvidence)>,
     /// The next record to take.
     cut: u64,
-    /// The tape's blob read, for the governing bodies the view retains by digest.
-    bodies: reading::corpus::Bodies,
 }
 
 fn clone_reading(r: &LoweredReading) -> LoweredReading {
@@ -1220,45 +1440,82 @@ fn clone_lowered(r: &LoweredJointRelation) -> LoweredJointRelation {
 }
 
 impl Tally {
-    fn new(bodies: reading::corpus::Bodies) -> Result<Self, String> {
-        Self::with_s1_mode(false, bodies)
+    fn new() -> Result<Self, String> {
+        Self::with_s1_mode(false)
     }
 
-    fn new_live(bodies: reading::corpus::Bodies) -> Result<Self, String> {
-        Self::with_s1_mode(true, bodies)
+    fn new_live() -> Result<Self, String> {
+        Self::with_s1_mode(true)
     }
 
-    /// System One as this tally folds it: reading the governing bodies the view retains by digest
-    /// through the tape's blob read.
-    fn system_one(bodies: &reading::corpus::Bodies) -> Result<SystemOne, String> {
-        Ok(SystemOne::new(SYSTEM_ONE)?.with_bodies(Arc::clone(bodies)))
-    }
-
-    fn with_s1_mode(s1_deferred_mode: bool, bodies: reading::corpus::Bodies) -> Result<Self, String> {
+    fn with_s1_mode(s1_deferred_mode: bool) -> Result<Self, String> {
         Ok(Self {
-            one: Self::system_one(&bodies)?,
+            one: SystemOne::new(SYSTEM_ONE)?,
             kept: None,
             obs: ObservationHead::new(&source_risk(1)),
             // Only issue counterfactual orders on routes with a measured delay, at that arrival
             // horizon alone (zero wasted burst work before latency reports arrive).
             panel: Markout::new(vec![1], Routes::default())?
-                .with_bodies(Arc::clone(&bodies))
                 .fills_alone()
                 .one_at_a_time()
                 .at_arrival_only(),
             fills: Fills::default(),
             rewards: Rewards::default(),
+            sleeves: SleeveLedger::new(),
             gaps: Vec::new(),
             s1_deferred_mode,
             s1_queue: VecDeque::new(),
-            s1_resume_queue: VecDeque::new(),
-            s1_resume_gap: None,
             s1_deferred: Vec::new(),
-            s1_resume_log: Vec::new(),
             seed_digest: None,
+            first_ns: 0,
+            through_ns: 0,
+            parent_through_ns: None,
+            checkpoint: None,
             cut: 0,
-            bodies,
         })
+    }
+
+    /// A previous recording seeds the new one. Within a recording replay
+    /// from its original seed, including unresolved observations, then
+    /// verify the checkpoint against the publisher before trading again.
+    fn step_published(&mut self, applied: &intake::bus::Applied, view: &Folded) -> Result<(), String> {
+        if self.cut == 0 {
+            if let Some((path, seed)) = self.checkpoint.take() {
+                let first = applied.outcome.stamp.wall_ns;
+                if seed.source.first_ns == first {
+                    if let Some(parent) = seed.source.parent {
+                        let prior = load_cited_seed(&path, &hex(&parent))?;
+                        apply_seed_evidence(self, &prior)?;
+                    }
+                    self.checkpoint = Some((path, seed));
+                } else {
+                    if seed.source.through_ns >= first {
+                        return Err("checkpoint overlaps a different recording".into());
+                    }
+                    apply_seed_evidence(self, &seed)?;
+                    let archive = seed_archive(&path, &seed.digest);
+                    if archive.exists() {
+                        load_cited_seed(&path, &seed.digest)?;
+                    } else {
+                        std::fs::hard_link(&path, &archive)
+                            .map_err(|e| format!("retain empirical seed {}: {e}", archive.display()))?;
+                    }
+                }
+            }
+        }
+        self.step_live(&applied.receipt, view, &applied.outcome)?;
+        if self.checkpoint.as_ref().is_some_and(|(_, seed)| seed.source.cut == self.cut) {
+            let (_, seed) = self.checkpoint.take().ok_or("missing checkpoint")?;
+            if applied.chain != seed.source.chain {
+                return Err("different publisher chain at empirical checkpoint".into());
+            }
+            // Registrations are made by the submitter, outside the market fold.
+            self.sleeves = seed.sleeves;
+            if snapshot_seed_evidence(self, applied.chain).digest != seed.digest {
+                return Err("replayed counts differ from empirical checkpoint".into());
+            }
+        }
+        Ok(())
     }
 
     /// Take one step synchronously (used by `shadow` and synchronous `replay`).
@@ -1294,6 +1551,13 @@ impl Tally {
         view: &Folded,
         step: &intake::FoldOutcome,
     ) -> Result<(), String> {
+        if self.parent_through_ns.is_some_and(|last| step.stamp.wall_ns <= last) {
+            return Err(format!("empirical seed overlaps receipt {}", step.cut));
+        }
+        if self.cut == 0 {
+            self.first_ns = step.stamp.wall_ns;
+        }
+        self.through_ns = self.through_ns.max(step.stamp.wall_ns);
         for event in &step.events {
             if let Err(reason) = self.obs.observe(event) {
                 return Err(format!("observation head: {reason}"));
@@ -1307,84 +1571,27 @@ impl Tally {
         }
         self.fills.observe_settlement(view, step);
         self.rewards.observe(view, step);
+        self.sleeves.observe_step(&view.view, step);
         self.cut = step.cut.checked_add(1).ok_or("the tape's last record")?;
         Ok(())
     }
 
-    /// Resume synchronously (used by synchronous `replay` and tests).
-    fn resume(&mut self, view: &View, to: u64) -> Result<(), String> {
-        let mut one = Self::system_one(&self.bodies)?;
-        one.read_view(view)?;
-        self.one = one;
-        self.kept = None;
-        self.s1_queue.clear();
-        self.s1_resume_queue.clear();
-        self.s1_resume_gap = None;
-        self.panel.interrupt(to);
-        self.fills.interrupt();
-        self.rewards.interrupt();
-        if to > self.cut {
-            self.gaps.push((self.cut, to));
+    fn register_sleeve_orders(&mut self, orders: &[SleeveOrderRecord]) {
+        for order in orders {
+            self.sleeves.register_order(order.clone());
         }
-        self.cut = to;
-        Ok(())
-    }
-
-    /// Non-blocking gap resume for `live()`: queues `view`'s listings and determinations in ~10 ms
-    /// so `drain_s1_budget` processes them in 50 ms slices without ever wrapping the ring.
-    fn resume_deferred(&mut self, view: &View, to: u64) -> Result<(), String> {
-        self.one = Self::system_one(&self.bodies)?;
-        self.kept = None;
-        self.s1_queue.clear();
-        self.s1_resume_queue = build_s1_resume_queue(view)?;
-        self.s1_resume_gap = if self.s1_resume_queue.is_empty() {
-            None
-        } else {
-            Some(to)
-        };
-        self.panel.interrupt(to);
-        self.fills.interrupt();
-        self.rewards.interrupt();
-        if to > self.cut {
-            self.gaps.push((self.cut, to));
-        }
-        self.cut = to;
-        Ok(())
     }
 
     fn has_s1_backlog(&self) -> bool {
-        !self.s1_resume_queue.is_empty() || !self.s1_queue.is_empty()
+        !self.s1_queue.is_empty()
     }
 
     /// Drain queued `SystemOne` work for at most `budget` against `view` at `view.cut_u64()`,
-    /// recording at most one `S1ResumeBatch` and one `S1Batch` for exact `decide replay` parity.
+    /// recording the exact receipt range and evaluation cut for deterministic replay.
     fn drain_s1_budget(&mut self, view: &View, budget: Duration) -> Result<bool, String> {
         let view_cut = view.cut_u64();
         let deadline = Instant::now() + budget;
         let mut progressed = false;
-        if let Some(gap_to) = self.s1_resume_gap {
-            let mut taken = 0u64;
-            while Instant::now() < deadline {
-                let Some(ev) = self.s1_resume_queue.pop_front() else {
-                    break;
-                };
-                self.one.apply_transition(view, std::slice::from_ref(&ev))?;
-                taken += 1;
-            }
-            if taken > 0 {
-                self.s1_resume_log.push(S1ResumeBatch {
-                    gap_to,
-                    count: taken,
-                    at_cut: view_cut,
-                });
-                progressed = true;
-            }
-            if self.s1_resume_queue.is_empty() {
-                self.s1_resume_gap = None;
-            } else {
-                return Ok(progressed);
-            }
-        }
         let mut batch: Option<(u64, u64)> = None;
         while Instant::now() < deadline {
             let Some((seq, items)) = self.s1_queue.pop_front() else {
@@ -1406,28 +1613,6 @@ impl Tally {
             });
         }
         Ok(progressed)
-    }
-
-    /// Apply one exact recorded `S1ResumeBatch` during `decide replay`.
-    fn replay_s1_resume(&mut self, view: &View, batch: &S1ResumeBatch) -> Result<(), String> {
-        if self.s1_resume_gap != Some(batch.gap_to) {
-            return Err(format!(
-                "s1 resume batch for gap {} does not match active resume {:?}",
-                batch.gap_to, self.s1_resume_gap
-            ));
-        }
-        for _ in 0..batch.count {
-            let ev = self
-                .s1_resume_queue
-                .pop_front()
-                .ok_or("s1 resume batch exceeds queued view items")?;
-            self.one.apply_transition(view, std::slice::from_ref(&ev))?;
-        }
-        self.s1_resume_log.push(batch.clone());
-        if self.s1_resume_queue.is_empty() {
-            self.s1_resume_gap = None;
-        }
-        Ok(())
     }
 
     /// Apply one exact recorded `S1Batch` during `decide replay`.
@@ -1476,6 +1661,7 @@ impl Tally {
         h.update(self.obs.digest());
         h.update(self.fills.digest());
         h.update(self.rewards.digest());
+        h.update(self.sleeves.digest());
         let census_json = json!({
             "listings": census.listings,
             "unread": census.unread,
@@ -1495,7 +1681,10 @@ impl Tally {
 
     /// Borrow the current evidence with zero cloning of `LoweredJointRelation`, `Fills`, or
     /// `Rewards` (used by inline `live()` and `shadow()`).
-    fn borrow_evidence(&mut self) -> Result<EvidenceRef<'_>, String> {
+    fn borrow_evidence<'a>(
+        &'a mut self,
+        zstar_reads: &'a [JointRead],
+    ) -> Result<EvidenceRef<'a>, String> {
         self.refresh_lowered()?;
         let (census, digest) = self.evidence_metadata();
         let lowered = self.kept.as_ref().ok_or("missing lowered relation")?;
@@ -1504,13 +1693,14 @@ impl Tally {
             gaps: &self.gaps,
             s1_deferred_mode: self.s1_deferred_mode,
             s1_deferred: &self.s1_deferred,
-            s1_resume: &self.s1_resume_log,
             seed_digest: self.seed_digest,
             lowered,
             census,
             obs: &self.obs,
             fills: &self.fills,
             rewards: &self.rewards,
+            sleeves: &self.sleeves,
+            zstar_reads,
             digest,
         })
     }
@@ -1525,13 +1715,13 @@ impl Tally {
             gaps: self.gaps.clone(),
             s1_deferred_mode: self.s1_deferred_mode,
             s1_deferred: self.s1_deferred.clone(),
-            s1_resume: self.s1_resume_log.clone(),
             seed_digest: self.seed_digest,
             lowered,
             census,
             obs: self.obs.snapshot(),
             fills: self.fills.counts(),
             rewards: self.rewards.counts(),
+            sleeves: self.sleeves.clone(),
             digest,
         })
     }
@@ -1570,331 +1760,86 @@ fn path(fields: &mut BTreeMap<String, String>, name: &str) -> Result<PathBuf, St
         .ok_or_else(|| format!("missing {name}\n{USAGE}"))
 }
 
-/// Open `TapeReader` positioned directly at `target` (using sealed `seq_runs` receipts in `<1 ms`
-/// instead of decompressing the entire tape from seq 0 after a gap or restart).
-fn open_behind(tape: &Path, target: u64) -> Result<TapeReader, String> {
-    if target == 0 {
-        TapeReader::open(tape).map_err(|e| format!("open tape: {e}"))
-    } else {
-        TapeReader::open_at(tape, tape::record::Seq(target))
-            .map_err(|e| format!("open tape at {target}: {e}"))
-    }
-}
-
-fn merge_ops(
-    places: &[u32],
-    ledger: Vec<view::Op>,
-    market: Option<Vec<(u32, view::Op)>>,
-) -> Result<Vec<view::Op>, String> {
-    let market: Vec<(u32, view::Op)> = market.into_iter().flatten().collect();
-    if places.len() != ledger.len() {
-        return Err(format!("{} ledger ops and {} places", ledger.len(), places.len()));
-    }
-    let total = ledger.len() + market.len();
-    let mut slots: Vec<Option<view::Op>> = (0..total).map(|_| None).collect();
-    for (place, op) in places.iter().copied().zip(ledger).chain(market) {
-        let slot = match usize::try_from(place) {
-            Ok(index) => slots.get_mut(index),
-            Err(_) => None,
-        }
-        .ok_or_else(|| format!("place {place} past the receipt's {total} ops"))?;
-        if slot.replace(op).is_some() {
-            return Err(format!("place {place} taken twice"));
-        }
-    }
-    slots
-        .into_iter()
-        .enumerate()
-        .map(|(place, op)| op.ok_or_else(|| format!("no op at place {place}")))
-        .collect()
-}
-
-/// Advance an existing `Replica` FORWARD from `cur` to `target` across a mid-run ring gap using
-/// `ops::LedgerReader::open_from` + `ops::MarketReader::open_from` (skipping straight to the
-/// segment containing `cur` in `<1 ms` — NEVER discarding `0..cur` or replaying from seq 0).
+/// A ring overrun is a change of transport. Continue the same replica, trials and compiler
+/// from a chain-checked store, feeding the missing receipts through the ordinary code path.
 fn advance_replica_forward(
     tape: &Path,
     mut replica: Replica,
     target: u64,
-    rewards: &mut Rewards,
-    obs: &mut ObservationHead,
-    routes: &mut Routes,
+    tally: &mut Tally,
+    chain: &mut [u8; 32],
 ) -> Result<Replica, String> {
     let cur = replica.next();
-    if cur >= target {
-        return Ok(replica);
+    if tally.cut != cur || target <= cur {
+        return Err(format!(
+            "gap cursor mismatch: evidence {}, replica {cur}, target {target}",
+            tally.cut
+        ));
     }
-    let blobs = TapeReader::open(tape)
-        .map_err(|e| format!("open tape: {e}"))?
-        .blob_store();
-    if let Ok(found) = intake::ops::Steps::open(tape) {
-        if let Some(steps) = found.steps {
-            let store_dir = steps.dir().to_path_buf();
-            drop(steps);
-            if let (Ok(mut ledger), Ok(mut market)) = (
-                intake::ops::LedgerReader::open_from(&store_dir, cur),
-                intake::ops::MarketReader::open_from(&store_dir, cur),
-            ) {
-                let mut pending_market: Option<intake::ops::MarketEntry> = None;
-                let mut market_done = false;
-                while replica.next() < target {
-                    let Ok(Some((mut entry, _))) = ledger.next_entry() else {
-                        break;
-                    };
-                    let cut = entry.step.transition.cut;
-                    if cut < cur {
-                        continue;
-                    }
-                    if cut >= target {
-                        break;
-                    }
-                    if cut != replica.next() {
-                        break;
-                    }
-                    while pending_market.is_none() && !market_done {
-                        match market.next_entry() {
-                            Ok(Some((m, _))) if m.cut < cut => continue,
-                            Ok(Some((m, _))) => pending_market = Some(m),
-                            Ok(None) | Err(_) => market_done = true,
-                        }
-                    }
-                    let market_ops = match pending_market.take() {
-                        Some(m) if m.cut == cut => Some(m.ops),
-                        Some(m) => {
-                            pending_market = Some(m);
-                            None
-                        }
-                        None => None,
-                    };
-                    let Ok(merged) = merge_ops(
-                        &entry.places,
-                        std::mem::take(&mut entry.step.transition.ops),
-                        market_ops,
-                    ) else {
-                        break;
-                    };
-                    entry.step.transition.ops = merged;
-                    let Ok(outcome) = replica.apply(&entry.step) else {
-                        break;
-                    };
-                    rewards.observe_declarations(replica.view(), &outcome);
-                    for event in &outcome.events {
-                        if let Err(reason) = obs.observe(event) {
-                            return Err(format!("observation head advance: {reason}"));
-                        }
-                    }
-                    obs.observe_market(replica.folded(), &outcome)?;
-                    routes.observe(&entry.step.receipt, &outcome)?;
-                }
-            }
-        }
-    }
-    if replica.next() >= target {
-        return Ok(replica);
-    }
-    let already = replica.next();
-    let mut reader = open_behind(tape, already)?;
-    let mut fold = Intake::with_blob_store(blobs.clone());
-    *fold.folded_mut() = replica.into_folded();
-    while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
-        if env.seq.0 < already {
-            continue;
-        }
-        if env.seq.0 >= target {
-            break;
-        }
-        let step = fold.take(&env);
-        let receipt = intake::bus::Receipt::of(&env.record);
-        rewards.observe_declarations(fold.view(), &step);
-        for event in &step.events {
-            if let Err(reason) = obs.observe(event) {
-                return Err(format!("observation head advance: {reason}"));
-            }
-        }
-        obs.observe_market(fold.folded(), &step)?;
-        routes.observe(&receipt, &step)?;
-    }
-    let folded = std::mem::take(fold.folded_mut());
-    Ok(Replica::of(folded, Some(blobs), target))
-}
-
-fn observe_bus_step_into_routes(
-    routes: &mut Routes,
-    step: &intake::bus::Step,
-) -> Result<(), String> {
-    let outcome = intake::FoldOutcome {
-        trade: step.trade,
-        reportable: step.reportable,
-        cut: step.transition.cut,
-        stamp: step.transition.stamp,
-        transition: step.transition.clone(),
-        events: Vec::new(),
-        observations: Vec::new(),
-        bulletins: step.bulletins.clone(),
-        decode_error: step.decode_error.clone(),
-        forecast_receipt: None,
-        latency: step.latency.clone(),
-        routes: step.routes.clone(),
-        requests: step.requests.clone(),
-        stated_by: step.stated_by.clone(),
-        public: step.public,
+    let found = intake::ops::Steps::open(tape).map_err(|e| format!("open step store: {e}"))?;
+    let mut steps = match found.steps {
+        Some(store) => Some(
+            intake::ops::Steps::open_from(store.dir(), cur, *chain)
+                .map_err(|e| format!("recover verified cursor {cur}: {e}"))?,
+        ),
+        None => None,
     };
-    routes.observe(&step.receipt, &outcome)
-}
-
-/// Rebuild the replica from seq 0 before `target` (cold startup attach past 0) while restoring
-/// declared resting-reward rules, programs, observation series paths, and route latencies.
-///
-/// Fast path: jumps directly to the newest out-of-process full checkpoint at or before `target`
-/// (`intake::ops::resume_at`), replays only the binary `ops::Steps` delta `checkpoint_cut..target`,
-/// and recovers declarations + `StreamTick` paths + `tcp_rtt` routes from `ops::LedgerReader`
-/// (`0..checkpoint_cut`), avoiding millions of rolling market-data records on startup.
-fn rebuild_for_tally(
-    tape: &Path,
-    target: u64,
-    rewards: &mut Rewards,
-    obs: &mut ObservationHead,
-    routes: &mut Routes,
-) -> Result<Replica, String> {
-    let blobs = TapeReader::open(tape)
-        .map_err(|e| format!("open tape: {e}"))?
-        .blob_store();
-    rewards.reset_declarations();
-    *obs = ObservationHead::new(&source_risk(1));
-    *routes = Routes::default();
-    if target == 0 {
-        return Ok(Replica::new(Some(blobs)));
-    }
-    let mut agreements: BTreeMap<Key, (Agreement, Vec<exact::schema::Param>)> = BTreeMap::new();
-    let mut replica = Replica::new(Some(blobs.clone()));
-    if let Ok(found) = intake::ops::Steps::open(tape) {
-        if let Some(mut steps) = found.steps {
-            let store_dir = steps.dir().to_path_buf();
-            let resumed = match intake::ops::resume_at(&store_dir, Some(blobs.clone()), target) {
-                Ok(Some(resumed)) => match intake::ops::LedgerReader::open(&store_dir) {
-                    Ok(mut ledger) => {
-                        let mut ledger_ok = true;
-                        while let Ok(Some((entry, _))) = ledger.next_entry() {
-                            if entry.step.transition.cut >= resumed.cut {
-                                break;
-                            }
-                            for op in &entry.step.transition.ops {
-                                if let Some(ev) = op.event() {
-                                    rewards.note_declaration_event(ev, &mut agreements);
-                                    if let Err(reason) = obs.observe(ev) {
-                                        return Err(format!("observation head rebuild: {reason}"));
-                                    }
-                                }
-                            }
-                            observe_bus_step_into_routes(routes, &entry.step)?;
-                        }
-                        if ledger.ended().is_some() {
-                            ledger_ok = false;
-                        }
-                        if ledger_ok {
-                            Some(resumed)
-                        } else {
-                            rewards.reset_declarations();
-                            *obs = ObservationHead::new(&source_risk(1));
-                            *routes = Routes::default();
-                            agreements.clear();
-                            None
-                        }
-                    }
-                    Err(_) => None,
-                },
-                Ok(None) | Err(_) => None,
-            };
-            if let Some(mut resumed) = resumed {
-                let folded = resumed.publisher.folded().clone();
-                let ckpt_cut = resumed.cut;
-                drop(resumed.publisher);
-                replica = Replica::of(folded, Some(blobs.clone()), ckpt_cut);
-                while replica.next() < target {
-                    match resumed.steps.next_applied(&mut replica) {
-                        Ok(Some(applied)) => {
-                            for event in &applied.outcome.events {
-                                rewards.note_declaration_event(event, &mut agreements);
-                                if let Err(reason) = obs.observe(event) {
-                                    return Err(format!("observation head rebuild: {reason}"));
-                                }
-                            }
-                            obs.observe_market(replica.folded(), &applied.outcome)?;
-                            routes.observe(&applied.receipt, &applied.outcome)?;
-                        }
-                        Ok(None) | Err(_) => break,
-                    }
-                }
-            } else {
-                while replica.next() < target {
-                    match steps.next_applied(&mut replica) {
-                        Ok(Some(applied)) => {
-                            for event in &applied.outcome.events {
-                                rewards.note_declaration_event(event, &mut agreements);
-                                if let Err(reason) = obs.observe(event) {
-                                    return Err(format!("observation head rebuild: {reason}"));
-                                }
-                            }
-                            obs.observe_market(replica.folded(), &applied.outcome)?;
-                            routes.observe(&applied.receipt, &applied.outcome)?;
-                        }
-                        Ok(None) | Err(_) => break,
-                    }
-                }
+    // An original recording without a step store can be published from its opening.
+    // Never start a decoder in the middle of a session or assume a missing suffix.
+    let mut original = if steps.is_none() {
+        if cur != 0 || *chain != [0; 32] || !found.passed.is_empty() {
+            return Err(format!("no compatible store at {cur}: {:?}", found.passed));
+        }
+        let reader = TapeReader::open(tape).map_err(|e| format!("open tape: {e}"))?;
+        let publisher = intake::bus::Publisher::new(Intake::with_blob_store(reader.blob_store()));
+        Some((reader, publisher))
+    } else {
+        None
+    };
+    while replica.next() < target {
+        let next = replica.next();
+        let applied = if let Some(store) = &mut steps {
+            store
+                .next_applied(&mut replica)
+                .map_err(|e| format!("store at {next}: {e:?}"))?
+                .ok_or_else(|| {
+                    format!("store stops at {next}, need {target}: {:?}", store.ended())
+                })?
+        } else {
+            let (reader, publisher) = original.as_mut().ok_or("no recovery transport")?;
+            let env = reader
+                .read_next()
+                .map_err(|e| format!("read tape: {e}"))?
+                .ok_or_else(|| format!("history stops at {next}, need {target}"))?;
+            let row = publisher
+                .take(&env)
+                .map_err(|e| format!("republish: {e}"))?;
+            intake::bus::Applied {
+                receipt: row.step.receipt.clone(),
+                outcome: replica
+                    .apply(&row.step)
+                    .map_err(|e| format!("replica diverged: {e:?}"))?,
+                chain: row.chain,
             }
+        };
+        if applied.outcome.cut != next {
+            return Err(format!("recovery skipped receipt {next}"));
         }
+        if tally.s1_deferred_mode {
+            tally.step_published(&applied, replica.folded())?;
+        } else {
+            tally.step(&applied.receipt, replica.folded(), &applied.outcome)?;
+        }
+        *chain = applied.chain;
     }
-    if replica.next() >= target {
-        rewards.resolve_declarations(replica.view(), &agreements);
-        return Ok(replica);
+    if let Some((reader, publisher)) = original {
+        if publisher.chain() != *chain {
+            return Err("republished history differs from recovery chain".into());
+        }
+        replica = Replica::at(replica.into_folded(), Some(reader.blob_store()), target, *chain);
     }
-    let already = replica.next();
-    let mut reader = open_behind(tape, already)?;
-    if already == 0 {
-        drop(replica);
-        let mut fold = Intake::with_blob_store(blobs.clone());
-        while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
-            if env.seq.0 >= target {
-                break;
-            }
-            let step = fold.take(&env);
-            let receipt = intake::bus::Receipt::of(&env.record);
-            for event in &step.events {
-                rewards.note_declaration_event(event, &mut agreements);
-                if let Err(reason) = obs.observe(event) {
-                    return Err(format!("observation head rebuild: {reason}"));
-                }
-            }
-            obs.observe_market(fold.folded(), &step)?;
-            routes.observe(&receipt, &step)?;
-        }
-        let folded = std::mem::take(fold.folded_mut());
-        rewards.resolve_declarations(&folded.view, &agreements);
-        return Ok(Replica::of(folded, Some(blobs), target));
-    }
-    let mut fold = Intake::with_blob_store(blobs.clone());
-    *fold.folded_mut() = replica.into_folded();
-    while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
-        if env.seq.0 < already {
-            continue;
-        }
-        if env.seq.0 >= target {
-            break;
-        }
-        let step = fold.take(&env);
-        let receipt = intake::bus::Receipt::of(&env.record);
-        for event in &step.events {
-            rewards.note_declaration_event(event, &mut agreements);
-            if let Err(reason) = obs.observe(event) {
-                return Err(format!("observation head rebuild: {reason}"));
-            }
-        }
-        obs.observe_market(fold.folded(), &step)?;
-        routes.observe(&receipt, &step)?;
-    }
-    let folded = std::mem::take(fold.folded_mut());
-    rewards.resolve_declarations(&folded.view, &agreements);
-    Ok(Replica::of(folded, Some(blobs), target))
+    tally.gaps.push((cur, target));
+    Ok(replica)
 }
 
 /// Lightweight decision/order submission payload handed off to the async submitter thread so
@@ -1933,7 +1878,9 @@ fn submitter_loop(
             let (lock, cvar) = &*slot;
             let mut guard = lock.lock().map_err(|_| "the submitter lock is poisoned")?;
             while guard.pending.is_none() && guard.stopped.is_none() {
-                guard = cvar.wait(guard).map_err(|_| "the submitter lock is poisoned")?;
+                guard = cvar
+                    .wait(guard)
+                    .map_err(|_| "the submitter lock is poisoned")?;
             }
             if guard.stopped.is_some() {
                 return Ok(());
@@ -1975,9 +1922,7 @@ fn submitter_loop(
         }
         out.flush().map_err(|e| e.to_string())?;
         if let (Some(path), Some(seed)) = (&state_path, &job.seed) {
-            if let Err(err) = save_seed_evidence(path, seed) {
-                eprintln!("decide live: warning saving seed state: {err}");
-            }
+            save_seed_evidence(path, seed)?;
         }
         let (lock, _) = &*slot;
         let mut guard = lock.lock().map_err(|_| "the submitter lock is poisoned")?;
@@ -1985,73 +1930,124 @@ fn submitter_loop(
             guard.recorded_ledger = Some(noted);
         }
         guard.idle = true;
+        slot.1.notify_all();
     }
 }
 
-/// Recover from a ring gap without ever discarding an already-folded prefix when no newer full
-/// checkpoint sits ahead of it:
-/// - Cold attach (`cur == 0`): uses `ops::resume_at` checkpoint + `ops::LedgerReader` (`rebuild_for_tally`).
-/// - Mid-run gap (`cur > 0`): advances the existing `Folded` state FORWARD across only `cur..target`
-///   via `ops::LedgerReader::open_from(cur)` + `ops::MarketReader::open_from(cur)` (taking seconds
-///   instead of minutes of seq-0 replay!).
+/// Advance from the exact paired evidence and replica cursor, not the catalog's genesis.
 fn recover_live_gap(
     tape: &Path,
-    blobs: &tape::blob::BlobStore,
     follower: &mut Follower,
     tally: &mut Tally,
+    chain: &mut [u8; 32],
 ) -> Result<(), String> {
-    let cur = follower.view().cut_u64();
     let target = follower.resumes_at();
-    let replica = if cur == 0 {
-        follower.resume(Replica::new(None));
-        rebuild_for_tally(
-            tape,
-            target,
-            &mut tally.rewards,
-            &mut tally.obs,
-            tally.panel.routes_mut(),
-        )?
-    } else {
-        let existing = follower.folded().clone();
-        follower.resume(Replica::new(None));
-        advance_replica_forward(
-            tape,
-            Replica::of(existing, Some(blobs.clone()), cur),
-            target,
-            &mut tally.rewards,
-            &mut tally.obs,
-            tally.panel.routes_mut(),
-        )?
-    };
-    follower.resume(replica);
-    tally.resume_deferred(follower.view(), target)?;
+    let replica = follower.take_replica();
+    let repaired = advance_replica_forward(tape, replica, target, tally, chain)?;
+    if repaired.chain() != Some(*chain) || repaired.next() != target {
+        return Err("recovery did not join the publisher at the target".into());
+    }
+    follower.resume(repaired);
     Ok(())
 }
 
-/// Stamp every emitted order's monotonic deadline AFTER `decide_at` returns (`#2979` / `#3001`)
-/// using the current post-compute monotonic clock plus a stated per-order-kind validity window
-/// (`2 s` IOC / cancel, `5 s` guarded resting quote) so orders are never born expired.
-fn stamp_post_compute_deadlines(requests: &mut [OrderRequest]) -> Result<(), String> {
-    // classified(measured_machine): 2s IOC/cancel and 5s guarded resting post-compute wire validity windows
-    let ioc_valid_ns = 2_000_000_000u64;
-    // classified(measured_machine): 5s post-compute wire validity window for guarded resting quotes
-    let rest_valid_ns = 5_000_000_000u64;
-    let post_now = tape::clock::now().monotonic_ns;
-    for req in requests {
-        let window = match &req.act {
-            Act::Enter {
-                immediate: false, ..
-            } => rest_valid_ns,
-            Act::Enter {
-                immediate: true, ..
+/// A newer unrelated receipt cannot refresh the book or any observation
+/// guarding the order. Require the actual publisher, not just a quantity name.
+struct InputTimes {
+    books: BTreeMap<(String, Key), u64>,
+    streams: BTreeMap<(Key, Key), Option<u64>>,
+}
+
+impl InputTimes {
+    fn at(view: &Folded) -> Self {
+        let mut books = BTreeMap::new();
+        for cell in view.market.cells() {
+            let time = cell
+                .book
+                .as_ref()
+                .map(|b| b.updated_at)
+                .or_else(|| cell.top.as_ref().map(|b| b.updated_at));
+            if let Some(at) = time {
+                books.insert(
+                    (cell.origin.clone(), scoped_key(cell.listing.id())),
+                    at.monotonic_ns,
+                );
             }
-            | Act::Cancel { .. } => ioc_valid_ns,
-        };
-        req.deadline_monotonic_ns = post_now
-            .checked_add(window)
-            .ok_or("post-compute deadline overflow")?;
+        }
+        let mut streams = BTreeMap::new();
+        for tick in view.market.stream_ticks().values() {
+            let key = (scoped_key(tick.party.id()), scoped_key(tick.quantity.id()));
+            streams
+                .entry(key)
+                .and_modify(|t| *t = None)
+                .or_insert(Some(tick.stamp.monotonic_ns));
+        }
+        Self { books, streams }
     }
-    Ok(())
+
+    fn observed(&self, req: &OrderRequest, at: u64) -> Result<u64, String> {
+        let book = |origin: &str, listing: &Agreement| {
+            self.books
+                .get(&(origin.to_owned(), scoped_key(listing.id())))
+                .copied()
+                .ok_or_else(|| format!("no current book at {origin}"))
+        };
+        let mut oldest = match &req.act {
+            Act::Enter { listing, .. } => book(&req.origin, listing)?,
+            Act::Cancel { .. } => at,
+        };
+        if oldest > at {
+            return Err("order cites a future book".into());
+        }
+        for guard in &req.guards {
+            let observed = match &guard.source {
+                GuardSource::Book { origin, listing } => book(origin, listing)?,
+                GuardSource::Stream { party, quantity } => self
+                    .streams
+                    .get(&(scoped_key(party.id()), scoped_key(quantity.id())))
+                    .copied()
+                    .flatten()
+                    .ok_or("guard lacks a unique publisher observation")?,
+            };
+            if observed > at {
+                return Err("guard cites future evidence".into());
+            }
+            oldest = oldest.min(observed);
+        }
+        Ok(oldest)
+    }
+}
+
+fn validity_ns(act: &Act) -> u64 {
+    // classified(measured_machine): IOC and cancel validity from the observed input
+    let immediate = 2_000_000_000u64;
+    // classified(measured_machine): guarded resting validity from the observed input
+    let resting = 5_000_000_000u64;
+    match act {
+        Act::Enter { immediate: false, .. } => resting,
+        Act::Enter { immediate: true, .. } | Act::Cancel { .. } => immediate,
+    }
+}
+
+/// Bind the canonical bytes and a separate, nonrenewable expiry to the action.
+fn authorize_requests(
+    requests: &mut [OrderRequest],
+    observed: impl Fn(&OrderRequest) -> Result<u64, String>,
+) -> Result<Vec<Value>, String> {
+    let mut witnesses = Vec::with_capacity(requests.len());
+    for req in requests {
+        let window = validity_ns(&req.act);
+        let ceiling = observed(req)?
+            .checked_add(window)
+            .ok_or("deadline overflow")?;
+        let expiry = match req.deadline_monotonic_ns {
+            0 => ceiling,
+            earlier => earlier.min(ceiling),
+        };
+        req.deadline_monotonic_ns = expiry;
+        witnesses.push(desk::hot_path::Authorization::new(req, expiry)?.json());
+    }
+    Ok(witnesses)
 }
 
 /// Live desk decision loop: holds strictly ONE `Folded` replica (1× memory instead of 3×),
@@ -2063,10 +2059,17 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let ring = path(&mut fields, "--ring")?;
     let tape = path(&mut fields, "--tape")?;
     let report = path(&mut fields, "--report")?;
+    let until = fields
+        .remove("--until")
+        .map(|s| s.parse::<u64>().map_err(|_| "invalid terminal cut"))
+        .transpose()?;
     let state_path = match fields.remove("--state") {
         Some(p) => PathBuf::from(p),
         None => report.with_extension("state.json"),
     };
+    let mut zstar_tailer = fields
+        .remove("--zstar-reads")
+        .map(|p| ZStarTailer::new(PathBuf::from(p)));
     if !fields.is_empty() {
         return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
     }
@@ -2075,30 +2078,19 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         .blob_store();
     let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
         .map_err(|e| format!("ring: {e}"))?;
-    let mut tally = Tally::new_live(desk::tape_bodies(blobs.clone()))?;
+    let mut tally = Tally::new_live()?;
     if state_path.exists() {
-        match load_seed_evidence(&state_path).and_then(|seed| {
-            let fills_n = seed.fills.len();
-            let rew_n = seed.rewards.len();
-            apply_seed_evidence(&mut tally, &seed).map(|d| (d, fills_n, rew_n))
-        }) {
-            Ok((d, fills_n, rew_n)) => {
-                eprintln!(
-                    "decide live: warm-loaded empirical seed {} from {} (fills={fills_n}, rewards={rew_n})",
-                    hex(&d),
-                    state_path.display()
-                );
-            }
-            Err(err) => {
-                eprintln!(
-                    "decide live: ignoring unreadable seed {}: {err}",
-                    state_path.display()
-                );
-            }
+        let seed = load_seed_evidence(&state_path)?;
+        if seed.source.cut == 0 || seed.source.first_ns > seed.source.through_ns {
+            return Err("invalid empirical checkpoint span".into());
         }
+        eprintln!("decide live: verifying {} at {} ({} fill contexts, {} reward contexts)",
+            seed.digest, seed.source.cut, seed.fills.len(), seed.rewards.len());
+        tally.checkpoint = Some((state_path.clone(), seed));
     }
+    let mut chain = [0; 32];
     if follower.resumes_at() > 0 {
-        recover_live_gap(&tape, &blobs, &mut follower, &mut tally)?;
+        recover_live_gap(&tape, &mut follower, &mut tally, &mut chain)?;
     }
     let slot = Arc::new((
         Mutex::new(SubmitterSlot {
@@ -2129,34 +2121,60 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             })
             .map_err(|e| format!("the submitter's thread: {e}"))?;
     }
-    let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(blobs.clone())));
+    let mut compiler = Compiler::default();
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut chain: Option<[u8; 32]> = None;
+    // A single worker owns the global search. There is no pending queue
+    // of stale valuations. The next job takes the newest coherent cut.
+    let (schedule, jobs) = std::sync::mpsc::sync_channel::<Valuation>(1);
+    let (send_result, answers) = std::sync::mpsc::sync_channel(1);
+    let mut searching: Option<(u64, Instant)> = None;
+    std::thread::Builder::new()
+        .name("portfolio".into())
+        .spawn(move || {
+            while let Ok(job) = jobs.recv() {
+                if send_result.send(job()).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| format!("portfolio thread: {e}"))?;
     let mut moved = false;
     // classified(measured_machine): 50 ms SystemOne slice keeps ring drain >400x inside 20s 1 GiB ring capacity
     let s1_slice = Duration::from_millis(50);
     let mut last_decided_cut = 0u64;
     loop {
-        loop {
-            match follower.poll().map_err(|s| format!("ring stopped: {s:?}"))? {
+        // An open-ended drain starves every decision if receipts arrive as fast as they
+        // can be applied. Freeze the frontier now; new arrivals belong to the next turn.
+        let frontier = follower.published();
+        if until.is_some_and(|end| frontier > end) {
+            return Err("publisher passed its terminal cut".into());
+        }
+        while tally.cut < frontier {
+            match follower
+                .poll()
+                .map_err(|s| format!("ring stopped: {s:?}"))?
+            {
                 Followed::Step(applied) => {
-                    tally.step_live(&applied.receipt, follower.folded(), &applied.outcome)?;
-                    chain = Some(applied.chain);
+                    tally.step_published(&applied, follower.folded())?;
+                    chain = applied.chain;
                     moved = true;
                 }
                 Followed::Gap { .. } => {
-                    recover_live_gap(&tape, &blobs, &mut follower, &mut tally)?;
-                    chain = None;
-                    moved = false;
+                    recover_live_gap(&tape, &mut follower, &mut tally, &mut chain)?;
+                    moved = true;
                 }
                 Followed::Level => break,
             }
         }
-        // Drain up to 50 ms of queued System One work only at a strictly newer view cut than the
-        // last emitted decision, guaranteeing monotonic exact replay parity with zero ring stalls.
+        let terminal = until == Some(tally.cut);
+        // At a finite recording's end every deferred observation must be applied
+        // before the one decision at that cut. Do not acknowledge just ring ingress.
         if follower.view().cut_u64() > last_decided_cut && tally.has_s1_backlog() {
             tally.drain_s1_budget(follower.view(), s1_slice)?;
+            if terminal && tally.has_s1_backlog() {
+                continue;
+            }
         }
         let (lock, cvar) = &*slot;
         let submitter_idle = {
@@ -2169,84 +2187,183 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
             guard.idle && guard.pending.is_none()
         };
-        if submitter_idle && moved {
-            if let Some(at_chain) = chain {
-                let started = Instant::now();
-                let cut = follower.view().cut_u64();
-                // Hard 5-second wall-clock bound on any single live search (`#3001`): when hit,
-                // decide records a clean hold (`evidence.search_budget_hit: true`) and immediately
-                // re-decides on fresh ring evidence instead of one solve owning the process.
-                // classified(measured_machine): 5s hard wall-clock live search bound preventing single-solve stall
-                let live_search_budget = Some(Duration::from_secs(5));
-                let result = tally.borrow_evidence().and_then(|evidence| {
-                    decide_at(
-                        follower.folded(),
-                        &mut compiler,
-                        evidence,
-                        &mut kinds,
-                        at_chain,
-                        &ledger,
-                        0,
-                        live_search_budget,
-                        false,
-                    )
-                });
-                let took = started.elapsed().max(Duration::from_secs(1));
-                let seed_out = if !tally.fills.kinds.is_empty() || !tally.rewards.kinds.is_empty() {
-                    Some(snapshot_seed_evidence(&tally))
-                } else {
-                    None
-                };
-                match result {
-                    Ok(None) => {}
-                    Ok(Some(mut made)) => {
-                        // Stamp post-compute monotonic order deadlines AFTER `decide_at` returns
-                        // so orders are never born expired when a solve with new columns takes
-                        // longer than the prior empty cycle (`#2979` / `#3001`).
-                        stamp_post_compute_deadlines(&mut made.requests)?;
-                        last_decided_cut = cut;
-                        let mut guard =
-                            lock.lock().map_err(|_| "the submitter lock is poisoned")?;
-                        guard.pending = Some(SubmitJob {
-                            cut,
-                            made: Ok(made),
-                            seed: seed_out,
-                            timeout: took,
-                        });
-                        cvar.notify_one();
-                    }
-                    Err(reason) => {
-                        let mut guard =
-                            lock.lock().map_err(|_| "the submitter lock is poisoned")?;
-                        guard.pending = Some(SubmitJob {
-                            cut,
-                            made: Err(reason),
-                            seed: seed_out,
-                            timeout: took,
-                        });
-                        cvar.notify_one();
-                    }
+        if let Some((cut, started)) = searching {
+            use std::sync::mpsc::TryRecvError;
+            let finished = match answers.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => return Err("portfolio worker stopped".into()),
+                Err(TryRecvError::Empty) if terminal => {
+                    Some(answers.recv().map_err(|_| "portfolio worker stopped")?)
                 }
-                moved = false;
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(made) = finished {
+                searching = None;
+                if let Ok(decision) = &made {
+                    tally.register_sleeve_orders(&decision.sleeve_orders);
+                    last_decided_cut = cut;
+                }
+                let job = SubmitJob {
+                    cut,
+                    made,
+                    seed: Some(snapshot_seed_evidence(&tally, chain)),
+                    timeout: started.elapsed().max(Duration::from_secs(1)),
+                };
+                let mut guard = lock.lock().map_err(|_| "submitter lock poisoned")?;
+                if let Some(reason) = &guard.stopped {
+                    return Err(reason.clone());
+                }
+                guard.pending = Some(job);
+                cvar.notify_one();
+                continue;
             }
-        }
-        if tally.has_s1_backlog() && follower.view().cut_u64() > last_decided_cut {
+            if follower.published() == tally.cut {
+                std::thread::yield_now();
+            }
             continue;
         }
-        match follower.wait().map_err(|s| format!("ring stopped: {s:?}"))? {
+        if terminal && !moved {
+            if last_decided_cut != tally.cut || tally.has_s1_backlog() {
+                return Err("terminal input not evaluated".into());
+            }
+            let mut state = lock.lock().map_err(|_| "submitter lock poisoned")?;
+            while !state.idle || state.pending.is_some() {
+                if let Some(e) = &state.stopped {
+                    return Err(e.clone());
+                }
+                state = cvar.wait(state).map_err(|_| "submitter lock poisoned")?;
+            }
+            if let Some(e) = &state.stopped {
+                return Err(e.clone());
+            }
+            load_seed_evidence(&state_path)?;
+            eprintln!(
+                "decide live: terminal applied={} evidence={} recorded={last_decided_cut}",
+                follower.view().cut_u64(),
+                tally.cut
+            );
+            return Ok(());
+        }
+        if terminal && tally.checkpoint.is_some() {
+            return Err("recording ended before empirical checkpoint".into());
+        }
+        if tally.checkpoint.is_some() {
+            moved = false;
+        }
+        if submitter_idle && moved {
+            let started = Instant::now();
+            let cut = follower.view().cut_u64();
+            // classified(measured_machine): strategic search work quantum
+            let budget = Some(Duration::from_secs(5));
+            let zstar_reads: &[JointRead] = match &mut zstar_tailer {
+                Some(t) => t.poll(cut),
+                None => &[],
+            };
+            let prepared = tally.borrow_evidence(zstar_reads).and_then(|evidence| {
+                prepare_at(
+                    follower.folded(),
+                    &mut compiler,
+                    evidence,
+                    &mut kinds,
+                    chain,
+                    &ledger,
+                    0,
+                    budget,
+                    false,
+                )
+            });
+            match prepared {
+                Ok(Some(work)) => {
+                    schedule
+                        .send(work)
+                        .map_err(|_| "portfolio worker stopped")?;
+                    searching = Some((cut, started));
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    let mut guard = lock.lock().map_err(|_| "submitter lock poisoned")?;
+                    guard.pending = Some(SubmitJob {
+                        cut,
+                        made: Err(reason),
+                        seed: Some(snapshot_seed_evidence(&tally, chain)),
+                        timeout: started.elapsed().max(Duration::from_secs(1)),
+                    });
+                    cvar.notify_one();
+                }
+            }
+            moved = false;
+            continue;
+        }
+        if terminal
+            || moved
+            || (tally.has_s1_backlog() && follower.view().cut_u64() > last_decided_cut)
+        {
+            continue;
+        }
+        match follower
+            .wait()
+            .map_err(|s| format!("ring stopped: {s:?}"))?
+        {
             Followed::Step(applied) => {
-                tally.step_live(&applied.receipt, follower.folded(), &applied.outcome)?;
-                chain = Some(applied.chain);
+                tally.step_published(&applied, follower.folded())?;
+                chain = applied.chain;
                 moved = true;
             }
             Followed::Gap { .. } => {
-                recover_live_gap(&tape, &blobs, &mut follower, &mut tally)?;
-                chain = None;
-                moved = false;
+                recover_live_gap(&tape, &mut follower, &mut tally, &mut chain)?;
+                moved = true;
             }
             Followed::Level => {}
         }
     }
+}
+
+/// Build a warm start by applying exactly the desk's execution and reward
+/// observations on a prefix. No menu, simulated orders or retrospective fills.
+fn learn(mut fields: BTreeMap<String, String>) -> Result<(), String> {
+    let tape = path(&mut fields, "--tape")?;
+    let out = path(&mut fields, "--state-out")?;
+    let until = fields.remove("--until")
+        .map(|s| s.parse::<u64>().map_err(|_| "invalid final record"))
+        .transpose()?;
+    let mut tally = Tally::new_live()?;
+    if let Some(path) = fields.remove("--state") {
+        apply_seed_evidence(&mut tally, &load_seed_evidence(Path::new(&path))?)?;
+    }
+    if !fields.is_empty() {
+        return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
+    }
+    let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
+    let mut fold = Intake::with_blob_store(reader.blob_store());
+    let mut publisher = intake::bus::Publisher::new(Intake::new()).publication();
+    let mut chain = [0; 32];
+    while until.is_none_or(|last| tally.cut <= last) {
+        let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? else {
+            if until.is_some() {
+                return Err(format!("recording ended at cut {}", tally.cut));
+            }
+            break;
+        };
+        let step = fold.take(&env);
+        let receipt = intake::bus::Receipt::of(&env.record);
+        tally.step_fast_only(&receipt, fold.folded(), &step)?;
+        chain = publisher.publish(receipt, step).map_err(|e| format!("publish: {e}"))?.chain;
+        if tally.cut.is_power_of_two() {
+            eprintln!("decide learn: cut {} kinds {}", tally.cut, tally.fills.kinds.len());
+        }
+    }
+    if tally.cut == 0 {
+        return Err("empty recording".into());
+    }
+    let seed = snapshot_seed_evidence(&tally, chain);
+    save_seed_evidence(&out, &seed)?;
+    println!("{}", json!({
+        "cut": tally.cut, "chain": hex(&chain), "seed": seed.digest,
+        "wall_ns": tally.through_ns, "fill_contexts": seed.fills.len(),
+        "arrival_labels": seed.fills.iter().map(|(_, c)| c.labels).sum::<u64>(),
+        "reward_contexts": seed.rewards.len(),
+    }));
+    Ok(())
 }
 
 fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
@@ -2262,16 +2379,21 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let from = record_bound("--from")?;
     let until = record_bound("--until")?;
     let state_path = fields.remove("--state").map(PathBuf::from);
+    let mut zstar_tailer = fields
+        .remove("--zstar-reads")
+        .map(|p| ZStarTailer::new(PathBuf::from(p)));
     if !fields.is_empty() {
         return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
     }
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
     let mut fold = Intake::with_blob_store(reader.blob_store());
-    let mut out = BufWriter::new(File::create(&report).map_err(|e| format!("{}: {e}", report.display()))?);
-    let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(reader.blob_store())));
+    let mut publisher = intake::bus::Publisher::new(Intake::new()).publication();
+    let mut out =
+        BufWriter::new(File::create(&report).map_err(|e| format!("{}: {e}", report.display()))?);
+    let mut compiler = Compiler::default();
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut tally = Tally::new(desk::tape_bodies(reader.blob_store()))?;
+    let mut tally = Tally::new()?;
     if let Some(p) = &state_path {
         if p.exists() {
             let seed = load_seed_evidence(p)?;
@@ -2287,11 +2409,18 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     // Seconds spent in the view's fold and in the tally beside it.
     let mut spent = [Duration::ZERO; 2];
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
+        if until.is_some_and(|last| env.seq.0 > last) {
+            break;
+        }
         let t0 = Instant::now();
         let step = fold.take(&env);
         let t1 = Instant::now();
         let receipt = intake::bus::Receipt::of(&env.record);
         tally.step(&receipt, fold.folded(), &step)?;
+        let chain = publisher
+            .publish(receipt, step)
+            .map_err(|e| format!("shadow chain: {e}"))?
+            .chain;
         spent[0] += t1 - t0;
         spent[1] += t1.elapsed();
         // Progress at each power-of-two record, as a line of its own on standard error.
@@ -2305,9 +2434,6 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 spent[1].as_secs_f64(),
             );
         }
-        if until.is_some_and(|last| env.seq.0 > last) {
-            break;
-        }
         if from.is_some_and(|first| env.seq.0 < first) {
             continue;
         }
@@ -2320,11 +2446,22 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             continue;
         }
         let started = Instant::now();
-        let chain: [u8; 32] = Sha256::digest(env.seq.0.to_le_bytes()).into();
-        let made = match tally.borrow_evidence() {
-            Ok(evidence) => {
-                decide_at(view, &mut compiler, evidence, &mut kinds, chain, &ledger, 0, None, false)
-            }
+        let zstar_reads: &[JointRead] = match &mut zstar_tailer {
+            Some(t) => t.poll(view.cut_u64()),
+            None => &[],
+        };
+        let made = match tally.borrow_evidence(zstar_reads) {
+            Ok(evidence) => decide_at(
+                view,
+                &mut compiler,
+                evidence,
+                &mut kinds,
+                chain,
+                &ledger,
+                0,
+                None,
+                false,
+            ),
             Err(reason) => Err(reason),
         };
         let line = match made {
@@ -2333,10 +2470,16 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 None
             }
             Ok(Some(made)) => {
+                tally.register_sleeve_orders(&made.sleeve_orders);
                 ledger.note(&made.equity, &made.at_ns);
                 decided += 1;
                 Some(json!({
                     "decision": made.record,
+                    "requests_hex": made.requests.iter().map(|request| {
+                        let mut bytes = Vec::new();
+                        request.encode(&mut bytes);
+                        hex(&bytes)
+                    }).collect::<Vec<_>>(),
                     "seconds": started.elapsed().as_secs_f64(),
                     "timing": made.timing,
                 }))
@@ -2362,7 +2505,6 @@ struct Cited {
     at: u64,
     gaps: Vec<(u64, u64)>,
     s1_deferred: Vec<S1Batch>,
-    s1_resume: Vec<S1ResumeBatch>,
     counts: String,
     search_budget_hit: bool,
 }
@@ -2377,9 +2519,14 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut recorded: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
-        if let Record::EconomicDecision { cut, schema, payload } = &env.record {
-            if *schema == ECONOMIC_INLINE_SCHEMA {
-                recorded.insert(cut.0, payload.clone());
+        if let Record::EconomicDecision {
+            cut,
+            schema,
+            payload,
+        } = &env.record
+        {
+            if *schema == ECONOMIC_INLINE_SCHEMA && recorded.insert(cut.0, payload.clone()).is_some() {
+                return Err(format!("duplicate decision at cut {}", cut.0));
             }
         }
     }
@@ -2389,25 +2536,44 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut gaps: Vec<(u64, u64)> = Vec::new();
     let mut s1_deferred_mode = false;
     let mut all_s1_deferred: Vec<S1Batch> = Vec::new();
-    let mut all_s1_resume: Vec<S1ResumeBatch> = Vec::new();
     let mut cited_seed: Option<Option<String>> = None;
     for (cut, bytes) in &recorded {
-        let record: Value = serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
-        let evidence = record.get("evidence").ok_or_else(|| format!("the decision at {cut} cites no evidence"))?;
-        let at = evidence.get("cut").and_then(Value::as_u64).ok_or("evidence without its cut")?;
-        let stated_seed = evidence.get("seed").and_then(Value::as_str).map(str::to_owned);
+        let record: Value =
+            serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
+        let evidence = record
+            .get("evidence")
+            .ok_or_else(|| format!("the decision at {cut} cites no evidence"))?;
+        let at = evidence
+            .get("cut")
+            .and_then(Value::as_u64)
+            .ok_or("evidence without its cut")?;
+        if at > *cut {
+            return Err(format!("future evidence {at} at decision {cut}"));
+        }
+        let stated_seed = evidence
+            .get("seed")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         match &cited_seed {
             None => cited_seed = Some(stated_seed),
             Some(prev) if *prev != stated_seed => {
-                return Err(format!("the decision at {cut} changed evidence seed mid-tape"));
+                return Err(format!(
+                    "the decision at {cut} changed evidence seed mid-tape"
+                ));
             }
             Some(_) => {}
         }
         let stated: Vec<(u64, u64)> = serde_json::from_value(
-            evidence.get("gaps").cloned().ok_or("evidence without its gaps")?,
+            evidence
+                .get("gaps")
+                .cloned()
+                .ok_or("evidence without its gaps")?,
         )
         .map_err(|e| format!("evidence gaps at {cut}: {e}"))?;
-        let counts = evidence.get("counts").and_then(Value::as_str).ok_or("evidence without its counts")?;
+        let counts = evidence
+            .get("counts")
+            .and_then(Value::as_str)
+            .ok_or("evidence without its counts")?;
         let mode = match evidence.get("s1_mode").and_then(Value::as_str) {
             Some("deferred") => true,
             Some("sync") | None => false,
@@ -2422,13 +2588,10 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 .map_err(|e| format!("evidence s1_deferred at {cut}: {e}"))?,
             None => Vec::new(),
         };
-        let stated_resume: Vec<S1ResumeBatch> = match evidence.get("s1_resume") {
-            Some(v) => serde_json::from_value(v.clone())
-                .map_err(|e| format!("evidence s1_resume at {cut}: {e}"))?,
-            None => Vec::new(),
-        };
         if stated.len() < gaps.len() || stated[..gaps.len()] != gaps[..] {
-            return Err(format!("the decision at {cut} states gaps its predecessors' do not begin"));
+            return Err(format!(
+                "the decision at {cut} states gaps its predecessors' do not begin"
+            ));
         }
         if stated_deferred.len() < all_s1_deferred.len()
             || stated_deferred[..all_s1_deferred.len()] != all_s1_deferred[..]
@@ -2437,16 +2600,8 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 "the decision at {cut} states s1_deferred its predecessors' do not begin"
             ));
         }
-        if stated_resume.len() < all_s1_resume.len()
-            || stated_resume[..all_s1_resume.len()] != all_s1_resume[..]
-        {
-            return Err(format!(
-                "the decision at {cut} states s1_resume its predecessors' do not begin"
-            ));
-        }
         gaps = stated.clone();
         all_s1_deferred = stated_deferred.clone();
-        all_s1_resume = stated_resume.clone();
         let search_budget_hit = evidence
             .get("search_budget_hit")
             .and_then(Value::as_bool)
@@ -2457,72 +2612,56 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 at,
                 gaps: stated,
                 s1_deferred: stated_deferred,
-                s1_resume: stated_resume,
                 counts: counts.to_owned(),
                 search_budget_hit,
             },
         );
     }
-    let mut resume_at_cut: BTreeMap<u64, Vec<S1ResumeBatch>> = BTreeMap::new();
-    for batch in &all_s1_resume {
-        resume_at_cut.entry(batch.at_cut).or_default().push(batch.clone());
-    }
     let mut defer_at_cut: BTreeMap<u64, Vec<S1Batch>> = BTreeMap::new();
     for batch in &all_s1_deferred {
-        defer_at_cut.entry(batch.at_cut).or_default().push(batch.clone());
+        defer_at_cut
+            .entry(batch.at_cut)
+            .or_default()
+            .push(batch.clone());
     }
-    let wanted: std::collections::BTreeSet<u64> = cited.values().map(|c| c.at).collect();
+    let mut last_use = BTreeMap::new();
+    for (&cut, citation) in &cited {
+        last_use.insert(citation.at, cut);
+    }
     let mut read: BTreeMap<u64, Evidence> = BTreeMap::new();
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
     let mut fold = Intake::with_blob_store(reader.blob_store());
-    let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(reader.blob_store())));
+    let mut compiler = Compiler::default();
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut tally = Tally::with_s1_mode(s1_deferred_mode, desk::tape_bodies(reader.blob_store()))?;
+    let mut tally = Tally::with_s1_mode(s1_deferred_mode)?;
     if let Some(Some(expected_seed)) = &cited_seed {
         let seed_file = state_path
             .as_ref()
             .ok_or("recorded decision cites an empirical seed; supply --state FILE")?;
-        let seed = load_seed_evidence(seed_file)?;
-        if seed.digest != *expected_seed {
-            return Err(format!(
-                "seed {} does not match recorded evidence.seed {}",
-                seed.digest, expected_seed
-            ));
-        }
+        let seed = load_cited_seed(seed_file, expected_seed)?;
         apply_seed_evidence(&mut tally, &seed)?;
     }
-    let mut gap_agreements: BTreeMap<Key, (Agreement, Vec<exact::schema::Param>)> = BTreeMap::new();
     let mut checked = 0u64;
     let mut pending = recorded.iter().peekable();
-    // The chain a decision cites is the bus's through its cut; replay holds the rest of the
-    // payload to the record and the chain to what was recorded.
+    // Relink canonical published bytes. A recorded digest is a claim, not an input.
+    let mut publisher = intake::bus::Publisher::new(Intake::new()).publication();
+    let mut linked = [0; 32];
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
         let seq = env.seq.0;
-        // The tally as the recorded one ran: resumed from the view where a gap of its ended.
-        if let Some(&(from, _)) = gaps.iter().find(|(_, to)| *to == seq) {
-            if from == 0 {
-                tally.rewards.resolve_declarations(fold.view(), &gap_agreements);
-            }
-            if s1_deferred_mode {
-                tally.resume_deferred(fold.view(), seq)?;
-            } else {
-                tally.resume(fold.view(), seq)?;
-            }
+        // A ring gap changes transport, not the economic history. Both paths consume
+        // every receipt. Publish the transport witness at its completed cut.
+        if let Some(&gap) = gaps.iter().find(|(_, to)| *to == seq) {
+            tally.gaps.push(gap);
         }
         if s1_deferred_mode {
-            if let Some(batches) = resume_at_cut.remove(&seq) {
-                for batch in &batches {
-                    tally.replay_s1_resume(fold.view(), batch)?;
-                }
-            }
             if let Some(batches) = defer_at_cut.remove(&seq) {
                 for batch in &batches {
                     tally.replay_s1_batch(fold.view(), batch)?;
                 }
             }
         }
-        if wanted.contains(&seq) {
+        if last_use.contains_key(&seq) {
             read.insert(seq, tally.evidence()?);
         }
         while let Some((cut, bytes)) = pending.peek() {
@@ -2532,23 +2671,26 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let recorded: Value =
                 serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
             let chain = chain_of(&recorded)?;
+            if chain != linked {
+                return Err(format!("recorded decision chain mismatch at cut {cut}"));
+            }
             let Cited {
                 at,
                 gaps: stated,
                 s1_deferred: stated_deferred,
-                s1_resume: stated_resume,
                 counts,
                 search_budget_hit,
             } = cited.get(*cut).ok_or("a decision without its evidence")?;
-            let evidence = read
-                .get(at)
-                .ok_or_else(|| format!("the evidence the decision at {cut} cites was never read"))?;
+            let evidence = read.get(at).ok_or_else(|| {
+                format!("the evidence the decision at {cut} cites was never read")
+            })?;
             if evidence.gaps != *stated
                 || evidence.s1_deferred != *stated_deferred
-                || evidence.s1_resume != *stated_resume
                 || hex(&evidence.digest) != *counts
             {
-                return Err(format!("the evidence the decision at {cut} cites is not the tape's count"));
+                return Err(format!(
+                    "the evidence the decision at {cut} cites is not the tape's count"
+                ));
             }
             let made = decide_at(
                 fold.folded(),
@@ -2561,37 +2703,31 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 None,
                 *search_budget_hit,
             )?
-                .ok_or_else(|| format!("a decision was recorded at cut {cut} with no funded pool"))?;
+            .ok_or_else(|| format!("a decision was recorded at cut {cut} with no funded pool"))?;
             if made.record != recorded {
-                return Err(format!("the decision recorded at cut {cut} differs from its replay"));
+                return Err(format!(
+                    "the decision recorded at cut {cut} differs from its replay"
+                ));
             }
+            tally.register_sleeve_orders(&made.sleeve_orders);
             ledger.note(&made.equity, &made.at_ns);
+            if last_use.get(at) == Some(*cut) {
+                read.remove(at);
+            }
             checked += 1;
             pending.next();
         }
         let step = fold.take(&env);
         let receipt = intake::bus::Receipt::of(&env.record);
-        if gaps.iter().any(|(from, _)| *from == 0) {
-            for event in &step.events {
-                tally.rewards.note_declaration_event(event, &mut gap_agreements);
-            }
-        }
-        if let Some(&(from, _)) = gaps.iter().find(|(from, to)| *from <= seq && seq < *to) {
-            if from > 0 {
-                tally.rewards.observe_declarations(fold.view(), &step);
-            }
-            for event in &step.events {
-                if let Err(reason) = tally.obs.observe(event) {
-                    return Err(format!("observation head replay gap: {reason}"));
-                }
-            }
-            tally.obs.observe_market(fold.folded(), &step)?;
-            tally.panel.routes_mut().observe(&receipt, &step)?;
-        } else if s1_deferred_mode {
+        if s1_deferred_mode {
             tally.step_live(&receipt, fold.folded(), &step)?;
         } else {
             tally.step(&receipt, fold.folded(), &step)?;
         }
+        linked = publisher
+            .publish(receipt, step)
+            .map_err(|e| format!("replay chain: {e}"))?
+            .chain;
     }
     if pending.peek().is_some() {
         return Err("a recorded decision's cut lies past the tape".into());
@@ -2605,7 +2741,7 @@ fn chain_of(record: &Value) -> Result<[u8; 32], String> {
         .get("chain")
         .and_then(Value::as_str)
         .ok_or("a decision record without its chain")?;
-    if text.len() != 64 {
+    if text.len() != 64 || !text.is_ascii() {
         return Err("a chain is 32 bytes".into());
     }
     let mut out = [0u8; 32];
@@ -2622,6 +2758,7 @@ fn main() -> ExitCode {
             Ok(fields) => match mode.as_str() {
                 "live" => live(fields),
                 "shadow" => shadow(fields),
+                "learn" => learn(fields),
                 "replay" => replay(fields),
                 other => Err(format!("{other:?} is not a mode\n{USAGE}")),
             },
@@ -2641,13 +2778,13 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use view::OrderIntent;
     use intake::bus::Publisher;
     use tape::{
         clock,
         record::{Direction, Record},
         store::{TapeConfig, TapeWriter},
     };
+    use view::OrderIntent;
 
     fn scratch(label: &str) -> PathBuf {
         PathBuf::from("/tmp").join(format!(
@@ -2674,13 +2811,9 @@ mod tests {
             .ring(&ring, 128 << 20, 1, 0)
             .map_err(|e| format!("ring: {e}"))?;
         let mut append_and_publish = |record: Record| -> Result<u64, String> {
-            let env = writer
-                .append(record)
-                .map_err(|e| format!("append: {e}"))?;
+            let env = writer.append(record).map_err(|e| format!("append: {e}"))?;
             let seq = env.seq.0;
-            publisher
-                .take(&env)
-                .map_err(|e| format!("publish: {e}"))?;
+            publisher.take(&env).map_err(|e| format!("publish: {e}"))?;
             Ok(seq)
         };
 
@@ -2692,7 +2825,8 @@ mod tests {
         })?;
         // Full checked-in source bundle (declarations + governing documents), exactly as capture
         // records them at startup.
-        let sources_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+        let sources_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
         let bundle = intake::provenance::load_source_bundle(&sources_dir)
             .map_err(|e| format!("load source bundle: {e}"))?;
         for frame in bundle.frames {
@@ -2817,11 +2951,12 @@ mod tests {
         })?;
         writer.flush().map_err(|e| format!("flush: {e}"))?;
 
-        let gap_before = gap_mode.map(|include_inc| if include_inc { inc_seq + 1 } else { inc_seq });
+        let gap_before =
+            gap_mode.map(|include_inc| if include_inc { inc_seq + 1 } else { inc_seq });
 
         // Build live view + tally (either straight from 0, or resuming past a gap skipping declarations).
-        let mut follower =
-            Follower::attach(&ring, Replica::new(Some(blobs.clone()))).map_err(|e| format!("attach: {e}"))?;
+        let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
+            .map_err(|e| format!("attach: {e}"))?;
         let mut chain = [0u8; 32];
         while let Followed::Step(applied) = follower.poll().map_err(|s| format!("poll: {s:?}"))? {
             assert!(
@@ -2832,21 +2967,42 @@ mod tests {
             );
             chain = applied.chain;
         }
-        let mut tally = Tally::with_s1_mode(deferred_s1, desk::tape_bodies(blobs.clone()))?;
+        if deferred_s1 && gap_before.is_none() {
+            let rebuild = |seed: Option<SeedEvidence>| -> Result<SeedEvidence, String> {
+                let mut restored = Tally::new_live()?;
+                restored.checkpoint = seed.map(|s| (dir.join("state.json"), s));
+                let mut replay_chain = [0; 32];
+                advance_replica_forward(
+                    dir,
+                    Replica::new(Some(blobs.clone())),
+                    inc_seq + 1,
+                    &mut restored,
+                    &mut replay_chain,
+                )?;
+                assert!(restored.checkpoint.is_none());
+                Ok(snapshot_seed_evidence(&restored, replay_chain))
+            };
+            let first = rebuild(None)?;
+            let restarted = rebuild(Some(first.clone()))?;
+            assert_eq!(first.digest, restarted.digest);
+            let mut wrong = first;
+            wrong.source.chain[0] ^= 1;
+            assert!(rebuild(Some(wrong)).is_err());
+        }
+        let mut tally = Tally::with_s1_mode(deferred_s1)?;
         if let Some(target) = gap_before {
-            let replica = rebuild_for_tally(
+            let mut repaired_chain = [0; 32];
+            let replica = advance_replica_forward(
                 dir,
+                Replica::new(Some(blobs.clone())),
                 target,
-                &mut tally.rewards,
-                &mut tally.obs,
-                tally.panel.routes_mut(),
+                &mut tally,
+                &mut repaired_chain,
             )?;
-            let mut f = Follower::attach(&ring, replica).map_err(|e| format!("attach gap: {e}"))?;
-            if deferred_s1 {
-                tally.resume_deferred(f.view(), target)?;
-            } else {
-                tally.resume(f.view(), target)?;
+            if target == inc_seq + 1 {
+                assert_eq!(repaired_chain, chain);
             }
+            let mut f = Follower::attach(&ring, replica).map_err(|e| format!("attach gap: {e}"))?;
             while let Followed::Step(applied) = f.poll().map_err(|s| format!("poll gap: {s:?}"))? {
                 if deferred_s1 {
                     tally.step_live(&applied.receipt, f.folded(), &applied.outcome)?;
@@ -2858,10 +3014,12 @@ mod tests {
                 tally.drain_s1_budget(f.view(), Duration::from_secs(5))?;
             }
         } else {
-            let mut f = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
+            let mut f = Follower::attach(&ring, Replica::new(Some(blobs)))
                 .map_err(|e| format!("attach straight: {e}"))?;
             assert_eq!(f.resumes_at(), 0, "straight test ring must not wrap");
-            while let Followed::Step(applied) = f.poll().map_err(|s| format!("poll straight: {s:?}"))? {
+            while let Followed::Step(applied) =
+                f.poll().map_err(|s| format!("poll straight: {s:?}"))?
+            {
                 if deferred_s1 {
                     tally.step_live(&applied.receipt, f.folded(), &applied.outcome)?;
                 } else {
@@ -2885,7 +3043,7 @@ mod tests {
         if tamper_digest {
             evidence.digest[0] ^= 0xff;
         }
-        let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(blobs.clone())));
+        let mut compiler = Compiler::default();
         let mut kinds = BTreeMap::new();
         let ledger = Ledger::default();
         let cut = follower.view().cut_u64();
@@ -2907,11 +3065,18 @@ mod tests {
                 .accounts()
                 .values()
                 .map(|l| {
-                    let f = match follower.view().check_funded(&l.origin, &l.account, &l.asset, &Q::zero()) {
+                    let f = match follower.view().check_funded(
+                        &l.origin,
+                        &l.account,
+                        &l.asset,
+                        &Q::zero(),
+                    ) {
                         exact::funding::Funded::Admits { .. } => "Admits",
                         exact::funding::Funded::Short { .. } => "Short",
                         exact::funding::Funded::Invalid { reason } => match reason {
-                            exact::funding::FundingInvalid::ConservationRefused => "ConservationRefused",
+                            exact::funding::FundingInvalid::ConservationRefused => {
+                                "ConservationRefused"
+                            }
                             exact::funding::FundingInvalid::BalanceMissing => "BalanceMissing",
                             exact::funding::FundingInvalid::ReserveMissing => "ReserveMissing",
                             exact::funding::FundingInvalid::ReserveNegative => "ReserveNegative",
@@ -2919,7 +3084,9 @@ mod tests {
                             exact::funding::FundingInvalid::DebitNegative => "DebitNegative",
                         },
                     };
-                    let cov = follower.view().keeper_coverage(&l.origin, &l.account, &l.asset);
+                    let cov = follower
+                        .view()
+                        .keeper_coverage(&l.origin, &l.account, &l.asset);
                     let open = match follower.view().check_opening_cash(l) {
                         exact::certificate::Verdict::Established { .. } => "Established",
                         exact::certificate::Verdict::Refuted { .. } => "Refuted",
@@ -2964,7 +3131,8 @@ mod tests {
         // Live time-sliced deferred System One mode (straight burst + mid-tape deferred resume):
         // ring-drain never blocks on System One and replay matches bit-for-bit.
         let d_def = scratch("deferred-straight");
-        write_recorded_tape_and_decision(&d_def, None, false, true).expect("write deferred straight");
+        write_recorded_tape_and_decision(&d_def, None, false, true)
+            .expect("write deferred straight");
         let mut args = BTreeMap::new();
         args.insert("--tape".into(), d_def.display().to_string());
         replay(args).expect("deferred straight replay must pass");
@@ -2978,7 +3146,7 @@ mod tests {
         replay(args).expect("deferred gap replay must pass");
         let _ = std::fs::remove_dir_all(&d_def_gap);
 
-        // Mid-tape gap skipping declarations up to `inc_seq`: rebuild_for_tally recovers
+        // Mid-tape gap through the declarations: the same ordered receipt fold recovers
         // RestingReward rules and step reads the PMUS fixture, matching the exact decision & digest.
         let d_gap = scratch("gap");
         write_recorded_tape_and_decision(&d_gap, Some(false), false, false).expect("write gap");
@@ -2988,7 +3156,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d_gap);
 
         // Mid-tape gap skipping BOTH declarations AND the incentive record itself:
-        // rebuild_for_tally recovers all 7 programs during 0..target and replay matches identically.
+        // The receipt fold recovers all 7 programs during 0..target and replay matches identically.
         let d_gap_all = scratch("gap-all");
         write_recorded_tape_and_decision(&d_gap_all, Some(true), false, false)
             .expect("write gap all");
@@ -3041,7 +3209,7 @@ mod tests {
         .unwrap();
         let eq0 = account_equity(&empty_view, &kalshi_only);
         ledger.note(&eq0, &t0);
-        assert!(ledger.rate(&eq0, &t0).unwrap().is_zero());
+        assert!(ledger.rate(&eq0, &t0).unwrap().is_none());
 
         // PMUS finishes its opening history walk 1s later ($130.92 liquid + $23.68 open reserve
         // on resting orders): must yield rate == 0, NOT 311%/second fake profit.
@@ -3084,11 +3252,11 @@ mod tests {
         .unwrap();
         let eq1 = account_equity(&folded_with_reserve.view, &both_venues_reserved);
         assert!(
-            ledger.rate(&eq1, &t1).unwrap().is_zero(),
+            ledger.rate(&eq1, &t1).unwrap().unwrap().is_zero(),
             "second venue establishing must never create fake trading growth"
         );
         ledger.note(&eq1, &t1);
-        assert!(ledger.rate(&eq1, &t1).unwrap().is_zero());
+        assert!(ledger.rate(&eq1, &t1).unwrap().unwrap().is_zero());
 
         // Cancelling the $23.68 resting orders releases $23.68 into available_cash ($154.60) and
         // clears the open reserve: total account equity is unchanged, so rate must remain 0.
@@ -3111,7 +3279,7 @@ mod tests {
         .unwrap();
         let eq_cancel = account_equity(&empty_view, &after_cancel);
         assert!(
-            ledger.rate(&eq_cancel, &t1b).unwrap().is_zero(),
+            ledger.rate(&eq_cancel, &t1b).unwrap().unwrap().is_zero(),
             "cancelling resting working orders must never create fake trading growth"
         );
 
@@ -3134,7 +3302,16 @@ mod tests {
         )
         .unwrap();
         let eq2 = account_equity(&empty_view, &grown);
-        assert!(ledger.rate(&eq2, &t2).unwrap().is_positive());
+        assert!(ledger.rate(&eq2, &t2).unwrap().unwrap().is_positive());
+        let mut loss = eq_cancel.clone();
+        let pm = ("polymarket-us".to_owned(), "p0".to_owned());
+        loss.insert(pm.clone(), Q::zero());
+        let depleted = ledger.rate(&loss, &t2).unwrap().unwrap();
+        assert!(depleted.is_negative());
+        loss.insert(pm.clone(), Q::one().neg());
+        assert!(ledger.rate(&loss, &t2).unwrap().unwrap().sub(&depleted).is_negative());
+        loss.remove(&pm);
+        assert!(ledger.rate(&loss, &t2).unwrap().is_none());
     }
 
     fn test_binary_venue_and_settlement(
@@ -3194,151 +3371,12 @@ mod tests {
     }
 
     #[test]
-    fn quote_guards_emit_own_book_and_exact_fixing_stream_break_even_for_resting_orders() {
-        use desk::outcome::{Leg, Order};
-        use exact::{
-            amount::ScalarExpr as E,
-            instant::{Precision, UtcInstant},
-            name::{Asset, Clock, Party, Quantity, Scoped},
-            num::{Int, Mag},
-            schema::ParamValue,
-            unit::{Denominator, Dimension, UnitSpec},
-        };
+    fn quote_guards_select_the_priced_interval_and_exclude_the_next_sample() {
+        use desk::outcome::{observation::FixingRegion, Leg, Order, Resolution};
+        use exact::name::{Party, Quantity};
         use intake::admission::LimitMode;
-        use reading::formula::{Bindings, Clock as FClock, Flow, FlowKey as FKey, Graph};
-        use reading::semantic::{
-            determination::{port_name, Port},
-            egraph::{ClaimKey, ClauseId, CoordSpan, LoweredReading},
-            model::ByteSpan,
-            observed::ReadFixing,
-        };
-        use view::terms::{Fixing, Operator, PublishedSeries};
-        use view::Event;
 
         let q = |n: u64, d: u64| Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(d).unwrap());
-        let usd = UnitSpec::of(
-            Dimension::Asset {
-                asset: Asset::of(Scoped::of(b"asset", b"USD")),
-            },
-            Denominator::One,
-            PosQ::one(),
-        );
-        let inst = |ms: i64| {
-            UtcInstant::on(
-                Clock::of(Scoped::of(b"clock", b"cfbenchmarks")),
-                Int::of(
-                    Sign::Pos,
-                    Mag::from_u128(u128::from(ms.unsigned_abs()) * 1_000_000),
-                ),
-                Precision::of(PosMag::from_u64(1_000_000).unwrap()),
-            )
-        };
-        let mut obs = ObservationHead::new(&source_risk(1));
-        let spot_50k = Q::from_u64(50_000);
-        // Feed 119 seconds (t = 1_000..=119_000 ms) so variance + 59 observed window seconds exist.
-        // At now = 119_000 ms for a 60s window ending at 121_000 ms ([61_000, 120_000]), 59 seconds
-        // (61_000..=119_000) are observed at 50_000 and 1 second (120_000) is unpublished.
-        for s in 1..=119i64 {
-            let v = if s == 10 {
-                Q::from_u64(50_010)
-            } else {
-                spot_50k.clone()
-            };
-            obs.observe(&Event::StreamTick {
-                party: Party::of(Scoped::of(b"publisher", b"cf benchmarks")),
-                quantity: Quantity::of(Scoped::of(b"cf benchmarks", b"BRTI")),
-                stream_label: "BRTI".into(),
-                value: v,
-                unit: usd.clone(),
-                valid_at: Some(inst(s * 1000)),
-            })
-            .unwrap();
-        }
-        let p_key = |n: &[u8]| (b"parameter".to_vec(), n.to_vec());
-        let name_val = |code: &[u8]| ParamValue::Quantity {
-            quantity: Quantity::of(Scoped::of(b"observation value", code)),
-        };
-        let fixing = Fixing {
-            series: PublishedSeries {
-                publisher: (b"publisher".to_vec(), b"cf benchmarks".to_vec()),
-                id: "BRTI".into(),
-            },
-            operators: vec![
-                Operator {
-                    op: (b"operator".to_vec(), b"trailing_mean".to_vec()),
-                    params: [
-                        (p_key(b"end"), ParamValue::Instant { value: inst(121_000) }),
-                        (p_key(b"seconds"), ParamValue::Scalar { value: Q::from_u64(60) }),
-                        (p_key(b"interval"), name_val(b"start_closed_end_open")),
-                    ]
-                    .into_iter()
-                    .collect(),
-                },
-                Operator {
-                    op: (b"operator".to_vec(), b"round".to_vec()),
-                    params: [
-                        (p_key(b"places"), ParamValue::Scalar { value: Q::from_u64(2) }),
-                        (p_key(b"mode"), name_val(b"nearest")),
-                    ]
-                    .into_iter()
-                    .collect(),
-                },
-            ],
-        };
-        let graph = Graph {
-            requirements: Vec::new(),
-            flows: vec![Flow {
-                key: FKey {
-                    obligation: "pay".into(),
-                    asset: (b"asset".to_vec(), b"USD".to_vec()),
-                    observation: FClock::Event("close".into()),
-                    due: FClock::Event("settle".into()),
-                },
-                when: E::IfLe {
-                    a: Box::new(E::Input {
-                        name: port_name(Port::Slot(0)),
-                    }),
-                    b: Box::new(E::Input {
-                        name: port_name(Port::Stated),
-                    }),
-                    when_le: Box::new(E::Const { value: Q::one() }),
-                    otherwise: Box::new(E::Const { value: Q::zero() }),
-                },
-                amount: E::Const { value: Q::one() },
-                evidence: Vec::new(),
-            }],
-        };
-        let mut fixed = Bindings::new();
-        fixed.insert(port_name(Port::Slot(0)), spot_50k);
-        let span = CoordSpan::new("test".into(), ByteSpan { start: 0, end: 1 }).unwrap();
-        let lowered = LoweredJointRelation {
-            coordinate_classes: BTreeMap::new(),
-            claims: vec![LoweredClaim {
-                claim: ClaimKey {
-                    registry: "kalshi market".into(),
-                    code: "KXBTCD-TEST".into(),
-                },
-                clause: ClauseId::new("test".into(), ByteSpan { start: 0, end: 1 }).unwrap(),
-                edge: "e".into(),
-                construction: None,
-                basis: None,
-                observation: span,
-                fixed,
-                slots: 1,
-                programs: vec![graph.clone()],
-                reading: LoweredReading::Collapsed { program: graph },
-                observation_term: Some(ReadFixing {
-                    fixing,
-                    basis: None,
-                }),
-            }],
-            factors: Vec::new(),
-            credal_factors: Vec::new(),
-            walls: Vec::new(),
-            credal_walls: Vec::new(),
-            normative_programs: Vec::new(),
-            unlowered: Vec::new(),
-        };
         let listing_key: Key = (b"kalshi market".to_vec(), b"KXBTCD-TEST".to_vec());
         let (venue, settlement) =
             test_binary_venue_and_settlement("kalshi", &listing_key, false, PosQ::one());
@@ -3358,15 +3396,46 @@ mod tests {
             )
             .unwrap()
         };
-        let now = inst(119_000);
-        // 1. Immediate take gets zero guards.
+        let issued = view::Stamp { monotonic_ns: 17, wall_ns: 119_000_000_000 };
         let ioc = make_leg(Side::Buy, LimitMode::IOC, q(55, 100));
-        assert!(quote_guards_for_leg(&ioc, &lowered, &obs, &now).is_empty());
+        let region = |low, high| FixingRegion {
+            guard: QuoteGuard {
+                source: GuardSource::Stream {
+                    party: Party::of(Name::of(b"publisher", b"cf benchmarks")),
+                    quantity: Quantity::of(Name::of(b"cf benchmarks", b"BRTI")),
+                },
+                low,
+                high,
+            },
+            reference: Q::from_u64(50_000),
+            next_sample_ms: 120_000,
+            resolution: Resolution::Determined(Q::one()),
+        };
+        let key = ("kalshi".to_owned(), listing_key.clone());
+        let mut fixings = BTreeMap::from([(key.clone(), vec![
+            region(None, Some(q(4_999_969, 100))),
+            region(Some(q(4_999_970, 100)), None),
+        ])]);
+        let (taking, deadline) = order_guards(&ioc, &fixings, issued, 0).unwrap();
+        assert_eq!(deadline, 1_000_000_016);
+        assert!(matches!(
+            taking.as_slice(),
+            [QuoteGuard { source: GuardSource::Stream { .. }, low: Some(low), high: None }]
+                if *low == q(4_999_970, 100)
+        ));
+        let sell = make_leg(Side::Sell, LimitMode::IOC, q(45, 100));
+        let (against, deadline) = order_guards(&sell, &fixings, issued, 800).unwrap();
+        assert_eq!(deadline, 800);
+        assert!(taking == against);
 
         // 2. Resting buy at 0.45 gets BOTH own-book guard (low=0.45) AND exact BRTI stream guard
         //    (low = 60 * 49999.995 - 59 * 50000 = 49999.70).
         let resting_buy = make_leg(Side::Buy, LimitMode::POST_ONLY, q(45, 100));
-        let guards = quote_guards_for_leg(&resting_buy, &lowered, &obs, &now);
+        let (guards, _) = order_guards(&resting_buy, &fixings, issued, 0).unwrap();
+        fixings.get_mut(&key).unwrap().push(region(None, None));
+        assert!(order_guards(&ioc, &fixings, issued, 0).is_err());
+        fixings.get_mut(&key).unwrap().truncate(1);
+        assert!(order_guards(&ioc, &fixings, issued, 0).is_err());
         assert_eq!(guards.len(), 2);
         assert!(matches!(
             &guards[0],
@@ -3392,7 +3461,9 @@ mod tests {
     fn unwind_position_beats_holding_and_emits_ioc_sell_long_despite_one_lot_trials() {
         use desk::outcome::fills::{Count as FillCount, Kind as FillKind};
         use desk::outcome::menu::{ActKind, Alternative, Menu, Scoped};
-        use desk::outcome::world::{BankrollState, ClaimEntry, HeldClaim, PoolAccount, WorldDomain};
+        use desk::outcome::world::{
+            BankrollState, ClaimEntry, HeldClaim, PoolAccount, WorldDomain,
+        };
         use desk::outcome::{Holding, Leg, Order};
         use exact::instant::{Precision, UtcInstant};
         use exact::name::{Clock, Scoped as NScoped};
@@ -3495,8 +3566,7 @@ mod tests {
             refusals: BTreeMap::new(),
             timing: BTreeMap::new(),
         };
-        // Populate `Fills` with BOTH 1-lot trials (`min_size_tier = 1`) AND 100-lot trials
-        // (`min_size_tier = 3`): the 25-lot PMUS unwind must clear tier 3 cleanly and win.
+        // Only the measured 100-lot whole fills can support a 25-lot unwind.
         let mut fills = Fills::default();
         fills.kinds.insert(
             FillKind {
@@ -3506,7 +3576,7 @@ mod tests {
                 post_only: false,
                 through: Some("0".into()),
                 spread: Some("1/50".into()),
-                min_size_tier: 1,
+                quantity: "1".into(),
             },
             FillCount {
                 first: 0,
@@ -3516,7 +3586,6 @@ mod tests {
                 paid_whole: 0,
                 unpaid_labels: 0,
                 unpaid_whole: 0,
-                least: Q::one(),
             },
         );
         fills.kinds.insert(
@@ -3527,7 +3596,7 @@ mod tests {
                 post_only: false,
                 through: Some("0".into()),
                 spread: Some("1/50".into()),
-                min_size_tier: 3,
+                quantity: "100".into(),
             },
             FillCount {
                 first: 1,
@@ -3537,7 +3606,6 @@ mod tests {
                 paid_whole: 0,
                 unpaid_labels: 0,
                 unpaid_whole: 0,
-                least: Q::from_u64(100),
             },
         );
         let mut folded = Folded::default();
@@ -3559,41 +3627,43 @@ mod tests {
         };
         folded.apply(1, stamp, &book_event);
 
-        let (fill_laws, refusals) = fills
-            .laws(&folded, &scoped, &source_risk(3), &CredalSet { laws: Vec::new() })
+        let (mut fill_laws, refusals) = fills
+            .laws(&folded, &scoped, &CredalSet::vacuous())
             .expect("fills.laws");
         assert!(
             !fill_laws.laws.is_empty(),
-            "25-lot unwind must get a fill law from k=5 despite 1-lot trials (refusals: {refusals:?})"
+            "25-lot unwind must get a fill law from larger trials (refusals: {refusals:?})"
         );
         let mut rates = BTreeMap::new();
         rates.insert(bankroll.pools[0].key(), Q::zero());
-        let priced =
-            desk::outcome::joint::decide_priced(&scoped, &bankroll, &fill_laws, &rates)
-                .expect("decide_priced");
-        let lowered = LoweredJointRelation {
-            coordinate_classes: BTreeMap::new(),
-            claims: Vec::new(),
-            factors: Vec::new(),
-            credal_factors: Vec::new(),
-            walls: Vec::new(),
-            credal_walls: Vec::new(),
-            normative_programs: Vec::new(),
-            unlowered: Vec::new(),
-        };
-        let obs = ObservationHead::new(&source_risk(1));
-        let reqs = requests(
+        // Contact alone does not justify selling. A law where the held
+        // claim pays in full makes the sale lose relative to keeping it.
+        let unpriced = desk::outcome::joint::decide_priced(&scoped, &bankroll, &fill_laws, &rates)
+            .expect("unpriced exit");
+        assert!(unpriced.decision.tier.is_none());
+        fill_laws.laws.push(desk::outcome::credal::Law::World {
+            at: vec![(
+                "polymarket-us".into(),
+                listing_key,
+                desk::outcome::Resolution::Determined(Q::zero()),
+            )],
+            lower: q(9, 10),
+            upper: Q::one(),
+        });
+        let priced = desk::outcome::joint::decide_priced(&scoped, &bankroll, &fill_laws, &rates)
+            .expect("decide_priced");
+        let (reqs, _) = requests_with_sleeves(
             &priced.joint,
             &priced.decision,
             &bankroll,
-            &lowered,
-            &obs,
+            &Fixings::new(),
             &BTreeMap::new(),
-            &now,
+            stamp,
             [0u8; 32],
             [0u8; 32],
             1,
             0,
+            &|_| Sleeve::CertifiedSurplus,
         )
         .expect("requests");
         assert_eq!(reqs.len(), 1, "expected 1 unwind order, got {}", reqs.len());
@@ -3605,7 +3675,10 @@ mod tests {
                 ..
             }
         ));
-        assert!(reqs[0].guards.is_empty(), "IOC unwind must emit no resting guards");
+        assert!(
+            reqs[0].guards.is_empty(),
+            "IOC unwind must emit no resting guards"
+        );
     }
 
     #[test]
@@ -3613,7 +3686,7 @@ mod tests {
         use desk::outcome::fills::{Count as FillCount, Kind as FillKind};
         use desk::outcome::reward::{Count as RewCount, Kind as RewKind};
 
-        let mut t1 = Tally::new_live(desk::tape_bodies(tape::blob::BlobStore::new(std::env::temp_dir().join("decide-seed-test-blobs")))).unwrap();
+        let mut t1 = Tally::new_live().unwrap();
         let fk = FillKind {
             origin: "polymarket-us".into(),
             buy: false,
@@ -3621,7 +3694,7 @@ mod tests {
             post_only: false,
             through: Some("0".into()),
             spread: Some("1/50".into()),
-            min_size_tier: 2,
+            quantity: "25/2".into(),
         };
         t1.fills.kinds.insert(
             fk.clone(),
@@ -3633,7 +3706,6 @@ mod tests {
                 paid_whole: 9,
                 unpaid_labels: 12,
                 unpaid_whole: 11,
-                least: Q::from_u64_ratio(Sign::Pos, 25, PosMag::from_u64(2).unwrap()),
             },
         );
         let rk = RewKind {
@@ -3655,19 +3727,16 @@ mod tests {
         t1.cut = 42_000;
 
         let path = scratch("seed").with_extension("state.json");
-        let seed = snapshot_seed_evidence(&t1);
+        let seed = snapshot_seed_evidence(&t1, [1; 32]);
         save_seed_evidence(&path, &seed).expect("save seed");
         let loaded = load_seed_evidence(&path).expect("load seed");
         assert_eq!(loaded.digest, seed.digest);
 
-        let mut t2 = Tally::new_live(desk::tape_bodies(tape::blob::BlobStore::new(std::env::temp_dir().join("decide-seed-test-blobs")))).unwrap();
+        let mut t2 = Tally::new_live().unwrap();
         let d = apply_seed_evidence(&mut t2, &loaded).expect("apply seed");
         assert_eq!(hex(&d), seed.digest);
         assert_eq!(t2.fills.kinds.get(&fk).unwrap().labels, 80);
-        assert!(
-            t2.fills.kinds.get(&fk).unwrap().least
-                == Q::from_u64_ratio(Sign::Pos, 25, PosMag::from_u64(2).unwrap())
-        );
+        assert_eq!(t2.fills.kinds.keys().next().unwrap().quantity, "25/2");
         assert_eq!(t2.rewards.kinds.get(&rk).unwrap().windows, 120);
 
         // Adversarial control: tampering with persisted counts must fail digest verification.
@@ -3678,7 +3747,7 @@ mod tests {
     }
 
     #[test]
-    fn post_compute_order_deadlines_never_expire_after_slow_decision() {
+    fn authorization_binds_column_zero_payload_and_original_evidence_clock() {
         let listing = Agreement::of(Name::of(b"polymarket-us market", b"pmus-deadline-test"));
         let mut reqs = vec![
             OrderRequest {
@@ -3714,16 +3783,176 @@ mod tests {
                 guards: Vec::new(),
             },
         ];
-        let before = tape::clock::now().monotonic_ns;
-        stamp_post_compute_deadlines(&mut reqs).expect("stamp deadlines");
-        assert!(
-            reqs[0].deadline_monotonic_ns >= before + 2_000_000_000,
-            "IOC deadline must sit >=2s after post-compute clock"
-        );
-        assert!(
-            reqs[1].deadline_monotonic_ns >= before + 5_000_000_000,
-            "resting quote deadline must sit >=5s after post-compute clock"
-        );
-        assert!(reqs[1].deadline_monotonic_ns > reqs[0].deadline_monotonic_ns);
+        assert!(authorize_requests(&mut reqs, |_| Ok(1)).is_err());
+        for r in &mut reqs {
+            r.decision = Some(DecisionRef {
+                menu: [1; 32],
+                chain: [2; 32],
+                cut: 42,
+                alternative: 0,
+            });
+        }
+        let mut forged = reqs.clone();
+        forged[0].account = Some("other".into());
+        let a = authorize_requests(&mut reqs, |_| Ok(1)).unwrap();
+        let b = authorize_requests(&mut forged, |_| Ok(1)).unwrap();
+        assert_ne!(a[0]["request_sha256"], b[0]["request_sha256"]);
+        assert_eq!(a[0]["alternative"], 0);
+        assert_eq!(a[0]["expires_monotonic_ns"], 2_000_000_001u64);
+        assert_eq!(reqs[1].deadline_monotonic_ns, 5_000_000_001);
+        let later = authorize_requests(&mut reqs, |_| Ok(2)).unwrap();
+        assert_eq!(later, a);
+    }
+
+    #[test]
+    fn bleeding_sleeve_halts_via_live_fills_and_settlements_and_replays_identically() {
+        use exact::name::Asset;
+        use exact::unit::{Denominator, Dimension, UnitSpec};
+        use view::{Event, Stamp, Transition};
+
+        let make_outcome = |cut: u64, events: Vec<Event>| intake::FoldOutcome {
+            trade: None,
+            reportable: None,
+            cut,
+            stamp: Stamp {
+                wall_ns: 1_700_000_000_000_000_000 + cut * 1_000_000_000,
+                monotonic_ns: cut * 1_000_000_000,
+            },
+            transition: Transition {
+                cut,
+                stamp: Stamp {
+                    wall_ns: 1_700_000_000_000_000_000 + cut * 1_000_000_000,
+                    monotonic_ns: cut * 1_000_000_000,
+                },
+                ops: Vec::new(),
+            },
+            events,
+            observations: Vec::new(),
+            bulletins: Vec::new(),
+            decode_error: None,
+            forecast_receipt: None,
+            latency: Vec::new(),
+            routes: Vec::new(),
+            requests: Vec::new(),
+            stated_by: None,
+            public: false,
+        };
+
+        let run_trace = || -> Result<(Tally, [u8; 32]), String> {
+            let mut tally = Tally::new()?;
+            let mut folded = Folded::default();
+            let usd = Asset::of(Name::of(b"asset", b"USD"));
+            let receipt = intake::bus::Receipt::of(&tape::record::Record::Began {
+                run_id: 0,
+                monotonic_clock: String::new(),
+                binary_sha256: [0; 32],
+            });
+            // Feed 36 registered LipQuoting orders that each get filled at $0.50 and settle at $0
+            // (`-0.50` unit-notional return each), halting LipQuoting via the mixture test.
+            for i in 0..38u64 {
+                let listing = Agreement::of(Name::of(
+                    b"polymarket-us market",
+                    format!("bleed-lip-{i}").as_bytes(),
+                ));
+                let cid = format!("lip-cid-{i}");
+                let oid = format!("lip-oid-{i}");
+                tally.register_sleeve_orders(&[SleeveOrderRecord {
+                    client_order_id: cid.clone(),
+                    sleeve: Sleeve::LipQuoting,
+                    account: "acct".into(),
+                    origin: "polymarket-us".into(),
+                    listing: scoped_key(listing.id()),
+                    is_short_leg: false,
+                    is_buy: true,
+                    complement_scale: Some(1.0),
+                    remaining_qty: 10.0,
+                    limit: 0.50,
+                    predicted_return: 0.05,
+                }]);
+                let buy_cut = i * 2;
+                let buy_events = vec![
+                    Event::OrderState {
+                        origin: "polymarket-us".into(),
+                        account: "acct".into(),
+                        asset: usd.clone(),
+                        listing: listing.clone(),
+                        order_id: oid.clone(),
+                        client_order_id: cid,
+                        side: Side::Buy,
+                        intent: OrderIntent::BuyLong,
+                        limit: Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(2).unwrap()),
+                        qty: Q::from_u64(10),
+                        filled: Some(Q::from_u64(10)),
+                        terminal: true,
+                        status: "filled".into(),
+                    },
+                    Event::Fill {
+                        origin: "polymarket-us".into(),
+                        account: "acct".into(),
+                        asset: usd.clone(),
+                        listing: listing.clone(),
+                        order_id: oid,
+                        trade_id: format!("bleed-fill-{i}"),
+                        side: Side::Buy,
+                        intent: OrderIntent::BuyLong,
+                        price: Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(2).unwrap()),
+                        qty: Q::from_u64(10),
+                        fee: Q::zero(),
+                    },
+                ];
+                let buy_step = make_outcome(buy_cut, buy_events);
+                for ev in &buy_step.events {
+                    folded.apply(buy_cut, buy_step.stamp, ev);
+                }
+                tally.step(&receipt, &folded, &buy_step)?;
+
+                let settle_cut = i * 2 + 1;
+                let settle_ev = Event::Determination {
+                    listing,
+                    value: Q::zero(),
+                    unit: UnitSpec::of(Dimension::Ratio, Denominator::One, PosQ::one()),
+                    basis: None,
+                    label: "no".into(),
+                    preliminary: false,
+                    stated_underlying: None,
+                };
+                let settle_step = make_outcome(settle_cut, vec![settle_ev]);
+                for ev in &settle_step.events {
+                    folded.apply(settle_cut, settle_step.stamp, ev);
+                }
+                tally.step(&receipt, &folded, &settle_step)?;
+            }
+            let digest = tally.evidence()?.digest;
+            Ok((tally, digest))
+        };
+
+        let (t1, d1) = run_trace().expect("run 1");
+        let (t2, d2) = run_trace().expect("run 2 (replay)");
+        assert_eq!(d1, d2, "replay evidence digest must match byte-for-byte");
+        // Sustained losses suspend the exposed hypothesis, not certified surplus.
+        assert!(!t1.sleeves.is_active(Sleeve::LipQuoting));
+        assert_eq!(t1.sleeves.sleeves[&Sleeve::LipQuoting].trials, 38);
+        assert!(t1.sleeves.is_active(Sleeve::CertifiedSurplus));
+        assert!(t1.sleeves.open_lots.is_empty());
+
+        // SeedEvidence persists the halted sleeve state across restarts and rejects tampering!
+        let path = scratch("sleeve-halt").with_extension("state.json");
+        let seed = snapshot_seed_evidence(&t1, [1; 32]);
+        save_seed_evidence(&path, &seed).expect("save seed");
+        let loaded = load_seed_evidence(&path).expect("load seed");
+        let mut t3 = Tally::new_live().unwrap();
+        apply_seed_evidence(&mut t3, &loaded).expect("apply seed");
+        assert!(!t3.sleeves.is_active(Sleeve::LipQuoting));
+        assert_eq!(t3.sleeves.sleeves[&Sleeve::LipQuoting].trials, 38);
+        assert_eq!(t3.sleeves.digest(), t2.sleeves.digest());
+        let mut tampered = loaded;
+        tampered
+            .sleeves
+            .sleeves
+            .get_mut(&Sleeve::LipQuoting)
+            .unwrap()
+            .halted = false;
+        assert!(apply_seed_evidence(&mut t3, &tampered).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }

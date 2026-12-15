@@ -76,6 +76,8 @@ fn main() -> Result<(), String> {
                 spent[2].as_secs_f64(),
                 spent[3].as_secs_f64(),
             );
+            let routes = panel.routes_mut().report();
+            println!("arrival evidence through {} {}",env.seq.0,routes["round_trips"]);
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
     }

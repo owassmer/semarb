@@ -16731,923 +16731,883 @@ def decimal.read
         let q ← num.Q.scaled before_exponent num.Sign.Pos «by»
         ok (some q)
 
-/-- [exact::factored::{impl core::clone::Clone for exact::factored::FactoredLeg}::clone]:
-    Source: 'exact/src/factored.rs', lines 35:9-35:14
+/-- [exact::factored::joint::{impl core::clone::Clone for exact::factored::joint::WorldTest}::clone]:
+    Source: 'exact/src/factored/joint.rs', lines 8:9-8:14
     Visibility: public -/
-def factored.FactoredLeg.Insts.CoreCloneClone.clone
-  (self : factored.FactoredLeg) : Result factored.FactoredLeg := do
-  let i ← lift (core.clone.impls.CloneUsize.clone self.column)
-  let v ← alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone self.cash
-  ok { column := i, cash := v }
-
-/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::FactoredLeg}]
-    Source: 'exact/src/factored.rs', lines 35:9-35:14 -/
-@[reducible]
-def factored.FactoredLeg.Insts.CoreCloneClone : core.clone.Clone
-  factored.FactoredLeg := {
-  clone := factored.FactoredLeg.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredLeg> for exact::factored::FactoredLeg}::eq]:
-    Source: 'exact/src/factored.rs', lines 35:16-35:25
-    Visibility: public -/
-def factored.FactoredLeg.Insts.CoreCmpPartialEqFactoredLeg.eq
-  (self : factored.FactoredLeg) (other : factored.FactoredLeg) :
-  Result Bool
-  := do
-  if self.column = other.column
-  then
-    alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
-      self.cash other.cash
-  else ok false
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredLeg> for exact::factored::FactoredLeg}]
-    Source: 'exact/src/factored.rs', lines 35:16-35:25 -/
-@[reducible]
-def factored.FactoredLeg.Insts.CoreCmpPartialEqFactoredLeg : core.cmp.PartialEq
-  factored.FactoredLeg factored.FactoredLeg := {
-  eq := factored.FactoredLeg.Insts.CoreCmpPartialEqFactoredLeg.eq
-}
-
-/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::FactoredLeg}]
-    Source: 'exact/src/factored.rs', lines 35:16-35:25 -/
-@[reducible]
-def factored.FactoredLeg.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq factored.FactoredLeg := {
-}
-
-/-- [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredLeg}::assert_fields_are_eq]:
-    Source: 'exact/src/factored.rs', lines 35:27-35:29
-    Visibility: public -/
-def factored.FactoredLeg.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : factored.FactoredLeg) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredLeg}]
-    Source: 'exact/src/factored.rs', lines 35:27-35:29 -/
-@[reducible]
-def factored.FactoredLeg.Insts.CoreCmpEq : core.cmp.Eq factored.FactoredLeg
-  := {
-  partialEqInst := factored.FactoredLeg.Insts.CoreCmpPartialEqFactoredLeg
-  assert_fields_are_eq :=
-    factored.FactoredLeg.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::factored::{impl core::clone::Clone for exact::factored::FactoredTerm}::clone]:
-    Source: 'exact/src/factored.rs', lines 43:9-43:14
-    Visibility: public -/
-def factored.FactoredTerm.Insts.CoreCloneClone.clone
-  (self : factored.FactoredTerm) : Result factored.FactoredTerm := do
-  let i ← lift (core.clone.impls.CloneUsize.clone self.row)
-  let i1 ← lift (core.clone.impls.CloneUsize.clone self.world)
-  let v ← alloc.vec.CloneVec.clone core.clone.CloneUsize self.legs
-  let q ← num.Q.Insts.CoreCloneClone.clone self.coefficient
-  ok { row := i, world := i1, legs := v, coefficient := q }
-
-/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::FactoredTerm}]
-    Source: 'exact/src/factored.rs', lines 43:9-43:14 -/
-@[reducible]
-def factored.FactoredTerm.Insts.CoreCloneClone : core.clone.Clone
-  factored.FactoredTerm := {
-  clone := factored.FactoredTerm.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredTerm> for exact::factored::FactoredTerm}::eq]:
-    Source: 'exact/src/factored.rs', lines 43:16-43:25
-    Visibility: public -/
-def factored.FactoredTerm.Insts.CoreCmpPartialEqFactoredTerm.eq
-  (self : factored.FactoredTerm) (other : factored.FactoredTerm) :
-  Result Bool
-  := do
-  if self.row = other.row
-  then
-    if self.world = other.world
-    then
-      let b ←
-        alloc.vec.partial_eq.PartialEqVec.eq core.cmp.PartialEqUsize 
-          self.legs other.legs
-      if b
-      then num.Q.Insts.CoreCmpPartialEqQ.eq self.coefficient other.coefficient
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredTerm> for exact::factored::FactoredTerm}]
-    Source: 'exact/src/factored.rs', lines 43:16-43:25 -/
-@[reducible]
-def factored.FactoredTerm.Insts.CoreCmpPartialEqFactoredTerm :
-  core.cmp.PartialEq factored.FactoredTerm factored.FactoredTerm := {
-  eq := factored.FactoredTerm.Insts.CoreCmpPartialEqFactoredTerm.eq
-}
-
-/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::FactoredTerm}]
-    Source: 'exact/src/factored.rs', lines 43:16-43:25 -/
-@[reducible]
-def factored.FactoredTerm.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq factored.FactoredTerm := {
-}
-
-/-- [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredTerm}::assert_fields_are_eq]:
-    Source: 'exact/src/factored.rs', lines 43:27-43:29
-    Visibility: public -/
-def factored.FactoredTerm.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : factored.FactoredTerm) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredTerm}]
-    Source: 'exact/src/factored.rs', lines 43:27-43:29 -/
-@[reducible]
-def factored.FactoredTerm.Insts.CoreCmpEq : core.cmp.Eq factored.FactoredTerm
-  := {
-  partialEqInst := factored.FactoredTerm.Insts.CoreCmpPartialEqFactoredTerm
-  assert_fields_are_eq :=
-    factored.FactoredTerm.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::factored::{impl core::clone::Clone for exact::factored::FactoredScope}::clone]:
-    Source: 'exact/src/factored.rs', lines 53:9-53:14
-    Visibility: public -/
-def factored.FactoredScope.Insts.CoreCloneClone.clone
-  (self : factored.FactoredScope) : Result factored.FactoredScope := do
-  let i ← lift (core.clone.impls.CloneUsize.clone self.worlds)
-  let v ← alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone self.base
-  let v1 ←
-    alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone self.continuation
-  let v2 ←
-    alloc.vec.CloneVec.clone factored.FactoredLeg.Insts.CoreCloneClone
-      self.legs
-  let v3 ←
-    alloc.vec.CloneVec.clone factored.FactoredTerm.Insts.CoreCloneClone
-      self.terms
-  ok { worlds := i, base := v, continuation := v1, legs := v2, terms := v3 }
-
-/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::FactoredScope}]
-    Source: 'exact/src/factored.rs', lines 53:9-53:14 -/
-@[reducible]
-def factored.FactoredScope.Insts.CoreCloneClone : core.clone.Clone
-  factored.FactoredScope := {
-  clone := factored.FactoredScope.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredScope> for exact::factored::FactoredScope}::eq]:
-    Source: 'exact/src/factored.rs', lines 53:16-53:25
-    Visibility: public -/
-def factored.FactoredScope.Insts.CoreCmpPartialEqFactoredScope.eq
-  (self : factored.FactoredScope) (other : factored.FactoredScope) :
-  Result Bool
-  := do
-  if self.worlds = other.worlds
-  then
-    let b ←
-      alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
-        self.base other.base
-    if b
-    then
-      let b1 ←
-        alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
-          self.continuation other.continuation
-      if b1
-      then
-        let b2 ←
-          alloc.vec.partial_eq.PartialEqVec.eq
-            factored.FactoredLeg.Insts.CoreCmpPartialEqFactoredLeg self.legs
-            other.legs
-        if b2
-        then
-          alloc.vec.partial_eq.PartialEqVec.eq
-            factored.FactoredTerm.Insts.CoreCmpPartialEqFactoredTerm 
-            self.terms other.terms
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredScope> for exact::factored::FactoredScope}]
-    Source: 'exact/src/factored.rs', lines 53:16-53:25 -/
-@[reducible]
-def factored.FactoredScope.Insts.CoreCmpPartialEqFactoredScope :
-  core.cmp.PartialEq factored.FactoredScope factored.FactoredScope := {
-  eq := factored.FactoredScope.Insts.CoreCmpPartialEqFactoredScope.eq
-}
-
-/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::FactoredScope}]
-    Source: 'exact/src/factored.rs', lines 53:16-53:25 -/
-@[reducible]
-def factored.FactoredScope.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq factored.FactoredScope := {
-}
-
-/-- [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredScope}::assert_fields_are_eq]:
-    Source: 'exact/src/factored.rs', lines 53:27-53:29
-    Visibility: public -/
-def factored.FactoredScope.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : factored.FactoredScope) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredScope}]
-    Source: 'exact/src/factored.rs', lines 53:27-53:29 -/
-@[reducible]
-def factored.FactoredScope.Insts.CoreCmpEq : core.cmp.Eq factored.FactoredScope
-  := {
-  partialEqInst := factored.FactoredScope.Insts.CoreCmpPartialEqFactoredScope
-  assert_fields_are_eq :=
-    factored.FactoredScope.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::factored::{impl core::clone::Clone for exact::factored::FactoredDomain}::clone]:
-    Source: 'exact/src/factored.rs', lines 64:9-64:14
-    Visibility: public -/
-def factored.FactoredDomain.Insts.CoreCloneClone.clone
-  (self : factored.FactoredDomain) : Result factored.FactoredDomain := do
-  let q ← num.Q.Insts.CoreCloneClone.clone self.free_wealth
-  let v ←
-    alloc.vec.CloneVec.clone factored.FactoredScope.Insts.CoreCloneClone
-      self.scopes
-  let v1 ← alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone self.bounds
-  let i ← lift (core.clone.impls.CloneUsize.clone self.columns)
-  ok { free_wealth := q, scopes := v, bounds := v1, columns := i }
-
-/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::FactoredDomain}]
-    Source: 'exact/src/factored.rs', lines 64:9-64:14 -/
-@[reducible]
-def factored.FactoredDomain.Insts.CoreCloneClone : core.clone.Clone
-  factored.FactoredDomain := {
-  clone := factored.FactoredDomain.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredDomain> for exact::factored::FactoredDomain}::eq]:
-    Source: 'exact/src/factored.rs', lines 64:16-64:25
-    Visibility: public -/
-def factored.FactoredDomain.Insts.CoreCmpPartialEqFactoredDomain.eq
-  (self : factored.FactoredDomain) (other : factored.FactoredDomain) :
-  Result Bool
-  := do
-  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.free_wealth other.free_wealth
-  if b
-  then
-    let b1 ←
-      alloc.vec.partial_eq.PartialEqVec.eq
-        factored.FactoredScope.Insts.CoreCmpPartialEqFactoredScope self.scopes
-        other.scopes
-    if b1
-    then
-      let b2 ←
-        alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
-          self.bounds other.bounds
-      if b2
-      then ok (self.columns = other.columns)
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredDomain> for exact::factored::FactoredDomain}]
-    Source: 'exact/src/factored.rs', lines 64:16-64:25 -/
-@[reducible]
-def factored.FactoredDomain.Insts.CoreCmpPartialEqFactoredDomain :
-  core.cmp.PartialEq factored.FactoredDomain factored.FactoredDomain := {
-  eq := factored.FactoredDomain.Insts.CoreCmpPartialEqFactoredDomain.eq
-}
-
-/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::FactoredDomain}]
-    Source: 'exact/src/factored.rs', lines 64:16-64:25 -/
-@[reducible]
-def factored.FactoredDomain.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq factored.FactoredDomain := {
-}
-
-/-- [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredDomain}::assert_fields_are_eq]:
-    Source: 'exact/src/factored.rs', lines 64:27-64:29
-    Visibility: public -/
-def factored.FactoredDomain.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : factored.FactoredDomain) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredDomain}]
-    Source: 'exact/src/factored.rs', lines 64:27-64:29 -/
-@[reducible]
-def factored.FactoredDomain.Insts.CoreCmpEq : core.cmp.Eq
-  factored.FactoredDomain := {
-  partialEqInst := factored.FactoredDomain.Insts.CoreCmpPartialEqFactoredDomain
-  assert_fields_are_eq :=
-    factored.FactoredDomain.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::factored::{impl core::clone::Clone for exact::factored::FactoredDual}::clone]:
-    Source: 'exact/src/factored.rs', lines 74:9-74:14
-    Visibility: public -/
-def factored.FactoredDual.Insts.CoreCloneClone.clone
-  (self : factored.FactoredDual) : Result factored.FactoredDual := do
-  let q ← num.Q.Insts.CoreCloneClone.clone self.normalization
-  let v ← alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone self.rows
-  let v1 ←
-    alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone self.breakpoints
-  let i ← lift (core.clone.impls.CloneU64.clone self.log_terms)
-  ok { normalization := q, rows := v, breakpoints := v1, log_terms := i }
-
-/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::FactoredDual}]
-    Source: 'exact/src/factored.rs', lines 74:9-74:14 -/
-@[reducible]
-def factored.FactoredDual.Insts.CoreCloneClone : core.clone.Clone
-  factored.FactoredDual := {
-  clone := factored.FactoredDual.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredDual> for exact::factored::FactoredDual}::eq]:
-    Source: 'exact/src/factored.rs', lines 74:16-74:25
-    Visibility: public -/
-def factored.FactoredDual.Insts.CoreCmpPartialEqFactoredDual.eq
-  (self : factored.FactoredDual) (other : factored.FactoredDual) :
-  Result Bool
-  := do
-  if self.log_terms = other.log_terms
-  then
-    let b ←
-      num.Q.Insts.CoreCmpPartialEqQ.eq self.normalization other.normalization
-    if b
-    then
-      let b1 ←
-        alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
-          self.rows other.rows
-      if b1
-      then
-        alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
-          self.breakpoints other.breakpoints
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredDual> for exact::factored::FactoredDual}]
-    Source: 'exact/src/factored.rs', lines 74:16-74:25 -/
-@[reducible]
-def factored.FactoredDual.Insts.CoreCmpPartialEqFactoredDual :
-  core.cmp.PartialEq factored.FactoredDual factored.FactoredDual := {
-  eq := factored.FactoredDual.Insts.CoreCmpPartialEqFactoredDual.eq
-}
-
-/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::FactoredDual}]
-    Source: 'exact/src/factored.rs', lines 74:16-74:25 -/
-@[reducible]
-def factored.FactoredDual.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq factored.FactoredDual := {
-}
-
-/-- [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredDual}::assert_fields_are_eq]:
-    Source: 'exact/src/factored.rs', lines 74:27-74:29
-    Visibility: public -/
-def factored.FactoredDual.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : factored.FactoredDual) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredDual}]
-    Source: 'exact/src/factored.rs', lines 74:27-74:29 -/
-@[reducible]
-def factored.FactoredDual.Insts.CoreCmpEq : core.cmp.Eq factored.FactoredDual
-  := {
-  partialEqInst := factored.FactoredDual.Insts.CoreCmpPartialEqFactoredDual
-  assert_fields_are_eq :=
-    factored.FactoredDual.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::factored::{impl core::clone::Clone for exact::factored::FactoredPoint}::clone]:
-    Source: 'exact/src/factored.rs', lines 83:9-83:14
-    Visibility: public -/
-def factored.FactoredPoint.Insts.CoreCloneClone.clone
-  (self : factored.FactoredPoint) : Result factored.FactoredPoint := do
+def factored.joint.WorldTest.Insts.CoreCloneClone.clone
+  (self : factored.joint.WorldTest) : Result factored.joint.WorldTest := do
+  let i ← lift (core.clone.impls.CloneUsize.clone self.scope)
   let v ← alloc.vec.CloneVec.clone core.clone.CloneUsize self.worlds
-  let v1 ←
-    alloc.vec.CloneVec.clone (core.clone.CloneallocvecVec core.clone.CloneBool)
-      self.fills
-  ok { worlds := v, fills := v1 }
+  ok { scope := i, worlds := v }
 
-/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::FactoredPoint}]
-    Source: 'exact/src/factored.rs', lines 83:9-83:14 -/
+/-- Trait implementation: [exact::factored::joint::{impl core::clone::Clone for exact::factored::joint::WorldTest}]
+    Source: 'exact/src/factored/joint.rs', lines 8:9-8:14 -/
 @[reducible]
-def factored.FactoredPoint.Insts.CoreCloneClone : core.clone.Clone
-  factored.FactoredPoint := {
-  clone := factored.FactoredPoint.Insts.CoreCloneClone.clone
+def factored.joint.WorldTest.Insts.CoreCloneClone : core.clone.Clone
+  factored.joint.WorldTest := {
+  clone := factored.joint.WorldTest.Insts.CoreCloneClone.clone
 }
 
-/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredPoint> for exact::factored::FactoredPoint}::eq]:
-    Source: 'exact/src/factored.rs', lines 83:16-83:25
+/-- [exact::factored::joint::{impl core::cmp::PartialEq<exact::factored::joint::WorldTest> for exact::factored::joint::WorldTest}::eq]:
+    Source: 'exact/src/factored/joint.rs', lines 8:16-8:25
     Visibility: public -/
-def factored.FactoredPoint.Insts.CoreCmpPartialEqFactoredPoint.eq
-  (self : factored.FactoredPoint) (other : factored.FactoredPoint) :
+def factored.joint.WorldTest.Insts.CoreCmpPartialEqWorldTest.eq
+  (self : factored.joint.WorldTest) (other : factored.joint.WorldTest) :
+  Result Bool
+  := do
+  if self.scope = other.scope
+  then
+    alloc.vec.partial_eq.PartialEqVec.eq core.cmp.PartialEqUsize self.worlds
+      other.worlds
+  else ok false
+
+/-- Trait implementation: [exact::factored::joint::{impl core::cmp::PartialEq<exact::factored::joint::WorldTest> for exact::factored::joint::WorldTest}]
+    Source: 'exact/src/factored/joint.rs', lines 8:16-8:25 -/
+@[reducible]
+def factored.joint.WorldTest.Insts.CoreCmpPartialEqWorldTest :
+  core.cmp.PartialEq factored.joint.WorldTest factored.joint.WorldTest := {
+  eq := factored.joint.WorldTest.Insts.CoreCmpPartialEqWorldTest.eq
+}
+
+/-- Trait implementation: [exact::factored::joint::{impl core::marker::StructuralPartialEq for exact::factored::joint::WorldTest}]
+    Source: 'exact/src/factored/joint.rs', lines 8:16-8:25 -/
+@[reducible]
+def factored.joint.WorldTest.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq factored.joint.WorldTest := {
+}
+
+/-- [exact::factored::joint::{impl core::cmp::Eq for exact::factored::joint::WorldTest}::assert_fields_are_eq]:
+    Source: 'exact/src/factored/joint.rs', lines 8:27-8:29
+    Visibility: public -/
+def factored.joint.WorldTest.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : factored.joint.WorldTest) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::factored::joint::{impl core::cmp::Eq for exact::factored::joint::WorldTest}]
+    Source: 'exact/src/factored/joint.rs', lines 8:27-8:29 -/
+@[reducible]
+def factored.joint.WorldTest.Insts.CoreCmpEq : core.cmp.Eq
+  factored.joint.WorldTest := {
+  partialEqInst := factored.joint.WorldTest.Insts.CoreCmpPartialEqWorldTest
+  assert_fields_are_eq :=
+    factored.joint.WorldTest.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::factored::joint::{impl core::clone::Clone for exact::factored::joint::JointAtom}::clone]:
+    Source: 'exact/src/factored/joint.rs', lines 14:9-14:14
+    Visibility: public -/
+def factored.joint.JointAtom.Insts.CoreCloneClone.clone
+  (self : factored.joint.JointAtom) : Result factored.joint.JointAtom := do
+  let v ←
+    alloc.vec.CloneVec.clone factored.joint.WorldTest.Insts.CoreCloneClone
+      self.tests
+  let i ← lift (core.clone.impls.CloneUsize.clone self.row)
+  let q ← num.Q.Insts.CoreCloneClone.clone self.coefficient
+  ok { tests := v, row := i, coefficient := q }
+
+/-- Trait implementation: [exact::factored::joint::{impl core::clone::Clone for exact::factored::joint::JointAtom}]
+    Source: 'exact/src/factored/joint.rs', lines 14:9-14:14 -/
+@[reducible]
+def factored.joint.JointAtom.Insts.CoreCloneClone : core.clone.Clone
+  factored.joint.JointAtom := {
+  clone := factored.joint.JointAtom.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::factored::joint::{impl core::cmp::PartialEq<exact::factored::joint::JointAtom> for exact::factored::joint::JointAtom}::eq]:
+    Source: 'exact/src/factored/joint.rs', lines 14:16-14:25
+    Visibility: public -/
+def factored.joint.JointAtom.Insts.CoreCmpPartialEqJointAtom.eq
+  (self : factored.joint.JointAtom) (other : factored.joint.JointAtom) :
   Result Bool
   := do
   let b ←
-    alloc.vec.partial_eq.PartialEqVec.eq core.cmp.PartialEqUsize self.worlds
-      other.worlds
+    alloc.vec.partial_eq.PartialEqVec.eq
+      factored.joint.WorldTest.Insts.CoreCmpPartialEqWorldTest self.tests
+      other.tests
   if b
   then
-    alloc.vec.partial_eq.PartialEqVec.eq (core.cmp.PartialEqVec
-      core.cmp.PartialEqBool) self.fills other.fills
-  else ok false
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredPoint> for exact::factored::FactoredPoint}]
-    Source: 'exact/src/factored.rs', lines 83:16-83:25 -/
-@[reducible]
-def factored.FactoredPoint.Insts.CoreCmpPartialEqFactoredPoint :
-  core.cmp.PartialEq factored.FactoredPoint factored.FactoredPoint := {
-  eq := factored.FactoredPoint.Insts.CoreCmpPartialEqFactoredPoint.eq
-}
-
-/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::FactoredPoint}]
-    Source: 'exact/src/factored.rs', lines 83:16-83:25 -/
-@[reducible]
-def factored.FactoredPoint.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq factored.FactoredPoint := {
-}
-
-/-- [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredPoint}::assert_fields_are_eq]:
-    Source: 'exact/src/factored.rs', lines 83:27-83:29
-    Visibility: public -/
-def factored.FactoredPoint.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : factored.FactoredPoint) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredPoint}]
-    Source: 'exact/src/factored.rs', lines 83:27-83:29 -/
-@[reducible]
-def factored.FactoredPoint.Insts.CoreCmpEq : core.cmp.Eq factored.FactoredPoint
-  := {
-  partialEqInst := factored.FactoredPoint.Insts.CoreCmpPartialEqFactoredPoint
-  assert_fields_are_eq :=
-    factored.FactoredPoint.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::factored::{impl core::clone::Clone for exact::factored::CheckedFactored}::clone]:
-    Source: 'exact/src/factored.rs', lines 90:9-90:14
-    Visibility: public -/
-def factored.CheckedFactored.Insts.CoreCloneClone.clone
-  (self : factored.CheckedFactored) : Result factored.CheckedFactored := do
-  let q ← num.Q.Insts.CoreCloneClone.clone self.lower
-  let q1 ← num.Q.Insts.CoreCloneClone.clone self.wealth_min
-  let q2 ← num.Q.Insts.CoreCloneClone.clone self.wealth_max
-  ok { lower := q, wealth_min := q1, wealth_max := q2 }
-
-/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::CheckedFactored}]
-    Source: 'exact/src/factored.rs', lines 90:9-90:14 -/
-@[reducible]
-def factored.CheckedFactored.Insts.CoreCloneClone : core.clone.Clone
-  factored.CheckedFactored := {
-  clone := factored.CheckedFactored.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::CheckedFactored> for exact::factored::CheckedFactored}::eq]:
-    Source: 'exact/src/factored.rs', lines 90:16-90:25
-    Visibility: public -/
-def factored.CheckedFactored.Insts.CoreCmpPartialEqCheckedFactored.eq
-  (self : factored.CheckedFactored) (other : factored.CheckedFactored) :
-  Result Bool
-  := do
-  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.lower other.lower
-  if b
-  then
-    let b1 ←
-      num.Q.Insts.CoreCmpPartialEqQ.eq self.wealth_min other.wealth_min
-    if b1
-    then num.Q.Insts.CoreCmpPartialEqQ.eq self.wealth_max other.wealth_max
+    if self.row = other.row
+    then num.Q.Insts.CoreCmpPartialEqQ.eq self.coefficient other.coefficient
     else ok false
   else ok false
 
-/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::CheckedFactored> for exact::factored::CheckedFactored}]
-    Source: 'exact/src/factored.rs', lines 90:16-90:25 -/
+/-- Trait implementation: [exact::factored::joint::{impl core::cmp::PartialEq<exact::factored::joint::JointAtom> for exact::factored::joint::JointAtom}]
+    Source: 'exact/src/factored/joint.rs', lines 14:16-14:25 -/
 @[reducible]
-def factored.CheckedFactored.Insts.CoreCmpPartialEqCheckedFactored :
-  core.cmp.PartialEq factored.CheckedFactored factored.CheckedFactored := {
-  eq := factored.CheckedFactored.Insts.CoreCmpPartialEqCheckedFactored.eq
+def factored.joint.JointAtom.Insts.CoreCmpPartialEqJointAtom :
+  core.cmp.PartialEq factored.joint.JointAtom factored.joint.JointAtom := {
+  eq := factored.joint.JointAtom.Insts.CoreCmpPartialEqJointAtom.eq
 }
 
-/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::CheckedFactored}]
-    Source: 'exact/src/factored.rs', lines 90:16-90:25 -/
+/-- Trait implementation: [exact::factored::joint::{impl core::marker::StructuralPartialEq for exact::factored::joint::JointAtom}]
+    Source: 'exact/src/factored/joint.rs', lines 14:16-14:25 -/
 @[reducible]
-def factored.CheckedFactored.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq factored.CheckedFactored := {
+def factored.joint.JointAtom.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq factored.joint.JointAtom := {
 }
 
-/-- [exact::factored::{impl core::cmp::Eq for exact::factored::CheckedFactored}::assert_fields_are_eq]:
-    Source: 'exact/src/factored.rs', lines 90:27-90:29
+/-- [exact::factored::joint::{impl core::cmp::Eq for exact::factored::joint::JointAtom}::assert_fields_are_eq]:
+    Source: 'exact/src/factored/joint.rs', lines 14:27-14:29
     Visibility: public -/
-def factored.CheckedFactored.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : factored.CheckedFactored) : Result Unit := do
+def factored.joint.JointAtom.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : factored.joint.JointAtom) : Result Unit := do
   ok ()
 
-/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::CheckedFactored}]
-    Source: 'exact/src/factored.rs', lines 90:27-90:29 -/
+/-- Trait implementation: [exact::factored::joint::{impl core::cmp::Eq for exact::factored::joint::JointAtom}]
+    Source: 'exact/src/factored/joint.rs', lines 14:27-14:29 -/
 @[reducible]
-def factored.CheckedFactored.Insts.CoreCmpEq : core.cmp.Eq
-  factored.CheckedFactored := {
-  partialEqInst :=
-    factored.CheckedFactored.Insts.CoreCmpPartialEqCheckedFactored
+def factored.joint.JointAtom.Insts.CoreCmpEq : core.cmp.Eq
+  factored.joint.JointAtom := {
+  partialEqInst := factored.joint.JointAtom.Insts.CoreCmpPartialEqJointAtom
   assert_fields_are_eq :=
-    factored.CheckedFactored.Insts.CoreCmpEq.assert_fields_are_eq
+    factored.joint.JointAtom.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::factored::{impl core::clone::Clone for exact::factored::ScopeMinimum}::clone]:
-    Source: 'exact/src/factored.rs', lines 99:9-99:14
-    Visibility: public -/
-def factored.ScopeMinimum.Insts.CoreCloneClone.clone
-  (self : factored.ScopeMinimum) : Result factored.ScopeMinimum := do
-  let q ← num.Q.Insts.CoreCloneClone.clone self.value
-  let i ← lift (core.clone.impls.CloneUsize.clone self.world)
-  let v ← alloc.vec.CloneVec.clone core.clone.CloneBool self.fills
-  ok { value := q, world := i, fills := v }
-
-/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::ScopeMinimum}]
-    Source: 'exact/src/factored.rs', lines 99:9-99:14 -/
-@[reducible]
-def factored.ScopeMinimum.Insts.CoreCloneClone : core.clone.Clone
-  factored.ScopeMinimum := {
-  clone := factored.ScopeMinimum.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::ScopeMinimum> for exact::factored::ScopeMinimum}::eq]:
-    Source: 'exact/src/factored.rs', lines 99:16-99:25
-    Visibility: public -/
-def factored.ScopeMinimum.Insts.CoreCmpPartialEqScopeMinimum.eq
-  (self : factored.ScopeMinimum) (other : factored.ScopeMinimum) :
-  Result Bool
-  := do
-  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.value other.value
-  if b
-  then
-    if self.world = other.world
-    then
-      alloc.vec.partial_eq.PartialEqVec.eq core.cmp.PartialEqBool self.fills
-        other.fills
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::ScopeMinimum> for exact::factored::ScopeMinimum}]
-    Source: 'exact/src/factored.rs', lines 99:16-99:25 -/
-@[reducible]
-def factored.ScopeMinimum.Insts.CoreCmpPartialEqScopeMinimum :
-  core.cmp.PartialEq factored.ScopeMinimum factored.ScopeMinimum := {
-  eq := factored.ScopeMinimum.Insts.CoreCmpPartialEqScopeMinimum.eq
-}
-
-/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::ScopeMinimum}]
-    Source: 'exact/src/factored.rs', lines 99:16-99:25 -/
-@[reducible]
-def factored.ScopeMinimum.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq factored.ScopeMinimum := {
-}
-
-/-- [exact::factored::{impl core::cmp::Eq for exact::factored::ScopeMinimum}::assert_fields_are_eq]:
-    Source: 'exact/src/factored.rs', lines 99:27-99:29
-    Visibility: public -/
-def factored.ScopeMinimum.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : factored.ScopeMinimum) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::ScopeMinimum}]
-    Source: 'exact/src/factored.rs', lines 99:27-99:29 -/
-@[reducible]
-def factored.ScopeMinimum.Insts.CoreCmpEq : core.cmp.Eq factored.ScopeMinimum
-  := {
-  partialEqInst := factored.ScopeMinimum.Insts.CoreCmpPartialEqScopeMinimum
-  assert_fields_are_eq :=
-    factored.ScopeMinimum.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::factored::le]:
-    Source: 'exact/src/factored.rs', lines 106:0-108:1 -/
-def factored.le (a : num.Q) (b : num.Q) : Result Bool := do
-  let c ← num.Q.compare a b
-  let b1 ←
-    match c with
-    | num.Cmp.Less => ok false
-    | num.Cmp.Equal => ok false
-    | num.Cmp.Greater => ok true
-  ok (¬ b1)
-
-/-- [exact::factored::lt]:
-    Source: 'exact/src/factored.rs', lines 110:0-112:1 -/
-def factored.lt (a : num.Q) (b : num.Q) : Result Bool := do
-  let c ← num.Q.compare a b
-  match c with
-  | num.Cmp.Less => ok true
-  | num.Cmp.Equal => ok false
-  | num.Cmp.Greater => ok false
-
-/-- [exact::factored::positive]:
-    Source: 'exact/src/factored.rs', lines 114:0-124:1 -/
-def factored.positive (q : num.Q) : Result (opt.Opt num.PosQ) := do
-  match q with
-  | num.Q.Zero => ok opt.Opt.None
-  | num.Q.Of s size =>
-    match s with
-    | num.Sign.Pos =>
-      let pq ← num.PosQ.Insts.CoreCloneClone.clone size
-      ok (opt.Opt.Some pq)
-    | num.Sign.Neg => ok opt.Opt.None
-
-/-- [exact::factored::legs_ordered]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 129:4-136:1 -/
+/-- [exact::factored::joint::worlds_valid]: loop body 0:
+    Source: 'exact/src/factored/joint.rs', lines 23:4-30:1 -/
 @[rust_loop_body]
-def factored.legs_ordered_loop.body
-  (legs : Slice Std.Usize) (count : Std.Usize) (k : Std.Usize) :
+def factored.joint.worlds_valid_loop.body
+  (worlds : Slice Std.Usize) (count : Std.Usize) (i : Std.Usize) :
   Result (ControlFlow Std.Usize Bool)
   := do
-  let i := Slice.len legs
-  if k < i
+  let i1 := Slice.len worlds
+  if i < i1
   then
-    let i1 ← Slice.index_usize legs k
-    if i1 >= count
+    let i2 ← Slice.index_usize worlds i
+    if i2 >= count
     then ok (done false)
     else
-      if k > 0#usize
+      if i > 0#usize
       then
-        let i2 ← k - 1#usize
-        let i3 ← Slice.index_usize legs i2
-        if i3 >= i1
+        let i3 ← i - 1#usize
+        let i4 ← Slice.index_usize worlds i3
+        if i2 <= i4
         then ok (done false)
-        else let k1 ← k + 1#usize
-             ok (cont k1)
-      else let k1 ← k + 1#usize
-           ok (cont k1)
+        else let i5 ← i + 1#usize
+             ok (cont i5)
+      else let i3 ← i + 1#usize
+           ok (cont i3)
   else ok (done true)
 
-/-- [exact::factored::legs_ordered]: loop 0:
-    Source: 'exact/src/factored.rs', lines 129:4-136:1 -/
+/-- [exact::factored::joint::worlds_valid]: loop 0:
+    Source: 'exact/src/factored/joint.rs', lines 23:4-30:1 -/
 @[rust_loop]
-def factored.legs_ordered_loop
-  (legs : Slice Std.Usize) (count : Std.Usize) (k : Std.Usize) :
+def factored.joint.worlds_valid_loop
+  (worlds : Slice Std.Usize) (count : Std.Usize) (i : Std.Usize) :
   Result Bool
   := do
   loop
-    (fun k1 => factored.legs_ordered_loop.body legs count k1)
-    k
+    (fun i1 => factored.joint.worlds_valid_loop.body worlds count i1)
+    i
 
-/-- [exact::factored::legs_ordered]:
-    Source: 'exact/src/factored.rs', lines 127:0-136:1 -/
+/-- [exact::factored::joint::worlds_valid]:
+    Source: 'exact/src/factored/joint.rs', lines 21:0-30:1 -/
 @[reducible]
-def factored.legs_ordered
-  (legs : Slice Std.Usize) (count : Std.Usize) : Result Bool := do
-  factored.legs_ordered_loop legs count 0#usize
+def factored.joint.worlds_valid
+  (worlds : Slice Std.Usize) (count : Std.Usize) : Result Bool := do
+  factored.joint.worlds_valid_loop worlds count 0#usize
 
-/-- [exact::factored::check_scope_legs]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 141:4-155:1 -/
+/-- [exact::factored::joint::tests_valid]: loop body 0:
+    Source: 'exact/src/factored/joint.rs', lines 34:4-45:1 -/
 @[rust_loop_body]
-def factored.check_scope_legs_loop.body
-  (scope : factored.FactoredScope) (columns : Std.Usize) (l : Std.Usize) :
-  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
+def factored.joint.tests_valid_loop.body
+  (domain : factored.FactoredDomain) (tests : Slice factored.joint.WorldTest)
+  (t : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
   := do
-  let i := alloc.vec.Vec.len scope.legs
-  if l < i
-  then
-    let fl ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        factored.FactoredLeg) scope.legs l
-    if fl.column >= columns
-    then
-      ok (done (certificate.Verdict.Rejected
-        certificate.RejectReason.InvalidIndex))
-    else
-      let i1 := alloc.vec.Vec.len fl.cash
-      if i1 != scope.worlds
-      then
-        ok (done (certificate.Verdict.Rejected
-          certificate.RejectReason.DimensionMismatch))
-      else let l1 ← l + 1#usize
-           ok (cont l1)
-  else ok (done (certificate.Verdict.Established true))
-
-/-- [exact::factored::check_scope_legs]: loop 0:
-    Source: 'exact/src/factored.rs', lines 141:4-155:1 -/
-@[rust_loop]
-def factored.check_scope_legs_loop
-  (scope : factored.FactoredScope) (columns : Std.Usize) (l : Std.Usize) :
-  Result (certificate.Verdict Bool)
-  := do
-  loop
-    (fun l1 => factored.check_scope_legs_loop.body scope columns l1)
-    l
-
-/-- [exact::factored::check_scope_legs]:
-    Source: 'exact/src/factored.rs', lines 139:0-155:1 -/
-@[reducible]
-def factored.check_scope_legs
-  (scope : factored.FactoredScope) (columns : Std.Usize) :
-  Result (certificate.Verdict Bool)
-  := do
-  factored.check_scope_legs_loop scope columns 0#usize
-
-/-- [exact::factored::term_follows]:
-    Source: 'exact/src/factored.rs', lines 158:0-163:1 -/
-def factored.term_follows
-  (scope : factored.FactoredScope) (t : Std.Usize) : Result Bool := do
-  if t = 0#usize
-  then ok true
-  else
-    let i ← t - 1#usize
-    let ft ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        factored.FactoredTerm) scope.terms i
-    let ft1 ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        factored.FactoredTerm) scope.terms t
-    if ft.world < ft1.world
-    then ok true
-    else
-      let ft2 ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-          factored.FactoredTerm) scope.terms i
-      if ft2.world = ft1.world
-      then
-        let ft3 ←
-          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-            factored.FactoredTerm) scope.terms i
-        ok (ft3.row <= ft1.row)
-      else ok false
-
-/-- [exact::factored::check_scope_terms]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 168:4-182:1 -/
-@[rust_loop_body]
-def factored.check_scope_terms_loop.body
-  (scope : factored.FactoredScope) (rows : Std.Usize) (t : Std.Usize) :
-  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
-  := do
-  let i := alloc.vec.Vec.len scope.terms
+  let i := Slice.len tests
   if t < i
   then
-    let ft ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        factored.FactoredTerm) scope.terms t
-    if ft.row >= rows
-    then
-      ok (done (certificate.Verdict.Rejected
-        certificate.RejectReason.InvalidIndex))
+    let wt ← Slice.index_usize tests t
+    let i1 := alloc.vec.Vec.len domain.scopes
+    if wt.scope >= i1
+    then ok (done false)
     else
-      if ft.world >= scope.worlds
+      if t > 0#usize
       then
-        ok (done (certificate.Verdict.Rejected
-          certificate.RejectReason.InvalidIndex))
-      else
-        let s := alloc.vec.Vec.deref ft.legs
-        let i1 := alloc.vec.Vec.len scope.legs
-        let b ← factored.legs_ordered s i1
-        if b
-        then
-          let b1 ← factored.term_follows scope t
-          if b1
+        let i2 ← t - 1#usize
+        let wt1 ← Slice.index_usize tests i2
+        if wt.scope <= wt1.scope
+        then ok (done false)
+        else
+          let s := alloc.vec.Vec.deref wt.worlds
+          let fs ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+              factored.FactoredScope) domain.scopes wt.scope
+          let b ← factored.joint.worlds_valid s fs.worlds
+          if b
           then let t1 ← t + 1#usize
                ok (cont t1)
-          else
-            ok (done (certificate.Verdict.Rejected
-              certificate.RejectReason.SparseCoordinateOrder))
-        else
-          ok (done (certificate.Verdict.Rejected
-            certificate.RejectReason.SparseCoordinateOrder))
-  else ok (done (certificate.Verdict.Established true))
+          else ok (done false)
+      else
+        let s := alloc.vec.Vec.deref wt.worlds
+        let fs ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            factored.FactoredScope) domain.scopes wt.scope
+        let b ← factored.joint.worlds_valid s fs.worlds
+        if b
+        then let t1 ← t + 1#usize
+             ok (cont t1)
+        else ok (done false)
+  else let b ← core.slice.Slice.is_empty tests
+       ok (done (¬ b))
 
-/-- [exact::factored::check_scope_terms]: loop 0:
-    Source: 'exact/src/factored.rs', lines 168:4-182:1 -/
+/-- [exact::factored::joint::tests_valid]: loop 0:
+    Source: 'exact/src/factored/joint.rs', lines 34:4-45:1 -/
 @[rust_loop]
-def factored.check_scope_terms_loop
-  (scope : factored.FactoredScope) (rows : Std.Usize) (t : Std.Usize) :
-  Result (certificate.Verdict Bool)
+def factored.joint.tests_valid_loop
+  (domain : factored.FactoredDomain) (tests : Slice factored.joint.WorldTest)
+  (t : Std.Usize) :
+  Result Bool
   := do
   loop
-    (fun t1 => factored.check_scope_terms_loop.body scope rows t1)
+    (fun t1 => factored.joint.tests_valid_loop.body domain tests t1)
     t
 
-/-- [exact::factored::check_scope_terms]:
-    Source: 'exact/src/factored.rs', lines 166:0-182:1 -/
+/-- [exact::factored::joint::tests_valid]:
+    Source: 'exact/src/factored/joint.rs', lines 32:0-45:1 -/
 @[reducible]
-def factored.check_scope_terms
-  (scope : factored.FactoredScope) (rows : Std.Usize) :
-  Result (certificate.Verdict Bool)
+def factored.joint.tests_valid
+  (domain : factored.FactoredDomain) (tests : Slice factored.joint.WorldTest) :
+  Result Bool
   := do
-  factored.check_scope_terms_loop scope rows 0#usize
+  factored.joint.tests_valid_loop domain tests 0#usize
 
-/-- [exact::factored::check_scope]:
-    Source: 'exact/src/factored.rs', lines 185:0-209:1 -/
-def factored.check_scope
-  (scope : factored.FactoredScope) (rows : Std.Usize) (columns : Std.Usize) :
-  Result (certificate.Verdict Bool)
-  := do
-  if scope.worlds = 0#usize
-  then ok (certificate.Verdict.Rejected certificate.RejectReason.EmptyWorldSet)
-  else
-    let i := alloc.vec.Vec.len scope.base
-    if i != scope.worlds
-    then
-      ok (certificate.Verdict.Rejected
-        certificate.RejectReason.DimensionMismatch)
-    else
-      let i1 := alloc.vec.Vec.len scope.continuation
-      if i1 != scope.worlds
-      then
-        ok (certificate.Verdict.Rejected
-          certificate.RejectReason.DimensionMismatch)
-      else
-        let v ← factored.check_scope_legs scope columns
-        match v with
-        | certificate.Verdict.Established _ =>
-          factored.check_scope_terms scope rows
-        | certificate.Verdict.Refuted _ _ _ => ok v
-        | certificate.Verdict.Rejected _ => ok v
-
-/-- [exact::factored::nonnegative]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 214:4-221:1 -/
+/-- [exact::factored::joint::valid]: loop body 0:
+    Source: 'exact/src/factored/joint.rs', lines 49:4-57:1 -/
 @[rust_loop_body]
-def factored.nonnegative_loop.body
-  (candidate : Slice num.Q) (j : Std.Usize) :
+def factored.joint.valid_loop.body
+  (domain : factored.FactoredDomain) (a : Std.Usize) :
   Result (ControlFlow Std.Usize Bool)
   := do
-  let i := Slice.len candidate
-  if j < i
+  let i := alloc.vec.Vec.len domain.atoms
+  if a < i
   then
-    let q ← Slice.index_usize candidate j
-    let b ← num.Q.is_negative q
-    if b
+    let atom ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.joint.JointAtom) domain.atoms a
+    let i1 := alloc.vec.Vec.len domain.bounds
+    if atom.row >= i1
     then ok (done false)
-    else let j1 ← j + 1#usize
-         ok (cont j1)
+    else
+      let b ← num.Q.is_zero atom.coefficient
+      if b
+      then ok (done false)
+      else
+        let s := alloc.vec.Vec.deref atom.tests
+        let b1 ← factored.joint.tests_valid domain s
+        if b1
+        then let a1 ← a + 1#usize
+             ok (cont a1)
+        else ok (done false)
   else ok (done true)
 
-/-- [exact::factored::nonnegative]: loop 0:
-    Source: 'exact/src/factored.rs', lines 214:4-221:1 -/
+/-- [exact::factored::joint::valid]: loop 0:
+    Source: 'exact/src/factored/joint.rs', lines 49:4-57:1 -/
 @[rust_loop]
-def factored.nonnegative_loop
-  (candidate : Slice num.Q) (j : Std.Usize) : Result Bool := do
+def factored.joint.valid_loop
+  (domain : factored.FactoredDomain) (a : Std.Usize) : Result Bool := do
   loop
-    (fun j1 => factored.nonnegative_loop.body candidate j1)
-    j
+    (fun a1 => factored.joint.valid_loop.body domain a1)
+    a
 
-/-- [exact::factored::nonnegative]:
-    Source: 'exact/src/factored.rs', lines 212:0-221:1 -/
+/-- [exact::factored::joint::valid]:
+    Source: 'exact/src/factored/joint.rs', lines 47:0-57:1 -/
 @[reducible]
-def factored.nonnegative (candidate : Slice num.Q) : Result Bool := do
-  factored.nonnegative_loop candidate 0#usize
+def factored.joint.valid (domain : factored.FactoredDomain) : Result Bool := do
+  factored.joint.valid_loop domain 0#usize
 
-/-- [exact::factored::check_scopes]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 226:4-245:1 -/
+/-- [exact::factored::joint::matches]: loop body 0:
+    Source: 'exact/src/factored/joint.rs', lines 61:4-63:5 -/
 @[rust_loop_body]
-def factored.check_scopes_loop.body
-  (domain : factored.FactoredDomain) (s : Std.Usize) :
-  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
+def factored.joint.matches_loop.body
+  (test : factored.joint.WorldTest) (world : Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize ((alloc.vec.Vec Std.Usize) × Std.Usize))
   := do
-  let i := alloc.vec.Vec.len domain.scopes
+  let i1 := alloc.vec.Vec.len test.worlds
+  if i < i1
+  then
+    let i2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        test.worlds i
+    if i2 < world
+    then let i3 ← i + 1#usize
+         ok (cont i3)
+    else ok (done (test.worlds, i))
+  else ok (done (test.worlds, i))
+
+/-- [exact::factored::joint::matches]: loop 0:
+    Source: 'exact/src/factored/joint.rs', lines 61:4-63:5 -/
+@[rust_loop]
+def factored.joint.matches_loop
+  (test : factored.joint.WorldTest) (world : Std.Usize) (i : Std.Usize) :
+  Result ((alloc.vec.Vec Std.Usize) × Std.Usize)
+  := do
+  loop
+    (fun i1 => factored.joint.matches_loop.body test world i1)
+    i
+
+/-- [exact::factored::joint::matches]:
+    Source: 'exact/src/factored/joint.rs', lines 59:0-65:1 -/
+def factored.joint.matches
+  (test : factored.joint.WorldTest) (world : Std.Usize) : Result Bool := do
+  let (v, i) ← factored.joint.matches_loop test world 0#usize
+  let i1 := alloc.vec.Vec.len v
+  if i < i1
+  then
+    let i2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v i
+    ok (i2 = world)
+  else ok false
+
+/-- [exact::factored::joint::active]: loop body 0:
+    Source: 'exact/src/factored/joint.rs', lines 69:4-76:1 -/
+@[rust_loop_body]
+def factored.joint.active_loop.body
+  (tests : Slice factored.joint.WorldTest) (worlds : Slice Std.Usize)
+  (t : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i := Slice.len tests
+  if t < i
+  then
+    let wt ← Slice.index_usize tests t
+    let i1 ← Slice.index_usize worlds wt.scope
+    let b ← factored.joint.matches wt i1
+    if b
+    then let t1 ← t + 1#usize
+         ok (cont t1)
+    else ok (done false)
+  else ok (done true)
+
+/-- [exact::factored::joint::active]: loop 0:
+    Source: 'exact/src/factored/joint.rs', lines 69:4-76:1 -/
+@[rust_loop]
+def factored.joint.active_loop
+  (tests : Slice factored.joint.WorldTest) (worlds : Slice Std.Usize)
+  (t : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun t1 => factored.joint.active_loop.body tests worlds t1)
+    t
+
+/-- [exact::factored::joint::active]:
+    Source: 'exact/src/factored/joint.rs', lines 67:0-76:1 -/
+@[reducible]
+def factored.joint.active
+  (tests : Slice factored.joint.WorldTest) (worlds : Slice Std.Usize) :
+  Result Bool
+  := do
+  factored.joint.active_loop tests worlds 0#usize
+
+/-- [exact::factored::joint::term_value]:
+    Source: 'exact/src/factored/joint.rs', lines 78:0-83:1 -/
+def factored.joint.term_value
+  (a : factored.joint.JointAtom) (worlds : Slice Std.Usize) :
+  Result num.Q
+  := do
+  let s := alloc.vec.Vec.deref a.tests
+  let b ← factored.joint.active s worlds
+  if b
+  then num.Q.Insts.CoreCloneClone.clone a.coefficient
+  else num.Q.zero
+
+/-- [exact::factored::joint::activity]: loop body 0:
+    Source: 'exact/src/factored/joint.rs', lines 88:4-93:5 -/
+@[rust_loop_body]
+def factored.joint.activity_loop.body
+  (atoms : Slice factored.joint.JointAtom) (worlds : Slice Std.Usize)
+  (rows : alloc.vec.Vec num.Q) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
+    num.Q))
+  := do
+  let i1 := Slice.len atoms
+  if i < i1
+  then
+    let ja ← Slice.index_usize atoms i
+    let delta ← factored.joint.term_value ja worlds
+    let q ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) rows
+        ja.row
+    let q1 ← num.Q.add q delta
+    let (_, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice num.Q)
+        rows ja.row
+    let i2 ← i + 1#usize
+    let rows1 := index_mut_back q1
+    ok (cont (rows1, i2))
+  else ok (done rows)
+
+/-- [exact::factored::joint::activity]: loop 0:
+    Source: 'exact/src/factored/joint.rs', lines 88:4-93:5 -/
+@[rust_loop]
+def factored.joint.activity_loop
+  (atoms : Slice factored.joint.JointAtom) (worlds : Slice Std.Usize)
+  (rows : alloc.vec.Vec num.Q) (i : Std.Usize) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  loop
+    (fun (rows1, i1) => factored.joint.activity_loop.body atoms worlds rows1
+      i1)
+    (rows, i)
+
+/-- [exact::factored::joint::activity]:
+    Source: 'exact/src/factored/joint.rs', lines 85:0-95:1 -/
+@[reducible]
+def factored.joint.activity
+  (atoms : Slice factored.joint.JointAtom) (worlds : Slice Std.Usize)
+  (rows : alloc.vec.Vec num.Q) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  factored.joint.activity_loop atoms worlds rows 0#usize
+
+/-- [exact::factored::joint::root]: loop body 0:
+    Source: 'exact/src/factored/joint.rs', lines 101:4-106:5
+    Visibility: public -/
+@[rust_loop_body]
+def factored.joint.root_loop.body
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  («open» : alloc.vec.Vec (Std.Usize × Std.Usize)) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (Std.Usize × Std.Usize)) × Std.Usize)
+    (alloc.vec.Vec (Std.Usize × Std.Usize)))
+  := do
+  let i1 := Slice.len atoms
+  if i < i1
+  then
+    let ja ← Slice.index_usize atoms i
+    let q ← Slice.index_usize y ja.row
+    let b ← num.Q.is_zero q
+    let open1 ←
+      if b
+      then ok «open»
+      else alloc.vec.Vec.push «open» (i, 0#usize)
+    let i2 ← i + 1#usize
+    ok (cont (open1, i2))
+  else ok (done «open»)
+
+/-- [exact::factored::joint::root]: loop 0:
+    Source: 'exact/src/factored/joint.rs', lines 101:4-106:5
+    Visibility: public -/
+@[rust_loop]
+def factored.joint.root_loop
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  («open» : alloc.vec.Vec (Std.Usize × Std.Usize)) (i : Std.Usize) :
+  Result (alloc.vec.Vec (Std.Usize × Std.Usize))
+  := do
+  loop
+    (fun (open1, i1) => factored.joint.root_loop.body atoms y open1 i1)
+    («open», i)
+
+/-- [exact::factored::joint::root]:
+    Source: 'exact/src/factored/joint.rs', lines 98:0-108:1
+    Visibility: public -/
+@[reducible]
+def factored.joint.root
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q) :
+  Result (alloc.vec.Vec (Std.Usize × Std.Usize))
+  := do
+  factored.joint.root_loop atoms y (alloc.vec.Vec.new (Std.Usize × Std.Usize))
+    0#usize
+
+/-- [exact::factored::joint::advance]: loop body 0:
+    Source: 'exact/src/factored/joint.rs', lines 122:4-136:5
+    Visibility: public -/
+@[rust_loop_body]
+def factored.joint.advance_loop.body
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  («open» : Slice (Std.Usize × Std.Usize)) (scope : Std.Usize)
+  (world : Std.Usize) (next : alloc.vec.Vec (Std.Usize × Std.Usize))
+  (debit : num.Q) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (Std.Usize × Std.Usize)) × num.Q ×
+    Std.Usize) ((alloc.vec.Vec (Std.Usize × Std.Usize)) × num.Q))
+  := do
+  let i1 := Slice.len «open»
+  if i < i1
+  then
+    let p ← Slice.index_usize «open» i
+    let (a, _) := p
+    let (_, t) := p
+    let atom ← Slice.index_usize atoms a
+    let test ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.joint.WorldTest) atom.tests t
+    let (next1, debit1) ←
+      if test.scope != scope
+      then do
+           let next2 ← alloc.vec.Vec.push next (a, t)
+           ok (next2, debit)
+      else
+        do
+        let b ← factored.joint.matches test world
+        if b
+        then
+          let i2 ← t + 1#usize
+          let i3 := alloc.vec.Vec.len atom.tests
+          if i2 = i3
+          then
+            let q ← Slice.index_usize y atom.row
+            let q1 ← num.Q.mul q atom.coefficient
+            let debit2 ← num.Q.add debit q1
+            ok (next, debit2)
+          else let next2 ← alloc.vec.Vec.push next (a, i2)
+               ok (next2, debit)
+        else ok (next, debit)
+    let i2 ← i + 1#usize
+    ok (cont (next1, debit1, i2))
+  else ok (done (next, debit))
+
+/-- [exact::factored::joint::advance]: loop 0:
+    Source: 'exact/src/factored/joint.rs', lines 122:4-136:5
+    Visibility: public -/
+@[rust_loop]
+def factored.joint.advance_loop
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  («open» : Slice (Std.Usize × Std.Usize)) (scope : Std.Usize)
+  (world : Std.Usize) (next : alloc.vec.Vec (Std.Usize × Std.Usize))
+  (debit : num.Q) (i : Std.Usize) :
+  Result ((alloc.vec.Vec (Std.Usize × Std.Usize)) × num.Q)
+  := do
+  loop
+    (fun (next1, debit1, i1) => factored.joint.advance_loop.body atoms y
+      «open» scope world next1 debit1 i1)
+    (next, debit, i)
+
+/-- [exact::factored::joint::advance]:
+    Source: 'exact/src/factored/joint.rs', lines 112:0-138:1
+    Visibility: public -/
+def factored.joint.advance
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  («open» : Slice (Std.Usize × Std.Usize)) (scope : Std.Usize)
+  (world : Std.Usize) :
+  Result ((alloc.vec.Vec (Std.Usize × Std.Usize)) × num.Q)
+  := do
+  let debit ← num.Q.zero
+  factored.joint.advance_loop atoms y «open» scope world (alloc.vec.Vec.new
+    (Std.Usize × Std.Usize)) debit 0#usize
+
+/-- [exact::factored::joint::equal]: loop body 0:
+    Source: 'exact/src/factored/joint.rs', lines 150:4-157:1 -/
+@[rust_loop_body]
+def factored.joint.equal_loop.body
+  (a : Slice (Std.Usize × Std.Usize)) (b : Slice (Std.Usize × Std.Usize))
+  (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len a
+  if i < i1
+  then
+    let (i2, i3) ← Slice.index_usize a i
+    let (i4, i5) ← Slice.index_usize b i
+    if i2 != i4
+    then ok (done false)
+    else
+      if i3 != i5
+      then ok (done false)
+      else let i6 ← i + 1#usize
+           ok (cont i6)
+  else ok (done true)
+
+/-- [exact::factored::joint::equal]: loop 0:
+    Source: 'exact/src/factored/joint.rs', lines 150:4-157:1 -/
+@[rust_loop]
+def factored.joint.equal_loop
+  (a : Slice (Std.Usize × Std.Usize)) (b : Slice (Std.Usize × Std.Usize))
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => factored.joint.equal_loop.body a b i1)
+    i
+
+/-- [exact::factored::joint::equal]:
+    Source: 'exact/src/factored/joint.rs', lines 145:0-157:1 -/
+def factored.joint.equal
+  (a : Slice (Std.Usize × Std.Usize)) (b : Slice (Std.Usize × Std.Usize)) :
+  Result Bool
+  := do
+  let i := Slice.len a
+  let i1 := Slice.len b
+  if i != i1
+  then ok false
+  else factored.joint.equal_loop a b 0#usize
+
+/-- [exact::factored::joint::insert]: loop body 0:
+    Source: 'exact/src/factored/joint.rs', lines 162:4-164:5 -/
+@[rust_loop_body]
+def factored.joint.insert_loop.body
+  («open» : alloc.vec.Vec (Std.Usize × Std.Usize))
+  (states : alloc.vec.Vec factored.joint.State) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i1 := alloc.vec.Vec.len states
+  if i < i1
+  then
+    let s ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.joint.State) states i
+    let s1 := alloc.vec.Vec.deref s.open
+    let s2 := alloc.vec.Vec.deref «open»
+    let b ← factored.joint.equal s1 s2
+    if b
+    then ok (done i)
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done i)
+
+/-- [exact::factored::joint::insert]: loop 0:
+    Source: 'exact/src/factored/joint.rs', lines 162:4-164:5 -/
+@[rust_loop]
+def factored.joint.insert_loop
+  («open» : alloc.vec.Vec (Std.Usize × Std.Usize))
+  (states : alloc.vec.Vec factored.joint.State) (i : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun i1 => factored.joint.insert_loop.body «open» states i1)
+    i
+
+/-- [exact::factored::joint::insert]:
+    Source: 'exact/src/factored/joint.rs', lines 159:0-172:1 -/
+def factored.joint.insert
+  (states : alloc.vec.Vec factored.joint.State)
+  («open» : alloc.vec.Vec (Std.Usize × Std.Usize)) (cost : num.Q) :
+  Result (alloc.vec.Vec factored.joint.State)
+  := do
+  let i ← factored.joint.insert_loop «open» states 0#usize
+  let i1 := alloc.vec.Vec.len states
+  if i = i1
+  then alloc.vec.Vec.push states ({ «open», cost } : factored.joint.State)
+  else
+    let s ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.joint.State) states i
+    let least ← num.Q.min s.cost cost
+    let (s1, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        factored.joint.State) states i
+    ok (index_mut_back { s1 with cost := least })
+
+/-- [exact::factored::joint::extend]: loop body 0:
+    Source: 'exact/src/factored/joint.rs', lines 184:4-189:5 -/
+@[rust_loop_body]
+def factored.joint.extend_loop.body
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  (row : Slice num.Q) (scope : Std.Usize) (state : factored.joint.State)
+  (next : alloc.vec.Vec factored.joint.State) (w : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec factored.joint.State) × Std.Usize)
+    (alloc.vec.Vec factored.joint.State))
+  := do
+  let i := Slice.len row
+  if w < i
+  then
+    let s := alloc.vec.Vec.deref state.open
+    let («open», debit) ← factored.joint.advance atoms y s scope w
+    let q ← Slice.index_usize row w
+    let q1 ← num.Q.add state.cost q
+    let cost ← num.Q.sub q1 debit
+    let next1 ← factored.joint.insert next «open» cost
+    let w1 ← w + 1#usize
+    ok (cont (next1, w1))
+  else ok (done next)
+
+/-- [exact::factored::joint::extend]: loop 0:
+    Source: 'exact/src/factored/joint.rs', lines 184:4-189:5 -/
+@[rust_loop]
+def factored.joint.extend_loop
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  (row : Slice num.Q) (scope : Std.Usize) (state : factored.joint.State)
+  (next : alloc.vec.Vec factored.joint.State) (w : Std.Usize) :
+  Result (alloc.vec.Vec factored.joint.State)
+  := do
+  loop
+    (fun (next1, w1) => factored.joint.extend_loop.body atoms y row scope state
+      next1 w1)
+    (next, w)
+
+/-- [exact::factored::joint::extend]:
+    Source: 'exact/src/factored/joint.rs', lines 174:0-191:1 -/
+@[reducible]
+def factored.joint.extend
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  (row : Slice num.Q) (scope : Std.Usize) (state : factored.joint.State)
+  (next : alloc.vec.Vec factored.joint.State) :
+  Result (alloc.vec.Vec factored.joint.State)
+  := do
+  factored.joint.extend_loop atoms y row scope state next 0#usize
+
+/-- [exact::factored::joint::step]: loop body 0:
+    Source: 'exact/src/factored/joint.rs', lines 196:4-199:5 -/
+@[rust_loop_body]
+def factored.joint.step_loop.body
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  (row : Slice num.Q) (scope : Std.Usize)
+  (current : Slice factored.joint.State)
+  (next : alloc.vec.Vec factored.joint.State) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec factored.joint.State) × Std.Usize)
+    (alloc.vec.Vec factored.joint.State))
+  := do
+  let i1 := Slice.len current
+  if i < i1
+  then
+    let s ← Slice.index_usize current i
+    let next1 ← factored.joint.extend atoms y row scope s next
+    let i2 ← i + 1#usize
+    ok (cont (next1, i2))
+  else ok (done next)
+
+/-- [exact::factored::joint::step]: loop 0:
+    Source: 'exact/src/factored/joint.rs', lines 196:4-199:5 -/
+@[rust_loop]
+def factored.joint.step_loop
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  (row : Slice num.Q) (scope : Std.Usize)
+  (current : Slice factored.joint.State)
+  (next : alloc.vec.Vec factored.joint.State) (i : Std.Usize) :
+  Result (alloc.vec.Vec factored.joint.State)
+  := do
+  loop
+    (fun (next1, i1) => factored.joint.step_loop.body atoms y row scope current
+      next1 i1)
+    (next, i)
+
+/-- [exact::factored::joint::step]:
+    Source: 'exact/src/factored/joint.rs', lines 193:0-201:1 -/
+@[reducible]
+def factored.joint.step
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  (row : Slice num.Q) (scope : Std.Usize)
+  (current : Slice factored.joint.State) :
+  Result (alloc.vec.Vec factored.joint.State)
+  := do
+  factored.joint.step_loop atoms y row scope current (alloc.vec.Vec.new
+    factored.joint.State) 0#usize
+
+/-- [exact::factored::joint::minimum]: loop body 0:
+    Source: 'exact/src/factored/joint.rs', lines 206:4-209:5 -/
+@[rust_loop_body]
+def factored.joint.minimum_loop.body
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  (rows : Slice (alloc.vec.Vec num.Q))
+  (current : alloc.vec.Vec factored.joint.State) (s : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec factored.joint.State) × Std.Usize)
+    (alloc.vec.Vec factored.joint.State))
+  := do
+  let i := Slice.len rows
   if s < i
   then
-    let fs ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        factored.FactoredScope) domain.scopes s
-    let i1 := alloc.vec.Vec.len domain.bounds
-    let v ← factored.check_scope fs i1 domain.columns
-    match v with
-    | certificate.Verdict.Established _ => let s1 ← s + 1#usize
-                                           ok (cont s1)
-    | certificate.Verdict.Refuted _ _ _ => ok (done v)
-    | certificate.Verdict.Rejected _ => ok (done v)
-  else ok (done (certificate.Verdict.Established true))
+    let v ← Slice.index_usize rows s
+    let s1 := alloc.vec.Vec.deref v
+    let s2 := alloc.vec.Vec.deref current
+    let current1 ← factored.joint.step atoms y s1 s s2
+    let s3 ← s + 1#usize
+    ok (cont (current1, s3))
+  else ok (done current)
 
-/-- [exact::factored::check_scopes]: loop 0:
-    Source: 'exact/src/factored.rs', lines 226:4-245:1 -/
+/-- [exact::factored::joint::minimum]: loop 0:
+    Source: 'exact/src/factored/joint.rs', lines 206:4-209:5 -/
 @[rust_loop]
-def factored.check_scopes_loop
-  (domain : factored.FactoredDomain) (s : Std.Usize) :
-  Result (certificate.Verdict Bool)
+def factored.joint.minimum_loop
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  (rows : Slice (alloc.vec.Vec num.Q))
+  (current : alloc.vec.Vec factored.joint.State) (s : Std.Usize) :
+  Result (alloc.vec.Vec factored.joint.State)
   := do
   loop
-    (fun s1 => factored.check_scopes_loop.body domain s1)
-    s
+    (fun (current1, s1) => factored.joint.minimum_loop.body atoms y rows
+      current1 s1)
+    (current, s)
 
-/-- [exact::factored::check_scopes]:
-    Source: 'exact/src/factored.rs', lines 224:0-245:1 -/
-@[reducible]
-def factored.check_scopes
-  (domain : factored.FactoredDomain) : Result (certificate.Verdict Bool) := do
-  factored.check_scopes_loop domain 0#usize
-
-/-- [exact::factored::check_domain]:
-    Source: 'exact/src/factored.rs', lines 248:0-265:1
-    Visibility: public -/
-def factored.check_domain
-  (domain : factored.FactoredDomain) (candidate : Slice num.Q) :
-  Result (certificate.Verdict Bool)
+/-- [exact::factored::joint::minimum]:
+    Source: 'exact/src/factored/joint.rs', lines 203:0-213:1 -/
+def factored.joint.minimum
+  (atoms : Slice factored.joint.JointAtom) (y : Slice num.Q)
+  (rows : Slice (alloc.vec.Vec num.Q)) :
+  Result num.Q
   := do
-  let b ← alloc.vec.Vec.is_empty domain.scopes
+  let v ← factored.joint.root atoms y
+  let q ← num.Q.zero
+  let current ←
+    factored.joint.insert (alloc.vec.Vec.new factored.joint.State) v q
+  let current1 ← factored.joint.minimum_loop atoms y rows current 0#usize
+  let s ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+      factored.joint.State) current1 0#usize
+  num.Q.Insts.CoreCloneClone.clone s.cost
+
+/-- [exact::factored::relative::{impl core::clone::Clone for exact::factored::relative::HoldRegion}::clone]:
+    Source: 'exact/src/factored/relative.rs', lines 20:9-20:14
+    Visibility: public -/
+def factored.relative.HoldRegion.Insts.CoreCloneClone.clone
+  (self : factored.relative.HoldRegion) :
+  Result factored.relative.HoldRegion
+  := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.upper
+  let q1 ← num.Q.Insts.CoreCloneClone.clone self.tangent
+  let q2 ← num.Q.Insts.CoreCloneClone.clone self.multiplier
+  ok { upper := q, tangent := q1, multiplier := q2 }
+
+/-- Trait implementation: [exact::factored::relative::{impl core::clone::Clone for exact::factored::relative::HoldRegion}]
+    Source: 'exact/src/factored/relative.rs', lines 20:9-20:14 -/
+@[reducible]
+def factored.relative.HoldRegion.Insts.CoreCloneClone : core.clone.Clone
+  factored.relative.HoldRegion := {
+  clone := factored.relative.HoldRegion.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::factored::relative::{impl core::cmp::PartialEq<exact::factored::relative::HoldRegion> for exact::factored::relative::HoldRegion}::eq]:
+    Source: 'exact/src/factored/relative.rs', lines 20:16-20:25
+    Visibility: public -/
+def factored.relative.HoldRegion.Insts.CoreCmpPartialEqHoldRegion.eq
+  (self : factored.relative.HoldRegion) (other : factored.relative.HoldRegion)
+  :
+  Result Bool
+  := do
+  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.upper other.upper
   if b
-  then ok (certificate.Verdict.Rejected certificate.RejectReason.EmptyInput)
-  else
-    let i := Slice.len candidate
-    if i != domain.columns
-    then
-      ok (certificate.Verdict.Rejected
-        certificate.RejectReason.DimensionMismatch)
-    else
-      let b1 ← factored.nonnegative candidate
-      if b1
-      then factored.check_scopes domain
-      else
-        ok (certificate.Verdict.Rejected
-          certificate.RejectReason.NegativeQuantity)
+  then
+    let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.tangent other.tangent
+    if b1
+    then num.Q.Insts.CoreCmpPartialEqQ.eq self.multiplier other.multiplier
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::factored::relative::{impl core::cmp::PartialEq<exact::factored::relative::HoldRegion> for exact::factored::relative::HoldRegion}]
+    Source: 'exact/src/factored/relative.rs', lines 20:16-20:25 -/
+@[reducible]
+def factored.relative.HoldRegion.Insts.CoreCmpPartialEqHoldRegion :
+  core.cmp.PartialEq factored.relative.HoldRegion factored.relative.HoldRegion
+  := {
+  eq := factored.relative.HoldRegion.Insts.CoreCmpPartialEqHoldRegion.eq
+}
+
+/-- Trait implementation: [exact::factored::relative::{impl core::marker::StructuralPartialEq for exact::factored::relative::HoldRegion}]
+    Source: 'exact/src/factored/relative.rs', lines 20:16-20:25 -/
+@[reducible]
+def factored.relative.HoldRegion.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq factored.relative.HoldRegion := {
+}
+
+/-- [exact::factored::relative::{impl core::cmp::Eq for exact::factored::relative::HoldRegion}::assert_fields_are_eq]:
+    Source: 'exact/src/factored/relative.rs', lines 20:27-20:29
+    Visibility: public -/
+def factored.relative.HoldRegion.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : factored.relative.HoldRegion) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::factored::relative::{impl core::cmp::Eq for exact::factored::relative::HoldRegion}]
+    Source: 'exact/src/factored/relative.rs', lines 20:27-20:29 -/
+@[reducible]
+def factored.relative.HoldRegion.Insts.CoreCmpEq : core.cmp.Eq
+  factored.relative.HoldRegion := {
+  partialEqInst :=
+    factored.relative.HoldRegion.Insts.CoreCmpPartialEqHoldRegion
+  assert_fields_are_eq :=
+    factored.relative.HoldRegion.Insts.CoreCmpEq.assert_fields_are_eq
+}
 
 /-- [exact::factored::world_wealth_range]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 285:4-291:5 -/
+    Source: 'exact/src/factored.rs', lines 293:4-299:5 -/
 @[rust_loop_body]
 def factored.world_wealth_range_loop.body
   (v : alloc.vec.Vec factored.FactoredLeg) (candidate : Slice num.Q)
@@ -17677,7 +17637,7 @@ def factored.world_wealth_range_loop.body
   else ok (done (low, high))
 
 /-- [exact::factored::world_wealth_range]: loop 0:
-    Source: 'exact/src/factored.rs', lines 285:4-291:5 -/
+    Source: 'exact/src/factored.rs', lines 293:4-299:5 -/
 @[rust_loop]
 def factored.world_wealth_range_loop
   (v : alloc.vec.Vec factored.FactoredLeg) (candidate : Slice num.Q)
@@ -17690,7 +17650,7 @@ def factored.world_wealth_range_loop
     (low, high, l)
 
 /-- [exact::factored::world_wealth_range]:
-    Source: 'exact/src/factored.rs', lines 281:0-293:1 -/
+    Source: 'exact/src/factored.rs', lines 289:0-301:1 -/
 def factored.world_wealth_range
   (scope : factored.FactoredScope) (candidate : Slice num.Q) (w : Std.Usize) :
   Result (num.Q × num.Q)
@@ -17703,7 +17663,7 @@ def factored.world_wealth_range
   factored.world_wealth_range_loop scope.legs candidate w low high 0#usize
 
 /-- [exact::factored::scope_wealth_range]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 271:4-276:5 -/
+    Source: 'exact/src/factored.rs', lines 279:4-284:5 -/
 @[rust_loop_body]
 def factored.scope_wealth_range_loop.body
   (scope : factored.FactoredScope) (candidate : Slice num.Q) (least : num.Q)
@@ -17720,7 +17680,7 @@ def factored.scope_wealth_range_loop.body
   else ok (done (least, most))
 
 /-- [exact::factored::scope_wealth_range]: loop 0:
-    Source: 'exact/src/factored.rs', lines 271:4-276:5 -/
+    Source: 'exact/src/factored.rs', lines 279:4-284:5 -/
 @[rust_loop]
 def factored.scope_wealth_range_loop
   (scope : factored.FactoredScope) (candidate : Slice num.Q) (least : num.Q)
@@ -17733,7 +17693,7 @@ def factored.scope_wealth_range_loop
     (least, most, w)
 
 /-- [exact::factored::scope_wealth_range]:
-    Source: 'exact/src/factored.rs', lines 268:0-278:1 -/
+    Source: 'exact/src/factored.rs', lines 276:0-286:1 -/
 def factored.scope_wealth_range
   (scope : factored.FactoredScope) (candidate : Slice num.Q) :
   Result (num.Q × num.Q)
@@ -17742,7 +17702,7 @@ def factored.scope_wealth_range
   factored.scope_wealth_range_loop scope candidate least most 1#usize
 
 /-- [exact::factored::wealth_range]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 300:4-305:5
+    Source: 'exact/src/factored.rs', lines 308:4-313:5
     Visibility: public -/
 @[rust_loop_body]
 def factored.wealth_range_loop.body
@@ -17764,7 +17724,7 @@ def factored.wealth_range_loop.body
   else ok (done (least, most))
 
 /-- [exact::factored::wealth_range]: loop 0:
-    Source: 'exact/src/factored.rs', lines 300:4-305:5
+    Source: 'exact/src/factored.rs', lines 308:4-313:5
     Visibility: public -/
 @[rust_loop]
 def factored.wealth_range_loop
@@ -17778,7 +17738,7 @@ def factored.wealth_range_loop
     (least, most, s)
 
 /-- [exact::factored::wealth_range]:
-    Source: 'exact/src/factored.rs', lines 296:0-307:1
+    Source: 'exact/src/factored.rs', lines 304:0-315:1
     Visibility: public -/
 def factored.wealth_range
   (domain : factored.FactoredDomain) (candidate : Slice num.Q) :
@@ -17787,194 +17747,223 @@ def factored.wealth_range
   let least ← num.Q.Insts.CoreCloneClone.clone domain.free_wealth
   factored.wealth_range_loop domain.scopes candidate least least 0#usize
 
-/-- [exact::factored::relabel]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 313:4-317:5 -/
+/-- [exact::factored::nonnegative]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 222:4-229:1 -/
 @[rust_loop_body]
-def factored.relabel_loop.body
-  («from» : Std.Usize) («to» : Std.Usize)
-  (labels : alloc.vec.Vec Std.Usize) (l : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
-    Std.Usize))
-  := do
-  let i := alloc.vec.Vec.len labels
-  if l < i
-  then
-    let current ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
-        labels l
-    let to1 ← if current = «from»
-                then ok «to»
-                else ok current
-    let (_, index_mut_back) ←
-      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Std.Usize)
-        labels l
-    let l1 ← l + 1#usize
-    let labels1 := index_mut_back to1
-    ok (cont (labels1, l1))
-  else ok (done labels)
-
-/-- [exact::factored::relabel]: loop 0:
-    Source: 'exact/src/factored.rs', lines 313:4-317:5 -/
-@[rust_loop]
-def factored.relabel_loop
-  («from» : Std.Usize) («to» : Std.Usize)
-  (labels : alloc.vec.Vec Std.Usize) (l : Std.Usize) :
-  Result (alloc.vec.Vec Std.Usize)
-  := do
-  loop
-    (fun (labels1, l1) => factored.relabel_loop.body «from» «to» labels1
-      l1)
-    (labels, l)
-
-/-- [exact::factored::relabel]:
-    Source: 'exact/src/factored.rs', lines 310:0-319:1 -/
-@[reducible]
-def factored.relabel
-  (labels : alloc.vec.Vec Std.Usize) («from» : Std.Usize)
-  («to» : Std.Usize) :
-  Result (alloc.vec.Vec Std.Usize)
-  := do
-  factored.relabel_loop «from» «to» labels 0#usize
-
-/-- [exact::factored::next_assignment]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 327:4-335:5 -/
-@[rust_loop_body]
-def factored.next_assignment_loop.body
-  (bits : alloc.vec.Vec Bool) (carry : Bool) (k : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Bool) × Bool × Std.Usize)
-    ((alloc.vec.Vec Bool) × Bool))
-  := do
-  if carry
-  then
-    let i := alloc.vec.Vec.len bits
-    if k < i
-    then
-      let b ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Bool) bits k
-      if b
-      then
-        let (_, index_mut_back) ←
-          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Bool)
-            bits k
-        let k1 ← k + 1#usize
-        let bits1 := index_mut_back false
-        ok (cont (bits1, carry, k1))
-      else
-        let (_, index_mut_back) ←
-          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Bool)
-            bits k
-        let bits1 := index_mut_back true
-        ok (cont (bits1, false, k))
-    else ok (done (bits, carry))
-  else ok (done (bits, carry))
-
-/-- [exact::factored::next_assignment]: loop 0:
-    Source: 'exact/src/factored.rs', lines 327:4-335:5 -/
-@[rust_loop]
-def factored.next_assignment_loop
-  (bits : alloc.vec.Vec Bool) (carry : Bool) (k : Std.Usize) :
-  Result ((alloc.vec.Vec Bool) × Bool)
-  := do
-  loop
-    (fun (bits1, carry1, k1) => factored.next_assignment_loop.body bits1 carry1
-      k1)
-    (bits, carry, k)
-
-/-- [exact::factored::next_assignment]:
-    Source: 'exact/src/factored.rs', lines 323:0-337:1 -/
-def factored.next_assignment
-  (bits : alloc.vec.Vec Bool) : Result (Bool × (alloc.vec.Vec Bool)) := do
-  let (bits1, carry) ← factored.next_assignment_loop bits true 0#usize
-  ok (¬ carry, bits1)
-
-/-- [exact::factored::all_set]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 342:4-349:1 -/
-@[rust_loop_body]
-def factored.all_set_loop.body
-  (fills : Slice Bool) (legs : Slice Std.Usize) (k : Std.Usize) :
+def factored.nonnegative_loop.body
+  (candidate : Slice num.Q) (j : Std.Usize) :
   Result (ControlFlow Std.Usize Bool)
+  := do
+  let i := Slice.len candidate
+  if j < i
+  then
+    let q ← Slice.index_usize candidate j
+    let b ← num.Q.is_negative q
+    if b
+    then ok (done false)
+    else let j1 ← j + 1#usize
+         ok (cont j1)
+  else ok (done true)
+
+/-- [exact::factored::nonnegative]: loop 0:
+    Source: 'exact/src/factored.rs', lines 222:4-229:1 -/
+@[rust_loop]
+def factored.nonnegative_loop
+  (candidate : Slice num.Q) (j : Std.Usize) : Result Bool := do
+  loop
+    (fun j1 => factored.nonnegative_loop.body candidate j1)
+    j
+
+/-- [exact::factored::nonnegative]:
+    Source: 'exact/src/factored.rs', lines 220:0-229:1 -/
+@[reducible]
+def factored.nonnegative (candidate : Slice num.Q) : Result Bool := do
+  factored.nonnegative_loop candidate 0#usize
+
+/-- [exact::factored::relative::hold_range]:
+    Source: 'exact/src/factored/relative.rs', lines 27:0-49:1 -/
+def factored.relative.hold_range
+  (domain : factored.FactoredDomain) (hold : Slice num.Q) :
+  Result (certificate.Verdict (num.Q × num.Q))
+  := do
+  let i := Slice.len hold
+  if i != domain.columns
+  then
+    ok (certificate.Verdict.Rejected
+      certificate.RejectReason.DimensionMismatch)
+  else
+    let b ← factored.nonnegative hold
+    if b
+    then
+      let (low, high) ← factored.wealth_range domain hold
+      let b1 ← num.Q.is_positive low
+      if b1
+      then ok (certificate.Verdict.Established (low, high))
+      else
+        let q ← num.Q.neg low
+        ok (certificate.Verdict.Refuted
+          certificate.WitnessKind.NonPositiveWealth
+          (certificate.WitnessLoc.Index 1#usize) q)
+    else
+      ok (certificate.Verdict.Rejected
+        certificate.RejectReason.NegativeQuantity)
+
+/-- [exact::factored::relative::debit]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 57:4-63:5 -/
+@[rust_loop_body]
+def factored.relative.debit_loop.body
+  (legs : Slice Std.Usize) (residual : num.Q) (linear : alloc.vec.Vec num.Q)
+  (i : Std.Usize) :
+  Result (ControlFlow (num.Q × (alloc.vec.Vec num.Q) × Std.Usize) (num.Q ×
+    (alloc.vec.Vec num.Q)))
+  := do
+  let i1 := Slice.len legs
+  if i < i1
+  then
+    let b ← num.Q.is_positive residual
+    if b
+    then
+      let l ← Slice.index_usize legs i
+      let q ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+          linear l
+      let q1 ← num.Q.zero
+      let q2 ← num.Q.max q q1
+      let used ← num.Q.min residual q2
+      let q3 ← num.Q.sub q used
+      let (_, index_mut_back) ←
+        alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice num.Q)
+          linear l
+      let residual1 ← num.Q.sub residual used
+      let i2 ← i + 1#usize
+      let linear1 := index_mut_back q3
+      ok (cont (residual1, linear1, i2))
+    else ok (done (residual, linear))
+  else ok (done (residual, linear))
+
+/-- [exact::factored::relative::debit]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 57:4-63:5 -/
+@[rust_loop]
+def factored.relative.debit_loop
+  (legs : Slice Std.Usize) (residual : num.Q) (linear : alloc.vec.Vec num.Q)
+  (i : Std.Usize) :
+  Result (num.Q × (alloc.vec.Vec num.Q))
+  := do
+  loop
+    (fun (residual1, linear1, i1) => factored.relative.debit_loop.body legs
+      residual1 linear1 i1)
+    (residual, linear, i)
+
+/-- [exact::factored::relative::debit]:
+    Source: 'exact/src/factored/relative.rs', lines 53:0-65:1 -/
+def factored.relative.debit
+  (legs : Slice Std.Usize) (cost : num.Q) (linear : alloc.vec.Vec num.Q) :
+  Result (num.Q × (alloc.vec.Vec num.Q))
+  := do
+  let (residual, linear1) ←
+    factored.relative.debit_loop legs cost linear 0#usize
+  let q ← num.Q.neg residual
+  ok (q, linear1)
+
+/-- [exact::factored::relative::credit]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 72:4-75:5 -/
+@[rust_loop_body]
+def factored.relative.credit_loop0.body
+  (legs : Slice Std.Usize) (linear : alloc.vec.Vec num.Q) (weight : num.Q)
+  (i : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) num.Q)
+  := do
+  let i1 := Slice.len legs
+  if i < i1
+  then
+    let i2 ← Slice.index_usize legs i
+    let q ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) linear
+        i2
+    let q1 ← num.Q.neg q
+    let q2 ← num.Q.zero
+    let q3 ← num.Q.max q1 q2
+    let weight1 ← num.Q.min weight q3
+    let i3 ← i + 1#usize
+    ok (cont (weight1, i3))
+  else ok (done weight)
+
+/-- [exact::factored::relative::credit]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 72:4-75:5 -/
+@[rust_loop]
+def factored.relative.credit_loop0
+  (legs : Slice Std.Usize) (linear : alloc.vec.Vec num.Q) (weight : num.Q)
+  (i : Std.Usize) :
+  Result num.Q
+  := do
+  loop
+    (fun (weight1, i1) => factored.relative.credit_loop0.body legs linear
+      weight1 i1)
+    (weight, i)
+
+/-- [exact::factored::relative::credit]: loop body 1:
+    Source: 'exact/src/factored/relative.rs', lines 79:4-84:5 -/
+@[rust_loop_body]
+def factored.relative.credit_loop1.body
+  (legs : Slice Std.Usize) (weight : num.Q) (constant : num.Q)
+  (linear : alloc.vec.Vec num.Q) (k : Std.Usize) :
+  Result (ControlFlow (num.Q × (alloc.vec.Vec num.Q) × Std.Usize) (num.Q ×
+    (alloc.vec.Vec num.Q)))
   := do
   let i := Slice.len legs
   if k < i
   then
-    let i1 ← Slice.index_usize legs k
-    let b ← Slice.index_usize fills i1
-    if b
-    then let k1 ← k + 1#usize
-         ok (cont k1)
-    else ok (done false)
-  else ok (done true)
+    let l ← Slice.index_usize legs k
+    let q ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) linear
+        l
+    let q1 ← num.Q.add q weight
+    let (_, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice num.Q)
+        linear l
+    let constant1 ← num.Q.sub constant weight
+    let k1 ← k + 1#usize
+    let linear1 := index_mut_back q1
+    ok (cont (constant1, linear1, k1))
+  else ok (done (constant, linear))
 
-/-- [exact::factored::all_set]: loop 0:
-    Source: 'exact/src/factored.rs', lines 342:4-349:1 -/
+/-- [exact::factored::relative::credit]: loop 1:
+    Source: 'exact/src/factored/relative.rs', lines 79:4-84:5 -/
 @[rust_loop]
-def factored.all_set_loop
-  (fills : Slice Bool) (legs : Slice Std.Usize) (k : Std.Usize) :
-  Result Bool
+def factored.relative.credit_loop1
+  (legs : Slice Std.Usize) (weight : num.Q) (constant : num.Q)
+  (linear : alloc.vec.Vec num.Q) (k : Std.Usize) :
+  Result (num.Q × (alloc.vec.Vec num.Q))
   := do
   loop
-    (fun k1 => factored.all_set_loop.body fills legs k1)
-    k
+    (fun (constant1, linear1, k1) => factored.relative.credit_loop1.body legs
+      weight constant1 linear1 k1)
+    (constant, linear, k)
 
-/-- [exact::factored::all_set]:
-    Source: 'exact/src/factored.rs', lines 340:0-349:1 -/
-@[reducible]
-def factored.all_set
-  (fills : Slice Bool) (legs : Slice Std.Usize) : Result Bool := do
-  factored.all_set_loop fills legs 0#usize
-
-/-- [exact::factored::leg_linear]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 355:4-362:5 -/
-@[rust_loop_body]
-def factored.leg_linear_loop.body
-  (scope : factored.FactoredScope) (world : Std.Usize) (slope : num.Q)
-  (candidate : Slice num.Q) (linear : alloc.vec.Vec num.Q) (l : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
-    num.Q))
+/-- [exact::factored::relative::credit]:
+    Source: 'exact/src/factored/relative.rs', lines 69:0-86:1 -/
+def factored.relative.credit
+  (legs : Slice Std.Usize) (amount : num.Q) (linear : alloc.vec.Vec num.Q) :
+  Result (num.Q × (alloc.vec.Vec num.Q))
   := do
-  let i := alloc.vec.Vec.len scope.legs
-  if l < i
-  then
-    let fl ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        factored.FactoredLeg) scope.legs l
-    let q ← Slice.index_usize candidate fl.column
-    let q1 ← num.Q.mul slope q
-    let q2 ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) 
-        fl.cash world
-    let q3 ← num.Q.mul q1 q2
-    let linear1 ← alloc.vec.Vec.push linear q3
-    let l1 ← l + 1#usize
-    ok (cont (linear1, l1))
-  else ok (done linear)
+  let weight ← factored.relative.credit_loop0 legs linear amount 0#usize
+  let constant ← num.Q.Insts.CoreCloneClone.clone weight
+  factored.relative.credit_loop1 legs weight constant linear 0#usize
 
-/-- [exact::factored::leg_linear]: loop 0:
-    Source: 'exact/src/factored.rs', lines 355:4-362:5 -/
-@[rust_loop]
-def factored.leg_linear_loop
-  (scope : factored.FactoredScope) (world : Std.Usize) (slope : num.Q)
-  (candidate : Slice num.Q) (linear : alloc.vec.Vec num.Q) (l : Std.Usize) :
-  Result (alloc.vec.Vec num.Q)
+/-- [exact::factored::relative::product_floor]:
+    Source: 'exact/src/factored/relative.rs', lines 88:0-94:1 -/
+def factored.relative.product_floor
+  (legs : Slice Std.Usize) (cost : num.Q) (linear : alloc.vec.Vec num.Q) :
+  Result (num.Q × (alloc.vec.Vec num.Q))
   := do
-  loop
-    (fun (linear1, l1) => factored.leg_linear_loop.body scope world slope
-      candidate linear1 l1)
-    (linear, l)
-
-/-- [exact::factored::leg_linear]:
-    Source: 'exact/src/factored.rs', lines 352:0-364:1 -/
-@[reducible]
-def factored.leg_linear
-  (scope : factored.FactoredScope) (world : Std.Usize) (slope : num.Q)
-  (candidate : Slice num.Q) :
-  Result (alloc.vec.Vec num.Q)
-  := do
-  factored.leg_linear_loop scope world slope candidate (alloc.vec.Vec.new
-    num.Q) 0#usize
+  let b ← num.Q.is_negative cost
+  if b
+  then let q ← num.Q.neg cost
+       factored.relative.credit legs q linear
+  else factored.relative.debit legs cost linear
 
 /-- [exact::factored::fold_unary_terms]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 379:4-390:5 -/
+    Source: 'exact/src/factored.rs', lines 387:4-398:5 -/
 @[rust_loop_body]
 def factored.fold_unary_terms_loop.body
   (scope : factored.FactoredScope) (last : Std.Usize) (duals : Slice num.Q)
@@ -18016,7 +18005,7 @@ def factored.fold_unary_terms_loop.body
   else ok (done (constant, linear))
 
 /-- [exact::factored::fold_unary_terms]: loop 0:
-    Source: 'exact/src/factored.rs', lines 379:4-390:5 -/
+    Source: 'exact/src/factored.rs', lines 387:4-398:5 -/
 @[rust_loop]
 def factored.fold_unary_terms_loop
   (scope : factored.FactoredScope) (last : Std.Usize) (duals : Slice num.Q)
@@ -18029,7 +18018,7 @@ def factored.fold_unary_terms_loop
     (linear, constant, t)
 
 /-- [exact::factored::fold_unary_terms]:
-    Source: 'exact/src/factored.rs', lines 368:0-392:1 -/
+    Source: 'exact/src/factored.rs', lines 376:0-400:1 -/
 @[reducible]
 def factored.fold_unary_terms
   (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
@@ -18038,359 +18027,14 @@ def factored.fold_unary_terms
   := do
   factored.fold_unary_terms_loop scope last duals linear constant first
 
-/-- [exact::factored::join_term]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 415:4-419:5 -/
+/-- [exact::factored::relative::affine_floor]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 106:4-114:5 -/
 @[rust_loop_body]
-def factored.join_term_loop.body
-  (legs : Slice Std.Usize) («to» : Std.Usize)
-  (labels : alloc.vec.Vec Std.Usize) (k : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
-    Std.Usize))
-  := do
-  let i := Slice.len legs
-  if k < i
-  then
-    let i1 ← Slice.index_usize legs k
-    let «from» ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
-        labels i1
-    let labels1 ← factored.relabel labels «from» «to»
-    let k1 ← k + 1#usize
-    ok (cont (labels1, k1))
-  else ok (done labels)
-
-/-- [exact::factored::join_term]: loop 0:
-    Source: 'exact/src/factored.rs', lines 415:4-419:5 -/
-@[rust_loop]
-def factored.join_term_loop
-  (legs : Slice Std.Usize) (labels : alloc.vec.Vec Std.Usize)
-  («to» : Std.Usize) (k : Std.Usize) :
-  Result (alloc.vec.Vec Std.Usize)
-  := do
-  loop
-    (fun (labels1, k1) => factored.join_term_loop.body legs «to» labels1 k1)
-    (labels, k)
-
-/-- [exact::factored::join_term]:
-    Source: 'exact/src/factored.rs', lines 411:0-421:1 -/
-def factored.join_term
-  (legs : Slice Std.Usize) (labels : alloc.vec.Vec Std.Usize) :
-  Result (alloc.vec.Vec Std.Usize)
-  := do
-  let i ← Slice.index_usize legs 0#usize
-  let «to» ←
-    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
-      labels i
-  factored.join_term_loop legs labels «to» 1#usize
-
-/-- [exact::factored::couple_legs]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 400:4-406:5 -/
-@[rust_loop_body]
-def factored.couple_legs_loop.body
-  (scope : factored.FactoredScope) (last : Std.Usize)
-  (labels : alloc.vec.Vec Std.Usize) (coupled : Bool) (t : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Bool × Std.Usize) (Bool ×
-    (alloc.vec.Vec Std.Usize)))
-  := do
-  if t < last
-  then
-    let ft ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        factored.FactoredTerm) scope.terms t
-    let i := alloc.vec.Vec.len ft.legs
-    let (labels1, coupled1) ←
-      if i > 1#usize
-      then
-        do
-        let s := alloc.vec.Vec.deref ft.legs
-        let labels2 ← factored.join_term s labels
-        ok (labels2, true)
-      else ok (labels, coupled)
-    let t1 ← t + 1#usize
-    ok (cont (labels1, coupled1, t1))
-  else ok (done (coupled, labels))
-
-/-- [exact::factored::couple_legs]: loop 0:
-    Source: 'exact/src/factored.rs', lines 400:4-406:5 -/
-@[rust_loop]
-def factored.couple_legs_loop
-  (scope : factored.FactoredScope) (last : Std.Usize)
-  (labels : alloc.vec.Vec Std.Usize) (coupled : Bool) (t : Std.Usize) :
-  Result (Bool × (alloc.vec.Vec Std.Usize))
-  := do
-  loop
-    (fun (labels1, coupled1, t1) => factored.couple_legs_loop.body scope last
-      labels1 coupled1 t1)
-    (labels, coupled, t)
-
-/-- [exact::factored::couple_legs]:
-    Source: 'exact/src/factored.rs', lines 396:0-408:1 -/
-@[reducible]
-def factored.couple_legs
-  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
-  (labels : alloc.vec.Vec Std.Usize) :
-  Result (Bool × (alloc.vec.Vec Std.Usize))
-  := do
-  factored.couple_legs_loop scope last labels false first
-
-/-- [exact::factored::label_count]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 427:4-430:5 -/
-@[rust_loop_body]
-def factored.label_count_loop.body
-  (labels : Slice Std.Usize) (label : Std.Usize) (count : Std.Usize)
-  (l : Std.Usize) :
-  Result (ControlFlow (Std.Usize × Std.Usize) Std.Usize)
-  := do
-  let i := Slice.len labels
-  if l < i
-  then
-    let i1 ← Slice.index_usize labels l
-    let count1 ← if i1 = label
-                   then count + 1#usize
-                   else ok count
-    let l1 ← l + 1#usize
-    ok (cont (count1, l1))
-  else ok (done count)
-
-/-- [exact::factored::label_count]: loop 0:
-    Source: 'exact/src/factored.rs', lines 427:4-430:5 -/
-@[rust_loop]
-def factored.label_count_loop
-  (labels : Slice Std.Usize) (label : Std.Usize) (count : Std.Usize)
-  (l : Std.Usize) :
-  Result Std.Usize
-  := do
-  loop
-    (fun (count1, l1) => factored.label_count_loop.body labels label count1 l1)
-    (count, l)
-
-/-- [exact::factored::label_count]:
-    Source: 'exact/src/factored.rs', lines 424:0-432:1 -/
-@[reducible]
-def factored.label_count
-  (labels : Slice Std.Usize) (label : Std.Usize) : Result Std.Usize := do
-  factored.label_count_loop labels label 0#usize 0#usize
-
-/-- [exact::factored::alone_minimum]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 440:4-445:5 -/
-@[rust_loop_body]
-def factored.alone_minimum_loop.body
-  (linear : Slice num.Q) (labels : Slice Std.Usize) (value : num.Q)
-  (fills : alloc.vec.Vec Bool) (l : Std.Usize) :
-  Result (ControlFlow (num.Q × (alloc.vec.Vec Bool) × Std.Usize) (num.Q ×
-    (alloc.vec.Vec Bool)))
-  := do
-  let i := Slice.len linear
-  if l < i
-  then
-    let i1 ← Slice.index_usize labels l
-    let i2 ← factored.label_count labels i1
-    let take ←
-      if i2 = 1#usize
-      then do
-           let q ← Slice.index_usize linear l
-           num.Q.is_negative q
-      else ok false
-    let value1 ←
-      if take
-      then do
-           let q ← Slice.index_usize linear l
-           num.Q.add value q
-      else ok value
-    let fills1 ← alloc.vec.Vec.push fills take
-    let l1 ← l + 1#usize
-    ok (cont (value1, fills1, l1))
-  else ok (done (value, fills))
-
-/-- [exact::factored::alone_minimum]: loop 0:
-    Source: 'exact/src/factored.rs', lines 440:4-445:5 -/
-@[rust_loop]
-def factored.alone_minimum_loop
-  (linear : Slice num.Q) (labels : Slice Std.Usize) (value : num.Q)
-  (fills : alloc.vec.Vec Bool) (l : Std.Usize) :
-  Result (num.Q × (alloc.vec.Vec Bool))
-  := do
-  loop
-    (fun (value1, fills1, l1) => factored.alone_minimum_loop.body linear labels
-      value1 fills1 l1)
-    (value, fills, l)
-
-/-- [exact::factored::alone_minimum]:
-    Source: 'exact/src/factored.rs', lines 436:0-447:1 -/
-@[reducible]
-def factored.alone_minimum
-  (linear : Slice num.Q) (labels : Slice Std.Usize) (constant : num.Q) :
-  Result (num.Q × (alloc.vec.Vec Bool))
-  := do
-  factored.alone_minimum_loop linear labels constant (alloc.vec.Vec.new Bool)
-    0#usize
-
-/-- [exact::factored::members_of]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 453:4-458:5 -/
-@[rust_loop_body]
-def factored.members_of_loop.body
-  (labels : Slice Std.Usize) (label : Std.Usize)
-  (members : alloc.vec.Vec Std.Usize) (l : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
-    Std.Usize))
-  := do
-  let i := Slice.len labels
-  if l < i
-  then
-    let i1 ← Slice.index_usize labels l
-    let members1 ←
-      if i1 = label
-      then alloc.vec.Vec.push members l
-      else ok members
-    let l1 ← l + 1#usize
-    ok (cont (members1, l1))
-  else ok (done members)
-
-/-- [exact::factored::members_of]: loop 0:
-    Source: 'exact/src/factored.rs', lines 453:4-458:5 -/
-@[rust_loop]
-def factored.members_of_loop
-  (labels : Slice Std.Usize) (label : Std.Usize)
-  (members : alloc.vec.Vec Std.Usize) (l : Std.Usize) :
-  Result (alloc.vec.Vec Std.Usize)
-  := do
-  loop
-    (fun (members1, l1) => factored.members_of_loop.body labels label members1
-      l1)
-    (members, l)
-
-/-- [exact::factored::members_of]:
-    Source: 'exact/src/factored.rs', lines 450:0-460:1 -/
-@[reducible]
-def factored.members_of
-  (labels : Slice Std.Usize) (label : Std.Usize) :
-  Result (alloc.vec.Vec Std.Usize)
-  := do
-  factored.members_of_loop labels label (alloc.vec.Vec.new Std.Usize) 0#usize
-
-/-- [exact::factored::with_bits]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 466:4-469:5 -/
-@[rust_loop_body]
-def factored.with_bits_loop0.body
-  (fills : Slice Bool) (trial : alloc.vec.Vec Bool) (l : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) (alloc.vec.Vec Bool))
-  := do
-  let i := Slice.len fills
-  if l < i
-  then
-    let b ← Slice.index_usize fills l
-    let trial1 ← alloc.vec.Vec.push trial b
-    let l1 ← l + 1#usize
-    ok (cont (trial1, l1))
-  else ok (done trial)
-
-/-- [exact::factored::with_bits]: loop 0:
-    Source: 'exact/src/factored.rs', lines 466:4-469:5 -/
-@[rust_loop]
-def factored.with_bits_loop0
-  (fills : Slice Bool) (trial : alloc.vec.Vec Bool) (l : Std.Usize) :
-  Result (alloc.vec.Vec Bool)
-  := do
-  loop
-    (fun (trial1, l1) => factored.with_bits_loop0.body fills trial1 l1)
-    (trial, l)
-
-/-- [exact::factored::with_bits]: loop body 1:
-    Source: 'exact/src/factored.rs', lines 471:4-474:5 -/
-@[rust_loop_body]
-def factored.with_bits_loop1.body
-  (members : Slice Std.Usize) (bits : Slice Bool) (trial : alloc.vec.Vec Bool)
-  (k : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) (alloc.vec.Vec Bool))
-  := do
-  let i := Slice.len members
-  if k < i
-  then
-    let b ← Slice.index_usize bits k
-    let i1 ← Slice.index_usize members k
-    let (_, index_mut_back) ←
-      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Bool)
-        trial i1
-    let k1 ← k + 1#usize
-    let trial1 := index_mut_back b
-    ok (cont (trial1, k1))
-  else ok (done trial)
-
-/-- [exact::factored::with_bits]: loop 1:
-    Source: 'exact/src/factored.rs', lines 471:4-474:5 -/
-@[rust_loop]
-def factored.with_bits_loop1
-  (members : Slice Std.Usize) (bits : Slice Bool) (trial : alloc.vec.Vec Bool)
-  (k : Std.Usize) :
-  Result (alloc.vec.Vec Bool)
-  := do
-  loop
-    (fun (trial1, k1) => factored.with_bits_loop1.body members bits trial1 k1)
-    (trial, k)
-
-/-- [exact::factored::with_bits]:
-    Source: 'exact/src/factored.rs', lines 463:0-476:1 -/
-def factored.with_bits
-  (fills : Slice Bool) (members : Slice Std.Usize) (bits : Slice Bool) :
-  Result (alloc.vec.Vec Bool)
-  := do
-  let trial ← factored.with_bits_loop0 fills (alloc.vec.Vec.new Bool) 0#usize
-  factored.with_bits_loop1 members bits trial 0#usize
-
-/-- [exact::factored::bits_linear]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 482:4-485:5 -/
-@[rust_loop_body]
-def factored.bits_linear_loop.body
-  (linear : Slice num.Q) (members : Slice Std.Usize) (bits : Slice Bool)
-  (part : num.Q) (k : Std.Usize) :
-  Result (ControlFlow (num.Q × Std.Usize) num.Q)
-  := do
-  let i := Slice.len members
-  if k < i
-  then
-    let b ← Slice.index_usize bits k
-    let part1 ←
-      if b
-      then
-        do
-        let i1 ← Slice.index_usize members k
-        let q ← Slice.index_usize linear i1
-        num.Q.add part q
-      else ok part
-    let k1 ← k + 1#usize
-    ok (cont (part1, k1))
-  else ok (done part)
-
-/-- [exact::factored::bits_linear]: loop 0:
-    Source: 'exact/src/factored.rs', lines 482:4-485:5 -/
-@[rust_loop]
-def factored.bits_linear_loop
-  (linear : Slice num.Q) (members : Slice Std.Usize) (bits : Slice Bool)
-  (part : num.Q) (k : Std.Usize) :
-  Result num.Q
-  := do
-  loop
-    (fun (part1, k1) => factored.bits_linear_loop.body linear members bits
-      part1 k1)
-    (part, k)
-
-/-- [exact::factored::bits_linear]:
-    Source: 'exact/src/factored.rs', lines 479:0-487:1 -/
-def factored.bits_linear
-  (linear : Slice num.Q) (members : Slice Std.Usize) (bits : Slice Bool) :
-  Result num.Q
-  := do
-  let part ← num.Q.zero
-  factored.bits_linear_loop linear members bits part 0#usize
-
-/-- [exact::factored::coupling_part]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 503:4-513:5 -/
-@[rust_loop_body]
-def factored.coupling_part_loop.body
+def factored.relative.affine_floor_loop0.body
   (scope : factored.FactoredScope) (last : Std.Usize) (duals : Slice num.Q)
-  (labels : Slice Std.Usize) (root : Std.Usize) (trial : Slice Bool)
-  (part : num.Q) (t : Std.Usize) :
-  Result (ControlFlow (num.Q × Std.Usize) num.Q)
+  (constant : num.Q) (linear : alloc.vec.Vec num.Q) (t : Std.Usize) :
+  Result (ControlFlow (num.Q × (alloc.vec.Vec num.Q) × Std.Usize) (num.Q ×
+    (alloc.vec.Vec num.Q)))
   := do
   if t < last
   then
@@ -18398,431 +18042,253 @@ def factored.coupling_part_loop.body
       alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
         factored.FactoredTerm) scope.terms t
     let i := alloc.vec.Vec.len ft.legs
-    let counted ←
+    let (constant1, linear1) ←
       if i > 1#usize
-      then
-        do
-        let i1 ←
-          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
-            ft.legs 0#usize
-        let i2 ← Slice.index_usize labels i1
-        if i2 = root
-        then let s := alloc.vec.Vec.deref ft.legs
-             factored.all_set trial s
-        else ok false
-      else ok false
-    let part1 ←
-      if counted
       then
         do
         let q ← Slice.index_usize duals ft.row
-        let q1 ← num.Q.mul q ft.coefficient
-        num.Q.sub part q1
-      else ok part
+        let cost ← num.Q.mul q ft.coefficient
+        let s := alloc.vec.Vec.deref ft.legs
+        let (offset, next) ← factored.relative.product_floor s cost linear
+        let constant2 ← num.Q.add constant offset
+        ok (constant2, next)
+      else ok (constant, linear)
     let t1 ← t + 1#usize
-    ok (cont (part1, t1))
-  else ok (done part)
+    ok (cont (constant1, linear1, t1))
+  else ok (done (constant, linear))
 
-/-- [exact::factored::coupling_part]: loop 0:
-    Source: 'exact/src/factored.rs', lines 503:4-513:5 -/
+/-- [exact::factored::relative::affine_floor]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 106:4-114:5 -/
 @[rust_loop]
-def factored.coupling_part_loop
+def factored.relative.affine_floor_loop0
   (scope : factored.FactoredScope) (last : Std.Usize) (duals : Slice num.Q)
-  (labels : Slice Std.Usize) (root : Std.Usize) (trial : Slice Bool)
-  (part : num.Q) (t : Std.Usize) :
+  (constant : num.Q) (linear : alloc.vec.Vec num.Q) (t : Std.Usize) :
+  Result (num.Q × (alloc.vec.Vec num.Q))
+  := do
+  loop
+    (fun (constant1, linear1, t1) => factored.relative.affine_floor_loop0.body
+      scope last duals constant1 linear1 t1)
+    (constant, linear, t)
+
+/-- [exact::factored::relative::affine_floor]: loop body 1:
+    Source: 'exact/src/factored/relative.rs', lines 116:4-119:5 -/
+@[rust_loop_body]
+def factored.relative.affine_floor_loop1.body
+  (linear : alloc.vec.Vec num.Q) (constant : num.Q) (l : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) num.Q)
+  := do
+  let i := alloc.vec.Vec.len linear
+  if l < i
+  then
+    let q ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) linear
+        l
+    let q1 ← num.Q.zero
+    let q2 ← num.Q.min q q1
+    let constant1 ← num.Q.add constant q2
+    let l1 ← l + 1#usize
+    ok (cont (constant1, l1))
+  else ok (done constant)
+
+/-- [exact::factored::relative::affine_floor]: loop 1:
+    Source: 'exact/src/factored/relative.rs', lines 116:4-119:5 -/
+@[rust_loop]
+def factored.relative.affine_floor_loop1
+  (constant : num.Q) (linear : alloc.vec.Vec num.Q) (l : Std.Usize) :
   Result num.Q
   := do
   loop
-    (fun (part1, t1) => factored.coupling_part_loop.body scope last duals
-      labels root trial part1 t1)
-    (part, t)
+    (fun (constant1, l1) => factored.relative.affine_floor_loop1.body linear
+      constant1 l1)
+    (constant, l)
 
-/-- [exact::factored::coupling_part]:
-    Source: 'exact/src/factored.rs', lines 492:0-515:1 -/
-def factored.coupling_part
+/-- [exact::factored::relative::affine_floor]:
+    Source: 'exact/src/factored/relative.rs', lines 96:0-121:1 -/
+def factored.relative.affine_floor
   (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
-  (duals : Slice num.Q) (labels : Slice Std.Usize) (root : Std.Usize)
-  (trial : Slice Bool) :
+  (duals : Slice num.Q) (base : num.Q) (costs : alloc.vec.Vec num.Q) :
   Result num.Q
   := do
-  let part ← num.Q.zero
-  factored.coupling_part_loop scope last duals labels root trial part first
+  let (constant, linear) ←
+    factored.fold_unary_terms scope first last duals base costs
+  let (constant1, linear1) ←
+    factored.relative.affine_floor_loop0 scope last duals constant linear first
+  factored.relative.affine_floor_loop1 constant1 linear1 0#usize
 
-/-- [exact::factored::component_minimum]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 533:4-536:5 -/
+/-- [exact::factored::relative::varies]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 132:4-139:1 -/
 @[rust_loop_body]
-def factored.component_minimum_loop0.body
-  (members : Slice Std.Usize) (bits : alloc.vec.Vec Bool) (k : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) (alloc.vec.Vec Bool))
+def factored.relative.varies_loop.body
+  (base : Slice num.Q) (w : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
   := do
-  let i := Slice.len members
-  if k < i
+  let i := Slice.len base
+  if w < i
   then
-    let bits1 ← alloc.vec.Vec.push bits false
-    let k1 ← k + 1#usize
-    ok (cont (bits1, k1))
-  else ok (done bits)
+    let q ← Slice.index_usize base w
+    let q1 ← Slice.index_usize base 0#usize
+    let c ← num.Q.compare q q1
+    let b ←
+      match c with
+      | num.Cmp.Less => ok false
+      | num.Cmp.Equal => ok true
+      | num.Cmp.Greater => ok false
+    if b
+    then let w1 ← w + 1#usize
+         ok (cont w1)
+    else ok (done true)
+  else ok (done false)
 
-/-- [exact::factored::component_minimum]: loop 0:
-    Source: 'exact/src/factored.rs', lines 533:4-536:5 -/
+/-- [exact::factored::relative::varies]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 132:4-139:1 -/
 @[rust_loop]
-def factored.component_minimum_loop0
-  (members : Slice Std.Usize) (bits : alloc.vec.Vec Bool) (k : Std.Usize) :
-  Result (alloc.vec.Vec Bool)
+def factored.relative.varies_loop
+  (base : Slice num.Q) (w : Std.Usize) : Result Bool := do
+  loop
+    (fun w1 => factored.relative.varies_loop.body base w1)
+    w
+
+/-- [exact::factored::relative::varies]:
+    Source: 'exact/src/factored/relative.rs', lines 130:0-139:1 -/
+@[reducible]
+def factored.relative.varies (base : Slice num.Q) : Result Bool := do
+  factored.relative.varies_loop base 1#usize
+
+/-- [exact::factored::relative::no_orders]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 143:4-150:1 -/
+@[rust_loop_body]
+def factored.relative.no_orders_loop.body
+  (hold : Slice num.Q) (j : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i := Slice.len hold
+  if j < i
+  then
+    let q ← Slice.index_usize hold j
+    let b ← num.Q.is_zero q
+    if b
+    then let j1 ← j + 1#usize
+         ok (cont j1)
+    else ok (done false)
+  else ok (done true)
+
+/-- [exact::factored::relative::no_orders]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 143:4-150:1 -/
+@[rust_loop]
+def factored.relative.no_orders_loop
+  (hold : Slice num.Q) (j : Std.Usize) : Result Bool := do
+  loop
+    (fun j1 => factored.relative.no_orders_loop.body hold j1)
+    j
+
+/-- [exact::factored::relative::no_orders]:
+    Source: 'exact/src/factored/relative.rs', lines 141:0-150:1 -/
+@[reducible]
+def factored.relative.no_orders (hold : Slice num.Q) : Result Bool := do
+  factored.relative.no_orders_loop hold 0#usize
+
+/-- [exact::factored::relative::first_varying]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 154:4-161:1 -/
+@[rust_loop_body]
+def factored.relative.first_varying_loop.body
+  (scopes : Slice factored.FactoredScope) (s : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len scopes
+  if s < i
+  then
+    let fs ← Slice.index_usize scopes s
+    let s1 := alloc.vec.Vec.deref fs.base
+    let b ← factored.relative.varies s1
+    if b
+    then ok (done s)
+    else let s2 ← s + 1#usize
+         ok (cont s2)
+  else ok (done s)
+
+/-- [exact::factored::relative::first_varying]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 154:4-161:1 -/
+@[rust_loop]
+def factored.relative.first_varying_loop
+  (scopes : Slice factored.FactoredScope) (s : Std.Usize) :
+  Result Std.Usize
   := do
   loop
-    (fun (bits1, k1) => factored.component_minimum_loop0.body members bits1 k1)
-    (bits, k)
+    (fun s1 => factored.relative.first_varying_loop.body scopes s1)
+    s
 
-/-- [exact::factored::component_minimum]: loop body 1:
-    Source: 'exact/src/factored.rs', lines 541:4-552:5 -/
+/-- [exact::factored::relative::first_varying]:
+    Source: 'exact/src/factored/relative.rs', lines 152:0-161:1 -/
+@[reducible]
+def factored.relative.first_varying
+  (scopes : Slice factored.FactoredScope) (start : Std.Usize) :
+  Result Std.Usize
+  := do
+  factored.relative.first_varying_loop scopes start
+
+/-- [exact::factored::relative::varying_scope]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 173:4-178:5 -/
 @[rust_loop_body]
-def factored.component_minimum_loop1.body
-  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
-  (duals : Slice num.Q) (linear : Slice num.Q) (labels : Slice Std.Usize)
-  (root : Std.Usize) (members : Slice Std.Usize) (fills : Slice Bool)
-  (bits : alloc.vec.Vec Bool) (best : num.Q) (best_bits : alloc.vec.Vec Bool)
-  (visited : Bool) (more : Bool) :
-  Result (ControlFlow ((alloc.vec.Vec Bool) × num.Q × (alloc.vec.Vec Bool) ×
-    Bool × Bool) (num.Q × (alloc.vec.Vec Bool)))
+def factored.relative.varying_scope_loop.body
+  (v : alloc.vec.Vec factored.FactoredScope) (index : Std.Usize)
+  (fixed : num.Q) (s : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) num.Q)
   := do
-  if more
+  let i := alloc.vec.Vec.len v
+  if s < i
   then
-    let s := alloc.vec.Vec.deref bits
-    let trial ← factored.with_bits fills members s
-    let s1 := alloc.vec.Vec.deref bits
-    let q ← factored.bits_linear linear members s1
-    let s2 := alloc.vec.Vec.deref trial
-    let q1 ← factored.coupling_part scope first last duals labels root s2
-    let part ← num.Q.add q q1
-    let better ← if visited
-                   then factored.lt part best
-                   else ok true
-    let best1 ←
-      if better
-      then num.Q.Insts.CoreCloneClone.clone part
-      else ok best
-    let best_bits1 ←
-      if better
-      then alloc.vec.CloneVec.clone core.clone.CloneBool bits
-      else ok best_bits
-    let (moved, advanced) ← factored.next_assignment bits
-    ok (cont (advanced, best1, best_bits1, true, moved))
-  else ok (done (best, best_bits))
-
-/-- [exact::factored::component_minimum]: loop 1:
-    Source: 'exact/src/factored.rs', lines 541:4-552:5 -/
-@[rust_loop]
-def factored.component_minimum_loop1
-  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
-  (duals : Slice num.Q) (linear : Slice num.Q) (labels : Slice Std.Usize)
-  (root : Std.Usize) (members : Slice Std.Usize) (fills : Slice Bool)
-  (bits : alloc.vec.Vec Bool) (best : num.Q) (best_bits : alloc.vec.Vec Bool)
-  (visited : Bool) (more : Bool) :
-  Result (num.Q × (alloc.vec.Vec Bool))
-  := do
-  loop
-    (fun (bits1, best1, best_bits1, visited1, more1) =>
-      factored.component_minimum_loop1.body scope first last duals linear
-      labels root members fills bits1 best1 best_bits1 visited1 more1)
-    (bits, best, best_bits, visited, more)
-
-/-- [exact::factored::component_minimum]:
-    Source: 'exact/src/factored.rs', lines 520:0-554:1 -/
-def factored.component_minimum
-  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
-  (duals : Slice num.Q) (linear : Slice num.Q) (labels : Slice Std.Usize)
-  (root : Std.Usize) (members : Slice Std.Usize) (fills : Slice Bool) :
-  Result (num.Q × (alloc.vec.Vec Bool))
-  := do
-  let bits ←
-    factored.component_minimum_loop0 members (alloc.vec.Vec.new Bool) 0#usize
-  let best ← num.Q.zero
-  let best_bits ← alloc.vec.CloneVec.clone core.clone.CloneBool bits
-  factored.component_minimum_loop1 scope first last duals linear labels root
-    members fills bits best best_bits false true
-
-/-- [exact::factored::components_minimum]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 571:4-581:5 -/
-@[rust_loop_body]
-def factored.components_minimum_loop.body
-  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
-  (duals : Slice num.Q) (linear : Slice num.Q) (labels : Slice Std.Usize)
-  (value : num.Q) (fills : alloc.vec.Vec Bool) (root : Std.Usize) :
-  Result (ControlFlow (num.Q × (alloc.vec.Vec Bool) × Std.Usize) (num.Q ×
-    (alloc.vec.Vec Bool)))
-  := do
-  let i := Slice.len labels
-  if root < i
-  then
-    let members ← factored.members_of labels root
-    let i1 := alloc.vec.Vec.len members
-    let (value1, fills1) ←
-      if i1 > 1#usize
+    let fixed1 ←
+      if s != index
       then
         do
-        let s := alloc.vec.Vec.deref members
-        let s1 := alloc.vec.Vec.deref fills
-        let (best, bits) ←
-          factored.component_minimum scope first last duals linear labels root
-            s s1
-        let value2 ← num.Q.add value best
-        let s2 := alloc.vec.Vec.deref fills
-        let s3 := alloc.vec.Vec.deref members
-        let s4 := alloc.vec.Vec.deref bits
-        let fills2 ← factored.with_bits s2 s3 s4
-        ok (value2, fills2)
-      else ok (value, fills)
-    let root1 ← root + 1#usize
-    ok (cont (value1, fills1, root1))
-  else ok (done (value, fills))
+        let fs ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            factored.FactoredScope) v s
+        let q ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+            fs.base 0#usize
+        num.Q.add fixed q
+      else ok fixed
+    let s1 ← s + 1#usize
+    ok (cont (fixed1, s1))
+  else ok (done fixed)
 
-/-- [exact::factored::components_minimum]: loop 0:
-    Source: 'exact/src/factored.rs', lines 571:4-581:5 -/
+/-- [exact::factored::relative::varying_scope]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 173:4-178:5 -/
 @[rust_loop]
-def factored.components_minimum_loop
-  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
-  (duals : Slice num.Q) (linear : Slice num.Q) (labels : Slice Std.Usize)
-  (value : num.Q) (fills : alloc.vec.Vec Bool) (root : Std.Usize) :
-  Result (num.Q × (alloc.vec.Vec Bool))
-  := do
-  loop
-    (fun (value1, fills1, root1) => factored.components_minimum_loop.body scope
-      first last duals linear labels value1 fills1 root1)
-    (value, fills, root)
-
-/-- [exact::factored::components_minimum]:
-    Source: 'exact/src/factored.rs', lines 558:0-583:1 -/
-@[reducible]
-def factored.components_minimum
-  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
-  (duals : Slice num.Q) (linear : Slice num.Q) (labels : Slice Std.Usize)
-  (value : num.Q) (fills : alloc.vec.Vec Bool) :
-  Result (num.Q × (alloc.vec.Vec Bool))
-  := do
-  factored.components_minimum_loop scope first last duals linear labels value
-    fills 0#usize
-
-/-- [exact::factored::world_minimum]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 603:4-606:5 -/
-@[rust_loop_body]
-def factored.world_minimum_loop.body
-  (n : Std.Usize) (labels : alloc.vec.Vec Std.Usize) (l : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
-    Std.Usize))
-  := do
-  if l < n
-  then
-    let labels1 ← alloc.vec.Vec.push labels l
-    let l1 ← l + 1#usize
-    ok (cont (labels1, l1))
-  else ok (done labels)
-
-/-- [exact::factored::world_minimum]: loop 0:
-    Source: 'exact/src/factored.rs', lines 603:4-606:5 -/
-@[rust_loop]
-def factored.world_minimum_loop
-  (n : Std.Usize) (labels : alloc.vec.Vec Std.Usize) (l : Std.Usize) :
-  Result (alloc.vec.Vec Std.Usize)
-  := do
-  loop
-    (fun (labels1, l1) => factored.world_minimum_loop.body n labels1 l1)
-    (labels, l)
-
-/-- [exact::factored::world_minimum]:
-    Source: 'exact/src/factored.rs', lines 588:0-613:1 -/
-def factored.world_minimum
-  (scope : factored.FactoredScope) (world : Std.Usize) (first : Std.Usize)
-  (last : Std.Usize) (slope : num.Q) (candidate : Slice num.Q)
-  (duals : Slice num.Q) :
-  Result (num.Q × (alloc.vec.Vec Bool))
-  := do
-  let n := alloc.vec.Vec.len scope.legs
-  let linear ← factored.leg_linear scope world slope candidate
-  let q ←
-    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
-      scope.base world
-  let q1 ← num.Q.mul slope q
-  let q2 ←
-    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
-      scope.continuation world
-  let start ← num.Q.add q1 q2
-  let (constant, linear1) ←
-    factored.fold_unary_terms scope first last duals start linear
-  let labels ←
-    factored.world_minimum_loop n (alloc.vec.Vec.new Std.Usize) 0#usize
-  let (coupled, labels1) ← factored.couple_legs scope first last labels
-  let s := alloc.vec.Vec.deref linear1
-  let s1 := alloc.vec.Vec.deref labels1
-  let (value, fills) ← factored.alone_minimum s s1 constant
-  if coupled
-  then
-    let s2 := alloc.vec.Vec.deref linear1
-    let s3 := alloc.vec.Vec.deref labels1
-    factored.components_minimum scope first last duals s2 s3 value fills
-  else ok (value, fills)
-
-/-- [exact::factored::world_terms_end]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 618:4-620:5 -/
-@[rust_loop_body]
-def factored.world_terms_end_loop.body
-  (scope : factored.FactoredScope) (world : Std.Usize) (t : Std.Usize) :
-  Result (ControlFlow Std.Usize Std.Usize)
-  := do
-  let i := alloc.vec.Vec.len scope.terms
-  if t < i
-  then
-    let ft ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        factored.FactoredTerm) scope.terms t
-    if ft.world = world
-    then let t1 ← t + 1#usize
-         ok (cont t1)
-    else ok (done t)
-  else ok (done t)
-
-/-- [exact::factored::world_terms_end]: loop 0:
-    Source: 'exact/src/factored.rs', lines 618:4-620:5 -/
-@[rust_loop]
-def factored.world_terms_end_loop
-  (scope : factored.FactoredScope) (world : Std.Usize) (t : Std.Usize) :
-  Result Std.Usize
-  := do
-  loop
-    (fun t1 => factored.world_terms_end_loop.body scope world t1)
-    t
-
-/-- [exact::factored::world_terms_end]:
-    Source: 'exact/src/factored.rs', lines 616:0-622:1 -/
-@[reducible]
-def factored.world_terms_end
-  (scope : factored.FactoredScope) (first : Std.Usize) (world : Std.Usize) :
-  Result Std.Usize
-  := do
-  factored.world_terms_end_loop scope world first
-
-/-- [exact::factored::world_terms_start]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 628:4-630:5 -/
-@[rust_loop_body]
-def factored.world_terms_start_loop.body
-  (scope : factored.FactoredScope) (world : Std.Usize) (t : Std.Usize) :
-  Result (ControlFlow Std.Usize Std.Usize)
-  := do
-  let i := alloc.vec.Vec.len scope.terms
-  if t < i
-  then
-    let ft ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        factored.FactoredTerm) scope.terms t
-    if ft.world < world
-    then let t1 ← t + 1#usize
-         ok (cont t1)
-    else ok (done t)
-  else ok (done t)
-
-/-- [exact::factored::world_terms_start]: loop 0:
-    Source: 'exact/src/factored.rs', lines 628:4-630:5 -/
-@[rust_loop]
-def factored.world_terms_start_loop
-  (scope : factored.FactoredScope) (world : Std.Usize) (t : Std.Usize) :
-  Result Std.Usize
-  := do
-  loop
-    (fun t1 => factored.world_terms_start_loop.body scope world t1)
-    t
-
-/-- [exact::factored::world_terms_start]:
-    Source: 'exact/src/factored.rs', lines 626:0-632:1 -/
-@[reducible]
-def factored.world_terms_start
-  (scope : factored.FactoredScope) (world : Std.Usize) : Result Std.Usize := do
-  factored.world_terms_start_loop scope world 0#usize
-
-/-- [exact::factored::world_least]:
-    Source: 'exact/src/factored.rs', lines 636:0-648:1 -/
-def factored.world_least
-  (scope : factored.FactoredScope) (world : Std.Usize) (first : Std.Usize)
-  (last : Std.Usize) (slope : num.Q) (candidate : Slice num.Q)
-  (duals : Slice num.Q) :
+def factored.relative.varying_scope_loop
+  (v : alloc.vec.Vec factored.FactoredScope) (index : Std.Usize)
+  (fixed : num.Q) (s : Std.Usize) :
   Result num.Q
   := do
-  let (value, _) ←
-    factored.world_minimum scope world first last slope candidate duals
-  ok value
-
-/-- [exact::factored::scope_argmin]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 657:4-665:5 -/
-@[rust_loop_body]
-def factored.scope_argmin_loop.body
-  (scope : factored.FactoredScope) (slope : num.Q) (candidate : Slice num.Q)
-  (duals : Slice num.Q) (t : Std.Usize) (best_value : num.Q)
-  (best_world : Std.Usize) (w : Std.Usize) :
-  Result (ControlFlow (Std.Usize × num.Q × Std.Usize × Std.Usize) (Std.Usize
-    × num.Q))
-  := do
-  if w < scope.worlds
-  then
-    let t1 ← factored.world_terms_end scope t w
-    let value ← factored.world_least scope w t t1 slope candidate duals
-    let better ← factored.lt value best_value
-    let best_world1 ← if better
-                        then ok w
-                        else ok best_world
-    let best_value1 ←
-      if better
-      then num.Q.Insts.CoreCloneClone.clone value
-      else ok best_value
-    let w1 ← w + 1#usize
-    ok (cont (t1, best_value1, best_world1, w1))
-  else ok (done (best_world, best_value))
-
-/-- [exact::factored::scope_argmin]: loop 0:
-    Source: 'exact/src/factored.rs', lines 657:4-665:5 -/
-@[rust_loop]
-def factored.scope_argmin_loop
-  (scope : factored.FactoredScope) (slope : num.Q) (candidate : Slice num.Q)
-  (duals : Slice num.Q) (t : Std.Usize) (best_value : num.Q)
-  (best_world : Std.Usize) (w : Std.Usize) :
-  Result (Std.Usize × num.Q)
-  := do
   loop
-    (fun (t1, best_value1, best_world1, w1) => factored.scope_argmin_loop.body
-      scope slope candidate duals t1 best_value1 best_world1 w1)
-    (t, best_value, best_world, w)
+    (fun (fixed1, s1) => factored.relative.varying_scope_loop.body v index
+      fixed1 s1)
+    (fixed, s)
 
-/-- [exact::factored::scope_argmin]:
-    Source: 'exact/src/factored.rs', lines 652:0-667:1 -/
-def factored.scope_argmin
-  (scope : factored.FactoredScope) (slope : num.Q) (candidate : Slice num.Q)
-  (duals : Slice num.Q) :
-  Result (Std.Usize × num.Q)
+/-- [exact::factored::relative::varying_scope]:
+    Source: 'exact/src/factored/relative.rs', lines 163:0-182:1 -/
+def factored.relative.varying_scope
+  (domain : factored.FactoredDomain) :
+  Result (opt.Opt (Std.Usize × num.Q))
   := do
-  let t ← factored.world_terms_end scope 0#usize 0#usize
-  let best_value ←
-    factored.world_least scope 0#usize 0#usize t slope candidate duals
-  factored.scope_argmin_loop scope slope candidate duals t best_value 0#usize
-    1#usize
-
-/-- [exact::factored::scope_minimum]:
-    Source: 'exact/src/factored.rs', lines 672:0-695:1
-    Visibility: public -/
-def factored.scope_minimum
-  (scope : factored.FactoredScope) (slope : num.Q) (candidate : Slice num.Q)
-  (duals : Slice num.Q) :
-  Result factored.ScopeMinimum
-  := do
-  if scope.worlds = 0#usize
-  then
-    let q ← num.Q.zero
-    ok { value := q, world := 0#usize, fills := (alloc.vec.Vec.new Bool) }
+  let s := alloc.vec.Vec.deref domain.scopes
+  let index ← factored.relative.first_varying s 0#usize
+  let i := alloc.vec.Vec.len domain.scopes
+  if index = i
+  then ok opt.Opt.None
   else
-    let (world, least) ← factored.scope_argmin scope slope candidate duals
-    let _ ← num.Q.is_zero least
-    let first ← factored.world_terms_start scope world
-    let last ← factored.world_terms_end scope first world
-    let (value, fills) ←
-      factored.world_minimum scope world first last slope candidate duals
-    ok { value, world, fills }
+    let s1 := alloc.vec.Vec.deref domain.scopes
+    let i1 ← index + 1#usize
+    let i2 ← factored.relative.first_varying s1 i1
+    let i3 := alloc.vec.Vec.len domain.scopes
+    if i2 < i3
+    then ok opt.Opt.None
+    else
+      let fixed ← num.Q.Insts.CoreCloneClone.clone domain.free_wealth
+      let fixed1 ←
+        factored.relative.varying_scope_loop domain.scopes index fixed 0#usize
+      ok (opt.Opt.Some (index, fixed1))
 
 /-- [exact::logarithm::combine_dyadic]:
     Source: 'exact/src/logarithm.rs', lines 161:0-168:1
@@ -19134,8 +18600,616 @@ def logarithm.log_interval
             ok (opt.Opt.Some li)
     | num.Sign.Neg => ok opt.Opt.None
 
+/-- [exact::factored::relative::world_anchor]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 194:4-204:1 -/
+@[rust_loop_body]
+def factored.relative.world_anchor_loop.body
+  (domain : factored.FactoredDomain) (terms : Std.U64) (scope : Std.Usize)
+  (fixed : num.Q) (logs : alloc.vec.Vec num.Q) (w : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (opt.Opt
+    factored.relative.WorldAnchor))
+  := do
+  let fs ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+      factored.FactoredScope) domain.scopes scope
+  if w < fs.worlds
+  then
+    let q ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) 
+        fs.base w
+    let q1 ← num.Q.add fixed q
+    let o ← logarithm.log_interval q1 terms
+    match o with
+    | opt.Opt.None => ok (done opt.Opt.None)
+    | opt.Opt.Some value =>
+      let logs1 ← alloc.vec.Vec.push logs value.upper
+      let w1 ← w + 1#usize
+      ok (cont (logs1, w1))
+  else ok (done (opt.Opt.Some { scope, logs }))
+
+/-- [exact::factored::relative::world_anchor]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 194:4-204:1 -/
+@[rust_loop]
+def factored.relative.world_anchor_loop
+  (domain : factored.FactoredDomain) (terms : Std.U64) (scope : Std.Usize)
+  (fixed : num.Q) (logs : alloc.vec.Vec num.Q) (w : Std.Usize) :
+  Result (opt.Opt factored.relative.WorldAnchor)
+  := do
+  loop
+    (fun (logs1, w1) => factored.relative.world_anchor_loop.body domain terms
+      scope fixed logs1 w1)
+    (logs, w)
+
+/-- [exact::factored::relative::world_anchor]:
+    Source: 'exact/src/factored/relative.rs', lines 184:0-204:1 -/
+def factored.relative.world_anchor
+  (domain : factored.FactoredDomain) (hold : Slice num.Q) (terms : Std.U64) :
+  Result (opt.Opt factored.relative.WorldAnchor)
+  := do
+  let b ← factored.relative.no_orders hold
+  if b
+  then
+    let o ← factored.relative.varying_scope domain
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some value =>
+      let (scope, fixed) := value
+      factored.relative.world_anchor_loop domain terms scope fixed
+        (alloc.vec.Vec.new num.Q) 0#usize
+  else ok opt.Opt.None
+
+/-- [exact::factored::relative::next_minimum]:
+    Source: 'exact/src/factored/relative.rs', lines 206:0-212:1 -/
+def factored.relative.next_minimum
+  (first : Bool) (least : num.Q) (floor : num.Q) : Result num.Q := do
+  if first
+  then ok floor
+  else num.Q.min least floor
+
+/-- [exact::factored::relative::held_log]:
+    Source: 'exact/src/factored/relative.rs', lines 214:0-225:1 -/
+def factored.relative.held_log
+  (anchor : opt.Opt factored.relative.WorldAnchor) (scope : Std.Usize)
+  (world : Std.Usize) :
+  Result num.Q
+  := do
+  match anchor with
+  | opt.Opt.None => num.Q.zero
+  | opt.Opt.Some value =>
+    if value.scope = scope
+    then
+      let q ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+          value.logs world
+      num.Q.Insts.CoreCloneClone.clone q
+    else num.Q.zero
+
+/-- [exact::factored::world_terms_end]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 626:4-628:5 -/
+@[rust_loop_body]
+def factored.world_terms_end_loop.body
+  (scope : factored.FactoredScope) (world : Std.Usize) (t : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := alloc.vec.Vec.len scope.terms
+  if t < i
+  then
+    let ft ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredTerm) scope.terms t
+    if ft.world = world
+    then let t1 ← t + 1#usize
+         ok (cont t1)
+    else ok (done t)
+  else ok (done t)
+
+/-- [exact::factored::world_terms_end]: loop 0:
+    Source: 'exact/src/factored.rs', lines 626:4-628:5 -/
+@[rust_loop]
+def factored.world_terms_end_loop
+  (scope : factored.FactoredScope) (world : Std.Usize) (t : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun t1 => factored.world_terms_end_loop.body scope world t1)
+    t
+
+/-- [exact::factored::world_terms_end]:
+    Source: 'exact/src/factored.rs', lines 624:0-630:1 -/
+@[reducible]
+def factored.world_terms_end
+  (scope : factored.FactoredScope) (first : Std.Usize) (world : Std.Usize) :
+  Result Std.Usize
+  := do
+  factored.world_terms_end_loop scope world first
+
+/-- [exact::factored::leg_linear]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 363:4-370:5 -/
+@[rust_loop_body]
+def factored.leg_linear_loop.body
+  (scope : factored.FactoredScope) (world : Std.Usize) (slope : num.Q)
+  (candidate : Slice num.Q) (linear : alloc.vec.Vec num.Q) (l : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
+    num.Q))
+  := do
+  let i := alloc.vec.Vec.len scope.legs
+  if l < i
+  then
+    let fl ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredLeg) scope.legs l
+    let q ← Slice.index_usize candidate fl.column
+    let q1 ← num.Q.mul slope q
+    let q2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) 
+        fl.cash world
+    let q3 ← num.Q.mul q1 q2
+    let linear1 ← alloc.vec.Vec.push linear q3
+    let l1 ← l + 1#usize
+    ok (cont (linear1, l1))
+  else ok (done linear)
+
+/-- [exact::factored::leg_linear]: loop 0:
+    Source: 'exact/src/factored.rs', lines 363:4-370:5 -/
+@[rust_loop]
+def factored.leg_linear_loop
+  (scope : factored.FactoredScope) (world : Std.Usize) (slope : num.Q)
+  (candidate : Slice num.Q) (linear : alloc.vec.Vec num.Q) (l : Std.Usize) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  loop
+    (fun (linear1, l1) => factored.leg_linear_loop.body scope world slope
+      candidate linear1 l1)
+    (linear, l)
+
+/-- [exact::factored::leg_linear]:
+    Source: 'exact/src/factored.rs', lines 360:0-372:1 -/
+@[reducible]
+def factored.leg_linear
+  (scope : factored.FactoredScope) (world : Std.Usize) (slope : num.Q)
+  (candidate : Slice num.Q) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  factored.leg_linear_loop scope world slope candidate (alloc.vec.Vec.new
+    num.Q) 0#usize
+
+/-- [exact::factored::relative::scope_floor]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 239:4-252:5 -/
+@[rust_loop_body]
+def factored.relative.scope_floor_loop.body
+  (scope : factored.FactoredScope) (base_slope : num.Q) (units : Slice num.Q)
+  (duals : Slice num.Q) (anchor : opt.Opt factored.relative.WorldAnchor)
+  (index : Std.Usize) (absolute : Bool) (costs_by_world : alloc.vec.Vec num.Q)
+  (first : Std.Usize) (w : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize × Std.Usize)
+    (alloc.vec.Vec num.Q))
+  := do
+  if w < scope.worlds
+  then
+    let last ← factored.world_terms_end scope first w
+    let q ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+        scope.base w
+    let base ← num.Q.mul base_slope q
+    let start ←
+      if absolute
+      then
+        do
+        let q1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+            scope.continuation w
+        num.Q.add base q1
+      else
+        do
+        let q1 ← factored.relative.held_log anchor index w
+        num.Q.sub base q1
+    let q1 ← num.Q.one
+    let costs ← factored.leg_linear scope w q1 units
+    let floor ←
+      factored.relative.affine_floor scope first last duals start costs
+    let costs_by_world1 ← alloc.vec.Vec.push costs_by_world floor
+    let w1 ← w + 1#usize
+    ok (cont (costs_by_world1, last, w1))
+  else ok (done costs_by_world)
+
+/-- [exact::factored::relative::scope_floor]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 239:4-252:5 -/
+@[rust_loop]
+def factored.relative.scope_floor_loop
+  (scope : factored.FactoredScope) (base_slope : num.Q) (units : Slice num.Q)
+  (duals : Slice num.Q) (anchor : opt.Opt factored.relative.WorldAnchor)
+  (index : Std.Usize) (absolute : Bool) (costs_by_world : alloc.vec.Vec num.Q)
+  (first : Std.Usize) (w : Std.Usize) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  loop
+    (fun (costs_by_world1, first1, w1) =>
+      factored.relative.scope_floor_loop.body scope base_slope units duals
+      anchor index absolute costs_by_world1 first1 w1)
+    (costs_by_world, first, w)
+
+/-- [exact::factored::relative::scope_floor]:
+    Source: 'exact/src/factored/relative.rs', lines 227:0-254:1 -/
+@[reducible]
+def factored.relative.scope_floor
+  (scope : factored.FactoredScope) (base_slope : num.Q) (units : Slice num.Q)
+  (duals : Slice num.Q) (anchor : opt.Opt factored.relative.WorldAnchor)
+  (index : Std.Usize) (absolute : Bool) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  factored.relative.scope_floor_loop scope base_slope units duals anchor index
+    absolute (alloc.vec.Vec.new num.Q) 0#usize 0#usize
+
+/-- [exact::factored::relative::scaled_units]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 259:4-262:5 -/
+@[rust_loop_body]
+def factored.relative.scaled_units_loop.body
+  (candidate : Slice num.Q) (slope : num.Q) (units : alloc.vec.Vec num.Q)
+  (j : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
+    num.Q))
+  := do
+  let i := Slice.len candidate
+  if j < i
+  then
+    let q ← Slice.index_usize candidate j
+    let q1 ← num.Q.mul slope q
+    let units1 ← alloc.vec.Vec.push units q1
+    let j1 ← j + 1#usize
+    ok (cont (units1, j1))
+  else ok (done units)
+
+/-- [exact::factored::relative::scaled_units]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 259:4-262:5 -/
+@[rust_loop]
+def factored.relative.scaled_units_loop
+  (candidate : Slice num.Q) (slope : num.Q) (units : alloc.vec.Vec num.Q)
+  (j : Std.Usize) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  loop
+    (fun (units1, j1) => factored.relative.scaled_units_loop.body candidate
+      slope units1 j1)
+    (units, j)
+
+/-- [exact::factored::relative::scaled_units]:
+    Source: 'exact/src/factored/relative.rs', lines 256:0-264:1 -/
+@[reducible]
+def factored.relative.scaled_units
+  (candidate : Slice num.Q) (slope : num.Q) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  factored.relative.scaled_units_loop candidate slope (alloc.vec.Vec.new num.Q)
+    0#usize
+
+/-- [exact::factored::relative::combined_units]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 269:4-273:5 -/
+@[rust_loop_body]
+def factored.relative.combined_units_loop.body
+  (candidate : Slice num.Q) (hold : Slice num.Q) (h_slope : num.Q)
+  (units : alloc.vec.Vec num.Q) (j : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
+    num.Q))
+  := do
+  let i := Slice.len candidate
+  if j < i
+  then
+    let q ← Slice.index_usize hold j
+    let increment ← num.Q.mul h_slope q
+    let q1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q) units j
+    let q2 ← num.Q.add q1 increment
+    let (_, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice num.Q)
+        units j
+    let j1 ← j + 1#usize
+    let units1 := index_mut_back q2
+    ok (cont (units1, j1))
+  else ok (done units)
+
+/-- [exact::factored::relative::combined_units]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 269:4-273:5 -/
+@[rust_loop]
+def factored.relative.combined_units_loop
+  (candidate : Slice num.Q) (hold : Slice num.Q) (h_slope : num.Q)
+  (units : alloc.vec.Vec num.Q) (j : Std.Usize) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  loop
+    (fun (units1, j1) => factored.relative.combined_units_loop.body candidate
+      hold h_slope units1 j1)
+    (units, j)
+
+/-- [exact::factored::relative::combined_units]:
+    Source: 'exact/src/factored/relative.rs', lines 266:0-275:1 -/
+def factored.relative.combined_units
+  (candidate : Slice num.Q) (hold : Slice num.Q) (x_slope : num.Q)
+  (h_slope : num.Q) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  let units ← factored.relative.scaled_units candidate x_slope
+  factored.relative.combined_units_loop candidate hold h_slope units 0#usize
+
+/-- [exact::factored::relative::portfolio_floor]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 289:4-293:5 -/
+@[rust_loop_body]
+def factored.relative.portfolio_floor_loop.body
+  (v : alloc.vec.Vec factored.FactoredScope) (units : Slice num.Q)
+  (duals : Slice num.Q) (slope : num.Q)
+  (anchor : opt.Opt factored.relative.WorldAnchor) (absolute : Bool)
+  (costs_by_scope : alloc.vec.Vec (alloc.vec.Vec num.Q)) (s : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (alloc.vec.Vec num.Q)) × Std.Usize)
+    (alloc.vec.Vec (alloc.vec.Vec num.Q)))
+  := do
+  let i := alloc.vec.Vec.len v
+  if s < i
+  then
+    let fs ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredScope) v s
+    let floor ←
+      factored.relative.scope_floor fs slope units duals anchor s absolute
+    let costs_by_scope1 ← alloc.vec.Vec.push costs_by_scope floor
+    let s1 ← s + 1#usize
+    ok (cont (costs_by_scope1, s1))
+  else ok (done costs_by_scope)
+
+/-- [exact::factored::relative::portfolio_floor]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 289:4-293:5 -/
+@[rust_loop]
+def factored.relative.portfolio_floor_loop
+  (v : alloc.vec.Vec factored.FactoredScope) (units : Slice num.Q)
+  (duals : Slice num.Q) (slope : num.Q)
+  (anchor : opt.Opt factored.relative.WorldAnchor) (absolute : Bool)
+  (costs_by_scope : alloc.vec.Vec (alloc.vec.Vec num.Q)) (s : Std.Usize) :
+  Result (alloc.vec.Vec (alloc.vec.Vec num.Q))
+  := do
+  loop
+    (fun (costs_by_scope1, s1) => factored.relative.portfolio_floor_loop.body v
+      units duals slope anchor absolute costs_by_scope1 s1)
+    (costs_by_scope, s)
+
+/-- [exact::factored::relative::portfolio_floor]:
+    Source: 'exact/src/factored/relative.rs', lines 277:0-299:1 -/
+def factored.relative.portfolio_floor
+  (domain : factored.FactoredDomain) (units : Slice num.Q)
+  (duals : Slice num.Q) (intercept : num.Q) (slope : num.Q)
+  (anchor : opt.Opt factored.relative.WorldAnchor) (absolute : Bool) :
+  Result num.Q
+  := do
+  let q ← num.Q.mul slope domain.free_wealth
+  let total ← num.Q.add intercept q
+  let costs_by_scope ←
+    factored.relative.portfolio_floor_loop domain.scopes units duals slope
+      anchor absolute (alloc.vec.Vec.new (alloc.vec.Vec num.Q)) 0#usize
+  let s := alloc.vec.Vec.deref domain.atoms
+  let s1 := alloc.vec.Vec.deref costs_by_scope
+  let q1 ← factored.joint.minimum s duals s1
+  num.Q.add total q1
+
+/-- [exact::factored::relative::joint_floor]:
+    Source: 'exact/src/factored/relative.rs', lines 301:0-314:1 -/
+def factored.relative.joint_floor
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (hold : Slice num.Q) (duals : Slice num.Q) (piece : (num.Q × num.Q))
+  (tangent : (num.Q × num.Q)) (anchor : opt.Opt factored.relative.WorldAnchor)
+  :
+  Result num.Q
+  := do
+  let (q, q1) := piece
+  let (q2, q3) := tangent
+  let units ← factored.relative.combined_units candidate hold q1 q3
+  let slope ← num.Q.add q1 q3
+  let intercept ← num.Q.add q q2
+  let s := alloc.vec.Vec.deref units
+  factored.relative.portfolio_floor domain s duals intercept slope anchor false
+
+/-- [exact::factored::positive]:
+    Source: 'exact/src/factored.rs', lines 122:0-132:1 -/
+def factored.positive (q : num.Q) : Result (opt.Opt num.PosQ) := do
+  match q with
+  | num.Q.Zero => ok opt.Opt.None
+  | num.Q.Of s size =>
+    match s with
+    | num.Sign.Pos =>
+      let pq ← num.PosQ.Insts.CoreCloneClone.clone size
+      ok (opt.Opt.Some pq)
+    | num.Sign.Neg => ok opt.Opt.None
+
+/-- [exact::factored::relative::tangent_line]:
+    Source: 'exact/src/factored/relative.rs', lines 317:0-331:1 -/
+def factored.relative.tangent_line
+  (t : num.Q) (terms : Std.U64) (multiplier : num.Q) (endpoint : num.Q) :
+  Result (opt.Opt (num.Q × num.Q))
+  := do
+  let o ← factored.positive t
+  match o with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let q ← num.Q.one
+    let inverse ← num.Q.over q num.Sign.Pos value
+    let o1 ← logarithm.log_interval t terms
+    match o1 with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some value1 =>
+      let q1 ← num.Q.sub q value1.upper
+      let q2 ← num.Q.mul multiplier endpoint
+      let intercept ← num.Q.sub q1 q2
+      let q3 ← num.Q.sub multiplier inverse
+      ok (opt.Opt.Some (intercept, q3))
+
+/-- [exact::factored::relative::regional_line]:
+    Source: 'exact/src/factored/relative.rs', lines 333:0-339:1 -/
+def factored.relative.regional_line
+  (r : factored.relative.HoldRegion) (low : num.Q) (terms : Std.U64) :
+  Result (opt.Opt (num.Q × num.Q))
+  := do
+  let b ← num.Q.is_negative r.multiplier
+  if b
+  then factored.relative.tangent_line r.tangent terms r.multiplier low
+  else factored.relative.tangent_line r.tangent terms r.multiplier r.upper
+
+/-- [exact::factored::relative::region_ordered]:
+    Source: 'exact/src/factored/relative.rs', lines 341:0-347:1 -/
+def factored.relative.region_ordered
+  (low : num.Q) (upper : num.Q) (single : Bool) : Result Bool := do
+  let c ← num.Q.compare upper low
+  match c with
+  | num.Cmp.Less => ok false
+  | num.Cmp.Equal => ok single
+  | num.Cmp.Greater => ok true
+
+/-- [exact::factored::relative::partition]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 353:4-376:1 -/
+@[rust_loop_body]
+def factored.relative.partition_loop.body
+  (q : num.Q) (regions : Slice factored.relative.HoldRegion) (terms : Std.U64)
+  (lines : alloc.vec.Vec (num.Q × num.Q)) (low : num.Q) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (num.Q × num.Q)) × num.Q × Std.Usize)
+    (certificate.Verdict (alloc.vec.Vec (num.Q × num.Q))))
+  := do
+  let i1 := Slice.len regions
+  if i < i1
+  then
+    let hr ← Slice.index_usize regions i
+    let i2 := Slice.len regions
+    let b ← factored.relative.region_ordered low hr.upper (i2 = 1#usize)
+    if b
+    then
+      let o ← factored.relative.regional_line hr low terms
+      match o with
+      | opt.Opt.None =>
+        ok (done (certificate.Verdict.Rejected
+          certificate.RejectReason.LogDomain))
+      | opt.Opt.Some value =>
+        let lines1 ← alloc.vec.Vec.push lines value
+        let low1 ← num.Q.Insts.CoreCloneClone.clone hr.upper
+        let i3 ← i + 1#usize
+        ok (cont (lines1, low1, i3))
+    else
+      ok (done (certificate.Verdict.Rejected
+        certificate.RejectReason.KnotsNotOrdered))
+  else
+    let b ← core.slice.Slice.is_empty regions
+    if b
+    then ok (done (certificate.Verdict.Established lines))
+    else
+      let c ← num.Q.compare low q
+      let b1 ←
+        match c with
+        | num.Cmp.Less => ok false
+        | num.Cmp.Equal => ok true
+        | num.Cmp.Greater => ok false
+      if b1
+      then ok (done (certificate.Verdict.Established lines))
+      else
+        ok (done (certificate.Verdict.Rejected
+          certificate.RejectReason.LogDomain))
+
+/-- [exact::factored::relative::partition]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 353:4-376:1 -/
+@[rust_loop]
+def factored.relative.partition_loop
+  (q : num.Q) (regions : Slice factored.relative.HoldRegion) (terms : Std.U64)
+  (lines : alloc.vec.Vec (num.Q × num.Q)) (low : num.Q) (i : Std.Usize) :
+  Result (certificate.Verdict (alloc.vec.Vec (num.Q × num.Q)))
+  := do
+  loop
+    (fun (lines1, low1, i1) => factored.relative.partition_loop.body q regions
+      terms lines1 low1 i1)
+    (lines, low, i)
+
+/-- [exact::factored::relative::partition]:
+    Source: 'exact/src/factored/relative.rs', lines 349:0-376:1 -/
+def factored.relative.partition
+  (range : (num.Q × num.Q)) (regions : Slice factored.relative.HoldRegion)
+  (terms : Std.U64) :
+  Result (certificate.Verdict (alloc.vec.Vec (num.Q × num.Q)))
+  := do
+  let (q, q1) := range
+  let low ← num.Q.Insts.CoreCloneClone.clone q
+  factored.relative.partition_loop q1 regions terms (alloc.vec.Vec.new (num.Q
+    × num.Q)) low 0#usize
+
+/-- [exact::factored::relative::adaptive_line]:
+    Source: 'exact/src/factored/relative.rs', lines 378:0-389:1 -/
+def factored.relative.adaptive_line
+  (slope : num.Q) (range : (num.Q × num.Q)) (terms : Std.U64)
+  (anchor : opt.Opt factored.relative.WorldAnchor) :
+  Result (opt.Opt (num.Q × num.Q))
+  := do
+  let b ←
+    match anchor with
+    | opt.Opt.None => ok false
+    | opt.Opt.Some _ => ok true
+  if b
+  then let q ← num.Q.zero
+       ok (opt.Opt.Some (q, q))
+  else
+    let o ← factored.positive slope
+    let t ←
+      match o with
+      | opt.Opt.None => let (_, q) := range
+                        num.Q.Insts.CoreCloneClone.clone q
+      | opt.Opt.Some value =>
+        do
+        let q ← num.Q.one
+        let q1 ← num.Q.over q num.Sign.Pos value
+        let (q2, q3) := range
+        let q4 ← num.Q.max q1 q2
+        num.Q.min q4 q3
+    let q ← num.Q.zero
+    factored.relative.tangent_line t terms q q
+
+/-- [exact::factored::relative::partition_floor]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 401:4-405:5 -/
+@[rust_loop_body]
+def factored.relative.partition_floor_loop.body
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (hold : Slice num.Q) (duals : Slice num.Q) (piece : (num.Q × num.Q))
+  (lines : Slice (num.Q × num.Q)) (least : num.Q) (i : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) num.Q)
+  := do
+  let i1 := Slice.len lines
+  if i < i1
+  then
+    let p ← Slice.index_usize lines i
+    let floor ←
+      factored.relative.joint_floor domain candidate hold duals piece p
+        opt.Opt.None
+    let least1 ← factored.relative.next_minimum (i = 0#usize) least floor
+    let i2 ← i + 1#usize
+    ok (cont (least1, i2))
+  else ok (done least)
+
+/-- [exact::factored::relative::partition_floor]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 401:4-405:5 -/
+@[rust_loop]
+def factored.relative.partition_floor_loop
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (hold : Slice num.Q) (duals : Slice num.Q) (piece : (num.Q × num.Q))
+  (lines : Slice (num.Q × num.Q)) (least : num.Q) (i : Std.Usize) :
+  Result num.Q
+  := do
+  loop
+    (fun (least1, i1) => factored.relative.partition_floor_loop.body domain
+      candidate hold duals piece lines least1 i1)
+    (least, i)
+
+/-- [exact::factored::relative::partition_floor]:
+    Source: 'exact/src/factored/relative.rs', lines 391:0-407:1 -/
+def factored.relative.partition_floor
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (hold : Slice num.Q) (duals : Slice num.Q) (piece : (num.Q × num.Q))
+  (lines : Slice (num.Q × num.Q)) :
+  Result num.Q
+  := do
+  let least ← num.Q.zero
+  factored.relative.partition_floor_loop domain candidate hold duals piece
+    lines least 0#usize
+
 /-- [exact::factored::secant]:
-    Source: 'exact/src/factored.rs', lines 699:0-717:1 -/
+    Source: 'exact/src/factored.rs', lines 708:0-726:1 -/
 def factored.secant
   (left : num.Q) (right : num.Q) (terms : Std.U64) :
   Result (opt.Opt (num.Q × num.Q))
@@ -19161,8 +19235,17 @@ def factored.secant
         let intercept ← num.Q.sub low q2
         ok (opt.Opt.Some (intercept, slope))
 
+/-- [exact::factored::lt]:
+    Source: 'exact/src/factored.rs', lines 118:0-120:1 -/
+def factored.lt (a : num.Q) (b : num.Q) : Result Bool := do
+  let c ← num.Q.compare a b
+  match c with
+  | num.Cmp.Less => ok true
+  | num.Cmp.Equal => ok false
+  | num.Cmp.Greater => ok false
+
 /-- [exact::factored::secants]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 733:4-750:1
+    Source: 'exact/src/factored.rs', lines 742:4-759:1
     Visibility: public -/
 @[rust_loop_body]
 def factored.secants_loop.body
@@ -19196,7 +19279,7 @@ def factored.secants_loop.body
   else ok (done (certificate.Verdict.Established out))
 
 /-- [exact::factored::secants]: loop 0:
-    Source: 'exact/src/factored.rs', lines 733:4-750:1
+    Source: 'exact/src/factored.rs', lines 742:4-759:1
     Visibility: public -/
 @[rust_loop]
 def factored.secants_loop
@@ -19209,7 +19292,7 @@ def factored.secants_loop
     (out, k)
 
 /-- [exact::factored::secants]:
-    Source: 'exact/src/factored.rs', lines 720:0-750:1
+    Source: 'exact/src/factored.rs', lines 729:0-759:1
     Visibility: public -/
 def factored.secants
   (breakpoints : Slice num.Q) (terms : Std.U64) :
@@ -19227,152 +19310,289 @@ def factored.secants
         num.Q)) 1#usize
     else ok (certificate.Verdict.Rejected certificate.RejectReason.LogDomain)
 
-/-- [exact::factored::secant_minimum]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 763:4-767:5
-    Visibility: public -/
+/-- [exact::factored::term_follows]:
+    Source: 'exact/src/factored.rs', lines 166:0-171:1 -/
+def factored.term_follows
+  (scope : factored.FactoredScope) (t : Std.Usize) : Result Bool := do
+  if t = 0#usize
+  then ok true
+  else
+    let i ← t - 1#usize
+    let ft ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredTerm) scope.terms i
+    let ft1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredTerm) scope.terms t
+    if ft.world < ft1.world
+    then ok true
+    else
+      let ft2 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          factored.FactoredTerm) scope.terms i
+      if ft2.world = ft1.world
+      then
+        let ft3 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            factored.FactoredTerm) scope.terms i
+        ok (ft3.row <= ft1.row)
+      else ok false
+
+/-- [exact::factored::legs_ordered]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 137:4-144:1 -/
 @[rust_loop_body]
-def factored.secant_minimum_loop.body
-  (v : alloc.vec.Vec factored.FactoredScope) (slope : num.Q)
-  (candidate : Slice num.Q) (duals : Slice num.Q) (total : num.Q)
-  (s : Std.Usize) :
-  Result (ControlFlow (num.Q × Std.Usize) num.Q)
+def factored.legs_ordered_loop.body
+  (legs : Slice Std.Usize) (count : Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
   := do
-  let i := alloc.vec.Vec.len v
+  let i := Slice.len legs
+  if k < i
+  then
+    let i1 ← Slice.index_usize legs k
+    if i1 >= count
+    then ok (done false)
+    else
+      if k > 0#usize
+      then
+        let i2 ← k - 1#usize
+        let i3 ← Slice.index_usize legs i2
+        if i3 >= i1
+        then ok (done false)
+        else let k1 ← k + 1#usize
+             ok (cont k1)
+      else let k1 ← k + 1#usize
+           ok (cont k1)
+  else ok (done true)
+
+/-- [exact::factored::legs_ordered]: loop 0:
+    Source: 'exact/src/factored.rs', lines 137:4-144:1 -/
+@[rust_loop]
+def factored.legs_ordered_loop
+  (legs : Slice Std.Usize) (count : Std.Usize) (k : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun k1 => factored.legs_ordered_loop.body legs count k1)
+    k
+
+/-- [exact::factored::legs_ordered]:
+    Source: 'exact/src/factored.rs', lines 135:0-144:1 -/
+@[reducible]
+def factored.legs_ordered
+  (legs : Slice Std.Usize) (count : Std.Usize) : Result Bool := do
+  factored.legs_ordered_loop legs count 0#usize
+
+/-- [exact::factored::check_scope_terms]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 176:4-190:1 -/
+@[rust_loop_body]
+def factored.check_scope_terms_loop.body
+  (scope : factored.FactoredScope) (rows : Std.Usize) (t : Std.Usize) :
+  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
+  := do
+  let i := alloc.vec.Vec.len scope.terms
+  if t < i
+  then
+    let ft ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredTerm) scope.terms t
+    if ft.row >= rows
+    then
+      ok (done (certificate.Verdict.Rejected
+        certificate.RejectReason.InvalidIndex))
+    else
+      if ft.world >= scope.worlds
+      then
+        ok (done (certificate.Verdict.Rejected
+          certificate.RejectReason.InvalidIndex))
+      else
+        let s := alloc.vec.Vec.deref ft.legs
+        let i1 := alloc.vec.Vec.len scope.legs
+        let b ← factored.legs_ordered s i1
+        if b
+        then
+          let b1 ← factored.term_follows scope t
+          if b1
+          then let t1 ← t + 1#usize
+               ok (cont t1)
+          else
+            ok (done (certificate.Verdict.Rejected
+              certificate.RejectReason.SparseCoordinateOrder))
+        else
+          ok (done (certificate.Verdict.Rejected
+            certificate.RejectReason.SparseCoordinateOrder))
+  else ok (done (certificate.Verdict.Established true))
+
+/-- [exact::factored::check_scope_terms]: loop 0:
+    Source: 'exact/src/factored.rs', lines 176:4-190:1 -/
+@[rust_loop]
+def factored.check_scope_terms_loop
+  (scope : factored.FactoredScope) (rows : Std.Usize) (t : Std.Usize) :
+  Result (certificate.Verdict Bool)
+  := do
+  loop
+    (fun t1 => factored.check_scope_terms_loop.body scope rows t1)
+    t
+
+/-- [exact::factored::check_scope_terms]:
+    Source: 'exact/src/factored.rs', lines 174:0-190:1 -/
+@[reducible]
+def factored.check_scope_terms
+  (scope : factored.FactoredScope) (rows : Std.Usize) :
+  Result (certificate.Verdict Bool)
+  := do
+  factored.check_scope_terms_loop scope rows 0#usize
+
+/-- [exact::factored::check_scope_legs]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 149:4-163:1 -/
+@[rust_loop_body]
+def factored.check_scope_legs_loop.body
+  (scope : factored.FactoredScope) (columns : Std.Usize) (l : Std.Usize) :
+  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
+  := do
+  let i := alloc.vec.Vec.len scope.legs
+  if l < i
+  then
+    let fl ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredLeg) scope.legs l
+    if fl.column >= columns
+    then
+      ok (done (certificate.Verdict.Rejected
+        certificate.RejectReason.InvalidIndex))
+    else
+      let i1 := alloc.vec.Vec.len fl.cash
+      if i1 != scope.worlds
+      then
+        ok (done (certificate.Verdict.Rejected
+          certificate.RejectReason.DimensionMismatch))
+      else let l1 ← l + 1#usize
+           ok (cont l1)
+  else ok (done (certificate.Verdict.Established true))
+
+/-- [exact::factored::check_scope_legs]: loop 0:
+    Source: 'exact/src/factored.rs', lines 149:4-163:1 -/
+@[rust_loop]
+def factored.check_scope_legs_loop
+  (scope : factored.FactoredScope) (columns : Std.Usize) (l : Std.Usize) :
+  Result (certificate.Verdict Bool)
+  := do
+  loop
+    (fun l1 => factored.check_scope_legs_loop.body scope columns l1)
+    l
+
+/-- [exact::factored::check_scope_legs]:
+    Source: 'exact/src/factored.rs', lines 147:0-163:1 -/
+@[reducible]
+def factored.check_scope_legs
+  (scope : factored.FactoredScope) (columns : Std.Usize) :
+  Result (certificate.Verdict Bool)
+  := do
+  factored.check_scope_legs_loop scope columns 0#usize
+
+/-- [exact::factored::check_scope]:
+    Source: 'exact/src/factored.rs', lines 193:0-217:1 -/
+def factored.check_scope
+  (scope : factored.FactoredScope) (rows : Std.Usize) (columns : Std.Usize) :
+  Result (certificate.Verdict Bool)
+  := do
+  if scope.worlds = 0#usize
+  then ok (certificate.Verdict.Rejected certificate.RejectReason.EmptyWorldSet)
+  else
+    let i := alloc.vec.Vec.len scope.base
+    if i != scope.worlds
+    then
+      ok (certificate.Verdict.Rejected
+        certificate.RejectReason.DimensionMismatch)
+    else
+      let i1 := alloc.vec.Vec.len scope.continuation
+      if i1 != scope.worlds
+      then
+        ok (certificate.Verdict.Rejected
+          certificate.RejectReason.DimensionMismatch)
+      else
+        let v ← factored.check_scope_legs scope columns
+        match v with
+        | certificate.Verdict.Established _ =>
+          factored.check_scope_terms scope rows
+        | certificate.Verdict.Refuted _ _ _ => ok v
+        | certificate.Verdict.Rejected _ => ok v
+
+/-- [exact::factored::check_scopes]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 234:4-253:1 -/
+@[rust_loop_body]
+def factored.check_scopes_loop.body
+  (domain : factored.FactoredDomain) (s : Std.Usize) :
+  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
+  := do
+  let i := alloc.vec.Vec.len domain.scopes
   if s < i
   then
     let fs ←
       alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        factored.FactoredScope) v s
-    let part ← factored.scope_minimum fs slope candidate duals
-    let total1 ← num.Q.add total part.value
-    let s1 ← s + 1#usize
-    ok (cont (total1, s1))
-  else ok (done total)
-
-/-- [exact::factored::secant_minimum]: loop 0:
-    Source: 'exact/src/factored.rs', lines 763:4-767:5
-    Visibility: public -/
-@[rust_loop]
-def factored.secant_minimum_loop
-  (v : alloc.vec.Vec factored.FactoredScope) (slope : num.Q)
-  (candidate : Slice num.Q) (duals : Slice num.Q) (total : num.Q)
-  (s : Std.Usize) :
-  Result num.Q
-  := do
-  loop
-    (fun (total1, s1) => factored.secant_minimum_loop.body v slope candidate
-      duals total1 s1)
-    (total, s)
-
-/-- [exact::factored::secant_minimum]:
-    Source: 'exact/src/factored.rs', lines 754:0-769:1
-    Visibility: public -/
-def factored.secant_minimum
-  (domain : factored.FactoredDomain) (intercept : num.Q) (slope : num.Q)
-  (candidate : Slice num.Q) (duals : Slice num.Q) :
-  Result num.Q
-  := do
-  let q ← num.Q.mul slope domain.free_wealth
-  let total ← num.Q.add intercept q
-  factored.secant_minimum_loop domain.scopes slope candidate duals total
-    0#usize
-
-/-- [exact::factored::check_pieces]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 779:4-792:1 -/
-@[rust_loop_body]
-def factored.check_pieces_loop.body
-  (domain : factored.FactoredDomain) (pieces : Slice (num.Q × num.Q))
-  (candidate : Slice num.Q) (dual : factored.FactoredDual) (k : Std.Usize) :
-  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
-  := do
-  let i := Slice.len pieces
-  if k < i
-  then
-    let (intercept, slope) ← Slice.index_usize pieces k
-    let s := alloc.vec.Vec.deref dual.rows
-    let least ← factored.secant_minimum domain intercept slope candidate s
-    let b ← factored.le dual.normalization least
-    if b
-    then let k1 ← k + 1#usize
-         ok (cont k1)
-    else
-      let q ← num.Q.sub dual.normalization least
-      ok (done (certificate.Verdict.Refuted
-        certificate.WitnessKind.LpDualInfeasible (certificate.WitnessLoc.Index
-        k) q))
+        factored.FactoredScope) domain.scopes s
+    let i1 := alloc.vec.Vec.len domain.bounds
+    let v ← factored.check_scope fs i1 domain.columns
+    match v with
+    | certificate.Verdict.Established _ => let s1 ← s + 1#usize
+                                           ok (cont s1)
+    | certificate.Verdict.Refuted _ _ _ => ok (done v)
+    | certificate.Verdict.Rejected _ => ok (done v)
   else ok (done (certificate.Verdict.Established true))
 
-/-- [exact::factored::check_pieces]: loop 0:
-    Source: 'exact/src/factored.rs', lines 779:4-792:1 -/
+/-- [exact::factored::check_scopes]: loop 0:
+    Source: 'exact/src/factored.rs', lines 234:4-253:1 -/
 @[rust_loop]
-def factored.check_pieces_loop
-  (domain : factored.FactoredDomain) (pieces : Slice (num.Q × num.Q))
-  (candidate : Slice num.Q) (dual : factored.FactoredDual) (k : Std.Usize) :
+def factored.check_scopes_loop
+  (domain : factored.FactoredDomain) (s : Std.Usize) :
   Result (certificate.Verdict Bool)
   := do
   loop
-    (fun k1 => factored.check_pieces_loop.body domain pieces candidate dual k1)
-    k
+    (fun s1 => factored.check_scopes_loop.body domain s1)
+    s
 
-/-- [exact::factored::check_pieces]:
-    Source: 'exact/src/factored.rs', lines 772:0-792:1 -/
+/-- [exact::factored::check_scopes]:
+    Source: 'exact/src/factored.rs', lines 232:0-253:1 -/
 @[reducible]
-def factored.check_pieces
-  (domain : factored.FactoredDomain) (pieces : Slice (num.Q × num.Q))
-  (candidate : Slice num.Q) (dual : factored.FactoredDual) :
+def factored.check_scopes
+  (domain : factored.FactoredDomain) : Result (certificate.Verdict Bool) := do
+  factored.check_scopes_loop domain 0#usize
+
+/-- [exact::factored::check_domain]:
+    Source: 'exact/src/factored.rs', lines 256:0-273:1
+    Visibility: public -/
+def factored.check_domain
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q) :
   Result (certificate.Verdict Bool)
   := do
-  factored.check_pieces_loop domain pieces candidate dual 0#usize
-
-/-- [exact::factored::dual_value]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 798:4-801:5 -/
-@[rust_loop_body]
-def factored.dual_value_loop.body
-  (rows : Slice num.Q) (bounds : Slice num.Q) (lower : num.Q) (r : Std.Usize) :
-  Result (ControlFlow (num.Q × Std.Usize) num.Q)
-  := do
-  let i := Slice.len rows
-  if r < i
-  then
-    let i1 := Slice.len bounds
-    if r < i1
+  let b ← alloc.vec.Vec.is_empty domain.scopes
+  if b
+  then ok (certificate.Verdict.Rejected certificate.RejectReason.EmptyInput)
+  else
+    let i := Slice.len candidate
+    if i != domain.columns
     then
-      let q ← Slice.index_usize rows r
-      let q1 ← Slice.index_usize bounds r
-      let q2 ← num.Q.mul q q1
-      let lower1 ← num.Q.add lower q2
-      let r1 ← r + 1#usize
-      ok (cont (lower1, r1))
-    else ok (done lower)
-  else ok (done lower)
+      ok (certificate.Verdict.Rejected
+        certificate.RejectReason.DimensionMismatch)
+    else
+      let b1 ← factored.joint.valid domain
+      if b1
+      then
+        let b2 ← factored.nonnegative candidate
+        if b2
+        then factored.check_scopes domain
+        else
+          ok (certificate.Verdict.Rejected
+            certificate.RejectReason.NegativeQuantity)
+      else
+        ok (certificate.Verdict.Rejected
+          certificate.RejectReason.DimensionMismatch)
 
-/-- [exact::factored::dual_value]: loop 0:
-    Source: 'exact/src/factored.rs', lines 798:4-801:5 -/
-@[rust_loop]
-def factored.dual_value_loop
-  (rows : Slice num.Q) (bounds : Slice num.Q) (lower : num.Q) (r : Std.Usize) :
-  Result num.Q
-  := do
-  loop
-    (fun (lower1, r1) => factored.dual_value_loop.body rows bounds lower1 r1)
-    (lower, r)
-
-/-- [exact::factored::dual_value]:
-    Source: 'exact/src/factored.rs', lines 795:0-803:1 -/
-def factored.dual_value
-  (normalization : num.Q) (rows : Slice num.Q) (bounds : Slice num.Q) :
-  Result num.Q
-  := do
-  let lower ← num.Q.Insts.CoreCloneClone.clone normalization
-  factored.dual_value_loop rows bounds lower 0#usize
-
-/-- [exact::factored::check_factored_lower]:
-    Source: 'exact/src/factored.rs', lines 807:0-892:1
-    Visibility: public -/
-def factored.check_factored_lower
+/-- [exact::factored::covered_secants]:
+    Source: 'exact/src/factored.rs', lines 830:0-899:1 -/
+def factored.covered_secants
   (domain : factored.FactoredDomain) (candidate : Slice num.Q)
   (dual : factored.FactoredDual) :
-  Result (certificate.Verdict factored.CheckedFactored)
+  Result (certificate.Verdict factored.CoveredSecants)
   := do
   let v ← factored.check_domain domain candidate
   match v with
@@ -19421,19 +19641,8 @@ def factored.check_factored_lower
                 let v1 ← factored.secants s1 dual.log_terms
                 match v1 with
                 | certificate.Verdict.Established checked =>
-                  let s2 := alloc.vec.Vec.deref checked
-                  let v2 ← factored.check_pieces domain s2 candidate dual
-                  match v2 with
-                  | certificate.Verdict.Established _ =>
-                    let s3 := alloc.vec.Vec.deref dual.rows
-                    let s4 := alloc.vec.Vec.deref domain.bounds
-                    let lower ← factored.dual_value dual.normalization s3 s4
-                    ok (certificate.Verdict.Established
-                      { lower, wealth_min, wealth_max })
-                  | certificate.Verdict.Refuted kind loc violation =>
-                    ok (certificate.Verdict.Refuted kind loc violation)
-                  | certificate.Verdict.Rejected reason =>
-                    ok (certificate.Verdict.Rejected reason)
+                  ok (certificate.Verdict.Established
+                    { pieces := checked, wealth_min, wealth_max })
                 | certificate.Verdict.Refuted kind loc violation =>
                   ok (certificate.Verdict.Refuted kind loc violation)
                 | certificate.Verdict.Rejected reason =>
@@ -19451,8 +19660,2068 @@ def factored.check_factored_lower
   | certificate.Verdict.Rejected reason =>
     ok (certificate.Verdict.Rejected reason)
 
+/-- [exact::factored::dual_value]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 817:4-820:5 -/
+@[rust_loop_body]
+def factored.dual_value_loop.body
+  (rows : Slice num.Q) (bounds : Slice num.Q) (lower : num.Q) (r : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) num.Q)
+  := do
+  let i := Slice.len rows
+  if r < i
+  then
+    let i1 := Slice.len bounds
+    if r < i1
+    then
+      let q ← Slice.index_usize rows r
+      let q1 ← Slice.index_usize bounds r
+      let q2 ← num.Q.mul q q1
+      let lower1 ← num.Q.add lower q2
+      let r1 ← r + 1#usize
+      ok (cont (lower1, r1))
+    else ok (done lower)
+  else ok (done lower)
+
+/-- [exact::factored::dual_value]: loop 0:
+    Source: 'exact/src/factored.rs', lines 817:4-820:5 -/
+@[rust_loop]
+def factored.dual_value_loop
+  (rows : Slice num.Q) (bounds : Slice num.Q) (lower : num.Q) (r : Std.Usize) :
+  Result num.Q
+  := do
+  loop
+    (fun (lower1, r1) => factored.dual_value_loop.body rows bounds lower1 r1)
+    (lower, r)
+
+/-- [exact::factored::dual_value]:
+    Source: 'exact/src/factored.rs', lines 814:0-822:1 -/
+def factored.dual_value
+  (normalization : num.Q) (rows : Slice num.Q) (bounds : Slice num.Q) :
+  Result num.Q
+  := do
+  let lower ← num.Q.Insts.CoreCloneClone.clone normalization
+  factored.dual_value_loop rows bounds lower 0#usize
+
+/-- [exact::factored::relative::check_factored_affine]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 435:4-449:5
+    Visibility: public -/
+@[rust_loop_body]
+def factored.relative.check_factored_affine_loop.body
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (dual : factored.FactoredDual) (covered : factored.CoveredSecants)
+  (least : num.Q) (k : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) (factored.FactoredDual × num.Q ×
+    num.Q × num.Q))
+  := do
+  let i := alloc.vec.Vec.len covered.pieces
+  if k < i
+  then
+    let (q, q1) ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (num.Q ×
+        num.Q)) covered.pieces k
+    let units ← factored.relative.scaled_units candidate q1
+    let s := alloc.vec.Vec.deref units
+    let s1 := alloc.vec.Vec.deref dual.rows
+    let floor ←
+      factored.relative.portfolio_floor domain s s1 q q1 opt.Opt.None true
+    let least1 ← factored.relative.next_minimum (k = 0#usize) least floor
+    let k1 ← k + 1#usize
+    ok (cont (least1, k1))
+  else ok (done (dual, covered.wealth_min, covered.wealth_max, least))
+
+/-- [exact::factored::relative::check_factored_affine]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 435:4-449:5
+    Visibility: public -/
+@[rust_loop]
+def factored.relative.check_factored_affine_loop
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (dual : factored.FactoredDual) (covered : factored.CoveredSecants)
+  (least : num.Q) (k : Std.Usize) :
+  Result (factored.FactoredDual × num.Q × num.Q × num.Q)
+  := do
+  loop
+    (fun (least1, k1) => factored.relative.check_factored_affine_loop.body
+      domain candidate dual covered least1 k1)
+    (least, k)
+
+/-- [exact::factored::relative::check_factored_affine]:
+    Source: 'exact/src/factored/relative.rs', lines 413:0-459:1
+    Visibility: public -/
+def factored.relative.check_factored_affine
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (dual : factored.FactoredDual) :
+  Result (certificate.Verdict (factored.CheckedFactored × num.Q))
+  := do
+  let v ← factored.covered_secants domain candidate dual
+  match v with
+  | certificate.Verdict.Established checked =>
+    let least ← num.Q.zero
+    let (dual1, q, q1, least1) ←
+      factored.relative.check_factored_affine_loop domain candidate dual
+        checked least 0#usize
+    let s := alloc.vec.Vec.deref dual1.rows
+    let s1 := alloc.vec.Vec.deref domain.bounds
+    let lower ← factored.dual_value least1 s s1
+    ok (certificate.Verdict.Established
+      ({ lower, wealth_min := q, wealth_max := q1 }, least1))
+  | certificate.Verdict.Refuted kind loc violation =>
+    ok (certificate.Verdict.Refuted kind loc violation)
+  | certificate.Verdict.Rejected reason =>
+    ok (certificate.Verdict.Rejected reason)
+
+/-- [exact::factored::relative::relative]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 520:4-555:1 -/
+@[rust_loop_body]
+def factored.relative.relative_loop.body
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (hold : Slice num.Q) (v : alloc.vec.Vec num.Q) (i : Std.U64)
+  (covered : factored.CoveredSecants) (range : (num.Q × num.Q))
+  (lines : alloc.vec.Vec (num.Q × num.Q))
+  (anchor : opt.Opt factored.relative.WorldAnchor) (least : num.Q)
+  (k : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) (certificate.Verdict num.Q))
+  := do
+  let i1 := alloc.vec.Vec.len covered.pieces
+  if k < i1
+  then
+    let b ← alloc.vec.Vec.is_empty lines
+    if b
+    then
+      let (q, q1) ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (num.Q ×
+          num.Q)) covered.pieces k
+      let o ← factored.relative.adaptive_line q1 range i anchor
+      match o with
+      | opt.Opt.None =>
+        ok (done (certificate.Verdict.Rejected
+          certificate.RejectReason.LogDomain))
+      | opt.Opt.Some value =>
+        let s := alloc.vec.Vec.deref v
+        let p := (q, q1)
+        let floor ←
+          factored.relative.joint_floor domain candidate hold s p value anchor
+        let least1 ← factored.relative.next_minimum (k = 0#usize) least floor
+        let k1 ← k + 1#usize
+        ok (cont (least1, k1))
+    else
+      let s := alloc.vec.Vec.deref v
+      let p ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (num.Q ×
+          num.Q)) covered.pieces k
+      let s1 := alloc.vec.Vec.deref lines
+      let floor ←
+        factored.relative.partition_floor domain candidate hold s p s1
+      let least1 ← factored.relative.next_minimum (k = 0#usize) least floor
+      let k1 ← k + 1#usize
+      ok (cont (least1, k1))
+  else
+    let s := alloc.vec.Vec.deref v
+    let s1 := alloc.vec.Vec.deref domain.bounds
+    let q ← factored.dual_value least s s1
+    ok (done (certificate.Verdict.Established q))
+
+/-- [exact::factored::relative::relative]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 520:4-555:1 -/
+@[rust_loop]
+def factored.relative.relative_loop
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (hold : Slice num.Q) (v : alloc.vec.Vec num.Q) (i : Std.U64)
+  (covered : factored.CoveredSecants) (range : (num.Q × num.Q))
+  (lines : alloc.vec.Vec (num.Q × num.Q)) (least : num.Q)
+  (anchor : opt.Opt factored.relative.WorldAnchor) (k : Std.Usize) :
+  Result (certificate.Verdict num.Q)
+  := do
+  loop
+    (fun (least1, k1) => factored.relative.relative_loop.body domain candidate
+      hold v i covered range lines anchor least1 k1)
+    (least, k)
+
+/-- [exact::factored::relative::relative]:
+    Source: 'exact/src/factored/relative.rs', lines 461:0-555:1 -/
+def factored.relative.relative
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (hold : Slice num.Q) (dual : factored.FactoredDual)
+  (regions : Slice factored.relative.HoldRegion) :
+  Result (certificate.Verdict num.Q)
+  := do
+  let v ← factored.covered_secants domain candidate dual
+  match v with
+  | certificate.Verdict.Established checked =>
+    let v1 ← factored.relative.hold_range domain hold
+    match v1 with
+    | certificate.Verdict.Established checked1 =>
+      let v2 ← factored.relative.partition checked1 regions dual.log_terms
+      match v2 with
+      | certificate.Verdict.Established checked2 =>
+        let least ← num.Q.zero
+        let b ← alloc.vec.Vec.is_empty checked2
+        let anchor ←
+          if b
+          then factored.relative.world_anchor domain hold dual.log_terms
+          else ok opt.Opt.None
+        factored.relative.relative_loop domain candidate hold dual.rows
+          dual.log_terms checked checked1 checked2 least anchor 0#usize
+      | certificate.Verdict.Refuted kind loc violation =>
+        ok (certificate.Verdict.Refuted kind loc violation)
+      | certificate.Verdict.Rejected reason =>
+        ok (certificate.Verdict.Rejected reason)
+    | certificate.Verdict.Refuted kind loc violation =>
+      ok (certificate.Verdict.Refuted kind loc violation)
+    | certificate.Verdict.Rejected reason =>
+      ok (certificate.Verdict.Rejected reason)
+  | certificate.Verdict.Refuted kind loc violation =>
+    ok (certificate.Verdict.Refuted kind loc violation)
+  | certificate.Verdict.Rejected reason =>
+    ok (certificate.Verdict.Rejected reason)
+
+/-- [exact::factored::relative::same_law_lower]:
+    Source: 'exact/src/factored/relative.rs', lines 561:0-568:1
+    Visibility: public -/
+def factored.relative.same_law_lower
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (hold : Slice num.Q) (dual : factored.FactoredDual) :
+  Result (certificate.Verdict num.Q)
+  := do
+  let s ←
+    lift (Array.to_slice (Std.Array.empty factored.relative.HoldRegion))
+  factored.relative.relative domain candidate hold dual s
+
+/-- [exact::factored::relative::same_law_partition_lower]:
+    Source: 'exact/src/factored/relative.rs', lines 571:0-584:1
+    Visibility: public -/
+def factored.relative.same_law_partition_lower
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (hold : Slice num.Q) (dual : factored.FactoredDual)
+  (regions : Slice factored.relative.HoldRegion) :
+  Result (certificate.Verdict num.Q)
+  := do
+  let b ← core.slice.Slice.is_empty regions
+  if b
+  then ok (certificate.Verdict.Rejected certificate.RejectReason.EmptyInput)
+  else factored.relative.relative domain candidate hold dual regions
+
+/-- [exact::factored::relative::gains_everywhere]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 588:4-595:1 -/
+@[rust_loop_body]
+def factored.relative.gains_everywhere_loop.body
+  (delta : num.Q) (cash : Slice num.Q) (w : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i := Slice.len cash
+  if w < i
+  then
+    let q ← Slice.index_usize cash w
+    let q1 ← num.Q.mul delta q
+    let b ← num.Q.is_positive q1
+    if b
+    then let w1 ← w + 1#usize
+         ok (cont w1)
+    else ok (done false)
+  else ok (done true)
+
+/-- [exact::factored::relative::gains_everywhere]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 588:4-595:1 -/
+@[rust_loop]
+def factored.relative.gains_everywhere_loop
+  (delta : num.Q) (cash : Slice num.Q) (w : Std.Usize) : Result Bool := do
+  loop
+    (fun w1 => factored.relative.gains_everywhere_loop.body delta cash w1)
+    w
+
+/-- [exact::factored::relative::gains_everywhere]:
+    Source: 'exact/src/factored/relative.rs', lines 586:0-595:1 -/
+@[reducible]
+def factored.relative.gains_everywhere
+  (delta : num.Q) (cash : Slice num.Q) : Result Bool := do
+  factored.relative.gains_everywhere_loop delta cash 0#usize
+
+/-- [exact::factored::relative::scope_change]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 600:4-612:1 -/
+@[rust_loop_body]
+def factored.relative.scope_change_loop.body
+  (scope : factored.FactoredScope) (candidate : Slice num.Q)
+  (hold : Slice num.Q) (changed : Bool) (l : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) (Bool × Bool))
+  := do
+  let i := alloc.vec.Vec.len scope.legs
+  if l < i
+  then
+    let fl ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredLeg) scope.legs l
+    let q ← Slice.index_usize candidate fl.column
+    let q1 ← Slice.index_usize hold fl.column
+    let delta ← num.Q.sub q q1
+    let b ← num.Q.is_zero delta
+    if b
+    then let l1 ← l + 1#usize
+         ok (cont (changed, l1))
+    else
+      let s := alloc.vec.Vec.deref fl.cash
+      let b1 ← factored.relative.gains_everywhere delta s
+      if b1
+      then let l1 ← l + 1#usize
+           ok (cont (true, l1))
+      else ok (done (true, false))
+  else ok (done (changed, true))
+
+/-- [exact::factored::relative::scope_change]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 600:4-612:1 -/
+@[rust_loop]
+def factored.relative.scope_change_loop
+  (scope : factored.FactoredScope) (candidate : Slice num.Q)
+  (hold : Slice num.Q) (changed : Bool) (l : Std.Usize) :
+  Result (Bool × Bool)
+  := do
+  loop
+    (fun (changed1, l1) => factored.relative.scope_change_loop.body scope
+      candidate hold changed1 l1)
+    (changed, l)
+
+/-- [exact::factored::relative::scope_change]:
+    Source: 'exact/src/factored/relative.rs', lines 597:0-612:1 -/
+@[reducible]
+def factored.relative.scope_change
+  (scope : factored.FactoredScope) (candidate : Slice num.Q)
+  (hold : Slice num.Q) :
+  Result (Bool × Bool)
+  := do
+  factored.relative.scope_change_loop scope candidate hold false 0#usize
+
+/-- [exact::factored::relative::contingent_surplus]: loop body 0:
+    Source: 'exact/src/factored/relative.rs', lines 651:4-660:1
+    Visibility: public -/
+@[rust_loop_body]
+def factored.relative.contingent_surplus_loop.body
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (hold : Slice num.Q) (changed : Bool) (s : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i := alloc.vec.Vec.len domain.scopes
+  if s < i
+  then
+    let fs ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredScope) domain.scopes s
+    let (different, safe) ← factored.relative.scope_change fs candidate hold
+    if safe
+    then
+      let changed1 ← if changed
+                       then ok true
+                       else ok different
+      let s1 ← s + 1#usize
+      ok (cont (changed1, s1))
+    else ok (done false)
+  else ok (done changed)
+
+/-- [exact::factored::relative::contingent_surplus]: loop 0:
+    Source: 'exact/src/factored/relative.rs', lines 651:4-660:1
+    Visibility: public -/
+@[rust_loop]
+def factored.relative.contingent_surplus_loop
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (hold : Slice num.Q) (changed : Bool) (s : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (changed1, s1) => factored.relative.contingent_surplus_loop.body
+      domain candidate hold changed1 s1)
+    (changed, s)
+
+/-- [exact::factored::relative::contingent_surplus]:
+    Source: 'exact/src/factored/relative.rs', lines 618:0-660:1
+    Visibility: public -/
+def factored.relative.contingent_surplus
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (hold : Slice num.Q) :
+  Result (certificate.Verdict Bool)
+  := do
+  let v ← factored.check_domain domain candidate
+  match v with
+  | certificate.Verdict.Established _ =>
+    let v1 ← factored.relative.hold_range domain hold
+    match v1 with
+    | certificate.Verdict.Established _ =>
+      let b ←
+        factored.relative.contingent_surplus_loop domain candidate hold false
+          0#usize
+      ok (certificate.Verdict.Established b)
+    | certificate.Verdict.Refuted kind loc violation =>
+      ok (certificate.Verdict.Refuted kind loc violation)
+    | certificate.Verdict.Rejected reason =>
+      ok (certificate.Verdict.Rejected reason)
+  | certificate.Verdict.Refuted _ _ _ => ok v
+  | certificate.Verdict.Rejected _ => ok v
+
+/-- [exact::factored::{impl core::clone::Clone for exact::factored::FactoredLeg}::clone]:
+    Source: 'exact/src/factored.rs', lines 42:9-42:14
+    Visibility: public -/
+def factored.FactoredLeg.Insts.CoreCloneClone.clone
+  (self : factored.FactoredLeg) : Result factored.FactoredLeg := do
+  let i ← lift (core.clone.impls.CloneUsize.clone self.column)
+  let v ← alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone self.cash
+  ok { column := i, cash := v }
+
+/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::FactoredLeg}]
+    Source: 'exact/src/factored.rs', lines 42:9-42:14 -/
+@[reducible]
+def factored.FactoredLeg.Insts.CoreCloneClone : core.clone.Clone
+  factored.FactoredLeg := {
+  clone := factored.FactoredLeg.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredLeg> for exact::factored::FactoredLeg}::eq]:
+    Source: 'exact/src/factored.rs', lines 42:16-42:25
+    Visibility: public -/
+def factored.FactoredLeg.Insts.CoreCmpPartialEqFactoredLeg.eq
+  (self : factored.FactoredLeg) (other : factored.FactoredLeg) :
+  Result Bool
+  := do
+  if self.column = other.column
+  then
+    alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
+      self.cash other.cash
+  else ok false
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredLeg> for exact::factored::FactoredLeg}]
+    Source: 'exact/src/factored.rs', lines 42:16-42:25 -/
+@[reducible]
+def factored.FactoredLeg.Insts.CoreCmpPartialEqFactoredLeg : core.cmp.PartialEq
+  factored.FactoredLeg factored.FactoredLeg := {
+  eq := factored.FactoredLeg.Insts.CoreCmpPartialEqFactoredLeg.eq
+}
+
+/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::FactoredLeg}]
+    Source: 'exact/src/factored.rs', lines 42:16-42:25 -/
+@[reducible]
+def factored.FactoredLeg.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq factored.FactoredLeg := {
+}
+
+/-- [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredLeg}::assert_fields_are_eq]:
+    Source: 'exact/src/factored.rs', lines 42:27-42:29
+    Visibility: public -/
+def factored.FactoredLeg.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : factored.FactoredLeg) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredLeg}]
+    Source: 'exact/src/factored.rs', lines 42:27-42:29 -/
+@[reducible]
+def factored.FactoredLeg.Insts.CoreCmpEq : core.cmp.Eq factored.FactoredLeg
+  := {
+  partialEqInst := factored.FactoredLeg.Insts.CoreCmpPartialEqFactoredLeg
+  assert_fields_are_eq :=
+    factored.FactoredLeg.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::factored::{impl core::clone::Clone for exact::factored::FactoredTerm}::clone]:
+    Source: 'exact/src/factored.rs', lines 50:9-50:14
+    Visibility: public -/
+def factored.FactoredTerm.Insts.CoreCloneClone.clone
+  (self : factored.FactoredTerm) : Result factored.FactoredTerm := do
+  let i ← lift (core.clone.impls.CloneUsize.clone self.row)
+  let i1 ← lift (core.clone.impls.CloneUsize.clone self.world)
+  let v ← alloc.vec.CloneVec.clone core.clone.CloneUsize self.legs
+  let q ← num.Q.Insts.CoreCloneClone.clone self.coefficient
+  ok { row := i, world := i1, legs := v, coefficient := q }
+
+/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::FactoredTerm}]
+    Source: 'exact/src/factored.rs', lines 50:9-50:14 -/
+@[reducible]
+def factored.FactoredTerm.Insts.CoreCloneClone : core.clone.Clone
+  factored.FactoredTerm := {
+  clone := factored.FactoredTerm.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredTerm> for exact::factored::FactoredTerm}::eq]:
+    Source: 'exact/src/factored.rs', lines 50:16-50:25
+    Visibility: public -/
+def factored.FactoredTerm.Insts.CoreCmpPartialEqFactoredTerm.eq
+  (self : factored.FactoredTerm) (other : factored.FactoredTerm) :
+  Result Bool
+  := do
+  if self.row = other.row
+  then
+    if self.world = other.world
+    then
+      let b ←
+        alloc.vec.partial_eq.PartialEqVec.eq core.cmp.PartialEqUsize 
+          self.legs other.legs
+      if b
+      then num.Q.Insts.CoreCmpPartialEqQ.eq self.coefficient other.coefficient
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredTerm> for exact::factored::FactoredTerm}]
+    Source: 'exact/src/factored.rs', lines 50:16-50:25 -/
+@[reducible]
+def factored.FactoredTerm.Insts.CoreCmpPartialEqFactoredTerm :
+  core.cmp.PartialEq factored.FactoredTerm factored.FactoredTerm := {
+  eq := factored.FactoredTerm.Insts.CoreCmpPartialEqFactoredTerm.eq
+}
+
+/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::FactoredTerm}]
+    Source: 'exact/src/factored.rs', lines 50:16-50:25 -/
+@[reducible]
+def factored.FactoredTerm.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq factored.FactoredTerm := {
+}
+
+/-- [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredTerm}::assert_fields_are_eq]:
+    Source: 'exact/src/factored.rs', lines 50:27-50:29
+    Visibility: public -/
+def factored.FactoredTerm.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : factored.FactoredTerm) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredTerm}]
+    Source: 'exact/src/factored.rs', lines 50:27-50:29 -/
+@[reducible]
+def factored.FactoredTerm.Insts.CoreCmpEq : core.cmp.Eq factored.FactoredTerm
+  := {
+  partialEqInst := factored.FactoredTerm.Insts.CoreCmpPartialEqFactoredTerm
+  assert_fields_are_eq :=
+    factored.FactoredTerm.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::factored::{impl core::clone::Clone for exact::factored::FactoredScope}::clone]:
+    Source: 'exact/src/factored.rs', lines 60:9-60:14
+    Visibility: public -/
+def factored.FactoredScope.Insts.CoreCloneClone.clone
+  (self : factored.FactoredScope) : Result factored.FactoredScope := do
+  let i ← lift (core.clone.impls.CloneUsize.clone self.worlds)
+  let v ← alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone self.base
+  let v1 ←
+    alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone self.continuation
+  let v2 ←
+    alloc.vec.CloneVec.clone factored.FactoredLeg.Insts.CoreCloneClone
+      self.legs
+  let v3 ←
+    alloc.vec.CloneVec.clone factored.FactoredTerm.Insts.CoreCloneClone
+      self.terms
+  ok { worlds := i, base := v, continuation := v1, legs := v2, terms := v3 }
+
+/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::FactoredScope}]
+    Source: 'exact/src/factored.rs', lines 60:9-60:14 -/
+@[reducible]
+def factored.FactoredScope.Insts.CoreCloneClone : core.clone.Clone
+  factored.FactoredScope := {
+  clone := factored.FactoredScope.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredScope> for exact::factored::FactoredScope}::eq]:
+    Source: 'exact/src/factored.rs', lines 60:16-60:25
+    Visibility: public -/
+def factored.FactoredScope.Insts.CoreCmpPartialEqFactoredScope.eq
+  (self : factored.FactoredScope) (other : factored.FactoredScope) :
+  Result Bool
+  := do
+  if self.worlds = other.worlds
+  then
+    let b ←
+      alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
+        self.base other.base
+    if b
+    then
+      let b1 ←
+        alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
+          self.continuation other.continuation
+      if b1
+      then
+        let b2 ←
+          alloc.vec.partial_eq.PartialEqVec.eq
+            factored.FactoredLeg.Insts.CoreCmpPartialEqFactoredLeg self.legs
+            other.legs
+        if b2
+        then
+          alloc.vec.partial_eq.PartialEqVec.eq
+            factored.FactoredTerm.Insts.CoreCmpPartialEqFactoredTerm 
+            self.terms other.terms
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredScope> for exact::factored::FactoredScope}]
+    Source: 'exact/src/factored.rs', lines 60:16-60:25 -/
+@[reducible]
+def factored.FactoredScope.Insts.CoreCmpPartialEqFactoredScope :
+  core.cmp.PartialEq factored.FactoredScope factored.FactoredScope := {
+  eq := factored.FactoredScope.Insts.CoreCmpPartialEqFactoredScope.eq
+}
+
+/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::FactoredScope}]
+    Source: 'exact/src/factored.rs', lines 60:16-60:25 -/
+@[reducible]
+def factored.FactoredScope.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq factored.FactoredScope := {
+}
+
+/-- [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredScope}::assert_fields_are_eq]:
+    Source: 'exact/src/factored.rs', lines 60:27-60:29
+    Visibility: public -/
+def factored.FactoredScope.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : factored.FactoredScope) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredScope}]
+    Source: 'exact/src/factored.rs', lines 60:27-60:29 -/
+@[reducible]
+def factored.FactoredScope.Insts.CoreCmpEq : core.cmp.Eq factored.FactoredScope
+  := {
+  partialEqInst := factored.FactoredScope.Insts.CoreCmpPartialEqFactoredScope
+  assert_fields_are_eq :=
+    factored.FactoredScope.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::factored::{impl core::clone::Clone for exact::factored::FactoredDomain}::clone]:
+    Source: 'exact/src/factored.rs', lines 71:9-71:14
+    Visibility: public -/
+def factored.FactoredDomain.Insts.CoreCloneClone.clone
+  (self : factored.FactoredDomain) : Result factored.FactoredDomain := do
+  let v ←
+    alloc.vec.CloneVec.clone factored.joint.JointAtom.Insts.CoreCloneClone
+      self.atoms
+  let q ← num.Q.Insts.CoreCloneClone.clone self.free_wealth
+  let v1 ←
+    alloc.vec.CloneVec.clone factored.FactoredScope.Insts.CoreCloneClone
+      self.scopes
+  let v2 ← alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone self.bounds
+  let i ← lift (core.clone.impls.CloneUsize.clone self.columns)
+  ok { atoms := v, free_wealth := q, scopes := v1, bounds := v2, columns := i }
+
+/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::FactoredDomain}]
+    Source: 'exact/src/factored.rs', lines 71:9-71:14 -/
+@[reducible]
+def factored.FactoredDomain.Insts.CoreCloneClone : core.clone.Clone
+  factored.FactoredDomain := {
+  clone := factored.FactoredDomain.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredDomain> for exact::factored::FactoredDomain}::eq]:
+    Source: 'exact/src/factored.rs', lines 71:16-71:25
+    Visibility: public -/
+def factored.FactoredDomain.Insts.CoreCmpPartialEqFactoredDomain.eq
+  (self : factored.FactoredDomain) (other : factored.FactoredDomain) :
+  Result Bool
+  := do
+  let b ←
+    alloc.vec.partial_eq.PartialEqVec.eq
+      factored.joint.JointAtom.Insts.CoreCmpPartialEqJointAtom self.atoms
+      other.atoms
+  if b
+  then
+    let b1 ←
+      num.Q.Insts.CoreCmpPartialEqQ.eq self.free_wealth other.free_wealth
+    if b1
+    then
+      let b2 ←
+        alloc.vec.partial_eq.PartialEqVec.eq
+          factored.FactoredScope.Insts.CoreCmpPartialEqFactoredScope
+          self.scopes other.scopes
+      if b2
+      then
+        let b3 ←
+          alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
+            self.bounds other.bounds
+        if b3
+        then ok (self.columns = other.columns)
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredDomain> for exact::factored::FactoredDomain}]
+    Source: 'exact/src/factored.rs', lines 71:16-71:25 -/
+@[reducible]
+def factored.FactoredDomain.Insts.CoreCmpPartialEqFactoredDomain :
+  core.cmp.PartialEq factored.FactoredDomain factored.FactoredDomain := {
+  eq := factored.FactoredDomain.Insts.CoreCmpPartialEqFactoredDomain.eq
+}
+
+/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::FactoredDomain}]
+    Source: 'exact/src/factored.rs', lines 71:16-71:25 -/
+@[reducible]
+def factored.FactoredDomain.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq factored.FactoredDomain := {
+}
+
+/-- [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredDomain}::assert_fields_are_eq]:
+    Source: 'exact/src/factored.rs', lines 71:27-71:29
+    Visibility: public -/
+def factored.FactoredDomain.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : factored.FactoredDomain) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredDomain}]
+    Source: 'exact/src/factored.rs', lines 71:27-71:29 -/
+@[reducible]
+def factored.FactoredDomain.Insts.CoreCmpEq : core.cmp.Eq
+  factored.FactoredDomain := {
+  partialEqInst := factored.FactoredDomain.Insts.CoreCmpPartialEqFactoredDomain
+  assert_fields_are_eq :=
+    factored.FactoredDomain.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::factored::{impl core::clone::Clone for exact::factored::FactoredDual}::clone]:
+    Source: 'exact/src/factored.rs', lines 82:9-82:14
+    Visibility: public -/
+def factored.FactoredDual.Insts.CoreCloneClone.clone
+  (self : factored.FactoredDual) : Result factored.FactoredDual := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.normalization
+  let v ← alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone self.rows
+  let v1 ←
+    alloc.vec.CloneVec.clone num.Q.Insts.CoreCloneClone self.breakpoints
+  let i ← lift (core.clone.impls.CloneU64.clone self.log_terms)
+  ok { normalization := q, rows := v, breakpoints := v1, log_terms := i }
+
+/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::FactoredDual}]
+    Source: 'exact/src/factored.rs', lines 82:9-82:14 -/
+@[reducible]
+def factored.FactoredDual.Insts.CoreCloneClone : core.clone.Clone
+  factored.FactoredDual := {
+  clone := factored.FactoredDual.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredDual> for exact::factored::FactoredDual}::eq]:
+    Source: 'exact/src/factored.rs', lines 82:16-82:25
+    Visibility: public -/
+def factored.FactoredDual.Insts.CoreCmpPartialEqFactoredDual.eq
+  (self : factored.FactoredDual) (other : factored.FactoredDual) :
+  Result Bool
+  := do
+  if self.log_terms = other.log_terms
+  then
+    let b ←
+      num.Q.Insts.CoreCmpPartialEqQ.eq self.normalization other.normalization
+    if b
+    then
+      let b1 ←
+        alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
+          self.rows other.rows
+      if b1
+      then
+        alloc.vec.partial_eq.PartialEqVec.eq num.Q.Insts.CoreCmpPartialEqQ
+          self.breakpoints other.breakpoints
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredDual> for exact::factored::FactoredDual}]
+    Source: 'exact/src/factored.rs', lines 82:16-82:25 -/
+@[reducible]
+def factored.FactoredDual.Insts.CoreCmpPartialEqFactoredDual :
+  core.cmp.PartialEq factored.FactoredDual factored.FactoredDual := {
+  eq := factored.FactoredDual.Insts.CoreCmpPartialEqFactoredDual.eq
+}
+
+/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::FactoredDual}]
+    Source: 'exact/src/factored.rs', lines 82:16-82:25 -/
+@[reducible]
+def factored.FactoredDual.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq factored.FactoredDual := {
+}
+
+/-- [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredDual}::assert_fields_are_eq]:
+    Source: 'exact/src/factored.rs', lines 82:27-82:29
+    Visibility: public -/
+def factored.FactoredDual.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : factored.FactoredDual) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredDual}]
+    Source: 'exact/src/factored.rs', lines 82:27-82:29 -/
+@[reducible]
+def factored.FactoredDual.Insts.CoreCmpEq : core.cmp.Eq factored.FactoredDual
+  := {
+  partialEqInst := factored.FactoredDual.Insts.CoreCmpPartialEqFactoredDual
+  assert_fields_are_eq :=
+    factored.FactoredDual.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::factored::{impl core::clone::Clone for exact::factored::FactoredPoint}::clone]:
+    Source: 'exact/src/factored.rs', lines 91:9-91:14
+    Visibility: public -/
+def factored.FactoredPoint.Insts.CoreCloneClone.clone
+  (self : factored.FactoredPoint) : Result factored.FactoredPoint := do
+  let v ← alloc.vec.CloneVec.clone core.clone.CloneUsize self.worlds
+  let v1 ←
+    alloc.vec.CloneVec.clone (core.clone.CloneallocvecVec core.clone.CloneBool)
+      self.fills
+  ok { worlds := v, fills := v1 }
+
+/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::FactoredPoint}]
+    Source: 'exact/src/factored.rs', lines 91:9-91:14 -/
+@[reducible]
+def factored.FactoredPoint.Insts.CoreCloneClone : core.clone.Clone
+  factored.FactoredPoint := {
+  clone := factored.FactoredPoint.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredPoint> for exact::factored::FactoredPoint}::eq]:
+    Source: 'exact/src/factored.rs', lines 91:16-91:25
+    Visibility: public -/
+def factored.FactoredPoint.Insts.CoreCmpPartialEqFactoredPoint.eq
+  (self : factored.FactoredPoint) (other : factored.FactoredPoint) :
+  Result Bool
+  := do
+  let b ←
+    alloc.vec.partial_eq.PartialEqVec.eq core.cmp.PartialEqUsize self.worlds
+      other.worlds
+  if b
+  then
+    alloc.vec.partial_eq.PartialEqVec.eq (core.cmp.PartialEqVec
+      core.cmp.PartialEqBool) self.fills other.fills
+  else ok false
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::FactoredPoint> for exact::factored::FactoredPoint}]
+    Source: 'exact/src/factored.rs', lines 91:16-91:25 -/
+@[reducible]
+def factored.FactoredPoint.Insts.CoreCmpPartialEqFactoredPoint :
+  core.cmp.PartialEq factored.FactoredPoint factored.FactoredPoint := {
+  eq := factored.FactoredPoint.Insts.CoreCmpPartialEqFactoredPoint.eq
+}
+
+/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::FactoredPoint}]
+    Source: 'exact/src/factored.rs', lines 91:16-91:25 -/
+@[reducible]
+def factored.FactoredPoint.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq factored.FactoredPoint := {
+}
+
+/-- [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredPoint}::assert_fields_are_eq]:
+    Source: 'exact/src/factored.rs', lines 91:27-91:29
+    Visibility: public -/
+def factored.FactoredPoint.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : factored.FactoredPoint) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::FactoredPoint}]
+    Source: 'exact/src/factored.rs', lines 91:27-91:29 -/
+@[reducible]
+def factored.FactoredPoint.Insts.CoreCmpEq : core.cmp.Eq factored.FactoredPoint
+  := {
+  partialEqInst := factored.FactoredPoint.Insts.CoreCmpPartialEqFactoredPoint
+  assert_fields_are_eq :=
+    factored.FactoredPoint.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::factored::{impl core::clone::Clone for exact::factored::CheckedFactored}::clone]:
+    Source: 'exact/src/factored.rs', lines 98:9-98:14
+    Visibility: public -/
+def factored.CheckedFactored.Insts.CoreCloneClone.clone
+  (self : factored.CheckedFactored) : Result factored.CheckedFactored := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.lower
+  let q1 ← num.Q.Insts.CoreCloneClone.clone self.wealth_min
+  let q2 ← num.Q.Insts.CoreCloneClone.clone self.wealth_max
+  ok { lower := q, wealth_min := q1, wealth_max := q2 }
+
+/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::CheckedFactored}]
+    Source: 'exact/src/factored.rs', lines 98:9-98:14 -/
+@[reducible]
+def factored.CheckedFactored.Insts.CoreCloneClone : core.clone.Clone
+  factored.CheckedFactored := {
+  clone := factored.CheckedFactored.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::CheckedFactored> for exact::factored::CheckedFactored}::eq]:
+    Source: 'exact/src/factored.rs', lines 98:16-98:25
+    Visibility: public -/
+def factored.CheckedFactored.Insts.CoreCmpPartialEqCheckedFactored.eq
+  (self : factored.CheckedFactored) (other : factored.CheckedFactored) :
+  Result Bool
+  := do
+  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.lower other.lower
+  if b
+  then
+    let b1 ←
+      num.Q.Insts.CoreCmpPartialEqQ.eq self.wealth_min other.wealth_min
+    if b1
+    then num.Q.Insts.CoreCmpPartialEqQ.eq self.wealth_max other.wealth_max
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::CheckedFactored> for exact::factored::CheckedFactored}]
+    Source: 'exact/src/factored.rs', lines 98:16-98:25 -/
+@[reducible]
+def factored.CheckedFactored.Insts.CoreCmpPartialEqCheckedFactored :
+  core.cmp.PartialEq factored.CheckedFactored factored.CheckedFactored := {
+  eq := factored.CheckedFactored.Insts.CoreCmpPartialEqCheckedFactored.eq
+}
+
+/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::CheckedFactored}]
+    Source: 'exact/src/factored.rs', lines 98:16-98:25 -/
+@[reducible]
+def factored.CheckedFactored.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq factored.CheckedFactored := {
+}
+
+/-- [exact::factored::{impl core::cmp::Eq for exact::factored::CheckedFactored}::assert_fields_are_eq]:
+    Source: 'exact/src/factored.rs', lines 98:27-98:29
+    Visibility: public -/
+def factored.CheckedFactored.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : factored.CheckedFactored) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::CheckedFactored}]
+    Source: 'exact/src/factored.rs', lines 98:27-98:29 -/
+@[reducible]
+def factored.CheckedFactored.Insts.CoreCmpEq : core.cmp.Eq
+  factored.CheckedFactored := {
+  partialEqInst :=
+    factored.CheckedFactored.Insts.CoreCmpPartialEqCheckedFactored
+  assert_fields_are_eq :=
+    factored.CheckedFactored.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::factored::{impl core::clone::Clone for exact::factored::ScopeMinimum}::clone]:
+    Source: 'exact/src/factored.rs', lines 107:9-107:14
+    Visibility: public -/
+def factored.ScopeMinimum.Insts.CoreCloneClone.clone
+  (self : factored.ScopeMinimum) : Result factored.ScopeMinimum := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.value
+  let i ← lift (core.clone.impls.CloneUsize.clone self.world)
+  let v ← alloc.vec.CloneVec.clone core.clone.CloneBool self.fills
+  ok { value := q, world := i, fills := v }
+
+/-- Trait implementation: [exact::factored::{impl core::clone::Clone for exact::factored::ScopeMinimum}]
+    Source: 'exact/src/factored.rs', lines 107:9-107:14 -/
+@[reducible]
+def factored.ScopeMinimum.Insts.CoreCloneClone : core.clone.Clone
+  factored.ScopeMinimum := {
+  clone := factored.ScopeMinimum.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::factored::{impl core::cmp::PartialEq<exact::factored::ScopeMinimum> for exact::factored::ScopeMinimum}::eq]:
+    Source: 'exact/src/factored.rs', lines 107:16-107:25
+    Visibility: public -/
+def factored.ScopeMinimum.Insts.CoreCmpPartialEqScopeMinimum.eq
+  (self : factored.ScopeMinimum) (other : factored.ScopeMinimum) :
+  Result Bool
+  := do
+  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.value other.value
+  if b
+  then
+    if self.world = other.world
+    then
+      alloc.vec.partial_eq.PartialEqVec.eq core.cmp.PartialEqBool self.fills
+        other.fills
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::PartialEq<exact::factored::ScopeMinimum> for exact::factored::ScopeMinimum}]
+    Source: 'exact/src/factored.rs', lines 107:16-107:25 -/
+@[reducible]
+def factored.ScopeMinimum.Insts.CoreCmpPartialEqScopeMinimum :
+  core.cmp.PartialEq factored.ScopeMinimum factored.ScopeMinimum := {
+  eq := factored.ScopeMinimum.Insts.CoreCmpPartialEqScopeMinimum.eq
+}
+
+/-- Trait implementation: [exact::factored::{impl core::marker::StructuralPartialEq for exact::factored::ScopeMinimum}]
+    Source: 'exact/src/factored.rs', lines 107:16-107:25 -/
+@[reducible]
+def factored.ScopeMinimum.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq factored.ScopeMinimum := {
+}
+
+/-- [exact::factored::{impl core::cmp::Eq for exact::factored::ScopeMinimum}::assert_fields_are_eq]:
+    Source: 'exact/src/factored.rs', lines 107:27-107:29
+    Visibility: public -/
+def factored.ScopeMinimum.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : factored.ScopeMinimum) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::factored::{impl core::cmp::Eq for exact::factored::ScopeMinimum}]
+    Source: 'exact/src/factored.rs', lines 107:27-107:29 -/
+@[reducible]
+def factored.ScopeMinimum.Insts.CoreCmpEq : core.cmp.Eq factored.ScopeMinimum
+  := {
+  partialEqInst := factored.ScopeMinimum.Insts.CoreCmpPartialEqScopeMinimum
+  assert_fields_are_eq :=
+    factored.ScopeMinimum.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::factored::le]:
+    Source: 'exact/src/factored.rs', lines 114:0-116:1 -/
+def factored.le (a : num.Q) (b : num.Q) : Result Bool := do
+  let c ← num.Q.compare a b
+  let b1 ←
+    match c with
+    | num.Cmp.Less => ok false
+    | num.Cmp.Equal => ok false
+    | num.Cmp.Greater => ok true
+  ok (¬ b1)
+
+/-- [exact::factored::relabel]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 321:4-325:5 -/
+@[rust_loop_body]
+def factored.relabel_loop.body
+  («from» : Std.Usize) («to» : Std.Usize)
+  (labels : alloc.vec.Vec Std.Usize) (l : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
+    Std.Usize))
+  := do
+  let i := alloc.vec.Vec.len labels
+  if l < i
+  then
+    let current ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        labels l
+    let to1 ← if current = «from»
+                then ok «to»
+                else ok current
+    let (_, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        labels l
+    let l1 ← l + 1#usize
+    let labels1 := index_mut_back to1
+    ok (cont (labels1, l1))
+  else ok (done labels)
+
+/-- [exact::factored::relabel]: loop 0:
+    Source: 'exact/src/factored.rs', lines 321:4-325:5 -/
+@[rust_loop]
+def factored.relabel_loop
+  («from» : Std.Usize) («to» : Std.Usize)
+  (labels : alloc.vec.Vec Std.Usize) (l : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  loop
+    (fun (labels1, l1) => factored.relabel_loop.body «from» «to» labels1
+      l1)
+    (labels, l)
+
+/-- [exact::factored::relabel]:
+    Source: 'exact/src/factored.rs', lines 318:0-327:1 -/
+@[reducible]
+def factored.relabel
+  (labels : alloc.vec.Vec Std.Usize) («from» : Std.Usize)
+  («to» : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  factored.relabel_loop «from» «to» labels 0#usize
+
+/-- [exact::factored::next_assignment]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 335:4-343:5 -/
+@[rust_loop_body]
+def factored.next_assignment_loop.body
+  (bits : alloc.vec.Vec Bool) (carry : Bool) (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Bool) × Bool × Std.Usize)
+    ((alloc.vec.Vec Bool) × Bool))
+  := do
+  if carry
+  then
+    let i := alloc.vec.Vec.len bits
+    if k < i
+    then
+      let b ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Bool) bits k
+      if b
+      then
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Bool)
+            bits k
+        let k1 ← k + 1#usize
+        let bits1 := index_mut_back false
+        ok (cont (bits1, carry, k1))
+      else
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Bool)
+            bits k
+        let bits1 := index_mut_back true
+        ok (cont (bits1, false, k))
+    else ok (done (bits, carry))
+  else ok (done (bits, carry))
+
+/-- [exact::factored::next_assignment]: loop 0:
+    Source: 'exact/src/factored.rs', lines 335:4-343:5 -/
+@[rust_loop]
+def factored.next_assignment_loop
+  (bits : alloc.vec.Vec Bool) (carry : Bool) (k : Std.Usize) :
+  Result ((alloc.vec.Vec Bool) × Bool)
+  := do
+  loop
+    (fun (bits1, carry1, k1) => factored.next_assignment_loop.body bits1 carry1
+      k1)
+    (bits, carry, k)
+
+/-- [exact::factored::next_assignment]:
+    Source: 'exact/src/factored.rs', lines 331:0-345:1 -/
+def factored.next_assignment
+  (bits : alloc.vec.Vec Bool) : Result (Bool × (alloc.vec.Vec Bool)) := do
+  let (bits1, carry) ← factored.next_assignment_loop bits true 0#usize
+  ok (¬ carry, bits1)
+
+/-- [exact::factored::all_set]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 350:4-357:1 -/
+@[rust_loop_body]
+def factored.all_set_loop.body
+  (fills : Slice Bool) (legs : Slice Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i := Slice.len legs
+  if k < i
+  then
+    let i1 ← Slice.index_usize legs k
+    let b ← Slice.index_usize fills i1
+    if b
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else ok (done false)
+  else ok (done true)
+
+/-- [exact::factored::all_set]: loop 0:
+    Source: 'exact/src/factored.rs', lines 350:4-357:1 -/
+@[rust_loop]
+def factored.all_set_loop
+  (fills : Slice Bool) (legs : Slice Std.Usize) (k : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun k1 => factored.all_set_loop.body fills legs k1)
+    k
+
+/-- [exact::factored::all_set]:
+    Source: 'exact/src/factored.rs', lines 348:0-357:1 -/
+@[reducible]
+def factored.all_set
+  (fills : Slice Bool) (legs : Slice Std.Usize) : Result Bool := do
+  factored.all_set_loop fills legs 0#usize
+
+/-- [exact::factored::join_term]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 423:4-427:5 -/
+@[rust_loop_body]
+def factored.join_term_loop.body
+  (legs : Slice Std.Usize) («to» : Std.Usize)
+  (labels : alloc.vec.Vec Std.Usize) (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
+    Std.Usize))
+  := do
+  let i := Slice.len legs
+  if k < i
+  then
+    let i1 ← Slice.index_usize legs k
+    let «from» ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        labels i1
+    let labels1 ← factored.relabel labels «from» «to»
+    let k1 ← k + 1#usize
+    ok (cont (labels1, k1))
+  else ok (done labels)
+
+/-- [exact::factored::join_term]: loop 0:
+    Source: 'exact/src/factored.rs', lines 423:4-427:5 -/
+@[rust_loop]
+def factored.join_term_loop
+  (legs : Slice Std.Usize) (labels : alloc.vec.Vec Std.Usize)
+  («to» : Std.Usize) (k : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  loop
+    (fun (labels1, k1) => factored.join_term_loop.body legs «to» labels1 k1)
+    (labels, k)
+
+/-- [exact::factored::join_term]:
+    Source: 'exact/src/factored.rs', lines 419:0-429:1 -/
+def factored.join_term
+  (legs : Slice Std.Usize) (labels : alloc.vec.Vec Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  let i ← Slice.index_usize legs 0#usize
+  let «to» ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+      labels i
+  factored.join_term_loop legs labels «to» 1#usize
+
+/-- [exact::factored::couple_legs]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 408:4-414:5 -/
+@[rust_loop_body]
+def factored.couple_legs_loop.body
+  (scope : factored.FactoredScope) (last : Std.Usize)
+  (labels : alloc.vec.Vec Std.Usize) (coupled : Bool) (t : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Bool × Std.Usize) (Bool ×
+    (alloc.vec.Vec Std.Usize)))
+  := do
+  if t < last
+  then
+    let ft ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredTerm) scope.terms t
+    let i := alloc.vec.Vec.len ft.legs
+    let (labels1, coupled1) ←
+      if i > 1#usize
+      then
+        do
+        let s := alloc.vec.Vec.deref ft.legs
+        let labels2 ← factored.join_term s labels
+        ok (labels2, true)
+      else ok (labels, coupled)
+    let t1 ← t + 1#usize
+    ok (cont (labels1, coupled1, t1))
+  else ok (done (coupled, labels))
+
+/-- [exact::factored::couple_legs]: loop 0:
+    Source: 'exact/src/factored.rs', lines 408:4-414:5 -/
+@[rust_loop]
+def factored.couple_legs_loop
+  (scope : factored.FactoredScope) (last : Std.Usize)
+  (labels : alloc.vec.Vec Std.Usize) (coupled : Bool) (t : Std.Usize) :
+  Result (Bool × (alloc.vec.Vec Std.Usize))
+  := do
+  loop
+    (fun (labels1, coupled1, t1) => factored.couple_legs_loop.body scope last
+      labels1 coupled1 t1)
+    (labels, coupled, t)
+
+/-- [exact::factored::couple_legs]:
+    Source: 'exact/src/factored.rs', lines 404:0-416:1 -/
+@[reducible]
+def factored.couple_legs
+  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
+  (labels : alloc.vec.Vec Std.Usize) :
+  Result (Bool × (alloc.vec.Vec Std.Usize))
+  := do
+  factored.couple_legs_loop scope last labels false first
+
+/-- [exact::factored::label_count]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 435:4-438:5 -/
+@[rust_loop_body]
+def factored.label_count_loop.body
+  (labels : Slice Std.Usize) (label : Std.Usize) (count : Std.Usize)
+  (l : Std.Usize) :
+  Result (ControlFlow (Std.Usize × Std.Usize) Std.Usize)
+  := do
+  let i := Slice.len labels
+  if l < i
+  then
+    let i1 ← Slice.index_usize labels l
+    let count1 ← if i1 = label
+                   then count + 1#usize
+                   else ok count
+    let l1 ← l + 1#usize
+    ok (cont (count1, l1))
+  else ok (done count)
+
+/-- [exact::factored::label_count]: loop 0:
+    Source: 'exact/src/factored.rs', lines 435:4-438:5 -/
+@[rust_loop]
+def factored.label_count_loop
+  (labels : Slice Std.Usize) (label : Std.Usize) (count : Std.Usize)
+  (l : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun (count1, l1) => factored.label_count_loop.body labels label count1 l1)
+    (count, l)
+
+/-- [exact::factored::label_count]:
+    Source: 'exact/src/factored.rs', lines 432:0-440:1 -/
+@[reducible]
+def factored.label_count
+  (labels : Slice Std.Usize) (label : Std.Usize) : Result Std.Usize := do
+  factored.label_count_loop labels label 0#usize 0#usize
+
+/-- [exact::factored::alone_minimum]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 448:4-453:5 -/
+@[rust_loop_body]
+def factored.alone_minimum_loop.body
+  (linear : Slice num.Q) (labels : Slice Std.Usize) (value : num.Q)
+  (fills : alloc.vec.Vec Bool) (l : Std.Usize) :
+  Result (ControlFlow (num.Q × (alloc.vec.Vec Bool) × Std.Usize) (num.Q ×
+    (alloc.vec.Vec Bool)))
+  := do
+  let i := Slice.len linear
+  if l < i
+  then
+    let i1 ← Slice.index_usize labels l
+    let i2 ← factored.label_count labels i1
+    let take ←
+      if i2 = 1#usize
+      then do
+           let q ← Slice.index_usize linear l
+           num.Q.is_negative q
+      else ok false
+    let value1 ←
+      if take
+      then do
+           let q ← Slice.index_usize linear l
+           num.Q.add value q
+      else ok value
+    let fills1 ← alloc.vec.Vec.push fills take
+    let l1 ← l + 1#usize
+    ok (cont (value1, fills1, l1))
+  else ok (done (value, fills))
+
+/-- [exact::factored::alone_minimum]: loop 0:
+    Source: 'exact/src/factored.rs', lines 448:4-453:5 -/
+@[rust_loop]
+def factored.alone_minimum_loop
+  (linear : Slice num.Q) (labels : Slice Std.Usize) (value : num.Q)
+  (fills : alloc.vec.Vec Bool) (l : Std.Usize) :
+  Result (num.Q × (alloc.vec.Vec Bool))
+  := do
+  loop
+    (fun (value1, fills1, l1) => factored.alone_minimum_loop.body linear labels
+      value1 fills1 l1)
+    (value, fills, l)
+
+/-- [exact::factored::alone_minimum]:
+    Source: 'exact/src/factored.rs', lines 444:0-455:1 -/
+@[reducible]
+def factored.alone_minimum
+  (linear : Slice num.Q) (labels : Slice Std.Usize) (constant : num.Q) :
+  Result (num.Q × (alloc.vec.Vec Bool))
+  := do
+  factored.alone_minimum_loop linear labels constant (alloc.vec.Vec.new Bool)
+    0#usize
+
+/-- [exact::factored::members_of]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 461:4-466:5 -/
+@[rust_loop_body]
+def factored.members_of_loop.body
+  (labels : Slice Std.Usize) (label : Std.Usize)
+  (members : alloc.vec.Vec Std.Usize) (l : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
+    Std.Usize))
+  := do
+  let i := Slice.len labels
+  if l < i
+  then
+    let i1 ← Slice.index_usize labels l
+    let members1 ←
+      if i1 = label
+      then alloc.vec.Vec.push members l
+      else ok members
+    let l1 ← l + 1#usize
+    ok (cont (members1, l1))
+  else ok (done members)
+
+/-- [exact::factored::members_of]: loop 0:
+    Source: 'exact/src/factored.rs', lines 461:4-466:5 -/
+@[rust_loop]
+def factored.members_of_loop
+  (labels : Slice Std.Usize) (label : Std.Usize)
+  (members : alloc.vec.Vec Std.Usize) (l : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  loop
+    (fun (members1, l1) => factored.members_of_loop.body labels label members1
+      l1)
+    (members, l)
+
+/-- [exact::factored::members_of]:
+    Source: 'exact/src/factored.rs', lines 458:0-468:1 -/
+@[reducible]
+def factored.members_of
+  (labels : Slice Std.Usize) (label : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  factored.members_of_loop labels label (alloc.vec.Vec.new Std.Usize) 0#usize
+
+/-- [exact::factored::with_bits]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 474:4-477:5 -/
+@[rust_loop_body]
+def factored.with_bits_loop0.body
+  (fills : Slice Bool) (trial : alloc.vec.Vec Bool) (l : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) (alloc.vec.Vec Bool))
+  := do
+  let i := Slice.len fills
+  if l < i
+  then
+    let b ← Slice.index_usize fills l
+    let trial1 ← alloc.vec.Vec.push trial b
+    let l1 ← l + 1#usize
+    ok (cont (trial1, l1))
+  else ok (done trial)
+
+/-- [exact::factored::with_bits]: loop 0:
+    Source: 'exact/src/factored.rs', lines 474:4-477:5 -/
+@[rust_loop]
+def factored.with_bits_loop0
+  (fills : Slice Bool) (trial : alloc.vec.Vec Bool) (l : Std.Usize) :
+  Result (alloc.vec.Vec Bool)
+  := do
+  loop
+    (fun (trial1, l1) => factored.with_bits_loop0.body fills trial1 l1)
+    (trial, l)
+
+/-- [exact::factored::with_bits]: loop body 1:
+    Source: 'exact/src/factored.rs', lines 479:4-482:5 -/
+@[rust_loop_body]
+def factored.with_bits_loop1.body
+  (members : Slice Std.Usize) (bits : Slice Bool) (trial : alloc.vec.Vec Bool)
+  (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) (alloc.vec.Vec Bool))
+  := do
+  let i := Slice.len members
+  if k < i
+  then
+    let b ← Slice.index_usize bits k
+    let i1 ← Slice.index_usize members k
+    let (_, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Bool)
+        trial i1
+    let k1 ← k + 1#usize
+    let trial1 := index_mut_back b
+    ok (cont (trial1, k1))
+  else ok (done trial)
+
+/-- [exact::factored::with_bits]: loop 1:
+    Source: 'exact/src/factored.rs', lines 479:4-482:5 -/
+@[rust_loop]
+def factored.with_bits_loop1
+  (members : Slice Std.Usize) (bits : Slice Bool) (trial : alloc.vec.Vec Bool)
+  (k : Std.Usize) :
+  Result (alloc.vec.Vec Bool)
+  := do
+  loop
+    (fun (trial1, k1) => factored.with_bits_loop1.body members bits trial1 k1)
+    (trial, k)
+
+/-- [exact::factored::with_bits]:
+    Source: 'exact/src/factored.rs', lines 471:0-484:1 -/
+def factored.with_bits
+  (fills : Slice Bool) (members : Slice Std.Usize) (bits : Slice Bool) :
+  Result (alloc.vec.Vec Bool)
+  := do
+  let trial ← factored.with_bits_loop0 fills (alloc.vec.Vec.new Bool) 0#usize
+  factored.with_bits_loop1 members bits trial 0#usize
+
+/-- [exact::factored::bits_linear]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 490:4-493:5 -/
+@[rust_loop_body]
+def factored.bits_linear_loop.body
+  (linear : Slice num.Q) (members : Slice Std.Usize) (bits : Slice Bool)
+  (part : num.Q) (k : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) num.Q)
+  := do
+  let i := Slice.len members
+  if k < i
+  then
+    let b ← Slice.index_usize bits k
+    let part1 ←
+      if b
+      then
+        do
+        let i1 ← Slice.index_usize members k
+        let q ← Slice.index_usize linear i1
+        num.Q.add part q
+      else ok part
+    let k1 ← k + 1#usize
+    ok (cont (part1, k1))
+  else ok (done part)
+
+/-- [exact::factored::bits_linear]: loop 0:
+    Source: 'exact/src/factored.rs', lines 490:4-493:5 -/
+@[rust_loop]
+def factored.bits_linear_loop
+  (linear : Slice num.Q) (members : Slice Std.Usize) (bits : Slice Bool)
+  (part : num.Q) (k : Std.Usize) :
+  Result num.Q
+  := do
+  loop
+    (fun (part1, k1) => factored.bits_linear_loop.body linear members bits
+      part1 k1)
+    (part, k)
+
+/-- [exact::factored::bits_linear]:
+    Source: 'exact/src/factored.rs', lines 487:0-495:1 -/
+def factored.bits_linear
+  (linear : Slice num.Q) (members : Slice Std.Usize) (bits : Slice Bool) :
+  Result num.Q
+  := do
+  let part ← num.Q.zero
+  factored.bits_linear_loop linear members bits part 0#usize
+
+/-- [exact::factored::coupling_part]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 511:4-521:5 -/
+@[rust_loop_body]
+def factored.coupling_part_loop.body
+  (scope : factored.FactoredScope) (last : Std.Usize) (duals : Slice num.Q)
+  (labels : Slice Std.Usize) (root : Std.Usize) (trial : Slice Bool)
+  (part : num.Q) (t : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) num.Q)
+  := do
+  if t < last
+  then
+    let ft ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredTerm) scope.terms t
+    let i := alloc.vec.Vec.len ft.legs
+    let counted ←
+      if i > 1#usize
+      then
+        do
+        let i1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+            ft.legs 0#usize
+        let i2 ← Slice.index_usize labels i1
+        if i2 = root
+        then let s := alloc.vec.Vec.deref ft.legs
+             factored.all_set trial s
+        else ok false
+      else ok false
+    let part1 ←
+      if counted
+      then
+        do
+        let q ← Slice.index_usize duals ft.row
+        let q1 ← num.Q.mul q ft.coefficient
+        num.Q.sub part q1
+      else ok part
+    let t1 ← t + 1#usize
+    ok (cont (part1, t1))
+  else ok (done part)
+
+/-- [exact::factored::coupling_part]: loop 0:
+    Source: 'exact/src/factored.rs', lines 511:4-521:5 -/
+@[rust_loop]
+def factored.coupling_part_loop
+  (scope : factored.FactoredScope) (last : Std.Usize) (duals : Slice num.Q)
+  (labels : Slice Std.Usize) (root : Std.Usize) (trial : Slice Bool)
+  (part : num.Q) (t : Std.Usize) :
+  Result num.Q
+  := do
+  loop
+    (fun (part1, t1) => factored.coupling_part_loop.body scope last duals
+      labels root trial part1 t1)
+    (part, t)
+
+/-- [exact::factored::coupling_part]:
+    Source: 'exact/src/factored.rs', lines 500:0-523:1 -/
+def factored.coupling_part
+  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
+  (duals : Slice num.Q) (labels : Slice Std.Usize) (root : Std.Usize)
+  (trial : Slice Bool) :
+  Result num.Q
+  := do
+  let part ← num.Q.zero
+  factored.coupling_part_loop scope last duals labels root trial part first
+
+/-- [exact::factored::component_minimum]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 541:4-544:5 -/
+@[rust_loop_body]
+def factored.component_minimum_loop0.body
+  (members : Slice Std.Usize) (bits : alloc.vec.Vec Bool) (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) (alloc.vec.Vec Bool))
+  := do
+  let i := Slice.len members
+  if k < i
+  then
+    let bits1 ← alloc.vec.Vec.push bits false
+    let k1 ← k + 1#usize
+    ok (cont (bits1, k1))
+  else ok (done bits)
+
+/-- [exact::factored::component_minimum]: loop 0:
+    Source: 'exact/src/factored.rs', lines 541:4-544:5 -/
+@[rust_loop]
+def factored.component_minimum_loop0
+  (members : Slice Std.Usize) (bits : alloc.vec.Vec Bool) (k : Std.Usize) :
+  Result (alloc.vec.Vec Bool)
+  := do
+  loop
+    (fun (bits1, k1) => factored.component_minimum_loop0.body members bits1 k1)
+    (bits, k)
+
+/-- [exact::factored::component_minimum]: loop body 1:
+    Source: 'exact/src/factored.rs', lines 549:4-560:5 -/
+@[rust_loop_body]
+def factored.component_minimum_loop1.body
+  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
+  (duals : Slice num.Q) (linear : Slice num.Q) (labels : Slice Std.Usize)
+  (root : Std.Usize) (members : Slice Std.Usize) (fills : Slice Bool)
+  (bits : alloc.vec.Vec Bool) (best : num.Q) (best_bits : alloc.vec.Vec Bool)
+  (visited : Bool) (more : Bool) :
+  Result (ControlFlow ((alloc.vec.Vec Bool) × num.Q × (alloc.vec.Vec Bool) ×
+    Bool × Bool) (num.Q × (alloc.vec.Vec Bool)))
+  := do
+  if more
+  then
+    let s := alloc.vec.Vec.deref bits
+    let trial ← factored.with_bits fills members s
+    let s1 := alloc.vec.Vec.deref bits
+    let q ← factored.bits_linear linear members s1
+    let s2 := alloc.vec.Vec.deref trial
+    let q1 ← factored.coupling_part scope first last duals labels root s2
+    let part ← num.Q.add q q1
+    let better ← if visited
+                   then factored.lt part best
+                   else ok true
+    let best1 ←
+      if better
+      then num.Q.Insts.CoreCloneClone.clone part
+      else ok best
+    let best_bits1 ←
+      if better
+      then alloc.vec.CloneVec.clone core.clone.CloneBool bits
+      else ok best_bits
+    let (moved, advanced) ← factored.next_assignment bits
+    ok (cont (advanced, best1, best_bits1, true, moved))
+  else ok (done (best, best_bits))
+
+/-- [exact::factored::component_minimum]: loop 1:
+    Source: 'exact/src/factored.rs', lines 549:4-560:5 -/
+@[rust_loop]
+def factored.component_minimum_loop1
+  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
+  (duals : Slice num.Q) (linear : Slice num.Q) (labels : Slice Std.Usize)
+  (root : Std.Usize) (members : Slice Std.Usize) (fills : Slice Bool)
+  (bits : alloc.vec.Vec Bool) (best : num.Q) (best_bits : alloc.vec.Vec Bool)
+  (visited : Bool) (more : Bool) :
+  Result (num.Q × (alloc.vec.Vec Bool))
+  := do
+  loop
+    (fun (bits1, best1, best_bits1, visited1, more1) =>
+      factored.component_minimum_loop1.body scope first last duals linear
+      labels root members fills bits1 best1 best_bits1 visited1 more1)
+    (bits, best, best_bits, visited, more)
+
+/-- [exact::factored::component_minimum]:
+    Source: 'exact/src/factored.rs', lines 528:0-562:1 -/
+def factored.component_minimum
+  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
+  (duals : Slice num.Q) (linear : Slice num.Q) (labels : Slice Std.Usize)
+  (root : Std.Usize) (members : Slice Std.Usize) (fills : Slice Bool) :
+  Result (num.Q × (alloc.vec.Vec Bool))
+  := do
+  let bits ←
+    factored.component_minimum_loop0 members (alloc.vec.Vec.new Bool) 0#usize
+  let best ← num.Q.zero
+  let best_bits ← alloc.vec.CloneVec.clone core.clone.CloneBool bits
+  factored.component_minimum_loop1 scope first last duals linear labels root
+    members fills bits best best_bits false true
+
+/-- [exact::factored::components_minimum]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 579:4-589:5 -/
+@[rust_loop_body]
+def factored.components_minimum_loop.body
+  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
+  (duals : Slice num.Q) (linear : Slice num.Q) (labels : Slice Std.Usize)
+  (value : num.Q) (fills : alloc.vec.Vec Bool) (root : Std.Usize) :
+  Result (ControlFlow (num.Q × (alloc.vec.Vec Bool) × Std.Usize) (num.Q ×
+    (alloc.vec.Vec Bool)))
+  := do
+  let i := Slice.len labels
+  if root < i
+  then
+    let members ← factored.members_of labels root
+    let i1 := alloc.vec.Vec.len members
+    let (value1, fills1) ←
+      if i1 > 1#usize
+      then
+        do
+        let s := alloc.vec.Vec.deref members
+        let s1 := alloc.vec.Vec.deref fills
+        let (best, bits) ←
+          factored.component_minimum scope first last duals linear labels root
+            s s1
+        let value2 ← num.Q.add value best
+        let s2 := alloc.vec.Vec.deref fills
+        let s3 := alloc.vec.Vec.deref members
+        let s4 := alloc.vec.Vec.deref bits
+        let fills2 ← factored.with_bits s2 s3 s4
+        ok (value2, fills2)
+      else ok (value, fills)
+    let root1 ← root + 1#usize
+    ok (cont (value1, fills1, root1))
+  else ok (done (value, fills))
+
+/-- [exact::factored::components_minimum]: loop 0:
+    Source: 'exact/src/factored.rs', lines 579:4-589:5 -/
+@[rust_loop]
+def factored.components_minimum_loop
+  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
+  (duals : Slice num.Q) (linear : Slice num.Q) (labels : Slice Std.Usize)
+  (value : num.Q) (fills : alloc.vec.Vec Bool) (root : Std.Usize) :
+  Result (num.Q × (alloc.vec.Vec Bool))
+  := do
+  loop
+    (fun (value1, fills1, root1) => factored.components_minimum_loop.body scope
+      first last duals linear labels value1 fills1 root1)
+    (value, fills, root)
+
+/-- [exact::factored::components_minimum]:
+    Source: 'exact/src/factored.rs', lines 566:0-591:1 -/
+@[reducible]
+def factored.components_minimum
+  (scope : factored.FactoredScope) (first : Std.Usize) (last : Std.Usize)
+  (duals : Slice num.Q) (linear : Slice num.Q) (labels : Slice Std.Usize)
+  (value : num.Q) (fills : alloc.vec.Vec Bool) :
+  Result (num.Q × (alloc.vec.Vec Bool))
+  := do
+  factored.components_minimum_loop scope first last duals linear labels value
+    fills 0#usize
+
+/-- [exact::factored::world_minimum]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 611:4-614:5 -/
+@[rust_loop_body]
+def factored.world_minimum_loop.body
+  (n : Std.Usize) (labels : alloc.vec.Vec Std.Usize) (l : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
+    Std.Usize))
+  := do
+  if l < n
+  then
+    let labels1 ← alloc.vec.Vec.push labels l
+    let l1 ← l + 1#usize
+    ok (cont (labels1, l1))
+  else ok (done labels)
+
+/-- [exact::factored::world_minimum]: loop 0:
+    Source: 'exact/src/factored.rs', lines 611:4-614:5 -/
+@[rust_loop]
+def factored.world_minimum_loop
+  (n : Std.Usize) (labels : alloc.vec.Vec Std.Usize) (l : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  loop
+    (fun (labels1, l1) => factored.world_minimum_loop.body n labels1 l1)
+    (labels, l)
+
+/-- [exact::factored::world_minimum]:
+    Source: 'exact/src/factored.rs', lines 596:0-621:1 -/
+def factored.world_minimum
+  (scope : factored.FactoredScope) (world : Std.Usize) (first : Std.Usize)
+  (last : Std.Usize) (slope : num.Q) (candidate : Slice num.Q)
+  (duals : Slice num.Q) :
+  Result (num.Q × (alloc.vec.Vec Bool))
+  := do
+  let n := alloc.vec.Vec.len scope.legs
+  let linear ← factored.leg_linear scope world slope candidate
+  let q ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+      scope.base world
+  let q1 ← num.Q.mul slope q
+  let q2 ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+      scope.continuation world
+  let start ← num.Q.add q1 q2
+  let (constant, linear1) ←
+    factored.fold_unary_terms scope first last duals start linear
+  let labels ←
+    factored.world_minimum_loop n (alloc.vec.Vec.new Std.Usize) 0#usize
+  let (coupled, labels1) ← factored.couple_legs scope first last labels
+  let s := alloc.vec.Vec.deref linear1
+  let s1 := alloc.vec.Vec.deref labels1
+  let (value, fills) ← factored.alone_minimum s s1 constant
+  if coupled
+  then
+    let s2 := alloc.vec.Vec.deref linear1
+    let s3 := alloc.vec.Vec.deref labels1
+    factored.components_minimum scope first last duals s2 s3 value fills
+  else ok (value, fills)
+
+/-- [exact::factored::world_terms_start]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 636:4-638:5 -/
+@[rust_loop_body]
+def factored.world_terms_start_loop.body
+  (scope : factored.FactoredScope) (world : Std.Usize) (t : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := alloc.vec.Vec.len scope.terms
+  if t < i
+  then
+    let ft ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredTerm) scope.terms t
+    if ft.world < world
+    then let t1 ← t + 1#usize
+         ok (cont t1)
+    else ok (done t)
+  else ok (done t)
+
+/-- [exact::factored::world_terms_start]: loop 0:
+    Source: 'exact/src/factored.rs', lines 636:4-638:5 -/
+@[rust_loop]
+def factored.world_terms_start_loop
+  (scope : factored.FactoredScope) (world : Std.Usize) (t : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun t1 => factored.world_terms_start_loop.body scope world t1)
+    t
+
+/-- [exact::factored::world_terms_start]:
+    Source: 'exact/src/factored.rs', lines 634:0-640:1 -/
+@[reducible]
+def factored.world_terms_start
+  (scope : factored.FactoredScope) (world : Std.Usize) : Result Std.Usize := do
+  factored.world_terms_start_loop scope world 0#usize
+
+/-- [exact::factored::world_least]:
+    Source: 'exact/src/factored.rs', lines 644:0-656:1 -/
+def factored.world_least
+  (scope : factored.FactoredScope) (world : Std.Usize) (first : Std.Usize)
+  (last : Std.Usize) (slope : num.Q) (candidate : Slice num.Q)
+  (duals : Slice num.Q) :
+  Result num.Q
+  := do
+  let (value, _) ←
+    factored.world_minimum scope world first last slope candidate duals
+  ok value
+
+/-- [exact::factored::scope_argmin]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 665:4-673:5 -/
+@[rust_loop_body]
+def factored.scope_argmin_loop.body
+  (scope : factored.FactoredScope) (slope : num.Q) (candidate : Slice num.Q)
+  (duals : Slice num.Q) (t : Std.Usize) (best_value : num.Q)
+  (best_world : Std.Usize) (w : Std.Usize) :
+  Result (ControlFlow (Std.Usize × num.Q × Std.Usize × Std.Usize) (Std.Usize
+    × num.Q))
+  := do
+  if w < scope.worlds
+  then
+    let t1 ← factored.world_terms_end scope t w
+    let value ← factored.world_least scope w t t1 slope candidate duals
+    let better ← factored.lt value best_value
+    let best_world1 ← if better
+                        then ok w
+                        else ok best_world
+    let best_value1 ←
+      if better
+      then num.Q.Insts.CoreCloneClone.clone value
+      else ok best_value
+    let w1 ← w + 1#usize
+    ok (cont (t1, best_value1, best_world1, w1))
+  else ok (done (best_world, best_value))
+
+/-- [exact::factored::scope_argmin]: loop 0:
+    Source: 'exact/src/factored.rs', lines 665:4-673:5 -/
+@[rust_loop]
+def factored.scope_argmin_loop
+  (scope : factored.FactoredScope) (slope : num.Q) (candidate : Slice num.Q)
+  (duals : Slice num.Q) (t : Std.Usize) (best_value : num.Q)
+  (best_world : Std.Usize) (w : Std.Usize) :
+  Result (Std.Usize × num.Q)
+  := do
+  loop
+    (fun (t1, best_value1, best_world1, w1) => factored.scope_argmin_loop.body
+      scope slope candidate duals t1 best_value1 best_world1 w1)
+    (t, best_value, best_world, w)
+
+/-- [exact::factored::scope_argmin]:
+    Source: 'exact/src/factored.rs', lines 660:0-675:1 -/
+def factored.scope_argmin
+  (scope : factored.FactoredScope) (slope : num.Q) (candidate : Slice num.Q)
+  (duals : Slice num.Q) :
+  Result (Std.Usize × num.Q)
+  := do
+  let t ← factored.world_terms_end scope 0#usize 0#usize
+  let best_value ←
+    factored.world_least scope 0#usize 0#usize t slope candidate duals
+  factored.scope_argmin_loop scope slope candidate duals t best_value 0#usize
+    1#usize
+
+/-- [exact::factored::at_world]:
+    Source: 'exact/src/factored.rs', lines 678:0-683:1
+    Visibility: public -/
+def factored.at_world
+  (scope : factored.FactoredScope) (world : Std.Usize) (slope : num.Q)
+  (candidate : Slice num.Q) (duals : Slice num.Q) :
+  Result factored.ScopeMinimum
+  := do
+  let first ← factored.world_terms_start scope world
+  let last ← factored.world_terms_end scope first world
+  let (value, fills) ←
+    factored.world_minimum scope world first last slope candidate duals
+  ok { value, world, fills }
+
+/-- [exact::factored::scope_minimum]:
+    Source: 'exact/src/factored.rs', lines 688:0-704:1
+    Visibility: public -/
+def factored.scope_minimum
+  (scope : factored.FactoredScope) (slope : num.Q) (candidate : Slice num.Q)
+  (duals : Slice num.Q) :
+  Result factored.ScopeMinimum
+  := do
+  if scope.worlds = 0#usize
+  then
+    let q ← num.Q.zero
+    ok { value := q, world := 0#usize, fills := (alloc.vec.Vec.new Bool) }
+  else
+    let (world, least) ← factored.scope_argmin scope slope candidate duals
+    let _ ← num.Q.is_zero least
+    factored.at_world scope world slope candidate duals
+
+/-- [exact::factored::secant_minimum]: loop body 1:
+    Source: 'exact/src/factored.rs', lines 778:8-783:9
+    Visibility: public -/
+@[rust_loop_body]
+def factored.secant_minimum_loop0_loop0.body
+  (slope : num.Q) (candidate : Slice num.Q) (duals : Slice num.Q)
+  (scope : factored.FactoredScope) (values : alloc.vec.Vec num.Q)
+  (w : Std.Usize) (first : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize × Std.Usize)
+    (alloc.vec.Vec num.Q))
+  := do
+  if w < scope.worlds
+  then
+    let last ← factored.world_terms_end scope first w
+    let q ← factored.world_least scope w first last slope candidate duals
+    let values1 ← alloc.vec.Vec.push values q
+    let w1 ← w + 1#usize
+    ok (cont (values1, w1, last))
+  else ok (done values)
+
+/-- [exact::factored::secant_minimum]: loop 1:
+    Source: 'exact/src/factored.rs', lines 778:8-783:9
+    Visibility: public -/
+@[rust_loop]
+def factored.secant_minimum_loop0_loop0
+  (slope : num.Q) (candidate : Slice num.Q) (duals : Slice num.Q)
+  (scope : factored.FactoredScope) (values : alloc.vec.Vec num.Q)
+  (w : Std.Usize) (first : Std.Usize) :
+  Result (alloc.vec.Vec num.Q)
+  := do
+  loop
+    (fun (values1, w1, first1) => factored.secant_minimum_loop0_loop0.body
+      slope candidate duals scope values1 w1 first1)
+    (values, w, first)
+
+/-- [exact::factored::secant_minimum]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 773:4-786:5
+    Visibility: public -/
+@[rust_loop_body]
+def factored.secant_minimum_loop0.body
+  (v : alloc.vec.Vec factored.FactoredScope) (slope : num.Q)
+  (candidate : Slice num.Q) (duals : Slice num.Q)
+  (rows : alloc.vec.Vec (alloc.vec.Vec num.Q)) (s : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (alloc.vec.Vec num.Q)) × Std.Usize)
+    (alloc.vec.Vec (alloc.vec.Vec num.Q)))
+  := do
+  let i := alloc.vec.Vec.len v
+  if s < i
+  then
+    let scope ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        factored.FactoredScope) v s
+    let values ←
+      factored.secant_minimum_loop0_loop0 slope candidate duals scope
+        (alloc.vec.Vec.new num.Q) 0#usize 0#usize
+    let rows1 ← alloc.vec.Vec.push rows values
+    let s1 ← s + 1#usize
+    ok (cont (rows1, s1))
+  else ok (done rows)
+
+/-- [exact::factored::secant_minimum]: loop 0:
+    Source: 'exact/src/factored.rs', lines 773:4-786:5
+    Visibility: public -/
+@[rust_loop]
+def factored.secant_minimum_loop0
+  (v : alloc.vec.Vec factored.FactoredScope) (slope : num.Q)
+  (candidate : Slice num.Q) (duals : Slice num.Q)
+  (rows : alloc.vec.Vec (alloc.vec.Vec num.Q)) (s : Std.Usize) :
+  Result (alloc.vec.Vec (alloc.vec.Vec num.Q))
+  := do
+  loop
+    (fun (rows1, s1) => factored.secant_minimum_loop0.body v slope candidate
+      duals rows1 s1)
+    (rows, s)
+
+/-- [exact::factored::secant_minimum]:
+    Source: 'exact/src/factored.rs', lines 763:0-788:1
+    Visibility: public -/
+def factored.secant_minimum
+  (domain : factored.FactoredDomain) (intercept : num.Q) (slope : num.Q)
+  (candidate : Slice num.Q) (duals : Slice num.Q) :
+  Result num.Q
+  := do
+  let q ← num.Q.mul slope domain.free_wealth
+  let base ← num.Q.add intercept q
+  let rows ←
+    factored.secant_minimum_loop0 domain.scopes slope candidate duals
+      (alloc.vec.Vec.new (alloc.vec.Vec num.Q)) 0#usize
+  let s := alloc.vec.Vec.deref domain.atoms
+  let s1 := alloc.vec.Vec.deref rows
+  let q1 ← factored.joint.minimum s duals s1
+  num.Q.add base q1
+
+/-- [exact::factored::check_pieces]: loop body 0:
+    Source: 'exact/src/factored.rs', lines 798:4-811:1 -/
+@[rust_loop_body]
+def factored.check_pieces_loop.body
+  (domain : factored.FactoredDomain) (pieces : Slice (num.Q × num.Q))
+  (candidate : Slice num.Q) (dual : factored.FactoredDual) (k : Std.Usize) :
+  Result (ControlFlow Std.Usize (certificate.Verdict Bool))
+  := do
+  let i := Slice.len pieces
+  if k < i
+  then
+    let (intercept, slope) ← Slice.index_usize pieces k
+    let s := alloc.vec.Vec.deref dual.rows
+    let least ← factored.secant_minimum domain intercept slope candidate s
+    let b ← factored.le dual.normalization least
+    if b
+    then let k1 ← k + 1#usize
+         ok (cont k1)
+    else
+      let q ← num.Q.sub dual.normalization least
+      ok (done (certificate.Verdict.Refuted
+        certificate.WitnessKind.LpDualInfeasible (certificate.WitnessLoc.Index
+        k) q))
+  else ok (done (certificate.Verdict.Established true))
+
+/-- [exact::factored::check_pieces]: loop 0:
+    Source: 'exact/src/factored.rs', lines 798:4-811:1 -/
+@[rust_loop]
+def factored.check_pieces_loop
+  (domain : factored.FactoredDomain) (pieces : Slice (num.Q × num.Q))
+  (candidate : Slice num.Q) (dual : factored.FactoredDual) (k : Std.Usize) :
+  Result (certificate.Verdict Bool)
+  := do
+  loop
+    (fun k1 => factored.check_pieces_loop.body domain pieces candidate dual k1)
+    k
+
+/-- [exact::factored::check_pieces]:
+    Source: 'exact/src/factored.rs', lines 791:0-811:1 -/
+@[reducible]
+def factored.check_pieces
+  (domain : factored.FactoredDomain) (pieces : Slice (num.Q × num.Q))
+  (candidate : Slice num.Q) (dual : factored.FactoredDual) :
+  Result (certificate.Verdict Bool)
+  := do
+  factored.check_pieces_loop domain pieces candidate dual 0#usize
+
+/-- [exact::factored::check_factored_lower]:
+    Source: 'exact/src/factored.rs', lines 903:0-946:1
+    Visibility: public -/
+def factored.check_factored_lower
+  (domain : factored.FactoredDomain) (candidate : Slice num.Q)
+  (dual : factored.FactoredDual) :
+  Result (certificate.Verdict factored.CheckedFactored)
+  := do
+  let v ← factored.covered_secants domain candidate dual
+  match v with
+  | certificate.Verdict.Established checked =>
+    let s := alloc.vec.Vec.deref checked.pieces
+    let v1 ← factored.check_pieces domain s candidate dual
+    match v1 with
+    | certificate.Verdict.Established _ =>
+      let s1 := alloc.vec.Vec.deref dual.rows
+      let s2 := alloc.vec.Vec.deref domain.bounds
+      let lower ← factored.dual_value dual.normalization s1 s2
+      ok (certificate.Verdict.Established
+        {
+          lower,
+          wealth_min := checked.wealth_min,
+          wealth_max := checked.wealth_max
+        })
+    | certificate.Verdict.Refuted kind loc violation =>
+      ok (certificate.Verdict.Refuted kind loc violation)
+    | certificate.Verdict.Rejected reason =>
+      ok (certificate.Verdict.Rejected reason)
+  | certificate.Verdict.Refuted kind loc violation =>
+    ok (certificate.Verdict.Refuted kind loc violation)
+  | certificate.Verdict.Rejected reason =>
+    ok (certificate.Verdict.Rejected reason)
+
 /-- [exact::factored::point_fits]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 900:4-909:1 -/
+    Source: 'exact/src/factored.rs', lines 954:4-963:1 -/
 @[rust_loop_body]
 def factored.point_fits_loop.body
   (v : alloc.vec.Vec factored.FactoredScope) (v1 : alloc.vec.Vec Std.Usize)
@@ -19483,7 +21752,7 @@ def factored.point_fits_loop.body
   else ok (done true)
 
 /-- [exact::factored::point_fits]: loop 0:
-    Source: 'exact/src/factored.rs', lines 900:4-909:1 -/
+    Source: 'exact/src/factored.rs', lines 954:4-963:1 -/
 @[rust_loop]
 def factored.point_fits_loop
   (v : alloc.vec.Vec factored.FactoredScope) (v1 : alloc.vec.Vec Std.Usize)
@@ -19495,7 +21764,7 @@ def factored.point_fits_loop
     s
 
 /-- [exact::factored::point_fits]:
-    Source: 'exact/src/factored.rs', lines 895:0-909:1 -/
+    Source: 'exact/src/factored.rs', lines 949:0-963:1 -/
 def factored.point_fits
   (domain : factored.FactoredDomain) (point : factored.FactoredPoint) :
   Result Bool
@@ -19513,7 +21782,7 @@ def factored.point_fits
       factored.point_fits_loop domain.scopes point.worlds point.fills 0#usize
 
 /-- [exact::factored::scope_wealth]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 915:4-922:5 -/
+    Source: 'exact/src/factored.rs', lines 969:4-976:5 -/
 @[rust_loop_body]
 def factored.scope_wealth_loop.body
   (v : alloc.vec.Vec factored.FactoredLeg) (candidate : Slice num.Q)
@@ -19543,7 +21812,7 @@ def factored.scope_wealth_loop.body
   else ok (done wealth)
 
 /-- [exact::factored::scope_wealth]: loop 0:
-    Source: 'exact/src/factored.rs', lines 915:4-922:5 -/
+    Source: 'exact/src/factored.rs', lines 969:4-976:5 -/
 @[rust_loop]
 def factored.scope_wealth_loop
   (v : alloc.vec.Vec factored.FactoredLeg) (candidate : Slice num.Q)
@@ -19556,7 +21825,7 @@ def factored.scope_wealth_loop
     (wealth, l)
 
 /-- [exact::factored::scope_wealth]:
-    Source: 'exact/src/factored.rs', lines 912:0-924:1 -/
+    Source: 'exact/src/factored.rs', lines 966:0-978:1 -/
 def factored.scope_wealth
   (scope : factored.FactoredScope) (candidate : Slice num.Q) (w : Std.Usize)
   (fills : Slice Bool) :
@@ -19569,7 +21838,7 @@ def factored.scope_wealth
   factored.scope_wealth_loop scope.legs candidate w fills wealth 0#usize
 
 /-- [exact::factored::scope_activity]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 930:4-939:5 -/
+    Source: 'exact/src/factored.rs', lines 984:4-993:5 -/
 @[rust_loop_body]
 def factored.scope_activity_loop.body
   (scope : factored.FactoredScope) (w : Std.Usize) (fills : Slice Bool)
@@ -19611,7 +21880,7 @@ def factored.scope_activity_loop.body
   else ok (done rows)
 
 /-- [exact::factored::scope_activity]: loop 0:
-    Source: 'exact/src/factored.rs', lines 930:4-939:5 -/
+    Source: 'exact/src/factored.rs', lines 984:4-993:5 -/
 @[rust_loop]
 def factored.scope_activity_loop
   (scope : factored.FactoredScope) (w : Std.Usize) (fills : Slice Bool)
@@ -19624,7 +21893,7 @@ def factored.scope_activity_loop
     (rows, t)
 
 /-- [exact::factored::scope_activity]:
-    Source: 'exact/src/factored.rs', lines 927:0-941:1 -/
+    Source: 'exact/src/factored.rs', lines 981:0-995:1 -/
 @[reducible]
 def factored.scope_activity
   (scope : factored.FactoredScope) (w : Std.Usize) (fills : Slice Bool)
@@ -19634,7 +21903,7 @@ def factored.scope_activity
   factored.scope_activity_loop scope w fills rows 0#usize
 
 /-- [exact::factored::point_value]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 957:4-960:5
+    Source: 'exact/src/factored.rs', lines 1011:4-1014:5
     Visibility: public -/
 @[rust_loop_body]
 def factored.point_value_loop0.body
@@ -19652,7 +21921,7 @@ def factored.point_value_loop0.body
   else ok (done rows)
 
 /-- [exact::factored::point_value]: loop 0:
-    Source: 'exact/src/factored.rs', lines 957:4-960:5
+    Source: 'exact/src/factored.rs', lines 1011:4-1014:5
     Visibility: public -/
 @[rust_loop]
 def factored.point_value_loop0
@@ -19666,7 +21935,7 @@ def factored.point_value_loop0
     (rows, r)
 
 /-- [exact::factored::point_value]: loop body 1:
-    Source: 'exact/src/factored.rs', lines 962:4-969:5
+    Source: 'exact/src/factored.rs', lines 1016:4-1023:5
     Visibility: public -/
 @[rust_loop_body]
 def factored.point_value_loop1.body
@@ -19674,7 +21943,7 @@ def factored.point_value_loop1.body
   (point : factored.FactoredPoint) (wealth : num.Q) (continuation : num.Q)
   (rows : alloc.vec.Vec num.Q) (s : Std.Usize) :
   Result (ControlFlow (num.Q × num.Q × (alloc.vec.Vec num.Q) × Std.Usize)
-    (num.Q × num.Q × (alloc.vec.Vec num.Q)))
+    (factored.FactoredPoint × num.Q × num.Q × (alloc.vec.Vec num.Q)))
   := do
   let i := alloc.vec.Vec.len v
   if s < i
@@ -19699,17 +21968,17 @@ def factored.point_value_loop1.body
     let rows1 ← factored.scope_activity scope w s2 rows
     let s3 ← s + 1#usize
     ok (cont (wealth1, continuation1, rows1, s3))
-  else ok (done (wealth, continuation, rows))
+  else ok (done (point, wealth, continuation, rows))
 
 /-- [exact::factored::point_value]: loop 1:
-    Source: 'exact/src/factored.rs', lines 962:4-969:5
+    Source: 'exact/src/factored.rs', lines 1016:4-1023:5
     Visibility: public -/
 @[rust_loop]
 def factored.point_value_loop1
   (v : alloc.vec.Vec factored.FactoredScope) (candidate : Slice num.Q)
   (point : factored.FactoredPoint) (wealth : num.Q) (continuation : num.Q)
   (rows : alloc.vec.Vec num.Q) (s : Std.Usize) :
-  Result (num.Q × num.Q × (alloc.vec.Vec num.Q))
+  Result (factored.FactoredPoint × num.Q × num.Q × (alloc.vec.Vec num.Q))
   := do
   loop
     (fun (wealth1, continuation1, rows1, s1) => factored.point_value_loop1.body
@@ -19717,7 +21986,7 @@ def factored.point_value_loop1
     (wealth, continuation, rows, s)
 
 /-- [exact::factored::point_value]:
-    Source: 'exact/src/factored.rs', lines 945:0-973:1
+    Source: 'exact/src/factored.rs', lines 999:0-1027:1
     Visibility: public -/
 def factored.point_value
   (domain : factored.FactoredDomain) (candidate : Slice num.Q)
@@ -19727,19 +21996,26 @@ def factored.point_value
   let b ← factored.point_fits domain point
   if b
   then
-    let wealth ← num.Q.Insts.CoreCloneClone.clone domain.free_wealth
-    let continuation ← num.Q.zero
-    let rows ←
-      factored.point_value_loop0 continuation domain.bounds (alloc.vec.Vec.new
-        num.Q) 0#usize
-    let (wealth1, continuation1, rows1) ←
-      factored.point_value_loop1 domain.scopes candidate point wealth
-        continuation rows 0#usize
-    ok (opt.Opt.Some (wealth1, continuation1, rows1))
+    let b1 ← factored.joint.valid domain
+    if b1
+    then
+      let wealth ← num.Q.Insts.CoreCloneClone.clone domain.free_wealth
+      let continuation ← num.Q.zero
+      let rows ←
+        factored.point_value_loop0 continuation domain.bounds
+          (alloc.vec.Vec.new num.Q) 0#usize
+      let (point1, wealth1, continuation1, rows1) ←
+        factored.point_value_loop1 domain.scopes candidate point wealth
+          continuation rows 0#usize
+      let s := alloc.vec.Vec.deref domain.atoms
+      let s1 := alloc.vec.Vec.deref point1.worlds
+      let v ← factored.joint.activity s s1 rows1
+      ok (opt.Opt.Some (wealth1, continuation1, v))
+    else ok opt.Opt.None
   else ok opt.Opt.None
 
 /-- [exact::factored::law_total]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 978:4-981:5 -/
+    Source: 'exact/src/factored.rs', lines 1032:4-1035:5 -/
 @[rust_loop_body]
 def factored.law_total_loop.body
   (law : Slice num.Q) (total : num.Q) (j : Std.Usize) :
@@ -19755,7 +22031,7 @@ def factored.law_total_loop.body
   else ok (done total)
 
 /-- [exact::factored::law_total]: loop 0:
-    Source: 'exact/src/factored.rs', lines 978:4-981:5 -/
+    Source: 'exact/src/factored.rs', lines 1032:4-1035:5 -/
 @[rust_loop]
 def factored.law_total_loop
   (law : Slice num.Q) (total : num.Q) (j : Std.Usize) : Result num.Q := do
@@ -19764,13 +22040,13 @@ def factored.law_total_loop
     (total, j)
 
 /-- [exact::factored::law_total]:
-    Source: 'exact/src/factored.rs', lines 975:0-983:1 -/
+    Source: 'exact/src/factored.rs', lines 1029:0-1037:1 -/
 def factored.law_total (law : Slice num.Q) : Result num.Q := do
   let total ← num.Q.zero
   factored.law_total_loop law total 0#usize
 
 /-- [exact::factored::add_scaled]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 989:4-992:5 -/
+    Source: 'exact/src/factored.rs', lines 1043:4-1046:5 -/
 @[rust_loop_body]
 def factored.add_scaled_loop.body
   (activity : Slice num.Q) (mass : num.Q) (rows : alloc.vec.Vec num.Q)
@@ -19800,7 +22076,7 @@ def factored.add_scaled_loop.body
   else ok (done rows)
 
 /-- [exact::factored::add_scaled]: loop 0:
-    Source: 'exact/src/factored.rs', lines 989:4-992:5 -/
+    Source: 'exact/src/factored.rs', lines 1043:4-1046:5 -/
 @[rust_loop]
 def factored.add_scaled_loop
   (activity : Slice num.Q) (mass : num.Q) (rows : alloc.vec.Vec num.Q)
@@ -19812,7 +22088,7 @@ def factored.add_scaled_loop
     (rows, r)
 
 /-- [exact::factored::add_scaled]:
-    Source: 'exact/src/factored.rs', lines 986:0-994:1 -/
+    Source: 'exact/src/factored.rs', lines 1040:0-1048:1 -/
 @[reducible]
 def factored.add_scaled
   (rows : alloc.vec.Vec num.Q) (activity : Slice num.Q) (mass : num.Q) :
@@ -19821,14 +22097,15 @@ def factored.add_scaled
   factored.add_scaled_loop activity mass rows 0#usize
 
 /-- [exact::factored::law_value]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 1007:4-1010:5 -/
+    Source: 'exact/src/factored.rs', lines 1061:4-1064:5 -/
 @[rust_loop_body]
 def factored.law_value_loop0.body
   (domain : factored.FactoredDomain) (activity : alloc.vec.Vec num.Q)
   (r : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (num.Q ×
-    (alloc.vec.Vec factored.FactoredScope) × (alloc.vec.Vec num.Q) ×
-    Std.Usize × (alloc.vec.Vec num.Q)))
+  Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) ((alloc.vec.Vec
+    factored.joint.JointAtom) × num.Q × (alloc.vec.Vec
+    factored.FactoredScope) × (alloc.vec.Vec num.Q) × Std.Usize ×
+    (alloc.vec.Vec num.Q)))
   := do
   let i := alloc.vec.Vec.len domain.bounds
   if r < i
@@ -19838,28 +22115,30 @@ def factored.law_value_loop0.body
     let r1 ← r + 1#usize
     ok (cont (activity1, r1))
   else
-    ok (done (domain.free_wealth, domain.scopes, domain.bounds, domain.columns,
-      activity))
+    ok (done (domain.atoms, domain.free_wealth, domain.scopes, domain.bounds,
+      domain.columns, activity))
 
 /-- [exact::factored::law_value]: loop 0:
-    Source: 'exact/src/factored.rs', lines 1007:4-1010:5 -/
+    Source: 'exact/src/factored.rs', lines 1061:4-1064:5 -/
 @[rust_loop]
 def factored.law_value_loop0
   (domain : factored.FactoredDomain) (activity : alloc.vec.Vec num.Q)
   (r : Std.Usize) :
-  Result (num.Q × (alloc.vec.Vec factored.FactoredScope) × (alloc.vec.Vec
-    num.Q) × Std.Usize × (alloc.vec.Vec num.Q))
+  Result ((alloc.vec.Vec factored.joint.JointAtom) × num.Q × (alloc.vec.Vec
+    factored.FactoredScope) × (alloc.vec.Vec num.Q) × Std.Usize ×
+    (alloc.vec.Vec num.Q))
   := do
   loop
     (fun (activity1, r1) => factored.law_value_loop0.body domain activity1 r1)
     (activity, r)
 
 /-- [exact::factored::law_value]: loop body 1:
-    Source: 'exact/src/factored.rs', lines 1013:4-1039:1 -/
+    Source: 'exact/src/factored.rs', lines 1067:4-1093:1 -/
 @[rust_loop_body]
 def factored.law_value_loop1.body
-  (q : num.Q) (v : alloc.vec.Vec factored.FactoredScope)
-  (v1 : alloc.vec.Vec num.Q) (i : Std.Usize) (candidate : Slice num.Q)
+  (v : alloc.vec.Vec factored.joint.JointAtom) (q : num.Q)
+  (v1 : alloc.vec.Vec factored.FactoredScope) (v2 : alloc.vec.Vec num.Q)
+  (i : Std.Usize) (candidate : Slice num.Q)
   (support : Slice factored.FactoredPoint) (law : Slice num.Q)
   (terms : Std.U64) (activity : alloc.vec.Vec num.Q) (upper : num.Q)
   (j : Std.Usize) :
@@ -19872,8 +22151,13 @@ def factored.law_value_loop1.body
     let fp ← Slice.index_usize support j
     let o ←
       factored.point_value
-        { free_wealth := q, scopes := v, bounds := v1, columns := i } candidate
-        fp
+        {
+          atoms := v,
+          free_wealth := q,
+          scopes := v1,
+          bounds := v2,
+          columns := i
+        } candidate fp
     match o with
     | opt.Opt.None =>
       ok (done (certificate.Verdict.Rejected
@@ -19899,37 +22183,38 @@ def factored.law_value_loop1.body
   else ok (done (certificate.Verdict.Established (upper, activity)))
 
 /-- [exact::factored::law_value]: loop 1:
-    Source: 'exact/src/factored.rs', lines 1013:4-1039:1 -/
+    Source: 'exact/src/factored.rs', lines 1067:4-1093:1 -/
 @[rust_loop]
 def factored.law_value_loop1
-  (q : num.Q) (v : alloc.vec.Vec factored.FactoredScope)
-  (v1 : alloc.vec.Vec num.Q) (i : Std.Usize) (candidate : Slice num.Q)
+  (v : alloc.vec.Vec factored.joint.JointAtom) (q : num.Q)
+  (v1 : alloc.vec.Vec factored.FactoredScope) (v2 : alloc.vec.Vec num.Q)
+  (i : Std.Usize) (candidate : Slice num.Q)
   (support : Slice factored.FactoredPoint) (law : Slice num.Q)
   (terms : Std.U64) (activity : alloc.vec.Vec num.Q) (upper : num.Q)
   (j : Std.Usize) :
   Result (certificate.Verdict (num.Q × (alloc.vec.Vec num.Q)))
   := do
   loop
-    (fun (activity1, upper1, j1) => factored.law_value_loop1.body q v v1 i
+    (fun (activity1, upper1, j1) => factored.law_value_loop1.body v q v1 v2 i
       candidate support law terms activity1 upper1 j1)
     (activity, upper, j)
 
 /-- [exact::factored::law_value]:
-    Source: 'exact/src/factored.rs', lines 998:0-1039:1 -/
+    Source: 'exact/src/factored.rs', lines 1052:0-1093:1 -/
 def factored.law_value
   (domain : factored.FactoredDomain) (candidate : Slice num.Q)
   (support : Slice factored.FactoredPoint) (law : Slice num.Q)
   (terms : Std.U64) :
   Result (certificate.Verdict (num.Q × (alloc.vec.Vec num.Q)))
   := do
-  let (q, v, v1, i, activity) ←
+  let (v, q, v1, v2, i, activity) ←
     factored.law_value_loop0 domain (alloc.vec.Vec.new num.Q) 0#usize
   let upper ← num.Q.zero
-  factored.law_value_loop1 q v v1 i candidate support law terms activity upper
-    0#usize
+  factored.law_value_loop1 v q v1 v2 i candidate support law terms activity
+    upper 0#usize
 
 /-- [exact::factored::rows_met]: loop body 0:
-    Source: 'exact/src/factored.rs', lines 1044:4-1055:1 -/
+    Source: 'exact/src/factored.rs', lines 1098:4-1109:1 -/
 @[rust_loop_body]
 def factored.rows_met_loop.body
   (activity : Slice num.Q) (bounds : Slice num.Q) (r : Std.Usize) :
@@ -19956,7 +22241,7 @@ def factored.rows_met_loop.body
   else ok (done (certificate.Verdict.Established true))
 
 /-- [exact::factored::rows_met]: loop 0:
-    Source: 'exact/src/factored.rs', lines 1044:4-1055:1 -/
+    Source: 'exact/src/factored.rs', lines 1098:4-1109:1 -/
 @[rust_loop]
 def factored.rows_met_loop
   (activity : Slice num.Q) (bounds : Slice num.Q) (r : Std.Usize) :
@@ -19967,7 +22252,7 @@ def factored.rows_met_loop
     r
 
 /-- [exact::factored::rows_met]:
-    Source: 'exact/src/factored.rs', lines 1042:0-1055:1 -/
+    Source: 'exact/src/factored.rs', lines 1096:0-1109:1 -/
 @[reducible]
 def factored.rows_met
   (activity : Slice num.Q) (bounds : Slice num.Q) :
@@ -19976,7 +22261,7 @@ def factored.rows_met
   factored.rows_met_loop activity bounds 0#usize
 
 /-- [exact::factored::check_factored_upper]:
-    Source: 'exact/src/factored.rs', lines 1059:0-1122:1
+    Source: 'exact/src/factored.rs', lines 1113:0-1176:1
     Visibility: public -/
 def factored.check_factored_upper
   (domain : factored.FactoredDomain) (candidate : Slice num.Q)
@@ -29088,16 +31373,16 @@ def name.Role.impl.id (self : name.Role) : Result name.Scoped := do
 def name.Source.impl.id (self : name.Source) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::State}::id]:
-    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
-    Visibility: public -/
-def name.State.impl.id (self : name.State) : Result name.Scoped := do
-  ok self.id
-
 /-- [exact::name::{exact::name::Occurrence}::id]:
     Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Occurrence.impl.id (self : name.Occurrence) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::State}::id]:
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
+    Visibility: public -/
+def name.State.impl.id (self : name.State) : Result name.Scoped := do
   ok self.id
 
 /-- [exact::name::{exact::name::Step}::id]:

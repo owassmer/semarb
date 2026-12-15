@@ -38,10 +38,12 @@
 //! bounded rate reaches that minimum by the period's end. Whether the desk rests on is its own
 //! later decisions', so that condition is the desk's plan and not a law.
 use super::{
-    credal::{Accrual, CredalSet, Law, OrderRef, Part},
+    bootstrap::{adverse_contact, Trials, RETENTION},
+    credal::{Accrual, CredalSet, Law, OrderRef},
+    observation::{down, q_f64, up},
+    sleeve::u64_to_f64,
     menu::{ActKind, Scoped},
 };
-use crate::markout::bound::{bound, bound_q};
 use chrono::{DateTime, LocalResult, TimeZone};
 use exact::{
     amount::Rounding,
@@ -201,7 +203,11 @@ fn local_day_bounds_ns(at_ns: &Q, tz: chrono_tz::Tz) -> Option<(Q, Q)> {
                 return None;
             }
             let lo = u128::from(m.limb_at(0));
-            let hi = if m.limb_len() > 1 { u128::from(m.limb_at(1)) } else { 0 };
+            let hi = if m.limb_len() > 1 {
+                u128::from(m.limb_at(1))
+            } else {
+                0
+            };
             let raw = match i128::try_from(lo | (hi << LIMB_BITS)) {
                 Ok(v) => v,
                 Err(_) => return None,
@@ -254,7 +260,11 @@ impl Program {
     /// `spec.period_ends`: `LocalMidnight` resolves exact next midnight in the declared IANA zone
     /// (handling DST 23h/24h/25h days), `BeforeEventStart` subtracts the declared offset from
     /// `spec.event_start`, and `Settlement` takes the market's declared close.
-    pub fn read(view: &View, spec: &RestingRewardSpec, params: &[Param]) -> Result<Option<Program>, String> {
+    pub fn read(
+        view: &View,
+        spec: &RestingRewardSpec,
+        params: &[Param],
+    ) -> Result<Option<Program>, String> {
         match Self::read_inner(view, spec, params) {
             Ok(opt) => Ok(opt),
             Err(ReadError::WaitingMarket(_, reason) | ReadError::Failed(reason)) => Err(reason),
@@ -282,7 +292,9 @@ impl Program {
             Some(_) | None => None,
         };
         let scored = match find(&spec.applies.0) {
-            Some(ParamValue::Quantity { quantity }) => quantity.id().code() == spec.applies.1.as_bytes(),
+            Some(ParamValue::Quantity { quantity }) => {
+                quantity.id().code() == spec.applies.1.as_bytes()
+            }
             Some(_) | None => false,
         };
         if !scored {
@@ -293,7 +305,8 @@ impl Program {
             Some(_) | None => return Err(fail("program: names no market")),
         };
         let market_key = scoped_key(market.id());
-        let target = scalar(&spec.target_size).ok_or_else(|| fail("program: states no target size"))?;
+        let target =
+            scalar(&spec.target_size).ok_or_else(|| fail("program: states no target size"))?;
         let reward = scalar(&spec.reward.0)
             .ok_or_else(|| fail("program: states no reward"))?
             .over(Sign::Pos, &spec.reward.1);
@@ -301,12 +314,13 @@ impl Program {
             .ok_or_else(|| fail("program: states no discount factor"))?
             .over(Sign::Pos, &spec.discount_factor.1);
         let api_start = instant(&spec.start).ok_or_else(|| fail("program: states no start"))?;
-        let kind_code = spec.period_kind.as_deref().and_then(|kind_param| {
-            match find(kind_param) {
+        let kind_code = spec
+            .period_kind
+            .as_deref()
+            .and_then(|kind_param| match find(kind_param) {
                 Some(ParamValue::Quantity { quantity }) => Some(quantity.id().code()),
                 Some(_) | None => None,
-            }
-        });
+            });
         let event_offset = |seconds: u64| -> Result<UtcInstant, ReadError> {
             let event_param = spec
                 .event_start
@@ -336,13 +350,15 @@ impl Program {
         let period = match instant(&spec.end) {
             Some(end) => Period::Fixed { start, end },
             None => {
-                let code = kind_code
-                    .ok_or_else(|| fail("program: states no end and no period kind"))?;
+                let code =
+                    kind_code.ok_or_else(|| fail("program: states no end and no period kind"))?;
                 let (_, rule) = spec
                     .period_ends
                     .iter()
                     .find(|(name, _)| name.as_bytes() == code)
-                    .ok_or_else(|| fail("program: states no end and its period kind has no stated end"))?;
+                    .ok_or_else(|| {
+                        fail("program: states no end and its period kind has no stated end")
+                    })?;
                 match rule {
                     PeriodEnd::LocalMidnight { zone } => {
                         let tz: chrono_tz::Tz = zone
@@ -363,7 +379,8 @@ impl Program {
                         None => {
                             return Err(ReadError::WaitingMarket(
                                 market_key,
-                                "program: ends at settlement and its market declares no close".into(),
+                                "program: ends at settlement and its market declares no close"
+                                    .into(),
                             ));
                         }
                     },
@@ -389,9 +406,9 @@ impl Program {
             Period::Fixed { start, end } => {
                 end.ticks_ns().to_q().compare(&start.ticks_ns().to_q()) == Cmp::Greater
             }
-            Period::RecurringLocalDay { since, until, .. } => until
-                .as_ref()
-                .is_none_or(|end| end.ticks_ns().to_q().compare(&since.ticks_ns().to_q()) == Cmp::Greater),
+            Period::RecurringLocalDay { since, until, .. } => until.as_ref().is_none_or(|end| {
+                end.ticks_ns().to_q().compare(&since.ticks_ns().to_q()) == Cmp::Greater
+            }),
         };
         if !target.is_positive()
             || reward.is_negative()
@@ -405,7 +422,10 @@ impl Program {
             market: market_key,
             reward,
             // classified(wire_fact): an asset is named in the `asset` registry
-            asset: scoped_key(exact::name::Asset::of(exact::name::Scoped::of(b"asset", spec.asset.as_bytes())).id()),
+            asset: scoped_key(
+                exact::name::Asset::of(exact::name::Scoped::of(b"asset", spec.asset.as_bytes()))
+                    .id(),
+            ),
             period,
             target,
             discount,
@@ -449,7 +469,9 @@ impl Program {
                     }
                 }
                 let (day_start, day_end) = local_day_bounds_ns(now, *tz)?;
-                if day_end.compare(&day_start) != Cmp::Greater || day_end.compare(now) != Cmp::Greater {
+                if day_end.compare(&day_start) != Cmp::Greater
+                    || day_end.compare(now) != Cmp::Greater
+                {
                     return None;
                 }
                 let effective_end = match until {
@@ -467,10 +489,10 @@ impl Program {
     /// The period's length in seconds at `now`.
     pub fn period_seconds_at(&self, now: &Q) -> Option<Q> {
         let (start, end, _) = self.window_at(now)?;
-        Some(
-            end.sub(&start)
-                .over(Sign::Pos, &PosQ::whole(PosMag::from_u64(NS_PER_SECOND).expect("positive"))),
-        )
+        Some(end.sub(&start).over(
+            Sign::Pos,
+            &PosQ::whole(PosMag::from_u64(NS_PER_SECOND).expect("positive")),
+        ))
     }
 
     /// What one counted snapshot of one side is worth at `now`, in the reward's asset: the side's
@@ -511,7 +533,11 @@ pub struct Walk {
 /// How many ticks `price` stands behind `anchor` on a side (`bids`: below it), rounded down or
 /// up; nothing where it stands at or better.
 fn ticks_behind(bids: bool, anchor: &Q, price: &Q, tick: &PosQ, up: bool) -> Option<u64> {
-    let behind = if bids { anchor.sub(price) } else { price.sub(anchor) };
+    let behind = if bids {
+        anchor.sub(price)
+    } else {
+        price.sub(anchor)
+    };
     if !behind.is_positive() {
         return Some(0);
     }
@@ -693,11 +719,7 @@ fn reserve_step_for_terms(terms: &view::ResolvedVenueTerms) -> Option<ReserveSte
 /// buys reserve `ceil_step(price)`, sells of a binary complement with `full` reserve
 /// `ceil_step(full - price)`.
 fn unit_reserve_on_step(buy: bool, price: &Q, step: &PosQ, full: Option<&Q>) -> Option<PosQ> {
-    let outlay = if buy {
-        price.clone()
-    } else {
-        full?.sub(price)
-    };
+    let outlay = if buy { price.clone() } else { full?.sub(price) };
     if !outlay.is_positive() {
         return None;
     }
@@ -754,7 +776,9 @@ fn best_reserve_efficient_price(
     };
     let floor_p = round_side.apply(tick, &floor_raw);
     let floor_ok = floor_p.is_positive()
-        && full.as_ref().is_none_or(|f| floor_p.compare(f) == Cmp::Less)
+        && full
+            .as_ref()
+            .is_none_or(|f| floor_p.compare(f) == Cmp::Less)
         && opp_best.is_none_or(|opp| {
             if buy {
                 floor_p.compare(opp) == Cmp::Less
@@ -835,6 +859,26 @@ pub struct Count {
     pub retained: u128,
 }
 
+impl Count {
+    /// Each horizon is one experiment. Other horizons can share time
+    /// with this one, so their evidence is never added to its exposure.
+    fn retained(&self) -> Result<Trials, String> {
+        let clear = self
+            .windows
+            .checked_sub(self.filled)
+            .ok_or("more fills than windows")?;
+        let retained = Q::from_ratio(
+            Sign::Pos,
+            Mag::from_u128(self.retained),
+            PosMag::from_u64(GRID).ok_or("retention grid")?,
+        );
+        if retained.compare(&Q::from_u64(clear)) == Cmp::Greater {
+            return Err("retained credit exceeds unfilled windows".into());
+        }
+        Ok(Trials { n: u64_to_f64(clear), hits: q_f64(&retained) })
+    }
+}
+
 struct Window {
     start_ns: u64,
     price: Q,
@@ -859,9 +903,6 @@ pub struct Rewards {
     waiting: BTreeMap<Key, Vec<(Key, exact::name::Agreement, Vec<Param>)>>,
     programs: BTreeMap<Key, Program>,
     of_market: BTreeMap<Key, Vec<Key>>,
-    // Cached `(price_tick, reserve_step)` per `(origin, market)` (including `None` misses,
-    // invalidated on declaration/term updates).
-    ticks: BTreeMap<(String, Key), Option<VenueGrid>>,
     // Per origin, program and side: the open window of each octave.
     open: BTreeMap<Seat, Vec<Option<Window>>>,
     pub kinds: BTreeMap<Kind, Count>,
@@ -931,7 +972,6 @@ impl Rewards {
         self.waiting.clear();
         self.programs.clear();
         self.of_market.clear();
-        self.ticks.clear();
         self.refused.clear();
     }
 
@@ -965,7 +1005,6 @@ impl Rewards {
         self.waiting.clear();
         self.programs.clear();
         self.of_market.clear();
-        self.ticks.clear();
         self.refused.clear();
         for (agreement, params) in agreements.values() {
             self.read(view, agreement, params);
@@ -977,7 +1016,6 @@ impl Rewards {
     pub fn observe_declarations(&mut self, view: &View, step: &intake::FoldOutcome) {
         for event in &step.events {
             if let Event::VenueTermDeclared(record) = event {
-                self.ticks.retain(|(origin, _), _| origin != &record.origin);
                 if let VenueTermRule::RestingReward(spec) = &record.rule {
                     self.rules
                         .insert(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
@@ -985,16 +1023,12 @@ impl Rewards {
             }
             if let Event::AgreementTerms { agreement, params } = event {
                 let key = scoped_key(agreement.id());
-                // Clear both exact-key ticks and any cached `None` misses whose parent series/event
-                // may have just supplied `price_tick` or `least_fill`.
-                self.ticks
-                    .retain(|(_, listing), v| listing != &key && v.is_some());
                 self.read(view, agreement, params);
                 self.retry(view, &key);
             }
             if let Event::ListingDeclared { listing, .. } = event {
                 let key = scoped_key(listing.id());
-                self.ticks.retain(|(_, market), _| market != &key);
+                self.refused.remove(&key);
                 self.retry(view, &key);
             }
         }
@@ -1016,7 +1050,6 @@ impl Rewards {
             waiting: BTreeMap::new(),
             programs: self.programs.clone(),
             of_market: self.of_market.clone(),
-            ticks: self.ticks.clone(),
             open: BTreeMap::new(),
             kinds: self.kinds.clone(),
             printed: BTreeSet::new(),
@@ -1035,15 +1068,24 @@ impl Rewards {
             match &program.period {
                 Period::Fixed { start, end } => {
                     h.update(b"F");
-                    crate::markout::field(&mut h, format_ratio(&start.ticks_ns().to_q()).as_bytes());
+                    crate::markout::field(
+                        &mut h,
+                        format_ratio(&start.ticks_ns().to_q()).as_bytes(),
+                    );
                     crate::markout::field(&mut h, format_ratio(&end.ticks_ns().to_q()).as_bytes());
                 }
                 Period::RecurringLocalDay { since, tz, until } => {
                     h.update(b"R");
-                    crate::markout::field(&mut h, format_ratio(&since.ticks_ns().to_q()).as_bytes());
+                    crate::markout::field(
+                        &mut h,
+                        format_ratio(&since.ticks_ns().to_q()).as_bytes(),
+                    );
                     crate::markout::field(&mut h, tz.name().as_bytes());
                     if let Some(u) = until {
-                        crate::markout::field(&mut h, format_ratio(&u.ticks_ns().to_q()).as_bytes());
+                        crate::markout::field(
+                            &mut h,
+                            format_ratio(&u.ticks_ns().to_q()).as_bytes(),
+                        );
                     }
                 }
             }
@@ -1080,7 +1122,13 @@ impl Rewards {
             {
                 self.print(origin, &scoped_key(listing.id()), price, qty);
             }
-            if let Event::BookSnapshot { origin, listing, .. } | Event::BookUpdates { origin, listing, .. } = event {
+            if let Event::BookSnapshot {
+                origin, listing, ..
+            }
+            | Event::BookUpdates {
+                origin, listing, ..
+            } = event
+            {
                 let market = scoped_key(listing.id());
                 if self.of_market.contains_key(&market) {
                     changed.insert((origin.clone(), market), listing);
@@ -1109,9 +1157,7 @@ impl Rewards {
         match crate::markout::Fold::venue(view, origin, listing) {
             Ok((venue_res, _, tick, _, _)) => {
                 let step = match venue_res {
-                    Ok(crate::markout::cash::Venue::Claim(terms)) => {
-                        reserve_step_for_terms(&terms)
-                    }
+                    Ok(crate::markout::cash::Venue::Claim(terms)) => reserve_step_for_terms(&terms),
                     Ok(crate::markout::cash::Venue::Delivery(terms, _)) => {
                         reserve_step_for_terms(&terms)
                     }
@@ -1121,31 +1167,6 @@ impl Rewards {
             }
             Err(_) => None,
         }
-    }
-
-    fn tick(&mut self, view: &View, origin: &str, market: &Key, listing: &exact::name::Agreement) -> Option<PosQ> {
-        if let Some(cached) = self.ticks.get(&(origin.to_owned(), market.clone())) {
-            return cached.as_ref().map(|(t, _)| t.clone());
-        }
-        let resolved = Self::venue_grid(view, origin, listing);
-        let out = resolved.as_ref().map(|(t, _)| t.clone());
-        self.ticks
-            .insert((origin.to_owned(), market.clone()), resolved);
-        out
-    }
-
-    /// The price tick and optional reserve quantum as held, or resolved for this reading alone.
-    fn grid_held(
-        &self,
-        view: &View,
-        origin: &str,
-        market: &Key,
-        listing: &exact::name::Agreement,
-    ) -> Option<VenueGrid> {
-        if let Some(cached) = self.ticks.get(&(origin.to_owned(), market.clone())) {
-            return cached.clone();
-        }
-        Self::venue_grid(view, origin, listing)
     }
 
     fn rescore(
@@ -1166,7 +1187,7 @@ impl Rewards {
         };
         let bids: Vec<BookLevel> = book.bids.iter().collect();
         let asks: Vec<BookLevel> = book.asks.iter().collect();
-        let Some(tick) = self.tick(view, origin, market, listing) else {
+        let Some((tick, _)) = Self::venue_grid(view, origin, listing) else {
             self.refused.insert(
                 market.clone(),
                 "reward: a program's market resolves no price tick".into(),
@@ -1216,7 +1237,10 @@ impl Rewards {
         };
         for program in programs {
             for buy in [true, false] {
-                let Some(windows) = self.open.get_mut(&(origin.to_owned(), program.clone(), buy)) else {
+                let Some(windows) = self
+                    .open
+                    .get_mut(&(origin.to_owned(), program.clone(), buy))
+                else {
                     continue;
                 };
                 for w in windows.iter_mut().flatten() {
@@ -1264,7 +1288,10 @@ impl Rewards {
             };
             let counted = counts(program, own, other);
             let mut closed: Vec<(u32, bool, bool, u128, Option<u8>)> = Vec::new();
-            let windows = self.open.entry((origin.to_owned(), id.clone(), buy)).or_default();
+            let windows = self
+                .open
+                .entry((origin.to_owned(), id.clone(), buy))
+                .or_default();
             let mut octave = 0u32;
             while let Some(horizon) = horizon_ns(octave) {
                 // A horizon longer than the period is no window of it.
@@ -1379,8 +1406,6 @@ impl Rewards {
         let Some(per_second) = PosMag::from_u64(NS_PER_SECOND).map(PosQ::whole) else {
             return out;
         };
-        // classified(measured_machine): 3x minimum_payout headroom matches conservative 1/3 cold-start retention floor
-        let payout_headroom = Q::from_u64(3);
         for cell in view.market.cells() {
             let Some(book) = &cell.book else {
                 continue;
@@ -1390,7 +1415,7 @@ impl Rewards {
                 continue;
             };
             let Some((tick, step_info)) =
-                self.grid_held(view, &cell.origin, &market, &cell.listing)
+                Self::venue_grid(view, &cell.origin, &cell.listing)
             else {
                 continue;
             };
@@ -1429,12 +1454,11 @@ impl Rewards {
                         let base_knee = w.scores.over(Sign::Pos, &m_pos);
                         let mut q_target = base_knee.clone();
                         if program.minimum_payout.is_positive() {
-                            let target_payout = payout_headroom.mul(&program.minimum_payout);
+                            let target_payout = program.minimum_payout.clone();
                             if period_pool.compare(&target_payout) == Cmp::Greater {
                                 if let Some(denom) = positive(&period_pool.sub(&target_payout)) {
-                                    let floor_q = base_knee
-                                        .mul(&target_payout)
-                                        .over(Sign::Pos, &denom);
+                                    let floor_q =
+                                        base_knee.mul(&target_payout).over(Sign::Pos, &denom);
                                     if floor_q.compare(&q_target) == Cmp::Greater {
                                         q_target = floor_q;
                                     }
@@ -1472,17 +1496,13 @@ impl Rewards {
         out
     }
 
-    /// The laws of the menus' resting quotes at an active program's anchor price (the touch on
-    /// PMUS; the 1/5-target reference price on Kalshi). For each, at the horizon whose counts
-    /// value it most: the chance it fills while it rests is at most what its kind's counts bound,
-    /// and the chance it is unfilled with its reward accrued at least what they bound, each at
-    /// half its kind's share of `risk` (the k-th kind to appear taking `1/((k+1)(k+2))` of it).
-    /// Also the quotes no law is stated of, by why.
+    /// Price each eligible resting quote at its actual score and horizon.
+    /// Sibling spreads inform conditional retention at the same exposure
+    /// duration. Count adverse contact directly on this horizon.
     pub fn laws(
         &self,
         view: &Folded,
         scoped: &Scoped,
-        risk: &Q,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
         let mut laws = Vec::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
@@ -1491,8 +1511,13 @@ impl Rewards {
             return Ok((CredalSet { laws }, refusals));
         };
         let per_second = PosQ::whole(PosMag::from_u64(NS_PER_SECOND).ok_or("ns")?);
-        let two = PosQ::whole(PosMag::one().plus(&exact::num::Mag::one()));
-        let mut seen: BTreeSet<(String, Key, bool, String)> = BTreeSet::new();
+        let mut confidence: BTreeMap<Kind, (Q, Q)> = BTreeMap::new();
+        let mut cohorts: BTreeMap<_, Trials> = BTreeMap::new();
+        let group = |k: &Kind| (k.origin.clone(), k.buy, k.octave, k.tail_price);
+        for (kind, count) in &self.kinds {
+            cohorts.entry(group(kind)).or_default().include(count.retained()?);
+        }
+        let mut seen = BTreeSet::new();
         // Every full book of a market some program names, by where it is and its listing.
         let mut books: BTreeMap<(String, Key), &view::market::Cell> = BTreeMap::new();
         for cell in view.market.cells() {
@@ -1513,28 +1538,24 @@ impl Rewards {
                     continue;
                 };
                 let buy = leg.side == Side::Buy;
-                let Some((cell, book)) = books
+                let Some(book) = books
                     .get(&(leg.origin.clone(), leg.listing.clone()))
-                    .and_then(|cell| cell.book.as_ref().map(|book| (cell, book)))
+                    .and_then(|cell| cell.book.as_ref())
                 else {
                     refuse("reward: a program's market shows no full book to walk");
                     continue;
                 };
-                let listing = cell.listing.clone();
                 let bids: Vec<BookLevel> = book.bids.iter().collect();
                 let asks: Vec<BookLevel> = book.asks.iter().collect();
-                let Some((tick, _)) =
-                    self.grid_held(view, &leg.origin, &leg.listing, &listing)
-                else {
-                    refuse("reward: a program's market resolves no price tick");
+                // The funded leg already resolved the applicable grid
+                // for its clearing account at this precise decision cut.
+                let Some(venue) = leg.venue() else {
+                    refuse("reward: quote has no venue terms");
                     continue;
                 };
-                if !seen.insert((
-                    leg.origin.clone(),
-                    leg.listing.clone(),
-                    buy,
-                    format_ratio(&leg.limit),
-                )) {
+                let tick = venue.terms().price_tick.clone();
+                let order = OrderRef::of(leg);
+                if !seen.insert((order.key(),format_ratio(&leg.quantity))) {
                     continue;
                 }
                 let spread = spread_tier(
@@ -1589,9 +1610,7 @@ impl Rewards {
                         .side_snapshot_at(&now)
                         .mul(&mine.over(Sign::Pos, &all))
                         .over(Sign::Pos, &program.snapshot_seconds);
-                    let left = effective_end_ns
-                        .sub(&now)
-                        .over(Sign::Pos, &per_second);
+                    let left = effective_end_ns.sub(&now).over(Sign::Pos, &per_second);
                     active.push((program.clone(), rate, left, period_end_ns));
                 }
                 if active.is_empty() {
@@ -1601,16 +1620,7 @@ impl Rewards {
                     continue;
                 }
                 let tail_price = is_tail_price(&leg.limit, &tick);
-                // The horizon the empirical counts value most: bounded accrual less bounded fill.
-                let mut best: Option<(Q, Q, Q, Q, Option<Q>, Key)> = None;
-                let mut counted_any = false;
-                let mut emp_windows_total = 0u64;
-                let mut emp_filled_total = 0u64;
-                let mut emp_mature = false;
-                // classified(owner_directive): docs/ACCEPTANCE.md §C3 empirical maturation crossover (200 windows at >=64s horizon)
-                let mature_octave = 6u32;
-                // classified(owner_directive): docs/ACCEPTANCE.md §C3 empirical maturation sample floor
-                let mature_windows = 200u64;
+                let mut best: Option<(Q, Q, Accrual)> = None;
                 let mut octave = 0u32;
                 while let Some(horizon) = horizon_ns(octave) {
                     let seconds = Q::from_u64(horizon).over(Sign::Pos, &per_second);
@@ -1621,32 +1631,33 @@ impl Rewards {
                         tail_price,
                         spread_tier: spread,
                     };
-                    let cur_octave = octave;
                     octave += 1;
-                    if active.iter().all(|(_, _, left, _)| left.compare(&seconds) == Cmp::Less) {
+                    if active
+                        .iter()
+                        .all(|(_, _, left, _)| left.compare(&seconds) == Cmp::Less)
+                    {
                         break;
                     }
-                    let Some(count) = self.kinds.get(&kind) else {
-                        continue;
+                    let (fill_most, accrued) = match confidence.entry(kind) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let kind = entry.key();
+                            let cohort = match cohorts.get(&group(kind)) {
+                                Some(trials) => *trials,
+                                None => Trials::default(),
+                            };
+                            let (local, windows, fills) = match self.kinds.get(kind) {
+                                Some(count) => (count.retained()?, count.windows, count.filled),
+                                None => (Trials::default(), 0, 0),
+                            };
+                            // classified(wire_fact): seconds per exposure hour
+                            let hours = q_f64(&seconds) / 3600.0;
+                            let adverse = up(adverse_contact(kind.tail_price, hours, windows, fills));
+                            let retention = down(local.band(cohort.siblings(local, RETENTION)).0);
+                            let accrued = Q::one().sub(&adverse).mul(&retention);
+                            entry.insert((adverse, accrued)).clone()
+                        }
                     };
-                    counted_any = true;
-                    emp_windows_total += count.windows;
-                    emp_filled_total += count.filled;
-                    if cur_octave >= mature_octave && count.windows >= mature_windows {
-                        emp_mature = true;
-                    }
-                    let share = (count.first + 1) * (count.first + 2);
-                    let alpha = risk
-                        .over(Sign::Pos, &PosQ::whole(PosMag::from_u64(share).ok_or("a share")?))
-                        .over(Sign::Pos, &two);
-                    let unfilled = bound(count.windows, count.windows - count.filled, &alpha)?;
-                    let fill_most = Q::one().sub(&unfilled);
-                    let retained = Q::from_ratio(
-                        Sign::Pos,
-                        exact::num::Mag::from_u128(count.retained),
-                        PosMag::from_u64(GRID).ok_or("grid")?,
-                    );
-                    let accrued = bound_q(count.windows, &retained, &alpha)?;
                     let mut amount = Q::zero();
                     let mut asset: Option<Key> = None;
                     let mut release: Option<Q> = Some(Q::zero());
@@ -1654,9 +1665,12 @@ impl Rewards {
                         if left.compare(&seconds) == Cmp::Less {
                             continue;
                         }
-                        // Resting on at this bounded rate to the period's end must reach the
-                        // program's minimum payout, or it pays nothing.
-                        if rate.mul(&accrued).mul(left).compare(&program.minimum_payout) == Cmp::Less {
+                        if rate
+                            .mul(&accrued)
+                            .mul(left)
+                            .compare(&program.minimum_payout)
+                            == Cmp::Less
+                        {
                             continue;
                         }
                         match &asset {
@@ -1683,146 +1697,27 @@ impl Rewards {
                         continue;
                     };
                     let value = accrued.mul(&amount).sub(&fill_most.mul(&reserve));
-                    if best.as_ref().is_none_or(|b| value.compare(&b.0) == Cmp::Greater) {
-                        best = Some((value, fill_most, accrued, amount, release, asset));
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| value.compare(&b.0) == Cmp::Greater)
+                    {
+                        best = Some((value, fill_most, Accrual {
+                            order:order.clone(), asset, amount, seconds, release, lower:accrued,
+                        }));
                     }
                 }
-                // Explicit conservative cold-start resting-reward prior (docs/ACCEPTANCE.md §C3):
-                // active only before empirical live counts mature AND fail-closed whenever live
-                // contact observes fills exceeding the conservative ceiling.
-                if !emp_mature {
-                    // classified(owner_directive): docs/ACCEPTANCE.md §C3 conservative cold-start horizon (3600s max)
-                    let cold_max_secs_u64 = 3_600u64;
-                    let cold_max_secs = Q::from_u64(cold_max_secs_u64);
-                    let cold_hour_pos = PosQ::whole(PosMag::from_u64(cold_max_secs_u64).ok_or("hour")?);
-                    // classified(owner_directive): docs/ACCEPTANCE.md §C3 minimum remaining period for cold-start LIP quote (60s)
-                    let cold_min_secs = Q::from_u64(60);
-                    // classified(owner_directive): docs/ACCEPTANCE.md §C3 conservative 1/3 cold-start retention floor (assumes 3x depth dilution)
-                    let cold_accrued = Q::from_u64_ratio(
-                        Sign::Pos,
-                        1,
-                        PosMag::from_u64(3).ok_or("three")?,
-                    );
-                    // classified(owner_directive): docs/ACCEPTANCE.md §C3 conservative hourly adverse fill cap for <5ms-guarded tail (<=10 ticks: 0.01%/hr, requires >=1%/day gross yield) vs body (0.05%/hr, requires >=4%/day gross yield) quotes
-                    let cold_fill_cap = if tail_price {
-                        Q::from_u64_ratio(
-                            Sign::Pos,
-                            1,
-                            PosMag::from_u64(10_000).ok_or("ten thousand")?,
-                        )
-                    } else {
-                        Q::from_u64_ratio(
-                            Sign::Pos,
-                            1,
-                            PosMag::from_u64(2_000).ok_or("two thousand")?,
-                        )
-                    };
-                    // Fail-closed against bad live contact: if observed live fill rate exceeds
-                    // `cold_fill_cap`, never override empirical evidence with the cold-start prior.
-                    let live_contact_ok = if emp_windows_total == 0 {
-                        true
-                    } else {
-                        let obs_rate = Q::from_u64_ratio(
-                            Sign::Pos,
-                            emp_filled_total,
-                            PosMag::from_u64(emp_windows_total).ok_or("emp windows")?,
-                        );
-                        obs_rate.compare(&cold_fill_cap) != Cmp::Greater
-                    };
-                    if live_contact_ok {
-                        let mut amount = Q::zero();
-                        let mut asset: Option<Key> = None;
-                        let mut release: Option<Q> = Some(Q::zero());
-                        let mut h_used = Q::zero();
-                        for (program, rate, left, period_end_ns) in &active {
-                            if left.compare(&cold_min_secs) == Cmp::Less {
-                                continue;
-                            }
-                            if rate
-                                .mul(&cold_accrued)
-                                .mul(left)
-                                .compare(&program.minimum_payout)
-                                == Cmp::Less
-                            {
-                                continue;
-                            }
-                            match &asset {
-                                Some(a) if a != &program.asset => continue,
-                                Some(_) => {}
-                                None => asset = Some(program.asset.clone()),
-                            }
-                            let h = left.min(&cold_max_secs);
-                            h_used = h_used.max(&h);
-                            amount = amount.add(&rate.mul(&h));
-                            let credited = match program.payout_business_days {
-                                Some(days) => Some(
-                                    super::joint::after_business_days(period_end_ns, days)?
-                                        .sub(&now)
-                                        .max(&Q::zero())
-                                        .over(Sign::Pos, &per_second),
-                                ),
-                                None => None,
-                            };
-                            release = match (release, credited) {
-                                (Some(a), Some(b)) => Some(a.max(&b)),
-                                (None, _) | (_, None) => None,
-                            };
-                        }
-                        if let Some(asset) = asset {
-                            if h_used.is_positive() {
-                                let scaled_fill = cold_fill_cap
-                                    .mul(&h_used)
-                                    .over(Sign::Pos, &cold_hour_pos)
-                                    .min(&Q::one());
-                                let value =
-                                    cold_accrued.mul(&amount).sub(&scaled_fill.mul(&reserve));
-                                if value.is_positive()
-                                    && best
-                                        .as_ref()
-                                        .is_none_or(|b| value.compare(&b.0) == Cmp::Greater)
-                                {
-                                    best = Some((
-                                        value,
-                                        scaled_fill,
-                                        cold_accrued,
-                                        amount,
-                                        release,
-                                        asset,
-                                    ));
-                                    refuse("reward: cold_start_c3_prior_used");
-                                }
-                            }
-                        }
-                    }
-                }
-                let Some((_, fill_most, accrued, amount, release, asset)) = best else {
-                    refuse(if counted_any {
-                        "reward: at its bounded rate the period's end is short of the minimum payout"
-                    } else {
-                        "reward: cold-start yield below conservative risk floor or minimum payout"
-                    });
+                let Some((_, fill_most, credit)) = best else {
+                    refuse("reward: at its bounded rate the period's end is short of the minimum payout");
                     continue;
                 };
-                let order = OrderRef::of(leg);
                 if fill_most.compare(&Q::one()) == Cmp::Less {
-                    laws.push(Law::Event {
-                        parts: vec![Part {
-                            order: order.clone(),
-                            filled: Some(true),
-                            paid: None,
-                        }],
-                        lower: Q::zero(),
+                    laws.push(Law::Contact {
+                        order: Box::new(order.clone()),
                         upper: fill_most,
                     });
                 }
-                if accrued.is_positive() && amount.is_positive() {
-                    laws.push(Law::Accrual(Box::new(Accrual {
-                        order,
-                        asset,
-                        amount,
-                        release,
-                        lower: accrued,
-                    })));
+                if credit.lower.is_positive() && credit.amount.is_positive() {
+                    laws.push(Law::Accrual(Box::new(credit)));
                 } else {
                     refuse("reward: its counts bound the accrual by nothing");
                 }
@@ -1856,7 +1751,13 @@ mod tests {
         scoped_key(Agreement::of(Name::of(b"control market", b"m")).id())
     }
     /// A program of `reward` dollars over `seconds` from the epoch's first second.
-    fn program(target: u64, discount: Q, anchor_share: Q, both_sides: bool, max_spread: Option<Q>) -> Program {
+    fn program(
+        target: u64,
+        discount: Q,
+        anchor_share: Q,
+        both_sides: bool,
+        max_spread: Option<Q>,
+    ) -> Program {
         Program {
             market: market(),
             reward: Q::from_u64(100),
@@ -1881,11 +1782,18 @@ mod tests {
     #[test]
     fn a_discount_of_three_tenths_scores_each_tick_behind_the_best_as_the_page_works_it() {
         let p = program(4000, q(3, 10), Q::zero(), false, None);
-        let bids = [level(q(50, 100), 1000), level(q(49, 100), 1000), level(q(48, 100), 1000), level(q(47, 100), 1000)];
+        let bids = [
+            level(q(50, 100), 1000),
+            level(q(49, 100), 1000),
+            level(q(48, 100), 1000),
+            level(q(47, 100), 1000),
+        ];
         let side = walk(&p, &cent(), true, &bids);
         // 1,000 + 300 + 90 + 27.
         assert!(side.scores == Q::from_u64(1417));
-        assert!(side.reaches && side.adjusted == Some(q(47, 100)) && side.anchor == Some(q(50, 100)));
+        assert!(
+            side.reaches && side.adjusted == Some(q(47, 100)) && side.anchor == Some(q(50, 100))
+        );
         assert!(multiplier(&p, &cent(), true, &bids, &side, &q(50, 100)) == Q::one());
         assert!(multiplier(&p, &cent(), true, &bids, &side, &q(49, 100)) == q(3, 10));
         // Offers are walked upward from the best the same way.
@@ -1918,7 +1826,11 @@ mod tests {
         let bid = side(true, &[level(q(49, 100), 1000)]);
         assert!(counts(&p, &bid, &side(false, &[level(q(51, 100), 1000)])));
         // Offers reaching the target only by 57 cents: 8 cents apart, more than twice 3.5.
-        assert!(!counts(&p, &bid, &side(false, &[level(q(51, 100), 400), level(q(57, 100), 600)])));
+        assert!(!counts(
+            &p,
+            &bid,
+            &side(false, &[level(q(51, 100), 400), level(q(57, 100), 600)])
+        ));
         // Exactly on the limit still counts; a side short of target counts for neither.
         let low = side(true, &[level(q(47, 100), 1000)]);
         assert!(counts(&p, &low, &side(false, &[level(q(54, 100), 1000)])));
@@ -1928,7 +1840,11 @@ mod tests {
     #[test]
     fn an_anchor_at_a_fifth_of_the_target_is_not_set_by_a_small_order_at_the_top() {
         let p = program(1000, q(1, 2), q(1, 5), true, None);
-        let bids = [level(q(60, 100), 10), level(q(58, 100), 300), level(q(57, 100), 800)];
+        let bids = [
+            level(q(60, 100), 10),
+            level(q(58, 100), 300),
+            level(q(57, 100), 800),
+        ];
         let side = walk(&p, &cent(), true, &bids);
         assert!(side.anchor == Some(q(58, 100)));
         // At or better than the anchor in full, one tick behind at the discount.
@@ -1953,7 +1869,8 @@ mod tests {
     }
 
     #[test]
-    fn a_followed_quote_retains_its_share_as_the_others_scores_grow_and_nothing_once_it_may_have_filled() {
+    fn a_followed_quote_retains_its_share_as_the_others_scores_grow_and_nothing_once_it_may_have_filled(
+    ) {
         let p = program(1000, q(1, 2), Q::zero(), false, None);
         let id = scoped_key(Agreement::of(Name::of(b"control program", b"p")).id());
         let mut rewards = Rewards::default();
@@ -1969,7 +1886,16 @@ mod tests {
         rewards.score("control", &id, &p, &cent(), &bids, &asks, second, &t(1));
         // A second later the others at the bid have doubled: the quote's share is at least half.
         let doubled = [level(q(50, 100), 2000)];
-        rewards.score("control", &id, &p, &cent(), &doubled, &asks, 2 * second, &t(2));
+        rewards.score(
+            "control",
+            &id,
+            &p,
+            &cent(),
+            &doubled,
+            &asks,
+            2 * second,
+            &t(2),
+        );
         let kind = |buy: bool, octave: u32| Kind {
             origin: "control".into(),
             buy,
@@ -1978,16 +1904,48 @@ mod tests {
             spread_tier: Some(0),
         };
         let one_second = rewards.kinds.get(&kind(true, 0)).unwrap();
-        assert!(one_second.windows == 1 && one_second.filled == 0 && one_second.retained == u128::from(GRID));
-        rewards.score("control", &id, &p, &cent(), &doubled, &asks, 3 * second, &t(3));
+        assert!(
+            one_second.windows == 1
+                && one_second.filled == 0
+                && one_second.retained == u128::from(GRID)
+        );
+        rewards.score(
+            "control",
+            &id,
+            &p,
+            &cent(),
+            &doubled,
+            &asks,
+            3 * second,
+            &t(3),
+        );
         // The two-second window: a whole second, then a second at one half.
         let two_seconds = rewards.kinds.get(&kind(true, 1)).unwrap();
         assert!(two_seconds.windows == 1 && two_seconds.retained == u128::from(GRID / 4 * 3));
         // A print at the offer may have filled the offers followed since: they retain nothing.
         rewards.print("control", &market(), &q(52, 100), &Q::one());
-        rewards.score("control", &id, &p, &cent(), &doubled, &asks, 4 * second, &t(4));
-        let offers: u64 = rewards.kinds.iter().filter(|(k, _)| !k.buy).map(|(_, c)| c.filled).sum();
-        let bids_filled: u64 = rewards.kinds.iter().filter(|(k, _)| k.buy).map(|(_, c)| c.filled).sum();
+        rewards.score(
+            "control",
+            &id,
+            &p,
+            &cent(),
+            &doubled,
+            &asks,
+            4 * second,
+            &t(4),
+        );
+        let offers: u64 = rewards
+            .kinds
+            .iter()
+            .filter(|(k, _)| !k.buy)
+            .map(|(_, c)| c.filled)
+            .sum();
+        let bids_filled: u64 = rewards
+            .kinds
+            .iter()
+            .filter(|(k, _)| k.buy)
+            .map(|(_, c)| c.filled)
+            .sum();
         assert!(offers > 0 && bids_filled == 0);
         // Deep 1-10c LIP bids sit in the tail_price tier, isolated from 50c ATM markets.
         assert!(is_tail_price(&q(1, 100), &cent()));
@@ -2007,7 +1965,10 @@ mod tests {
             end: "end".into(),
             period_kind: Some("period".into()),
             period_ends: vec![
-                ("early".into(), PeriodEnd::BeforeEventStart { seconds: 21_600 }),
+                (
+                    "early".into(),
+                    PeriodEnd::BeforeEventStart { seconds: 21_600 },
+                ),
                 ("day_of".into(), PeriodEnd::BeforeEventStart { seconds: 0 }),
                 ("live".into(), PeriodEnd::Settlement),
                 (
@@ -2018,7 +1979,10 @@ mod tests {
                 ),
             ],
             period_starts: vec![
-                ("day_of".into(), PeriodStart::BeforeEventStart { seconds: 21_600 }),
+                (
+                    "day_of".into(),
+                    PeriodStart::BeforeEventStart { seconds: 21_600 },
+                ),
                 ("live".into(), PeriodStart::BeforeEventStart { seconds: 0 }),
                 (
                     "daily_event".into(),
@@ -2061,23 +2025,56 @@ mod tests {
         view::terms::utc_from_wall_ns(sec * NS_PER_SECOND)
     }
 
-    fn base_pmus_params(market_code: &[u8], period_kind: &[u8], start_sec: u64, event_start_sec: Option<u64>) -> Vec<Param> {
+    fn base_pmus_params(
+        market_code: &[u8],
+        period_kind: &[u8],
+        start_sec: u64,
+        event_start_sec: Option<u64>,
+    ) -> Vec<Param> {
         let mut params = vec![
-            qty_param(b"program_type", b"polymarket-us incentive program type", b"liquidityProgram"),
-            qty_param(b"period", b"polymarket-us incentive period type", period_kind),
+            qty_param(
+                b"program_type",
+                b"polymarket-us incentive program type",
+                b"liquidityProgram",
+            ),
+            qty_param(
+                b"period",
+                b"polymarket-us incentive period type",
+                period_kind,
+            ),
             param(
                 b"market",
                 ParamValue::Agreement {
                     agreement: Agreement::of(Name::of(b"polymarket-us market", market_code)),
                 },
             ),
-            param(b"reward_pool_usd", ParamValue::Scalar { value: Q::from_u64(250) }),
-            param(b"target_size", ParamValue::Scalar { value: Q::from_u64(500) }),
+            param(
+                b"reward_pool_usd",
+                ParamValue::Scalar {
+                    value: Q::from_u64(250),
+                },
+            ),
+            param(
+                b"target_size",
+                ParamValue::Scalar {
+                    value: Q::from_u64(500),
+                },
+            ),
             param(b"discount_factor", ParamValue::Scalar { value: q(3, 10) }),
-            param(b"start", ParamValue::Instant { value: unix_sec(start_sec) }),
+            param(
+                b"start",
+                ParamValue::Instant {
+                    value: unix_sec(start_sec),
+                },
+            ),
         ];
         if let Some(ev) = event_start_sec {
-            params.push(param(b"event_start", ParamValue::Instant { value: unix_sec(ev) }));
+            params.push(param(
+                b"event_start",
+                ParamValue::Instant {
+                    value: unix_sec(ev),
+                },
+            ));
         }
         params
     }
@@ -2089,9 +2086,13 @@ mod tests {
         // Recurring daily pool started 2 months earlier (e.g. Oct 13) MUST still be active on
         // Dec 14, on Mar 8 (spring forward 23h), and on Nov 1 (fall back 25h)!
         let oct_start = 1_760_000_000u64;
-        let p = Program::read(&view, &spec, &base_pmus_params(b"m1", b"daily_event", oct_start, None))
-            .unwrap()
-            .unwrap();
+        let p = Program::read(
+            &view,
+            &spec,
+            &base_pmus_params(b"m1", b"daily_event", oct_start, None),
+        )
+        .unwrap()
+        .unwrap();
         let at_sec = |s: u64| Q::from_u64(s).mul(&Q::from_u64(NS_PER_SECOND));
         // Before start -> inactive.
         assert!(!p.active(&at_sec(oct_start - 1)));
@@ -2116,24 +2117,43 @@ mod tests {
         let early_now = Q::from_u64(start + 100).mul(&Q::from_u64(NS_PER_SECOND));
         let day_of_now = Q::from_u64(event - 10_000).mul(&Q::from_u64(NS_PER_SECOND));
         // early runs from API start until 21,600 s (6h) before event_start.
-        let early = Program::read(&view, &spec, &base_pmus_params(b"m1", b"early", start, Some(event)))
-            .unwrap()
-            .unwrap();
+        let early = Program::read(
+            &view,
+            &spec,
+            &base_pmus_params(b"m1", b"early", start, Some(event)),
+        )
+        .unwrap()
+        .unwrap();
         assert!(early.period_seconds_at(&early_now) == Some(Q::from_u64(100_000 - 21_600)));
         assert!(!early.active(&day_of_now));
         // day_of runs strictly from 6h before event_start until event_start (21,600 s), NOT from API start!
-        let day_of = Program::read(&view, &spec, &base_pmus_params(b"m1", b"day_of", start, Some(event)))
-            .unwrap()
-            .unwrap();
-        assert!(!day_of.active(&early_now), "day_of must not activate days early at API start");
+        let day_of = Program::read(
+            &view,
+            &spec,
+            &base_pmus_params(b"m1", b"day_of", start, Some(event)),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            !day_of.active(&early_now),
+            "day_of must not activate days early at API start"
+        );
         assert!(day_of.period_seconds_at(&day_of_now) == Some(Q::from_u64(21_600)));
         // Undocumented "daily" kind is refused cleanly, never guessed.
-        let unknown = Program::read(&view, &spec, &base_pmus_params(b"m1", b"daily", start, Some(event)));
+        let unknown = Program::read(
+            &view,
+            &spec,
+            &base_pmus_params(b"m1", b"daily", start, Some(event)),
+        );
         assert!(unknown.is_err());
         // Missing side_share is refused cleanly, never silently defaulted.
         let mut no_share = spec.clone();
         no_share.side_share = None;
-        let res = Program::read(&view, &no_share, &base_pmus_params(b"m1", b"day_of", start, Some(event)));
+        let res = Program::read(
+            &view,
+            &no_share,
+            &base_pmus_params(b"m1", b"day_of", start, Some(event)),
+        );
         assert!(res.is_err());
     }
 
@@ -2141,7 +2161,9 @@ mod tests {
     fn live_settlement_program_waits_for_market_close_and_clears_refusal_idempotently() {
         let mut rewards = Rewards::default();
         let spec = pmus_spec();
-        rewards.rules.insert(spec.program_registry.as_bytes().to_vec(), spec);
+        rewards
+            .rules
+            .insert(spec.program_registry.as_bytes().to_vec(), spec);
         let prog_ag = Agreement::of(Name::of(b"polymarket-us incentive period", b"m_live/p1"));
         let market_ag = Agreement::of(Name::of(b"polymarket-us market", b"m_live"));
         let start = 1_797_224_400u64;
@@ -2160,7 +2182,9 @@ mod tests {
         let mut folded = Folded::default();
         let close_params = vec![Param {
             quantity: exact::name::Quantity::of(Name::of(b"term", b"latest_expiration_time")),
-            value: ParamValue::Instant { value: unix_sec(close) },
+            value: ParamValue::Instant {
+                value: unix_sec(close),
+            },
         }];
         folded.apply(
             1,

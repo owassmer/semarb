@@ -5,6 +5,7 @@
 //! state. Bland pivots operate on sparse dictionaries and an inverse column index; no dense
 //! matrix, leg cutoff or search-step cutoff determines the answer.
 
+mod numerical;
 pub mod sensitivity;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -162,6 +163,44 @@ pub fn solve_with_slack_basis(
     tableau.solution(matrix, b, c)
 }
 
+/// Nested sparse relaxations with the same variables and costs and only new
+/// rows. Re-use the optimal dictionary; a new cut starts with a zero dual
+/// multiplier and can violate only primal feasibility. Each answer is still
+/// checked against the entire current matrix by the kernel.
+#[derive(Default)]
+pub(crate) struct GrowingMaster {
+    face: numerical::Dictionary,
+    repair: Option<Tableau>,
+}
+
+impl GrowingMaster {
+    pub(crate) fn solve(&mut self, matrix:&SparseMatrix, b:&[Q], c:&[Q], native:usize) -> Result<SparseSolution,ProposerError> {
+        if let Some(tableau) = &mut self.repair {
+            let first = tableau.rows.len();
+            if matrix.rows < first || matrix.columns != native + matrix.rows || b.len()!=matrix.rows {
+                return Err(invalid("incompatible master dimensions"));
+            }
+            let mut cursor = matrix.coefficients.partition_point(|e| e.row < first);
+            for (i,bound) in b.iter().enumerate().skip(first) {
+                let start = cursor;
+                while matrix.coefficients.get(cursor).is_some_and(|e| e.row==i && e.column<native) {cursor+=1;}
+                tableau.append(&matrix.coefficients[start..cursor],bound)?;
+                cursor+=1;
+            }
+            tableau.dual()?;
+            return tableau.solution(matrix,b,c);
+        }
+        if let Some(solution) = self.face.solve(matrix, b, c, native)? {
+            return Ok(solution);
+        }
+        let mut tableau = Tableau::new(matrix,b,c,native)?;
+        tableau.primal()?;
+        let solution = tableau.solution(matrix,b,c)?;
+        self.repair = Some(tableau);
+        Ok(solution)
+    }
+}
+
 /// A sparse dictionary x_B = rhs − rows x_N. The inverse index is updated
 /// on every pivot, including when elimination cancels a coefficient exactly.
 #[derive(Clone)]
@@ -256,6 +295,7 @@ impl Tableau {
 
     fn primal(&mut self) -> Result<(), ProposerError> {
         while let Some(entering) = self.negative.iter().next().copied() {
+            crate::factored::check_deadline()?;
             let mut leaving: Option<(usize, Q)> = None;
             for &i in &self.inverse[entering] {
                 let coefficient = &self.rows[i][&entering];

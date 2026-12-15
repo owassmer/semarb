@@ -10,12 +10,14 @@
 //! graded/measured payoff, delayed fallback, review interval, void/return of
 //! consideration, multi-asset spot/physical delivery, and cross-pool treasury
 //! transfer) enters explicitly without binary collapse.
+mod bootstrap;
 pub mod credal;
 pub mod fills;
 pub mod joint;
 pub mod menu;
 pub mod observation;
 pub mod reward;
+pub mod sleeve;
 pub mod upstream;
 pub mod world;
 
@@ -395,6 +397,17 @@ impl Leg {
                 }
                 Ok(Some(principal_paid.clone()))
             }
+        }
+    }
+
+    /// Payout of a complementary pair in the settlement asset, when the instrument has one.
+    pub fn complement_scale(&self) -> Result<Option<Q>, String> {
+        match &self.instrument {
+            Instrument::Claim(venue, _) => match venue.terms().award_funding()? {
+                AwardFunding::Complement { full } => Ok(Some(full)),
+                AwardFunding::Premium { .. } => Ok(None),
+            },
+            Instrument::Delivery(_) | Instrument::Transfer { .. } => Ok(None),
         }
     }
 

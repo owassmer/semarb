@@ -23,28 +23,33 @@
 //! The comparison with holding is at one precision, the value of the smallest price increment
 //! on the smallest order any column can send: a difference in growth below what a tick on a
 //! least fill is worth has no executable meaning. Both brackets are held to it, and the joint
-//! search stops within it. The decision acts only where its certified lower bound exceeds
-//! holding's certified upper bound, both over the same credal set.
+//! search stops within it. Evidence-based action requires a certified gain
+//! over the incumbent under the same joint law.
+
+mod depth;
+mod fast;
 
 use super::{
     credal::{CredalSet, Law, Part},
     menu::{least_role_course, ActKind, Menu, Scoped},
     opposite,
+    sleeve::{Sleeve, SleeveLedger},
     world::{BankrollState, ClaimEntry, RuleBasisTag, WorldDomain, WorldPoint},
     Due, Leg, Resolution,
 };
+use exact::factored::joint::{JointAtom, WorldTest};
 use exact::{
     factored::{FactoredDomain, FactoredLeg, FactoredScope, FactoredTerm},
     funding::least_fills,
-    logarithm::log_interval,
     instant::UtcInstant,
+    logarithm::log_interval,
     num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q},
     opt::Opt,
     sparse::{SparseCoefficient, SparseMatrix},
 };
 use proposer::{
-    factored::{solve, with_deadline, worst_case, FactoredProblem, WorstCase},
-    qmath::{q_floor_on_grid, ProposerError},
+    factored::{envelope::Goal, FactoredProblem, WorstCase},
+    qmath::q_floor_on_grid,
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -72,6 +77,7 @@ pub struct Column {
 
 /// A decision problem assembled from a cut's scopes, ready for the factored search.
 pub struct Joint {
+    depth: depth::Depth,
     pub problem: FactoredProblem,
     pub columns: Vec<Column>,
     /// Holding: every column's units when nothing new is done.
@@ -86,8 +92,8 @@ pub struct Joint {
     pub pool_rows: Vec<Option<usize>>,
     /// Per column, what one unit reserves of each pool.
     pub reserved: Vec<Vec<Q>>,
-    /// Per column, the seconds until what it locks is released: the latest of its orders'
-    /// releases, each at the world that releases it soonest. `None` where an order states none.
+    /// Latest stated release across all filled outcomes of each column.
+    /// Unknown if a reachable release has no stated date.
     pub release: Vec<Option<Q>>,
 }
 
@@ -110,6 +116,11 @@ pub struct Decision {
     /// all, so holding is all there is and nothing is compared.
     pub chosen: Option<WorstCase>,
     pub holding: Option<WorstCase>,
+    /// Exact certified same-law log-growth lower bound `inf_{P in K} E_P[log(W_chosen / W_hold)]`
+    /// when `hold` varies across `Γ` and same-law dominance certified the act.
+    pub same_law_lower: Option<Q>,
+    /// Upper bound across executable allocations, distinct from a single law's value.
+    pub portfolio_upper: Option<Q>,
     /// Joint worlds generated for the search, and its rounds.
     pub generated: usize,
     pub rounds: usize,
@@ -210,7 +221,11 @@ fn in_numeraire(
     Ok(amount.mul(&bankroll.pools[k].numeraire_rate))
 }
 
-fn resolution_of(domain: &WorldDomain, world: &WorldPoint, leg: &Leg) -> Result<Resolution, String> {
+fn resolution_of(
+    domain: &WorldDomain,
+    world: &WorldPoint,
+    leg: &Leg,
+) -> Result<Resolution, String> {
     match leg.law() {
         None | Some(reading::outcome::Law::Exchange(_)) => Ok(Resolution::Pending),
         Some(_) => {
@@ -239,7 +254,11 @@ fn leg_release(
     leg: &Leg,
 ) -> Result<Option<Q>, String> {
     match domain.claim_index(&leg.origin, &leg.listing) {
-        Some(i) => release_seconds(clock.now, &domain.claims[i], &domain.worlds[w].basis_tags[i]),
+        Some(i) => release_seconds(
+            clock.now,
+            &domain.claims[i],
+            &domain.worlds[w].basis_tags[i],
+        ),
         None => {
             let Some(schedule) = leg.schedule() else {
                 return Ok(Some(Q::zero()));
@@ -251,10 +270,10 @@ fn leg_release(
             if let Some(days) = schedule.payment_business_days {
                 at = after_business_days(&at, days)?;
             }
-            Ok(Some(at.sub(&ticks_q(clock.now)).over(
-                Sign::Pos,
-                &positive(&Q::from_u64(NS_PER_SECOND))?,
-            )))
+            Ok(Some(
+                at.sub(&ticks_q(clock.now))
+                    .over(Sign::Pos, &positive(&Q::from_u64(NS_PER_SECOND))?),
+            ))
         }
     }
 }
@@ -388,7 +407,11 @@ pub(crate) fn after_business_days(ticks: &Q, days: u32) -> Result<Q, String> {
 /// Seconds from `now` until a claim's award is paid at a world with rule basis `tag`: its
 /// declared close, delayed by a fallback's business days where the world is a fallback's, then
 /// its settlement timer, then its payment business days. `None` where it declares no close.
-fn release_seconds(now: &UtcInstant, claim: &ClaimEntry, tag: &RuleBasisTag) -> Result<Option<Q>, String> {
+fn release_seconds(
+    now: &UtcInstant,
+    claim: &ClaimEntry,
+    tag: &RuleBasisTag,
+) -> Result<Option<Q>, String> {
     let Some(close) = &claim.close else {
         return Ok(None);
     };
@@ -404,7 +427,9 @@ fn release_seconds(now: &UtcInstant, claim: &ClaimEntry, tag: &RuleBasisTag) -> 
         at = after_business_days(&at, days)?;
     }
     let ns = at.sub(&ticks_q(now)).max(&Q::zero());
-    Ok(Some(ns.over(Sign::Pos, &positive(&Q::from_u64(NS_PER_SECOND))?)))
+    Ok(Some(
+        ns.over(Sign::Pos, &positive(&Q::from_u64(NS_PER_SECOND))?),
+    ))
 }
 
 fn two_to(power: u32) -> PosMag {
@@ -427,19 +452,29 @@ pub fn exp_neg(x: &Q, precision: &Q) -> Result<(Q, Q), String> {
         return Ok((Q::one(), Q::one()));
     }
     let mut k = 0u32;
-    while x.over(Sign::Pos, &PosQ::whole(two_to(k))).compare(&Q::one()) == Cmp::Greater {
+    while x
+        .over(Sign::Pos, &PosQ::whole(two_to(k)))
+        .compare(&Q::one())
+        == Cmp::Greater
+    {
         k = k.checked_add(1).ok_or("exponent overflow")?;
     }
     let y = x.over(Sign::Pos, &PosQ::whole(two_to(k)));
     // Squaring k times multiplies an error by at most 2^k; hold the series' tail below that.
-    let tail = precision.over(Sign::Pos, &PosQ::whole(two_to(k.checked_add(2).ok_or("overflow")?)));
+    let tail = precision.over(
+        Sign::Pos,
+        &PosQ::whole(two_to(k.checked_add(2).ok_or("overflow")?)),
+    );
     let mut lower = Q::one();
     let mut upper = Q::one();
     let mut term = Q::one();
     let mut n = 0u64;
     loop {
         n += 1;
-        term = term.mul(&y).over(Sign::Pos, &positive(&Q::from_u64(n))?).neg();
+        term = term
+            .mul(&y)
+            .over(Sign::Pos, &positive(&Q::from_u64(n))?)
+            .neg();
         if n % 2 == 1 {
             lower = upper.add(&term);
         } else {
@@ -475,7 +510,11 @@ fn discounted(amount: &Q, seconds: Option<&Q>, rate: &Q, precision: &Q) -> Resul
         return Ok(amount.clone());
     }
     let Some(seconds) = seconds else {
-        return Ok(if amount.is_negative() { amount.clone() } else { Q::zero() });
+        return Ok(if amount.is_negative() {
+            amount.clone()
+        } else {
+            Q::zero()
+        });
     };
     let (lower, upper) = exp_neg(&rate.mul(seconds), precision)?;
     Ok(amount.mul(if amount.is_negative() { &upper } else { &lower }))
@@ -646,6 +685,46 @@ impl Rows {
     }
 }
 
+/// Every executable price, order type and basket competes for the same
+/// owned units. A requested cancellation can still lose a race to a fill.
+fn constrain_exits(
+    rows: &mut Rows,
+    bankroll: &BankrollState,
+    columns: &[Column],
+) -> Result<(), String> {
+    let mut inventory = BTreeMap::new();
+    for held in &bankroll.holdings {
+        let position = &held.holding;
+        let key = (
+            &held.origin,
+            held.account.as_str(),
+            &position.listing,
+            position.side == super::Side::Buy,
+        );
+        let available = inventory.entry(key).or_insert_with(Q::zero);
+        *available = available.add(&position.quantity);
+    }
+    let mut capacity = BTreeMap::new();
+    for (c, column) in columns.iter().enumerate() {
+        for leg in column.unit.iter().filter(|leg| leg.closing) {
+            let account = leg.account.as_deref().ok_or("unbound closing order")?;
+            let key = (&leg.origin, account, &leg.listing, leg.side == super::Side::Sell);
+            let row = *capacity.entry(key).or_insert_with(|| {
+                rows.row(match inventory.get(&key) {
+                    Some(owned) => owned.clone(),
+                    None => Q::zero(),
+                })
+            });
+            if column.hold.is_positive() {
+                rows.bounds[row] = rows.bounds[row].sub(&leg.quantity.mul(&column.hold)).max(&Q::zero());
+            } else {
+                rows.add(row, c, leg.quantity.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The credal terms one scope carries, in world-then-row order, and their right-hand sides.
 struct Credal {
     bounds: Vec<Q>,
@@ -657,6 +736,94 @@ impl Credal {
         self.bounds.push(bound);
         self.bounds.len() - 1
     }
+}
+
+/// Bind the whole conjunction once. Even a claim with no executable
+/// orders can couple two traded claims through their common fixing.
+fn world_events(
+    scoped: &Scoped,
+    laws: &[Law],
+    rows: &mut Credal,
+) -> Result<(Vec<JointAtom>, Vec<bool>), String> {
+    let mut locations = BTreeMap::new();
+    for (s, menu) in scoped.menus.iter().enumerate() {
+        for (i, claim) in menu.domain.claims.iter().enumerate() {
+            locations
+                .entry((&claim.origin, &claim.listing))
+                .or_insert_with(Vec::new)
+                .push((s, i));
+        }
+    }
+    let mut needed = vec![false; scoped.menus.len()];
+    let mut atoms = Vec::new();
+    for law in laws {
+        let Law::World { at, lower, upper } = law else {
+            continue;
+        };
+        if lower.is_negative()
+            || upper.compare(&Q::one()) == Cmp::Greater
+            || lower.compare(upper) == Cmp::Greater
+            || at.is_empty()
+        {
+            return Err("invalid probability interval or empty settlement event".into());
+        }
+        if lower.is_zero() && *upper == Q::one() {
+            continue;
+        }
+        let mut predicates = BTreeMap::new();
+        for (origin, listing, resolution) in at {
+            let claims = locations
+                .get(&(origin, listing))
+                .ok_or_else(|| format!("unbound settlement event at {origin} {listing:?}"))?;
+            for &(s, i) in claims {
+                needed[s] = true;
+                predicates
+                    .entry(s)
+                    .or_insert_with(Vec::new)
+                    .push((i, resolution));
+            }
+        }
+        let tests: Vec<_> = predicates
+            .into_iter()
+            .map(|(scope, matches)| {
+                let worlds = scoped.menus[scope]
+                    .domain
+                    .worlds
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| matches.iter().all(|&(i, r)| w.resolutions[i] == *r))
+                    .map(|(i, _)| i)
+                    .collect();
+                WorldTest { scope, worlds }
+            })
+            .collect();
+        let mut bind = |bound, coefficient: Q| {
+            let row = rows.row(bound);
+            if let [test] = tests.as_slice() {
+                for &world in &test.worlds {
+                    rows.terms[test.scope].push(FactoredTerm {
+                        row,
+                        world,
+                        legs: Vec::new(),
+                        coefficient: coefficient.clone(),
+                    });
+                }
+            } else {
+                atoms.push(JointAtom {
+                    row,
+                    coefficient,
+                    tests: tests.clone(),
+                });
+            }
+        };
+        if lower.is_positive() {
+            bind(lower.clone(), Q::one());
+        }
+        if *upper != Q::one() {
+            bind(upper.neg(), Q::one().neg());
+        }
+    }
+    Ok((atoms, needed))
 }
 
 /// Assemble the decision problem at a cut.
@@ -674,19 +841,33 @@ pub fn assemble(
     let refuse = |r: &mut BTreeMap<String, u64>, reason: String| {
         *r.entry(reason).or_default() += 1;
     };
-    // An act none of whose orders any fill law speaks to cannot raise the worst case: the
-    // adversary may leave all its orders unfilled and so keep holding's value at every law. It is
-    // dominated, exactly, and left out. A working order stays: cancelling it can raise the worst
-    // case, since leaving it working leaves its fills to the adversary.
-    let evidenced = |legs: &[Leg]| {
-        legs.iter().any(|leg| {
-            credal.laws.iter().any(|law| match law {
-                Law::Event { parts, .. } => parts
-                    .iter()
-                    .any(|p| p.filled.is_some() && p.order.covers(leg)),
-                Law::World { .. } | Law::Rows { .. } | Law::Accrual(_) => false,
-            })
-        })
+    // Laws constrain execution after construction. Lack of a fill estimate
+    // leaves its bit free, including zero and every adverse realization.
+    // Conditioning admission on a marginal would erase hedges and trades
+    // whose surplus follows directly from the contract.
+    let mut by_order = BTreeMap::new();
+    let mut common = Vec::new();
+    for (i, law) in credal.laws.iter().enumerate() {
+        let mut index = |order: &super::credal::OrderRef| {
+            let key = order.key();
+            by_order.entry(key).or_insert_with(Vec::new).push(i);
+        };
+        match law {
+            Law::Event { parts, .. } => {
+                for part in parts {
+                    index(&part.order);
+                }
+            }
+            Law::Accrual(accrual) => index(&accrual.order),
+            Law::ConditionalFill { order, .. } | Law::Contact { order, .. } => index(order),
+            Law::Rows { .. } => common.push(i),
+            Law::World { .. } => {} // Bound by world_events over all scopes.
+        }
+    }
+    let matching = |leg: &Leg| {
+        let order = super::credal::OrderRef::of(leg);
+        let key = order.key();
+        by_order.get(&key).into_iter().flatten().copied()
     };
     let mut columns: Vec<Column> = Vec::new();
     // Per scope: the columns on it, in column order.
@@ -694,14 +875,6 @@ pub fn assemble(
     for (s, menu) in scoped.menus.iter().enumerate() {
         for (a, alt) in menu.alternatives.iter().enumerate() {
             if alt.kind == ActKind::Hold {
-                continue;
-            }
-            if !evidenced(&alt.legs) {
-                refuse(
-                    &mut refusals,
-                    "column: no fill law speaks to its orders, so it cannot raise the worst case"
-                        .to_owned(),
-                );
                 continue;
             }
             match unit_of(&alt.legs, &alt.lots) {
@@ -758,21 +931,25 @@ pub fn assemble(
         rows.add(r, c, Q::one());
         reserved.push(reservation(bankroll, &column.unit)?);
     }
+    constrain_exits(&mut rows, bankroll, &columns)?;
     let mut pool_rows: Vec<Option<usize>> = vec![None; bankroll.pools.len()];
     for (k, pool) in bankroll.pools.iter().enumerate() {
-        // What working orders already hold is held again by keeping them.
-        let mut kept = Q::zero();
-        for (c, column) in columns.iter().enumerate() {
-            kept = kept.add(&reserved[c][k].mul(&column.hold));
-        }
-        let headroom = pool.available_cash.sub(&pool.maintenance_floor).add(&kept);
-        if columns.iter().enumerate().all(|(c, _)| reserved[c][k].is_zero()) {
+        // available_cash already excludes working orders. A cancel
+        // request cannot finance a new order until release is observed.
+        let headroom = pool.available_cash.sub(&pool.maintenance_floor);
+        if columns
+            .iter()
+            .enumerate()
+            .all(|(c, column)| column.hold.is_positive() || reserved[c][k].is_zero())
+        {
             continue;
         }
         let r = rows.row(headroom);
         pool_rows[k] = Some(r);
         for (c, debits) in reserved.iter().enumerate() {
-            rows.add(r, c, debits[k].clone());
+            if columns[c].hold.is_zero() {
+                rows.add(r, c, debits[k].clone());
+            }
         }
     }
     // Margin buying power may be backed by several wallets. Each native
@@ -793,15 +970,19 @@ pub fn assemble(
             capacity = capacity.max(&pool.available_cash.add(&kept).mul(&pool.numeraire_rate));
         }
         if costs.iter().any(Q::is_positive) {
-            let row = rows.row(owned.max(&capacity));
+            let standing = costs.iter().zip(&columns).fold(Q::zero(), |a, (q, col)| {
+                a.add(&q.mul(&col.hold))
+            });
+            let row = rows.row(owned.max(&capacity).sub(&standing));
             for (c, cost) in costs.into_iter().enumerate() {
-                if cost.is_positive() {
+                if columns[c].hold.is_zero() && cost.is_positive() {
                     rows.add(row, c, cost);
                 }
             }
         }
     }
-    // Shared depth: one inventory for the cut, every column's uses per unit.
+    let depth = depth::Depth::bind(scoped, &columns)?;
+    // Necessary linear conditions. Recheck the exact walk at the chosen quantities.
     if let Some(menu) = scoped.menus.first() {
         let inventory = &menu.inventory;
         let mut standing: BTreeMap<u64, Q> = BTreeMap::new();
@@ -810,16 +991,10 @@ pub fn assemble(
             *slot = slot.add(&u.quantity);
         }
         let mut uses: BTreeMap<u64, Vec<(usize, Q)>> = BTreeMap::new();
-        for (c, column) in columns.iter().enumerate() {
-            let Source::Menu { scope, alternative } = &column.source else {
-                continue;
-            };
-            let alt = &scoped.menus[*scope].alternatives[*alternative];
-            for u in &alt.route_uses {
-                uses.entry(u.route_id)
-                    .or_default()
-                    .push((c, u.quantity.over(Sign::Pos, &positive(&column.units)?)));
-            }
+        for (c, u) in depth.touches() {
+            uses.entry(u.route_id)
+                .or_default()
+                .push((c, u.quantity.over(Sign::Pos, &positive(&columns[c].units)?)));
         }
         // The cut's routes by id and by resource, read once and only where a column takes depth.
         let mut by_id: BTreeMap<u64, &exact::liquidity::RouteCapacity> = BTreeMap::new();
@@ -827,7 +1002,10 @@ pub fn assemble(
         if !uses.is_empty() {
             for route in &inventory.routes {
                 by_id.insert(route.id, route);
-                by_resource.entry(route.resource_id).or_default().push(route);
+                by_resource
+                    .entry(route.resource_id)
+                    .or_default()
+                    .push(route);
             }
         }
         let mut used_resources: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
@@ -869,6 +1047,20 @@ pub fn assemble(
         }
     }
 
+    if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
+        use super::observation::q_f64;
+        for (c, column) in columns.iter().enumerate() {
+            for leg in column.unit.iter().filter(|leg| leg.closing) {
+                let Source::Menu { scope, alternative } = column.source else { continue };
+                let menu = &scoped.menus[scope];
+                let slices: Vec<_> = menu.alternatives[alternative].route_uses.iter()
+                    .map(|r| (r.route_id, q_f64(&r.quantity))).collect();
+                eprintln!("exit {c} {} {} {:?} price {} qty {} depth {slices:?}",
+                    leg.origin, String::from_utf8_lossy(&leg.listing.1), leg.order_intent()?,
+                    q_f64(&leg.limit), q_f64(&leg.quantity.mul(&column.units)));
+            }
+        }
+    }
     // The comparison's precision: what a tick on a least fill of any column is worth.
     let mut precision: Option<Q> = None;
     for column in &columns {
@@ -894,12 +1086,13 @@ pub fn assemble(
         bounds: Vec::new(),
         terms: vec![Vec::new(); scoped.menus.len()],
     };
+    let (mut atoms, needed) = world_events(scoped, &credal.laws, &mut credal_rows)?;
     let mut scopes = Vec::with_capacity(scoped.menus.len());
     let mut kept: Vec<usize> = Vec::new();
     let mut release: Vec<Option<Q>> = vec![None; columns.len()];
     for (s, menu) in scoped.menus.iter().enumerate() {
         // A scope with no column and no held claim moves no wealth in any world.
-        if on_scope[s].is_empty() && menu.holdings.is_empty() {
+        if on_scope[s].is_empty() && menu.holdings.is_empty() && !needed[s] {
             continue;
         }
         kept.push(s);
@@ -917,38 +1110,102 @@ pub fn assemble(
         let mut legs: Vec<FactoredLeg> = Vec::new();
         // Per leg of the scope: its column and the order.
         let mut orders: Vec<(usize, &Leg)> = Vec::new();
+        let mut lot_sizes = Vec::new();
+        // Cash coefficients are per lot. A probability constraint must
+        // cover the entire size the optimizer may actually send.
         for &c in &on_scope[s] {
             let mut latest: Option<Q> = Some(Q::zero());
-            for leg in &columns[c].unit {
+            for (i,leg) in columns[c].unit.iter().enumerate() {
                 let mut cash = Vec::with_capacity(worlds);
-                let mut soonest: Option<Q> = None;
+                let mut last: Option<Q> = None;
                 let mut stated = true;
                 for w in 0..worlds {
                     cash.push(leg_cash(bankroll, &total, &clock, &menu.domain, w, leg)?);
                     match leg_release(&clock, &menu.domain, w, leg)? {
                         Some(seconds) => {
-                            soonest = Some(match soonest {
-                                Some(least) => least.min(&seconds),
+                            last = Some(match last {
+                                Some(previous) => previous.max(&seconds),
                                 None => seconds,
                             })
                         }
                         None => stated = false,
                     }
                 }
-                latest = match (latest, soonest) {
+                latest = match (latest, last) {
                     (Some(a), Some(b)) if stated => Some(a.max(&b)),
                     (Some(_), Some(_)) | (None, _) | (_, None) => None,
                 };
                 legs.push(FactoredLeg { column: c, cash });
-                orders.push((c, leg));
+                // Match a forecast against the order it was issued for,
+                // including the original account binding and full size.
+                // Settlement and reservation still use the funded unit.
+                let issued = match columns[c].source {
+                    Source::Menu { scope, alternative } =>
+                        &scoped.menus[scope].alternatives[alternative].legs[i],
+                    Source::Working { .. } => leg,
+                };
+                lot_sizes.push(&leg.quantity);
+                orders.push((c, issued));
             }
             release[c] = latest;
         }
         // What a venue pays a resting order for resting: one more leg of the order's column, set
         // where the reward accrues, with the law that it accrues, unfilled, at least so often.
         let mut accruals: Vec<(usize, FactoredLeg, Q)> = Vec::new();
-        for law in &credal.laws {
-            match law {
+        let mut applicable = common.clone();
+        for (_, leg) in &orders {
+            applicable.extend(matching(leg));
+        }
+        applicable.sort_unstable();
+        applicable.dedup();
+        for i in applicable {
+            match &credal.laws[i] {
+                Law::Contact { order, upper } => {
+                    for (l, (_, leg)) in orders.iter().enumerate() {
+                        if order.covers(leg) {
+                            let row = credal_rows.row(upper.neg());
+                            for world in 0..worlds {
+                                credal_rows.terms[s].push(FactoredTerm {
+                                    row, world, legs: vec![l], coefficient: Q::one().neg(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Law::ConditionalFill {
+                    order,
+                    positive,
+                    lower,
+                } => {
+                    for (l, (_, leg)) in orders.iter().enumerate() {
+                        if !order.covers(leg) {
+                            continue;
+                        }
+                        let row = credal_rows.row(Q::zero());
+                        for w in 0..worlds {
+                            let Resolution::Determined(award) =
+                                resolution_of(&menu.domain, &menu.domain.worlds[w], leg)?
+                            else {
+                                continue;
+                            };
+                            if award.is_positive() != *positive {
+                                continue;
+                            }
+                            credal_rows.terms[s].push(FactoredTerm {
+                                row,
+                                world: w,
+                                legs: Vec::new(),
+                                coefficient: lower.neg(),
+                            });
+                            credal_rows.terms[s].push(FactoredTerm {
+                                row,
+                                world: w,
+                                legs: vec![l],
+                                coefficient: Q::one(),
+                            });
+                        }
+                    }
+                }
                 Law::Accrual(accrual) => {
                     let super::credal::Accrual {
                         order,
@@ -956,6 +1213,7 @@ pub fn assemble(
                         amount,
                         release,
                         lower,
+                        ..
                     } = &**accrual;
                     for (l, (c, leg)) in orders.iter().enumerate() {
                         if leg.mode.immediate() || !order.covers(leg) {
@@ -967,7 +1225,7 @@ pub fn assemble(
                         let Some(whole) = positive_or_none(&order.quantity) else {
                             continue;
                         };
-                        let part = amount.mul(&leg.quantity).over(Sign::Pos, &whole);
+                        let part = amount.mul(lot_sizes[l]).over(Sign::Pos, &whole);
                         let rate = rate_of(clock.rates, &leg.origin, leg.account.as_deref(), asset, &clock.zero);
                         let mut cash = Vec::with_capacity(worlds);
                         for world in &menu.domain.worlds {
@@ -980,48 +1238,7 @@ pub fn assemble(
                         accruals.push((l, FactoredLeg { column: *c, cash }, lower.clone()));
                     }
                 }
-                Law::World { at, lower, upper } => {
-                    let mut indices = Vec::with_capacity(at.len());
-                    for (origin, listing, _) in at {
-                        match menu.domain.claim_index(origin, listing) {
-                            Some(i) => indices.push(i),
-                            None => break,
-                        }
-                    }
-                    if indices.len() != at.len() {
-                        continue;
-                    }
-                    let inside: Vec<usize> = (0..worlds)
-                        .filter(|&w| {
-                            indices
-                                .iter()
-                                .zip(at)
-                                .all(|(&i, (_, _, r))| menu.domain.worlds[w].resolutions[i] == *r)
-                        })
-                        .collect();
-                    if lower.is_positive() {
-                        let row = credal_rows.row(lower.clone());
-                        for &w in &inside {
-                            credal_rows.terms[s].push(FactoredTerm {
-                                row,
-                                world: w,
-                                legs: Vec::new(),
-                                coefficient: Q::one(),
-                            });
-                        }
-                    }
-                    if upper.compare(&Q::one()) == Cmp::Less {
-                        let row = credal_rows.row(upper.neg());
-                        for &w in &inside {
-                            credal_rows.terms[s].push(FactoredTerm {
-                                row,
-                                world: w,
-                                legs: Vec::new(),
-                                coefficient: Q::one().neg(),
-                            });
-                        }
-                    }
-                }
+                Law::World { .. } => {} // Already bound once by world_events.
                 Law::Rows {
                     claims,
                     rows,
@@ -1070,12 +1287,14 @@ pub fn assemble(
                     lower,
                     upper,
                 } => {
-                    let covers = |part: &Part, leg: &Leg| part.order.covers(leg);
+                    let covers = |part: &Part, l: usize| {
+                        part.order.covers(orders[l].1)
+                    };
                     // Each set of legs the event speaks to, in part order.
                     let mut matches: Vec<Vec<usize>> = Vec::new();
                     if parts.len() == 1 {
-                        for (l, (_, leg)) in orders.iter().enumerate() {
-                            if covers(&parts[0], leg) {
+                        for l in 0..orders.len() {
+                            if covers(&parts[0], l) {
                                 matches.push(vec![l]);
                             }
                         }
@@ -1084,7 +1303,7 @@ pub fn assemble(
                             let mine: Vec<usize> =
                                 (0..orders.len()).filter(|&l| orders[l].0 == c).collect();
                             if let Some(assigned) =
-                                assign(parts, &mine, &|p, l| covers(p, orders[l].1))
+                                assign(parts, &mine, &covers)
                             {
                                 matches.push(assigned);
                             }
@@ -1092,10 +1311,17 @@ pub fn assemble(
                     }
                     for matched in matches {
                         let mut bound_rows = Vec::new();
-                        if lower.is_positive() {
+                        // Shrinking an order can turn a partial into a
+                        // whole fill. Each inequality transfers only if
+                        // the event is monotone in the right direction.
+                        let transfers = |floor: bool| parts.iter().zip(&matched).all(|(part, &l)| {
+                            part.filled.is_none_or(|filled| filled == floor)
+                                || part.order.quantity == *lot_sizes[l]
+                        });
+                        if lower.is_positive() && transfers(true) {
                             bound_rows.push((credal_rows.row(lower.clone()), Q::one()));
                         }
-                        if upper.compare(&Q::one()) == Cmp::Less {
+                        if upper.compare(&Q::one()) == Cmp::Less && transfers(false) {
                             bound_rows.push((credal_rows.row(upper.neg()), Q::one().neg()));
                         }
                         for (row, sign) in bound_rows {
@@ -1111,9 +1337,8 @@ pub fn assemble(
                                 if !holds {
                                     continue;
                                 }
-                                credal_rows.terms[s].extend(event_terms(
-                                    row, w, parts, &matched, &sign,
-                                ));
+                                credal_rows.terms[s]
+                                    .extend(event_terms(row, w, parts, &matched, &sign));
                             }
                         }
                     }
@@ -1149,6 +1374,13 @@ pub fn assemble(
             terms: Vec::new(),
         });
     }
+    for atom in &mut atoms {
+        for test in &mut atom.tests {
+            test.scope = kept
+                .binary_search(&test.scope)
+                .map_err(|_| "settlement scope omitted")?;
+        }
+    }
     for (scope, &s) in scopes.iter_mut().zip(&kept) {
         let mut terms = std::mem::take(&mut credal_rows.terms[s]);
         terms.sort_by_key(|t| (t.world, t.row));
@@ -1179,8 +1411,10 @@ pub fn assemble(
     coefficients.sort_by_key(|e| (e.row, e.column));
     let hold: Vec<Q> = columns.iter().map(|c| c.hold.clone()).collect();
     Ok(Joint {
+        depth,
         problem: FactoredProblem {
             domain: FactoredDomain {
+                atoms,
                 free_wealth: free.over(Sign::Pos, &total),
                 scopes,
                 bounds: credal_rows.bounds,
@@ -1211,7 +1445,10 @@ fn resolution(domain: &FactoredDomain, x: &[Q], precision: &Q) -> Result<(u32, u
     let twice = precision.add(precision);
     let mut r = 1u32;
     while Q::one()
-        .over(Sign::Pos, &PosQ::whole(two_to(r.checked_mul(2).ok_or("refinement overflow")?)))
+        .over(
+            Sign::Pos,
+            &PosQ::whole(two_to(r.checked_mul(2).ok_or("refinement overflow")?)),
+        )
         .compare(&twice)
         == Cmp::Greater
     {
@@ -1242,194 +1479,33 @@ fn resolution(domain: &FactoredDomain, x: &[Q], precision: &Q) -> Result<(u32, u
     }
 }
 
-fn floor_units(x: &Q) -> Q {
-    match x {
-        Q::Of {
-            sign: Sign::Pos,
-            size,
-        } => {
-            let q = size.numer().as_mag().div_rem(size.denom()).quot;
-            Q::from_ratio(Sign::Pos, q, PosMag::one())
-        }
-        Q::Zero | Q::Of { .. } => Q::zero(),
-    }
-}
-
-fn timed_out_decision(joint: &Joint) -> Decision {
-    let mut refusals = joint.refusals.clone();
-    *refusals
-        .entry("search: wall-clock budget exceeded".to_owned())
-        .or_default() += 1;
-    Decision {
-        tier: None,
-        units: joint.hold.clone(),
-        chosen: None,
-        holding: None,
-        generated: 0,
-        rounds: 0,
-        refusals,
-        prices: Vec::new(),
-        timed_out: true,
-    }
-}
-
-/// Decide at the cut: search the joint portfolio, take its whole units, and act only where the
-/// units' certified worst case exceeds holding's certified upper bound. The same comparison
-/// with no credal laws names a certified surplus.
+/// Optimize the improvement over the incumbent under each common law.
 pub fn decide(joint: &Joint) -> Result<Decision, String> {
-    decide_bounded(joint, None)
+    decide_with_sleeves_bounded(joint, &SleeveLedger::new(), &[], None)
 }
 
-/// Decide at the cut under an optional hard wall-clock search deadline. When the deadline expires
-/// inside any simplex pivot, cutting-plane step, or world-generation round, aborts cleanly and
-/// returns a hold (`timed_out: true`) without changing solver semantics when within budget.
+/// Decide at the cut under an optional hard wall-clock search deadline.
 pub fn decide_bounded(joint: &Joint, deadline: Option<Instant>) -> Result<Decision, String> {
-    let domain = &joint.problem.domain;
-    if joint.columns.is_empty() || domain.scopes.is_empty() {
-        return Ok(Decision {
-            tier: None,
-            units: joint.hold.clone(),
-            chosen: None,
-            holding: None,
-            generated: 0,
-            rounds: 0,
-            refusals: joint.refusals.clone(),
-            prices: Vec::new(),
-            timed_out: false,
-        });
-    }
-    if deadline.is_some_and(|d| Instant::now() >= d) {
-        return Ok(timed_out_decision(joint));
-    }
-    with_deadline(deadline, || decide_inner(joint, deadline))
+    decide_with_sleeves_bounded(joint, &SleeveLedger::new(), &[], deadline)
 }
 
-fn decide_inner(joint: &Joint, deadline: Option<Instant>) -> Result<Decision, String> {
-    let domain = &joint.problem.domain;
-    // Adaptive coarse-to-fine exact certification: start at `max(joint.precision, 1/4096)`
-    // (`r <= 5`, 32 secants instead of 1024 on fractional $0.0001/bankroll grids) so clear wins
-    // and clear holds certify in tens of milliseconds instead of 24+ seconds; only refine toward
-    // `joint.precision` when the certified coarse bracket still straddles holding.
-    // classified(measured_machine): 1/4096 (~2.4 bps) initial coarse refinement before exact adaptive refinement
-    let coarse_floor = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(4_096).ok_or("4096")?);
-    // classified(measured_machine): 16x precision refinement factor (r += 2) per adaptive pass
-    let refine_step = PosQ::whole(PosMag::from_u64(16).ok_or("16")?);
-    let mut prec = joint.precision.max(&coarse_floor);
-    let (acts, units, chosen, holding, solution, prices, r_final, terms_final, r_hold, terms_hold) =
-        loop {
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Ok(timed_out_decision(joint));
-            }
-            let (r, terms) = resolution(domain, &joint.hold, &prec)?;
-            let (holding, generated) = match worst_case(domain, &joint.hold, &[], terms, r) {
-                Ok(v) => v,
-                Err(ProposerError::BudgetExceeded) => return Ok(timed_out_decision(joint)),
-                Err(e) => return Err(e.to_string()),
-            };
-            let solution = match solve(
-                &joint.problem,
-                &joint.hold,
-                &generated,
-                terms,
-                &prec,
-                r,
-            ) {
-                Ok(v) => v,
-                Err(ProposerError::BudgetExceeded) => return Ok(timed_out_decision(joint)),
-                Err(e) => return Err(e.to_string()),
-            };
-            let units: Vec<Q> = solution.candidate.iter().map(floor_units).collect();
-            // The master's row duals are of the cost it minimises, so a row's price is its negative.
-            let prices: Vec<Q> = solution
-                .proposal
-                .certificate
-                .witness
-                .portfolio_dual
-                .iter()
-                .map(Q::neg)
-                .collect();
-            let lp_upper = &solution.proposal.certificate.checked.upper;
-            if units == joint.hold {
-                let ambiguous = prec.compare(&joint.precision) == Cmp::Greater
-                    && lp_upper.compare(&holding.lower.lower) == Cmp::Greater;
-                if !ambiguous {
-                    return Ok(Decision {
-                        tier: None,
-                        units,
-                        chosen: Some(holding.clone()),
-                        holding: Some(holding),
-                        generated: solution.generated.len(),
-                        rounds: solution.rounds,
-                        refusals: joint.refusals.clone(),
-                        prices,
-                        timed_out: false,
-                    });
-                }
-            } else {
-                let (r_units, terms_units) = resolution(domain, &units, &prec)?;
-                let (chosen, _) =
-                    match worst_case(domain, &units, &solution.generated, terms_units, r_units) {
-                        Ok(v) => v,
-                        Err(ProposerError::BudgetExceeded) => return Ok(timed_out_decision(joint)),
-                        Err(e) => return Err(e.to_string()),
-                    };
-                let acts = chosen.lower.lower.compare(&holding.upper) == Cmp::Greater;
-                let ambiguous = !acts
-                    && prec.compare(&joint.precision) == Cmp::Greater
-                    && lp_upper.compare(&holding.lower.lower) == Cmp::Greater;
-                if !ambiguous {
-                    break (
-                        acts,
-                        units,
-                        chosen,
-                        holding,
-                        solution,
-                        prices,
-                        r_units,
-                        terms_units,
-                        r,
-                        terms,
-                    );
-                }
-            }
-            prec = prec.over(Sign::Pos, &refine_step).max(&joint.precision);
-        };
-    let tier = if !acts {
-        None
-    } else {
-        // The same comparison over every law of the joint worlds.
-        let mut bare = domain.clone();
-        bare.bounds = Vec::new();
-        for scope in &mut bare.scopes {
-            scope.terms = Vec::new();
-        }
-        let (surplus, gen) = match worst_case(&bare, &units, &[], terms_final, r_final) {
-            Ok(v) => v,
-            Err(ProposerError::BudgetExceeded) => return Ok(timed_out_decision(joint)),
-            Err(e) => return Err(e.to_string()),
-        };
-        let (bare_hold, _) = match worst_case(&bare, &joint.hold, &gen, terms_hold, r_hold) {
-            Ok(v) => v,
-            Err(ProposerError::BudgetExceeded) => return Ok(timed_out_decision(joint)),
-            Err(e) => return Err(e.to_string()),
-        };
-        if surplus.lower.lower.compare(&bare_hold.upper) == Cmp::Greater {
-            Some(Tier::CertifiedSurplus)
-        } else {
-            Some(Tier::CredalGrowth)
-        }
-    };
-    Ok(Decision {
-        tier,
-        units: if acts { units } else { joint.hold.clone() },
-        chosen: Some(chosen),
-        holding: Some(holding),
-        generated: solution.generated.len(),
-        rounds: solution.rounds,
-        refusals: joint.refusals.clone(),
-        prices,
-        timed_out: false,
-    })
+/// Decide at the cut with local suspensions of unsupported incremental risk.
+pub fn decide_with_sleeves(
+    joint: &Joint,
+    sleeves: &SleeveLedger,
+    column_sleeves: &[Sleeve],
+) -> Result<Decision, String> {
+    decide_with_sleeves_bounded(joint, sleeves, column_sleeves, None)
+}
+
+/// Solve over every jointly admissible direction and price new worlds as needed.
+pub fn decide_with_sleeves_bounded(
+    joint: &Joint,
+    sleeves: &SleeveLedger,
+    column_sleeves: &[Sleeve],
+    deadline: Option<Instant>,
+) -> Result<Decision, String> {
+    fast::decide_exact(joint, sleeves, column_sleeves, deadline, Goal::CloseGap)
 }
 
 /// A decision under the rate each pool's capital earns, found with it.
@@ -1453,10 +1529,24 @@ fn binding_rates(
     bankroll: &BankrollState,
 ) -> Result<BTreeMap<view::state::AccountKey, Q>, String> {
     let mut out = BTreeMap::new();
+    // The dual of a tangent with an open gap bounds opportunity, but
+    // its resource prices are not the marginal prices of the executable
+    // incumbent. Never capitalize those prices into its opportunity cost.
+    let (Some(upper), Some(gain)) = (&decision.portfolio_upper, &decision.same_law_lower) else {
+        return Ok(out);
+    };
+    if upper.sub(gain).compare(&joint.precision) == Cmp::Greater {
+        return Ok(out);
+    }
+    let point = proposer::factored::hold_point(&joint.problem, &decision.units)
+        .map_err(|e| e.to_string())?;
     for (k, pool) in bankroll.pools.iter().enumerate() {
         let Some(row) = joint.pool_rows[k] else {
             continue;
         };
+        if point[joint.columns.len() + row].is_positive() {
+            continue;
+        }
         let Some(price) = decision.prices.get(row).filter(|p| p.is_positive()) else {
             continue;
         };
@@ -1512,13 +1602,20 @@ pub fn decide_priced(
     credal: &CredalSet,
     base: &BTreeMap<view::state::AccountKey, Q>,
 ) -> Result<Priced, String> {
-    decide_priced_bounded(scoped, bankroll, credal, base, None, false)
+    decide_priced_with_sleeves(
+        scoped,
+        bankroll,
+        credal,
+        base,
+        &SleeveLedger::new(),
+        None,
+        None,
+        false,
+    )
 }
 
 /// Decide at the cut with capital priced by the decision itself, under an optional hard
-/// wall-clock `search_budget`. When `search_budget` expires inside any search round (or when
-/// `force_budget_hit` is `true` during deterministic `decide replay` of a recorded timeout),
-/// returns the last completed acting decision if any or else a clean hold (`timed_out: true`).
+/// wall-clock `search_budget`.
 pub fn decide_priced_bounded(
     scoped: &Scoped,
     bankroll: &BankrollState,
@@ -1527,13 +1624,35 @@ pub fn decide_priced_bounded(
     search_budget: Option<Duration>,
     force_budget_hit: bool,
 ) -> Result<Priced, String> {
+    decide_priced_with_sleeves(
+        scoped,
+        bankroll,
+        credal,
+        base,
+        &SleeveLedger::new(),
+        None,
+        search_budget,
+        force_budget_hit,
+    )
+}
+
+/// Price funding across competing uses, respecting calibration and search deadlines.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_priced_with_sleeves(
+    scoped: &Scoped,
+    bankroll: &BankrollState,
+    credal: &CredalSet,
+    base: &BTreeMap<view::state::AccountKey, Q>,
+    sleeves: &SleeveLedger,
+    sleeve_of: Option<&dyn Fn(&Column) -> Sleeve>,
+    search_budget: Option<Duration>,
+    force_budget_hit: bool,
+) -> Result<Priced, String> {
     let deadline = search_budget.map(|b| Instant::now() + b);
     let mut rates = base.clone();
     let mut searches = 0usize;
     let mut acted: Option<Priced> = None;
     let mut taken: Vec<Vec<Q>> = Vec::new();
-    // classified(measured_machine): Dinkelbach quadratic convergence bound preventing discrete lot-rounding oscillations from stalling live decisions
-    let max_searches = 8usize;
     loop {
         let joint = assemble(scoped, bankroll, credal, &rates)?;
         if force_budget_hit || deadline.is_some_and(|d| Instant::now() >= d) {
@@ -1543,14 +1662,18 @@ pub fn decide_priced_bounded(
                     last
                 }
                 None => Priced {
-                    decision: timed_out_decision(&joint),
+                    decision: fast::timed_out_decision(&joint),
                     joint,
                     rates,
                     searches: searches.max(1),
                 },
             });
         }
-        let decision = decide_bounded(&joint, deadline)?;
+        let col_sleeves: Vec<Sleeve> = match sleeve_of {
+            Some(f) => joint.columns.iter().map(f).collect(),
+            None => Vec::new(),
+        };
+        let decision = fast::decide_exact(&joint, sleeves, &col_sleeves, deadline, Goal::Publish)?;
         searches += 1;
         if decision.timed_out {
             return Ok(match acted {
@@ -1566,7 +1689,7 @@ pub fn decide_priced_bounded(
                 },
             });
         }
-        if decision.tier.is_none() || taken.contains(&decision.units) || searches >= max_searches {
+        if decision.tier.is_none() || taken.contains(&decision.units) {
             return Ok(match acted {
                 Some(mut last) => {
                     last.searches = searches;

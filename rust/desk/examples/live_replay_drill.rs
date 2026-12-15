@@ -12,17 +12,17 @@
 //! Usage:
 //!   live_replay_drill --tape TAPE --decide BIN --work DIR [--seconds 120] [--max-records 0]
 
-use intake::{bus::Publisher, Fold as Intake};
+use intake::{bus::Publisher, Fold};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     path::PathBuf,
     process::{Command, ExitCode, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -31,7 +31,10 @@ use tape::{
     store::{TapeConfig, TapeReader, TapeWriter},
     submission::{Incoming, Progress, Submissions},
 };
-use view::{encoding::decode_all, Act, OrderRequest};
+use view::{
+    encoding::{decode_all, Encoded},
+    Act, OrderRequest,
+};
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -48,6 +51,7 @@ fn serve_sockets(
     tape_dir: PathBuf,
     stop: Arc<AtomicBool>,
     captured: Arc<Mutex<CapturedOrders>>,
+    clock: Arc<OnceLock<(Instant, u64)>>,
 ) -> Result<(), String> {
     let dec_listener = Submissions::bind_decisions(&tape_dir)
         .map_err(|e| format!("bind decisions socket: {e}"))?;
@@ -92,7 +96,13 @@ fn serve_sockets(
                 Ok(Progress::Complete(pending)) => {
                     active = true;
                     let decoded = decode_all::<OrderRequest>(&pending.payload);
-                    let recv_mono = tape::clock::now().monotonic_ns;
+                    let (began, epoch) = clock.get().ok_or("order before replay start")?;
+                    let recv_mono = epoch
+                        .checked_add(
+                            u64::try_from(began.elapsed().as_nanos())
+                                .map_err(|_| "elapsed overflow")?,
+                        )
+                        .ok_or("replay clock overflow")?;
                     if let Ok(mut guard) = captured.lock() {
                         match decoded {
                             Ok(req) => {
@@ -122,7 +132,9 @@ fn parse_args() -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
-        let val = it.next().ok_or_else(|| format!("missing value for {flag}"))?;
+        let val = it
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}"))?;
         out.insert(flag.clone(), val.clone());
     }
     Ok(out)
@@ -148,16 +160,92 @@ fn run() -> Result<(), String> {
         None => 0,
     };
 
-    let _ = fs::remove_dir_all(&work_dir);
-    fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir work: {e}"))?;
+    let seed = args.remove("--seed").map(PathBuf::from);
+    if !args.is_empty() {
+        return Err(format!("unknown options {:?}", args.keys()));
+    }
+    fs::create_dir(&work_dir).map_err(|e| format!("create fresh work directory: {e}"))?;
     let live_tape = work_dir.join("tape");
     let ring_path = work_dir.join("live.ring");
     let report_path = work_dir.join("decisions.jsonl");
     let state_path = work_dir.join("evidence.state.json");
+    if let Some(path) = seed {
+        fs::copy(&path, &state_path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     let stderr_path = work_dir.join("decide.err");
 
-    let mut reader = TapeReader::open(&src_tape).map_err(|e| format!("open src tape: {e}"))?;
+    // Rebuild the publisher chain from original receipts before timing. Spool its
+    // step bytes and interarrival times: the benchmark publisher never pays
+    // for full-history parsing, a second economic fold, or a synthetic clock.
+    let span_ns = seconds.checked_mul(1_000_000_000).ok_or("span overflow")?;
+    let mut reader = TapeReader::open(&src_tape).map_err(|e| format!("open replay tape: {e}"))?;
     let src_blobs = reader.blob_store();
+    let mut publisher = Publisher::new(Fold::with_blob_store(src_blobs.clone()));
+    let mut store = intake::ops::Store::open(&live_tape, &intake::ops::identity())
+        .map_err(|e| format!("create recovery store: {e}"))?;
+    let spool_path = work_dir.join("verified.steps");
+    let mut spool = BufWriter::new(fs::File::create(&spool_path).map_err(|e| e.to_string())?);
+    let mut terminal = 0u64;
+    let mut start = None;
+    let mut bytes = Vec::new();
+    let mut terminal_chain = [0; 32];
+    loop {
+        if max_records > 0 && terminal == max_records {
+            break;
+        }
+        let receipt = reader
+            .read_next()
+            .map_err(|e| format!("receipt {terminal}: {e}"))?
+            .ok_or_else(|| format!("recording ends before requested span at {terminal}"))?;
+        let row = publisher
+            .take(&receipt)
+            .map_err(|e| format!("publish {terminal}: {e}"))?;
+        if row.step.cut() != terminal {
+            return Err(format!("source gap at {terminal}"));
+        }
+        let stamp = row.step.transition.stamp.monotonic_ns;
+        let base = *start.get_or_insert(stamp);
+        let elapsed = stamp.checked_sub(base).ok_or("source clock regressed")?;
+        if elapsed >= span_ns {
+            break;
+        }
+        if matches!(row.step.receipt, intake::bus::Receipt::Stopped { .. }) {
+            return Err("source stopped before requested span".into());
+        }
+        // Give a lapped follower the very same chain and prefix as the ring.
+        // Its target remains the publisher's observed cut, even though the
+        // drill prepares the durable bytes off the replay clock.
+        let counted = intake::ops::Counted::of(publisher.fold().count(), &row.step.receipt);
+        store
+            .append(&row, counted)
+            .map_err(|e| format!("store {terminal}: {e}"))?;
+        bytes.clear();
+        row.step.encode(&mut bytes);
+        bytes.extend_from_slice(&row.chain);
+        terminal_chain = row.chain;
+        let size = u64::try_from(bytes.len()).map_err(|_| "step length overflow")?;
+        spool
+            .write_all(&elapsed.to_le_bytes())
+            .and_then(|()| spool.write_all(&size.to_le_bytes()))
+            .and_then(|()| spool.write_all(&bytes))
+            .map_err(|e| e.to_string())?;
+        terminal = terminal.checked_add(1).ok_or("cut overflow")?;
+    }
+    spool.flush().map_err(|e| e.to_string())?;
+    drop(spool);
+    store
+        .flush()
+        .map_err(|e| format!("flush recovery store: {e}"))?;
+    drop(store);
+    drop(publisher);
+    drop(reader);
+    let mut playback = BufReader::new(fs::File::open(&spool_path).map_err(|e| e.to_string())?);
+    fs::remove_file(&spool_path).map_err(|e| e.to_string())?;
+    let source_start = start.ok_or("no source records")?;
+    if terminal == 0 {
+        return Err("empty recording".into());
+    }
+    eprintln!("drill: verified {terminal} steps for playback");
     // Create minimal live tape dir holding only `Record::Began`, symlinked/shared blob store, and
     // the loopback `decisions` + `submissions` sockets — avoiding duplicating 4+ GB of rolling
     // tape segments into page cache during the 2-minute live-ring replay.
@@ -183,19 +271,21 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("symlink blobs: {e}"))?;
     }
 
-    let mut publisher = Publisher::new(Intake::with_blob_store(src_blobs));
+    let mut preamble = Vec::new();
+    intake::bus::forms().encode(&mut preamble);
     // classified(measured_machine): 1 GiB ring matching probe-2 ashburn host plan (1 << 30)
     let ring_shift = 30u32;
     let ring_bytes: u64 = 1u64 << ring_shift;
-    publisher
-        .ring(&ring_path, ring_bytes, 1, 0)
-        .map_err(|e| format!("create 1 GiB ring: {e}"))?;
+    let mut ring = tape::shm::RingWriter::create(&ring_path, ring_bytes, 1, 0, &preamble)
+        .map_err(|e| format!("create ring: {e}"))?;
+    let clock = Arc::new(OnceLock::new());
 
     let stop = Arc::new(AtomicBool::new(false));
     let captured = Arc::new(Mutex::new(CapturedOrders::default()));
     let sock_handle = {
         let (t, s, c) = (live_tape.clone(), stop.clone(), captured.clone());
-        std::thread::spawn(move || serve_sockets(t, s, c))
+        let reference = clock.clone();
+        std::thread::spawn(move || serve_sockets(t, s, c, reference))
     };
 
     // Wait briefly until both sockets exist before spawning `decide live`.
@@ -209,7 +299,9 @@ fn run() -> Result<(), String> {
         }
         std::thread::sleep(wait_ms);
     }
-
+    if !live_tape.join("decisions").exists() || !live_tape.join("submissions").exists() {
+        return Err("loopback sockets failed to bind".into());
+    }
     let err_file = fs::File::create(&stderr_path).map_err(|e| format!("create err: {e}"))?;
     let mut child = Command::new(&decide_bin)
         .args([
@@ -222,6 +314,8 @@ fn run() -> Result<(), String> {
             &report_path.display().to_string(),
             "--state",
             &state_path.display().to_string(),
+            "--until",
+            &terminal.to_string(),
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::from(err_file))
@@ -230,48 +324,39 @@ fn run() -> Result<(), String> {
 
     // classified(wire_fact): nanoseconds in one second
     let ns_per_sec = 1_000_000_000u64;
-    // classified(wire_fact): nanoseconds in one millisecond
-    let ns_per_ms = 1_000_000u64;
-    // classified(measured_machine): 250 ms maximum single pacing sleep quantum
-    let max_sleep_ms = 250u64;
-    // classified(measured_machine): 2 ms pacing slack before sleeping
-    let pace_slack_ms = 2u64;
-    let span_ns = seconds
-        .checked_mul(ns_per_sec)
-        .ok_or("seconds overflow")?;
-    let mut first_wall_ns: Option<u64> = None;
     let wall_start = Instant::now();
+    clock
+        .set((wall_start, source_start))
+        .map_err(|_| "duplicate clock anchor")?;
+    let mut peak_lateness = Duration::ZERO;
     let mut published = 0u64;
     // classified(measured_machine): progress logging interval every 100,000 records
     let report_every = 100_000u64;
-    while let Some(env) = reader.read_next().map_err(|e| format!("read src: {e}"))? {
-        if matches!(env.record, Record::Stopped { .. }) {
-            break;
-        }
-        let w0 = *first_wall_ns.get_or_insert(env.stamp.wall_ns);
-        let Some(tape_elapsed_ns) = env.stamp.wall_ns.checked_sub(w0) else {
-            continue;
-        };
-        if tape_elapsed_ns >= span_ns {
-            break;
-        }
-        if max_records > 0 && published >= max_records {
-            break;
-        }
-        if pace && tape_elapsed_ns > 0 {
-            let target_ms = tape_elapsed_ns / ns_per_ms;
-            let have_ms = u64::try_from(wall_start.elapsed().as_millis())
-                .map_err(|_| "elapsed ms overflow")?;
-            if let Some(slack) = have_ms.checked_add(pace_slack_ms) {
-                if target_ms > slack {
-                    let sleep_ms = (target_ms - have_ms).min(max_sleep_ms);
-                    std::thread::sleep(Duration::from_millis(sleep_ms));
-                }
+    while published < terminal {
+        let mut word = [0u8; 8];
+        playback.read_exact(&mut word).map_err(|e| e.to_string())?;
+        let tape_elapsed_ns = u64::from_le_bytes(word);
+        playback.read_exact(&mut word).map_err(|e| e.to_string())?;
+        bytes.resize(
+            usize::try_from(u64::from_le_bytes(word)).map_err(|_| "step size overflow")?,
+            0,
+        );
+        playback.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        if pace {
+            if let Some(pause) =
+                Duration::from_nanos(tape_elapsed_ns).checked_sub(wall_start.elapsed())
+            {
+                std::thread::sleep(pause);
             }
         }
-        publisher
-            .take(&env)
+        ring.publish(published, &bytes)
             .map_err(|e| format!("publish: {e}"))?;
+        if let Some(late) = wall_start
+            .elapsed()
+            .checked_sub(Duration::from_nanos(tape_elapsed_ns))
+        {
+            peak_lateness = peak_lateness.max(late);
+        }
         published += 1;
         if published.is_multiple_of(report_every) {
             let tape_s = tape_elapsed_ns / ns_per_sec;
@@ -281,15 +366,25 @@ fn run() -> Result<(), String> {
             );
         }
     }
-    // Allow decide live up to 15s to finish its final decision & persist `--state`.
-    // classified(measured_machine): 15s drain settle window after publisher completes 2-minute replay
-    let drain_secs = 15u64;
-    std::thread::sleep(Duration::from_secs(drain_secs));
-    let _ = child.kill();
-    let _ = child.wait();
+    // A watchdog can fail the drill; time elapsed can never make it pass.
+    // classified(measured_machine): terminal acknowledgement watchdog after publication
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            child.kill().map_err(|e| e.to_string())?;
+            child.wait().map_err(|e| e.to_string())?;
+            break None;
+        }
+        std::thread::sleep(wait_ms);
+    };
     stop.store(true, Ordering::Relaxed);
-    let _ = sock_handle.join();
-
+    sock_handle.join().map_err(|_| "loopback panicked")??;
+    let mut last_cut = 0u64;
+    let mut interrupted = false;
+    let mut granted = Vec::new();
     // Parse all decisions written by `decide live`.
     let mut decisions = 0u64;
     let mut wraps = 0u64;
@@ -318,14 +413,40 @@ fn run() -> Result<(), String> {
             }
             let dec = row.get("decision").ok_or("missing decision")?;
             decisions += 1;
-            let gaps = match dec
-                .get("evidence")
-                .and_then(|e| e.get("gaps"))
-                .and_then(Value::as_array)
+            let cut = dec["cut"].as_u64().ok_or("missing cut")?;
+            if cut <= last_cut || cut > terminal || dec["evidence"]["cut"].as_u64() != Some(cut) {
+                return Err(format!("invalid decision progress {last_cut} -> {cut}"));
+            }
+            last_cut = cut;
+            if cut == terminal
+                && dec["chain"]
+                    != terminal_chain
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
             {
-                Some(a) => a.len(),
-                None => 0,
-            };
+                return Err("terminal decision cites a different publisher chain".into());
+            }
+            interrupted = dec["search_interrupted"]
+                .as_bool()
+                .ok_or("missing search status")?;
+            if !row["recorded"]["Ok"].is_string() {
+                return Err(format!("decision {cut} not acknowledged"));
+            }
+            let auth = dec["authorizations"].as_array().ok_or("missing grants")?;
+            let replies = row["sent"].as_array().ok_or("missing replies")?;
+            if replies.len() != auth.len()
+                || replies.iter().zip(auth).any(|(r, a)| {
+                    r["id"] != a["client_order_id"] || r["reply"]["Ok"] != "accepted:drill"
+                })
+            {
+                return Err(format!("order acknowledgement mismatch at {cut}"));
+            }
+            granted.extend(auth.iter().cloned());
+            let gaps = dec["evidence"]["gaps"]
+                .as_array()
+                .ok_or("missing gap witness")?
+                .len();
             if gaps > 0 {
                 wraps += 1;
             }
@@ -433,8 +554,12 @@ fn run() -> Result<(), String> {
     let state_exists = state_path.exists();
     println!("=== 2-MINUTE LIVE REPLAY DRILL SUMMARY ===");
     println!("source_tape         : {}", src_tape.display());
+    println!("publisher_peak_lateness: {peak_lateness:?} paced={pace}");
     println!("records_published   : {published}");
-    println!("wall_seconds        : {:.1}", wall_start.elapsed().as_secs_f64());
+    println!(
+        "wall_seconds        : {:.1}",
+        wall_start.elapsed().as_secs_f64()
+    );
     println!("decisions_written   : {decisions} (socket_received={dec_recv})");
     println!("wraps_nonzero_gaps  : {wraps}");
     println!("nonzero_ledger_rates: {nonzero_rates} (max_rate={max_rate:.6})");
@@ -447,7 +572,10 @@ fn run() -> Result<(), String> {
     );
     println!("order_decode_errors : {}", decode_errs.len());
     println!("expired_deadlines   : {expired_deadlines}");
-    println!("state_persisted     : {state_exists} ({})", state_path.display());
+    println!(
+        "state_persisted     : {state_exists} ({})",
+        state_path.display()
+    );
     for s in &sample_lines {
         println!("  DECISION: {s}");
     }
@@ -482,20 +610,41 @@ fn run() -> Result<(), String> {
         }
     }
 
-    if decisions == 0 {
-        return Err("FAIL: 0 decisions written".into());
+    println!(
+        "terminal_cut        : {last_cut}/{terminal} exit={status:?} interrupted={interrupted}"
+    );
+    if !status.is_some_and(|s| s.success()) || last_cut != terminal || interrupted {
+        return Err(format!(
+            "unacknowledged, stale or interrupted terminal decision {last_cut}/{terminal}"
+        ));
+    }
+    if !state_exists
+        || dec_recv != decisions
+        || decision_orders != orders.len()
+        || granted.len() != orders.len()
+    {
+        return Err("state, decision or order count mismatch".into());
+    }
+    for (req, grant) in orders.iter().zip(&granted) {
+        if desk::hot_path::Authorization::new(req, req.deadline_monotonic_ns)?.json() != *grant {
+            return Err("wire request differs from grant".into());
+        }
     }
     if wraps > 0 {
         return Err(format!("FAIL: wraps={wraps} (must be 0)"));
     }
     if nonzero_rates > 0 {
-        return Err(format!("FAIL: nonzero_rates={nonzero_rates} (max={max_rate})"));
+        return Err(format!(
+            "FAIL: nonzero_rates={nonzero_rates} (max={max_rate})"
+        ));
     }
     if !decode_errs.is_empty() {
         return Err(format!("FAIL: order decode errors: {decode_errs:?}"));
     }
     if expired_deadlines > 0 {
-        return Err(format!("FAIL: expired_deadlines={expired_deadlines} (#2979 regression!)"));
+        return Err(format!(
+            "FAIL: expired_deadlines={expired_deadlines} (#2979 regression!)"
+        ));
     }
     if orders.is_empty() {
         return Err("FAIL: 0 orders emitted on wire".into());

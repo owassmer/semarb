@@ -43,6 +43,7 @@ import SemArb.Realization.OrderSizes
 import SemArb.Realization.Transfer
 import SemArb.OrderFeeConservation
 import SemArb.Realization.GrowthAdmission
+import SemArb.Realization.RelativeGrowth
 import SemArb.Realization.PolicyCertificate
 import SemArb.Realization.LiquidityAdmission
 import SemArb.Realization.SparseGrowth

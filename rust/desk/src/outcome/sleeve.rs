@@ -1,0 +1,886 @@
+//! Prospective order attribution and sequential diagnostics. These never certify cash or
+//! solvency. A test of bounded return scores is not a test of unbounded dollar profit.
+
+use crate::{markout::Sha256, outcome::observation::q_f64};
+use exact::num::Q;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use view::{scoped_key, Event, Key, OrderIntent, View};
+
+// classified(estimated_band): 1% total calibration risk split across 8 sleeves (alpha_sleeve = 1/800)
+pub const SLEEVE_ALPHA_DENOM: u64 = 800;
+
+// Each stake is <= 1/2, so even the worst score difference -2 is admissible.
+// classified(estimated_band): equal capital in three precommitted tests.
+const STAKES: [f64; 3] = [0.10, 0.25, 0.45];
+
+// classified(measured_machine): minimum capital-at-risk denominator ($0.01) avoiding division blowup on dust fills
+const MIN_RISK_USD: f64 = 0.01;
+
+// classified(measured_machine): positive lot dust floor for FIFO position matching
+const MIN_LOT_QTY: f64 = 1e-9;
+
+/// Attribution for measuring calibration, independent of portfolio allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Sleeve {
+    /// Exact Tier-1 certified surplus & risk-free conversion circuits over `Γ`.
+    CertifiedSurplus,
+    /// Venue liquidity incentive program (LIP) resting quotes.
+    LipQuoting,
+    /// Two-sided `$0`-fee / low-fee spread capture and short-horizon resale market making.
+    SpreadMm,
+    /// Full-life upstream spot + Deribit IV + benchmark fixing fair value (takes & reprices).
+    CryptoUpstream,
+    /// Cross-venue global observable price discovery (e.g., Polymarket-Intl → executable venues).
+    CrossVenueIntl,
+    /// Combinatorial / parlay RFQ quoting (`ActKind::RfqQuote`).
+    MveRfq,
+    /// Futures/perpetual basis & funding carry and portfolio delta hedging.
+    CarryHedge,
+    /// Learned `$Z^*$` `JointRead` conditional forecasts.
+    ZStarLatent,
+}
+
+impl Sleeve {
+    pub const ALL: [Self; 8] = [
+        Self::CertifiedSurplus,
+        Self::LipQuoting,
+        Self::SpreadMm,
+        Self::CryptoUpstream,
+        Self::CrossVenueIntl,
+        Self::MveRfq,
+        Self::CarryHedge,
+        Self::ZStarLatent,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CertifiedSurplus => "certified_surplus",
+            Self::LipQuoting => "lip_quoting",
+            Self::SpreadMm => "spread_mm",
+            Self::CryptoUpstream => "crypto_upstream",
+            Self::CrossVenueIntl => "cross_venue_intl",
+            Self::MveRfq => "mve_rfq",
+            Self::CarryHedge => "carry_hedge",
+            Self::ZStarLatent => "zstar_latent",
+        }
+    }
+}
+
+/// Persisted prequential statistics for one hypothesis.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SleeveStats {
+    /// Realized out-of-sample episodes scored on this sleeve.
+    pub trials: u64,
+    /// Log wealth of the mixture of predictable start-time tests, including idle mass.
+    pub log_e_value: f64,
+    /// Each stake compounds its own balance, including idle start times.
+    log_by_stake: [f64; STAKES.len()],
+    /// Cumulative predicted return-on-risk lower bound across scored episodes.
+    pub sum_pred_return: f64,
+    /// Cumulative realized after-fee return-on-risk across scored episodes.
+    pub sum_realized_return: f64,
+    /// Latched `true` once `M_t >= SLEEVE_ALPHA_DENOM` (fail-closed sleeve halt).
+    pub halted: bool,
+}
+
+/// One emitted order registered at decision time so subsequent live or replayed `OrderState`,
+/// `Fill`, `Determination`, `SettlementFinalized`, and `CashPosting` events attribute realized
+/// after-fee returns directly to the originating strategy sleeve.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SleeveOrderRecord {
+    pub client_order_id: String,
+    pub origin: String,
+    pub account: String,
+    pub listing: Key,
+    pub sleeve: Sleeve,
+    /// `true` for long-NO / short-YES leg (`BuyShort`/`SellShort`), `false` for YES/long leg.
+    pub is_short_leg: bool,
+    /// `true` for opening buy (`BuyLong`/`BuyShort`), `false` for sell (`SellLong`/`SellShort`).
+    pub is_buy: bool,
+    /// Declared combined payoff per contract for complementary claims.
+    pub complement_scale: Option<f64>,
+    pub remaining_qty: f64,
+    pub limit: f64,
+    /// Certified expected after-fee return on risked capital lower bound (`>= 0`) at decision time.
+    pub predicted_return: f64,
+}
+
+/// One open filled lot tracked FIFO until unwound via an opposite fill or settled at final
+/// determination, persisting across restarts inside `SeedEvidence`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenSleeveLot {
+    pub sleeve: Sleeve,
+    pub qty: f64,
+    pub cost_usd: f64,
+    /// Maximum contract payoff notional (`qty * payout_scale`), keeping unit-notional return
+    /// `(payout - cost) / max_notional` strictly inside `[-1.0, +1.0]` with zero tail-binary
+    /// clamping bias!
+    pub max_notional_usd: f64,
+    pub complement_scale: Option<f64>,
+    pub predicted_return: f64,
+}
+
+/// Key for open FIFO lots: `(origin, listing_key, is_short_leg)`.
+pub type LotKey = (String, String, Key, bool);
+type KeeperId = (String, String, String);
+
+/// Serialize/deserialize a `BTreeMap<K, V>` with non-string keys as a sorted JSON array of
+/// `[K, V]` pairs so `serde_json` persists `order_id_map` and `open_lots` cleanly.
+mod map_as_pairs {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S, K, V>(map: &BTreeMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        K: Serialize,
+        V: Serialize,
+    {
+        let pairs: Vec<(&K, &V)> = map.iter().collect();
+        pairs.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        K: Ord + Deserialize<'de>,
+        V: Deserialize<'de>,
+    {
+        let pairs: Vec<(K, V)> = Vec::deserialize(deserializer)?;
+        Ok(pairs.into_iter().collect())
+    }
+}
+
+/// Portfolio-level ledger tracking anytime-valid calibration across all strategy sleeves,
+/// including live order/fill/settlement/reward-credit attribution with exact replay parity.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SleeveLedger {
+    #[serde(default)]
+    pub sleeves: BTreeMap<Sleeve, SleeveStats>,
+    /// Keep orders across restarts and late fills. Only keeper evidence retires them.
+    pub pending_orders: BTreeMap<String, SleeveOrderRecord>,
+    #[serde(with = "map_as_pairs")]
+    pub order_id_map: BTreeMap<KeeperId, String>,
+    #[serde(default, with = "map_as_pairs")]
+    pub open_lots: BTreeMap<LotKey, VecDeque<OpenSleeveLot>>,
+    /// Exposure and predicted reward by funding account.
+    #[serde(with = "map_as_pairs")]
+    pub lip_risk_by_origin: BTreeMap<(String, String), (f64, f64)>,
+    seen_fills: BTreeSet<KeeperId>,
+    seen_postings: BTreeSet<KeeperId>,
+}
+
+fn is_liquidity_reward_posting_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "liquidity_reward"
+            | "liquidity_incentive"
+            | "incentive_reward"
+            | "incentive_payout"
+            | "maker_rebate"
+            | "rebate"
+            | "reward"
+    )
+}
+
+impl SleeveLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register an emitted `Act::Enter` order so subsequent fills, unwinds, settlements, and
+    /// venue reward postings automatically feed `observe_episode`.
+    pub fn register_order(&mut self, order: SleeveOrderRecord) {
+        if self.pending_orders.contains_key(&order.client_order_id) {
+            return;
+        }
+        if order.sleeve == Sleeve::LipQuoting && order.remaining_qty > MIN_LOT_QTY {
+            let unit_risk = if order.is_short_leg {
+                (order
+                    .complement_scale
+                    .expect("NO requires complementary funding")
+                    - order.limit)
+                    .max(MIN_RISK_USD)
+            } else {
+                order.limit.max(MIN_RISK_USD)
+            };
+            let risk = (order.remaining_qty * unit_risk).max(MIN_RISK_USD);
+            let entry = self
+                .lip_risk_by_origin
+                .entry((order.origin.clone(), order.account.clone()))
+                .or_insert((0.0, 0.0));
+            let next_risk = entry.0 + risk;
+            let weighted_pred = (entry.0 * entry.1 + risk * order.predicted_return) / next_risk;
+            *entry = (next_risk, weighted_pred);
+        }
+        self.pending_orders
+            .insert(order.client_order_id.clone(), order);
+    }
+
+    /// Observe every canonical event in one `FoldOutcome` step, automatically scoring realized
+    /// after-fee outcomes from unwind fills, final settlements, and liquidity reward postings.
+    pub fn observe_step(&mut self, view: &View, step: &intake::FoldOutcome) {
+        for event in &step.events {
+            match event {
+                Event::OrderState {
+                    origin,
+                    account,
+                    order_id,
+                    client_order_id,
+                    terminal,
+                    filled,
+                    ..
+                } => {
+                    if !order_id.is_empty() && !client_order_id.is_empty() {
+                        let key = (origin.clone(), account.clone(), order_id.clone());
+                        self.order_id_map
+                            .entry(key)
+                            .or_insert_with(|| client_order_id.clone());
+                    }
+                    // Only evict a terminal order when it provably closed with ZERO fills;
+                    // filled/partially-filled orders stay until `Event::Fill` consumes their
+                    // `remaining_qty` (since `OrderState(terminal: true)` often arrives before or
+                    // in the same transition as `Event::Fill`).
+                    if *terminal
+                        && !client_order_id.is_empty()
+                        && matches!(filled, Some(q) if q.is_zero())
+                    {
+                        self.pending_orders.remove(client_order_id);
+                    }
+                }
+                Event::OrderDispatched {
+                    client_order_id,
+                    outcome,
+                    ..
+                } => {
+                    if matches!(
+                        outcome,
+                        view::DispatchOutcome::PreSendRefused
+                            | view::DispatchOutcome::VenueRejected
+                    ) {
+                        self.pending_orders.remove(client_order_id);
+                    }
+                }
+                Event::Fill {
+                    origin,
+                    account,
+                    listing,
+                    order_id,
+                    trade_id,
+                    intent,
+                    price,
+                    qty,
+                    fee,
+                    ..
+                } => {
+                    self.observe_fill(
+                        origin, account, listing, order_id, trade_id, *intent, price, qty, fee,
+                    );
+                }
+                Event::Determination {
+                    listing,
+                    preliminary: false,
+                    ..
+                }
+                | Event::SettlementFinalized { listing } => {
+                    self.observe_settlement_for(view, listing);
+                }
+                Event::CashPosting {
+                    origin,
+                    account,
+                    posting_id,
+                    amount,
+                    kind,
+                    ..
+                } => {
+                    if amount.is_positive() && is_liquidity_reward_posting_kind(kind) {
+                        if !self.seen_postings.insert((
+                            origin.clone(),
+                            account.clone(),
+                            posting_id.clone(),
+                        )) {
+                            continue;
+                        }
+                        if let Some((risk_usd, pred_ret)) = self
+                            .lip_risk_by_origin
+                            .remove(&(origin.clone(), account.clone()))
+                        {
+                            let realized_ret = q_f64(amount) / risk_usd.max(MIN_RISK_USD);
+                            self.observe_episode(Sleeve::LipQuoting, pred_ret, realized_ret);
+                        }
+                    }
+                }
+                Event::ListingDeclared { .. }
+                | Event::AgreementTerms { .. }
+                | Event::AccountTerms { .. }
+                | Event::AccountLifecycle { .. }
+                | Event::VenueTermDeclared(_)
+                | Event::BookSnapshot { .. }
+                | Event::BookUpdates { .. }
+                | Event::TradePrint { .. }
+                | Event::RfqSignal { .. }
+                | Event::Determination {
+                    preliminary: true, ..
+                }
+                | Event::StreamTick { .. }
+                | Event::OfficialRelease { .. }
+                | Event::LifecycleSignal { .. }
+                | Event::ClockReading { .. }
+                | Event::BalanceAttested { .. }
+                | Event::PositionAttested { .. }
+                | Event::AccountEvidence { .. }
+                | Event::PositionEvidence { .. }
+                | Event::SourceServed { .. }
+                | Event::AccountSourceServed { .. }
+                | Event::SourceUnavailable { .. }
+                | Event::Maintenance { .. }
+                | Event::WordStated { .. }
+                | Event::OrderSubmitted { .. }
+                | Event::ForecastIssued { .. } => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_fill(
+        &mut self,
+        origin: &str,
+        account: &str,
+        listing: &exact::name::Agreement,
+        order_id: &str,
+        trade_id: &str,
+        intent: OrderIntent,
+        price: &Q,
+        qty: &Q,
+        fee: &Q,
+    ) {
+        if !self
+            .seen_fills
+            .insert((origin.to_owned(), account.to_owned(), trade_id.to_owned()))
+        {
+            return;
+        }
+        let qty_f = q_f64(qty);
+        if !qty_f.is_finite() || qty_f <= MIN_LOT_QTY {
+            return;
+        }
+        let yes_price_f = q_f64(price);
+        let fee_f = q_f64(fee);
+        let listing_key = scoped_key(listing.id());
+        let is_short_leg = intent.is_short_leg();
+        let is_buy = intent.is_buy();
+        // Matching a side and a listing is not order attribution. Resolve the keeper's ID
+        // in its account, then check all of the exposure coordinates before consuming it.
+        let cid = match self.order_id_map.get(&(
+            origin.to_owned(),
+            account.to_owned(),
+            order_id.to_owned(),
+        )) {
+            Some(id) => id.as_str(),
+            None => order_id,
+        };
+        let matched_cid = self
+            .pending_orders
+            .get(cid)
+            .filter(|o| {
+                o.origin == origin
+                    && o.account == account
+                    && o.listing == listing_key
+                    && o.is_short_leg == is_short_leg
+                    && o.is_buy == is_buy
+            })
+            .map(|o| o.client_order_id.clone());
+
+        let matched_meta = matched_cid.as_deref().and_then(|cid| {
+            let mut remove = false;
+            let meta = self.pending_orders.get_mut(cid).map(|ord| {
+                ord.remaining_qty = (ord.remaining_qty - qty_f).max(0.0);
+                if ord.remaining_qty <= MIN_LOT_QTY {
+                    remove = true;
+                }
+                (ord.sleeve, ord.predicted_return, ord.complement_scale)
+            });
+            if remove {
+                self.pending_orders.remove(cid);
+            }
+            meta
+        });
+
+        let lot_key: LotKey = (
+            origin.to_owned(),
+            account.to_owned(),
+            listing_key,
+            is_short_leg,
+        );
+        if is_buy {
+            // Opening a long YES (`BuyLong`) or long NO (`BuyShort`) lot.
+            let Some((sleeve, predicted_return, complement_scale)) = matched_meta else {
+                return;
+            };
+            let unit_price = if is_short_leg {
+                complement_scale.expect("NO requires complementary funding") - yes_price_f
+            } else {
+                yes_price_f
+            };
+            let cost_usd = qty_f * unit_price + fee_f;
+            if cost_usd <= 0.0 {
+                return;
+            }
+            self.open_lots
+                .entry(lot_key)
+                .or_default()
+                .push_back(OpenSleeveLot {
+                    sleeve,
+                    qty: qty_f,
+                    cost_usd,
+                    max_notional_usd: match complement_scale {
+                        Some(full) => (qty_f * full).max(cost_usd),
+                        None => cost_usd,
+                    },
+                    complement_scale,
+                    predicted_return,
+                });
+        } else {
+            // Closing an open tracked lot via `SellLong` (closes long YES) or `SellShort` (closes
+            // long NO): realize exact FIFO after-fee PnL normalized by `max_notional_usd` (strictly
+            // bounded in `[-1.0, +1.0]` with zero asymmetric tail-binary clamping bias) and score
+            // `observe_episode` immediately!
+            let mut rem_qty = qty_f;
+            let mut scored: Vec<(Sleeve, f64, f64)> = Vec::new();
+            if let Some(queue) = self.open_lots.get_mut(&lot_key) {
+                while rem_qty > MIN_LOT_QTY {
+                    let Some(front) = queue.front_mut() else {
+                        break;
+                    };
+                    let take = rem_qty.min(front.qty);
+                    let frac_lot = (take / front.qty).clamp(0.0, 1.0);
+                    let cost_share = front.cost_usd * frac_lot;
+                    let notional_base = front.max_notional_usd.max(front.cost_usd);
+                    let notional_share = notional_base * frac_lot;
+                    let fee_share = fee_f * (take / qty_f);
+                    let unit_price = if is_short_leg {
+                        front.complement_scale.expect("NO lot has declared payoff") - yes_price_f
+                    } else {
+                        yes_price_f
+                    };
+                    let proceeds = take * unit_price - fee_share;
+                    let pnl_usd = proceeds - cost_share;
+                    // Scale predicted return from cost-basis to unit-notional basis consistently!
+                    let pred_unit =
+                        front.predicted_return * (cost_share / notional_share.max(MIN_RISK_USD));
+                    let realized_unit = pnl_usd / notional_share.max(MIN_RISK_USD);
+                    scored.push((front.sleeve, pred_unit, realized_unit));
+                    front.qty -= take;
+                    front.cost_usd -= cost_share;
+                    front.max_notional_usd = (notional_base - notional_share).max(0.0);
+                    rem_qty -= take;
+                    if front.qty <= MIN_LOT_QTY {
+                        queue.pop_front();
+                    }
+                }
+                if queue.is_empty() {
+                    self.open_lots.remove(&lot_key);
+                }
+            }
+            for (sleeve, pred, real) in scored {
+                self.observe_episode(sleeve, pred, real);
+            }
+        }
+    }
+
+    fn observe_settlement_for(&mut self, view: &View, listing: &exact::name::Agreement) {
+        let Some(fix) = view.payout_fix(listing) else {
+            return;
+        };
+        if fix.preliminary || fix.disputed {
+            return;
+        }
+        let yes_payout = q_f64(&fix.value).max(0.0);
+        let listing_key = scoped_key(listing.id());
+
+        let matching_keys: Vec<LotKey> = self
+            .open_lots
+            .keys()
+            .filter(|(_, _, k, _)| k == &listing_key)
+            .cloned()
+            .collect();
+        for key in matching_keys {
+            let is_short_leg = key.3;
+            if let Some(queue) = self.open_lots.remove(&key) {
+                for lot in queue {
+                    let unit_payout = if is_short_leg {
+                        lot.complement_scale.expect("NO lot has declared payoff") - yes_payout
+                    } else {
+                        yes_payout
+                    };
+                    let payout_usd = lot.qty * unit_payout;
+                    let pnl_usd = payout_usd - lot.cost_usd;
+                    let notional = lot.max_notional_usd.max(lot.cost_usd).max(MIN_RISK_USD);
+                    let pred_unit = lot.predicted_return * (lot.cost_usd / notional);
+                    let realized_unit = pnl_usd / notional;
+                    self.observe_episode(lot.sleeve, pred_unit, realized_unit);
+                }
+            }
+        }
+    }
+
+    /// Test the conditional mean of the bounded return score, not raw uncapped profit.
+    /// The null requires the forecast to be predictable and no larger than the conditional
+    /// expected score given all prior feedback. Correlated episodes need that joint null.
+    pub fn observe_episode(&mut self, sleeve: Sleeve, predicted_return: f64, realized_return: f64) {
+        if !predicted_return.is_finite() || !realized_return.is_finite() {
+            return;
+        }
+        let stats = self.sleeves.entry(sleeve).or_default();
+        if let Some(next) = stats.trials.checked_add(1) {
+            stats.trials = next;
+        }
+        stats.sum_pred_return += predicted_return;
+        stats.sum_realized_return += realized_return;
+        // Allocate 1/(s(s+1)) of initial wealth to starting the test at s. At trial t,
+        // 1/(t+1) remains idle. All other wealth takes the same predictable bet. Unlike
+        // Page reflection this never replenishes a losing bet from outside the process.
+        // Score each side before differencing; clipping the difference biases the null.
+        if stats.halted {
+            return;
+        }
+        let shortfall = predicted_return.clamp(-1.0, 1.0) - realized_return.clamp(-1.0, 1.0);
+        let idle = 1.0 / (u64_to_f64(stats.trials) + 1.0);
+        let mut total = 0.0;
+        for (account, stake) in stats.log_by_stake.iter_mut().zip(STAKES) {
+            let invested = (account.exp() - idle).max(0.0);
+            let updated = idle + invested * (1.0 + stake * shortfall);
+            *account = updated.ln();
+            total += updated;
+        }
+        let wealth = total / u64_to_f64(u64::try_from(STAKES.len()).expect("stake count"));
+        stats.log_e_value = wealth.ln();
+        stats.halted = wealth >= u64_to_f64(SLEEVE_ALPHA_DENOM);
+    }
+
+    /// Eligibility only. The joint uncertainty set, cash constraints and portfolio
+    /// objective determine size; a category is never a private capital budget.
+    pub fn is_active(&self, sleeve: Sleeve) -> bool {
+        sleeve == Sleeve::CertifiedSurplus || !self.sleeves.get(&sleeve).is_some_and(|s| s.halted)
+    }
+
+    /// Deterministic SHA-256 commitment over all sleeve calibration and open-lot states for
+    /// `decide replay` byte-for-byte parity.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        // One representation for persistence and replay, including pending identities,
+        // order mapping, seen postings and fills, account boundaries and FIFO lot order.
+        h.update(b"semarb:sleeve-ledger:v4");
+        h.update(serde_json::to_vec(self).expect("ordered, serializable sleeve fields"));
+        h.finalize()
+    }
+}
+
+/// Convert `u64` to `f64` without disallowed `as` casts.
+pub fn u64_to_f64(n: u64) -> f64 {
+    // classified(wire_fact): split u64 into exact high/low u32 halves (2^32 = 4294967296.0)
+    let hi = u32::try_from(n >> 32).expect("high 32 bits fit u32");
+    let lo = u32::try_from(n & 0xffff_ffff).expect("low 32 bits fit u32");
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::name::{Agreement, Asset, Scoped as Name};
+    use exact::num::{PosMag, PosQ, Sign};
+    use exact::schema::Side;
+    use exact::unit::{Denominator, Dimension, UnitSpec};
+    use view::{Stamp, Transition};
+
+    fn make_step(cut: u64, events: Vec<Event>) -> intake::FoldOutcome {
+        intake::FoldOutcome {
+            trade: None,
+            reportable: None,
+            cut,
+            stamp: Stamp {
+                wall_ns: 1_700_000_000_000_000_000 + cut * 1_000_000_000,
+                monotonic_ns: cut * 1_000_000_000,
+            },
+            transition: Transition {
+                cut,
+                stamp: Stamp {
+                    wall_ns: 1_700_000_000_000_000_000 + cut * 1_000_000_000,
+                    monotonic_ns: cut * 1_000_000_000,
+                },
+                ops: Vec::new(),
+            },
+            events,
+            observations: Vec::new(),
+            bulletins: Vec::new(),
+            decode_error: None,
+            forecast_receipt: None,
+            latency: Vec::new(),
+            routes: Vec::new(),
+            requests: Vec::new(),
+            stated_by: None,
+            public: false,
+        }
+    }
+
+    #[test]
+    fn a_fair_first_score_does_not_create_test_wealth() {
+        let mut expectation = 0.0;
+        for realized in [-1.0, 1.0] {
+            let mut ledger = SleeveLedger::new();
+            ledger.observe_episode(Sleeve::LipQuoting, 0.0, realized);
+            expectation += ledger.sleeves[&Sleeve::LipQuoting].log_e_value.exp() / 2.0;
+        }
+        assert!((expectation - 1.0).abs() <= f64::EPSILON);
+    }
+
+    #[test]
+    fn later_starting_tests_detect_a_change_after_good_realizations() {
+        let mut ledger = SleeveLedger::new();
+        assert!(ledger.is_active(Sleeve::LipQuoting));
+        assert!(ledger.is_active(Sleeve::CertifiedSurplus));
+        for _ in 0..20 {
+            ledger.observe_episode(Sleeve::LipQuoting, 0.05, 0.08);
+        }
+        assert!(ledger.sleeves[&Sleeve::LipQuoting].log_e_value < 0.0);
+        assert!(ledger.is_active(Sleeve::LipQuoting));
+
+        // Even after a long winning history a later-starting test detects sustained losses.
+        for _ in 0..200 {
+            ledger.observe_episode(Sleeve::CryptoUpstream, 0.05, 0.15);
+        }
+        assert!(ledger.is_active(Sleeve::CryptoUpstream));
+        for _ in 0..50 {
+            ledger.observe_episode(Sleeve::CryptoUpstream, 0.05, -1.0);
+        }
+        assert!(!ledger.is_active(Sleeve::CryptoUpstream));
+        assert!(ledger.is_active(Sleeve::LipQuoting));
+        assert!(ledger.sleeves[&Sleeve::CryptoUpstream].halted);
+    }
+
+    #[test]
+    fn observe_step_scores_real_fills_unwinds_and_settlements_and_halts_bleeding_sleeve() {
+        let mut ledger = SleeveLedger::new();
+        let mut folded = view::Folded::default();
+        let usd = Asset::of(Name::of(b"iso4217", b"USD"));
+
+        // Winning BuyLong -> SellLong episodes are attributed through order state and fills.
+        for i in 0..20u64 {
+            let listing = Agreement::of(Name::of(b"pmus", format!("WIN-{i}").as_bytes()));
+            let cid = format!("cid-win-{i}");
+            let oid = format!("oid-win-{i}");
+            ledger.register_order(SleeveOrderRecord {
+                client_order_id: cid.clone(),
+                sleeve: Sleeve::LipQuoting,
+                origin: "polymarket-us".to_owned(),
+                account: "acct".into(),
+                listing: scoped_key(listing.id()),
+                is_short_leg: false,
+                is_buy: true,
+                complement_scale: Some(1.0),
+                remaining_qty: 10.0,
+                limit: 0.40,
+                predicted_return: 0.05,
+            });
+            let buy_events = vec![
+                Event::OrderState {
+                    origin: "polymarket-us".to_owned(),
+                    account: "acct".to_owned(),
+                    asset: usd.clone(),
+                    listing: listing.clone(),
+                    order_id: oid.clone(),
+                    client_order_id: cid,
+                    side: Side::Buy,
+                    intent: OrderIntent::BuyLong,
+                    limit: Q::from_u64_ratio(Sign::Pos, 40, PosMag::from_u64(100).unwrap()),
+                    qty: Q::from_u64(10),
+                    filled: Some(Q::from_u64(10)),
+                    terminal: true,
+                    status: "filled".to_owned(),
+                },
+                Event::Fill {
+                    origin: "polymarket-us".to_owned(),
+                    account: "acct".to_owned(),
+                    asset: usd.clone(),
+                    listing: listing.clone(),
+                    order_id: oid.clone(),
+                    trade_id: format!("t-buy-{i}"),
+                    side: Side::Buy,
+                    intent: OrderIntent::BuyLong,
+                    price: Q::from_u64_ratio(Sign::Pos, 40, PosMag::from_u64(100).unwrap()),
+                    qty: Q::from_u64(10),
+                    fee: Q::zero(),
+                },
+            ];
+            ledger.observe_step(&folded.view, &make_step(i * 2 + 1, buy_events));
+            // Unwind profitably at $0.46 (+15% return on $4.00 risked).
+            let sell_events = vec![Event::Fill {
+                origin: "polymarket-us".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd.clone(),
+                listing,
+                order_id: format!("oid-sell-{i}"),
+                trade_id: format!("t-sell-{i}"),
+                side: Side::Sell,
+                intent: OrderIntent::SellLong,
+                price: Q::from_u64_ratio(Sign::Pos, 46, PosMag::from_u64(100).unwrap()),
+                qty: Q::from_u64(10),
+                fee: Q::zero(),
+            }];
+            ledger.observe_step(&folded.view, &make_step(i * 2 + 2, sell_events));
+        }
+        assert_eq!(ledger.sleeves[&Sleeve::LipQuoting].trials, 20);
+        assert!(ledger.is_active(Sleeve::LipQuoting));
+
+        // 2. Adversarial control: 38 losing 50c fills on CryptoUpstream that settle at 0
+        //    (-0.50 unit-notional return each) halt only CryptoUpstream
+        //    while leaving LipQuoting healthy!
+        for i in 0..38u64 {
+            // The forecast is on cost, so the notional shortfall is 0.525.
+            // The mixture reaches 669.93 after 37, 825.12 after 38.
+            assert!(ledger.is_active(Sleeve::CryptoUpstream));
+            let listing = Agreement::of(Name::of(b"kalshi", format!("LOSE-{i}").as_bytes()));
+            let cid = format!("cid-lose-{i}");
+            let oid = format!("oid-lose-{i}");
+            ledger.register_order(SleeveOrderRecord {
+                client_order_id: cid.clone(),
+                sleeve: Sleeve::CryptoUpstream,
+                origin: "kalshi".to_owned(),
+                account: "acct".into(),
+                listing: scoped_key(listing.id()),
+                is_short_leg: false,
+                is_buy: true,
+                complement_scale: Some(1.0),
+                remaining_qty: 5.0,
+                limit: 0.50,
+                predicted_return: 0.05,
+            });
+            let buy_ev = vec![
+                Event::OrderState {
+                    origin: "kalshi".to_owned(),
+                    account: "acct".to_owned(),
+                    asset: usd.clone(),
+                    listing: listing.clone(),
+                    order_id: oid.clone(),
+                    client_order_id: cid,
+                    side: Side::Buy,
+                    intent: OrderIntent::BuyLong,
+                    limit: Q::from_u64_ratio(Sign::Pos, 50, PosMag::from_u64(100).unwrap()),
+                    qty: Q::from_u64(5),
+                    filled: Some(Q::from_u64(5)),
+                    terminal: true,
+                    status: "filled".to_owned(),
+                },
+                Event::Fill {
+                    origin: "kalshi".to_owned(),
+                    account: "acct".to_owned(),
+                    asset: usd.clone(),
+                    listing: listing.clone(),
+                    order_id: oid,
+                    trade_id: format!("t-lose-{i}"),
+                    side: Side::Buy,
+                    intent: OrderIntent::BuyLong,
+                    price: Q::from_u64_ratio(Sign::Pos, 50, PosMag::from_u64(100).unwrap()),
+                    qty: Q::from_u64(5),
+                    fee: Q::zero(),
+                },
+            ];
+            ledger.observe_step(&folded.view, &make_step(100 + i * 2, buy_ev));
+            let det = Event::Determination {
+                listing: listing.clone(),
+                value: Q::zero(),
+                unit: UnitSpec::of(Dimension::Ratio, Denominator::One, PosQ::one()),
+                basis: None,
+                label: "no".to_owned(),
+                preliminary: false,
+                stated_underlying: None,
+            };
+            let stamp = Stamp {
+                wall_ns: 1_700_000_000_000_000_000 + (101 + i * 2) * 1_000_000_000,
+                monotonic_ns: (101 + i * 2) * 1_000_000_000,
+            };
+            folded.apply(101 + i * 2, stamp, &det);
+            ledger.observe_step(&folded.view, &make_step(101 + i * 2, vec![det]));
+        }
+        assert!(!ledger.is_active(Sleeve::CryptoUpstream));
+        assert!(ledger.is_active(Sleeve::LipQuoting));
+        assert!(ledger.open_lots.is_empty());
+    }
+
+    #[test]
+    fn non_unit_short_unwind_and_restart_use_the_declared_complement() {
+        let mut ledger = SleeveLedger::new();
+        let key = (b"claim".to_vec(), b"graded".to_vec());
+        let sale = |buy: bool| SleeveOrderRecord {
+            client_order_id: if buy { "open".into() } else { "close".into() },
+            origin: "test".into(),
+            account: "account".into(),
+            listing: key.clone(),
+            sleeve: Sleeve::SpreadMm,
+            is_short_leg: true,
+            is_buy: buy,
+            remaining_qty: 1.0,
+            limit: 1.0,
+            predicted_return: 0.0,
+            complement_scale: Some(2.0),
+        };
+        ledger.register_order(sale(true));
+        ledger.register_order(sale(false));
+        let agreement = Agreement::of(Name::of(&key.0, &key.1));
+        let half = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(2).unwrap());
+        let rebate = Q::from_u64_ratio(Sign::Neg, 1, PosMag::from_u64(8).unwrap());
+        ledger.observe_fill(
+            "test",
+            "account",
+            &agreement,
+            "open",
+            "entry",
+            OrderIntent::BuyShort,
+            &Q::one(),
+            &Q::one(),
+            &Q::zero(),
+        );
+        let encoded = serde_json::to_vec(&ledger).unwrap();
+        let mut restored: SleeveLedger = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(ledger.digest(), restored.digest());
+        let lot = &restored.open_lots.values().next().unwrap()[0];
+        assert_eq!(lot.complement_scale, Some(2.0));
+        assert_eq!(lot.cost_usd, 1.0);
+        for _ in 0..2 {
+            restored.observe_fill(
+                "test",
+                "account",
+                &agreement,
+                "close",
+                "sale",
+                OrderIntent::SellShort,
+                &half,
+                &Q::one(),
+                &rebate,
+            );
+        }
+        assert!(restored.open_lots.is_empty());
+        let stats = &restored.sleeves[&Sleeve::SpreadMm];
+        assert_eq!(stats.trials, 1);
+        // (1.50 sale + 0.125 rebate - 1.00 cost) / 2.00 face.
+        assert_eq!(stats.sum_realized_return, 0.3125);
+    }
+
+    #[test]
+    fn tail_binary_calibrated_sleeve_does_not_falsely_halt() {
+        // Profitable calibrated $0.02 tail binary: true win prob = 2.5% (+0.005 unit-notional EV),
+        // wins 1 out of every 40 trades (+0.98 unit return) and loses 39 out of 40 (-0.02 unit return).
+        // Must NEVER falsely halt over 1,000 episodes!
+        let mut ledger = SleeveLedger::new();
+        for i in 0..1_000u64 {
+            let realized_unit = if i % 40 == 39 { 0.98 } else { -0.02 };
+            ledger.observe_episode(Sleeve::LipQuoting, 0.005, realized_unit);
+        }
+        assert!(
+            ledger.is_active(Sleeve::LipQuoting),
+            "calibrated profitable 2c tail binary must NEVER falsely halt!"
+        );
+        assert_eq!(ledger.sleeves[&Sleeve::LipQuoting].trials, 1_000);
+    }
+}

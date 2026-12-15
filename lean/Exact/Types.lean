@@ -1045,15 +1045,23 @@ structure decimal.Exponent where
   count : Std.Usize
   «end» : Std.Usize
 
-/-- [exact::factored::FactoredLeg]
-    Source: 'exact/src/factored.rs', lines 36:0-39:1
+/-- [exact::factored::joint::WorldTest]
+    Source: 'exact/src/factored/joint.rs', lines 9:0-12:1
     Visibility: public -/
-structure factored.FactoredLeg where
-  column : Std.Usize
-  cash : alloc.vec.Vec num.Q
+structure factored.joint.WorldTest where
+  scope : Std.Usize
+  worlds : alloc.vec.Vec Std.Usize
+
+/-- [exact::factored::joint::JointAtom]
+    Source: 'exact/src/factored/joint.rs', lines 15:0-19:1
+    Visibility: public -/
+structure factored.joint.JointAtom where
+  tests : alloc.vec.Vec factored.joint.WorldTest
+  row : Std.Usize
+  coefficient : num.Q
 
 /-- [exact::factored::FactoredTerm]
-    Source: 'exact/src/factored.rs', lines 44:0-49:1
+    Source: 'exact/src/factored.rs', lines 51:0-56:1
     Visibility: public -/
 structure factored.FactoredTerm where
   row : Std.Usize
@@ -1061,8 +1069,15 @@ structure factored.FactoredTerm where
   legs : alloc.vec.Vec Std.Usize
   coefficient : num.Q
 
+/-- [exact::factored::FactoredLeg]
+    Source: 'exact/src/factored.rs', lines 43:0-46:1
+    Visibility: public -/
+structure factored.FactoredLeg where
+  column : Std.Usize
+  cash : alloc.vec.Vec num.Q
+
 /-- [exact::factored::FactoredScope]
-    Source: 'exact/src/factored.rs', lines 54:0-60:1
+    Source: 'exact/src/factored.rs', lines 61:0-67:1
     Visibility: public -/
 structure factored.FactoredScope where
   worlds : Std.Usize
@@ -1072,45 +1087,34 @@ structure factored.FactoredScope where
   terms : alloc.vec.Vec factored.FactoredTerm
 
 /-- [exact::factored::FactoredDomain]
-    Source: 'exact/src/factored.rs', lines 65:0-70:1
+    Source: 'exact/src/factored.rs', lines 72:0-78:1
     Visibility: public -/
 structure factored.FactoredDomain where
+  atoms : alloc.vec.Vec factored.joint.JointAtom
   free_wealth : num.Q
   scopes : alloc.vec.Vec factored.FactoredScope
   bounds : alloc.vec.Vec num.Q
   columns : Std.Usize
 
-/-- [exact::factored::FactoredDual]
-    Source: 'exact/src/factored.rs', lines 75:0-80:1
-    Visibility: public -/
-structure factored.FactoredDual where
-  normalization : num.Q
-  rows : alloc.vec.Vec num.Q
-  breakpoints : alloc.vec.Vec num.Q
-  log_terms : Std.U64
+/-- [exact::factored::joint::State]
+    Source: 'exact/src/factored/joint.rs', lines 140:0-143:1 -/
+structure factored.joint.State where
+  «open» : alloc.vec.Vec (Std.Usize × Std.Usize)
+  cost : num.Q
 
-/-- [exact::factored::FactoredPoint]
-    Source: 'exact/src/factored.rs', lines 84:0-87:1
+/-- [exact::factored::relative::HoldRegion]
+    Source: 'exact/src/factored/relative.rs', lines 21:0-25:1
     Visibility: public -/
-structure factored.FactoredPoint where
-  worlds : alloc.vec.Vec Std.Usize
-  fills : alloc.vec.Vec (alloc.vec.Vec Bool)
+structure factored.relative.HoldRegion where
+  upper : num.Q
+  tangent : num.Q
+  multiplier : num.Q
 
-/-- [exact::factored::CheckedFactored]
-    Source: 'exact/src/factored.rs', lines 91:0-95:1
-    Visibility: public -/
-structure factored.CheckedFactored where
-  lower : num.Q
-  wealth_min : num.Q
-  wealth_max : num.Q
-
-/-- [exact::factored::ScopeMinimum]
-    Source: 'exact/src/factored.rs', lines 100:0-104:1
-    Visibility: public -/
-structure factored.ScopeMinimum where
-  value : num.Q
-  world : Std.Usize
-  fills : alloc.vec.Vec Bool
+/-- [exact::factored::relative::WorldAnchor]
+    Source: 'exact/src/factored/relative.rs', lines 125:0-128:1 -/
+structure factored.relative.WorldAnchor where
+  scope : Std.Usize
+  logs : alloc.vec.Vec num.Q
 
 /-- [exact::logarithm::LogInterval]
     Source: 'exact/src/logarithm.rs', lines 11:0-14:1
@@ -1125,6 +1129,45 @@ structure logarithm.LogInterval where
 structure logarithm.DyadicNormalization where
   mantissa : num.PosQ
   exponent : num.Q
+
+/-- [exact::factored::CoveredSecants]
+    Source: 'exact/src/factored.rs', lines 824:0-828:1 -/
+structure factored.CoveredSecants where
+  pieces : alloc.vec.Vec (num.Q × num.Q)
+  wealth_min : num.Q
+  wealth_max : num.Q
+
+/-- [exact::factored::FactoredDual]
+    Source: 'exact/src/factored.rs', lines 83:0-88:1
+    Visibility: public -/
+structure factored.FactoredDual where
+  normalization : num.Q
+  rows : alloc.vec.Vec num.Q
+  breakpoints : alloc.vec.Vec num.Q
+  log_terms : Std.U64
+
+/-- [exact::factored::CheckedFactored]
+    Source: 'exact/src/factored.rs', lines 99:0-103:1
+    Visibility: public -/
+structure factored.CheckedFactored where
+  lower : num.Q
+  wealth_min : num.Q
+  wealth_max : num.Q
+
+/-- [exact::factored::FactoredPoint]
+    Source: 'exact/src/factored.rs', lines 92:0-95:1
+    Visibility: public -/
+structure factored.FactoredPoint where
+  worlds : alloc.vec.Vec Std.Usize
+  fills : alloc.vec.Vec (alloc.vec.Vec Bool)
+
+/-- [exact::factored::ScopeMinimum]
+    Source: 'exact/src/factored.rs', lines 108:0-112:1
+    Visibility: public -/
+structure factored.ScopeMinimum where
+  value : num.Q
+  world : Std.Usize
+  fills : alloc.vec.Vec Bool
 
 /-- [exact::funding::spot::SpotReserve]
     Source: 'exact/src/funding/spot.rs', lines 11:0-14:1

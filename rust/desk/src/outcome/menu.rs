@@ -313,8 +313,8 @@ fn live_books(
     compiler: &mut Compiler,
     origin: &str,
     agreement: &Agreement,
-    bids: Arc<[BookLevel]>,
-    asks: Arc<[BookLevel]>,
+    bids: &view::market::Ladder,
+    asks: &view::market::Ladder,
 ) -> Result<Vec<Result<LiveBook, String>>, String> {
     if !listing_active(view, origin, agreement) {
         return Err("book: listing not open for trading".into());
@@ -329,6 +329,7 @@ fn live_books(
     let eligible = bankroll.pools.iter().filter(|p| p.origin == origin).map(|p| p.account.as_str());
     let accounts = intake::clearing::clearing_accounts(view, origin, &listing, &at, eligible)
         .map_err(|reason| format!("book: {reason}"))?;
+    let mut levels = None;
     let for_account = |account: &str| {
         let (venue, lot, tick, units, admits_sell) =
             Fold::venue_for(view, origin, &listing, Some(account)).map_err(|e| format!("book: venue terms: {e}"))?;
@@ -341,6 +342,9 @@ fn live_books(
             )),
             Venue::Delivery(..) => None,
         };
+        let (bids, asks) = levels.get_or_insert_with(|| (
+            bids.iter().collect::<Arc<[BookLevel]>>(), asks.iter().collect::<Arc<[BookLevel]>>(),
+        ));
         Ok(LiveBook {
             account: account.to_owned(),
             origin: origin.to_owned(),
@@ -388,21 +392,21 @@ fn bind_leg(
     let mut uses = Vec::new();
     if mode.immediate() {
         let levels = if side == Side::Buy { &m.asks } else { &m.bids };
-        let (_, slices) = sweep(levels, side == Side::Buy, &limit, &qty);
-        let book_side = opposite(side);
+        let (covered, slices) = sweep(levels, side == Side::Buy, &limit, &qty);
+        if covered != qty {
+            return Err("taking quantity exceeds the executable ladder".into());
+        }
+        // NativeRouteKey.side names the order crossing the book. Mirrors
+        // have already been normalized by LiquidityInventory.
         for sl in slices {
             let rk = NativeRouteKey {
                 origin: m.origin.clone(),
                 listing: m.agreement.clone(),
-                side: book_side,
+                side,
                 price: sl.price,
             };
-            if let Some(&route_id) = routes.get(&rk) {
-                uses.push(RouteUse {
-                    route_id,
-                    quantity: sl.qty,
-                });
-            }
+            let &route_id = routes.get(&rk).ok_or("taking slice has no authoritative route")?;
+            uses.push(RouteUse { route_id, quantity: sl.qty });
         }
     }
     Ok((leg, m.lot.clone(), uses))
@@ -653,11 +657,11 @@ fn working_leg(
     let o = Order {
         origin: order.origin.clone(),
         listing: scoped_key(order.listing.id()),
-        side: order.side,
+        side: order.intent.yes_side(),
         mode: LimitMode::GTC,
         limit: order.limit.clone(),
         quantity: order.remaining_qty.clone(),
-        closing: false,
+        closing: matches!(&*venue, Venue::Claim(_)) && !order.intent.is_buy(),
     };
     match &*venue {
         Venue::Claim(_) => {
@@ -838,45 +842,29 @@ impl Scoped {
             clock = now;
         };
         let acting: BTreeSet<&str> = bankroll.pools.iter().map(|p| p.origin.as_str()).collect();
-        // The shared depth of the books a funded pool can act on, and of every reservation
-        // standing: the inventory projected onto that roster, not built for every book the view
-        // holds at origins the desk has no cash at.
+        // A cell is unique by (origin, agreement). Preserve canonical ordering
+        // and full-book precedence without decoding rejected or shadowed levels.
         let cells = view.market.cells_by_listing();
-        let roster: Vec<(String, Agreement)> = cells
-            .iter()
-            .filter(|cell| cell.book.is_some())
-            .chain(cells.iter().filter(|cell| cell.top.is_some()))
-            .filter(|cell| acting.contains(cell.origin.as_str()))
-            .map(|cell| (cell.origin.clone(), cell.listing.clone()))
-            .collect();
-        let inventory = Arc::new(LiquidityInventory::for_orders(view, &now, roster));
-        let reserved = Arc::new(reserved_uses(view, &inventory).map_err(|e| format!("{e:?}"))?);
-        lap("inventory", &mut timing);
+        let mut markets = Vec::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
-        let mut routes: BTreeMap<NativeRouteKey, u64> = BTreeMap::new();
-        for rb in &inventory.route_bindings {
-            routes.insert(rb.key.clone(), rb.id);
-        }
-
-        // Every displayed book at an origin a pool can act at, once: a full
-        // book and the same listing's top quote are one market, full first.
-        let mut markets: Vec<LiveBook> = Vec::new();
-        let mut seen: BTreeSet<(String, Key)> = BTreeSet::new();
-        let mut take = |origin: &str, agreement: &Agreement, bids: Arc<[BookLevel]>, asks: Arc<[BookLevel]>| {
+        for cell in &cells {
+            let (bids, asks) = match (&cell.book, &cell.top) {
+                (Some(book), _) => (&book.bids, &book.asks),
+                (None, Some(top)) => (&top.bids, &top.asks),
+                (None, None) => continue,
+            };
+            let origin = cell.origin.as_str();
             if !acting.contains(origin) {
                 *refusals
                     .entry(format!("book: no funded pool at its origin ({origin})"))
                     .or_default() += 1;
-                return;
+                continue;
             }
-            if !seen.insert((origin.to_owned(), scoped_key(agreement.id()))) {
-                return;
-            }
-            let alternatives = match live_books(view, bankroll, compiler, origin, agreement, bids, asks) {
+            let alternatives = match live_books(view, bankroll, compiler, origin, &cell.listing, bids, asks) {
                 Ok(books) => books,
                 Err(reason) => {
                     *refusals.entry(reason).or_default() += 1;
-                    return;
+                    continue;
                 }
             };
             for book in alternatives {
@@ -885,19 +873,19 @@ impl Scoped {
                     Err(reason) => *refusals.entry(reason).or_default() += 1,
                 }
             }
-        };
-        for cell in &cells {
-            if let Some(book) = &cell.book {
-                take(&cell.origin, &cell.listing, book.bids.iter().collect(), book.asks.iter().collect());
-            }
         }
-        for cell in &cells {
-            if let Some(top) = &cell.top {
-                take(&cell.origin, &cell.listing, top.bids.iter().collect(), top.asks.iter().collect());
-            }
-        }
-
         lap("books", &mut timing);
+
+        // for_orders adds every outstanding reservation, including alias
+        // routes, even when that book is no longer eligible for a new order.
+        let roster = markets.iter().map(|m| (m.origin.clone(), m.agreement.clone()));
+        let inventory = Arc::new(LiquidityInventory::for_orders(view, &now, roster));
+        let reserved = Arc::new(reserved_uses(view, &inventory).map_err(|e| format!("{e:?}"))?);
+        let mut routes: BTreeMap<NativeRouteKey, u64> = BTreeMap::new();
+        for rb in &inventory.route_bindings {
+            routes.insert(rb.key.clone(), rb.id);
+        }
+        lap("inventory", &mut timing);
         // Claim nodes: books first, then held claims and working orders with no book.
         let mut nodes: Vec<Node> = (0..markets.len()).map(Node::Book).collect();
         let mut book_index: BTreeMap<view::state::AccountKey, usize> = BTreeMap::new();

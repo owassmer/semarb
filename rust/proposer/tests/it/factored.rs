@@ -97,6 +97,7 @@ fn problem(b_yes_floor: Q, extra: Option<(Q, usize)>) -> FactoredProblem {
     coefficients.sort_by_key(|e| (e.row, e.column));
     FactoredProblem {
         domain: FactoredDomain {
+            atoms: Vec::new(),
             free_wealth: Q::one(),
             scopes: vec![a, b],
             bounds,

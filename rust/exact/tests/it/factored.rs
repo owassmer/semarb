@@ -62,6 +62,7 @@ fn domain() -> FactoredDomain {
         terms: vec![term(0, 0, &[], q(1, 2)), term(1, 1, &[0], q(1, 1))],
     };
     FactoredDomain {
+        atoms: Vec::new(),
         free_wealth: q(1, 1),
         scopes: vec![a, b],
         bounds: vec![q(1, 4), q(1, 10), q(1, 20)],
@@ -112,6 +113,11 @@ fn evaluate(domain: &FactoredDomain, candidate: &[Q], point: &FactoredPoint) -> 
             if t.world == w && t.legs.iter().all(|&l| point.fills[s][l]) {
                 rows[t.row] = rows[t.row].add(&t.coefficient);
             }
+        }
+    }
+    for atom in &domain.atoms {
+        if atom.tests.iter().all(|test| test.worlds.contains(&point.worlds[test.scope])) {
+            rows[atom.row] = rows[atom.row].add(&atom.coefficient);
         }
     }
     (wealth, continuation, rows)
@@ -304,4 +310,189 @@ fn a_joint_world_of_nonpositive_wealth_has_no_logarithm() {
             ..
         }
     ));
+}
+
+use exact::factored::{
+    check_factored_affine, contingent_surplus, same_law_lower, same_law_partition_lower, HoldRegion,
+};
+use exact::logarithm::log_interval;
+use exact::opt::Opt;
+
+fn relative_dual(rows: Vec<Q>, breakpoints: Vec<Q>) -> FactoredDual {
+    FactoredDual {
+        normalization: q(1_000_000, 1), // ignored, even if the proposer forges it
+        rows,
+        breakpoints,
+        log_terms: 8,
+    }
+}
+
+fn established<T>(v: Verdict<T>) -> T {
+    match v {
+        Verdict::Established { checked } => checked,
+        Verdict::Rejected { .. } | Verdict::Refuted { .. } => {
+            panic!("expected a valid certificate")
+        }
+    }
+}
+
+#[test]
+fn positive_improvement_with_shared_wealth_and_a_tie_on_no_fill() {
+    // Both portfolios share inventory, and its continuation varies by 200.
+    // The new fill earns 1/10 in either world, with probability at least 1/2.
+    let mut d = FactoredDomain {
+        atoms: Vec::new(),
+        free_wealth: Q::one(),
+        columns: 1,
+        scopes: vec![FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(), Q::one()],
+            continuation: vec![q(-100, 1), q(100, 1)],
+            legs: vec![FactoredLeg {
+                column: 0,
+                cash: vec![q(1, 10); 2],
+            }],
+            terms: vec![term(0, 0, &[0], Q::one()), term(0, 1, &[0], Q::one())],
+        }],
+        bounds: vec![q(1, 2)],
+    };
+    let x = [Q::one()];
+    let h = [Q::zero()];
+    let mut dual = relative_dual(vec![q(1, 25)], (10..=21).map(|i| q(i, 10)).collect());
+    let lower = established(same_law_lower(&d, &x, &h, &dual));
+    // The conditional anchor leaves just the logarithm enclosure error.
+    assert!(lower.sub(&q(19999, 1_000_000)).is_positive());
+    assert!(!lower.sub(&q(1, 50)).is_positive());
+    assert!(established(contingent_surplus(&d, &x, &h)));
+    assert!(!established(contingent_surplus(&d, &h, &h)));
+    d.scopes[0].continuation = vec![Q::zero(); 2];
+    assert!(established(same_law_lower(&d, &x, &h, &dual)) == lower);
+    d.bounds[0] = Q::zero();
+    assert!(!established(same_law_lower(&d, &x, &h, &dual)).is_positive());
+    d.scopes[0].legs[0].cash[1] = Q::zero();
+    assert!(!established(contingent_surplus(&d, &x, &h)));
+    d.scopes[0].legs[0].cash[1] = q(-1, 10);
+    assert!(!established(contingent_surplus(&d, &x, &h)));
+    dual.rows[0] = q(-1, 10);
+    assert!(matches!(
+        same_law_lower(&d, &x, &h, &dual),
+        Verdict::Rejected {
+            reason: RejectReason::NegativeQuantity
+        }
+    ));
+}
+
+fn log_upper(x: &Q) -> Q {
+    match log_interval(x, 12) {
+        Opt::Some { value } => value.upper,
+        Opt::None => panic!("positive wealth"),
+    }
+}
+
+#[test]
+fn each_joint_point_bounds_the_certificate_for_either_product_sign_and_region_multiplier() {
+    let x = [q(1, 2), q(1, 1), q(2, 1)];
+    let h = [q(3, 4), q(1, 4), q(1, 2)];
+    for coefficient in [q(1, 1), q(-1, 1)] {
+        let mut d = domain();
+        use exact::factored::joint::{JointAtom, WorldTest};
+        d.scopes[0].terms[3].coefficient = coefficient.clone();
+        d.atoms.push(JointAtom {
+            row: 2,
+            coefficient,
+            tests: vec![
+                WorldTest { scope: 0, worlds: vec![1, 2] },
+                WorldTest { scope: 1, worlds: vec![0] },
+            ],
+        });
+        let dual = relative_dual(
+            vec![q(1, 9), q(1, 5), q(2, 5)],
+            covering_breakpoints(&d, &x),
+        );
+        let (low, high) = wealth_range(&d, &h);
+        let mut regions = vec![
+            HoldRegion {
+                upper: Q::one(),
+                tangent: low,
+                multiplier: q(1, 8),
+            },
+            HoldRegion {
+                upper: high,
+                tangent: Q::one(),
+                multiplier: q(-1, 7),
+            },
+        ];
+        for point in every_point(&d) {
+            let (wx, continuation, row) = evaluate(&d, &x, &point);
+            let (wh, _, _) = evaluate(&d, &h, &point);
+            // The point mass is feasible with exactly this RHS.
+            d.bounds = row;
+            let (absolute, normalization) = established(check_factored_affine(&d, &x, &dual));
+            assert!(!absolute.lower.sub(&log_upper(&wx).add(&continuation)).is_positive());
+            let mut proof = dual.clone();
+            proof.normalization = normalization;
+            let checked = established(check_factored_lower(&d, &x, &proof));
+            assert!(checked.lower == absolute.lower);
+            let upper = log_upper(&wx).add(&match log_interval(&wh, 12) {
+                Opt::Some { value } => value.lower.neg(),
+                Opt::None => panic!("positive hold"),
+            });
+            for checked in [
+                same_law_lower(&d, &x, &h, &dual),
+                same_law_partition_lower(&d, &x, &h, &dual, &regions),
+            ] {
+                assert!(!established(checked).sub(&upper).is_positive());
+            }
+        }
+        assert!(matches!(
+            same_law_partition_lower(&d, &x, &h, &dual, &regions[..1]),
+            Verdict::Rejected { .. }
+        ));
+        regions[0].tangent = Q::zero();
+        assert!(matches!(
+            same_law_partition_lower(&d, &x, &h, &dual, &regions),
+            Verdict::Rejected { .. }
+        ));
+        assert!(matches!(
+            same_law_lower(&d, &x, &h[..2], &dual),
+            Verdict::Rejected { .. }
+        ));
+        assert!(matches!(
+            same_law_lower(&d, &x, &[q(10, 1), Q::one(), Q::one()], &dual),
+            Verdict::Refuted {
+                kind: WitnessKind::NonPositiveWealth,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn a_coupled_fill_of_arbitrary_width_does_not_enumerate_masks() {
+    let size = 513;
+    let d = FactoredDomain {
+        atoms: Vec::new(),
+        free_wealth: Q::one(),
+        columns: 1,
+        scopes: vec![FactoredScope {
+            worlds: 1,
+            base: vec![Q::zero()],
+            continuation: vec![q(1, 7)],
+            legs: vec![
+                FactoredLeg {
+                    column: 0,
+                    cash: vec![q(1, 513)]
+                };
+                size
+            ],
+            terms: vec![term(0, 0, &(0..size).collect::<Vec<_>>(), Q::one())],
+        }],
+        bounds: vec![Q::one()],
+    };
+    let dual = relative_dual(vec![q(2, 3)], vec![Q::one(), q(2, 1)]);
+    let lower = established(same_law_lower(&d, &[Q::one()], &[Q::zero()], &dual));
+    assert!(lower == q(2, 3));
+    let (absolute, normalization) = established(check_factored_affine(&d, &[Q::one()], &dual));
+    assert!(absolute.lower == lower.add(&q(1, 7)));
+    assert!(normalization == q(1, 7));
 }

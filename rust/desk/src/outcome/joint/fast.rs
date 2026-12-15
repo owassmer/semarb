@@ -1,0 +1,173 @@
+//! Price the executable portfolio and the unchanged incumbent on the same domain.
+//! A search interruption is not evidence for either one.
+use super::{resolution, Decision, Joint, Tier};
+use crate::outcome::sleeve::{Sleeve, SleeveLedger};
+use exact::factored::contingent_surplus;
+use proposer::{
+    factored::{
+        envelope::{allocate, strict_entries, Allocation, Goal},
+        with_deadline, WorstCase,
+    },
+    qmath::{verdict_to_result, ProposerError},
+};
+use std::time::Instant;
+
+pub(crate) fn timed_out_decision(joint: &Joint) -> Decision {
+    let mut decision = unchanged(joint);
+    *decision
+        .refusals
+        .entry("search: wall-clock budget exceeded".to_owned())
+        .or_default() += 1;
+    decision.timed_out = true;
+    decision
+}
+
+fn unchanged(joint: &Joint) -> Decision {
+    Decision {
+        tier: None,
+        units: joint.hold.clone(),
+        chosen: None,
+        holding: None,
+        same_law_lower: None,
+        portfolio_upper: None,
+        generated: 0,
+        rounds: 0,
+        refusals: joint.refusals.clone(),
+        prices: Vec::new(),
+        timed_out: false,
+    }
+}
+
+/// Each refuted sweep splits the executable lattice by the actual
+/// excess. A published leaf carries the parent bound while other
+/// branches are open. A closed search takes the largest leaf bound.
+fn funded(
+    joint: &Joint,
+    upper: Vec<exact::num::Q>,
+    goal: Goal,
+    terms: u64,
+) -> Result<(WorstCase, Allocation), ProposerError> {
+    use exact::num::{Cmp, Q};
+    let mut pending = vec![upper];
+    let mut best: Option<(WorstCase, Allocation)> = None;
+    let mut ceiling = Q::zero();
+    let mut root = None;
+    while let Some(caps) = pending.pop() {
+        let (held, mut solution) = allocate(
+            &joint.problem,
+            &joint.hold,
+            &caps,
+            &joint.precision,
+            terms,
+            goal,
+        )?;
+        let initial = root.get_or_insert_with(|| solution.upper.clone());
+        let conflict = joint.depth.conflict(&solution.units)?;
+        if conflict.is_empty() {
+            if goal == Goal::Publish && solution.gain.is_positive() {
+                solution.upper = initial.clone();
+                return Ok((held, solution));
+            }
+            ceiling = ceiling.max(&solution.upper);
+            let improves = best.as_ref().is_none_or(|(_, prev)| {
+                solution.gain.compare(&prev.gain) == Cmp::Greater
+                    || (solution.gain == prev.gain
+                        && prev.units == joint.hold
+                        && solution.units != joint.hold)
+            });
+            if improves {
+                best = Some((held, solution));
+            }
+        } else {
+            for (column, bound) in conflict {
+                let mut next = caps.clone();
+                next[column] = bound;
+                pending.push(next);
+            }
+        }
+    }
+    let (held, mut solution) =
+        best.ok_or_else(|| ProposerError::InvalidInput("empty depth partition".into()))?;
+    solution.upper = ceiling;
+    Ok((held, solution))
+}
+
+pub(crate) fn decide_exact(
+    joint: &Joint,
+    sleeves: &SleeveLedger,
+    column_sleeves: &[Sleeve],
+    deadline: Option<Instant>,
+    goal: Goal,
+) -> Result<Decision, String> {
+    if joint.columns.is_empty() {
+        return Ok(unchanged(joint));
+    }
+    if !column_sleeves.is_empty() && column_sleeves.len() != joint.columns.len() {
+        return Err("one statistical attribution per portfolio column required".into());
+    }
+    let domain = &joint.problem.domain;
+    let (_, terms) = resolution(domain, &joint.hold, &joint.precision)?;
+    let structural = column_sleeves
+        .iter()
+        .any(|&s| !sleeves.is_active(s))
+        .then(|| strict_entries(domain));
+    let upper: Vec<_> = joint
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(j, col)| {
+            if column_sleeves
+                .get(j)
+                .is_some_and(|&s| !sleeves.is_active(s))
+                && !structural.as_ref().is_some_and(|entries| entries[j])
+            {
+                joint.hold[j].clone()
+            } else {
+                col.units.clone()
+            }
+        })
+        .collect();
+    let result = with_deadline(deadline, || funded(joint, upper, goal, terms));
+    let (holding, solution) = match result {
+        Ok(value) => value,
+        Err(ProposerError::BudgetExceeded) => return Ok(timed_out_decision(joint)),
+        Err(e) => return Err(e.to_string()),
+    };
+    // Price the difference under a single joint law. A zero vector here
+    // can still carry stochastic wealth in the scope's held claims.
+    let same_law_lower = Some(solution.gain);
+    let surplus = verdict_to_result(contingent_surplus(domain, &solution.units, &joint.hold))
+        .map_err(|e| e.to_string())?;
+    let tier = if surplus {
+        Some(Tier::CertifiedSurplus)
+    } else if same_law_lower
+        .as_ref()
+        .is_some_and(|value| value.is_positive())
+    {
+        Some(Tier::CredalGrowth)
+    } else {
+        None
+    };
+    let acts = tier.is_some();
+    Ok(Decision {
+        tier,
+        units: if acts {
+            solution.units
+        } else {
+            joint.hold.clone()
+        },
+        chosen: Some(if acts {
+            solution.worst
+        } else {
+            holding.clone()
+        }),
+        holding: Some(holding),
+        same_law_lower,
+        portfolio_upper: Some(solution.upper),
+        generated: solution.generated,
+        rounds: solution.rounds,
+        refusals: joint.refusals.clone(),
+        prices: solution.prices,
+        timed_out: false,
+    })
+}

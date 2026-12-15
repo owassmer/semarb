@@ -18,8 +18,10 @@
 //! portfolio's worst case rests on, and the search ends. Every step is finite: there are finitely
 //! many joint worlds.
 
+pub mod envelope;
+
 use exact::factored::{
-    check_factored_lower, check_factored_upper, point_value, scope_minimum, secants, wealth_range,
+    check_factored_lower, check_factored_upper, point_value, secants, wealth_range,
     CheckedFactored, FactoredDomain, FactoredDual, FactoredPoint,
 };
 use exact::growth_certificate::ProjectedCredalDomain;
@@ -305,17 +307,7 @@ fn make_feasible(
         }
         let y0 = dual[0].clone();
         let duals = dual[1..].to_vec();
-        let mut total = Q::zero();
-        let mut point = FactoredPoint {
-            worlds: Vec::with_capacity(flat.scopes.len()),
-            fills: Vec::with_capacity(flat.scopes.len()),
-        };
-        for scope in &flat.scopes {
-            let least = scope_minimum(scope, &Q::zero(), candidate, &duals);
-            total = total.add(&least.value);
-            point.worlds.push(least.world);
-            point.fills.push(least.fills);
-        }
+        let (total,point) = envelope::price(&flat,candidate,&duals,&Q::zero(),&Q::zero())?;
         if !q_lt(&total, &y0) || support.contains(&point) {
             return Err(invalid(
                 "the credal family is empty: no law over the joint worlds meets every row",
@@ -367,17 +359,7 @@ pub fn worst_case(
         // The most violated secant's least joint world, if any secant is violated.
         let mut violated: Option<(Q, FactoredPoint)> = None;
         for (a, b) in &pieces {
-            let mut total = a.add(&b.mul(&domain.free_wealth));
-            let mut point = FactoredPoint {
-                worlds: Vec::with_capacity(domain.scopes.len()),
-                fills: Vec::with_capacity(domain.scopes.len()),
-            };
-            for scope in &domain.scopes {
-                let least = scope_minimum(scope, b, candidate, &duals);
-                total = total.add(&least.value);
-                point.worlds.push(least.world);
-                point.fills.push(least.fills);
-            }
+            let (total,point) = envelope::price(domain,candidate,&duals,a,b)?;
             let shortfall = y0.sub(&total);
             if shortfall.is_positive()
                 && violated.as_ref().is_none_or(|(s, _)| q_lt(s, &shortfall))

@@ -56,6 +56,8 @@ pub type At = (String, Key, Resolution);
 #[derive(Clone, PartialEq, Eq)]
 pub struct OrderRef {
     pub origin: String,
+    pub account: Option<String>,
+    pub closing: bool,
     pub listing: Key,
     pub buy: bool,
     pub immediate: bool,
@@ -64,10 +66,23 @@ pub struct OrderRef {
     pub quantity: Q,
 }
 
+pub(super) type OrderKey = (String, Option<String>, Key, bool, bool, bool, bool, String);
+
 impl OrderRef {
+    /// A size study can cover a smaller executable size only at the same
+    /// account, exposure change, limit and mode.
+    pub(super) fn key(&self) -> OrderKey {
+        (
+            self.origin.clone(), self.account.clone(), self.listing.clone(),
+            self.buy, self.closing, self.immediate, self.post_only, self.limit.clone(),
+        )
+    }
+
     pub fn of(leg: &Leg) -> Self {
         Self {
             origin: leg.origin.clone(),
+            account: leg.account.clone(),
+            closing: leg.closing,
             listing: leg.listing.clone(),
             buy: leg.side == Side::Buy,
             immediate: leg.mode.immediate(),
@@ -80,6 +95,8 @@ impl OrderRef {
     /// Whether `leg` is this order at no more than the quantity read.
     pub fn covers(&self, leg: &Leg) -> bool {
         leg.origin == self.origin
+            && leg.account == self.account
+            && leg.closing == self.closing
             && leg.listing == self.listing
             && (leg.side == Side::Buy) == self.buy
             && leg.mode.immediate() == self.immediate
@@ -112,6 +129,14 @@ pub enum Law {
     },
     /// `lower <= P(every part holds) <= upper`, for the orders the parts name sent together.
     Event { parts: Vec<Part>, lower: Q, upper: Q },
+    /// Probability of any execution, including a partial, for all sizes
+    /// through this quote. This also bounds every whole-fill probability.
+    Contact { order: Box<OrderRef>, upper: Q },
+    /// P(whole fill, settled category) >= lower * P(settled category).
+    /// The category refers to the long award. Both sides may receive a
+    /// positive payoff on a graded settlement. Voids and pending outcomes
+    /// do not belong to either category.
+    ConditionalFill { order: Box<OrderRef>, positive: bool, lower: Q },
     /// What a venue pays a resting order for resting.
     Accrual(Box<Accrual>),
 }
@@ -124,6 +149,8 @@ pub struct Accrual {
     pub order: OrderRef,
     pub asset: Key,
     pub amount: Q,
+    /// Exposure used for both execution hazard and conditional credit.
+    pub seconds: Q,
     pub release: Option<Q>,
     pub lower: Q,
 }

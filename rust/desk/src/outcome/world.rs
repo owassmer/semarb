@@ -189,30 +189,18 @@ impl WorldDomain {
                             }
                         }
                     }
-                    // A claim that admits a void can be voided in any of them, alone or with
-                    // every other that admits one.
-                    let nominal = table.clone();
+                    // Close the relation under each independently admissible void in
+                    // turn. The next coordinate also applies to rows introduced by the
+                    // previous one. Singles plus the all-void row miss partial outages.
                     for (col, &i) in idx.iter().enumerate() {
-                        if !claims[i].admits_void_refund {
-                            continue;
-                        }
-                        for row in &nominal {
-                            let mut v = row.clone();
-                            v[col] = (Resolution::VoidRefund, RuleBasisTag::VoidRefund);
-                            if !table.contains(&v) {
-                                table.push(v);
+                        if claims[i].admits_void_refund {
+                            for prior in 0..table.len() {
+                                let mut v = table[prior].clone();
+                                v[col] = (Resolution::VoidRefund, RuleBasisTag::VoidRefund);
+                                if !table.contains(&v) {
+                                    table.push(v);
+                                }
                             }
-                        }
-                    }
-                    if let Some(row) = nominal.first() {
-                        let mut all = row.clone();
-                        for (col, &i) in idx.iter().enumerate() {
-                            if claims[i].admits_void_refund {
-                                all[col] = (Resolution::VoidRefund, RuleBasisTag::VoidRefund);
-                            }
-                        }
-                        if !table.contains(&all) {
-                            table.push(all);
                         }
                     }
                     if table.is_empty() {
@@ -496,7 +484,7 @@ pub struct WorkingOrder {
     pub account: String,
     pub client_order_id: String,
     pub listing: Agreement,
-    pub side: Side,
+    pub intent: view::OrderIntent,
     pub limit: Q,
     pub remaining_qty: Q,
 }
@@ -726,7 +714,7 @@ impl BankrollState {
                         account: account.clone(),
                         client_order_id: client_id.clone(),
                         listing: order.listing.clone(),
-                        side: order.side,
+                        intent: order.intent,
                         limit: order.limit.clone(),
                         remaining_qty: rem,
                     });

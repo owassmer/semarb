@@ -18,8 +18,9 @@
 //! `[z_0, z_K]`. The checker establishes `y0 + Σ_r y_r A_r(ω) <= m(W(ω)) + c(ω)` at every joint
 //! world without listing them: on each secant `a + b z` the difference is a constant plus one term
 //! per scope, each minimized over that scope's worlds and bits alone. So `y0 + Σ_r y_r b_r` is at
-//! most the least expected log wealth of any law in the family (weak duality), in time linear in
-//! the scopes' worlds and legs for each secant, never in their product.
+//! most the least expected log wealth of any law in the family (weak duality). Exact separation
+//! can enumerate a coupled component. The relative checker instead bounds joint products by
+//! affine inequalities, in linear work per piece and hold region in the sparse input size.
 //!
 //! The upper check takes a law on finitely many joint worlds, confirms it lies in the family, and
 //! encloses its expected log wealth from above.
@@ -29,6 +30,12 @@ use crate::logarithm::log_interval;
 use crate::num::{Cmp, PosQ, Sign, Q};
 use crate::opt::Opt;
 use alloc::vec::Vec;
+
+pub mod joint;
+mod relative;
+pub use relative::{
+    check_factored_affine, contingent_surplus, same_law_lower, same_law_partition_lower, HoldRegion,
+};
 
 /// One leg of a scope: the portfolio column whose quantity scales it, and the cash one unit of
 /// that column brings in bankroll units at each world of the scope when the leg fills.
@@ -63,6 +70,7 @@ pub struct FactoredScope {
 /// credal row, and the number of portfolio columns.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FactoredDomain {
+    pub atoms: Vec<joint::JointAtom>,
     pub free_wealth: Q,
     pub scopes: Vec<FactoredScope>,
     pub bounds: Vec<Q>,
@@ -251,7 +259,7 @@ pub fn check_domain(domain: &FactoredDomain, candidate: &[Q]) -> Verdict<bool> {
             reason: RejectReason::EmptyInput,
         };
     }
-    if candidate.len() != domain.columns {
+    if candidate.len() != domain.columns || !joint::valid(domain) {
         return Verdict::Rejected {
             reason: RejectReason::DimensionMismatch,
         };
@@ -666,6 +674,14 @@ fn scope_argmin(scope: &FactoredScope, slope: &Q, candidate: &[Q], duals: &[Q]) 
     (best_world, best_value)
 }
 
+/// Minimize the fills at the given world of a checked scope.
+pub fn at_world(scope:&FactoredScope, world:usize, slope:&Q, candidate:&[Q], duals:&[Q]) -> ScopeMinimum {
+    let first = world_terms_start(scope,world);
+    let last = world_terms_end(scope,first,world);
+    let (value,fills) = world_minimum(scope,world,first,last,slope,candidate,duals);
+    ScopeMinimum {value,world,fills}
+}
+
 /// The least of one scope's part of a secant's dual difference over its worlds and bits:
 /// `min_{w, bits} slope·(base[w] + Σ bit·x·cash[w]) + continuation[w] − Σ_r y_r A_r(w, bits)`,
 /// and a world and bits attaining it. The scope must have passed [`check_domain`].
@@ -684,14 +700,7 @@ pub fn scope_minimum(
     }
     let (world, least) = scope_argmin(scope, slope, candidate, duals);
     let _ = least.is_zero();
-    let first = world_terms_start(scope, world);
-    let last = world_terms_end(scope, first, world);
-    let (value, fills) = world_minimum(scope, world, first, last, slope, candidate, duals);
-    ScopeMinimum {
-        value,
-        world,
-        fills,
-    }
+    at_world(scope, world, slope, candidate, duals)
 }
 
 /// One secant of the minorant: intercept and slope through the lower logarithms of two
@@ -758,14 +767,24 @@ pub fn secant_minimum(
     candidate: &[Q],
     duals: &[Q],
 ) -> Q {
-    let mut total = intercept.add(&slope.mul(&domain.free_wealth));
+    let base = intercept.add(&slope.mul(&domain.free_wealth));
+    let mut rows = Vec::new();
     let mut s = 0usize;
     while s < domain.scopes.len() {
-        let part = scope_minimum(&domain.scopes[s], slope, candidate, duals);
-        total = total.add(&part.value);
+        let scope = &domain.scopes[s];
+        let mut values = Vec::new();
+        let mut w = 0usize;
+        let mut first = 0usize;
+        while w < scope.worlds {
+            let last = world_terms_end(scope, first, w);
+            values.push(world_least(scope,w,first,last,slope,candidate,duals));
+            first = last;
+            w += 1;
+        }
+        rows.push(values);
         s += 1;
     }
-    total
+    base.add(&joint::minimum(&domain.atoms,duals,&rows))
 }
 
 /// The dual holds on every secant: `y0` is at most each secant's least dual difference.
@@ -802,13 +821,17 @@ fn dual_value(normalization: &Q, rows: &[Q], bounds: &[Q]) -> Q {
     lower
 }
 
-/// Establish `y0 + Σ_r y_r b_r` as a lower bound on the least expected value of
-/// `log W + continuation` over every law of the credal family, at `candidate`.
-pub fn check_factored_lower(
+struct CoveredSecants {
+    pieces: Vec<(Q, Q)>,
+    wealth_min: Q,
+    wealth_max: Q,
+}
+
+fn covered_secants(
     domain: &FactoredDomain,
     candidate: &[Q],
     dual: &FactoredDual,
-) -> Verdict<CheckedFactored> {
+) -> Verdict<CoveredSecants> {
     match check_domain(domain, candidate) {
         Verdict::Established { .. } => {}
         Verdict::Rejected { reason } => return Verdict::Rejected { reason },
@@ -866,7 +889,38 @@ pub fn check_factored_lower(
             }
         }
     };
-    match check_pieces(domain, &pieces, candidate, dual) {
+    Verdict::Established {
+        checked: CoveredSecants {
+            pieces,
+            wealth_min,
+            wealth_max,
+        },
+    }
+}
+
+/// Establish `y0 + Σ_r y_r b_r` as a lower bound on the least expected value of
+/// `log W + continuation` over every law of the credal family, at `candidate`.
+pub fn check_factored_lower(
+    domain: &FactoredDomain,
+    candidate: &[Q],
+    dual: &FactoredDual,
+) -> Verdict<CheckedFactored> {
+    let covered = match covered_secants(domain, candidate, dual) {
+        Verdict::Established { checked } => checked,
+        Verdict::Rejected { reason } => return Verdict::Rejected { reason },
+        Verdict::Refuted {
+            kind,
+            loc,
+            violation,
+        } => {
+            return Verdict::Refuted {
+                kind,
+                loc,
+                violation,
+            }
+        }
+    };
+    match check_pieces(domain, &covered.pieces, candidate, dual) {
         Verdict::Established { .. } => {}
         Verdict::Rejected { reason } => return Verdict::Rejected { reason },
         Verdict::Refuted {
@@ -885,8 +939,8 @@ pub fn check_factored_lower(
     Verdict::Established {
         checked: CheckedFactored {
             lower,
-            wealth_min,
-            wealth_max,
+            wealth_min: covered.wealth_min,
+            wealth_max: covered.wealth_max,
         },
     }
 }
@@ -947,7 +1001,7 @@ pub fn point_value(
     candidate: &[Q],
     point: &FactoredPoint,
 ) -> Opt<(Q, Q, Vec<Q>)> {
-    if !point_fits(domain, point) {
+    if !point_fits(domain, point) || !joint::valid(domain) {
         return Opt::None;
     }
     let mut wealth = domain.free_wealth.clone();
@@ -968,7 +1022,7 @@ pub fn point_value(
         s += 1;
     }
     Opt::Some {
-        value: (wealth, continuation, rows),
+        value: (wealth, continuation, joint::activity(&domain.atoms, &point.worlds, rows)),
     }
 }
 
