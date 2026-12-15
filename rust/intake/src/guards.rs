@@ -230,6 +230,52 @@ impl GuardBook {
         self.guarded.load(Ordering::Acquire)
     }
 
+    /// Check the guards on the book of the listing `code` in `registry` of `origin`, whose best
+    /// bid and ask are now `bid` and `ask`, or which its socket no longer holds (`held` false),
+    /// and send each breached order once. The thread that writes the book's cell calls this right
+    /// after it writes it, so a breach leaves at the receipt that moved the book (`cut`), with no
+    /// fold between.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_book(&self, origin: &str, registry: &[u8], code: &[u8], bid: Option<&Q>, ask: Option<&Q>, held: bool, cut: u64) {
+        if self.guarded.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut index = self.lock();
+        let orders: Vec<Order> = match index.books.get(origin).and_then(|registries| registries.get(registry)).and_then(|codes| codes.get(code)) {
+            Some(orders) => orders.clone(),
+            None => return,
+        };
+        let breached: Vec<Order> = orders
+            .into_iter()
+            .filter(|order| {
+                index.orders.get(order).is_some_and(|(_, guards)| {
+                    guards.iter().any(|guard| match &guard.source {
+                        GuardSource::Book { origin: o, listing } => {
+                            let id = listing.id();
+                            o == origin && id.registry() == registry && id.code() == code && (!held || book_breached(guard, bid, ask))
+                        }
+                        GuardSource::Stream { .. } => false,
+                    })
+                })
+            })
+            .collect();
+        if breached.is_empty() {
+            return;
+        }
+        for order in breached {
+            if let Some((account, _)) = index.remove(&order) {
+                let (origin, client_order_id) = order;
+                // A boundary that has gone takes no breach; there is no order left to cancel.
+                let _ = self.breaches.send(GuardBreach { client_order_id, origin, account, cut });
+            }
+        }
+        self.guarded.store(index.orders.len(), Ordering::Release);
+        drop(index);
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
+    }
+
     /// Check the guards on every cell and stream `transition` touched, against `market` as it
     /// stands after the transition's market halves are applied, and send each breached order
     /// once. The lane calls this with its market, for every step, in order.

@@ -28,7 +28,7 @@ pub use source::{
     BlobRead, OrderFeeApplication, OrderFeeInputs, PostingInputs, RetainedSourceDocument,
 };
 pub use market::{
-    decimal_units, Cell, Decimal64, Figure, Folded, Ladder, Lane, Market, OriginState, PreparedBooks, SocketBook, StreamBook,
+    decimal_units, q_at, Cell, Decimal64, Figure, Folded, Ladder, Lane, Market, OriginState, PreparedBooks, SocketBook, StreamBook,
     StreamBooks, Top, UnitsLadder,
 };
 pub use transition::{Act, DecisionRef, GuardSource, MarketRead, Op, OrderRequest, QuoteGuard, Transition};

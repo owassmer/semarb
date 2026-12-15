@@ -31,7 +31,7 @@ use std::thread::{self, JoinHandle};
 use intake::bus::{Publication, Published, Publisher, Receipt};
 use intake::guards::{GuardBook, GuardBreach};
 use intake::lane::MarketLane;
-use tape::shm::cells::{CellsWriter, SeriesWriter};
+use tape::shm::cells::{Cells, SeriesWriter};
 use intake::ops::{self, Counted, Store};
 use intake::predecode::{Pending, Pool};
 use intake::{Fold, Session, Sessioned};
@@ -176,12 +176,6 @@ struct Progress {
     stored: Arc<AtomicU64>,
 }
 
-// classified(estimated_band): books a tape's cells file holds; 2202Z subscribed about 75,000 books, so this leaves room for the catalog to triple
-/// How many books a tape's cells file holds. The file is sparse: a book takes memory once written.
-const CELL_BOOKS: u32 = 262_144;
-// classified(estimated_band): levels a cell keeps a side; PMUS's reward walks reach a few hundred stub levels, deeper ones are flagged as overflowing
-/// How many levels a side a book's cell keeps; a deeper side is flagged as overflowing.
-const CELL_DEPTH: u16 = 256;
 // classified(estimated_band): series a tape's series file holds; the published indices, reference rates and settling series number in the hundreds
 /// How many published series a tape's series file holds.
 const CELL_SERIES: u32 = 65_536;
@@ -314,6 +308,9 @@ pub struct Ledger {
     guards: Arc<GuardBook>,
     /// The guards' breaches, for the one boundary that cancels from them; taken once.
     breaches: Arc<Mutex<Option<mpsc::Receiver<GuardBreach>>>>,
+    /// The books' cells in shared memory, which each socket that holds a book writes; none
+    /// where the fold publishes no ring.
+    cells: Option<Arc<Cells>>,
 }
 
 /// The receipts of the current run that a decoder refused: for each origin, the first one.
@@ -379,6 +376,11 @@ impl<R> Asked<R> {
 impl Ledger {
     /// The resting orders' guards: the boundary registers each resting order's guards here when
     /// it admits the order, and releases them when the order no longer rests.
+    /// The books' cells, for the sockets that hold the books.
+    pub fn cells(&self) -> Option<&Arc<Cells>> {
+        self.cells.as_ref()
+    }
+
     pub fn guards(&self) -> &Arc<GuardBook> {
         &self.guards
     }
@@ -723,13 +725,13 @@ pub fn spawn(
     let (reads, asked) = mpsc::channel();
     let undecoded = Arc::new(Mutex::new(Undecoded::default()));
     let (guards, breaches) = GuardBook::new();
-    // The books' cells, beside the ring: every book the lane changes, where the guards, the
-    // quoter and decide read it in shared memory.
+    // The books' cells, beside the ring, where the guards, the quoter and decide read them in
+    // shared memory: every socket that holds a book writes its cell as it reads the book, and
+    // the lane marks each origin's halt and each listing's end beside them.
     let cells = match bus {
         Some(bus) => {
             let path = bus.ring.with_extension("cells");
-            let books = CellsWriter::create(&path, CELL_BOOKS, CELL_DEPTH, run_id)
-                .map_err(|err| format!("create book cells {}: {err}", path.display()))?;
+            let books = Arc::new(Cells::create(&path, run_id).map_err(|err| format!("create book cells {}: {err}", path.display()))?);
             let path = bus.ring.with_extension("series");
             let series = SeriesWriter::create(&path, CELL_SERIES, run_id)
                 .map_err(|err| format!("create series cells {}: {err}", path.display()))?;
@@ -746,6 +748,7 @@ pub fn spawn(
         progress,
         guards: Arc::clone(&guards),
         breaches: Arc::new(Mutex::new(Some(breaches))),
+        cells: cells.as_ref().map(|(books, _)| Arc::clone(books)),
     };
     let handle = thread::Builder::new()
         .name("applier".to_owned())
@@ -1133,7 +1136,7 @@ fn follow(
     store: Option<StoreFeed>,
     marks: Option<Marks>,
     guards: Arc<GuardBook>,
-    cells: Option<(CellsWriter, SeriesWriter)>,
+    cells: Option<(Arc<Cells>, SeriesWriter)>,
 ) -> Result<(), String> {
     let note = |env: &Envelope, refused: Option<&codec::DecodeError>| {
         if refused.is_some() || matches!(env.record, Record::Began { .. }) {
@@ -1159,7 +1162,7 @@ fn follow(
     let lane = publisher.hand_market_to_lane();
     lane.guard_with(guards);
     if let Some((books, series)) = cells {
-        lane.publish_cells(books, series, CELL_DEPTH);
+        lane.publish_cells(books, series);
     }
     let mut publication = publisher.publication();
     let to_lane = publication.local(STEP_QUEUE);
