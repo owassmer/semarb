@@ -65,7 +65,7 @@ impl Feed {
         follower: &mut Follower,
         tally: &mut Tally,
     ) -> Result<(), String> {
-        let mut changed = BTreeMap::new();
+        let mut changed = Some(BTreeMap::new());
         let mut latest = self.latest;
         let mut last_ns = self.last_ns;
         let mut record = |made: Made| {
@@ -85,7 +85,9 @@ impl Feed {
                         ..
                     } => {
                         record(made);
-                        changed.insert(slot, (origin, listing));
+                        if let Some(changed) = &mut changed {
+                            changed.insert(slot, (origin, listing));
+                        }
                     }
                     Observed::Print {
                         origin,
@@ -114,7 +116,9 @@ impl Feed {
                     | Observed::Lifecycle { made, .. } => record(made),
                     Observed::Discontinuity { run, from, to } => {
                         self.gaps.push((run, from, to));
-                        changed.clear();
+                        // A reread scores the final cells directly, including
+                        // publications arriving after this discontinuity.
+                        changed = None;
                         tally.rewards.interrupt();
                         tally.fills.interrupt();
                     }
@@ -138,7 +142,7 @@ impl Feed {
                     .rewards
                     .observe_book(folded, &cell.origin, &cell.listing);
             }
-        } else {
+        } else if let Some(changed) = changed {
             for (_, (origin, listing)) in changed {
                 tally.rewards.observe_book(folded, &origin, &listing);
             }
