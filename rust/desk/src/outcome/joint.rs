@@ -27,6 +27,7 @@
 //! over the incumbent under the same joint law.
 
 mod adverse;
+pub(super) use adverse::Screening;
 mod laws;
 pub use laws::LawBook;
 pub(super) use laws::FillBlock;
@@ -683,7 +684,6 @@ fn bind_account(bankroll: &BankrollState, leg: &mut Leg) -> Result<(), String> {
 /// ordinal of a world, which can change when factors join or split.
 #[derive(Default)]
 pub(super) struct CompiledOrder {
-    projection: OnceLock<Box<adverse::Cached>>,
     unit: OnceLock<(Q, Option<Q>)>,
     cash: OnceLock<BTreeMap<Resolution, Q>>,
 }
@@ -1592,17 +1592,20 @@ fn build_funding<'a>(
         for s in range {
             budget.check()?;
             let menu = &scoped.menus[s];
-            if let Some((proof, precision)) = restrictions.as_ref()
-                .and_then(|rules| adverse::reuse(menu, rules, bankroll, &scale))
-            {
+            let screen = restrictions.as_ref()
+                .and_then(|rules| adverse::reuse(menu, rules, bankroll, &scale));
+            if let Some(adverse::ResultKind::Project(proof, precision)) = screen {
                 if let Some(value) = precision {
                     tick = Some(match tick { Some(old) => old.min(&value), None => value });
                 }
                 projected.insert(menu.domain.claims[0].listing.clone(), proof);
                 continue;
             }
+            // A completed negative witness search keeps every native column.
+            // Reuse its debits only under the original full funding geometry.
             if compatible.is_some_and(|prior| prior.binds(s, menu))
-                && restrictions.as_ref().is_none_or(|rules| adverse::requirements(menu, rules).is_none())
+                && (screen.is_some() || restrictions.as_ref()
+                    .is_none_or(|rules| adverse::requirements(menu, rules).is_none()))
             {
                 retained.insert(s);
                 continue;
@@ -1641,12 +1644,16 @@ fn build_funding<'a>(
                     let precision = added.iter()
                         .filter_map(|(_, column, _)| tick_value(bankroll, &scale, &column.unit[0]))
                         .reduce(|a, b| a.min(&b));
-                    adverse::remember(menu, rules, &pools, &bankroll.numeraire, &scale, &proof, &precision);
+                    adverse::remember(menu, rules, &pools, &bankroll.numeraire, &scale,
+                        adverse::ResultKind::Project(proof.clone(), precision.clone()));
                     if let Some(value) = precision {
                         tick = Some(match tick { Some(old) => old.min(&value), None => value });
                     }
                     projected.insert(menu.domain.claims[0].listing.clone(), proof);
                     local_cols.truncate(start);
+                } else if !added.is_empty() && added.len() + 1 == menu.alternatives.len() {
+                    adverse::remember(menu, rules, &pools, &bankroll.numeraire, &scale,
+                        adverse::ResultKind::Retain);
                 }
             }
             for working in &menu.working {

@@ -264,6 +264,7 @@ pub struct Alternatives(Arc<Vec<Alternative>>, Arc<BatchMemo>);
 
 #[derive(Default)]
 struct BatchMemo {
+    screening: super::joint::Screening,
     digest: OnceLock<[u8; 32]>,
     inputs: OnceLock<admission::InputGroups>,
 }
@@ -286,8 +287,7 @@ impl std::ops::Deref for Alternatives {
 impl std::ops::DerefMut for Alternatives {
     fn deref_mut(&mut self) -> &mut Self::Target {
         if let Some(memo) = Arc::get_mut(&mut self.1) {
-            memo.digest.take();
-            memo.inputs.take();
+            *memo = BatchMemo::default();
         } else {
             self.1 = Arc::default();
         }
@@ -296,6 +296,10 @@ impl std::ops::DerefMut for Alternatives {
 }
 
 impl Alternatives {
+    pub(super) fn screening(&self) -> &super::joint::Screening {
+        &self.1.screening
+    }
+
     pub(super) fn identity(&self) -> BatchId {
         Arc::downgrade(&self.0)
     }
