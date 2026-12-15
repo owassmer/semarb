@@ -54,11 +54,13 @@
 //! before it. Readers then read every record in order, and a restart cuts the store where its
 //! fold resumes.
 //!
-//! The store of a tape is `<tape>/ops/<build>/`, `<build>` the hex SHA-256 of the binary that
-//! wrote it, as `Began` records it: the bytes are one build's form ([`view::encoding`]), so a
-//! reader refuses another build's store. A fold of one plane of the desk keeps its store in
-//! `<tape>/ops/<build>/<plane>/` ([`plane_dir`]), and its checkpoints are built from that store
-//! by the same build, as the whole fold's are.
+//! The store of a tape is `<tape>/ops/<identity>/`, `<identity>` the hex of [`identity`]: the
+//! bytes are in those forms ([`view::encoding`]), so a release whose forms are the same continues
+//! the store the release before it wrote, and restarts from its checkpoint, and a release whose
+//! forms differ writes a store of its own. Which binary folded a run is what the tape's `Began`
+//! records. A fold of one plane of the desk keeps its store in
+//! `<tape>/ops/<identity>/<plane>/` ([`plane_dir`]), and its checkpoints are built from that
+//! store, as the whole fold's are.
 //!
 //! Restart ([`restore`]): the newest checkpoint, then the stored records after it, then the tape
 //! from where the store leaves off. The store reproduces the view, the count and the publisher's
@@ -340,17 +342,17 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The store of `tape_dir` written by the build `build`.
-pub fn store_dir(tape_dir: &Path, build: &[u8; 32]) -> PathBuf {
-    tape_dir.join(DIR).join(hex(build))
+/// The store of `tape_dir` in the forms whose SHA-256 is `identity` ([`identity`]).
+pub fn store_dir(tape_dir: &Path, identity: &[u8; 32]) -> PathBuf {
+    tape_dir.join(DIR).join(hex(identity))
 }
 
-/// The store of one plane of the desk's fold of `tape_dir` (its custody, its catalog), written by
-/// the build `build`: a store of its own beside the build's others, as each plane folds the
+/// The store of one plane of the desk's fold of `tape_dir` (its custody, its catalog), in the
+/// forms `identity` names: a store of its own beside the whole fold's, as each plane folds the
 /// records codec's declarations place on it ([`codec::Plane`]) into a state of its own. Its
-/// checkpoints are built from it as any store's are ([`advance`]), by the build that writes it.
-pub fn plane_dir(tape_dir: &Path, build: &[u8; 32], plane: codec::Plane) -> PathBuf {
-    store_dir(tape_dir, build).join(plane_name(plane))
+/// checkpoints are built from it as any store's are ([`advance`]).
+pub fn plane_dir(tape_dir: &Path, identity: &[u8; 32], plane: codec::Plane) -> PathBuf {
+    store_dir(tape_dir, identity).join(plane_name(plane))
 }
 
 /// The directory a plane's store is kept in, under its build's: the plane's name.
@@ -831,21 +833,21 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open the store of `tape_dir` for `build` to continue at its end, creating it if there is
+    /// Open the store of `tape_dir` in the forms `identity` names to continue at its end, creating it if there is
     /// none: [`Self::open_at`] the store's last whole record.
-    pub fn open(tape_dir: &Path, build: &[u8; 32]) -> io::Result<Store> {
-        Self::open_at(tape_dir, build, u64::MAX)
+    pub fn open(tape_dir: &Path, identity: &[u8; 32]) -> io::Result<Store> {
+        Self::open_at(tape_dir, identity, u64::MAX)
     }
 
-    /// Open the store of `tape_dir` for `build` to continue at receipt `from`, creating it if
+    /// Open the store of `tape_dir` in the forms `identity` names to continue at receipt `from`, creating it if
     /// there is none. Every record at or after `from` (or after a record a crash left torn), every
     /// market record past the ledger's end and every checkpoint past it is moved to
     /// `superseded/`, so the store ends at `from`, or at its last whole receipt where that is
     /// earlier ([`Self::next`]). It writes both streams: every reader of a store (a restart, the
     /// checkpointer, [`Steps`]) links each step back into the publisher's chain from both halves,
     /// even when a session has no market-only ops and the market stream stays empty.
-    pub fn open_at(tape_dir: &Path, build: &[u8; 32], from: u64) -> io::Result<Store> {
-        Self::open_dir(&store_dir(tape_dir, build), from)
+    pub fn open_at(tape_dir: &Path, identity: &[u8; 32], from: u64) -> io::Result<Store> {
+        Self::open_dir(&store_dir(tape_dir, identity), from)
     }
 
     /// [`Self::open_at`] the store in the directory `dir`: a tape's store for a build
@@ -1224,7 +1226,7 @@ pub fn advance(
     walked.map(|()| written)
 }
 
-/// The tape a store belongs to: a store is kept under `<tape>/ops/<build>/` (a plane's one level
+/// The tape a store belongs to: a store is kept under `<tape>/ops/<identity>/` (a plane's one level
 /// further down, [`plane_dir`]), so its tape is the directory that holds its `ops`.
 fn tape_dir_of(dir: &Path) -> Option<&Path> {
     dir.ancestors()
@@ -2235,7 +2237,7 @@ fn scan_after(dir: &Path, checkpoint: &Checkpoint, asked: Option<u64>, bound: Op
     Ok(scanned)
 }
 
-/// Restart a publisher from the store of `tape_dir` for `build`, its fold reading governing
+/// Restart a publisher from the store of `tape_dir` in the forms `identity` names, its fold reading governing
 /// bodies from `blobs`. `tape_next` is one past the tape's last record; `begins_run(cut)` says
 /// whether the tape's first record at or after `cut` is a run's start (`Began`), and is asked
 /// only of the first cut after the store's end, when the tape goes on past it. `None` when the
@@ -2254,12 +2256,12 @@ fn scan_after(dir: &Path, checkpoint: &Checkpoint, asked: Option<u64>, bound: Op
 /// carried state becomes its ([`Restored::carried`]). It must name its record's chains and count.
 pub fn restore(
     tape_dir: &Path,
-    build: &[u8; 32],
+    identity: &[u8; 32],
     blobs: Option<BlobStore>,
     tape_next: u64,
     begins_run: impl FnOnce(u64) -> io::Result<bool>,
 ) -> Result<Option<Restored>, RestoreError> {
-    restore_dir(&store_dir(tape_dir, build), blobs, tape_next, begins_run)
+    restore_dir(&store_dir(tape_dir, identity), blobs, tape_next, begins_run)
 }
 
 /// Whether the tape's first record at or after `cut` begins a run (`Began`): what [`restore`]
