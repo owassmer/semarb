@@ -691,6 +691,9 @@ struct OrderInbox {
     broker: broker::Pool,
     partial: Vec<Incoming>,
     complete: VecDeque<PendingSubmission>,
+    // FIFO orders already classified since the last incoming or resumed
+    // submission. Record listeners use only the unclassified queue.
+    entries: VecDeque<PendingSubmission>,
     deferred: Vec<(Instant, Priority, PendingSubmission)>,
     limit: usize,
     connecting: Vec<(Instant, String, Purpose, PendingSubmission)>,
@@ -768,9 +771,20 @@ impl OrderInbox {
         }
     }
 
+    fn next_order(&mut self) -> Option<PendingSubmission> {
+        while let Some(request) = self.complete.pop_front() {
+            if cancels(&request, &self.grants) {
+                return Some(request);
+            }
+            self.entries.push_back(request);
+        }
+        self.entries.pop_front()
+    }
+
     fn payload_bytes(&self) -> usize {
         self.complete
             .iter()
+            .chain(self.entries.iter())
             .chain(self.deferred.iter().map(|v| &v.2))
             .chain(self.connecting.iter().map(|v| &v.3))
             .chain(self.broker.waiting.iter().map(|v| &v.2))
@@ -827,7 +841,7 @@ impl OrderInbox {
                 self.deferred.push((at, p, req));
             }
         }
-        if !self.complete.is_empty() {
+        if !self.complete.is_empty() || !self.entries.is_empty() {
             idle = Duration::ZERO;
         }
         let mut retained = self.payload_bytes()
@@ -872,6 +886,7 @@ impl OrderInbox {
             match listener.try_begin() {
                 Ok(Some(peer)) => {
                     if self.complete.len()
+                        + self.entries.len()
                         + self.partial.len()
                         + self.deferred.len()
                         + self.connecting.len()
@@ -1205,11 +1220,7 @@ pub fn serve_order_boundary_with_planes(
             }
         }
         // A cancel is taken before any order waiting with it: it only reduces what is held.
-        let next = match inbox.complete.iter().position(|p| cancels(p, &inbox.grants)) {
-            Some(at) => inbox.complete.remove(at),
-            None => inbox.complete.pop_front(),
-        };
-        let Some(pending) = next else {
+        let Some(pending) = inbox.next_order() else {
             if let Some(catalog) = &mut inbox.catalog {
                 if let Err(reason) = catalog.adopt(&ledger) {
                     stop.trigger(reason);
@@ -1904,19 +1915,18 @@ fn prepare_request_bytes(
     }
 }
 
-fn check_shard(
+fn check_shard<'a>(
     view: &View,
     origin: &str,
     account: &str,
     wire: &DecodedOrderWire,
     asset: &Asset,
     debit: &Q,
-    active_overlay: &[&PendingIntent],
+    active_overlay: impl Iterator<Item = &'a PendingIntent>,
 ) -> Result<(), Refusal> {
     let our_shard = view.listing_param_scalar(origin, &wire.listing_code, b"exchange_index");
     let pending_shard_debit = match our_shard.as_ref() {
         Some(shard) => active_overlay
-            .iter()
             .filter(|pending| {
                 !pending.released
                     && pending.origin == origin
@@ -1941,18 +1951,18 @@ fn check_shard(
 /// A not-yet-folded order must constrain the very same funding coordinates
 /// as an open order in the keeper. A different currency on the same account
 /// or a recourse-linked account can invalidate the available figure.
-fn check_pending_funding(
+fn check_pending_funding<'a>(
     view: &View,
     origin: &str,
     account: &str,
     asset: &Asset,
     debit: &Q,
-    overlay: &[&PendingIntent],
+    overlay: impl Iterator<Item = &'a PendingIntent>,
 ) -> Result<(), Refusal> {
     if view.check_account_fills(origin, account).is_err() {
         return Err(Refusal::recorded(account, "fill_contradicts_own_order"));
     }
-    let pending = overlay.iter().filter(|p| !p.released).map(|p| {
+    let pending = overlay.filter(|p| !p.released).map(|p| {
         (p.origin.as_str(), p.account.as_str(), &p.asset, &p.worst_debit)
     });
     match view.check_funded_with_pending(origin, account, asset, debit, pending) {
@@ -1972,13 +1982,13 @@ fn check_pending_funding(
     }
 }
 
-fn check_order_account(
+fn check_order_account<'a>(
     view: &View,
     origin: &str,
     account: &str,
     wire: &DecodedOrderWire,
     at: &UtcInstant,
-    overlay: &[&PendingIntent],
+    overlay: impl Iterator<Item = &'a PendingIntent>,
 ) -> Result<(), Refusal> {
     let Some((_, law)) = view.capital_environment_term(origin, at) else {
         return Err(Refusal::recorded(account, "missing_venue_terms"));
@@ -1992,7 +2002,7 @@ fn check_order_account(
         let Some((side, quantity)) = wire.position_commitment() else {
             return Err(Refusal::recorded(account, "missing_close_quantity"));
         };
-        let pending = overlay.iter().filter_map(|intent| {
+        let pending = overlay.filter_map(|intent| {
             let (direction, qty) = intent.position.as_ref()?;
             (!intent.released && intent.origin == origin && intent.account == account
                 && intent.listing_code.as_ref() == Some(&wire.listing_code) && side == *direction)
@@ -2024,10 +2034,7 @@ fn admit_prepared_with_overlay_and_cell(
     cell: Option<(u32, &tape::shm::cells::CellRead)>,
 ) -> Result<Admitted, Refusal> {
     let view = &folded.view;
-    let active_overlay: Vec<&PendingIntent> = overlay
-        .iter()
-        .filter(|intent| intent.seq >= view.cut_u64())
-        .collect();
+    let active_overlay = || overlay.iter().filter(|intent| intent.seq >= view.cut_u64());
     if prep.client_order_id.is_empty() {
         return Err(Refusal::reply("missing_client_order_id"));
     }
@@ -2049,7 +2056,7 @@ fn admit_prepared_with_overlay_and_cell(
     if view.has_client_order_id(origin, account, client_order_id)
         || view.submission_cut(&identity).is_some()
         || view.liquidity_dispatches().contains_key(&identity)
-        || active_overlay.iter().any(|pending| {
+        || active_overlay().any(|pending| {
             pending.origin == origin
                 && pending.account == account
                 && pending.client_order_id == client_order_id
@@ -2155,7 +2162,7 @@ fn admit_prepared_with_overlay_and_cell(
         {
             return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
         }
-        check_pending_funding(view, origin, account, &asset, &effective_debit, &active_overlay)?;
+        check_pending_funding(view, origin, account, &asset, &effective_debit, active_overlay())?;
     }
 
     let mut position = None;
@@ -2166,9 +2173,9 @@ fn admit_prepared_with_overlay_and_cell(
         let Some((ref wire, _, _)) = prep.decoded else {
             return Err(Refusal::recorded(account, "missing_order_body"));
         };
-        check_order_account(view, origin, account, wire, &now_utc, &active_overlay)?;
+        check_order_account(view, origin, account, wire, &now_utc, active_overlay())?;
         position = wire.position_commitment();
-        check_shard(view, origin, account, wire, &asset, &effective_debit, &active_overlay)?;
+        check_shard(view, origin, account, wire, &asset, &effective_debit, active_overlay())?;
         listing_code = Some(wire.listing_code.clone());
         let listing = view
             .resolved_listing_by_code(origin, &wire.listing_code)
@@ -2177,8 +2184,7 @@ fn admit_prepared_with_overlay_and_cell(
             .map_err(|reason| Refusal::recorded(account, reason))?;
 
         let extra_liq: Vec<(view::ReserveKey, &view::liquidity::RecordedLiquidityReservation)> =
-            active_overlay
-                .iter()
+            active_overlay()
                 .filter(|pending| !pending.released)
                 .filter_map(|pending| {
                     let reservation = pending.liquidity.as_ref()?;
@@ -2405,9 +2411,13 @@ enum Asked {
 
 /// Whether a submission asks to cancel an order.
 fn cancels(pending: &PendingSubmission, grants: &crate::decisions::grants::Shared) -> bool {
-    if let Ok(Some(trigger)) = view::encoding::GrantTrigger::decode(&pending.payload) {
-        let Ok(book) = grants.try_lock() else { return false };
-        return matches!(book.slot(trigger.seq, trigger.slot), Ok(slot) if slot.cancel);
+    match view::encoding::GrantTrigger::route(&pending.payload) {
+        Ok(Some((seq, slot))) => {
+            let Ok(book) = grants.try_lock() else { return false };
+            return matches!(book.slot(seq, slot), Ok(slot) if slot.cancel);
+        }
+        Err(_) => return false,
+        Ok(None) => {}
     }
     matches!(
         Asked::read(&pending.payload),
@@ -2484,10 +2494,7 @@ pub fn admit_with_overlay_and_cell(
     cell: Option<(u32, &tape::shm::cells::CellRead)>,
 ) -> Result<Admitted, Refusal> {
     let view = &folded.view;
-    let active_overlay: Vec<&PendingIntent> = overlay
-        .iter()
-        .filter(|intent| intent.seq >= view.cut_u64())
-        .collect();
+    let active_overlay = || overlay.iter().filter(|intent| intent.seq >= view.cut_u64());
     let Some(client_order_id) = req["client_order_id"].as_str().filter(|s| !s.is_empty()) else {
         return Err(Refusal::reply("missing_client_order_id"));
     };
@@ -2519,7 +2526,7 @@ pub fn admit_with_overlay_and_cell(
         .has_client_order_id(origin, account, client_order_id)
         || view.submission_cut(&identity).is_some()
         || view.liquidity_dispatches().contains_key(&identity)
-        || active_overlay.iter().any(|pending| {
+        || active_overlay().any(|pending| {
             pending.origin == origin
                 && pending.account == account
                 && pending.client_order_id == client_order_id
@@ -2657,7 +2664,7 @@ pub fn admit_with_overlay_and_cell(
         {
             return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
         }
-        check_pending_funding(view, origin, account, &asset, &effective_debit, &active_overlay)?;
+        check_pending_funding(view, origin, account, &asset, &effective_debit, active_overlay())?;
     }
 
     let mut position = None;
@@ -2665,9 +2672,9 @@ pub fn admit_with_overlay_and_cell(
     if let Some(raw_body) = req.get("body") {
         if !is_cancel {
             if let Ok(wire) = decode_order_wire(origin, raw_body, folded) {
-                check_order_account(view, origin, account, &wire, &now_utc, &active_overlay)?;
+                check_order_account(view, origin, account, &wire, &now_utc, active_overlay())?;
                 position = wire.position_commitment();
-                check_shard(view, origin, account, &wire, &asset, &effective_debit, &active_overlay)?;
+                check_shard(view, origin, account, &wire, &asset, &effective_debit, active_overlay())?;
                 listing_code = Some(wire.listing_code);
             }
         }
@@ -2697,8 +2704,7 @@ pub fn admit_with_overlay_and_cell(
             return Err(Refusal::recorded(account, "missing_order_body"));
         };
         let extra_liq: Vec<(view::ReserveKey, &view::liquidity::RecordedLiquidityReservation)> =
-            active_overlay
-                .iter()
+            active_overlay()
                 .filter(|pending| !pending.released)
                 .filter_map(|pending| {
                     let reservation = pending.liquidity.as_ref()?;

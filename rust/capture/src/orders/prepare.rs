@@ -183,10 +183,9 @@ fn bind(
     let wire = prepare_request_bytes(folded, &request, &local).map_err(|err| err.reason)?;
     if let Some((decoded, debit, _)) = &wire.decoded {
         let asset = Asset::of(Scoped::of(b"asset", wire.asset.as_bytes()));
-        let prior: Vec<_> = pending.iter().collect();
-        check_pending_funding(view, origin, &account, &asset, debit, &prior).map_err(|err| err.reason)?;
-        check_order_account(view, origin, &account, decoded, &at, &prior).map_err(|err| err.reason)?;
-        check_shard(view, origin, &account, decoded, &asset, debit, &prior).map_err(|err| err.reason)?;
+        check_pending_funding(view, origin, &account, &asset, debit, pending.iter()).map_err(|err| err.reason)?;
+        check_order_account(view, origin, &account, decoded, &at, pending.iter()).map_err(|err| err.reason)?;
+        check_shard(view, origin, &account, decoded, &asset, debit, pending.iter()).map_err(|err| err.reason)?;
     }
     let tender = match &request.act {
         Act::RfqQuote { rfq_id, .. } => Some(rfq_id.as_str()),

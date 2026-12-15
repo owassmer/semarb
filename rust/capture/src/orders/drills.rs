@@ -2356,6 +2356,38 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         decision: None,
         guards: Vec::new(),
     };
+    // Reuse native requests on the real submission socket. A resumed
+    // cancellation has priority even after the entries were classified.
+    {
+        let path = scratch("cancel-priority");
+        fs::create_dir_all(&path).unwrap();
+        let lane = tape::submission::Submissions::bind(&path).unwrap();
+        let client = Submitter::new(&path);
+        let mut inbox = super::OrderInbox::default();
+        let enqueue = |inbox: &mut super::OrderInbox, request: view::OrderRequest| {
+            let mut bytes = Vec::new();
+            request.encode(&mut bytes);
+            let pending = client.begin(&bytes).unwrap();
+            let peer = lane.try_begin().unwrap().unwrap();
+            let mut retained = inbox.payload_bytes();
+            inbox.advance(peer, &mut retained);
+            assert_eq!(inbox.payload_bytes(), retained);
+            (pending, bytes)
+        };
+        let (_a, first) = enqueue(&mut inbox, enter("first", b"KXKA"));
+        let (_b, second) = enqueue(&mut inbox, enter("second", b"KXKA"));
+        let (_c, priority) = enqueue(&mut inbox, cancel("priority", "typed"));
+        let resumed = inbox.next_order().unwrap();
+        assert_eq!(resumed.payload, priority);
+        assert_eq!(inbox.entries.len(), 2);
+        inbox.complete.push_back(resumed);
+        assert_eq!(inbox.next_order().unwrap().payload, priority);
+        assert_eq!(inbox.next_order().unwrap().payload, first);
+        assert_eq!(inbox.next_order().unwrap().payload, second);
+        assert!(inbox.next_order().is_none());
+        drop(lane);
+        fs::remove_dir_all(path).unwrap();
+    }
     assert_eq!(
         send(&cancel("cancel-none", "never-entered")).expect_err("no open order").to_string(),
         "submission refused: cancel_names_no_open_order"
