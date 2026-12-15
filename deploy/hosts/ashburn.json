@@ -72,50 +72,56 @@
     "carry_states": "how many receipts apart the store writes the fold's carried state (about 1 MB, no snapshot), so a restart after a crash inside a run decodes at most this many receipts of tape after the stored records; lionrock's figure, 4 to 6 s of tape at the 1855Z rates"
   },
   "cores": {
-    "states": "probe-2 (n2-highmem-16) has 8 physical cores of two hyperthreads each; CPU k and k+8 are one core's (lscpu -e and each CPU's thread_siblings_list, read 2026-12-14T21:56Z). Each plane holds whole cores, so no two planes share a core's execution units: capture's fold, feeds and order boundary get 5, decide 1, the IB gateway 1, and the batch plane (checkpoints, audit, recorders, archive) 1, at the lowest CPU and I/O priority. Owen's plan, 2026-12-14.",
+    "states": "probe-2 (n2-custom-24-163840) has 12 physical cores of two hyperthreads each; CPU k and k+12 are one core's (each CPU's thread_siblings_list, read at boot; the start refuses a plan drawn on other groups). Each plane holds whole cores, so no two planes share a core's execution units: capture's fold, feeds, archive and order boundary get 8, decide 1, the IB gateway 1, and the batch plane (checkpoints, audit, recorders, archive) 2, at the lowest CPU and I/O priority. Owen's plan of 2026-12-14 on 8 cores, redrawn for 12 when Owen moved probe-2 to 24 vCPU at 2026-12-15T00:25Z.",
+    "siblings": [
+      "0,12",
+      "1,13",
+      "2,14",
+      "3,15",
+      "4,16",
+      "5,17",
+      "6,18",
+      "7,19",
+      "8,20",
+      "9,21",
+      "10,22",
+      "11,23"
+    ],
     "threads": {
-      "states": "capture's own threads by role, within capture's cores 0-4: the fold's applier, the market lane and the publication together on core 0 (about three-quarters of one CPU between them at 0006Z's rates); the ops store, the tape's archive and its compactor on core 1, so archival work never takes CPU from the fold's input; the order boundary and the custody fold, the gate's path, alone on core 2; every other thread (the session stage and its decoders, the feeds' sockets) on cores 3-4. At 0006Z's minute 5 the plan that put the archival threads among the sockets and decoders ran CPUs 3, 4, 11 and 12 at 99% while the fold's core sat at 17-22%. A role is the start of a thread's name as the kernel keeps it; '*' is the rest.",
+      "states": "capture's own threads by role, within capture's cores 0-7: the fold's applier, the market lane and the publication on core 0; the session stage and its decoders, the fold's input, on core 1; the ops store, the tape's archive and its compactor on cores 2-3, so archival work never takes CPU from the fold or its input; the order boundary and the custody fold, the gate's path, alone on core 4; every other thread (the feeds' sockets, the governing fetcher) on cores 5-7. On 8 cores at tape 0006Z's minute 5 the sockets, decoders and archival threads shared two cores at 99% while the fold's sat at 17-22%. A role is the start of a thread's name as the kernel keeps it; '*' is the rest.",
       "roles": {
-        "applier": "0,8",
-        "market-lane": "0,8",
-        "publish": "0,8",
-        "ops": "1,9",
-        "tape-compactor": "1,9",
-        "live-archive": "1,9",
-        "order-boundary": "2,10",
-        "custody": "2,10",
-        "*": "3-4,11-12"
+        "applier": "0,12",
+        "market-lane": "0,12",
+        "publish": "0,12",
+        "session": "1,13",
+        "predecode": "1,13",
+        "ops": "2-3,14-15",
+        "tape-compactor": "2-3,14-15",
+        "live-archive": "2-3,14-15",
+        "order-boundary": "4,16",
+        "custody": "4,16",
+        "*": "5-7,17-19"
       }
     },
-    "siblings": [
-      "0,8",
-      "1,9",
-      "2,10",
-      "3,11",
-      "4,12",
-      "5,13",
-      "6,14",
-      "7,15"
-    ],
     "planes": [
       {
         "units": [
           "semarb-capture.service"
         ],
-        "cpus": "0-4,8-12"
+        "cpus": "0-7,12-19"
       },
       {
         "units": [
           "semarb-desk.service"
         ],
-        "cpus": "5,13"
+        "cpus": "8,20"
       },
       {
         "units": [
           "semarb-ibgateway.service",
           "semarb-ibgateway-display.service"
         ],
-        "cpus": "6,14"
+        "cpus": "9,21"
       },
       {
         "units": [
@@ -124,7 +130,7 @@
           "semarb-recorder@.service",
           "semarb-archive.service"
         ],
-        "cpus": "7,15",
+        "cpus": "10-11,22-23",
         "batch": true
       }
     ]
