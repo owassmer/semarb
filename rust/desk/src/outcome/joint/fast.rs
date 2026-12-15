@@ -1,5 +1,6 @@
 //! Price the executable portfolio and the unchanged incumbent on the same domain.
 //! A search interruption is not evidence for either one.
+use exact::num::Q;
 use super::{resolution, Decision, Joint, Tier};
 use crate::outcome::sleeve::{Sleeve, SleeveLedger};
 use exact::factored::contingent_surplus;
