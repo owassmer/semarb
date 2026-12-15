@@ -2164,6 +2164,55 @@ fn write_place(
     Ok(())
 }
 
+/// A fixed unit for a relayed series or for a named denomination of its quote asset.
+fn relay_dimension(unit: &Value) -> Result<String, String> {
+    let (dimension, scale) = match (unit.get("asset"), unit.get("ratio")) {
+        (Some(Value::String(code)), None) if !code.is_empty() => {
+            let scale = power_of_ten(&unit["scale"])?;
+            (format!("Dimension::Asset {{ asset: crate::num::asset({}) }}", lit(code)), scale)
+        }
+        (None, Some(scale)) => ("Dimension::Ratio".to_owned(), power_of_ten(scale)?),
+        _ => return Err(format!("invalid relay unit {unit}")),
+    };
+    let (numer, denom) = scale;
+    Ok(format!("Some(UnitSpec::of({dimension}, Denominator::One, Scale {{ numer: {numer}, denom: {denom} }}.q()?))"))
+}
+
+/// Compile the same unit reader for text and binary relays. A series with an explicit
+/// unit takes precedence over its symbol grammar, including for symbols without a quote.
+fn relay_units(sources: &[(String, Value)]) -> Result<String, String> {
+    let mut out = String::from("fn unit(origin: &str, channel: &str, series: &str) -> Option<UnitSpec> {\n");
+    out.push_str("match (origin, channel) {\n");
+    for (file, doc) in sources {
+        let Some(relays) = doc.get("relays") else { continue };
+        let origin = doc["origin"].as_str().ok_or_else(|| format!("{file}: missing origin"))?;
+        for (channel, relay) in relays.as_object().ok_or_else(|| format!("{file}: invalid relays"))? {
+            let unit = &relay["unit"];
+            let _ = writeln!(out, "({}, {}) => {{", lit(origin), lit(channel));
+            if let Some(delimiter) = unit.get("quote_after") {
+                let delimiter = delimiter.as_str().filter(|s| !s.is_empty()).ok_or("empty quote delimiter")?;
+                let series = unit["series"].as_object().ok_or("expected relay series units")?;
+                for (symbol, stated) in series {
+                    let _ = writeln!(out, "if series == {} {{ return {}; }}", lit(symbol), relay_dimension(stated)?);
+                }
+                let _ = writeln!(out, "let mut parts = series.split({});", lit(delimiter));
+                out.push_str("let (base, quote) = (parts.next()?, parts.next()?);\n");
+                out.push_str("if base.is_empty() || quote.is_empty() || parts.next().is_some() { return None; }\n");
+                let denominations = unit["denominations"].as_object().ok_or("expected quote denominations")?;
+                for (symbol, stated) in denominations {
+                    let _ = writeln!(out, "if quote == {} {{ return {}; }}", lit(symbol), relay_dimension(stated)?);
+                }
+                out.push_str("Some(UnitSpec::of(Dimension::Asset { asset: crate::num::asset(quote) }, Denominator::One, exact::num::PosQ::one()))");
+            } else {
+                out.push_str(&relay_dimension(unit)?);
+            }
+            out.push_str("},\n");
+        }
+    }
+    out.push_str("_ => None, } }\n");
+    Ok(out)
+}
+
 fn generate(sources: &[(String, Value)]) -> Result<String, String> {
     let mut out = String::from(
         "// Written by build.rs from the records and messages rows/sources declares. Not edited.\n",
@@ -2635,6 +2684,8 @@ fn main() -> Result<(), String> {
     }
     let written = generate(&sources)?;
     let out_dir = PathBuf::from(var("OUT_DIR")?);
+    let out = out_dir.join("relay_units.rs");
+    std::fs::write(&out, relay_units(&sources)?).map_err(|e| format!("{}: {e}", out.display()))?;
     let out = out_dir.join("messages.rs");
     std::fs::write(&out, written).map_err(|e| format!("{}: {e}", out.display()))?;
     // This build's declarations, in the binary, so that what the build states is the same wherever

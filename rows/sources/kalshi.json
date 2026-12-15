@@ -207,6 +207,7 @@
   "relays": {
     "cfbenchmarks_value": {
       "publisher": "cf benchmarks",
+      "unit": {"asset": "USD", "scale": "1"},
       "provenance": [
         {
           "doc_key": "kalshi_asyncapi",
@@ -214,11 +215,19 @@
           "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml",
           "from": "Real-time CF Benchmarks index value updates, each carrying the raw upstream frame plus trailing 60-second and quarter-hour final-minute averages.",
           "through": "Real-time CF Benchmarks index value updates, each carrying the raw upstream frame plus trailing 60-second and quarter-hour final-minute averages."
+        },
+        {
+          "doc_key": "kalshi_asyncapi",
+          "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml",
+          "from": "Index value in USD, formatted with exactly 8 decimal places",
+          "through": "Index value in USD, formatted with exactly 8 decimal places"
         }
       ]
     },
     "cfbenchmarks_value_5hz": {
       "publisher": "cf benchmarks",
+      "unit": {"asset": "USD", "scale": "1"},
       "provenance": [
         {
           "doc_key": "kalshi_asyncapi",
@@ -226,18 +235,36 @@
           "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml",
           "from": "Real-time CF Benchmarks index value updates at up to 5 updates per second",
           "through": "Real-time CF Benchmarks index value updates at up to 5 updates per second"
+        },
+        {
+          "doc_key": "kalshi_asyncapi",
+          "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml",
+          "from": "Index value in USD, formatted with exactly 8 decimal places",
+          "through": "Index value in USD, formatted with exactly 8 decimal places"
         }
       ]
     },
     "pyth_value": {
       "publisher": "pyth",
+      "unit": {
+        "quote_after": "/",
+        "denominations": {"USc": {"asset": "USD", "scale": "1/100"}},
+        "series": {
+          "InterestRate.US2Y": {"ratio": "1/100"},
+          "InterestRate.US5Y": {"ratio": "1/100"},
+          "InterestRate.US7Y": {"ratio": "1/100"},
+          "InterestRate.US10Y": {"ratio": "1/100"},
+          "InterestRate.US30Y": {"ratio": "1/100"}
+        }
+      },
       "provenance": [
         {
           "doc_key": "kalshi_asyncapi",
           "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
           "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml",
           "from": "Real-time Pyth price and Treasury yield updates for configured underlying tickers.",
-          "through": "Real-time Pyth price and Treasury yield updates for configured underlying tickers."
+          "through": "Other symbols retain their quoted price units."
         }
       ]
     }

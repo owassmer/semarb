@@ -2030,7 +2030,7 @@ fn decode_ws(
                         .and_then(Value::as_i64)
                         .map(|s| unix_secs_instant("cfbenchmarks", s))
                 });
-            let mut events = vec![crate::relay::spot(msg_type, index, value, valid_at)];
+            let mut events = vec![crate::relay::spot(ORIGIN, msg_type, index, value, valid_at)?];
             // Kalshi's averages of the ticks it received: over [T - 60 s, T) on every tick (none
             // where no tick preceded it), and over the minute before a quarter-hour close as it
             // accumulates, each under the statistic of its own count (the close tick's, 60, the
@@ -2065,7 +2065,7 @@ fn decode_ws(
                     &statistic,
                     parse_q_value(ORIGIN, channel, field, average)?,
                     Some(unix_millis_instant("cfbenchmarks", end)),
-                ));
+                )?);
             }
             Ok(events)
         }
@@ -2086,7 +2086,7 @@ fn decode_ws(
                 .get("source_ts_ms")
                 .and_then(Value::as_i64)
                 .map(|ms| unix_millis_instant("pyth", ms));
-            Ok(vec![crate::relay::spot("pyth_value", sym, value, valid_at)])
+            Ok(vec![crate::relay::spot(ORIGIN, "pyth_value", sym, value, valid_at)?])
         }
         "ebattle_scores" => {
             let m = msg.ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing msg"))?;

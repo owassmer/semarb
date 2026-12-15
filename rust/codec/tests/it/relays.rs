@@ -127,3 +127,62 @@ fn a_quarter_hour_average_is_stated_by_its_own_count() {
 fn ticks_of(events: &[Event]) -> Vec<String> {
     ticks(events).into_iter().map(|(_, _, _, _, label, _)| label).collect()
 }
+
+/// Kalshi 20261215T0501Z receipts 12001 and 10537. The SBE field valueUsd
+/// carries CAD per USD and US cents respectively. Compare the equivalent JSON
+/// encoding to the original frame through the same publisher binding.
+#[test]
+fn relayed_values_keep_their_quoted_units_in_both_encodings() {
+    use exact::unit::Dimension;
+    for (binary, symbol, wire, currency, amount) in [
+        (include_bytes!("../fixtures/pyth_cad.sbe").as_slice(), "FX.USD/CAD", "1.44304000", "CAD", "1.44304"),
+        (include_bytes!("../fixtures/pyth_corn.sbe").as_slice(), "Commodities.Index.RCORN/USc", "444.87500000", "USD", "4.44875"),
+    ] {
+        let timestamp = i64::from_le_bytes(binary[40..48].try_into().expect("source timestamp"));
+        let frame = serde_json::json!({"type":"pyth_value","msg":{
+            "underlying_ticker":symbol, "value_usd":wire, "source_ts_ms":timestamp
+        }});
+        let json = serde_json::to_vec(&frame).expect("text");
+        for bytes in [binary, json.as_slice()] {
+            let events = codec::declared_frame("kalshi", "ws/v2", "", 1, bytes).expect("relay");
+            let [Event::StreamTick { party, quantity, value, unit, valid_at: Some(at), .. }] = events.as_slice() else {
+                panic!("one publisher tick")
+            };
+            assert!(party.id().code() == b"pyth" && quantity.id().registry() == b"pyth");
+            assert!(quantity.id().code() == symbol.as_bytes());
+            assert!(*at == codec::num::unix_millis_instant("pyth", timestamp));
+            assert!(matches!(unit.numerator(), Dimension::Asset { asset } if asset == &codec::num::asset(currency)));
+            assert!(*value == q(wire) && unit.quantity(value) == q(amount));
+        }
+    }
+}
+
+/// Kalshi AsyncAPI's 4.25% example. The same Treasury's price has a quote suffix.
+#[test]
+fn treasury_yields_are_percentages_and_bond_prices_are_quoted_assets() {
+    use exact::unit::Dimension;
+    // Kalshi 20261214T2002Z receipt 10833, 10-year yield in percent.
+    let binary = include_bytes!("../fixtures/pyth_yield.sbe");
+    let recorded = codec::declared_frame("kalshi", "ws/v2", "", 1, binary).expect("yield frame");
+    let [Event::StreamTick { quantity, value, unit, .. }] = recorded.as_slice() else { panic!("one yield") };
+    assert!(quantity.id().code() == b"InterestRate.US10Y" && *value == q("4.859649"));
+    assert!(matches!(unit.numerator(), Dimension::Ratio) && unit.quantity(value) == q("0.04859649"));
+
+    let read = |symbol: &str| {
+        let frame = serde_json::json!({"type":"pyth_value","msg":{
+            "underlying_ticker":symbol,"value_usd":"4.25000000","source_ts_ms":1796680910000_i64
+        }});
+        codec::declared_frame("kalshi", "ws/v2", "", 1, &serde_json::to_vec(&frame).expect("text"))
+    };
+    for symbol in ["InterestRate.US2Y", "InterestRate.US5Y", "InterestRate.US7Y", "InterestRate.US10Y", "InterestRate.US30Y"] {
+        let events = read(symbol).expect("yield");
+        let [Event::StreamTick { value, unit, .. }] = events.as_slice() else { panic!("one yield") };
+        assert!(matches!(unit.numerator(), Dimension::Ratio) && unit.quantity(value) == q("0.0425"));
+        let prices = read(&format!("{symbol}/USD")).expect("bond price");
+        let [Event::StreamTick { value, unit, .. }] = prices.as_slice() else { panic!("one price") };
+        assert!(*unit == codec::num::usd_unit() && unit.quantity(value) == q("4.25"));
+    }
+    for malformed in ["FX.USD", "FX.USD/", "/USD", "FX.USD/CAD/USD"] {
+        assert!(read(malformed).is_err());
+    }
+}

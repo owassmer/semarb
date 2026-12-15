@@ -1123,7 +1123,7 @@ pub(crate) fn decode_delivery(
             } else {
                 None
             };
-            let mut events = vec![crate::relay::spot(CFB_VALUE, index, value, valid_at.clone())];
+            let mut events = vec![crate::relay::spot(ORIGIN, CFB_VALUE, index, value, valid_at.clone())?];
             // Kalshi's trailing average of the ticks it received in [T - 60 s, T); with none, it
             // falls back to the tick itself, which is no average, so none is stated.
             if avg_win_size > 0 && avg_win_end > 0 {
@@ -1134,7 +1134,7 @@ pub(crate) fn decode_delivery(
                     crate::relay::TRAILING_60_CLOSED_OPEN,
                     avg_val,
                     valid_at,
-                ));
+                )?);
             }
             for (average, end, statistic) in quarter {
                 events.push(crate::relay::average(
@@ -1144,7 +1144,7 @@ pub(crate) fn decode_delivery(
                     &statistic,
                     average,
                     Some(unix_millis_instant("cfbenchmarks", end)),
-                ));
+                )?);
             }
             Ok(events)
         }
@@ -1158,7 +1158,7 @@ pub(crate) fn decode_delivery(
             } else {
                 None
             };
-            Ok(vec![crate::relay::spot(CFB_VALUE_5HZ, m.index_id(), value, valid_at)])
+            Ok(vec![crate::relay::spot(ORIGIN, CFB_VALUE_5HZ, m.index_id(), value, valid_at)?])
         }
         schema::Message::PythValue(m) => {
             let value = index_number(m.value_usd(), channel)?;
@@ -1170,7 +1170,7 @@ pub(crate) fn decode_delivery(
             } else {
                 None
             };
-            Ok(vec![crate::relay::spot(PYTH_VALUE, m.underlying_ticker(), value, valid_at)])
+            Ok(vec![crate::relay::spot(ORIGIN, PYTH_VALUE, m.underlying_ticker(), value, valid_at)?])
         }
     }
 }

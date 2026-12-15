@@ -8,7 +8,19 @@
 use exact::instant::UtcInstant;
 use exact::name::{Party, Quantity, Scoped};
 use exact::num::Q;
+use exact::unit::{Denominator, Dimension, UnitSpec};
 use view::Event;
+
+use crate::message::Scale;
+use crate::DecodeError;
+
+include!(concat!(env!("OUT_DIR"), "/relay_units.rs"));
+
+fn stated_unit(origin: &str, channel: &str, series: &str) -> Result<UnitSpec, DecodeError> {
+    unit(origin, channel, series).ok_or_else(|| {
+        DecodeError::new(origin, channel, format!("no declared unit for series {series:?}"))
+    })
+}
 
 /// A venue's average of the series' values over `[T - 60 s, T)`, `T` the instant it is stated at,
 /// rounded to eight places: Kalshi's `indexNumber8` "carries the signed value times 100,000,000,
@@ -40,15 +52,15 @@ pub fn quarter_hour_statistic(ticks: u64) -> Option<String> {
 pub const RELAY: &[u8] = b"relay";
 
 /// A value of `series` as the publisher states it, relayed on `channel`.
-pub fn spot(channel: &str, series: &str, value: Q, valid_at: Option<UtcInstant>) -> Event {
-    Event::StreamTick {
+pub fn spot(venue: &str, channel: &str, series: &str, value: Q, valid_at: Option<UtcInstant>) -> Result<Event, DecodeError> {
+    Ok(Event::StreamTick {
         party: Party::of(Scoped::of(RELAY, channel.as_bytes())),
         quantity: Quantity::of(Scoped::of(channel.as_bytes(), series.as_bytes())),
         stream_label: series.to_owned(),
         value,
-        unit: crate::num::usd_unit(),
+        unit: stated_unit(venue, channel, series)?,
         valid_at,
-    }
+    })
 }
 
 /// `venue`'s statistic of `series` relayed on `channel`, labelled by the statistic and its window.
@@ -59,13 +71,13 @@ pub fn average(
     statistic: &str,
     value: Q,
     valid_at: Option<UtcInstant>,
-) -> Event {
-    Event::StreamTick {
+) -> Result<Event, DecodeError> {
+    Ok(Event::StreamTick {
         party: Party::of(Scoped::of(b"party", venue.as_bytes())),
         quantity: Quantity::of(Scoped::of(channel.as_bytes(), series.as_bytes())),
         stream_label: statistic.to_owned(),
         value,
-        unit: crate::num::usd_unit(),
+        unit: stated_unit(venue, channel, series)?,
         valid_at,
-    }
+    })
 }
