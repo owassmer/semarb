@@ -1,0 +1,33 @@
+# The desk's catalog plane (room #2937): every listing, its terms and its texts, folded from the
+# operating tape's catalog frames in a process of its own (`catalog serve`). It answers pins and
+# searches on the tape directory's `catalog` socket, keeps its own ops store under
+# ops/<its build>/catalog, carrying its state every SEMARB_OPS_CARRY receipts as capture does, and
+# on a restart resumes from that store. Placed by the release as
+# /etc/systemd/system/semarb-catalog.service.
+#
+# The order gate takes a listing's pin from this socket, and a pin is answered once the catalog's
+# fold has reached the receipt it was asked at (room #3211, #3223). So a catalog that falls behind
+# delays a first order on a listing custody has not pinned, and no order on one it has; it gives
+# way to capture for the processor and for memory, and comes back by itself.
+[Unit]
+Description=SemArb catalog plane on the operating tape
+After=semarb-capture.service
+Requires=semarb-capture.service
+
+[Service]
+CPUWeight=100
+Nice=5
+# Between capture (-900) and decide (900): the kernel takes decide, then the catalog, before
+# capture; its checkpointer (1000) goes before either.
+MemoryMax=25%
+OOMScoreAdjust=500
+UMask=0077
+EnvironmentFile=/data/operating/config/capture.env
+ExecStart=/opt/semarb/current/catalog serve --tape ${SEMARB_TAPE} --carry-every ${SEMARB_OPS_CARRY}
+Restart=on-failure
+RestartSec=10s
+StandardOutput=append:/data/operating/catalog.log
+StandardError=append:/data/operating/catalog.err
+
+[Install]
+WantedBy=multi-user.target
