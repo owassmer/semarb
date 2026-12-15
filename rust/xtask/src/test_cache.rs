@@ -177,8 +177,36 @@ impl TestCache {
 
     /// Record every binary this gate ran, with the tests that passed in it, from the output of a
     /// run in which every test passed. Returns how many it recorded.
+    /// A failed workspace run can still finish independent binaries. Only
+    /// retain a binary when nextest lists exactly the passes we observed.
+    pub(crate) fn completed(&self, plan: &Plan, output: &str, listing: &Value, head: &str) -> Result<usize, String> {
+        let mut passed = passed_tests_by_binary(output);
+        passed.retain(|id, tests| {
+            let suite = &listing["rust-suites"][id];
+            let Some(cases) = suite["testcases"].as_object() else { return false };
+            if suite["status"] != "listed" || suite["binary-id"] != *id {
+                return false;
+            }
+            let mut required = BTreeSet::new();
+            for (name, case) in cases {
+                if case["ignored"] == true {
+                    continue;
+                }
+                if case["ignored"] != false || case["filter-match"]["status"] != "matches" {
+                    return false;
+                }
+                required.insert(name);
+            }
+            tests.len() == required.len() && tests.iter().collect::<BTreeSet<_>>() == required
+        });
+        self.store_passes(plan, &passed, head)
+    }
+
     pub(crate) fn record(&self, plan: &Plan, output: &str, head: &str) -> Result<usize, String> {
-        let passed = passed_tests_by_binary(output);
+        self.store_passes(plan, &passed_tests_by_binary(output), head)
+    }
+
+    fn store_passes(&self, plan: &Plan, passed: &BTreeMap<String, Vec<String>>, head: &str) -> Result<usize, String> {
         let mut recorded = 0;
         for binary_id in &plan.to_run {
             let Some(key) = plan.keys.get(binary_id) else {
@@ -504,6 +532,28 @@ mod tests {
         let other_inputs = TestCache::at(&root.join("record"), "inputs-2", TTL);
         assert_eq!(other_inputs.plan(&metadata).expect("a plan").to_run.len(), 2);
         fs::remove_dir_all(&root).expect("clean");
+    }
+
+    #[test]
+    fn a_partial_run_only_reuses_complete_independent_binaries() {
+        let root = scratch("partial");
+        let metadata = world(&root);
+        let cache = TestCache::at(&root.join("record"), "inputs", TTL);
+        fs::create_dir_all(&cache.dir).unwrap();
+        let plan = cache.plan(&metadata).unwrap();
+        let case = json!({"ignored":false,"filter-match":{"status":"matches"}});
+        let listing = json!({"rust-suites":{
+            "capture::it":{"status":"listed","binary-id":"capture::it","testcases":{
+                "ops::restarts":case,"ops::slow_one":case}},
+            "view":{"status":"listed","binary-id":"view","testcases":{"state::merges":case}}
+        }});
+        let failed = RUN.replace("PASS [  31.000s]", "FAIL [  31.000s]");
+        assert_eq!(cache.completed(&plan, &failed, &listing, "a1b2c3d4e5f6").unwrap(), 1);
+        let next = cache.plan(&metadata).unwrap();
+        assert_eq!(next.to_run, BTreeSet::from(["capture::it".to_owned()]));
+        assert_eq!(next.cached[0].binary_id, "view");
+        assert_eq!(cache.completed(&plan, &format!("{RUN}{RUN}"), &listing, "a1b2c3d4e5f6").unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

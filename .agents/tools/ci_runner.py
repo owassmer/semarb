@@ -1032,7 +1032,9 @@ def yield_branch_to_release(job, stop, lanes):
     All four futures share one stop token. The pool joins their subprocesses
     before the daemon returns the original request to the queue.
     """
-    if not stop.enabled or not already_in_integration_candidate(job):
+    artifact = (job.get("mode") == "release-gate" and not job.get("merge")
+                and not job.get("force") and int(job.get("priority", 1)) >= 1)
+    if not stop.enabled or not (artifact or already_in_integration_candidate(job)):
         return None
     while wait(lanes, timeout=1).not_done and stop.reason is None:
         for _, queued in _read_queue():
@@ -1186,6 +1188,10 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                         successor = release_successor(job)
                         if successor and stop.stop(f"superseded by {successor}"):
                             return drop_job(None, job, "superseded", {"by": successor})
+                elif mode == "release-gate":
+                    waiting = yield_branch_to_release(job, stop, [f_gate, f_py])
+                    if waiting:
+                        raise ReleaseWaiting(waiting)
                 gate_step = f_gate.result()
                 py_step = f_py.result()
             gate_step["build_timings"] = {
@@ -2618,16 +2624,17 @@ def daemon_loop(idle_exit_s: int) -> int:
             spawn_prewarm()
             if mode_key == LAND_MODE:
                 run_land_batch([data for _, data in batch])
-            elif mode_key in PER_COMMIT_MODES:
+            else:
                 try:
-                    run_per_commit_job(job)
+                    if mode_key in PER_COMMIT_MODES:
+                        run_per_commit_job(job)
+                    else:
+                        run_ci_job(job)
                 except ReleaseWaiting as waiting:
                     os.replace(in_prog_path, job_path)
                     ACTIVE_JOB.unlink(missing_ok=True)
                     print(json.dumps({"requeued": sha, "yielded_to": str(waiting)}), flush=True)
                     continue
-            else:
-                run_ci_job(job)
             in_prog_path.unlink(missing_ok=True)
             for moved in batch_in_progress:
                 moved.unlink(missing_ok=True)
