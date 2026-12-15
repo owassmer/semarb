@@ -227,7 +227,7 @@ fn scaled_side(
 }
 
 /// A whole number of 10^-`scale` as the exact rational it stands for.
-fn q_at(units: i64, scale: u8) -> Q {
+pub fn q_at(units: i64, scale: u8) -> Q {
     let sign = if units < 0 { Sign::Neg } else { Sign::Pos };
     let denom = PosMag::from_u64(POW10[usize::from(scale)].unsigned_abs()).expect("a power of ten is positive");
     Q::from_u64_ratio(sign, units.unsigned_abs(), denom)
@@ -1531,6 +1531,14 @@ impl Lane {
     pub fn apply_transition(&mut self, transition: &Transition) {
         for op in &transition.ops {
             self.apply_op(transition.cut, transition.stamp, op);
+        }
+    }
+
+    /// `origin`'s state as the lane holds it: its epoch and whether it is in maintenance.
+    pub fn origin(&self, origin: &str) -> OriginState {
+        match self.origins.get(origin) {
+            Some(state) => *state,
+            None => OriginState { epoch: 0, in_maintenance: false },
         }
     }
 

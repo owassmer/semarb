@@ -22,6 +22,7 @@
 
 mod accounts;
 pub mod applier;
+mod book_cells;
 pub mod decisions;
 pub mod feeds;
 pub mod governing;
@@ -386,18 +387,31 @@ impl AsyncTapeSink {
         stamp
     }
     pub fn enqueue(&self, stamp:clock::Stamp,record:Record,class:StorageClass)->bool {
+        self.sequence(stamp,record,class).is_some()
+    }
+    /// Sequence one record and hand back its receipt, as the tape holds it. A record the
+    /// sequencer refuses stops the run, and there is no receipt.
+    pub(crate) fn sequence(&self, stamp:clock::Stamp,record:Record,class:StorageClass)->Option<Arc<tape::record::Envelope>> {
         let series=if let Record::Frame{origin,direction:Direction::In,..}=&record {
             Some(self.latency.series(origin,"stamp_to_sequence"))
         } else {None};
-        if let Err(err)=self.writer.ingest(stamp,record,class) {
-            eprintln!("capture: failed to sequence receipt: {err}");
-            self.stop.trigger("tape_write_error");return false;
-        }
+        let receipt=match self.writer.ingest(stamp,record,class) {
+            Ok(receipt)=>receipt,
+            Err(err)=>{
+                eprintln!("capture: failed to sequence receipt: {err}");
+                self.stop.trigger("tape_write_error");
+                return None;
+            }
+        };
         if let Some(series)=series {
             if let Some(ns)=clock::now().monotonic_ns.checked_sub(stamp.monotonic_ns){series.record_ns(ns);}
         }
-        true
+        Some(receipt)
     }
+    /// The books' cells in shared memory, which each socket that holds a book writes.
+    pub(crate) fn cells(&self)->Option<&Arc<tape::shm::cells::Cells>>{self.ledger.cells()}
+    /// The resting orders' guards, checked where each guarded book is written.
+    pub(crate) fn guards(&self)->&Arc<intake::guards::GuardBook>{self.ledger.guards()}
 }
 
 /// Elevate process soft `RLIMIT_NOFILE` from legacy OS defaults (e.g. macOS 256) to physical OS

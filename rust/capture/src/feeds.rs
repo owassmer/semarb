@@ -1844,6 +1844,27 @@ struct LiveWsConn {
     /// The second at which the next symbol comes inside the stream's expiry window, where it
     /// declares one and a symbol is still outside it.
     window_due_at: Option<u64>,
+    /// The books this socket holds, written to their cells in shared memory as each frame is
+    /// read; `None` where the socket's channel states no book or the run publishes no cells.
+    cells: Option<crate::book_cells::SocketCells>,
+}
+
+impl LiveWsConn {
+    /// After a subscription sync: the books of the symbols this socket no longer subscribes are
+    /// no longer held.
+    fn unsubscribed(&mut self, before: Option<BTreeSet<String>>) {
+        if let (Some(before), Some(cells)) = (before, self.cells.as_mut()) {
+            let gone: BTreeSet<String> = before.difference(&self.subscribed).cloned().collect();
+            if !gone.is_empty() {
+                cells.unsubscribed(&gone);
+            }
+        }
+    }
+
+    /// What a subscription sync compares against, where the socket holds books.
+    fn subscribed_before(&self) -> Option<BTreeSet<String>> {
+        self.cells.as_ref().map(|_| self.subscribed.clone())
+    }
 }
 
 /// Send the application keepalive a stream's template declares, once its interval has passed.
@@ -1986,6 +2007,7 @@ fn dial_nonblocking_ws(
         last_ping: now,
         last_keepalive: now,
         window_due_at: None,
+        cells: crate::book_cells::SocketCells::new(sink, origin, &spec.channel, account, stream_id),
     })
 }
 
@@ -2152,9 +2174,7 @@ fn process_ws_payload(
     } else {
         StorageClass::Permanent
     };
-    if !append_with_known_class(
-        sink,
-        stop,
+    let Some(receipt) = sink.sequence(
         stamp,
         Record::Frame {
             stream_id,
@@ -2166,11 +2186,17 @@ fn process_ws_payload(
             payload,
         },
         storage_class,
-    ) {
+    ) else {
+        stop.trigger("tape_write_error");
         return WsFrameOutcome {
             action: WsFrameAction::Stop,
             sub_acked,
         };
+    };
+    // The socket's books, read from the frame as sequenced and written to their cells here, on
+    // the socket's own thread, with no fold between the wire and the cell.
+    if let (Some(cells), Record::Frame { payload, .. }) = (conn.cells.as_mut(), &receipt.record) {
+        cells.frame(payload, receipt.seq.0, receipt.stamp.wall_ns);
     }
     if let Some(bytes) = post_enqueue_scan {
         if !discovery.submit(stream_id, stamp, bytes) {
@@ -2404,6 +2430,7 @@ pub fn run_dynamic_ws_pool(
                         let (discovered, s_ver) = symbol_bus.snapshot(assignment, &slot.revision);
                         let (live_set, window_due_at) = stream_symbols(&spec, &symbol_bus, discovered);
                         c.window_due_at = window_due_at;
+                        let before = c.subscribed_before();
                         match sync_ws_symbol_diff(
                             &mut c.ws,
                             &spec,
@@ -2440,6 +2467,7 @@ pub fn run_dynamic_ws_pool(
                             Ok(SyncStep::Reconnect(reason)) => failure = Some(reason),
                             Err(_) => failure = Some("symbol_sync_error"),
                         }
+                        c.unsubscribed(before);
                     }
                 }
             }
@@ -2708,6 +2736,7 @@ pub fn run_sharded_ws_worker(
                     let (discovered, s_ver) = symbol_bus.global_snapshot(assignment);
                     let (live_set, window_due_at) = stream_symbols(&spec, &symbol_bus, discovered);
                     conn.window_due_at = window_due_at;
+                    let before = conn.subscribed_before();
                     match sync_ws_symbol_diff(
                         &mut conn.ws,
                         &spec,
@@ -2741,6 +2770,7 @@ pub fn run_sharded_ws_worker(
                         }
                         Ok(SyncStep::Reconnect(_)) | Err(_) => break,
                     }
+                    conn.unsubscribed(before);
                 }
             }
 

@@ -1055,8 +1055,9 @@ impl TapeWriter {
         writer.custody=Some(Arc::new(Mutex::new(custody)));
         Ok(writer)
     }
-    pub fn ingest(&self,stamp:crate::clock::Stamp,record:Record,class:StorageClass)->io::Result<()>{
-        self.live.as_ref().ok_or_else(||io::Error::other("no live sequencer"))?.ingest(stamp,record,class).map(drop)
+    /// Sequence one received record, and hand back its receipt as the tape holds it.
+    pub fn ingest(&self,stamp:crate::clock::Stamp,record:Record,class:StorageClass)->io::Result<std::sync::Arc<Envelope>>{
+        self.live.as_ref().ok_or_else(||io::Error::other("no live sequencer"))?.ingest(stamp,record,class)
     }
     pub fn live_failed(&self)->bool{self.live.as_ref().is_some_and(|live|live.failed())}
     /// How far the disk is behind this writer's sequencer; `None` where no sequencer runs.
