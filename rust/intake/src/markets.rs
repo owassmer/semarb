@@ -17,7 +17,7 @@ use exact::name::{Agreement, Scoped};
 use exact::num::Q;
 use exact::schema::BookExtent;
 use exact::unit::UnitSpec;
-use tape::shm::cells::{BookName, CellRead, CellsReader, SeriesName, SeriesValue, NOT_INTEGER, NO_BOOK, NO_VALID_TIME};
+use tape::shm::cells::{BookName, CellRead, CellsReader, SeriesName, SeriesValue, NOT_INTEGER, NO_VALID_TIME};
 use tape::shm::changes::{Change, ChangesReader, Gap, Made, Print, Taken, Top};
 
 /// The market of one capture run, read beside its ring.
@@ -197,7 +197,7 @@ impl Markets {
     /// value, print, origin's state and listing's end goes to `each` as it comes ([`Observed`]).
     /// A book's changes are kept to its latest, and once the feed is taken each changed book is
     /// applied to `market` once, by the fold's own transitions: the cell's book as a full snapshot
-    /// at the receipt and stamps that last changed it ([`crate::liquidity::cell_read_to_snapshot`]);
+    /// at the receipt and stamps that last changed it ([`crate::liquidity::apply_cell`]);
     /// a book its socket no longer holds, or holds in no 64-bit decimal, retired; an origin's
     /// maintenance retiring its books; a listing's end retiring its cell. The first overlay of a
     /// run, and the first after a gap, says so ([`Observed::Discontinuity`]), clears `market`'s
@@ -330,17 +330,8 @@ impl Markets {
                     market.retire_subscription(&origin, old.stream_id, &listing, BookExtent::Full, self.read.epoch);
                 }
             }
-            let snapshot = if self.read.flags & (NO_BOOK | NOT_INTEGER) != 0 {
-                Err(())
-            } else {
-                match crate::liquidity::cell_read_to_snapshot(&origin, &listing, &self.read) {
-                    Ok(snapshot) => Ok(snapshot),
-                    Err(_) => Err(()),
-                }
-            };
-            match snapshot {
-                Ok((event, stamp, state, sequenced)) => {
-                    market.apply_delivery(self.read.receipt, stamp, &event, sequenced, None, |_| state);
+            match crate::liquidity::apply_cell(market, &origin, &listing, &self.read) {
+                Ok(()) => {
                     let made = Made {
                         receipt: self.read.receipt,
                         stream_id: self.read.stream_id,
@@ -353,7 +344,7 @@ impl Markets {
                 // No book the market can hold: the socket closed or retired it, the origin is in
                 // maintenance, or its figures are no 64-bit decimal (their exact form is the
                 // socket's frame on the tape). Whatever the market held of it goes.
-                Err(()) => market.retire_subscription(&origin, self.read.stream_id, &listing, BookExtent::Full, self.read.epoch),
+                Err(_) => market.retire_subscription(&origin, self.read.stream_id, &listing, BookExtent::Full, self.read.epoch),
             }
         }
         applied
