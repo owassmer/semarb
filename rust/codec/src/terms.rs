@@ -105,11 +105,16 @@ fn parse_rate_source(origin: &str, v: &Value) -> Result<RateSource, DecodeError>
                 factor: parse_q_value(origin, "venue/terms", "rate.factor", f)?,
             })
         }
-        "account_param" => {
-            let p = obj.get("param").and_then(Value::as_str).ok_or_else(|| {
-                DecodeError::new(origin, "venue/terms", "account_param missing param")
-            })?;
-            Ok(RateSource::AccountParam(p.to_owned()))
+        "account_param" | "account_listing_param" => {
+            let p = obj.get("param").and_then(Value::as_str).filter(|s| !s.is_empty())
+                .ok_or_else(|| DecodeError::new(origin, "venue/terms", "missing account rate parameter"))?;
+            if src == "account_listing_param" {
+                let scope = obj.get("scope").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    .ok_or_else(|| DecodeError::new(origin, "venue/terms", "missing private rate scope"))?;
+                Ok(RateSource::AccountListingParam { scope: scope.to_owned(), param: p.to_owned() })
+            } else {
+                Ok(RateSource::AccountParam(p.to_owned()))
+            }
         }
         other => Err(DecodeError::new(
             origin,
@@ -3516,7 +3521,7 @@ mod composite_fee_tests {
                 RateSource::AccountParam(name) if name == "taker_fee_rate" => Ok(dec("0.001")),
                 RateSource::ListingParam(_)
                 | RateSource::ListingParamScaled { .. }
-                | RateSource::AccountParam(_) => Err("unexpected_rate_source"),
+                | RateSource::AccountListingParam { .. } | RateSource::AccountParam(_) => Err("unexpected_rate_source"),
             },
         )
         .expect("instantiate composite schedule");

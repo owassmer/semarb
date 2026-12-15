@@ -7403,6 +7403,36 @@ impl View {
         Ok(best.map(|(_, id, spec)| (id, spec)))
     }
 
+    fn resolve_rate(
+        &self,
+        origin: &str,
+        account: &str,
+        listing: &Agreement,
+        source: &RateSource,
+        find_scalar: impl Fn(&[u8]) -> Option<Q>,
+    ) -> Result<Q, &'static str> {
+        let parameter = |name: &str| find_scalar(name.as_bytes()).ok_or("missing_listing_terms");
+        let private = |scope: &[u8], key: &[u8]| {
+            if account.is_empty() {
+                return Err("missing_account_fee_tier");
+            }
+            let scope = Agreement::of(Scoped::of(b"account", scope));
+            self.account_term_scalar(origin, account, &scope, key).ok_or("missing_account_fee_tier")
+        };
+        match source {
+            RateSource::Const(q) => Ok(q.clone()),
+            RateSource::ListingParam(name) => parameter(name),
+            RateSource::ListingParamScaled { param, factor } => Ok(parameter(param)?.mul(factor)),
+            RateSource::AccountParam(name) => private(b"terms", name.as_bytes()),
+            RateSource::AccountListingParam { scope, param } => {
+                let mut key = param.as_bytes().to_vec();
+                key.push(b'.');
+                key.extend_from_slice(listing.id().code());
+                private(scope.as_bytes(), &key)
+            }
+        }
+    }
+
     /// Resolve every venue-published economic, fee, rebate, rounding, balance-precision, lot,
     /// tick, and contract-spec term for `(origin, account, listing_code)` at `at` purely from
     /// `View` (combining live listing/account payload parameters with active document terms).
@@ -7769,25 +7799,8 @@ impl View {
             }
         };
 
-        let account_scope = Agreement::of(Scoped::of(b"account", b"terms"));
-        let resolve_rate = |src: &RateSource| -> Result<Q, &'static str> {
-            match src {
-                RateSource::Const(q) => Ok(q.clone()),
-                RateSource::ListingParam(name) => {
-                    find_scalar(name.as_bytes()).ok_or("missing_listing_terms")
-                }
-                RateSource::ListingParamScaled { param, factor } => {
-                    let mult = find_scalar(param.as_bytes()).ok_or("missing_listing_terms")?;
-                    Ok(mult.mul(factor))
-                }
-                RateSource::AccountParam(name) => {
-                    if account.is_empty() {
-                        return Err("missing_account_fee_tier");
-                    }
-                    self.account_term_scalar(origin, account, &account_scope, name.as_bytes())
-                        .ok_or("missing_account_fee_tier")
-                }
-            }
+        let resolve_rate = |src: &RateSource| {
+            self.resolve_rate(origin, account, &listing.agreement, src, find_scalar)
         };
 
         let active_rebate = match taker_rebate {
@@ -9281,6 +9294,33 @@ mod tests {
         assert!(view.market.book("kalshi", &sibling).is_some());
         assert!(view.market.book("polymarket-us", &target).is_some());
         assert!(view.market.top("polymarket-us", &target).is_some());
+    }
+
+    #[test]
+    fn account_listing_rates_follow_only_the_named_private_market() {
+        // Authenticated fee_tiers, 2026-12-15 07:51:54Z.
+        let origin = "kalshi-margin";
+        let btc = Agreement::of(Scoped::of(b"kalshi-margin market", b"KXBTCPERP"));
+        let eth = Agreement::of(Scoped::of(b"kalshi-margin market", b"KXETHPERP"));
+        let mut fold = crate::Folded::default();
+        let rate = RateSource::AccountListingParam {
+            scope: "fee_tiers".into(), param: "maker_rate".into(),
+        };
+        let statement = |params| Event::AccountTerms {
+            origin: origin.into(), account: "primary".into(), scope: Agreement::of(Scoped::of(b"account", b"fee_tiers")),
+            replace_scope: true, params,
+        };
+        fold.apply(1, stamp(1), &statement(vec![Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"maker_rate.KXBTCPERP")),
+            value: ParamValue::Scalar { value: ratio(2, 10000) },
+        }]));
+        assert!(fold.view.resolve_rate(origin, "primary", &btc, &rate, |_| None) == Ok(ratio(2, 10000)));
+        assert!(fold.view.resolve_rate(origin, "other", &btc, &rate, |_| None).is_err());
+        assert!(fold.view.resolve_rate(origin, "primary", &eth, &rate, |_| None).is_err());
+        assert!(fold.view.resolve_rate(origin, "primary", &btc,
+            &RateSource::AccountParam("maker_rate".into()), |_| None).is_err());
+        fold.apply(2, stamp(2), &statement(Vec::new()));
+        assert!(fold.view.resolve_rate(origin, "primary", &btc, &rate, |_| None).is_err());
     }
 
     #[test]

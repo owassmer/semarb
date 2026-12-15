@@ -82,6 +82,8 @@ pub enum RateSource {
     ListingParam(String),
     ListingParamScaled { param: String, factor: Q },
     AccountParam(String),
+    /// A private rate for exactly the account and agreement being priced.
+    AccountListingParam { scope: String, param: String },
 }
 
 /// Declarative per-fill fee formula stated in a venue's fee schedule document.

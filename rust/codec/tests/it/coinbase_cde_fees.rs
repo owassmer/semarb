@@ -57,7 +57,7 @@ fn a_cde_fill_costs_the_commission_plus_the_exchange_and_clearing_per_contract_t
             &|source| match source {
                 RateSource::Const(value) => Ok(value.clone()),
                 RateSource::AccountParam(name) if name == rate => Ok(q("0.001")),
-                RateSource::AccountParam(_) | RateSource::ListingParam(_) | RateSource::ListingParamScaled { .. } => {
+                RateSource::AccountListingParam { .. } | RateSource::AccountParam(_) | RateSource::ListingParam(_) | RateSource::ListingParamScaled { .. } => {
                     Err("unexpected rate source")
                 }
             },

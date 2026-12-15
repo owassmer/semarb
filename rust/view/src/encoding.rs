@@ -1696,6 +1696,7 @@ choice!(RateSource {
     1 => ListingParam(f0),
     2 => ListingParamScaled { param, factor },
     3 => AccountParam(f0),
+    4 => AccountListingParam { scope, param },
 });
 choice!(Rounding {
     0 => Down,
