@@ -2,8 +2,8 @@
 //! at the speed of the device and not at the speed of the fold that made them.
 //!
 //! A row is an [`Example`] exactly as the trainer takes it (its target, with every observation
-//! the target reads, and the cut it may train at) and, for a fill, the count table's read of the
-//! same order at issue: what a learned read has to beat. Nothing is derived on the way in or out:
+//! the target reads, and the cut it may train at) and, where available, the count table's forecast
+//! for the same order at issue. Nothing is derived on the way in or out:
 //! the bytes of a row decode to an example the step computes the same loss on.
 //!
 //! Rows are written in the order their labels matured, in segments. A segment is one file,
@@ -67,10 +67,77 @@ pub struct Origin {
     pub through: Option<u64>,
 }
 
-/// One label: the example, and the count table's read of a fill at issue where it had one.
+/// The table's forecast when the order was issued, before its outcome was observed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reference {
+    /// Filled quantity divided by submitted quantity. A fraction alone cannot recover
+    /// the frequency of any or complete fills.
+    Fraction(f32),
+    /// The same fraction and the counts of orders observed, filled at least in part,
+    /// and filled in full, respectively.
+    Fill {
+        fraction: f32,
+        labels: u64,
+        filled: u64,
+        whole: u64,
+    },
+    /// Mean change in the bid or ask given the specified fill outcome, in ticks
+    /// of that side's initial quote, and the number of labels behind it.
+    Price { steps: f64, labels: u64 },
+}
+impl Reference {
+    fn check(self, target: &Target) -> Result<(), String> {
+        match self {
+            Self::Fraction(fraction) | Self::Fill { fraction, .. } => {
+                let Target::Fill { query, .. } = target else {
+                    return Err("a fill reference on a different target".into());
+                };
+                if query.measure != Measure::Fill
+                    || query.action.as_ref().is_none_or(|a| !a.quantity.is_positive())
+                {
+                    return Err("a fill reference without a fill query on an order".into());
+                }
+                if !(0.0..=1.0).contains(&fraction) {
+                    return Err("a reference fraction outside the unit interval".into());
+                }
+                if let Self::Fill { labels, filled, whole, .. } = self {
+                    if labels == 0
+                        || filled > labels
+                        || whole > filled
+                        || ((filled == 0) != (fraction == 0.))
+                        || (whole == labels && fraction != 1.)
+                    {
+                        return Err("inconsistent reference fill counts".into());
+                    }
+                }
+            }
+            Self::Price { steps, labels } => {
+                let Target::Scalar { query, cell: Some(_), .. } = target else {
+                    return Err("a price reference without a price cell".into());
+                };
+                let (Measure::BidGiven { fraction } | Measure::AskGiven { fraction }) = query.measure
+                else {
+                    return Err("a price reference without a conditional quote".into());
+                };
+                if query.action.as_ref().is_none_or(|a| !a.quantity.is_positive())
+                    || !matches!(query.frame(), Some((_, true)))
+                    || (fraction != 0. && fraction != 1.)
+                {
+                    return Err("a price reference without its order, quote or fill outcome".into());
+                }
+                if !steps.is_finite() || labels == 0 {
+                    return Err("invalid reference price change or count".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One label and any matching forecast from the count table.
 pub struct Row {
     pub example: Example,
-    pub table: Option<f32>,
+    pub table: Option<Reference>,
 }
 
 /// Where a segment ends in its recording: the last cut its writer had read when it sealed it,
@@ -151,6 +218,28 @@ fn put_opt_f32(out: &mut Vec<u8>, x: Option<f32>) -> Result<(), String> {
         put_f32(out, *x);
         Ok(())
     })
+}
+/// Tags 0 and 1 retain the exact encoding of the optional quantity fraction.
+fn put_reference(out: &mut Vec<u8>, table: Option<Reference>) {
+    match table {
+        None => out.push(0),
+        Some(Reference::Fraction(fraction)) => {
+            out.push(1);
+            put_f32(out, fraction);
+        }
+        Some(Reference::Fill { fraction, labels, filled, whole }) => {
+            out.push(2);
+            put_f32(out, fraction);
+            put_u64(out, labels);
+            put_u64(out, filled);
+            put_u64(out, whole);
+        }
+        Some(Reference::Price { steps, labels }) => {
+            out.push(3);
+            out.extend_from_slice(&steps.to_le_bytes());
+            put_u64(out, labels);
+        }
+    }
 }
 fn put_bools(out: &mut Vec<u8>, xs: &[bool]) -> Result<(), String> {
     put_len(out, xs.len())?;
@@ -333,6 +422,23 @@ impl<'a> Cursor<'a> {
     }
     fn f32(&mut self) -> Result<f32, String> {
         Ok(f32::from_bits(u32::from_le_bytes(self.array()?)))
+    }
+    fn reference(&mut self) -> Result<Option<Reference>, String> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(Reference::Fraction(self.f32()?))),
+            2 => Ok(Some(Reference::Fill {
+                fraction: self.f32()?,
+                labels: self.u64()?,
+                filled: self.u64()?,
+                whole: self.u64()?,
+            })),
+            3 => Ok(Some(Reference::Price {
+                steps: f64::from_le_bytes(self.array()?),
+                labels: self.u64()?,
+            })),
+            other => Err(format!("{other} where a table reference stands")),
+        }
     }
     fn floats<const N: usize>(&mut self) -> Result<[f32; N], String> {
         let mut xs = [0.; N];
@@ -675,10 +781,13 @@ impl Open {
     }
     /// Everything the row reads is written before the row, so a reader meets no place it has
     /// not been given.
-    fn row(&mut self, example: &Example, table: Option<f32>) -> Result<(), String> {
+    fn row(&mut self, example: &Example, table: Option<Reference>) -> Result<(), String> {
+        if let Some(reference) = table {
+            reference.check(&example.target)?;
+        }
         let mut row = Vec::new();
         put_u64(&mut row, example.usable);
-        put_opt_f32(&mut row, table)?;
+        put_reference(&mut row, table);
         match &example.target {
             Target::Decision(comparison) => {
                 row.push(0);
@@ -862,7 +971,7 @@ fn take_native(c: &mut Cursor<'_>, observations: &[Arc<Observation>]) -> Result<
 }
 fn take_row(c: &mut Cursor<'_>, observations: &[Arc<Observation>]) -> Result<Row, String> {
     let usable = c.u64()?;
-    let table = c.opt(Cursor::f32)?;
+    let table = c.reference()?;
     let target = match c.u8()? {
         0 => Target::Decision(Arc::new(Comparison {
             menu: c.array()?,
@@ -895,6 +1004,9 @@ fn take_row(c: &mut Cursor<'_>, observations: &[Arc<Observation>]) -> Result<Row
         4 => Target::Reading(Arc::new(c.lesson()?)),
         other => return Err(format!("{other} where a target's kind stands")),
     };
+    if let Some(reference) = table {
+        reference.check(&target)?;
+    }
     Ok(Row {
         example: Example { usable, target },
         table,
@@ -1028,7 +1140,7 @@ impl Writer {
     pub fn segments(&self) -> Result<u64, String> {
         len(self.sealed.len())
     }
-    pub fn write(&mut self, example: &Example, table: Option<f32>) -> Result<(), String> {
+    pub fn write(&mut self, example: &Example, table: Option<Reference>) -> Result<(), String> {
         let started = std::time::Instant::now();
         self.open.row(example, table)?;
         self.rows += 1;
@@ -1195,6 +1307,25 @@ impl Reader {
     pub fn boundary(&self, segment: u64) -> Result<&Boundary, String> {
         self.stated(segment).map(|s| &s.end)
     }
+    /// Two recordings can reach the same receipt number. Match the publisher's
+    /// chain there. Between sealed boundaries the only checkpoint the writer
+    /// identified and checked against the recording is its own starting one.
+    pub fn check_prefix(
+        &self,
+        checkpoint: [u8; 32],
+        through: u64,
+        prefix: [u8; 32],
+    ) -> Result<(), String> {
+        match self.segments.binary_search_by_key(&through, |s| s.end.through) {
+            Ok(i) if self.segments[i].end.prefix == prefix => Ok(()),
+            Ok(_) => Err("checkpoint belongs to another evidence prefix".into()),
+            Err(_) if self.origin.checkpoint == Some(checkpoint)
+                && self.origin.through == Some(through) => Ok(()),
+            Err(_) => Err(format!(
+                "no evidence prefix for checkpoint at cut {through} in this set"
+            )),
+        }
+    }
     /// The rows of one segment, in the order written, held to what the set states of it.
     pub fn segment(&self, segment: u64) -> Result<Vec<Row>, String> {
         let stated = self.stated(segment)?;
@@ -1204,7 +1335,7 @@ impl Reader {
         if sealed.origin != self.origin || sealed.segment != segment {
             return Err(format!("{}: a segment of another set", path.display()));
         }
-        if sealed.digest != stated.digest {
+        if sealed.digest != stated.digest || sealed.end != stated.end || len(sealed.rows.len())? != stated.rows {
             return Err(format!("{}: not the segment its set states", path.display()));
         }
         Ok(sealed.rows)
@@ -1362,7 +1493,7 @@ mod tests {
         }
     }
     /// One example of every kind of target, over two observations that share a text.
-    fn examples() -> Vec<(Example, Option<f32>)> {
+    fn examples() -> Vec<(Example, Option<Reference>)> {
         let shared = text(1, &[7, 8, 9]);
         let first = observation(3, vec![shared.clone(), text(2, &[1])], vec![shared.clone()]);
         // Another source stating the same words: the same key and tokens, its own version.
@@ -1440,7 +1571,7 @@ mod tests {
                     query: query(&second, Measure::Fill, Some(order(Basis::Displayed))),
                     filled: Q::from_u64(2),
                 },
-                Some(0.25),
+                Some(Reference::Fraction(0.25)),
             ),
             (
                 Target::Native {
@@ -1479,7 +1610,7 @@ mod tests {
         }
         dir
     }
-    fn written(dir: &Path, rows_per_segment: u64, finish: bool) -> Vec<(Example, Option<f32>)> {
+    fn written(dir: &Path, rows_per_segment: u64, finish: bool) -> Vec<(Example, Option<Reference>)> {
         let all = examples();
         let mut writer = Writer::create(dir, origin(), rows_per_segment).expect("create");
         // The writer reads a record a row: each cut may end the open segment.
@@ -1495,7 +1626,7 @@ mod tests {
         all
     }
     /// One segment's bytes of the given rows, as a writer seals them.
-    fn sealed(rows: &[(Example, Option<f32>)]) -> Vec<u8> {
+    fn sealed(rows: &[(Example, Option<Reference>)]) -> Vec<u8> {
         let mut open = Open::new(&origin(), 0).expect("open");
         for (example, table) in rows {
             open.row(example, *table).expect("row");
@@ -1509,6 +1640,102 @@ mod tests {
         }
     }
 
+    fn quote_given(measure: Measure) -> Example {
+        Example {
+            usable: 7,
+            target: Target::Scalar {
+                query: Query {
+                    observation: observation(3, vec![], vec![]),
+                    measure,
+                    horizon_ns: 60_000_000_000,
+                    action: Some(order(Basis::TradedThrough)),
+                },
+                value: 0.40,
+                cell: Some(Cell {
+                    value: -1.,
+                    lo: Some(-1.5),
+                    hi: Some(-0.5),
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn reference_preserves_the_observed_counts_and_the_fraction_only_encoding() {
+        for fraction in [None, Some(0.), Some(0.375), Some(1.)] {
+            let mut original = Vec::new();
+            put_opt_f32(&mut original, fraction).expect("optional fraction");
+            let mut encoded = Vec::new();
+            put_reference(&mut encoded, fraction.map(Reference::Fraction));
+            assert_eq!(encoded, original);
+            let mut cursor = Cursor { bytes: &original };
+            assert_eq!(cursor.reference().expect("read"), fraction.map(Reference::Fraction));
+            assert!(cursor.bytes.is_empty());
+        }
+        let fill = Reference::Fill { fraction: 0.25, labels: 5, filled: 3, whole: 1 };
+        let price = Reference::Price { steps: -1. / 3., labels: 3 };
+        let rows = [
+            (examples().remove(2).0, Some(fill)),
+            (quote_given(Measure::BidGiven { fraction: 1. }), Some(price)),
+            (quote_given(Measure::BidGiven { fraction: 0. }), Some(price)),
+        ];
+        let read = open_segment(&sealed(&rows)).expect("sealed forecasts");
+        assert_eq!(read.rows.len(), rows.len());
+        for (row, (_, expected)) in read.rows.iter().zip(rows) {
+            assert_eq!(row.table, expected);
+        }
+    }
+
+    #[test]
+    fn a_valid_seal_does_not_make_a_reference_valid_for_the_order() {
+        let reject = |example: &Example, reference| {
+            let mut open = Open::new(&origin(), 0).expect("open");
+            assert!(open.row(example, Some(reference)).is_err());
+            // Write the same row without a forecast, then replace its absence tag
+            // before sealing. The reader must check the forecast for itself.
+            let obs = match &example.target {
+                Target::Fill { query, .. } | Target::Scalar { query, .. } => &query.observation,
+                Target::Native { .. } | Target::Decision(_) | Target::Reading(_) => {
+                    panic!("a row with an order")
+                }
+            };
+            open.observation(obs).expect("observation");
+            let tag = open.body.len() + 1 + std::mem::size_of::<u64>();
+            open.row(example, None).expect("row alone");
+            assert_eq!(open.body[tag], 0);
+            let mut replacement = Vec::new();
+            put_reference(&mut replacement, Some(reference));
+            open.body.splice(tag..=tag, replacement);
+            assert!(open_segment(&open.seal(&end()).1).is_err());
+        };
+        let order = examples().remove(2).0;
+        let bid = quote_given(Measure::BidGiven { fraction: 1. });
+        let price = Reference::Price { steps: 1., labels: 2 };
+        reject(&order, price);
+        reject(&order, Reference::Fraction(f32::NAN));
+        reject(&bid, Reference::Fraction(0.25));
+        reject(&bid, Reference::Price { steps: f64::INFINITY, labels: 1 });
+        reject(&bid, Reference::Price { steps: 0., labels: 0 });
+        reject(&quote_given(Measure::Bid), price);
+        reject(&quote_given(Measure::BidGiven { fraction: 0.5 }), price);
+        // Only the bid stood at issue. An ask expressed from that bid has no own anchor.
+        reject(&quote_given(Measure::AskGiven { fraction: 1. }), price);
+        for (fraction, labels, filled, whole) in [
+            (0., 0, 0, 0),
+            (0.5, 2, 3, 1),
+            (0.5, 2, 1, 2),
+            (0.5, 2, 0, 0),
+            (0., 2, 1, 0),
+            (0.5, 2, 2, 2),
+            (1.1, 2, 1, 1),
+        ] {
+            reject(&order, Reference::Fill { fraction, labels, filled, whole });
+        }
+        for bytes in [&[4][..], &[2, 0, 0, 0, 0], &[3, 0]] {
+            assert!(Cursor { bytes }.reference().is_err());
+        }
+    }
+
     /// Every kind of target, read back, writes the bytes it was read from: nothing the row
     /// holds is lost or altered on the way through, a not-a-number and a negative zero included.
     /// And an observation or a text many rows read is written once and read back as one.
@@ -1519,7 +1746,7 @@ mod tests {
         let read = open_segment(&bytes).expect("sealed segment opens");
         assert_eq!((read.origin, read.segment, read.end), (origin(), 0, end()));
         assert_eq!(read.rows.len(), all.len());
-        let again: Vec<(Example, Option<f32>)> =
+        let again: Vec<(Example, Option<Reference>)> =
             read.rows.into_iter().map(|row| (row.example, row.table)).collect();
         assert_eq!(sealed(&again), bytes);
         let observation_of = |example: &Example| match &example.target {
@@ -1552,7 +1779,7 @@ mod tests {
     fn a_set_reads_back_in_order_and_says_whether_it_was_finished() {
         // Row by row, each sealed alone: a segment is whole in itself, so an observation two
         // segments' rows read is written in both and comes back as two.
-        let alone = |rows: Vec<(Example, Option<f32>)>| -> Vec<Vec<u8>> {
+        let alone = |rows: Vec<(Example, Option<Reference>)>| -> Vec<Vec<u8>> {
             rows.into_iter().map(|row| sealed(&[row])).collect()
         };
         let whole = alone(examples());
@@ -1610,6 +1837,27 @@ mod tests {
         );
         // And a set is written once: a second writer on its directory is refused.
         assert!(Writer::create(&dir, origin(), 4).is_err());
+        fs::remove_dir_all(&dir).expect("clear");
+    }
+
+    #[test]
+    fn a_checkpoint_needs_the_same_evidence_at_the_same_cut() {
+        let dir = scratch("ancestry");
+        written(&dir, 2, true);
+        let mut reader = Reader::open(&dir).expect("open");
+        let cut = reader.boundary(0).expect("first").clone();
+        let mut other = cut.prefix;
+        other[0] ^= 1;
+        assert!(reader.check_prefix([9; 32], cut.through, cut.prefix).is_ok());
+        assert!(reader.check_prefix([9; 32], cut.through, other).is_err());
+        assert!(reader.check_prefix([9; 32], cut.through - 1, cut.prefix).is_err());
+        // A checkpoint the writer itself resumed need not coincide with a segment end.
+        assert!(reader.check_prefix([4; 32], 2, other).is_ok());
+        assert!(reader.check_prefix([9; 32], 2, other).is_err());
+        assert!(reader.check_prefix([4; 32], 3, other).is_err());
+        // A manifest cannot move the boundary of an otherwise intact segment.
+        reader.segments[0].end.prefix = other;
+        assert!(reader.segment(0).is_err());
         fs::remove_dir_all(&dir).expect("clear");
     }
 

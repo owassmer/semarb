@@ -17,11 +17,10 @@
 //! At `--rate 0` the reader and its pooling are fixed for the run, and every step and every read
 //! takes each text's reading from one coder of those weights, found where `--readings` keeps them
 //! or read once: the steps teach the rest of the network over the readings the set's pass read.
-use super::score::{label, Report};
-use exact::num::Q;
+use super::score::{label, Filled, Outcome, Report};
 use latent::world::{
-    dataset::{Reader, Row},
-    device, value, Architecture, Example, Lesson, Measure, Query, Target, Trainer,
+    dataset::{Reader, Reference, Row},
+    device, Architecture, Example, Lesson, Query, Target, Trainer,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -174,26 +173,11 @@ fn order(epoch: u64, segment: u64, rows: &[Option<Row>]) -> Result<Vec<usize>, S
     Ok(keyed.into_iter().flat_map(|(_, places)| places).collect())
 }
 
-/// How much of the order filled, as the score reads it: none and all decided exactly on the
-/// quantities, a part as its fraction.
-fn filled_fraction(filled: &Q, query: &Query) -> Result<f32, String> {
-    let quantity = &query.action.as_ref().ok_or("a fill without its order")?.quantity;
-    if filled.is_zero() {
-        Ok(0.)
-    } else if filled == quantity {
-        Ok(1.)
-    } else {
-        let ratio = proposer::qmath::q_div(filled, quantity).map_err(|e| e.to_string())?;
-        value(&ratio)
-    }
-}
-
-/// A held-out row waiting to be read: its query, what it came to, the table's read.
+/// A forecast and the outcome it will be scored on.
 struct Held {
     query: Query,
-    truth: f32,
-    table: Option<f32>,
-    cell: Option<latent::world::Cell>,
+    outcome: Outcome,
+    table: Option<Reference>,
 }
 
 /// When each segment's labels had all matured: by segment, the latest maturity stamp (observation
@@ -288,9 +272,12 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
     let mut trainer = match &options.resume {
         Some(checkpoint) => {
             let (trainer, digest) = Trainer::resume(&options.reader, device, checkpoint)?;
-            if trainer.lineage().through.is_none_or(|c| c > through) {
+            let lineage = trainer.lineage();
+            let cut = lineage.through.ok_or("checkpoint without cut")?;
+            if cut > through {
                 return Err("checkpoint trained past the training evidence".into());
             }
+            set.check_prefix(digest, cut, lineage.prefix)?;
             resumed = Some(digest);
             trainer
         }
@@ -456,11 +443,15 @@ fn score_held_out(
         let mut held = Vec::new();
         let mut lessons: Vec<Arc<Lesson>> = Vec::new();
         for row in set.segment(segment)? {
-            let Example { target, .. } = row.example;
+            let Example { target, usable } = row.example;
+            let issued = target.cut()?;
+            if issued >= usable || usable > set.boundary(segment)?.through {
+                return Err("held-out label outside its evidence interval".into());
+            }
             // Observed by the cut, labelled after it: its features were inside the training
             // evidence, so a read of it is not prospective, and its label was not, so no step
             // took it.
-            if target.cut()? <= through {
+            if issued <= through {
                 report.overlap_with_training += 1;
                 continue;
             }
@@ -468,36 +459,23 @@ fn score_held_out(
                 Target::Scalar { query, value, cell } => {
                     // The response at an intermediate realized fraction is not a read anyone
                     // could have asked for before the fill.
-                    let partial = match query.measure {
-                        Measure::BidGiven { fraction } | Measure::AskGiven { fraction } => {
-                            fraction > 0. && fraction < 1.
-                        }
-                        Measure::Bid
-                        | Measure::Ask
-                        | Measure::Print
-                        | Measure::Settlement
-                        | Measure::Fill
-                        | Measure::Entry
-                        | Measure::Exit => false,
-                    };
-                    if partial {
+                    if super::score::partial(query.measure) {
                         report.conditional_partial += 1;
                     } else {
                         held.push(Held {
                             query,
-                            truth: value,
+                            outcome: Outcome::Scalar { value, cell },
                             table: row.table,
-                            cell,
                         });
                     }
                 }
                 Target::Fill { query, filled } => {
-                    let truth = filled_fraction(&filled, &query)?;
+                    let order = query.action.as_ref().ok_or("a fill without its order")?;
+                    let outcome = Outcome::Fill(Filled::of(&filled, &order.quantity)?);
                     held.push(Held {
                         query,
-                        truth,
+                        outcome,
                         table: row.table,
-                        cell: None,
                     });
                 }
                 Target::Reading(lesson) => {
@@ -521,10 +499,13 @@ fn score_held_out(
         for batch in held.chunks(options.batch) {
             let queries: Vec<Query> = batch.iter().map(|h| h.query.clone()).collect();
             let estimates = trainer.predict(&queries)?;
+            if estimates.len() != batch.len() {
+                return Err("prediction count differs from the held-out queries".into());
+            }
             for (row, estimate) in batch.iter().zip(estimates) {
                 report.predictions += 1;
                 *report.targets.entry(label(&row.query)).or_default() += 1;
-                report.score(&row.query, estimate, row.truth, row.table, row.cell)?;
+                report.score(&row.query, estimate, row.outcome, row.table)?;
             }
         }
         for batch in lessons.chunks(options.batch) {

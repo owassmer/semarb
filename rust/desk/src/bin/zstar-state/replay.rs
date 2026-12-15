@@ -1,7 +1,7 @@
 use super::observed::{latency::Routes, Action, ActionId, Emitted, Fold, Grid, Kind, Table};
 use super::{
     sample::{Draw, Sampler},
-    score::{label, Report},
+    score::{label, Filled, Outcome, Report},
     Options,
 };
 use intake::bus::{Receipt, Replica};
@@ -10,7 +10,7 @@ use latent::world::{Basis, Intervention};
 mod actions;
 use exact::name::Agreement;
 use exact::num::{Sign, Q};
-use latent::world::dataset;
+use latent::world::dataset::{self, Reference};
 use latent::world::{
     device, lesson_usable, record_seq, value, Award, Cell, Estimate, Example, History, Learned,
     Lesson, Measure, Native, Observation, Processor, Query, Target, Trainer,
@@ -41,7 +41,7 @@ use view::{scoped_key, Event, Key, Transition};
 struct Pending {
     query: Query,
     estimate: Option<Estimate>,
-    table: Option<f32>,
+    table: Option<Reference>,
     /// The grid the read's listing is priced on, as of its issue: its label is a cell of it.
     grid: Option<Arc<Grid>>,
 }
@@ -171,6 +171,7 @@ struct Run {
     fixed: BTreeSet<Key>,
     panel: Fold,
     table: Table,
+    benchmarks: super::benchmark::Benchmarks,
     active: BTreeMap<ActionId, actions::Experiment>,
     /// System One, folded on every transition: what it reads of each listing, and the lessons
     /// each settlement teaches its reader.
@@ -387,7 +388,7 @@ impl Run {
         &mut self,
         query: &Query,
         p: Estimate,
-        table: Option<f32>,
+        table: Option<Reference>,
         id: Option<ActionId>,
     ) -> Result<(), String> {
         self.report.predictions += 1;
@@ -409,6 +410,13 @@ impl Run {
                 | Measure::Entry
                 | Measure::Exit => None,
             };
+            let table = table.map(|reference| match reference {
+                Reference::Fraction(fraction) => json!({"fraction":fraction}),
+                Reference::Fill { fraction, labels, filled, whole } => {
+                    json!({"fraction":fraction,"labels":labels,"filled":filled,"whole":whole})
+                }
+                Reference::Price { steps, labels } => json!({"steps":steps,"labels":labels}),
+            });
             let body = json!({"mean":p.mean,"deviation":p.deviation,"df":p.df,"fill":p.fill,"market":query.anchors(),"table":table,"horizon_ns":query.horizon_ns,"action":order,"action_id":id,"conditional_fraction":conditional});
             // This is a spool, never a receipt. Only a sequencer acknowledgment
             // can turn it into a prospective live read.
@@ -425,7 +433,7 @@ impl Run {
     fn issue(
         &mut self,
         query: Query,
-        table: Option<f32>,
+        table: Option<Reference>,
         grid: Option<Arc<Grid>>,
     ) -> Result<Pending, String> {
         let test = self
@@ -462,6 +470,15 @@ impl Run {
         })
     }
     fn reveal(&mut self, p: Pending, usable: u64, y: Option<&Q>) -> Result<(), String> {
+        self.reveal_mark(p, usable, y, None)
+    }
+    fn reveal_mark(
+        &mut self,
+        p: Pending,
+        usable: u64,
+        y: Option<&Q>,
+        history: Option<u64>,
+    ) -> Result<(), String> {
         let Some(exact) = y else {
             self.report.censored += 1;
             return Ok(());
@@ -469,10 +486,11 @@ impl Run {
         if p.query.observation.cut >= usable {
             return Err("label at or before evidence".into());
         }
-        if self.previous.is_some_and(|c| usable <= c) {
+        // An inherited prefix warms the same price table on resume.
+        let previous = self.previous.is_some_and(|c| usable <= c);
+        if previous && history.is_none() {
             return Ok(());
         }
-        let y = value(exact)?;
         let cell = if p.query.bounded().is_some() {
             None
         } else {
@@ -484,6 +502,13 @@ impl Run {
                 }
             }
         };
+        if let (Some(first), Some(cell), Some((_, true))) = (history, cell, p.query.frame()) {
+            self.benchmarks.observe(first, p.query.measure, cell.value)?;
+        }
+        if previous {
+            return Ok(());
+        }
+        let y = value(exact)?;
         *self.report.targets.entry(label(&p.query)).or_default() += 1;
         if let Some(rows) = &mut self.rows {
             let example = Example {
@@ -506,7 +531,11 @@ impl Run {
             });
             // Finish the entire transition before closing a minibatch.
         } else if let Some(prediction) = p.estimate {
-            self.report.score(&p.query, prediction, y, p.table, cell)?;
+            self.report.score(&p.query, prediction, Outcome::Scalar { value: y, cell }, p.table)?;
+        } else if super::score::partial(p.query.measure)
+            && self.report.trained_through.is_some_and(|c| p.query.observation.cut > c)
+        {
+            self.report.conditional_partial += 1;
         } else {
             self.report.overlap_with_training += 1;
         }
@@ -1397,6 +1426,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     let mut run = Run {
         panel,
         table: Table::default(),
+        benchmarks: super::benchmark::Benchmarks::default(),
         active: BTreeMap::new(),
         options,
         engine,
