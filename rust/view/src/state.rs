@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod funding;
+mod orders;
+pub use orders::Executions;
 pub mod keeper;
 mod physical;
 mod claims;
@@ -663,7 +665,7 @@ pub struct AccountLedger {
     pub account: String,
     pub asset: Asset,
     pub postings: BTreeMap<String, PostingRecord>,
-    pub fills: BTreeMap<String, FillRecord>,
+    pub fills: Executions,
     pub orders: BTreeMap<String, OrderRecord>,
     /// Nonterminal exchange order ids, indexed independently of whether
     /// their governing terms have arrived or the order has a client id.
@@ -719,7 +721,7 @@ impl AccountLedger {
             account,
             asset,
             postings: BTreeMap::new(),
-            fills: BTreeMap::new(),
+            fills: Executions::default(),
             orders: BTreeMap::new(),
             live_orders: BTreeSet::new(),
             order_cancellations: BTreeMap::new(),
@@ -907,17 +909,11 @@ impl AccountLedger {
     /// Returns `None` when `order_id` is absent from this account's order table.
     pub fn check_order_cumulative(&self, order_id: &str) -> Option<Cumulative> {
         let order = self.orders.get(order_id)?;
-        let fill_qtys: Vec<Q> = self
-            .fills
-            .values()
-            .filter(|f| f.order_id == order_id)
-            .map(|f| f.qty.clone())
-            .collect();
         let stated_filled = match &order.filled {
             Some(q) => Opt::Some { value: q.clone() },
             None => Opt::None,
         };
-        Some(cumulative(&stated_filled, order.terminal, &fill_qtys))
+        Some(self.fills.compare(order_id, &stated_filled, order.terminal))
     }
 
     /// The available figure stated at a covered cut: in the reply that also stated the covered
@@ -1648,7 +1644,7 @@ pub struct View {
     recoveries: recovery::Recoveries,
     /// Map `(origin, account, exchange_order_id) -> client_order_id` populated from order statuses
     /// so late exchange fills and cancel-relief checks resolve their custody reserve deterministically.
-    order_id_to_client: BTreeMap<(String, String, String), String>,
+    order_id_to_client: orders::NativeOrders,
     // (origin, account, API client, native address) -> permanent order identities.
     order_addresses: BTreeMap<(String, String, String, String), BTreeSet<String>>,
     /// Conservative sentinel retaining `(asset, worst_loss)` for orders released on an observed
@@ -2974,7 +2970,7 @@ impl View {
                             }
                         }
                         None => {
-                            ledger.fills.insert(
+                            ledger.fills.record(
                                 trade_id.clone(),
                                 FillRecord {
                                     trade_id: trade_id.clone(),
@@ -3194,9 +3190,9 @@ impl View {
                     ledger.orders.insert(order_id.clone(), record);
                 }
                 if identified {
-                    self.order_id_to_client
-                        .entry((origin.clone(), account.clone(), order_id.clone()))
-                        .or_insert(resolved_cid.clone());
+                    self.order_id_to_client.bind(
+                        (origin.clone(), account.clone(), order_id.clone()), resolved_cid.clone(),
+                    );
                     let terminal = ledger.orders.get(order_id).is_some_and(|o| o.terminal);
                     let rkey = (origin.clone(), account.clone(), resolved_cid);
                     self.restore_named_reserve(&rkey);
@@ -6508,11 +6504,10 @@ impl View {
         account: &str,
         client_order_id: &str,
     ) -> Option<String> {
-        let mut matches = self.order_id_to_client.iter().filter_map(|((o, a, id), client)| {
-            (o == origin && a == account && client == client_order_id).then_some(id)
-        });
+        let key = (origin.to_owned(), account.to_owned(), client_order_id.to_owned());
+        let mut matches = self.order_id_to_client.ids(&key);
         let id = matches.next()?;
-        matches.next().is_none().then(|| id.clone())
+        matches.next().is_none().then(|| id.to_owned())
     }
 
     /// Look up the desk/custody `client_order_id` bound to `(origin, account, order_id)` (including
@@ -8654,6 +8649,45 @@ mod tests {
                 fold.apply(3, stamp(3), second);
                 fold.apply(4, stamp(4), &rejected);
                 assert!(fold.open_reserves()[&key].worst_debit == Q::one());
+            }
+        }
+    }
+
+    #[test]
+    fn native_order_totals_and_ambiguous_names_survive_restore() {
+        use crate::encoding::{decode_all, Encoded};
+        let mut fold = crate::Folded::default();
+        let order = |id: &str| Event::OrderState {
+            origin: "venue".into(), account: "account".into(), client_order_id: "same".into(),
+            asset: usd(), listing: mkt("open"), order_id: id.into(),
+            side: Side::Buy, intent: OrderIntent::BuyLong, limit: Q::one(), qty: Q::from_u64(3),
+            filled: Some(Q::from_u64(3)), terminal: true, status: "filled".into(),
+        };
+        let fill = |id: &str, trade: &str, qty| Event::Fill {
+            origin: "venue".into(), account: "account".into(), asset: usd(),
+            listing: mkt("open"), order_id: id.into(), trade_id: trade.into(),
+            side: Side::Buy, intent: OrderIntent::BuyLong, price: Q::one(),
+            qty: Q::from_u64(qty), fee: Q::zero(),
+        };
+        fold.apply(1, stamp(1), &order("a"));
+        fold.apply(2, stamp(2), &fill("a", "second", 2));
+        assert_eq!(fold.exchange_order_id_for("venue", "account", "same").as_deref(), Some("a"));
+        fold.apply(3, stamp(3), &order("b"));
+        fold.apply(4, stamp(4), &fill("b", "other", 3));
+        fold.apply(5, stamp(5), &fill("a", "second", 2));
+        let mut bytes = Vec::new();
+        fold.encode(&mut bytes);
+        let mut resumed: crate::Folded = decode_all(&bytes).unwrap();
+        for state in [&mut fold, &mut resumed] {
+            assert!(state.exchange_order_id_for("venue", "account", "same").is_none());
+            let verdict = state.account("venue", "account", &usd()).unwrap().check_order_cumulative("a");
+            assert!(matches!(verdict, Some(Cumulative::Differs { summed, fills: 1, .. }) if summed == Q::from_u64(2)));
+            state.apply(6, stamp(6), &fill("a", "first", 1));
+            let ledger = state.account("venue", "account", &usd()).unwrap();
+            for id in ["a", "b"] {
+                let quantities: Vec<_> = ledger.order_fills(id).map(|f| f.qty.clone()).collect();
+                let dense = cumulative(&Opt::Some { value: Q::from_u64(3) }, true, &quantities);
+                assert!(ledger.check_order_cumulative(id) == Some(dense));
             }
         }
     }

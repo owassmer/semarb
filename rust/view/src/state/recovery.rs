@@ -574,7 +574,7 @@ impl View {
         }
         let listing = scoped_key(order.listing.id());
         let position = positions.positions.get(&listing)?;
-        for fill in ledger.fills.values().filter(|fill| fill.order_id == id) {
+        for fill in ledger.order_fills(id) {
             if fill.cut > cut || !position.received.iter().any(|(posting, at)| {
                 *at <= cut && positions.posting_inputs.get(posting).is_some_and(|fact| {
                     fact.order_id.as_deref() == Some(id)
@@ -647,9 +647,9 @@ impl View {
             dispatch_status: Some(DispatchOutcome::Accepted),
             terminal_filled_cut: None,
         };
-        self.order_id_to_client
-            .entry((key.0.clone(), key.1.clone(), held.order_id.to_owned()))
-            .or_insert(key.2.clone());
+        self.order_id_to_client.bind(
+            (key.0.clone(), key.1.clone(), held.order_id.to_owned()), key.2.clone(),
+        );
         self.recoveries
             .limits
             .insert(key.clone(), (held.qty.clone(), held.limit.clone()));
@@ -892,7 +892,7 @@ impl View {
         {
             return false;
         }
-        ledger.fills.values().filter(|f| f.order_id == id).all(|f| {
+        ledger.order_fills(id).all(|f| {
             f.side == order.side
                 && f.intent == order.intent
                 && f.listing == order.listing
@@ -1035,9 +1035,7 @@ impl View {
                 || intent.order_intent.is_some() || entries.values().any(|(old, _)| *old == key)
         } else {
             self.order_id_to_client.get(&native).is_some_and(|c| c != &key.2)
-                || self.order_id_to_client.iter().any(|((o, a, n), c)| {
-                    o == &key.0 && a == &key.1 && c == &key.2 && n != id
-                })
+                || self.order_id_to_client.ids(&key).any(|native| native != id)
         };
         if id.is_empty()
             || intent.dispatch_status != Some(DispatchOutcome::Accepted)
@@ -1057,8 +1055,7 @@ impl View {
             self.apply_exercise(&native, cut);
             return Ok(());
         }
-        self.order_id_to_client
-            .insert(native.clone(), key.2.clone());
+        self.order_id_to_client.bind(native.clone(), key.2.clone());
         self.recoveries
             .entries
             .insert(native, (key, [request, reply]));
@@ -1138,7 +1135,7 @@ impl View {
             submitted.order_intent = Some(intent);
         }
         self.recoveries.limits.insert(key.clone(), (quantity.clone(), limit));
-        self.order_id_to_client.insert(native.clone(), key.2.clone());
+        self.order_id_to_client.bind(native.clone(), key.2.clone());
         self.recoveries.entries.insert(native, (key.clone(), sources));
         self.refresh_recovery(&key.0, &key.1, cut);
     }
@@ -1247,26 +1244,19 @@ impl View {
             .is_some_and(|((o, a, _), _)| o == origin && a == account)
     }
     pub(super) fn names_any_order(&self, key: &ReserveKey) -> bool {
-        self.order_id_to_client.iter().any(|((origin, account, _), client)| {
-            origin == &key.0 && account == &key.1 && client == &key.2
-        })
+        self.order_id_to_client.ids(key).next().is_some()
     }
 
     /// A cash-only closure can be stated independently by the keeper. Native
     /// order identity is resolved in its own namespace, never by comparing the
     /// literal spelling of the client tag with an exchange order number.
     pub(super) fn posting_order<'a>(&'a self, key: &'a ReserveKey) -> Option<&'a str> {
-        let mut ids = self
-            .order_id_to_client
-            .iter()
-            .filter_map(|((o, a, id), cid)| {
-                (o == &key.0 && a == &key.1 && cid == &key.2).then_some(id.as_str())
-            });
+        let mut ids = self.order_id_to_client.ids(key);
         let id = ids.next();
         if ids.next().is_some() {
             return None;
         }
-        if id.is_none() && self.order_id_to_client.contains_key(key) {
+        if id.is_none() && self.order_id_to_client.get(key).is_some() {
             return None;
         }
         // A direct client-scoped instruction has no separate venue namespace.
@@ -1320,7 +1310,7 @@ impl View {
         {
             return None;
         }
-        for fill in ledger.fills.values().filter(|fill| fill.order_id == order_id) {
+        for fill in ledger.order_fills(order_id) {
             if (!is_held && fill.cut <= *sent)
                 || fill.intent != order.intent
                 || fill.listing != order.listing
@@ -1361,9 +1351,8 @@ impl View {
                     .any(|(pid, (o, _))| o == order_id && post_adoption(pid))
                 || (is_held
                     && ledger
-                        .fills
-                        .values()
-                        .any(|f| f.order_id == order_id && f.cut > *sent))
+                        .order_fills(order_id)
+                        .any(|f| f.cut > *sent))
             {
                 return None;
             }

@@ -293,6 +293,18 @@ theorem sum_postings_spec (postings : Slice num.Q) (B : Nat)
       exact ⟨htwf, by simpa [hieq] using ht, by simpa [hieq] using htl⟩
   · exact ⟨by simp, hzwf, by simp [hz], by simp [hzlimbs]⟩
 
+/-- Extending one native order by one distinct execution agrees with a
+fresh sum of its whole trade partition, including after checkpoint restore. -/
+theorem execution_prefix_step (history : List num.Q) (prior fill : num.Q)
+    (pair : Slice num.Q) (B : Nat) (shape : pair.val = [prior, fill])
+    (hprior : absQ prior = (history.map absQ).sum)
+    (hwf : ∀ q ∈ pair.val, QWF q) (resources : SumResources pair B) :
+    conservation.sum_postings pair ⦃ total =>
+      QWF total ∧ absQ total = ((history ++ [fill]).map absQ).sum ⦄ := by
+  refine spec_mono (sum_postings_spec pair B hwf resources) ?_
+  intro total h
+  exact ⟨h.1, by simp [h.2.1, shape, hprior]⟩
+
 /-- The conservation law's comparison (ACCEPTANCE B2): a later statement is explained by the
 established figure plus every posting since exactly when the extracted check establishes it, and
 a residual in either direction is refuted with its magnitude. -/
