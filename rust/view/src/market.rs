@@ -781,6 +781,7 @@ type Slots = HashMap<String, HashMap<Vec<u8>, HashMap<Vec<u8>, usize>>>;
 /// Receipt application only sets a bit and appends to a reusable vector.
 #[derive(Clone, Default)]
 struct ChangedSlots {
+    series: BTreeSet<(crate::Key, crate::Key)>,
     marked: Vec<bool>,
     pending: Vec<usize>,
 }
@@ -1320,6 +1321,8 @@ impl Market {
 
     /// One tick of a published series: the latest by its stated instant stands.
     pub fn tick(&mut self, key: StreamTickKey, state: StreamTickState) {
+        // Even an older valid_at can replace the physical cell behind a grant.
+        self.changed.series.insert((key.0.clone(), key.1.clone()));
         match self.ticks.get_mut(&key) {
             Some(existing) => {
                 let older = match (&existing.valid_at, &state.valid_at) {
@@ -1768,7 +1771,7 @@ mod tests {
         let mut freeze = |f: &mut Folded| {
             let changed = f.market.take_changed_slots();
             let cut = f.cut_u64();
-            let snapshot = clocks.freeze(&f.market, cut, &changed, &BTreeSet::new());
+            let snapshot = clocks.freeze(&mut f.market, cut, &changed);
             let rebuilt = MarketClocks::at(&f.market, cut);
             for code in ["A", "B", "C", "rest"] {
                 assert_eq!(snapshot.observed(&key(code)), rebuilt.observed(&key(code)));
@@ -1823,7 +1826,8 @@ mod tests {
                 unit: UnitSpec::of(Dimension::Asset { asset: Asset::of(Scoped::of(b"iso", b"USD")) },
                     Denominator::One, PosQ::one()),
             });
-            clocks.freeze(&f.market, f.cut_u64(), &BTreeSet::new(), &BTreeSet::from([key.clone()]))
+            let cut = f.cut_u64();
+            clocks.freeze(&mut f.market, cut, &BTreeSet::new())
         };
         let one = publish(1, "a");
         let updated = publish(2, "a");
@@ -1833,6 +1837,12 @@ mod tests {
         assert_eq!(updated.measurement(&key, 3), Some(2));
         assert_eq!(updated.measurement(&key, 2), None);
         assert_eq!(ambiguous.stream(&key), None);
+        for snapshot in [&one, &updated, &ambiguous] {
+            assert_eq!(snapshot.changed_series(), &BTreeSet::from([key.clone()]));
+        }
+        let cut = f.cut_u64();
+        assert!(clocks.freeze(&mut f.market, cut, &BTreeSet::new()).changed_series().is_empty());
+        assert_eq!(MarketClocks::at(&f.market, cut).changed_series(), &BTreeSet::from([key]));
     }
 
     #[test]
@@ -2130,6 +2140,7 @@ impl crate::encoding::Encoded for Market {
         }
         Ok(Market {
             changed: ChangedSlots {
+                series: BTreeSet::new(),
                 marked: vec![true; cells.len()],
                 pending: (0..cells.len()).collect(),
             },

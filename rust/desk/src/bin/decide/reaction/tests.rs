@@ -342,10 +342,9 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     let mut clock_index = view::market::MarketClockIndex::default();
     let book_key = (origin.to_owned(), view::scoped_key(listing.id()));
     let stream_key = (view::scoped_key(party.id()),view::scoped_key(quantity.id()));
-    let mut dirty = super::Dirty { reset: true, ..Default::default() };
     let changed = market.take_changed_slots();
-    let clocks = clock_index.freeze(&market, priced.cut, &changed, &dirty.series);
-    snapshot.refresh(&market, &mut source, &mut dirty, &changed).unwrap();
+    let clocks = clock_index.freeze(&mut market, priced.cut, &changed);
+    snapshot.refresh(&market, &mut source, &clocks, &changed).unwrap();
     snapshot.freeze(&priced, version, clocks).unwrap();
     assert_eq!(snapshot.clocks.observed(&book_key).unwrap(), later.monotonic_ns);
     let rebuilt = view::market::MarketClocks::at(&market, priced.cut);
@@ -420,6 +419,7 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
         orders.push(peer);
     }
     let mut made = crate::Made {
+        clocks: clock_index.freeze(&mut priced_market.clone(), priced.cut, &Default::default()),
         plan: None,
         requests: orders.clone(),
         record: json!({
@@ -430,6 +430,10 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
         at_ns: Q::zero(),
         timing: Value::Null,
     };
+    assert_eq!(made.clocks.cut, snapshot.clocks.cut);
+    assert_ne!(made.clocks.revision, snapshot.clocks.revision);
+    assert!(crate::conditional::prepare(&mut made, &mut source, &mut snapshot).is_err());
+    made.clocks = snapshot.clocks.clone();
     crate::conditional::prepare(&mut made, &mut source, &mut snapshot).unwrap();
     let plan = made.plan.take().unwrap();
     let live_record = made.record.clone();
@@ -496,10 +500,9 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     assert!(socket.try_begin().unwrap().is_none());
     drop(socket);
     let previous = std::sync::Arc::clone(&snapshot.clocks);
-    dirty.series.insert((view::scoped_key(party.id()), view::scoped_key(quantity.id())));
     let changed = market.take_changed_slots();
-    let clocks = clock_index.freeze(&market, priced.cut, &changed, &dirty.series);
-    snapshot.refresh(&market, &mut source, &mut dirty, &changed).unwrap();
+    let clocks = clock_index.freeze(&mut market, priced.cut, &changed);
+    snapshot.refresh(&market, &mut source, &clocks, &changed).unwrap();
     snapshot.freeze(&priced, version, clocks).unwrap();
     assert!(snapshot.priced(&stream, 2, version, age).is_err());
     assert_eq!(snapshot.priced(&depth, 2, version, age).unwrap().sequence, 2);
@@ -510,8 +513,8 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     market.retire_subscription(origin, 7, sibling_id, BookExtent::Full, 0);
     let changed = market.take_changed_slots();
     assert_eq!(changed.len(), 1);
-    let clocks = clock_index.freeze(&market, priced.cut, &changed, &dirty.series);
-    snapshot.refresh(&market, &mut source, &mut dirty, &changed).unwrap();
+    let clocks = clock_index.freeze(&mut market, priced.cut, &changed);
+    snapshot.refresh(&market, &mut source, &clocks, &changed).unwrap();
     snapshot.freeze(&priced, version, clocks).unwrap();
     let rebuilt = view::market::MarketClocks::at(&market, priced.cut);
     assert_eq!(snapshot.clocks.observed(&book_key), rebuilt.observed(&book_key));
@@ -519,8 +522,8 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     assert_eq!(snapshot.clocks.observed(&book_key).unwrap(), stamp.monotonic_ns);
     market.retire_origin(origin);
     let changed = market.take_changed_slots();
-    let clocks = clock_index.freeze(&market, priced.cut, &changed, &dirty.series);
-    snapshot.refresh(&market, &mut source, &mut dirty, &changed).unwrap();
+    let clocks = clock_index.freeze(&mut market, priced.cut, &changed);
+    snapshot.refresh(&market, &mut source, &clocks, &changed).unwrap();
     snapshot.freeze(&priced, version, clocks).unwrap();
     assert!(snapshot.priced(&depth, 2, version, age).is_err());
     assert!(snapshot.clocks.observed(&book_key).is_none());

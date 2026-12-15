@@ -753,10 +753,10 @@ fn declared_program(settlement: &Settlement) -> Result<Result<(Graph, WallAuthor
     if m.determination.is_some() || m.delayed.is_some() {
         return Ok(Err("the venue may substitute or reschedule its award".into()));
     }
-    let Some(witness) = settlement.witnesses.first() else {
+    let evidence = settlement.passages();
+    if evidence.is_empty() {
         return Ok(Err("its terms cite no passage".into()));
-    };
-    let evidence: Vec<PassageText> = witness.passages.to_vec();
+    }
     let key = match payout_key(&settlement.asset) {
         Ok(k) => k,
         Err(_) => return Ok(Err("its payout asset is not named in UTF-8".into())),
@@ -1677,11 +1677,8 @@ impl SystemOne {
     }
 
     /// A catalog query carries every connected reading, including the underlying
-    /// claims of combinations. Empty scope requests the entire relation.
-    pub fn factors(&self, claims: &[exact::name::Agreement]) -> Result<LoweredJointRelation, String> {
-        if claims.is_empty() {
-            return self.lowered();
-        }
+    /// claims of combinations. The catalog handles a full snapshot separately.
+    pub fn factor_scope(&self, claims: &[exact::name::Agreement]) -> Result<BTreeSet<ClauseId>, String> {
         let mut scope = BTreeSet::new();
         let mut pending = Vec::new();
         for claim in claims {
@@ -1711,7 +1708,7 @@ impl SystemOne {
                 }
             }
         }
-        self.lower_changed(&scope)
+        Ok(scope)
     }
 
     /// State on a lowering what the fold keeps beside the graph: each tick-zero kind's counts as
@@ -2538,14 +2535,14 @@ impl SystemOne {
                         Some((_, m)) => m.clone(),
                         None => Q::zero(),
                     };
-                    match (payout_key(&settled.asset), settled.witnesses.first()) {
-                        (Ok(key), Some(witness)) => Some(combination_program(
+                    match payout_key(&settled.asset) {
+                        Ok(key) if !settled.witnesses.is_empty() => Some(combination_program(
                             &read.legs,
                             &misses,
                             key,
-                            witness.passages.to_vec(),
+                            settled.passages(),
                         )?),
-                        (Ok(_), None) | (Err(_), Some(_) | None) => None,
+                        Ok(_) | Err(_) => None,
                     }
                 }
                 (Ok(_), true) | (Err(_), true | false) => None,

@@ -202,6 +202,15 @@ pub struct ObservedCensus {
     pub tick_zero_settled: BTreeMap<String, (u64, u64)>,
 }
 
+/// A forecast frozen before the first trial. An amended determination can
+/// change its score, but cannot substitute a later forecast for it.
+struct Forecast {
+    pool: String,
+    mean: Q,
+    places: Option<u32>,
+    disagreement: Option<bool>,
+}
+
 /// The search's state.
 #[derive(Default)]
 pub struct Observed {
@@ -212,6 +221,7 @@ pub struct Observed {
     groups: BTreeMap<String, Group>,
     /// For each issuer, each term its groups read and how many of them read it.
     pool_terms: BTreeMap<String, BTreeMap<Term, usize>>,
+    forecasts: BTreeMap<ClaimKey, Option<Forecast>>,
     tick_zero: BTreeMap<String, (u64, u64)>,
     /// The group each listing's determination is counted in.
     trialed: BTreeMap<ClaimKey, String>,
@@ -642,19 +652,25 @@ impl Observed {
         let Some(stated) = self.listings.get(claim) else {
             return false;
         };
-        let pool = stated.pool.clone();
-        let own = self.groups.get(&key).and_then(|g| g.reads.clone());
-        // Read at tick zero just before this settlement: held to it, and counted.
-        if own.is_none() {
-            if let Some((series, (shape, places))) = self.among_its_issuers(stated) {
-                if let Some(mean) = shape.span(stated).and_then(|span| self.statistic(&series, span, &shape)) {
-                    self.changed_pools.insert(pool.clone());
-                    let entry = self.tick_zero.entry(pool).or_insert((0, 0));
-                    entry.0 += 1;
-                    if !rounds_to(&mean, value, places) {
-                        entry.1 += 1;
-                    }
-                }
+        if !self.forecasts.contains_key(claim) {
+            let prediction = if self.groups.get(&key).is_some_and(|g| g.reads.is_some()) {
+                None
+            } else {
+                self.among_its_issuers(stated).and_then(|(series, (shape, places))| {
+                    let mean = self.statistic(&series, shape.span(stated)?, &shape)?;
+                    Some(Forecast { pool: stated.pool.clone(), mean, places, disagreement: None })
+                })
+            };
+            self.forecasts.insert(claim.clone(), prediction);
+        }
+        if let Some(Some(prediction)) = self.forecasts.get_mut(claim) {
+            if prediction.pool == stated.pool {
+                let missed = !rounds_to(&prediction.mean, value, prediction.places);
+                prediction.disagreement = Some(missed);
+                self.changed_pools.insert(stated.pool.clone());
+                let entry = self.tick_zero.entry(stated.pool.clone()).or_default();
+                entry.0 += 1;
+                entry.1 += u64::from(missed);
             }
         }
         self.trial(&key, claim, value, decimals);
@@ -688,6 +704,18 @@ impl Observed {
     /// Take a listing's trial out of the group it was counted in: the group's windows are
     /// searched again from its other listings' trials, and a group left with none is gone.
     pub(super) fn retract(&mut self, claim: &ClaimKey) {
+        if let Some(Some(prediction)) = self.forecasts.get_mut(claim) {
+            if let Some(missed) = prediction.disagreement.take() {
+                self.changed_pools.insert(prediction.pool.clone());
+                if let Some(score) = self.tick_zero.get_mut(&prediction.pool) {
+                    score.0 -= 1;
+                    score.1 -= u64::from(missed);
+                    if score.0 == 0 {
+                        self.tick_zero.remove(&prediction.pool);
+                    }
+                }
+            }
+        }
         let Some(key) = self.trialed.remove(claim) else {
             return;
         };

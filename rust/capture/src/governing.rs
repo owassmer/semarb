@@ -110,6 +110,10 @@ impl GoverningUrlCache {
                 let Ok(v) = serde_json::from_str::<Value>(line) else {
                     continue;
                 };
+                if let Some(url) = v.get("unavailable").and_then(Value::as_str) {
+                    map.remove(url);
+                    continue;
+                }
                 let (
                     Some(url),
                     Some(sha_hex),
@@ -254,6 +258,17 @@ impl GoverningUrlCache {
         drop(guard);
     }
 
+    fn unavailable(&self, url: &str) -> Result<(), String> {
+        let mut entries = self.entries.lock().expect("url cache mutex");
+        if entries.remove(url).is_some() {
+            let mut file = OpenOptions::new().create(true).append(true).open(&self.path)
+                .map_err(|e| format!("open governing cache: {e}"))?;
+            writeln!(file, "{}", json!({"unavailable": url}))
+                .map_err(|e| format!("invalidate governing cache: {e}"))?;
+        }
+        Ok(())
+    }
+
     /// Update only `last_checked_unix_ns` in memory after a `304 Not Modified` validation.
     pub fn touch_checked(&self, url: &str, now_ns: u64) {
         let mut guard = self.entries.lock().expect("url cache mutex");
@@ -271,6 +286,9 @@ pub struct GoverningQueue {
 
 struct QueueInner {
     pending: VecDeque<GoverningFetchJob>,
+    // One deadline per URL, independent of how many parents name it.
+    refresh: BTreeMap<(u64, String), Option<String>>,
+    scheduled: BTreeSet<String>,
     // Each edition of a referring document supplies its own evidence edge.
     seen: BTreeSet<(String, Option<String>, Option<String>)>,
 }
@@ -280,6 +298,8 @@ impl GoverningQueue {
         Self {
             inner: Mutex::new(QueueInner {
                 pending: VecDeque::new(),
+                refresh: BTreeMap::new(),
+                scheduled: BTreeSet::new(),
                 seen: BTreeSet::new(),
             }),
             wake,
@@ -427,8 +447,31 @@ impl GoverningQueue {
         added
     }
 
-    fn pop_next(&self) -> Option<GoverningFetchJob> {
+    fn schedule(&self, job: &GoverningFetchJob, checked: u64) {
         let mut guard = self.inner.lock().expect("governing queue mutex");
+        if guard.scheduled.insert(job.url.clone()) {
+            let due = checked.saturating_add(DETAIL_REFRESH_NS);
+            guard.refresh.insert((due, job.url.clone()), job.governor_origin.clone());
+        }
+    }
+
+    fn pop_next(&self) -> Option<GoverningFetchJob> {
+        self.pop_at(clock::now().wall_ns)
+    }
+
+    fn pop_at(&self, now: u64) -> Option<GoverningFetchJob> {
+        let mut guard = self.inner.lock().expect("governing queue mutex");
+        while guard.refresh.first_key_value().is_some_and(|((due, _), _)| *due <= now) {
+            let ((_, url), governor_origin) = guard.refresh.pop_first()?;
+            guard.scheduled.remove(&url);
+            guard.pending.push_back(GoverningFetchJob {
+                url,
+                governor_origin,
+                referred_by_url: None,
+                referred_by_sha256_hex: None,
+                force_recheck: true,
+            });
+        }
         guard.pending.pop_front()
     }
 
@@ -965,7 +1008,7 @@ fn fetch_and_record_governing_job_pooled(
                                 entry.etag.clone(),
                                 entry.last_modified.clone(),
                                 entry.content_type.clone(),
-                                clock::now().wall_ns,
+                                entry.last_checked_unix_ns,
                                 Some((ru, rs)),
                             );
                         }
@@ -977,11 +1020,7 @@ fn fetch_and_record_governing_job_pooled(
         }
     }
 
-    let extra_headers = if job.force_recheck {
-        Vec::new()
-    } else {
-        conditional_headers_from_cache(cached.as_ref())
-    };
+    let extra_headers = conditional_headers_from_cache(cached.as_ref());
     let gov_origin = match job.governor_origin.as_deref() {
         Some(o) if !o.is_empty() => o,
         _ => "issuer",
@@ -998,6 +1037,9 @@ fn fetch_and_record_governing_job_pooled(
     )?;
 
     if resp.status == 304 {
+        if cached.is_none() || extra_headers.is_empty() {
+            return Err(format!("304 without a verified conditional request for {}", job.url));
+        }
         if let Some(c) = cache {
             c.touch_checked(&job.url, clock::now().wall_ns);
         }
@@ -1006,6 +1048,9 @@ fn fetch_and_record_governing_job_pooled(
 
     let observed_unix_ns = clock::now().wall_ns;
     if resp.status == 404 || resp.status == 410 {
+        if let Some(cache) = cache {
+            cache.unavailable(&job.url)?;
+        }
         let mut obj = serde_json::Map::new();
         obj.insert("source_url".to_owned(), json!(job.url));
         obj.insert("final_url".to_owned(), json!(current_url));
@@ -1695,6 +1740,12 @@ pub fn run_governing_fetcher(
                     job.url.clone(), job.referred_by_url.clone(), job.referred_by_sha256_hex.clone(),
                 ));
                 eprintln!("capture: governing fetch {}: {err}", job.url);
+                queue.schedule(&job, clock::now().wall_ns);
+            } else {
+                let now = clock::now().wall_ns;
+                let checked = cache.entries.lock().expect("url cache mutex")
+                    .get(&job.url).map_or(now, |entry| entry.last_checked_unix_ns.min(now));
+                queue.schedule(&job, checked);
             }
         }
         let _ = poll.wait_wake_only(Duration::from_millis(250));
@@ -1731,6 +1782,29 @@ mod tests {
             Some(1_796_904_000_000_000_000)
         );
         assert_eq!(parse_http_date_unix_ns("invalid"), None);
+    }
+
+    #[test]
+    fn governing_refresh_tracks_one_deadline_per_attachment_across_referrers() {
+        let (_poll, wake) = WakeablePoll::new().expect("wake pipe");
+        let queue = GoverningQueue::new(wake);
+        let url = "https://issuer.example/terms";
+        for revision in ["first", "amended"] {
+            assert!(queue.enqueue_url_with_provenance(
+                url, Some("https://issuer.example/index"), Some(revision), Some("issuer quota"),
+            ));
+            let job = queue.pop_at(0).expect("new provenance");
+            assert_eq!(job.referred_by_sha256_hex.as_deref(), Some(revision));
+            queue.schedule(&job, 0);
+        }
+        assert!(queue.pop_at(DETAIL_REFRESH_NS - 1).is_none());
+        let due = queue.pop_at(DETAIL_REFRESH_NS).expect("amendment check");
+        assert!(due.force_recheck);
+        assert_eq!(due.url, url);
+        assert_eq!(due.governor_origin.as_deref(), Some("issuer quota"));
+        assert!(queue.pop_at(DETAIL_REFRESH_NS).is_none());
+        queue.schedule(&due, DETAIL_REFRESH_NS);
+        assert!(queue.pop_at(2 * DETAIL_REFRESH_NS).is_some());
     }
 
     #[test]
