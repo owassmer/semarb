@@ -139,7 +139,7 @@ impl Statistic {
         tail: [u64; 2],
         running_maximum: Option<(bool, i64)>,
     ) -> Result<Self, Refusal> {
-        if tail[0] >= law.n_window.saturating_sub(tail[1]) {
+        if tail[0].checked_add(tail[1]).is_none_or(|n| n >= law.n_window) {
             return Err("trimming removes the whole fixing");
         }
         let (start, end) = law.program.window_bounds();

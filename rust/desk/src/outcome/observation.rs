@@ -214,7 +214,7 @@ impl Program {
             (5, Some(lo), Some(hi)) => [count(lo)?, count(hi)?],
             _ => return Err("incomplete or unsupported sampling parameters"),
         };
-        if trim[0] >= seconds.unsigned_abs().saturating_sub(trim[1]) {
+        if trim[0].checked_add(trim[1]).is_none_or(|n| n >= seconds.unsigned_abs()) {
             return Err("trimming removes the whole fixing");
         }
         let mut ops = ops.peekable();
@@ -1085,7 +1085,10 @@ impl Stratum {
         let sec_ms = 1000i64;
         let window_ms = template.seconds * sec_ms;
         let end_offset = template.end_ms - template.last_second_ms();
-        let mut t = self.next_ms.unwrap_or(first + window_ms);
+        let mut t = match self.next_ms {
+            Some(next) => next,
+            None => first + window_ms,
+        };
         if t + self.lead_ms > at_ms {
             return;
         }
@@ -1512,8 +1515,10 @@ impl Head {
         let node = path.graph.node(path, &program, at_ms)?;
         let mut law = node.law.clone();
         if law.n_observed < law.n_window {
-            law.history_seconds = path.first_ms().filter(|&t| t < at_ms)
-                .map_or(0.0, |t| fi(at_ms - t) / 1000.0);
+            law.history_seconds = match path.first_ms() {
+                Some(t) if t < at_ms => fi(at_ms - t) / 1000.0,
+                _ => 0.0,
+            };
         }
         let statistic = node.statistic.clone();
         let mut stratum = node.stratum.clone();
@@ -1608,6 +1613,7 @@ impl Head {
 
     /// Update the governing projection relative to the two published
     /// parents. Market conditioning and deadlines always use this issue.
+    #[expect(clippy::too_many_arguments, reason = "the desk passes independently versioned menu and semantic publications alongside the frozen inputs")]
     pub fn laws_incremental(
         &self,
         lowered: &LoweredJointRelation,
@@ -1657,7 +1663,7 @@ impl Head {
         // The shared graph owns the actual trial history. Keep query-local
         // stratum ordinals out of the writer so the frozen head can be borrowed.
         let mut strata = self.strata.clone();
-        let plans::Snapshot { active, mut refusals } = self.plans.resolve(lowered, scoped, changes)?;
+        let plans::Snapshot { active, projection, mut refusals } = self.plans.resolve(lowered, scoped, &view.market, changes)?;
         let mut fixings = Fixings::new();
         let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
             .map_err(|_| "observation: decision time out of range")?;
@@ -1777,7 +1783,7 @@ impl Head {
         joint.extend(&mut laws, &mut refuse);
         drivers.transport(
             lowered,
-            scoped,
+            &projection,
             &mut laws,
             &mut dependencies,
             &mut by_engine,

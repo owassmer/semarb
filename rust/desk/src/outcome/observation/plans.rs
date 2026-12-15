@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use view::{terms::Fixing, Key};
 
 type Name = (String, Key);
+type Active = Arc<BTreeMap<Name, Arc<Plan>>>;
 
 pub(super) struct Plan {
     pub(super) fixing: Fixing,
@@ -50,7 +51,8 @@ pub(super) struct Plans(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     revision: Option<Revision>,
-    active: Arc<BTreeMap<Name, Arc<Plan>>>,
+    projection: Projection,
+    active: Active,
     rejected: BTreeMap<Name, Refusal>,
     counts: BTreeMap<String, u64>,
 }
@@ -80,20 +82,59 @@ impl Changes<'_> {
     }
 }
 
+/// Market cells have immutable listing identities and append-only slots.
+/// Read the current touch directly from the frozen market on every issue.
+#[derive(Clone, Default)]
+pub(super) struct Projection {
+    pub(super) members: Arc<BTreeMap<Key, BTreeSet<String>>>,
+    pub(super) slots: Arc<BTreeMap<Key, Vec<usize>>>,
+    indexed: usize,
+}
+
+impl Projection {
+    fn append(&mut self, market: &view::Market) {
+        let cells = market.cells();
+        if self.indexed > cells.len() {
+            self.indexed = 0;
+            self.slots = Arc::default();
+        }
+        if self.indexed == cells.len() {
+            return;
+        }
+        let slots = Arc::make_mut(&mut self.slots);
+        for (index, cell) in cells.iter().enumerate().skip(self.indexed) {
+            slots
+                .entry(view::scoped_key(cell.listing.id()))
+                .or_default()
+                .push(index);
+        }
+        self.indexed = cells.len();
+    }
+}
+
 pub(super) struct Snapshot {
-    pub(super) active: Arc<BTreeMap<Name, Arc<Plan>>>,
+    pub(super) projection: Projection,
+    pub(super) active: Active,
     pub(super) refusals: BTreeMap<String, u64>,
 }
 
 impl State {
     fn snapshot(&self) -> Snapshot {
         Snapshot {
+            projection: self.projection.clone(),
             active: self.active.clone(),
             refusals: self.counts.clone(),
         }
     }
 
     fn remove(&mut self, key: &Name) {
+        let members = Arc::make_mut(&mut self.projection.members);
+        if let Some(origins) = members.get_mut(&key.1) {
+            origins.remove(&key.0);
+            if origins.is_empty() {
+                members.remove(&key.1);
+            }
+        }
         Arc::make_mut(&mut self.active).remove(key);
         if let Some(why) = self.rejected.remove(key) {
             if let Some(count) = self.counts.get_mut(why) {
@@ -110,6 +151,7 @@ pub(super) struct Input<'a> {
     pub(super) origin: &'a String,
     pub(super) listing: &'a Key,
     pub(super) award: Option<&'a view::terms::MeasuredAward>,
+    pub(super) exchange: bool,
 }
 
 impl Plans {
@@ -117,35 +159,35 @@ impl Plans {
         &self,
         lowered: &LoweredJointRelation,
         scoped: &Scoped,
+        market: &view::Market,
         changes: Option<Changes<'_>>,
     ) -> Result<Snapshot, String> {
         let inputs = scoped
             .menus
             .iter()
             .flat_map(|m| &m.domain.claims)
-            .filter_map(|claim| {
+            .map(|claim| {
                 let settlement = &claim.settlement;
                 if settlement.origin != claim.origin
                     || settlement.listing != claim.listing
                     || settlement.cut > scoped.cut
                 {
-                    return Some(Err("observation: foreign or future settlement"));
+                    return Err("observation: foreign or future settlement");
                 }
-                if matches!(settlement.law, reading::outcome::Law::Exchange(_)) {
-                    return None;
-                }
-                Some(Ok(Input {
+                Ok(Input {
+                    exchange: matches!(settlement.law, reading::outcome::Law::Exchange(_)),
                     origin: &claim.origin,
                     listing: &claim.listing,
                     award: settlement.measurement(),
-                }))
+                })
             });
-        self.update(scoped.cut, &lowered.claims, inputs, changes)
+        self.update(scoped.cut, market, &lowered.claims, inputs, changes)
     }
 
     pub(super) fn update<'a>(
         &self,
         cut: u64,
+        market: &view::Market,
         lowered: &[super::LoweredClaim],
         inputs: impl IntoIterator<Item = Result<Input<'a>, Refusal>>,
         changes: Option<Changes<'_>>,
@@ -191,6 +233,7 @@ impl Plans {
                     origin,
                     listing,
                     award,
+                    exchange,
                 } = input?;
                 if incremental && !listings.contains(listing) {
                     continue;
@@ -200,7 +243,17 @@ impl Plans {
                     continue;
                 }
                 state.remove(&name);
-                let candidates = readings.get(listing).map_or(&[][..], Vec::as_slice);
+                Arc::make_mut(&mut state.projection.members)
+                    .entry(listing.clone())
+                    .or_default()
+                    .insert(origin.clone());
+                if exchange {
+                    continue;
+                }
+                let candidates = match readings.get(listing) {
+                    Some(rows) => rows.as_slice(),
+                    None => &[],
+                };
                 match pricing::bind(listing, award, candidates).and_then(Plan::compile) {
                     Ok(plan) => {
                         Arc::make_mut(&mut state.active).insert(name, Arc::new(plan));
@@ -212,6 +265,7 @@ impl Plans {
                 }
             }
         }
+        state.projection.append(market);
         state.revision = current;
         Ok(state.snapshot())
     }
