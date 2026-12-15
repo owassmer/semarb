@@ -829,12 +829,18 @@ fn run_with(
         };
     let publication = decisions::grants::Publication::new(config.bus.as_ref().map(|bus| (bus.ring.clone(), run_id)));
     let grants = Arc::clone(&publication.grants);
+    let preparation = custody.as_ref().map(|(_, ledger)| orders::prepare::Context {
+        ledger: ledger.clone(),
+        credentials: Arc::clone(&config.credentials),
+        catalog: orders::CatalogClient::new(config.directory.join("catalog"), stop.clone()),
+        stop: stop.clone(),
+    });
     let decision_writer = Arc::clone(&writer);
     let decision_stop = stop.clone();
     match thread::Builder::new()
         .name("decision-records".to_owned())
         .spawn(move || {
-            decisions::serve(decision_submissions, decision_writer, decision_stop, publication);
+            decisions::serve(decision_submissions, decision_writer, decision_stop, publication, preparation);
         }) {
         Ok(handle) => handles.push(handle),
         Err(error) => {

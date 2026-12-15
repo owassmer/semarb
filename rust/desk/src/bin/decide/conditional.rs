@@ -1298,10 +1298,8 @@ pub(super) fn prepare(
             .priced(source, decision.cut, decision.menu, age)
             .map_err(str::to_owned)
     })?;
-    let plan = reaction::Plan::prepare(snapshot, orders, &inputs, market)?;
+    let plan = reaction::Plan::prepare(snapshot, &made.requests, &inputs, market)?;
     commit(made, &inputs, plan.authorizations())?;
-    made.requests
-        .retain(|r| !matches!(r.act, Act::Enter { .. } | Act::RfqQuote { .. }));
     made.plan = Some(plan);
     Ok(())
 }

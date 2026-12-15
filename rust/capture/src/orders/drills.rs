@@ -2308,8 +2308,7 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     );
     assert!(at_venue.try_recv().is_err());
 
-    // Custody asks the catalog for an unpinned listing. Answer from the
-    // declarations on this tape and check the precise refusal at its cut.
+    // An unknown listing fails locally. Exercise cannot ask the catalog.
     let tape_dir = dir.clone();
     let (missing, checked) = mpsc::channel();
     let catalog = super::catalog::test_server::LoopbackCatalog::bind(dir.join("catalog"), move |req| {
@@ -2335,10 +2334,16 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         }
     }).expect("catalog socket");
     let refused = send(&enter("undeclared", b"KXNONE")).expect_err("no such listing");
+    assert_eq!(refused.to_string(), "submission refused: custody_listing_unbound");
+    assert!(checked.try_recv().is_err());
+    let mut client = super::CatalogClient::new(dir.join("catalog"), StopSignal::new());
+    let request = enter("undeclared", b"KXNONE");
+    let view::Act::Enter { listing, .. } = request.act else { unreachable!() };
+    let Err(reason) = client.pin("kalshi", &listing, 0) else { panic!("accepted unknown listing") };
     let cut = checked.try_recv().expect("catalog consulted");
     assert_eq!(
-        refused.to_string(),
-        format!("submission refused: catalog_unknown@{cut}:the catalog holds no declaration of this listing at its cut")
+        reason,
+        format!("catalog_unknown@{cut}:the catalog holds no declaration of this listing at its cut")
     );
     drop(catalog);
     // A cancel of an id this desk holds no open order under is refused the same way.
@@ -2390,7 +2395,17 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     let mut elsewhere = chain;
     elsewhere[0] ^= 1;
     assert_eq!(decisions.send(decision(elsewhere).as_bytes()).expect_err("foreign chain").to_string(), "submission refused: decision_chain_mismatch");
-    decisions.send(decision(chain).as_bytes()).expect("decision");
+    let ack = decisions.send(decision(chain).as_bytes()).expect("decision");
+    let ("recorded", number) = ack.split_once(':').unwrap() else { panic!("decision receipt") };
+    let seq: u64 = number.parse().unwrap();
+    let mut template = Vec::new();
+    view::Exercise { request: canonical, reads: Vec::new() }.encode(&mut template);
+    let prepare = json!({"kind":"prepare_grant", "seq":seq, "requests":[template]});
+    let ready: intake::execution::GrantReady = serde_json::from_str(
+        &decisions.send(prepare.to_string().as_bytes()).expect("prepare"),
+    ).unwrap();
+    assert_eq!(ready.ready, vec!["decided"]);
+    assert!(ready.through > seq);
     let mut changed = decided.clone();
     changed.decision.as_mut().expect("reference").alternative = 1;
     assert_eq!(send(&changed).expect_err("other column").to_string(), "submission refused: decision_reference_mismatch");
@@ -2606,7 +2621,7 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
         host: Some("api.elections.kalshi.com:443".to_owned()),
         credential_account: "drill-key".to_owned(),
         credentialed: true,
-        sessions: BTreeMap::new(),
+        sessions: Default::default(),
     };
     let deadline = now.monotonic_ns + 60_000_000_000;
     let make_req = |id: &str, count: &str, price: &str, debit: &str| {
@@ -4149,20 +4164,26 @@ mod plane1_custody_drills {
                 "expires_monotonic_ns": order.deadline_monotonic_ns,
             }],
         });
-        publication.record(&writer, Record::EconomicDecision {
+        let seq = publication.record(&writer, Record::EconomicDecision {
             cut: tape::record::Seq(cut), schema: tape::record::ECONOMIC_INLINE_SCHEMA,
             payload: serde_json::to_vec(&grant).expect("grant bytes"),
         }, &[snap_env.seq]).expect("publish decision");
-        let ready_by = Instant::now() + Duration::from_secs(5);
+        let mut preparation = super::super::prepare::Context {
+            ledger: ledger.clone(),
+            credentials: cfg.credentials.clone(),
+            catalog: super::super::CatalogClient::new(catalog_path.clone(), stop.clone()),
+            stop: stop.clone(),
+        };
+        let mut template = exercise.clone();
+        view::encoding::GrantTrigger::reset(&mut template);
+        let mut encoded = Vec::new();
+        template.encode(&mut encoded);
+        let prepare = super::super::prepare::Request::Prepare { seq: seq.0, requests: vec![encoded] };
+        let ready = preparation.prepare(&writer, &publication.grants, prepare).unwrap();
+        assert_eq!(ready.ready, vec![order.client_order_id.clone()]);
+        assert!(ready.through > seq.0);
         let key = view::scoped_key(kxka.id());
-        loop {
-            let target = key.clone();
-            if ledger.view_as_folded(move |v| v.held_pin(&target).is_some()).expect("custody") {
-                break;
-            }
-            assert!(Instant::now() < ready_by, "grant did not prepare its listing before the trigger");
-            thread::sleep(Duration::from_millis(1));
-        }
+        assert!(ledger.view_as_folded(move |v| v.held_pin(&key).is_some()).unwrap());
         let mut forged = exercise.clone();
         forged.reads[0].generation += 1;
         let mut bytes = Vec::new();
@@ -4176,7 +4197,26 @@ mod plane1_custody_drills {
         assert_eq!(submitter.send(&bytes).expect_err("extended authorization").to_string(),
             "submission refused: decision_market_changed");
         bytes.clear();
-        exercise.encode(&mut bytes);
+        view::encoding::GrantTrigger::write(&mut bytes, seq.0, 0, order.deadline_monotonic_ns, &exercise.reads);
+        // A deferred HTTP or quota retry must reuse the original allocation,
+        // even when an earlier admission still holds the exercise.
+        {
+            use view::encoding::GrantTrigger;
+            let slot = publication.grants.lock().unwrap().slot(seq.0, 0).unwrap().clone();
+            let trigger = GrantTrigger::decode(&bytes).unwrap().unwrap();
+            let bound = slot.exercise(&trigger).unwrap();
+            assert!(*bound == exercise);
+            let mut other = Vec::new();
+            let mut changed = exercise.reads.clone();
+            changed[0].cut ^= 1;
+            GrantTrigger::write(&mut other, seq.0, 0, order.deadline_monotonic_ns, &changed);
+            let changed = GrantTrigger::decode(&other).unwrap().unwrap();
+            assert!(matches!(slot.exercise(&changed), Err("grant_witness_changed")));
+            GrantTrigger::write(&mut other, seq.0, 0, order.deadline_monotonic_ns - 1, &exercise.reads);
+            let shortened = GrantTrigger::decode(&other).unwrap().unwrap();
+            assert!(matches!(slot.exercise(&shortened), Err("grant_witness_changed")));
+            assert!(std::sync::Arc::ptr_eq(&bound, &slot.exercise(&trigger).unwrap()));
+        }
         let take_ack = submitter
             .send(&bytes)
             .expect("taking order on unpinned KXKA must pin via catalog and admit via SHM cell");
@@ -4247,8 +4287,11 @@ mod plane1_custody_drills {
         let err_unknown = submitter
             .send(&encode_order_req(&unknown_req))
             .expect_err("unknown unpinned listing must be refused");
+        assert_eq!(err_unknown.to_string(), "submission refused: custody_listing_unbound");
+        let Err(err_unknown) = preparation.catalog.pin("kalshi",
+            &Agreement::of(Scoped::of(b"kalshi market", b"KXUNKNOWN")), 0) else { panic!("unknown listing admitted") };
         assert!(
-            err_unknown.to_string().split("catalog_unknown").count() > 1,
+            err_unknown == "catalog_unknown@3:not_in_catalog",
             "unexpected refusal: {err_unknown}"
         );
 
@@ -4272,9 +4315,12 @@ mod plane1_custody_drills {
         let err_tampered = submitter
             .send(&encode_order_req(&tampered_req))
             .expect_err("tampered PinListing must fail closed");
+        assert_eq!(err_tampered.to_string(), "submission refused: custody_listing_unbound");
+        let Act::Enter { listing, .. } = tampered_req.act else { unreachable!() };
+        let Err(err_tampered) = preparation.catalog.pin("kalshi", &listing, writer.next_seq().0)
+            else { panic!("unchained pin admitted") };
         assert!(
             err_tampered
-                .to_string()
                 .split("pin_listing_unchained_agreement")
                 .count()
                 > 1,
@@ -4335,6 +4381,7 @@ mod plane1_custody_drills {
         boundary.join().expect("boundary join");
         fold_handle.join().expect("custody fold join");
         server.join().expect("server join");
+        drop(preparation);
         drop(catalog_srv);
         drop(cells_writer);
         let _ = fs::remove_file(&cells_path);
@@ -4662,33 +4709,16 @@ mod plane1_custody_drills {
         let (_poll, wake) = wire::poll::WakeablePoll::new().expect("poll");
         let mut lane = Lane::open(path.clone(), Arc::clone(&writer), ledger.clone(), stop.clone(), wake, 2)
             .expect("start pin lane");
-        assert!(lane.request("kalshi", &first, through, None));
+        assert!(lane.request("kalshi", &first, through));
         assert_eq!(asked.recv_timeout(Duration::from_secs(10)).expect("first ask"), through + 1);
 
-        let submissions = Submissions::bind(&dir).expect("orders");
-        let deadline = clock::now().monotonic_ns + 1_000_000_000;
-        let order = OrderRequest {
-            client_order_id: "watch-expiry".into(), origin: "kalshi".into(), account: None,
-            act: Act::Enter {
-                listing: second.clone(), intent: OrderIntent::BuyLong,
-                quantity: ratio(1, 1), limit: ratio(1, 2), immediate: false, post_only: true,
-            },
-            deadline_monotonic_ns: deadline, decision: None, guards: Vec::new(),
-        };
-        let reply = Submitter::new(&dir).begin(&encode_order_req(&order)).expect("submit");
-        let incoming = submissions.try_begin().expect("accept").expect("incoming");
-        let tape::submission::Progress::Complete(pending) = incoming.advance().expect("request")
-        else { panic!("incomplete order") };
-        assert!(lane.request("kalshi", &second, through, Some((deadline, pending))));
+        assert!(lane.request("kalshi", &second, through));
         let watched = second.clone();
         let (seen, watches) = mpsc::channel();
         ledger.ask_view(Seq(through + 2), move |view| {
             let _ = seen.send((view.is_pinned(&watched), view.pinned().count()));
         }).expect("watch check");
         let before = watches.recv_timeout(Duration::from_secs(10)).expect("both watches before either answer");
-        assert_eq!(lane.expire(deadline - 1, Duration::from_secs(1)), Duration::from_nanos(1));
-        lane.expire(deadline, Duration::from_secs(1));
-        assert_eq!(reply.finish().expect_err("expired").to_string(), "submission refused: deadline_expired");
         assert_eq!(before, (true, 0));
         // Hold the first pin past the transport timeout. Reconnecting would
         // repeat its original ask before the second listing can be served.
@@ -5114,7 +5144,7 @@ mod order_fast_path_drills {
             host: Some(host.clone()),
             credential_account: acct,
             credentialed: true,
-            sessions: std::collections::BTreeMap::new(),
+            sessions: Default::default(),
         };
         let req = OrderRequest {
             client_order_id: "fast-enter-1".to_owned(),

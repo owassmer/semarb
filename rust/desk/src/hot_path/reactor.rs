@@ -254,6 +254,13 @@ impl Reactor {
         }
     }
 
+    pub(super) fn withdraw_region(&mut self, index: usize) -> Result<(), &'static str> {
+        let plan = self.plans.get_mut(index).ok_or("unknown reaction region")?;
+        plan.state = State::Withdrawn;
+        self.wake.set(index, (u64::MAX, usize::MAX));
+        Ok(())
+    }
+
     pub(super) fn withdraw_key(&mut self, key: u64) {
         if let Some(edges) = self.affected.get(&key) {
             for &(index, _) in edges {
