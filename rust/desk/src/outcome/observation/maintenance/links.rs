@@ -3,8 +3,9 @@
 //! transported marginals, so these two layers are acyclic.
 use super::{block, laws, unlink, Cut, Market, Name, Publisher, Snapshot, Updates};
 use crate::outcome::{
+    credal::CredalSet,
     menu::claim_key,
-    observation::{delta::Block, ConditionalLaw, SegmentId},
+    observation::{delta::Block, SegmentId},
     upstream::cross,
     world::WorldDomain,
 };
@@ -292,10 +293,15 @@ impl Links {
         changed
     }
 
-    pub(super) fn cover(&self, branch: &mut ConditionalLaw, output: &mut Block) {
+    pub(super) fn cover(
+        &self,
+        claims: &mut Vec<Name>,
+        credal: &mut CredalSet,
+        refusals: &mut BTreeMap<String, u64>,
+    ) {
         let mut domains = BTreeSet::new();
         let mut covered = BTreeSet::new();
-        for claim in &branch.claims {
+        for claim in claims.iter() {
             covered.insert(claim.clone());
             for domain in self.incident.get(claim).into_iter().flatten() {
                 domains.insert(domain);
@@ -315,15 +321,86 @@ impl Links {
         for id in domains {
             let (rows, links) = cross::project(
                 &self.domains[id],
-                branch.credal.laws.iter(),
+                credal.laws.iter(),
                 &BTreeMap::new(),
                 &mut BTreeMap::new(),
-                |why| output.refuse(why),
+                |why| *refusals.entry(why.to_owned()).or_default() += 1,
             );
             covered.extend(links.into_values().flatten());
             projected.extend(rows);
         }
-        branch.credal.laws.extend(projected);
-        branch.claims = covered.into_iter().collect();
+        credal.laws.extend(projected);
+        *claims = covered.into_iter().collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outcome::observation::ConditionalLaw;
+    use crate::outcome::{
+        credal::{CredalSet, Law},
+        world::{ClaimEntry, ScopeFactor},
+        Resolution,
+    };
+    use exact::num::Q;
+
+    #[test]
+    fn trigger_reprices_a_link_without_a_live_marginal_and_respects_independent_void() {
+        let (_, listing, venue, settlement, ..) = crate::outcome::tests::eth_market();
+        let claim = |origin: &str, void| ClaimEntry {
+            origin: origin.to_owned(),
+            listing: view::scoped_key(listing.id()),
+            venue: venue.clone(),
+            settlement: settlement.clone(),
+            admits_void_refund: void,
+            close: None,
+        };
+        let yes = Resolution::Determined(Q::one());
+        let no = Resolution::Determined(Q::zero());
+        let factor = ScopeFactor::Rows {
+            claims: vec![0, 1],
+            rows: vec![
+                vec![Some(yes.clone()), Some(no.clone())],
+                vec![Some(no.clone()), Some(yes.clone())],
+            ],
+            observation: true,
+        };
+        let source = (String::from("observed"), view::scoped_key(listing.id()));
+        let target = (String::from("linked"), source.1.clone());
+        let mut links = Links::default();
+        links
+            .incident
+            .entry(source.clone())
+            .or_default()
+            .insert(source.clone());
+        for void in [false, true] {
+            let domain = WorldDomain::compile(
+                vec![claim("observed", false), claim("linked", void)],
+                std::slice::from_ref(&factor),
+                &[],
+            )
+            .unwrap();
+            links.domains.insert(source.clone(), Arc::new(domain));
+            let mut branch = ConditionalLaw {
+                claims: vec![source.clone()],
+                guards: vec![],
+                valid_until_ns: 1,
+                credal: CredalSet {
+                    laws: vec![Law::World {
+                        at: vec![(source.0.clone(), source.1.clone(), yes.clone())],
+                        lower: Q::one(),
+                        upper: Q::one(),
+                    }],
+                },
+            };
+            let mut out = Block::default();
+            links.cover(&mut branch.claims, &mut branch.credal, &mut out.refusals);
+            assert!(out.refusals.is_empty());
+            assert!(branch.claims.contains(&target));
+            let forced=branch.credal.laws.iter().any(|law|matches!(law,Law::World{at,lower,..}
+                if matches!(at.as_slice(),[(o,k,r)] if o==&target.0 && k==&target.1 && r==&no) && lower==&Q::one()));
+            assert_eq!(forced, !void);
+        }
     }
 }

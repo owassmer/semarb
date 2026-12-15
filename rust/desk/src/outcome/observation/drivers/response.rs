@@ -433,7 +433,7 @@ fn publish(
 // and replaces any still-live forecasts from that same source.
 #[derive(Default, Clone)]
 pub(super) struct Network {
-    order: BTreeMap<u128, Series>,
+    order: BTreeMap<(u64, u128), Series>,
     latest: BTreeMap<Series, (u128, Anchor)>,
     dependents: BTreeMap<Series, BTreeSet<Series>>,
     live: BTreeMap<Series, BTreeSet<Series>>,
@@ -450,8 +450,8 @@ impl Public {
 
     pub(super) fn invalidate_publisher(&mut self, series: &Series) {
         let net = &mut self.network;
-        if let Some((id, _)) = net.latest.remove(series) {
-            net.order.remove(&id);
+        if let Some((id, old)) = net.latest.remove(series) {
+            net.order.remove(&(old.cut, id));
         }
         net.live.remove(series);
         let key = Source::Stream(series.clone());
@@ -471,11 +471,11 @@ impl Public {
     pub(super) fn propagate(&mut self, series: &Series, now: Anchor) -> Result<(), String> {
         let net = &mut self.network;
         net.generation += 1;
-        net.order.insert(net.generation, series.clone());
+        net.order.insert((now.cut, net.generation), series.clone());
         let Some((id, old)) = net.latest.insert(series.clone(), (net.generation, now)) else {
             return Ok(());
         };
-        net.order.remove(&id);
+        net.order.remove(&(old.cut, id));
         let mut targets = net
             .live
             .remove(series)
@@ -488,9 +488,13 @@ impl Public {
             && now.stamp.wall_ns >= old.stamp.wall_ns
             && i128::from(now.at_ms) * 1_000_000 <= i128::from(now.stamp.wall_ns);
         if change != 0.0 && causal {
+            // A receipt can contain thousands of simultaneous publications.
+            // None can predict another on that cut. Query the open upper
+            // endpoint directly instead of constructing all same-cut pairs.
             targets.extend(
                 net.order
-                    .range((id + 1)..net.generation)
+                    .range((old.cut, id + 1)..(now.cut, 0))
+                    .filter(|((_, generation), _)| *generation > id)
                     .map(|(_, target)| target.clone()),
             );
         }

@@ -35,9 +35,9 @@ struct Exposure<'a> {
 
 pub(in crate::outcome) struct Template {
     pub next: i64,
-    claims: Vec<Claim>,
+    pub claims: Vec<Claim>,
     guards: Vec<QuoteGuard>,
-    credal: CredalSet,
+    pub credal: CredalSet,
 }
 
 impl Template {
