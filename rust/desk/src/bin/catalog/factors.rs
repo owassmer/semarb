@@ -169,11 +169,12 @@ impl Book {
                         "requested cut {from} is ahead of semantic cut {cut}"
                     ));
                 }
-                let scope = self
+                let mut scope = self
                     .by_cut
                     .range((Excluded(*from), Unbounded))
                     .flat_map(|(_, clauses)| clauses.iter().cloned())
                     .collect();
+                self.one.expand_scope(&mut scope);
                 let changed = self.one.lower_changed(&scope)?;
                 Ok(CatalogReply::Changes {
                     from: *from,
