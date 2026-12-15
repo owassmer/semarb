@@ -2388,12 +2388,12 @@ fn decode_ws(
                     ))
                 }
             };
-            let qty = match m
-                .get("contracts_fp")
-                .or_else(|| m.get("contracts_accepted_fp"))
-                .or_else(|| m.get("yes_contracts_offered_fp"))
-                .filter(|v| !v.is_null())
-            {
+            let contracts = if action == RfqAction::QuoteAccepted {
+                m.get("contracts_accepted_fp")
+            } else {
+                m.get("contracts_fp")
+            };
+            let qty = match contracts.filter(|v| !v.is_null()) {
                 Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.contracts", v)?),
                 None => None,
             };
@@ -3856,6 +3856,28 @@ mod live_data_and_overflow_tests {
         payload: &[u8],
     ) -> Result<Vec<Event>, DecodeError> {
         crate::declared_frame(ORIGIN, channel, account, stream_id, payload)
+    }
+
+    #[test]
+    fn quote_accepted_size_is_independent_of_both_offers() {
+        // Kalshi AsyncAPI 0e23f347, quoteAccepted example.
+        let mut frame = serde_json::json!({"type":"quote_accepted","sid":15,"seq":14,"msg":{
+            "quote_id":"quote_456","rfq_id":"rfq_123","quote_creator_id":"comm_def456",
+            "rfq_creator_id":"comm_abc123","market_ticker":"FED-23DEC-T3.00","event_ticker":"FED-23DEC",
+            "yes_bid_dollars":"0.3500","no_bid_dollars":"0.6500","accepted_side":"yes",
+            "contracts_accepted_fp":"50.00","yes_contracts_offered_fp":"100.00",
+            "no_contracts_offered_fp":"200.00","rfq_target_cost_dollars":"0.3500","subaccount":3
+        }});
+        for expected in [Some(Q::from_u64(50)), None] {
+            let events = decode("ws/v2", "", 7, &serde_json::to_vec(&frame).unwrap()).unwrap();
+            let [Event::RfqSignal { qty, details: Some(details), .. }] = events.as_slice() else {
+                panic!("missing ticket")
+            };
+            assert!(*qty == expected);
+            assert!(details.yes_qty == Some(Q::from_u64(100)));
+            assert!(details.no_qty == Some(Q::from_u64(200)));
+            frame["msg"].as_object_mut().unwrap().remove("contracts_accepted_fp");
+        }
     }
 
     #[test]
