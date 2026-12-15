@@ -333,6 +333,38 @@ fn rounding_turns_half_a_unit_from_the_knot() {
 /// level's count is monotone in the level, and the upper distribution function's quantile is
 /// never above the lower one's.
 #[test]
+fn intermediate_publications_reprice_only_unobserved_seconds() {
+    // SBE template 33 on tape-20261214T0436Z, receipt order in the same ledgers as
+    // the template 32 fixture. The following whole seconds resolve these two trials.
+    let leads = [(1_797_223_100_800, "47233.30"), (1_797_223_101_800, "47233.83")];
+    let file = rows();
+    let start = file.iter().position(|r| r.ms + 800 == leads[0].0).unwrap();
+    let mut head = fed(&file[..=start], None, None);
+    for (index, (ms, raw)) in leads.into_iter().enumerate() {
+        let end = ms + 1200;
+        let before = head.law(&fixing(end), &instant(ms - 1)).unwrap();
+        let update = intake::forecast::number(raw).unwrap();
+        head.observe(&spot(ms, &update)).unwrap();
+        let after = head.law(&fixing(end), &instant(ms)).unwrap();
+        assert_eq!(after.law.n_observed, 59);
+        assert_eq!(before.law.observed_sum_f64, after.law.observed_sum_f64);
+        assert_eq!(after.law.reference_ms, ms);
+        assert_eq!(after.law.reference, q_f64(&update));
+        assert!(after.law.s2_hi < before.law.s2_hi);
+        assert_eq!(after.stratum.trials, u64::try_from(index).unwrap());
+        let future = &file[start + index + 1];
+        assert!(after.law.reference != q_f64(&future.value));
+        head.observe(&spot(future.ms, &future.value)).unwrap();
+        let closed = head.law(&fixing(end), &instant(future.ms)).unwrap();
+        let mean = closed.law.exact_mean().unwrap();
+        assert!(agrees(&mean, file[start + index + 2].average.as_ref().unwrap(), 8));
+    }
+    let mut late = fed(&file[..=start+1], None, None);
+    late.observe(&spot(leads[0].0, &intake::forecast::number(leads[0].1).unwrap())).unwrap();
+    assert!(late.paths[&brti()].intermediate.is_empty());
+}
+
+#[test]
 fn calibration_counts_are_ordered_and_bounded() {
     let rows = rows();
     let mut head = fed(&rows, None, None);
@@ -440,7 +472,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
     let mut bin_fixed = Bindings::new();
     bin_fixed.insert(port_name(Port::Slot(0)), k_lo.clone());
     let span = CoordSpan::new("test".into(), ByteSpan { start: 0, end: 1 }).unwrap();
-    let bin_claim = LoweredClaim {
+    let mut bin_claim = LoweredClaim {
         claim: ClaimKey {
             registry: "kalshi market".into(),
             code: "KXBTCD-TEST-BIN".into(),
@@ -557,6 +589,66 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
     let mut laws = Vec::new();
     separate.extend(&mut laws,|reason|panic!("{reason}"));
     assert!(laws.is_empty());
+    check_declared_strike(&mut bin_claim);
+}
+
+/// A captured listing and its actual strike declaration. The filing supplies the three
+/// award cells, including equality. It does not itself establish a publisher.
+fn check_declared_strike(claim: &mut LoweredClaim) {
+    use reading::semantic::observed::ReadFixing;
+    use view::terms::VenueTermRule;
+
+    let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../../../rows/evidence/fixtures/kalshi/catalog/rest_market_binary_strike.json"
+    )).unwrap();
+    let payload = &fixture["payload"];
+    let market = &payload["markets"][0];
+    let mut view = view::Folded::default();
+    for (i, event) in intake::declared_codecs().unwrap().decode(
+        "kalshi", "rest/markets", "", 1, &serde_json::to_vec(payload).unwrap(),
+    ).unwrap().iter().enumerate() {
+        let seq = u64::try_from(i).unwrap();
+        view.apply(seq, view::Stamp { wall_ns: seq, monotonic_ns: seq }, event);
+    }
+    let listing = view.resolved_listing_by_code("kalshi", market["ticker"].as_str().unwrap()).unwrap();
+    let key = scoped_key(listing.agreement.id());
+    let spec = intake::terms::declared_terms().unwrap().iter().find_map(|event| {
+        let Event::VenueTermDeclared(term) = event else { return None };
+        let VenueTermRule::ContractSpec(spec) = &term.rule else { return None };
+        (term.id == "kalshi.strike_greater_or_equal").then_some(spec)
+    }).unwrap();
+    let mut award = spec.award(&listing).unwrap().unwrap();
+    let k = intake::forecast::number(&market["floor_strike"].to_string()).unwrap();
+    claim.claim.registry = String::from_utf8(key.0.clone()).unwrap();
+    claim.claim.code = String::from_utf8(key.1.clone()).unwrap();
+    claim.programs.clear();
+    assert!(pricing::bind(&key, Some(&award), &[claim]).is_err());
+    let file = rows();
+    let read = ReadFixing {
+        fixing: fixing(file[2000].ms),
+        basis: Some(WallAuthority::VenueEnforced { source: market["rules_primary"].as_str().unwrap().into() }),
+    };
+    claim.observation_term = Some(read);
+    let price = pricing::bind(&key, Some(&award), &[claim]).unwrap();
+    assert!(price.regions.knots == vec![k.clone()]);
+    for (i, value) in [k.sub(&Q::one()), k.clone(), k.add(&Q::one())].iter().enumerate() {
+        let actual = award.normal.amount(value);
+        assert!(price.regions.cells[i] == vec![Some(Resolution::Determined(actual))]);
+    }
+    assert!(price.regions.cells[1] == vec![Some(Resolution::Determined(Q::one()))]);
+    assert!(pricing::bind(&(key.0, Vec::new()), Some(&award), &[claim]).is_err());
+    // The two recorded dates differ. Use the recorded path as a stress of this payoff,
+    // never as the Dec 7 outcome.
+    let calibrated = fed(&file, None, None).law(price.fixing, &instant(file[2000].ms)).unwrap();
+    let lower = |r: &ClaimRegions| {
+        region_resolution_bounds(r, &calibrated, 0.0).unwrap().into_iter()
+            .find(|(r, _)| *r == Resolution::Determined(Q::zero())).unwrap().1.0
+    };
+    assert!(lower(&price.regions).is_positive());
+    award.determination = Some((Q::zero(), Q::one()));
+    let key = scoped_key(listing.agreement.id());
+    let open = pricing::bind(&key, Some(&award), &[claim]).unwrap();
+    assert!(lower(&open.regions).is_zero());
 }
 
 /// Positive control: inline O(log N) prefix `variance_band` and closed-form `shared_sum_contiguous`

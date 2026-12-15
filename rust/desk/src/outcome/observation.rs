@@ -56,6 +56,8 @@ use std::collections::BTreeMap;
 use view::encoding::Encoded;
 use view::{scoped_key, terms::Fixing, Event, Key};
 
+mod pricing;
+
 /// A published series: its publisher, by its key in the registry of publishers, and the
 /// publisher's own identifier of it. A fixing names its series this way, and so does a tick
 /// relayed under its publisher's name.
@@ -319,7 +321,7 @@ pub fn q_f64(q: &Q) -> f64 {
     }
 }
 
-fn int_i128(i: &Int) -> Result<i128, Refusal> {
+pub(crate) fn int_i128(i: &Int) -> Result<i128, Refusal> {
     match i {
         Int::Zero => Ok(0),
         Int::Of { sign, mag } => {
@@ -390,6 +392,9 @@ struct Point {
 pub struct Path {
     /// Milliseconds of the UTC clock (a whole second) to the recorded point and prefix sums.
     values: BTreeMap<i64, Point>,
+    /// Intermediate publications can forecast the next sample but cannot enter the
+    /// contractual per-second sum. Keep their issue phase for like-for-like calibration.
+    intermediate: BTreeMap<i64, Q>,
     /// Seconds stated twice with different values: kept as first stated, and counted.
     pub conflicts: u64,
     disputed: std::collections::BTreeSet<i64>,
@@ -419,6 +424,18 @@ impl Path {
     }
 
     fn note(&mut self, at_ms: i64, value: &Q) {
+        if at_ms.rem_euclid(1000) != 0 {
+            if let Some(first) = self.intermediate.get(&at_ms) {
+                if first != value {
+                    self.conflicts += 1;
+                    self.disputed.insert(at_ms);
+                }
+            } else if self.last_ms().is_none_or(|last| last < at_ms) {
+                // A message arriving after the next fixing sample cannot be used to predict it.
+                self.intermediate.insert(at_ms, value.clone());
+            }
+            return;
+        }
         match self.values.get(&at_ms) {
             Some(held) if held.value != *value => {
                 self.conflicts += 1;
@@ -626,10 +643,9 @@ impl Law {
         } else {
             u64::try_from((last_ms - first_ms) / sec_ms + 1).map_err(|_| "window length out of range")?
         };
-        let (reference_ms, ref_point) = path
+        let (last_sample, ref_point) = path
             .point_at_or_before(at_ms)
             .ok_or("no value of the series by the cut")?;
-        let reference = ref_point.f;
         let obs_hi = last_ms.min(at_ms);
         let n_observed = path.count_in(first_ms, obs_hi);
         let n_unobserved = n_window - n_observed;
@@ -637,7 +653,9 @@ impl Law {
         // reads its own samples: a dispute outside that window cannot change its mean.
         let start = if n_unobserved == 0 { first_ms } else { i64::MIN };
         let end = if n_unobserved == 0 { last_ms } else { at_ms };
-        if start <= end && path.disputed.range(start..=end).next().is_some() {
+        if start <= end && path.disputed.range(start..=end).any(|ms| {
+            n_unobserved != 0 || ms.rem_euclid(sec_ms) == 0
+        }) {
             return Err("contradictory publisher values in fixing evidence");
         }
         if n_unobserved == 0 {
@@ -653,12 +671,16 @@ impl Law {
                 n_observed,
                 observed_sum: Some(q_sum),
                 observed_sum_f64: f_sum,
-                reference_ms,
-                reference,
+                reference_ms: last_sample,
+                reference: ref_point.f,
                 s2_lo: 0.0,
                 s2_hi: 0.0,
             });
         }
+        let (reference_ms, reference) = match path.intermediate.range(..=at_ms).next_back() {
+            Some((&ms, price)) if ms > last_sample => (ms, q_f64(price)),
+            Some(_) | None => (last_sample, ref_point.f),
+        };
         if !reference.is_finite() || reference <= 0.0 {
             return Err("log returns require a finite positive reference");
         }
@@ -849,6 +871,8 @@ pub(crate) fn kl_bounds(n: u64, hits: u64, log_inv_delta: f64) -> (f64, f64) {
 /// The trials of one series at one octave of lead, and their counts at each level.
 #[derive(Clone)]
 pub struct Stratum {
+    /// Position of the predictor between two contractual one-second observations.
+    phase_ms: i64,
     /// Its order of first appearance among the head's strata: its share of the risk.
     pub first: u64,
     pub lead_ms: i64,
@@ -879,9 +903,10 @@ fn octave_lead_ms(k: u32) -> i64 {
 }
 
 impl Stratum {
-    fn new(first: u64, k: u32) -> Self {
+    fn new(first: u64, k: u32, phase_ms: i64) -> Self {
         let n = levels().len();
         Self {
+            phase_ms,
             first,
             lead_ms: octave_lead_ms(k),
             next_ms: None,
@@ -937,16 +962,17 @@ impl Stratum {
                 t = last_sec;
                 continue;
             }
-            let Some((reference_ms, ref_point)) = path.point_at_or_before(t) else {
+            let reference_ms = t + self.phase_ms;
+            let reference = if self.phase_ms == 0 {
+                path.values.get(&t).map(|p| p.f)
+            } else {
+                path.intermediate.get(&reference_ms).map(q_f64)
+            };
+            let Some(reference) = reference.filter(|x| x.is_finite() && *x > 0.0) else {
                 self.unresolved += 1;
                 t = last_sec;
                 continue;
             };
-            if ref_point.f <= 0.0 {
-                self.unresolved += 1;
-                t = last_sec;
-                continue;
-            }
             let Some((v_lo, v_hi)) = path.variance_band(t, window_ms) else {
                 self.unresolved += 1;
                 t = last_sec;
@@ -985,7 +1011,7 @@ impl Stratum {
                 n_window,
                 n_observed,
                 observed_sum,
-                ref_point.f,
+                reference,
                 s2_lo,
                 s2_hi,
                 mean,
@@ -1118,7 +1144,7 @@ pub struct Head {
     /// window (with the places the statement is rounded to) and the stated value.
     pending: Vec<(Series, Program, Q)>,
     pub agreement: BTreeMap<Series, Agreement>,
-    pub strata: BTreeMap<(Series, i64, Closure, u32), Stratum>,
+    pub strata: BTreeMap<(Series, i64, Closure, u32, i64), Stratum>,
     evidence: sha2::Sha256,
     encoding: Vec<u8>,
     units: BTreeMap<Series, exact::unit::UnitSpec>,
@@ -1144,9 +1170,8 @@ impl Head {
         }
     }
 
-    /// Take one event of a step. A publisher's own value of its series extends the series'
-    /// path at its whole second; a party's trailing mean of a series is held against the path
-    /// once its window is recorded.
+    /// A publisher's whole seconds enter the fixing. Intermediate ticks condition the
+    /// remaining exposure. Venue statistics are measured against their recorded windows.
     pub fn observe(&mut self, event: &Event) -> Result<(), Refusal> {
         let Event::StreamTick {
             party,
@@ -1170,7 +1195,7 @@ impl Head {
         };
         let party = scoped_key(party.id());
         if party == series.publisher {
-            if at_ms.rem_euclid(1000) == 0 && ns.rem_euclid(1_000_000) == 0 {
+            if ns.rem_euclid(1_000_000) == 0 {
                 self.bind(event, &series, unit);
                 self.paths.entry(series).or_default().note(at_ms, &unit.quantity(value));
             }
@@ -1260,16 +1285,17 @@ impl Head {
         let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
             .map_err(|_| "an instant out of range")?;
         let law = Law::at(&program, path, at_ms)?;
-        let lead_ms = program.last_second_ms() - at_ms;
+        let phase = law.reference_ms.rem_euclid(1000);
+        let lead_ms = program.last_second_ms() - (law.reference_ms - phase);
         let stratum = if lead_ms <= 0 {
-            Stratum::new(0, 0)
+            Stratum::new(0, 0, 0)
         } else {
             let k = octave(lead_ms);
             let next = count(self.strata.len());
             let stratum = self
                 .strata
-                .entry((series.clone(), program.seconds, program.closure, k))
-                .or_insert_with(|| Stratum::new(next, k));
+                .entry((series.clone(), program.seconds, program.closure, k, phase))
+                .or_insert_with(|| Stratum::new(next, k, phase));
             stratum.advance(path, &program, at_ms);
             stratum.clone()
         };
@@ -1330,27 +1356,24 @@ impl Head {
         h.finalize()
     }
 
-    /// Lower every active claim in `scoped` whose `LoweredClaim` names an `observation_term`
-    /// (`view::terms::Fixing`) and compiled `programs` into calibrated `Law::World` bounds in `K`.
-    /// Works for any 1D piecewise-constant payout graph (binary thresholds, range buckets, ladders)
-    /// via `reading::formula::cells::distinguish`, adding any `WallAuthority::Inferred` error rate
-    /// outward so induced fixings never masquerade as `Γ`.
+    /// Join each settlement to its fixing and push one calibrated law through the payout
+    /// regions on that fixing. Uncertainty in inferred terms belongs to K.
     pub fn laws(
         &mut self,
         lowered: &LoweredJointRelation,
         scoped: &Scoped,
         at: &UtcInstant,
         kinds: &mut BTreeMap<String, u64>,
+        view: &view::Folded,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
-        let mut tradable: BTreeMap<Key, Vec<String>> = BTreeMap::new();
-        for menu in &scoped.menus {
-            for claim in &menu.domain.claims {
-                let origins = tradable.entry(claim.listing.clone()).or_default();
-                if !origins.contains(&claim.origin) {
-                    origins.push(claim.origin.clone());
-                }
-            }
+        if view.cut_u64() != scoped.cut || view.current_utc().as_ref() != Some(at) {
+            return Err("observation: market and menu disagree on decision cut or clock".into());
         }
+        let mut readings: BTreeMap<Key, Vec<&LoweredClaim>> = BTreeMap::new();
+        for claim in &lowered.claims {
+            readings.entry(claim_key(&claim.claim)).or_default().push(claim);
+        }
+        let mut seen = std::collections::BTreeSet::new();
         let mut laws = Vec::new();
         let mut joint = Joint::default();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
@@ -1359,25 +1382,35 @@ impl Head {
         // each for calibration and measurement via Calibrated::log_inv).
         // classified(wire_fact): three equal risk shares (calibration, measurement, authority)
         let auth_risk = self.risk / 3.0;
-        for claim in &lowered.claims {
-            let Some(read_fixing) = &claim.observation_term else {
-                continue;
-            };
-            let listing_key = claim_key(&claim.claim);
-            let Some(origins) = tradable.get(&listing_key) else {
-                continue;
-            };
-            if claim.programs.is_empty() {
-                refuse("observation: claim names a fixing but has no compiled payout program");
+        for claim in scoped.menus.iter().flat_map(|menu| &menu.domain.claims) {
+            let listing_key = &claim.listing;
+            if !seen.insert((&claim.origin, listing_key)) {
                 continue;
             }
+            let settlement = &claim.settlement;
+            if settlement.origin != claim.origin || settlement.listing != *listing_key
+                || settlement.cut > scoped.cut
+            {
+                return Err("observation: foreign or future settlement".into());
+            }
+            if matches!(settlement.law, reading::outcome::Law::Exchange(_)) {
+                continue;
+            }
+            let candidates = match readings.get(listing_key) {
+                Some(found) => found.as_slice(),
+                None => &[],
+            };
+            let pricing::Pricing { fixing, regions, authorities } =
+                match pricing::bind(listing_key, settlement.measurement(), candidates) {
+                    Ok(p) => p,
+                    Err(why) => {
+                        refuse(why);
+                        continue;
+                    }
+                };
             let mut auth_err = 0.0;
             let mut measured = true;
-            let (Some(fixing_basis), Some(payout_basis)) = (&read_fixing.basis, &claim.basis) else {
-                refuse("observation: no evidence for fixing or payout program");
-                continue;
-            };
-            for authority in [fixing_basis, payout_basis] {
+            for authority in authorities {
                 if authority.validate().is_err() {
                     measured = false;
                     break;
@@ -1407,19 +1440,8 @@ impl Head {
                 refuse("observation: inferred fixing or program authority has no settled trial");
                 continue;
             }
-            let calibrated = match self.law(&read_fixing.fixing, at) {
+            let calibrated = match self.law(fixing, at) {
                 Ok(c) => c,
-                Err(why) => {
-                    refuse(why);
-                    continue;
-                }
-            };
-            let regions = match evaluate_claim_regions(claim) {
-                Ok(Some(r)) => r,
-                Ok(None) => {
-                    refuse("observation: payout program is not piecewise-constant over fixing");
-                    continue;
-                }
                 Err(why) => {
                     refuse(why);
                     continue;
@@ -1432,21 +1454,23 @@ impl Head {
                     continue;
                 }
             };
-            joint.add(Series::of_fixing(&read_fixing.fixing), calibrated, origins, listing_key.clone(), regions, auth_err);
+            joint.add(
+                Series::of_fixing(fixing), calibrated, std::slice::from_ref(&claim.origin),
+                listing_key.clone(), regions, auth_err,
+            );
             for (resolution, (lower, upper)) in bounds {
                 if !lower.is_positive() && upper == Q::one() {
                     continue;
                 }
-                for origin in origins {
-                    laws.push(CredalLaw::World {
-                        at: vec![(origin.clone(), listing_key.clone(), resolution.clone())],
-                        lower: lower.clone(),
-                        upper: upper.clone(),
-                    });
-                }
+                laws.push(CredalLaw::World {
+                    at: vec![(claim.origin.clone(), listing_key.clone(), resolution)],
+                    lower,
+                    upper,
+                });
             }
         }
-        joint.extend(&mut laws, refuse);
+        joint.extend(&mut laws, &mut refuse);
+        super::upstream::cross::project(scoped, &mut laws, refuse);
         Ok((CredalSet { laws }, refusals))
     }
 }

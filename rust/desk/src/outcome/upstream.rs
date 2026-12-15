@@ -1,6 +1,7 @@
 //! Push forward ONE distribution on a published fixing through every claim reading it.
 //! The joint atoms are the refinement of their payout partitions, never the Cartesian
 //! product of independently priced claims. All statements here belong to K, not Γ.
+pub(super) mod cross;
 mod lognormal;
 pub use lognormal::Lognormal;
 
