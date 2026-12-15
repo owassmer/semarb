@@ -440,6 +440,14 @@ impl Ledger {
         })
     }
 
+    /// The order boundary could not read `receipt`, a reply of its origin's: the origin is
+    /// closed to new orders for the run from now, as when the fold refuses a receipt, without
+    /// waiting for the fold to reach it. The fold's own note of the same receipt changes nothing,
+    /// since an origin keeps its first refused receipt of the run.
+    pub fn refuse(&self, receipt: &Envelope, why: &codec::DecodeError) {
+        self.undecoded.lock().expect("undecoded poisoned").note(receipt, Some(why));
+    }
+
     /// The first receipt of `origin` that the fold's decoder refused in the current run, if
     /// there has been one. It is noted before any read at a later cut is run, so a caller that
     /// asks after its read returns has the answer for that read's state.
