@@ -81,11 +81,26 @@ pub enum Source {
 #[derive(Clone)]
 pub struct Column {
     pub source: Source,
+    native: Arc<NativeColumn>,
+}
+
+/// A cut can move a column without copying the order, its quantity or
+/// its pool postings. All three are bound under the same funding identity.
+pub struct NativeColumn {
+    pub debits: Debits,
     pub kind: ActKind,
     /// The act's orders at one unit.
     pub unit: Vec<Leg>,
     pub units: Q,
     pub hold: Q,
+}
+
+impl std::ops::Deref for Column {
+    type Target = NativeColumn;
+
+    fn deref(&self) -> &NativeColumn {
+        &self.native
+    }
 }
 
 /// A decision problem assembled from a cut's scopes, ready for the factored search.
@@ -110,8 +125,6 @@ pub struct Joint {
     pub refusals: BTreeMap<String, u64>,
     /// Each pool's budget row among the portfolio rows; `None` where no column draws on it.
     pub pool_rows: Vec<Option<usize>>,
-    /// Per column, what one unit reserves of each pool.
-    pub reserved: Arc<Vec<Debits>>,
     /// Latest stated release across all filled outcomes of each column.
     /// Unknown if a reachable release has no stated date.
     pub release: Vec<Option<Q>>,
@@ -445,14 +458,15 @@ fn leg_profile(
         }
         let (value, release) = if let Some(cache) = memo {
             let resolution = resolution_of(domain, world, leg)?;
-            let values = match cache.get() { Some(values) => values, None => &fresh };
-            if let Some(value) = values.get(&resolution) {
+            let known = cache.get().and_then(|rows| {
+                let i = rows.partition_point(|(key, _)| key < &resolution);
+                rows.get(i).filter(|(key, _)| key == &resolution).map(|(_, cash)| cash)
+            });
+            if let Some(value) = known.or_else(|| fresh.get(&resolution)) {
                 (value.clone(), leg_release(clock, domain, w, leg)?)
             } else {
                 let result = leg_cash(bankroll, clock, domain, w, leg)?;
-                if cache.get().is_none() {
-                    fresh.insert(resolution, result.0.clone());
-                }
+                fresh.insert(resolution, result.0.clone());
                 result
             }
         } else {
@@ -462,7 +476,7 @@ fn leg_profile(
         latest = latest.zip(release).map(|(a, b)| a.max(&b));
     }
     if let Some(cache) = memo {
-        cache.get_or_init(|| fresh);
+        cache.get_or_init(|| fresh.into_iter().collect());
     }
     Ok((cash, latest))
 }
@@ -692,7 +706,9 @@ fn bind_account(bankroll: &BankrollState, leg: &mut Leg) -> Result<(), String> {
 #[derive(Default)]
 pub(super) struct CompiledOrder {
     unit: OnceLock<(Q, Option<Q>)>,
-    cash: OnceLock<BTreeMap<Resolution, Q>>,
+    // Store just the attained resolutions. A tree node per order reserves
+    // space for many exact amounts even on a binary claim.
+    cash: OnceLock<Box<[(Resolution, Q)]>>,
 }
 
 fn funded_alternative(
@@ -1493,7 +1509,6 @@ struct Geometry {
     by_batch: BTreeMap<usize, usize>,
     exposure: Arc<ExposureIndex>,
     columns: Arc<Vec<Column>>,
-    reserved: Arc<Vec<Debits>>,
     depth: Arc<depth::Depth>,
     bounds: proposer::factored::Bounds,
     pool_rows: Vec<Option<usize>>,
@@ -1657,7 +1672,7 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
         None => None,
     };
     let compatible = previous.as_ref().filter(|prior| prior.capital.same_funding(bankroll));
-    type ScopeBuiltCols = Result<(Vec<(usize, Column, Debits)>, Vec<(usize, usize)>, BTreeMap<String, u64>, adverse::Witnesses, Option<Q>), BuildError>;
+    type ScopeBuiltCols = Result<(Vec<Column>, Vec<(usize, usize)>, BTreeMap<String, u64>, adverse::Witnesses, Option<Q>), BuildError>;
     let build_scope_cols = |range: std::ops::Range<usize>| -> ScopeBuiltCols {
         let mut local_cols = Vec::new();
         let mut retained = Vec::new();
@@ -1694,20 +1709,16 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
                 }
                 match funded_alternative(bankroll, &menu.domain, alt) {
                     Ok((unit, units, debits)) => {
-                        local_cols.push((
-                            s,
-                            Column {
-                                source: Source::Menu {
-                                    scope: s,
-                                    alternative: a,
-                                },
+                        local_cols.push(Column {
+                            source: Source::Menu { scope: s, alternative: a },
+                            native: Arc::new(NativeColumn {
                                 kind: alt.kind,
                                 unit,
                                 units,
                                 hold: Q::zero(),
-                            },
-                            debits,
-                        ));
+                                debits,
+                            }),
+                        });
                     }
                     Err(reason) => {
                         *local_refusals.entry(format!("column: {reason}")).or_default() += 1;
@@ -1718,7 +1729,7 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
                 let added = &local_cols[start..];
                 if let Some(proof) = adverse::witness(menu, added, bankroll, row, budget)? {
                     let precision = added.iter()
-                        .filter_map(|(_, column, _)| tick_value(bankroll, &scale, &column.unit[0]))
+                        .filter_map(|column| tick_value(bankroll, &scale, &column.unit[0]))
                         .reduce(|a, b| a.min(&b));
                     adverse::remember(menu, row, &pools, &bankroll.numeraire, &scale,
                         adverse::ResultKind::Project(proof.clone(), precision.clone()));
@@ -1736,20 +1747,16 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
                 let mut leg = working.leg.clone();
                 bind_account(bankroll, &mut leg)?;
                 let debits = reservation(bankroll, std::slice::from_ref(&leg))?;
-                local_cols.push((
-                    s,
-                    Column {
-                        source: Source::Working {
-                            scope: s,
-                            order: working.order,
-                        },
+                local_cols.push(Column {
+                    source: Source::Working { scope: s, order: working.order },
+                    native: Arc::new(NativeColumn {
                         kind: ActKind::CancelOrder,
                         unit: vec![leg],
                         units: Q::one(),
                         hold: Q::one(),
-                    },
-                    debits,
-                ));
+                        debits,
+                    }),
+                });
             }
         }
         Ok((local_cols, retained, local_refusals, projected, tick))
@@ -1808,15 +1815,14 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
         }).sum::<usize>();
         let count = retained_count + fresh.iter().map(Vec::len).sum::<usize>();
         let mut columns = Vec::with_capacity(count);
-        let mut reserved = Vec::with_capacity(count);
         let mut fresh = fresh.into_iter().flatten().peekable();
         for (s, old) in retained {
             budget.check()?;
-            while fresh.peek().is_some_and(|(scope, _, _)| *scope < s) {
+            while fresh.peek().is_some_and(|column| match column.source {
+                Source::Menu { scope, .. } | Source::Working { scope, .. } => scope < s,
+            }) {
                 budget.check()?;
-                let (_, column, debit) = fresh.next().expect("preceding column");
-                columns.push(column);
-                reserved.push(debit);
+                columns.push(fresh.next().expect("preceding column"));
             }
             let prior = compatible.expect("retained span has funding");
             for index in prior.spans[&old].range.clone() {
@@ -1827,18 +1833,16 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
                 };
                 *scope = s;
                 columns.push(column);
-                reserved.push(prior.reserved[index].clone());
             }
         }
-        for (_, column, debit) in fresh {
+        for column in fresh {
             budget.check()?;
             columns.push(column);
-            reserved.push(debit);
         }
         match previous {
             Some(prior) if prior.current(scoped, bankroll, &columns) => prior,
             _ => {
-                let geometry = Arc::new(compile_geometry(scoped, bankroll, columns, reserved, &scale, budget)?);
+                let geometry = Arc::new(compile_geometry(scoped, bankroll, columns, &scale, budget)?);
                 if let Some(cache) = state {
                     *cache.geometry.lock().map_err(|_| "funding history poisoned")? = Some(geometry.clone());
                 }
@@ -1874,7 +1878,6 @@ fn compile_geometry(
     scoped: &Scoped,
     bankroll: &BankrollState,
     columns: Vec<Column>,
-    reserved: Vec<Debits>,
     scale: &PosQ,
     budget: &Budget<'_>,
 ) -> Result<Geometry, BuildError> {
@@ -1901,13 +1904,13 @@ fn compile_geometry(
     // another column until its release is acknowledged.
     let mut draws = vec![Vec::new(); bankroll.pools.len()];
     let mut standing = vec![Q::zero(); bankroll.pools.len()];
-    for (c, debits) in reserved.iter().enumerate() {
+    for (c, column) in columns.iter().enumerate() {
         budget.check()?;
-        for (k, debit) in debits {
-            if columns[c].hold.is_zero() {
+        for (k, debit) in &column.debits {
+            if column.hold.is_zero() {
                 draws[*k].push((c, debit));
             } else {
-                standing[*k] = standing[*k].add(&debit.mul(&columns[c].hold));
+                standing[*k] = standing[*k].add(&debit.mul(&column.hold));
             }
         }
     }
@@ -2104,7 +2107,6 @@ fn compile_geometry(
         spans,
         exposure: Arc::new(exposure),
         columns: Arc::new(columns),
-        reserved: Arc::new(reserved),
         depth: Arc::new(depth),
         bounds: rows.bounds.into(),
         pool_rows,
@@ -2530,7 +2532,6 @@ fn assemble_until(
         precision: precision.clone(),
         refusals: funding.refusals.clone(),
         pool_rows: funding.pool_rows.clone(),
-        reserved: funding.reserved.clone(),
         release,
     })
 }
@@ -2696,7 +2697,7 @@ fn binding_rates(
         let mut drawn_seconds = Q::zero();
         let mut stated = true;
         for (&c, units) in &added {
-            let Some((_, debit)) = joint.reserved[c].iter().find(|(pool, _)| *pool == k) else {
+            let Some((_, debit)) = joint.columns[c].debits.iter().find(|(pool, _)| *pool == k) else {
                 continue;
             };
             let taken = units.mul(debit);

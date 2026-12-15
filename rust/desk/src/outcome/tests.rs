@@ -526,7 +526,7 @@ pub(super) mod decision {
         let joint = assemble(&scoped, &bankroll, &CredalSet { laws: Vec::new() }, &BTreeMap::new()).unwrap();
         assert_eq!(joint.columns.len(), 1);
         assert!(joint.columns[0].units == Q::one());
-        assert!(joint.reserved[0] == vec![(0, cap)]);
+        assert!(joint.columns[0].debits == vec![(0, cap)]);
         let scope = &joint.problem.domain.scopes[0];
         assert_eq!(scope.legs.len(), 2);
         for world in 0..scope.worlds {
@@ -601,7 +601,7 @@ pub(super) mod decision {
         // take and not the wealth it risks.)
         let mut short = bankroll.clone();
         // Cash for three of the ten.
-        short.pools[0].available_cash = idle.joint.reserved[0][0].1.mul(&Q::from_u64(3));
+        short.pools[0].available_cash = idle.joint.columns[0].debits[0].1.mul(&Q::from_u64(3));
         short.pools.push(PoolAccount {
             origin: "elsewhere".into(),
             account: "control".into(),
@@ -726,10 +726,9 @@ pub(super) mod decision {
             assert!(next.problem.domain == cold.problem.domain);
             assert!(next.problem.portfolio_a == cold.problem.portfolio_a);
             assert!(next.problem.portfolio_b == cold.problem.portfolio_b);
-            assert!(next.reserved == cold.reserved);
             assert_eq!(next.columns.len(), 3);
             for (a, b) in next.columns.iter().zip(cold.columns.iter()) {
-                assert!(a.source == b.source && a.units == b.units);
+                assert!(a.source == b.source && a.units == b.units && a.debits == b.debits);
             }
             previous = next;
         }
@@ -1400,8 +1399,8 @@ pub(super) mod decision {
         let decision = decide_with_sleeves(&joint, &sleeves, &col_sleeves).unwrap();
         assert_eq!(decision.tier, Some(Tier::CredalGrowth));
 
-        let first = joint.reserved[0][0].1.mul(&decision.units[0]);
-        let second = joint.reserved[1][0].1.mul(&decision.units[1]);
+        let first = joint.columns[0].debits[0].1.mul(&decision.units[0]);
+        let second = joint.columns[1].debits[0].1.mul(&decision.units[1]);
         assert!(first.compare(&Q::from_u64(25)) == Cmp::Greater);
         assert!(first.add(&second).compare(&Q::from_u64(100)) != Cmp::Greater);
         let lower = decision.same_law_lower.as_ref().unwrap();

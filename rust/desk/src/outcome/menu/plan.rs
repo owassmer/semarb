@@ -211,7 +211,8 @@ mod tests {
             assert!(warm.problem.domain == fresh.problem.domain);
             assert!(warm.problem.portfolio_a == fresh.problem.portfolio_a);
             assert!(warm.problem.portfolio_b == fresh.problem.portfolio_b);
-            assert!(warm.reserved == fresh.reserved && warm.release == fresh.release);
+            assert!(warm.columns.iter().map(|c| &c.debits).eq(fresh.columns.iter().map(|c| &c.debits)));
+            assert!(warm.release == fresh.release);
             scope.menus[0].alternatives[1] = cached;
         }
         let alt = &mut scope.menus[0].alternatives[1];
