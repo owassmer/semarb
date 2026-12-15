@@ -277,7 +277,7 @@ impl Publication {
         Self { grants: Shared::default(), ring, reader: None, standalone: TapeChain::default(), last: None }
     }
 
-    fn chain(&mut self, writer: &TapeWriter, cut: u64) -> Result<[u8; 32], String> {
+    pub(crate) fn chain(&mut self, writer: &TapeWriter, cut: u64) -> Result<[u8; 32], String> {
         if let Some((at, chain)) = self.last {
             if at == cut {
                 return Ok(chain);

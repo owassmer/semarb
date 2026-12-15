@@ -3737,7 +3737,6 @@ mod custody_recovered_audit_drills {
 mod plane1_custody_drills {
     use super::*;
     use std::num::NonZeroU64;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -4039,15 +4038,21 @@ mod plane1_custody_drills {
         })
         .expect("bind loopback catalog");
 
+        // Derive the decision prefix before opening idle TLS sockets. A cold
+        // tape scan is independent of the lifetime of a venue connection.
+        let cut = snap_env.seq.0;
+        let menu = [17; 32];
+        let mut publication = crate::decisions::grants::Publication::new(None);
+        let chain = publication.chain(&writer, cut).expect("decision cut");
+
         // Loopback TLS venue server accepting enters + DELETE guard cancels.
         let (handshake_tx, handshake_rx) = mpsc::channel();
-        let server_stop = Arc::new(AtomicBool::new(false));
+        let (server_lifetime, shutdown) = mpsc::channel::<()>();
         let (cancel_tx, cancel_rx) = mpsc::channel::<(String, Instant)>();
-        let server_stop_srv = Arc::clone(&server_stop);
         let server = thread::spawn(move || {
             listener.set_nonblocking(true).expect("nb");
-            let give_up = Instant::now() + Duration::from_secs(30);
-            while !server_stop_srv.load(Ordering::SeqCst) && Instant::now() < give_up {
+            // Dropping the sender also terminates the listener on test unwind.
+            while matches!(shutdown.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                 let stream = match listener.accept() {
                     Ok((s, _)) => s,
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -4121,7 +4126,6 @@ mod plane1_custody_drills {
         let (guard_tx, guard_ch) = guard_channel().expect("guard channel");
         let submissions = Submissions::bind(&dir).expect("bind submissions");
         let submitter = Submitter::new(&dir);
-        let mut publication = crate::decisions::grants::Publication::new(None);
         let grants = publication.grants.clone();
         let warmup = Arc::new(super::super::Warmup::default());
         let boundary = {
@@ -4162,11 +4166,6 @@ mod plane1_custody_drills {
         // Exercise an IOC on the actual published book. The custody chain
         // omits catalog and market evidence. The decision cites the full one.
         // Price from the ledger prefix before the triggering publication.
-        let cut = snap_env.seq.0;
-        let menu = [17; 32];
-        let chain = crate::decisions::grants::TapeChain::default()
-            .at(&dir, None, &writer.blob_store(), cut)
-            .expect("decision cut");
         let source = view::GuardSource::Book { origin: "kalshi".into(), listing: kxka.clone() };
         let read = view::MarketRead {
             source: source.clone(), run: run_id, slot: kxka_slot, cell_sequence, cut: snap_env.seq.0 + 1,
@@ -4493,7 +4492,7 @@ mod plane1_custody_drills {
 
         // Shut down live boundary, Plane 3 catalog, and Plane 2 SHM cells cleanly!
         stop.trigger("plane1_e2e_done");
-        server_stop.store(true, Ordering::SeqCst);
+        drop(server_lifetime);
         let _ = writer.close("plane1_e2e_done");
         boundary.join().expect("boundary join");
         fold_handle.join().expect("custody fold join");

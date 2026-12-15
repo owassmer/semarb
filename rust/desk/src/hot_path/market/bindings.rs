@@ -486,9 +486,9 @@ impl Executor {
     /// A lapped reader cannot know which crossing(s) it missed. Require a fresh
     /// publication on the new snapshot before offering any affected order.
     pub fn gap(&mut self) {
+        // Revocation is terminal. Leave the per-subscription indices to the reclaimer.
         self.reactor.withdraw();
         self.pending.clear();
-        self.seen.fill(None);
     }
 
     /// Seed subscriptions with the observations used to publish the policy, one receipt
@@ -499,6 +499,9 @@ impl Executor {
         now_ns: u64,
         emit: impl FnMut(Trigger<'_>, &[MarketRead]),
     ) -> Result<(), &'static str> {
+        if self.reactor.revoked() {
+            return Ok(());
+        }
         self.pending.clear();
         let mut duplicate = false;
         for update in updates {
