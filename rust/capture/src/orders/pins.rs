@@ -10,8 +10,7 @@ use std::time::Duration;
 use tape::record::Seq;
 
 type Key = (String, view::Key);
-type Targets = Arc<[Key]>;
-type Scan = (u64, Targets, Vec<(String, Agreement)>);
+type Scan = (u64, Vec<(String, Agreement)>);
 struct Lookup {
     origin: String,
     listing: Agreement,
@@ -30,7 +29,7 @@ pub(super) struct Lane {
     waiting: BTreeMap<Key, Vec<(u64, PendingSubmission)>>,
     watched: BTreeMap<Key, u64>,
     scan: Option<mpsc::Receiver<Scan>>,
-    last_scan: Option<(u64, Targets)>,
+    last_scan: Option<u64>,
     path: PathBuf,
 }
 
@@ -67,6 +66,31 @@ fn fetch(
         return Err("custody_pin_not_adopted".into());
     }
     Ok(())
+}
+
+/// Establish all watches before the first catalog round trip.
+pub(super) fn preload(
+    keys: std::collections::BTreeSet<Key>,
+    client: &mut CatalogClient,
+    writer: &TapeWriter,
+    ledger: &Ledger,
+    stop: &StopSignal,
+) -> Result<BTreeMap<Key, String>, String> {
+    let mut jobs = Vec::new();
+    for (origin, key) in keys {
+        let listing = Agreement::of(exact::name::Scoped::of(&key.0, &key.1));
+        let watch = writer.append_durable(intake::pin::watch(&listing))
+            .map_err(|err| format!("custody_watch_wal_failed:{err}"))?;
+        jobs.push(Lookup { origin, listing, through: watch.seq.0 + 1 });
+    }
+    let mut failures = BTreeMap::new();
+    for job in jobs {
+        let key = (job.origin.clone(), view::scoped_key(job.listing.id()));
+        if let Err(reason) = fetch(client, &job, writer, stop, ledger, &key) {
+            failures.insert(key, reason);
+        }
+    }
+    Ok(failures)
 }
 
 impl Lane {
@@ -212,21 +236,19 @@ impl Lane {
 
     /// At most one adoption scan is in flight. A frozen fold cannot block a
     /// guard even when a catalog socket is present.
-    pub(super) fn adopt(&mut self, ledger: &Ledger, grants: &crate::decisions::grants::Shared) -> Result<(), &'static str> {
+    pub(super) fn adopt(&mut self, ledger: &Ledger) -> Result<(), &'static str> {
         if !self.available() {
             return Ok(());
         }
         if let Some(scan) = &self.scan {
-            let (cut, targets, missing) = match scan.try_recv() {
+            let (cut, missing) = match scan.try_recv() {
                 Ok(answer) => answer,
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("custody_scan_lost"),
             };
             self.scan = None;
-            if !self.last_scan.as_ref().is_some_and(|(previous, pins)| {
-                *previous == cut && Arc::ptr_eq(pins, &targets)
-            }) {
-                self.last_scan = Some((cut, targets));
+            if self.last_scan != Some(cut) {
+                self.last_scan = Some(cut);
                 for (origin, listing) in missing {
                     if !self.request(&origin, &listing, cut, None) {
                         self.last_scan = None;
@@ -235,28 +257,15 @@ impl Lane {
                 }
             }
         }
-        let targets = match grants.try_lock() {
-            Ok(book) => Arc::clone(&book.targets),
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err("decision_publication_lost"),
-        };
-        let previous = self.last_scan.clone();
+        let previous = self.last_scan;
         let (tx, rx) = mpsc::channel();
         ledger.ask_view(Seq(0), move |v| {
             let cut = v.cut_u64();
             let mut missing = Vec::new();
-            if !previous.is_some_and(|(at, pins)| at == cut && Arc::ptr_eq(&pins, &targets)) {
-                // Prepare potential exercises ahead of the trigger. Each
-                // exercise is still re-read against the live custody ledger.
-                for (origin, key) in targets.iter() {
-                    if v.held_pin(key).is_none_or(|pin| pin.origin != *origin) {
-                        let listing = Agreement::of(exact::name::Scoped::of(&key.0, &key.1));
-                        missing.push((origin.clone(), listing));
-                    }
-                }
+            if previous != Some(cut) {
                 missing.extend(v.unpinned_account_listings());
             }
-            let _ = tx.send((cut, targets, missing));
+            let _ = tx.send((cut, missing));
         }).map_err(|_| "custody_scan_lost")?;
         self.scan = Some(rx);
         Ok(())

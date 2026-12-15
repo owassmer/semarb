@@ -56,6 +56,7 @@ pub mod audit;
 mod broker;
 pub mod catalog;
 mod pins;
+pub(crate) mod prepare;
 #[cfg(test)]
 mod drills;
 mod exercise;
@@ -1208,13 +1209,13 @@ pub fn serve_order_boundary_with_planes(
             }
         }
         // A cancel is taken before any order waiting with it: it only reduces what is held.
-        let next = match inbox.complete.iter().position(cancels) {
+        let next = match inbox.complete.iter().position(|p| cancels(p, &inbox.grants)) {
             Some(at) => inbox.complete.remove(at),
             None => inbox.complete.pop_front(),
         };
         let Some(pending) = next else {
             if let Some(catalog) = &mut inbox.catalog {
-                if let Err(reason) = catalog.adopt(&ledger, &inbox.grants) {
+                if let Err(reason) = catalog.adopt(&ledger) {
                     stop.trigger(reason);
                     break;
                 }
@@ -1503,6 +1504,7 @@ const WAL_OVERHEAD_BYTES: usize = 384;
 /// Zero-`serde_json::Value` outbound order/cancel submission prepared directly from an
 /// [`OrderRequest`] and live `View`. Holds the exact wire JSON bytes to be written to the venue
 /// socket alongside the single independent decode verified against `#![no_std]` `exact::funding`.
+#[derive(Clone)]
 struct PreparedSubmission {
     client_order_id: String,
     origin: String,
@@ -2392,7 +2394,12 @@ enum Asked {
 }
 
 /// Whether a submission asks to cancel an order.
-fn cancels(pending: &PendingSubmission) -> bool {
+fn cancels(pending: &PendingSubmission, grants: &crate::decisions::grants::Shared) -> bool {
+    if let Ok(Some(trigger)) = view::encoding::GrantTrigger::decode(&pending.payload) {
+        return grants.try_lock().is_ok_and(|book| {
+            book.slot(trigger.seq, trigger.slot).is_ok_and(|slot| matches!(slot.template.request.act, Act::Cancel { .. }))
+        });
+    }
     matches!(
         Asked::read(&pending.payload),
         Ok((Asked::Request(exercise), _, _)) if matches!(exercise.request.act, Act::Cancel { .. })
@@ -2833,20 +2840,32 @@ fn handle_order(
     lane: &mut http::Lane,
     inbox: &mut OrderInbox,
 ) {
-    let (asked, client_order_id, origin) = match Asked::read(&pending.payload) {
-        Ok(read) => read,
+    let read = || {
+        let Some(trigger) = view::encoding::GrantTrigger::decode(&pending.payload)? else {
+            return Asked::read(&pending.payload).map(|read| (read, None));
+        };
+        let slot = {
+            let active = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?;
+            active.slot(trigger.seq, trigger.slot)?.clone()
+        };
+        slot.check()?;
+        let mut exercise = slot.template.clone();
+        trigger.apply(&mut exercise)?;
+        let id = exercise.request.client_order_id.clone();
+        let venue = exercise.request.origin.clone();
+        Ok(((Asked::Request(Arc::new(exercise)), id, venue), Some(slot)))
+    };
+    let ((asked, client_order_id, origin), prepared) = match read() {
+        Ok(value) => value,
         Err(reason) => {
             let _ = pending.reply(false, reason);
             return;
         }
     };
-    let (request_guards, pin_deadline) = match &asked {
-        Asked::Request(exercise) => (
-            exercise.request.guards.clone(),
-            Some(exercise.request.deadline_monotonic_ns),
-        ),
+    let request_guards = match &asked {
+        Asked::Request(exercise) => exercise.request.guards.clone(),
         #[cfg(test)]
-        Asked::Wire(wire) => (Vec::new(), wire["deadline_monotonic_ns"].as_u64()),
+        Asked::Wire(_) => Vec::new(),
     };
     let (client_order_id, origin) = (client_order_id.as_str(), origin.as_str());
     // One reading of the world state, holding everything this process has committed to before
@@ -2866,8 +2885,7 @@ fn handle_order(
             .map(|(host, sess)| (host.clone(), (sess.account.clone(), sess.client_id)))
             .collect(),
     };
-    // A first entry waits on the catalog lane. An adopted listing goes
-    // through the same admission path as every other entry.
+    // Only evidence already adopted by custody can enter admission.
     let enter_info = match &asked {
         Asked::Request(exercise) => match &exercise.request.act {
             Act::Enter {
@@ -2916,6 +2934,7 @@ fn handle_order(
             .iter()
             .map(|(k, entry)| (k.clone(), entry.enter_intent_seq))
             .collect();
+        let bound = prepared.clone();
         let read = move |folded: &view::Folded| {
             let cut = folded.view.cut_u64();
             let closed: Vec<LiveOrderKey> = cached_keys
@@ -2945,7 +2964,14 @@ fn handle_order(
             };
             let result = (|| match asked {
                 Asked::Request(exercise) => {
-                    let mut prep = prepare_request_bytes(folded, &exercise.request, &local)?;
+                    let mut prep = if let Some(slot) = &bound {
+                        slot.check().map_err(Refusal::reply)?;
+                        let mut wire = slot.wire.clone();
+                        wire.deadline_monotonic_ns = exercise.request.deadline_monotonic_ns;
+                        wire
+                    } else {
+                        prepare_request_bytes(folded, &exercise.request, &local)?
+                    };
                     if prep.decision.is_some() {
                         prep.authorized = Some(exercise);
                     }
@@ -2956,6 +2982,9 @@ fn handle_order(
                         &local,
                         cell_ref,
                     )?;
+                    if bound.as_ref().is_some_and(|slot| slot.account != admitted.account) {
+                        return Err(Refusal::reply("prepared_account_changed"));
+                    }
                     Ok((HandledSubmission::Prepared(Box::new(prep)), admitted))
                 }
                 #[cfg(test)]
@@ -2984,16 +3013,8 @@ fn handle_order(
             }
             let result = match result {
                 Ok(result) => result,
-                Err(listing) => {
-                    if let Some(catalog) = &mut inbox.catalog {
-                        let Some(deadline) = pin_deadline else {
-                            let _ = pending.reply(false, "missing_deadline");
-                            return;
-                        };
-                        catalog.request(origin, &listing, cut, Some((deadline, pending)));
-                    } else {
-                        let _ = pending.reply(false, "catalog_lookup_unavailable");
-                    }
+                Err(_) => {
+                    let _ = pending.reply(false, "custody_listing_unbound");
                     return;
                 }
             };
@@ -3446,7 +3467,8 @@ fn handle_order(
                 let _ = pending.reply(false, "invalid_authorized_request");
                 return;
             };
-            if let Err(reason) = current.consume(request, clock::now().monotonic_ns) {
+            let consumed = current.consume_live(request, prepared.as_ref(), clock::now().monotonic_ns);
+            if let Err(reason) = consumed {
                 let _ = pending.reply(false, reason);
                 return;
             }
@@ -3513,6 +3535,9 @@ fn handle_order(
     );
     if let Some(active) = publication {
         probe.before_write(move || {
+            if let Some(slot) = &prepared {
+                slot.check().map_err(io::Error::other)?;
+            }
             if let Some((exercise, cells)) = &market_check {
                 exercise::validate(exercise, cells, run_id, clock::now().monotonic_ns)
                     .map_err(io::Error::other)?;
