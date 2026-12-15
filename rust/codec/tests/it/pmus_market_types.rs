@@ -3,6 +3,7 @@
 //! each type the list leaves out, spreads, totals and props, and every market is declared under the
 //! event that nests it. Read from replies recorded off gateway.polymarket.us.
 use exact::name::{Agreement, Quantity, Scoped};
+use exact::num::Q;
 use exact::schema::ParamValue;
 use serde_json::Value;
 use view::Event;
@@ -117,6 +118,29 @@ fn a_spread_and_a_total_are_declared_under_the_event_that_nests_them() {
                     == ParamValue::Quantity { quantity: Quantity::of(Scoped::of(b"polymarket-us event", id.as_bytes())) }));
         }
     }
+}
+
+#[test]
+fn minimum_trade_quantity_belongs_to_each_market() {
+    let (mut page, _) = recorded("catalog/rest_markets_list");
+    let minimums = |page: &Value| {
+        let bytes = serde_json::to_vec(page).unwrap();
+        codec::declared_frame("polymarket-us", "rest/markets", "", 1, &bytes)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| {
+                let Event::ListingDeclared { params, .. } = event else { return None };
+                let minimum = params.into_iter().find(|p| p.quantity.id().code() == b"least_fill");
+                Some(minimum.map(|p| p.value))
+            })
+            .collect::<Vec<_>>()
+    };
+    let one = Some(ParamValue::Scalar { value: Q::from_u64(1) });
+    assert!(minimums(&page) == [one.clone(), one.clone()]);
+    page["markets"][0]["minimumTradeQty"] = Value::Null;
+    assert!(minimums(&page) == [None, one.clone()]);
+    page["markets"][0].as_object_mut().unwrap().remove("minimumTradeQty");
+    assert!(minimums(&page) == [None, one]);
 }
 
 #[test]

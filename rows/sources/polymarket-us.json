@@ -653,6 +653,13 @@
       "effective_until": null,
       "provenance": [
         {
+          "doc_key": "pmus_markets_api_overview",
+          "sha256": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+          "file": "sources/e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c.md",
+          "from": "| `orderPriceMinTickSize` | Minimum valid price increment",
+          "through": "valid order prices move in half-cent increments."
+        },
+        {
           "doc_key": "pmus_orders_data_model",
           "sha256": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
           "file": "sources/199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9.md",
@@ -709,7 +716,7 @@
           "through": "trading stops."
         }
       ],
-      "why": "Polymarket US event contracts are binary $1.00-settlement contracts quoted on the YES side (`BUY q NO @ p == SELL q YES @ (1 - p)`). Tick (`orderPriceMinTickSize`) and lot (`minimumTradeQty`) come strictly from each market payload. Order entry ends by the declared expiration or earlier venue closure. Asset-price markets stop trading at the measurement window end, subject to earlier One-Touch settlement. The later instrument expiration allows time for resolution.",
+      "why": "Polymarket US event contracts are binary $1.00-settlement contracts quoted on the YES side (`BUY q NO @ p == SELL q YES @ (1 - p)`). Each market supplies its price increment (`orderPriceMinTickSize`) and minimum contract quantity (`minimumTradeQty`). Order entry ends by the declared expiration or earlier venue closure. Asset-price markets stop trading at the measurement window end, subject to earlier One-Touch settlement. The later instrument expiration allows time for resolution.",
       "scope": {
         "role": null,
         "when": []
@@ -753,6 +760,20 @@
       "effective_from": null,
       "effective_until": null,
       "provenance": [
+        {
+          "doc_key": "pmus_rfqs_openapi",
+          "sha256": "1fc9a29648d8b601e2a688381f94a283092112d4aedca457817df2f7d8f98619",
+          "file": "sources/1fc9a29648d8b601e2a688381f94a283092112d4aedca457817df2f7d8f98619.json",
+          "from": "\"v1CreateQuoteRequest\": {",
+          "through": "\"v1CreateQuoteResponse\": {"
+        },
+        {
+          "doc_key": "pmus_combos_guide",
+          "sha256": "8f76a7ccb13f1545e5119233efccbb3803ac46a4d0cd4cf398a9306cab13ac8b",
+          "file": "sources/8f76a7ccb13f1545e5119233efccbb3803ac46a4d0cd4cf398a9306cab13ac8b.md",
+          "from": "| `buyPrice` | Price offered for a requester",
+          "through": "use those values rather than recomputing them."
+        },
         {"doc_key": "pmus_rfqs_openapi", "sha256": "1fc9a29648d8b601e2a688381f94a283092112d4aedca457817df2f7d8f98619", "file": "sources/1fc9a29648d8b601e2a688381f94a283092112d4aedca457817df2f7d8f98619.json", "from": "\"/v1/rfqs/quotes\": {", "through": "\"/v1/rfqs/{rfqId}/quotes/{quoteId}/confirm\": {"},
         {
           "doc_key": "pmus_orders_openapi",
@@ -790,7 +811,7 @@
               "solicitation": "rfqId", "receipt": "quoteId",
               "long_bid": "sellPrice", "short_bid": "buyPrice",
               "short_as_ask": true, "cash_at_limit": true,
-              "rest": "restRemainder", "post_only": "postOnly"
+              "rest": "restRemainder", "post_only": "postOnly", "requires_post_only": false
             }
           },
           { "method": "DELETE", "path": "/v1/rfqs/{rfq_id}/quotes/{quote_id}", "is_cancel": true },

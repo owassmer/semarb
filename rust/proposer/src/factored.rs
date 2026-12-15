@@ -127,7 +127,7 @@ fn invalid(message: &str) -> ProposerError {
 /// slack per row, as `sparse_portfolio` takes them.
 #[derive(Clone)]
 pub struct FactoredProblem {
-    pub domain: FactoredDomain,
+    pub domain: Arc<FactoredDomain>,
     pub portfolio_a: std::sync::Arc<SparseMatrix>,
     pub portfolio_b: Bounds,
 }

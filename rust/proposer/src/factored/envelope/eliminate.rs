@@ -247,7 +247,7 @@ fn project(p: &FactoredProblem, hold: &[Q]) -> Result<Option<(FactoredProblem, E
             atoms,
             columns: n,
             bounds: rows.select(&d.bounds),
-        },
+        }.into(),
         portfolio_a: SparseMatrix {
             rows: count,
             columns: n + count,

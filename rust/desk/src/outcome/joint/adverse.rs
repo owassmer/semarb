@@ -5,20 +5,20 @@
 //! refute strict structural surplus. No draw, route or reward may finance
 //! another action by taking one of these columns.
 use super::{
-    BankrollState, Budget, BuildError, Column, Debits, Key, Law, LawBook, Menu, Scoped, Q,
+    BankrollState, Budget, BuildError, Column, Debits, Key, Law, LawBook, Menu, Q,
 };
 use crate::outcome::{credal::OrderRef, menu::least_role_course, observation::ConditionalLaw, Due};
 use crate::outcome::{
-    menu::Orders,
+    menu::BatchId,
     world::{PoolAccount, WorldGrid},
 };
 use exact::schema::Side;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Requirements {
-    coupled: bool,
+    pub(super) coupled: bool,
     buy: bool,
     sell: bool,
 }
@@ -88,19 +88,9 @@ pub(super) struct Family<'a> {
 impl Family<'_> {
     pub fn index<'a>(
         &'a self,
-        scoped: &'a Scoped,
         budget: &Budget<'_>,
     ) -> Result<BTreeMap<&'a Key, Requirements>, BuildError> {
-        let mut seen = BTreeSet::new();
         let mut rows = self.active.requirements().clone();
-        for menu in &scoped.menus {
-            budget.check()?;
-            for claim in &menu.domain.claims {
-                if !seen.insert(&claim.listing) {
-                    rows.entry(&claim.listing).or_default().coupled = true;
-                }
-            }
-        }
         for branch in self.branches {
             budget.check()?;
             for (_, key) in &branch.claims {
@@ -134,7 +124,7 @@ pub(super) fn record<'a>(law: &'a Law, rows: &mut BTreeMap<&'a Key, Requirements
 /// witness for every nonnegative price of capital. Weak references exclude
 /// reused addresses without retaining retired market data.
 pub(super) struct Cached {
-    orders: Vec<Weak<Orders>>,
+    orders: BatchId,
     grid: Weak<WorldGrid>,
     pools: Arc<[PoolAccount]>,
     numeraire: Key,
@@ -144,7 +134,7 @@ pub(super) struct Cached {
     proof: Witness,
 }
 
-fn requirements(menu: &Menu, rules: &BTreeMap<&Key, Requirements>) -> Option<Requirements> {
+pub(super) fn requirements(menu: &Menu, rules: &BTreeMap<&Key, Requirements>) -> Option<Requirements> {
     let [claim] = menu.domain.claims.as_slice() else {
         return None;
     };
@@ -176,13 +166,7 @@ pub(super) fn reuse(
         || !cached.grid.ptr_eq(&menu.domain.grid_identity())
         || &cached.scale != scale
         || cached.pools.as_ref() != bankroll.pools.as_slice()
-        || cached.orders.len() + 1 != menu.alternatives.len()
-        || menu.alternatives[0].kind != super::ActKind::Hold
-        || !cached
-            .orders
-            .iter()
-            .zip(&menu.alternatives[1..])
-            .all(|(old, alt)| old.ptr_eq(&alt.identity()))
+        || !cached.orders.ptr_eq(&menu.alternatives.identity())
     {
         return None;
     }
@@ -203,10 +187,7 @@ pub(super) fn remember(
     };
     order.projection.get_or_init(|| {
         Box::new(Cached {
-            orders: menu.alternatives[1..]
-                .iter()
-                .map(|alt| alt.identity())
-                .collect(),
+            orders: menu.alternatives.identity(),
             grid: menu.domain.grid_identity(),
             pools: pools.clone(),
             numeraire: numeraire.clone(),

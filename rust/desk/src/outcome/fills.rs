@@ -390,7 +390,7 @@ impl Fills {
             if menu.alternatives.len() <= 1 {
                 continue;
             }
-            let inputs = segments::Inputs::of(menu, &self.flow, view, books, &priced);
+            let inputs = segments::Inputs::of(menu, &self.flow, view, books, &priced, &prior);
             if let Some(key) = &inputs {
                 if let Some(reused) = prior.remove(&key.name) {
                     if reused.matches(menu, key) {

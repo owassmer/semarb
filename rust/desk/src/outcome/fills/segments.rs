@@ -3,11 +3,11 @@
 use super::{resting, BookIndex, Folded, Key, Law, Q};
 use crate::outcome::{
     joint::FillBlock,
-    menu::{Menu, Orders},
+    menu::{BatchId, Menu},
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Weak},
+    sync::Arc,
 };
 
 type Name = (String, Key);
@@ -52,19 +52,13 @@ impl FillLaws {
 
 pub(super) struct Cached {
     inputs: Inputs,
-    orders: Vec<Weak<Orders>>,
+    orders: BatchId,
     pub segment: Arc<Segment>,
 }
 
 impl Cached {
     pub fn matches(&self, menu: &Menu, inputs: &Inputs) -> bool {
-        self.inputs == *inputs
-            && self.orders.len() + 1 == menu.alternatives.len()
-            && self
-                .orders
-                .iter()
-                .zip(&menu.alternatives[1..])
-                .all(|(old, alt)| old.ptr_eq(&alt.identity()))
+        self.inputs == *inputs && self.orders.ptr_eq(&menu.alternatives.identity())
     }
 }
 
@@ -82,23 +76,30 @@ impl Inputs {
         view: &Folded,
         books: &BookIndex,
         priced: &impl Fn(&Name) -> bool,
+        prior: &BTreeMap<Name, Cached>,
     ) -> Option<Self> {
         let [claim] = menu.domain.claims.as_slice() else {
             return None;
         };
         let name = (claim.origin.clone(), claim.listing.clone());
         let prints = flow.tracks(&name);
-        for alt in &menu.alternatives[1..] {
-            let [leg] = alt.legs.as_slice() else {
-                return None;
-            };
-            if leg.origin != name.0
-                || leg.listing != name.1
-                || leg.quote.is_some()
-                || leg.settlement().is_none()
-                || (prints && !leg.mode.immediate())
-            {
-                return None;
+        // A retained batch already established all legs have the same
+        // native key. A newly tracked queue must still exclude passives.
+        if prints || !prior.get(&name).is_some_and(|old| {
+            old.orders.ptr_eq(&menu.alternatives.identity())
+        }) {
+            for alt in &menu.alternatives[1..] {
+                let [leg] = alt.legs.as_slice() else {
+                    return None;
+                };
+                if leg.origin != name.0
+                    || leg.listing != name.1
+                    || leg.quote.is_some()
+                    || leg.settlement().is_none()
+                    || (prints && !leg.mode.immediate())
+                {
+                    return None;
+                }
             }
         }
         Some(Self {
@@ -111,10 +112,7 @@ impl Inputs {
     pub fn bind(self, menu: &Menu, segment: Arc<Segment>) -> Cached {
         Cached {
             inputs: self,
-            orders: menu.alternatives[1..]
-                .iter()
-                .map(|order| order.identity())
-                .collect(),
+            orders: menu.alternatives.identity(),
             segment,
         }
     }

@@ -601,6 +601,78 @@ pub(super) mod decision {
     }
 
     #[test]
+    fn nested_combination_reaches_untraded_legs_in_either_order() {
+        let (mut scoped, funds, leg) = one_take(10);
+        // Keep the recorded settlement grid and separate the identities
+        // to exercise a chain plus an unrelated, inactive claim.
+        let mut keys = vec![leg.listing.clone()];
+        for suffix in [1, 2, 3] {
+            let (mut input, _, _) = one_take(10);
+            let mut menu = input.menus.remove(0);
+            menu.alternatives.truncate(1);
+            let key = &mut menu.domain.claims[0].listing;
+            key.1.push(suffix);
+            keys.push(key.clone());
+            scoped.menus.push(menu);
+        }
+        let relation = |i: usize| Law::Combination {
+            output: keys[i].clone(),
+            legs: vec![(keys[i + 1].clone(), true)],
+            allowed_misses: 0,
+        };
+        let mut evidence = CredalSet { laws: vec![relation(1), relation(0)] };
+        let reverse = assemble(&scoped, &funds, &evidence, &BTreeMap::new()).unwrap();
+        evidence.laws.reverse();
+        let forward = assemble(&scoped, &funds, &evidence, &BTreeMap::new()).unwrap();
+        assert_eq!(reverse.problem.domain.scopes.len(), 3);
+        assert_eq!(forward.problem.domain.scopes.len(), 3);
+        assert_eq!(reverse.problem.domain.bounds.len(), forward.problem.domain.bounds.len());
+        evidence.laws.remove(0);
+        let disconnected = assemble(&scoped, &funds, &evidence, &BTreeMap::new()).unwrap();
+        assert_eq!(disconnected.problem.domain.scopes.len(), 1);
+    }
+
+    #[test]
+    fn native_spans_survive_edits_before_between_and_after_unchanged_orders() {
+        use super::super::joint::{FundingState, LawBook, PricingCut};
+        let (mut scoped, funds, _) = one_take(10);
+        for size in [9, 8] {
+            scoped.menus.extend(one_take(size).0.menus);
+        }
+        for menu in &mut scoped.menus {
+            let alt = &mut menu.alternatives[1];
+            let leg = alt.legs[0].clone().in_account(&funds.pools[0].account);
+            *alt = Alternative::orders(alt.kind, vec![leg], alt.lots.clone(), Vec::new()).unwrap();
+        }
+        let state = FundingState::default();
+        let evidence = CredalSet { laws: Vec::new() };
+        let rates = BTreeMap::new();
+        let laws = LawBook::new(&evidence.laws, &[]);
+        let warm = |scoped: &Scoped| PricingCut::new(scoped, &funds)
+            .maintain(&state)
+            .assemble_bounded(&laws, &rates, None).unwrap().unwrap();
+        let mut previous = warm(&scoped);
+        assert_eq!(previous.columns.len(), 3);
+        for edited in [1, 0, 2] {
+            let alt = &mut scoped.menus[edited].alternatives[1];
+            alt.legs[0].quantity = alt.lots[0].to_q();
+            let next = warm(&scoped);
+            let cold = assemble(&scoped, &funds, &evidence, &rates).unwrap();
+            assert!(!previous.shares_exposure(&next));
+            assert!(next.shares_exposure(&warm(&scoped)));
+            assert!(next.problem.domain == cold.problem.domain);
+            assert!(next.problem.portfolio_a == cold.problem.portfolio_a);
+            assert!(next.problem.portfolio_b == cold.problem.portfolio_b);
+            assert!(next.reserved == cold.reserved);
+            assert_eq!(next.columns.len(), 3);
+            for (a, b) in next.columns.iter().zip(cold.columns.iter()) {
+                assert!(a.source == b.source && a.units == b.units);
+            }
+            previous = next;
+        }
+    }
+
+    #[test]
     fn retained_matrix_survives_repricing_but_rotates_on_capital_or_order_changes() {
         use super::super::joint::{FundingState, LawBook, PricingCut};
         let (mut scoped, mut bankroll, leg) = one_take(10);
@@ -613,9 +685,24 @@ pub(super) mod decision {
                 .assemble_bounded(&laws, rates, None).unwrap().unwrap()
         };
         let rates = BTreeMap::new();
+        let solve = |rates: &BTreeMap<_, _>| {
+            PricingCut::for_family(&scoped, &bankroll, &laws, &[])
+                .maintain(&state)
+                .price_until(
+                    &laws, rates, proposer::factored::envelope::Goal::Publish,
+                    &crate::outcome::sleeve::SleeveLedger::new(), None, Default::default(),
+                ).unwrap().decision
+        };
+        let first = solve(&rates);
+        let second = solve(&rates);
+        assert!(first.tier == Some(Tier::CredalGrowth));
+        assert!(Arc::ptr_eq(first.chosen.as_ref().unwrap(), second.chosen.as_ref().unwrap()));
         let original = price(&scoped, &bankroll, &rates);
         let scarce = BTreeMap::from([(bankroll.pools[0].key(), Q::one())]);
         let repriced = price(&scoped, &bankroll, &scarce);
+        let displaced = solve(&scarce);
+        assert!(displaced.tier.is_none());
+        assert!(!Arc::ptr_eq(first.chosen.as_ref().unwrap(), displaced.chosen.as_ref().unwrap()));
         assert!(original.shares_exposure(&repriced));
         let cold = assemble(&scoped, &bankroll, &evidence, &scarce).unwrap();
         assert!(repriced.problem.domain == cold.problem.domain);
@@ -1655,6 +1742,20 @@ pub(super) mod decision {
         let (mut credal, _) =
             CredalSet::from_system_one(&lowered, &super::super::credal::source_risk(2), &mut kinds)
                 .expect("extract two 15-leg combination laws");
+        use super::super::credal::SystemLaws;
+        let mut relation = Arc::new(lowered);
+        let mut retained = SystemLaws::default();
+        let first = retained.at(&relation, &mut kinds).unwrap().credal.clone();
+        let steady = retained.at(&relation, &mut kinds).unwrap();
+        assert!(Arc::ptr_eq(&first, &steady.credal));
+        assert_eq!(first.laws.len(), credal.laws.len());
+        kinds.insert("updated authority order".into(), 0);
+        let reordered = retained.at(&relation, &mut kinds).unwrap();
+        assert!(!Arc::ptr_eq(&first, &reordered.credal));
+        Arc::make_mut(&mut relation).factors.remove(0);
+        let revised = retained.at(&relation, &mut kinds).unwrap();
+        assert_eq!(revised.credal.laws.len(), 1);
+        assert_eq!(first.laws.len(), 2);
         assert_eq!(credal.laws.len(), 2);
         // Shared leg L0 has P(L0 = Yes) <= 0.10, forcing P(COMBO-A = Yes) <= 0.10 and P(COMBO-B = Yes) <= 0.10.
         let ten_pct = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(10).unwrap());

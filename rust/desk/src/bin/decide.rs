@@ -587,7 +587,7 @@ struct EvidenceRef<'a> {
     s1_deferred_mode: bool,
     s1_deferred: &'a [S1Batch],
     seed_digest: Option<[u8; 32]>,
-    lowered: &'a LoweredJointRelation,
+    lowered: &'a Arc<LoweredJointRelation>,
     semantic_delta: &'a Delta,
     census: Value,
     totals: Totals,
@@ -663,6 +663,7 @@ type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 
 #[derive(Default)]
 struct EconomicState {
+    system_laws: desk::outcome::credal::SystemLaws,
     funding: Arc<desk::outcome::joint::FundingState>,
     admissions: Arc<conditional::Selections>,
     menus: desk::outcome::menu::MenuState,
@@ -776,9 +777,10 @@ fn prepare_at(
         snapshot.freeze(&scoped, menu, Arc::clone(&books.clocks))?;
     }
     // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
-    let (credal, refused) = CredalSet::from_system_one(lowered, &source_risk(2), kinds)?;
-    for (reason, n) in refused {
-        *scoped.refusals.entry(reason).or_default() += n;
+    let system = state.system_laws.at(lowered, kinds)?;
+    let credal = system.credal.clone();
+    for (reason, n) in &system.refusals {
+        *scoped.refusals.entry(reason.clone()).or_default() += *n;
     }
     // Pricing and arrival share the same contingent settlement coordinates.
     let mut active_only = CredalSet::vacuous();
@@ -4169,7 +4171,7 @@ mod tests {
             domain,
             inventory: Arc::new(view::liquidity::PortfolioInventory::default()),
             reserved_uses: Arc::new(Vec::new()),
-            alternatives: vec![Alternative::hold(), unwind_alt],
+            alternatives: vec![Alternative::hold(), unwind_alt].into(),
             holdings: vec![0],
             working: Vec::new(),
             now: now.clone(),

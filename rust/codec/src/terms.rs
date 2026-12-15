@@ -879,6 +879,7 @@ fn quote_form(origin: &str, v: &Value) -> Result<Box<view::QuoteForm>, DecodeErr
         short_bid: field("short_bid")?,
         rest: field("rest")?,
         post_only: field("post_only")?,
+        requires_post_only: v["requires_post_only"].as_bool().ok_or_else(invalid)?,
         subaccount: optional("subaccount")?,
         leg_misses: optional("leg_misses")?,
         short_as_ask: v["short_as_ask"].as_bool().ok_or_else(invalid)?,
@@ -3456,6 +3457,52 @@ pub fn locate_sources_dir() -> Option<PathBuf> {
         return Some(manifest_rel);
     }
     None
+}
+
+#[test]
+fn embedded_declarations_match_the_checkout_running_cargo_test() {
+    // Cargo runs tests in the package directory, even when the target came from another checkout.
+    let dir = Path::new("../../rows/sources");
+    let mut paths = fs::read_dir(dir).unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect::<Vec<_>>();
+    paths.sort();
+    assert_eq!(paths.len(), crate::codecs::SOURCES.len());
+    for (path, &(name, bytes)) in paths.iter().zip(crate::codecs::SOURCES) {
+        assert_eq!(path.file_name().unwrap(), name);
+        assert!(fs::read(path).unwrap() == bytes, "embedded declaration differs from {}", path.display());
+    }
+    declared_terms().expect("embedded terms must decode");
+}
+
+#[test]
+fn quote_mandate_is_independent_of_the_wire_key() {
+    use view::encoding::Encoded as _;
+    for name in ["kalshi", "polymarket-us"] {
+        let path = locate_sources_dir().expect("source rows").join(format!("{name}.json"));
+        let mut row: Value = serde_json::from_slice(&std::fs::read(path).expect("source")).expect("row");
+        let quote = row["terms"].as_array_mut().expect("terms").iter_mut()
+            .filter_map(|term| term.pointer_mut("/rule/endpoints")?.as_array_mut())
+            .flatten()
+            .find_map(|endpoint| endpoint.get_mut("quote"))
+            .expect("published quote form");
+        let optional = quote_form(name, quote).expect("mapped field");
+        assert!(!optional.requires_post_only);
+        quote["requires_post_only"] = Value::Bool(true);
+        let required = quote_form(name, quote).expect("mandatory instruction");
+        assert!(required.requires_post_only);
+        assert_eq!(optional.post_only, required.post_only);
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        optional.encode(&mut before);
+        required.encode(&mut after);
+        assert_ne!(before, after);
+        quote["requires_post_only"] = Value::String("true".into());
+        assert!(quote_form(name, quote).is_err());
+        quote.as_object_mut().expect("mapping").remove("requires_post_only");
+        assert!(quote_form(name, quote).is_err());
+    }
 }
 
 #[cfg(test)]
