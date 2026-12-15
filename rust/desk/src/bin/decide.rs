@@ -350,8 +350,7 @@ fn ratio(q: &Q) -> String {
     format_ratio(q)
 }
 
-/// One batch of live System One events applied lazily at `at_cut` (`at_cut >= to`) so
-/// `SystemOne` never blocks the ring-drain hot loop while preserving exact `decide replay` parity.
+/// Semantic receipts folded at their own cuts and exposed together at this frontier.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct S1Batch {
     from: u64,
@@ -1654,14 +1653,6 @@ struct Evidence {
     digest: [u8; 32],
 }
 
-/// The exact evidence of one receipt. Move the decoded payload from the
-/// fast tally after its last use. The publisher owns its separate transition.
-struct SemanticReceipt {
-    seq: u64,
-    stamp: view::Stamp,
-    events: Vec<view::Event>,
-}
-
 fn semantic_event(event: &view::Event) -> bool {
     matches!(event,
         view::Event::ListingDeclared { .. }
@@ -1680,8 +1671,7 @@ struct Checkpoint {
     full_observations: bool,
 }
 
-/// Everything that is counted beside the view: System One's incremental fold (`ce70fac7`, either
-/// synchronous for `shadow` or time-sliced off the ring-drain loop for `live`), the observation
+/// Everything that is counted beside the view: System One's incremental fold, the observation
 /// head over published fixing series, the markout fold (at measured arrival delays only), the
 /// size-octave marginal + settlement-conditioned fill counts, and resting-quote reward counts.
 struct Tally {
@@ -1694,10 +1684,11 @@ struct Tally {
     rewards: Rewards,
     sleeves: SleeveLedger,
     gaps: Vec<(u64, u64)>,
-    /// Whether `live()`'s time-sliced deferred `SystemOne` queue is active.
+    // Only publication is deferred. A live gap adds one range regardless
+    // of its length. Replay also splits at each recorded batch boundary.
     s1_deferred_mode: bool,
-    s1_queue: VecDeque<SemanticReceipt>,
-    s1_view: Folded,
+    semantic_ranges: VecDeque<(u64, u64)>,
+    replay_ends: std::collections::BTreeSet<u64>,
     term_clock: TermClock,
     s1_deferred: Vec<S1Batch>,
     seed_digest: Option<[u8; 32]>,
@@ -1727,8 +1718,8 @@ impl Tally {
             sleeves: SleeveLedger::new(),
             gaps: Vec::new(),
             s1_deferred_mode,
-            s1_queue: VecDeque::new(),
-            s1_view: Folded::default(),
+            semantic_ranges: VecDeque::new(),
+            replay_ends: Default::default(),
             term_clock: TermClock::default(),
             s1_deferred: Vec::new(),
             seed_digest: None,
@@ -1826,25 +1817,19 @@ impl Tally {
         self.step_fast_only(receipt, view, step)?;
         let crossed = self.term_clock.receipt(step.stamp.wall_ns, &step.events);
         if crossed || step.events.iter().any(semantic_event) {
-            let mut events = std::mem::take(&mut step.events);
-            events.retain(semantic_event);
-            self.s1_queue.push_back(SemanticReceipt { seq: step.cut, stamp: step.stamp, events });
-        }
-        Ok(())
-    }
-
-    fn apply_deferred(&mut self, receipt: SemanticReceipt) -> Result<(), String> {
-        // A later receipt may already have superseded this listing or its
-        // source on the market follower. Advance only the semantic projection.
-        if receipt.events.iter().all(|e| matches!(e, view::Event::StreamTick { .. })) {
-            self.s1_view.view.advance(receipt.seq, receipt.stamp);
-        }
-        for event in &receipt.events {
-            if !matches!(event, view::Event::StreamTick { .. }) {
-                self.s1_view.apply(receipt.seq, receipt.stamp, event);
+            // The replica has applied every op of this receipt and no later
+            // receipt. Consume its governing state before the next poll.
+            if view.cut_u64() != self.cut {
+                return Err(format!("semantic view at {}, evidence at {}", view.cut_u64(), self.cut));
+            }
+            step.events.retain(semantic_event);
+            self.apply_semantics(view, &step.events)?;
+            match self.semantic_ranges.back_mut() {
+                Some((_, end)) if !self.replay_ends.contains(end) => *end = step.cut,
+                _ => self.semantic_ranges.push_back((step.cut, step.cut)),
             }
         }
-        self.one.apply_transition(&self.s1_view, &receipt.events)
+        Ok(())
     }
 
     fn step_fast_only(
@@ -1887,67 +1872,28 @@ impl Tally {
         Ok(())
     }
 
-    fn has_s1_backlog(&self) -> bool {
-        !self.s1_queue.is_empty()
+    fn publish_semantics(&mut self, view: &View) -> Result<(), String> {
+        if let Some(&(from, to)) = self.semantic_ranges.front() {
+            self.replay_s1_batch(view, &S1Batch { from, to, at_cut: view.cut_u64() })?;
+        }
+        Ok(())
     }
 
-    /// Drain queued `SystemOne` work for at most `budget` at its own receipt cuts,
-    /// recording the exact receipt range and evaluation cut for deterministic replay.
-    fn drain_s1_budget(&mut self, view: &View, budget: Duration) -> Result<bool, String> {
-        let view_cut = view.cut_u64();
-        let deadline = Instant::now() + budget;
-        let mut progressed = false;
-        let mut batch: Option<(u64, u64)> = None;
-        while Instant::now() < deadline {
-            let Some(receipt) = self.s1_queue.pop_front() else {
-                break;
-            };
-            let seq = receipt.seq;
-            self.apply_deferred(receipt)?;
-            batch = Some(match batch {
-                Some((from, _)) => (from, seq),
-                None => (seq, seq),
-            });
-            progressed = true;
-        }
-        if let Some((from, to)) = batch {
-            self.s1_deferred.push(S1Batch {
-                from,
-                to,
-                at_cut: view_cut,
-            });
-        }
-        Ok(progressed)
-    }
-
-    /// Apply one exact recorded `S1Batch` during `decide replay`.
     fn replay_s1_batch(&mut self, view: &View, batch: &S1Batch) -> Result<(), String> {
-        if batch.at_cut != view.cut_u64() {
-            return Err("semantic batch evaluated at a different frontier".into());
+        if batch.at_cut != view.cut_u64() || batch.to >= batch.at_cut
+            || self.semantic_ranges.front() != Some(&(batch.from, batch.to))
+        {
+            return Err("semantic batch differs from witnessed receipt range or frontier".into());
         }
-        while let Some(receipt) = self.s1_queue.front() {
-            let seq = receipt.seq;
-            if seq > batch.to {
-                break;
-            }
-            let Some(receipt) = self.s1_queue.pop_front() else {
-                break;
-            };
-            if seq < batch.from {
-                return Err(format!(
-                    "s1 deferred batch {}-{} skipped queued cut {seq}",
-                    batch.from, batch.to
-                ));
-            }
-            self.apply_deferred(receipt)?;
-        }
+        self.semantic_ranges.pop_front();
+        self.replay_ends.remove(&batch.to);
         self.s1_deferred.push(batch.clone());
         Ok(())
     }
 
     fn refresh_lowered(&mut self) -> Result<(), String> {
-        if let Some(receipt) = self.s1_queue.front() {
-            return Err(format!("semantic receipt {} still pending at valuation cut {}", receipt.seq, self.cut));
+        if let Some((seq, _)) = self.semantic_ranges.front() {
+            return Err(format!("semantic receipt {seq} still pending at valuation cut {}", self.cut));
         }
         match &mut self.kept {
             Some(kept) => {
@@ -2557,21 +2503,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         })
         .map_err(|e| format!("portfolio thread: {e}"))?;
     let mut moved = false;
-    // classified(measured_machine): 50 ms SystemOne slice keeps ring drain >400x inside 20s 1 GiB ring capacity
-    let s1_slice = Duration::from_millis(50);
     loop {
-        // An open-ended drain starves every decision if receipts arrive as fast as they
-        // can be applied. Freeze the frontier now; new arrivals belong to the next turn.
-        // Keep servicing the market feed and submitter between semantic slices.
-        // Once ready to value, finish this finite prefix before taking another.
+        // Freeze this prefix. New arrivals belong to the next valuation.
         let published = follower.published();
-        let frontier = if moved && portfolio.searching.is_none() && tally.has_s1_backlog()
-            && tally.checkpoint.is_none()
-        {
-            tally.cut
-        } else {
-            published
-        };
         if until.is_some_and(|end| published > end) {
             return Err("publisher passed its terminal cut".into());
         }
@@ -2596,7 +2530,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         };
         loop {
             deliver(&mut tally, chain)?;
-            if tally.cut >= frontier {
+            if tally.cut >= published {
                 break;
             }
             match follower
@@ -2653,12 +2587,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             moved = true;
             continue;
         }
-        if tally.cut > portfolio.last_decided_cut && tally.has_s1_backlog() {
-            tally.drain_s1_budget(follower.view(), s1_slice)?;
-            if tally.has_s1_backlog() {
-                continue;
-            }
-        }
         if portfolio.searching.is_some() {
             if follower.published() == tally.cut {
                 std::thread::yield_now();
@@ -2666,7 +2594,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             continue;
         }
         if terminal && !moved {
-            if portfolio.last_decided_cut != tally.cut || tally.has_s1_backlog() {
+            if portfolio.last_decided_cut != tally.cut || !tally.semantic_ranges.is_empty() {
                 return Err("terminal input not evaluated".into());
             }
             let mut state = lock.lock().map_err(|_| "submitter lock poisoned")?;
@@ -2689,6 +2617,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             return Ok(());
         }
         if submitter_idle && moved {
+            tally.publish_semantics(follower.view())?;
             let started = Instant::now();
             let cut = follower.view().cut_u64();
             // classified(measured_machine): strategic search work quantum
@@ -2748,10 +2677,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             moved = false;
             continue;
         }
-        if terminal
-            || moved
-            || (tally.has_s1_backlog() && follower.view().cut_u64() > portfolio.last_decided_cut)
-        {
+        if terminal || moved {
             continue;
         }
         // A market-only publication can arrive without another custody
@@ -3125,6 +3051,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     let mut tally = Tally::with_s1_mode(s1_deferred_mode, desk::tape_bodies(reader.blob_store()))?;
+    tally.replay_ends = all_s1_deferred.iter().map(|batch| batch.to).collect();
     if let Some(Some(expected_seed)) = &cited_seed {
         let seed_file = state_path
             .as_ref()
@@ -3613,12 +3540,12 @@ mod tests {
                 }
             }
             if deferred_s1 {
-                if tally.has_s1_backlog() {
-                    assert!(tally.borrow_evidence(&[]).is_err());
-                }
-                while tally.has_s1_backlog() {
-                    tally.drain_s1_budget(f.view(), Duration::from_millis(1))?;
-                }
+                assert_eq!(tally.semantic_ranges.len(), 1);
+                assert!(tally.borrow_evidence(&[]).is_err());
+                let (from, to) = tally.semantic_ranges[0];
+                let wrong = S1Batch { from: from + 1, to, at_cut: f.view().cut_u64() };
+                assert!(tally.replay_s1_batch(f.view(), &wrong).is_err());
+                tally.publish_semantics(f.view())?;
             }
         } else {
             let mut f = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
@@ -3634,12 +3561,12 @@ mod tests {
                 }
             }
             if deferred_s1 {
-                if tally.has_s1_backlog() {
-                    assert!(tally.borrow_evidence(&[]).is_err());
-                }
-                while tally.has_s1_backlog() {
-                    tally.drain_s1_budget(f.view(), Duration::from_millis(1))?;
-                }
+                assert_eq!(tally.semantic_ranges.len(), 1);
+                assert!(tally.borrow_evidence(&[]).is_err());
+                let (from, to) = tally.semantic_ranges[0];
+                let wrong = S1Batch { from: from + 1, to, at_cut: f.view().cut_u64() };
+                assert!(tally.replay_s1_batch(f.view(), &wrong).is_err());
+                tally.publish_semantics(f.view())?;
             }
         }
 
@@ -3855,8 +3782,8 @@ mod tests {
         replay(args).expect("straight replay must pass");
         let _ = std::fs::remove_dir_all(&d_straight);
 
-        // Live time-sliced deferred System One mode (straight burst + mid-tape deferred resume):
-        // ring-drain never blocks on System One and replay matches bit-for-bit.
+        // Straight and recovered prefixes publish the same receipt-paired
+        // semantic state without retaining the decoded event payloads.
         let d_def = scratch("deferred-straight");
         write_recorded_tape_and_decision(&d_def, None, false, true)
             .expect("write deferred straight");
