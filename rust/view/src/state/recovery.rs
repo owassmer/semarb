@@ -102,14 +102,6 @@ impl ClaimCash {
     }
 }
 
-fn fill_inside_limit(f: &FillRecord, price: &Q) -> bool {
-    let (cap, actual) = match f.side {
-        Side::Buy => (price, &f.price),
-        Side::Sell => (&f.price, price),
-    };
-    conservation_admits(&remaining_commitment(cap, actual))
-}
-
 impl AccountLedger {
     /// A zero signed position can be two live complementary rights. Match
     /// native acquisitions to disposals and actual discharges separately
@@ -677,70 +669,42 @@ impl View {
 
     /// [`View::check_own_fills`] for the orders and fills of one account.
     pub fn check_account_fills(&self, origin: &str, account: &str) -> Result<(), String> {
-        if self
-            .recoveries
-            .contradicted
-            .iter()
-            .any(|key| key.0 == origin && key.1 == account)
-        {
+        let start = (origin.to_owned(), account.to_owned(), String::new());
+        let local = |key: &ReserveKey| key.0 == origin && key.1 == account;
+        if self.recoveries.contradicted.range(start.clone()..).next().is_some_and(local) {
             return Err("contradictory custody evidence".into());
         }
-        let held = |key: &ReserveKey| {
-            self.open_reserves.contains_key(key) || self.committed_filled_loss.contains_key(key)
-        };
-        let ledgers = self
-            .accounts
-            .values()
-            .filter(|ledger| ledger.origin == origin && ledger.account == account);
-        for ledger in ledgers {
-            let mut filled = BTreeMap::<ReserveKey, Vec<Q>>::new();
-            for f in ledger.fills.values() {
-                let Some(client) = self.order_id_to_client.get(&(
-                    ledger.origin.clone(),
-                    ledger.account.clone(),
-                    f.order_id.clone(),
-                )) else {
-                    continue;
-                };
-                let key = (ledger.origin.clone(), ledger.account.clone(), client.clone());
-                if !held(&key) {
-                    continue;
-                }
-                let (sent, r) = self
-                    .recoveries
-                    .submitted
-                    .get(&key)
-                    .ok_or("fill lacks original WAL")?;
-                let (qty, limit) = self
-                    .recoveries
-                    .limits
-                    .get(&key)
-                    .ok_or("fill lacks submitted quantity")?;
-                let order = ledger.orders.get(&f.order_id).ok_or("fill lacks order")?;
-                let is_held = self.recoveries.held.contains(&key);
-                if (!is_held && (f.cut <= *sent || order.cut <= *sent))
-                    || r.listing.as_ref() != Some(&f.listing)
-                    || r.asset != ledger.asset
-                    || r.order_intent != Some(f.intent)
-                    || f.intent != order.intent
-                    || f.side != order.side
-                    || order.listing != f.listing
-                    || self.posting_order(&key) != Some(&f.order_id)
-                    || order.qty != *qty
-                    || order.limit != *limit
-                    || !f.qty.is_positive()
-                    || !fill_inside_limit(f, limit)
-                {
-                    return Err("fill outside its order".into());
-                }
-                filled.entry(key).or_default().push(f.qty.clone());
+        // Every checked fill is incident to a live debit or a committed loss.
+        // Resolve that frontier first. A collision cannot pick a convenient id.
+        let open = self.open_reserves.range(start.clone()..)
+            .map(|(key, _)| key).take_while(|key| local(key));
+        let losses = self.committed_filled_loss.range(start..)
+            .map(|(key, _)| key).take_while(|key| local(key));
+        let first = (origin.to_owned(), account.to_owned(), Key::default());
+        for (pool, ledger) in self.accounts.range(first..) {
+            if pool.0 != origin || pool.1 != account {
+                break;
             }
-            for (key, fills) in &filled {
-                if !conservation_admits(&remaining_commitment(
-                    &self.recoveries.limits[key].0,
-                    &sum_postings(fills),
-                )) {
-                    return Err("fills exceed submitted quantity".into());
+            for key in open.clone().chain(losses.clone()) {
+                for id in self.order_id_to_client.ids(key) {
+                    let Some(fills) = ledger.fills.prefix(id) else { continue };
+                    let (sent, reserve) = self.recoveries.submitted.get(key)
+                        .ok_or("fill lacks original WAL")?;
+                    let (qty, limit) = self.recoveries.limits.get(key)
+                        .ok_or("fill lacks submitted quantity")?;
+                    let order = ledger.orders.get(id).ok_or("fill lacks order")?;
+                    if (!self.held_order(key) && (fills.earliest <= *sent || order.cut <= *sent))
+                        || reserve.listing.as_ref() != Some(&order.listing)
+                        || reserve.asset != ledger.asset
+                        || reserve.order_intent != Some(order.intent)
+                        || self.posting_order(key) != Some(id)
+                        || order.qty != *qty || order.limit != *limit || !fills.within(order)
+                    {
+                        return Err("fill outside its order".into());
+                    }
+                    if !conservation_admits(&remaining_commitment(qty, &fills.quantity)) {
+                        return Err("fills exceed submitted quantity".into());
+                    }
                 }
             }
         }
@@ -892,13 +856,7 @@ impl View {
         {
             return false;
         }
-        ledger.order_fills(id).all(|f| {
-            f.side == order.side
-                && f.intent == order.intent
-                && f.listing == order.listing
-                && f.qty.is_positive()
-                && fill_inside_limit(f, price)
-        })
+        ledger.fills.prefix(id).is_none_or(|fills| fills.within(order))
     }
     /// Sequence of the durable intent itself, not the observation cut of
     /// any liquidity it referenced. Retained through release and restart.
@@ -1310,14 +1268,11 @@ impl View {
         {
             return None;
         }
-        for fill in ledger.order_fills(order_id) {
-            if (!is_held && fill.cut <= *sent)
-                || fill.intent != order.intent
-                || fill.listing != order.listing
-            {
+        if let Some(fills) = ledger.fills.prefix(order_id) {
+            if !is_held && fills.earliest <= *sent {
                 return None;
             }
-            latest = latest.max(fill.cut);
+            latest = latest.max(fills.latest);
         }
         let mut signed = Vec::new();
         if let Some(ids) = cash.orders.get(order_id) {
@@ -1350,9 +1305,7 @@ impl View {
                     .iter()
                     .any(|(pid, (o, _))| o == order_id && post_adoption(pid))
                 || (is_held
-                    && ledger
-                        .order_fills(order_id)
-                        .any(|f| f.cut > *sent))
+                    && ledger.fills.prefix(order_id).is_some_and(|fills| fills.latest > *sent))
             {
                 return None;
             }

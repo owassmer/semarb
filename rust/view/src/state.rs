@@ -8654,6 +8654,53 @@ mod tests {
     }
 
     #[test]
+    fn admission_checks_every_price_extreme_and_only_distinct_executions() {
+        use crate::encoding::{decode_all, Encoded};
+        for intent in [OrderIntent::BuyLong, OrderIntent::SellLong] {
+            let mut fold = crate::Folded::default();
+            let key = ("venue".to_owned(), "account".to_owned(), "client".to_owned());
+            let listing = mkt("open");
+            let side = intent.yes_side();
+            fold.apply(1, stamp(1), &Event::OrderSubmitted {
+                origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+                asset: usd(), worst_debit: Q::from_u64(6), worst_loss: Q::from_u64(6),
+                listing: Some(listing.clone()), order_intent: Some(intent),
+                body_sha256: Some(crate::source::sha256_digest(b"order")), body_bytes: 5,
+                governing_term_sources: Vec::new(),
+            });
+            fold.record_order_limit(key.clone(), 1, Q::from_u64(3), Q::from_u64(2)).unwrap();
+            fold.apply(2, stamp(2), &Event::OrderState {
+                origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+                asset: usd(), listing: listing.clone(), order_id: "native".into(), side, intent,
+                limit: Q::from_u64(2), qty: Q::from_u64(3), filled: Some(Q::one()),
+                terminal: false, status: "working".into(),
+            });
+            let execution = |id: &str, price, qty| Event::Fill {
+                origin: key.0.clone(), account: key.1.clone(), asset: usd(),
+                listing: listing.clone(), order_id: "native".into(), trade_id: id.into(),
+                side, intent, price: Q::from_u64(price), qty: Q::from_u64(qty), fee: Q::zero(),
+            };
+            let good = if side == Side::Buy { 1 } else { 3 };
+            let bad = if side == Side::Buy { 3 } else { 1 };
+            fold.apply(3, stamp(3), &execution("z", good, 1));
+            fold.apply(4, stamp(4), &execution("z", good, 1));
+            fold.apply(5, stamp(5), &execution("a", 2, 1));
+            assert!(fold.check_account_fills(&key.0, &key.1).is_ok());
+            let mut bytes = Vec::new();
+            fold.encode(&mut bytes);
+            for (price, qty, expected) in [
+                (2, 1, Ok(())),
+                (bad, 1, Err("fill outside its order".to_owned())),
+                (good, 2, Err("fills exceed submitted quantity".to_owned())),
+            ] {
+                let mut resumed: crate::Folded = decode_all(&bytes).unwrap();
+                resumed.apply(6, stamp(6), &execution("next", price, qty));
+                assert_eq!(resumed.check_account_fills(&key.0, &key.1), expected);
+            }
+        }
+    }
+
+    #[test]
     fn native_order_totals_and_ambiguous_names_survive_restore() {
         use crate::encoding::{decode_all, Encoded};
         let mut fold = crate::Folded::default();
