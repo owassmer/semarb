@@ -2624,11 +2624,21 @@ fn check_output_deltas(branches: &[ConditionalLaw], fixings: &Fixings) {
     assert!(replay.parent.is_none() && replay.incidence() == missed.incidence());
 }
 
-/// Replay recorded successive Kalshi rolling averages. The reciprocal book
-/// is a controlled re-encoding of the *current* average, never the next one.
-/// Its same-interval return has the wrong sign for one-to-one tracking.
+/// The reciprocal of a published rolling average adds no information
+/// to that same average. Use the recorded next average to score both.
+#[test]
+fn recorded_averages_reject_redundant_inverse_quote() {
+    check_response(false);
+}
+
+/// Delaying a copy of the recorded publisher by one receipt interval
+/// creates a known lead without reading beyond the control's source cut.
 #[test]
 fn inverse_signal_scores_only_later_publications_and_withdraws() {
+    check_response(true);
+}
+
+fn check_response(delayed: bool) {
     let file = rows();
     let mut head = Head::new(&risk());
     let mut late = Head::new(&risk());
@@ -2636,65 +2646,143 @@ fn inverse_signal_scores_only_later_publications_and_withdraws() {
     let id = exact::name::Agreement::of(Scoped::of(b"response control", b"reciprocal"));
     let mut seq = 0;
     let mut issued = 0;
-    let mut frozen:Option<(f64,f64,f64)> = None;
+    let mut frozen: Option<(f64, f64, f64)> = None;
     let mut baseline = 0.0;
     let mut loss = 0.0;
     let mut current = None;
-    for row in file.iter().filter(|row| row.ticks == 60) {
-        let value = row.average.as_ref().unwrap();
-        let Q::Of {size, ..} = value else {panic!("positive observed average")};
+    let mut scored = 0;
+    for pair in file.windows(2) {
+        let row = &pair[1];
+        if row.ticks != 60 {
+            continue;
+        }
+        let (input, value) = if delayed {
+            (&row.value, &pair[0].value)
+        } else {
+            let mean = row.average.as_ref().unwrap();
+            (mean, mean)
+        };
+        let Q::Of { size, .. } = input else {
+            panic!("positive observed average")
+        };
         let quote = exact::schema::BookLevel {
-            price: Q::one().over(Sign::Pos,size), qty:Q::one(),
+            price: Q::one().over(Sign::Pos, size),
+            qty: Q::one(),
         };
         let book = Event::BookSnapshot {
-            origin:"control".to_owned(),stream_id:1,listing:id.clone(),
-            extent:exact::schema::BookExtent::Top,bids:vec![quote.clone()],asks:vec![quote],sequence:None,
+            origin: "control".to_owned(),
+            stream_id: 1,
+            listing: id.clone(),
+            extent: exact::schema::BookExtent::Top,
+            bids: vec![quote.clone()],
+            asks: vec![quote],
+            sequence: None,
         };
-        let wall_ns = u64::try_from(row.ms).unwrap()*1_000_000;
-        seq+=1;
-        let receipt = view::Stamp {wall_ns,monotonic_ns:seq};
-        view.apply(seq,receipt,&book);
-        for observer in [&mut head,&mut late] {
-            observer.public.record(&view,std::slice::from_ref(&book),seq,receipt,&observer.paths,&observer.units).unwrap();
+        let wall_ns = u64::try_from(row.ms).unwrap() * 1_000_000;
+        seq += 1;
+        let receipt = view::Stamp {
+            wall_ns,
+            monotonic_ns: seq,
+        };
+        view.apply(seq, receipt, &book);
+        for observer in [&mut head, &mut late] {
+            observer
+                .public
+                .record(
+                    &view,
+                    std::slice::from_ref(&book),
+                    seq,
+                    receipt,
+                    &observer.paths,
+                    &observer.units,
+                )
+                .unwrap();
         }
-        if let Some((reference,lower,upper)) = frozen.take() {
+        if let Some((reference, lower, upper)) = frozen.take() {
+            scored += 1;
             let realized = q_f64(value);
-            let center = (lower+upper)*0.5;
-            baseline += (realized-reference)*(realized-reference);
-            loss += (realized-center)*(realized-center);
+            let center = (lower + upper) * 0.5;
+            baseline += (realized - reference) * (realized - reference);
+            loss += (realized - center) * (realized - center);
         }
-        let tick = spot(row.ms,value);
-        seq+=1;
-        let stamp = view::Stamp {wall_ns,monotonic_ns:seq};
-        view.apply(seq,stamp,&tick);
-        for (observer, delay) in [(&mut head,0),(&mut late,1_000_000_000)] {
+        let tick = spot(row.ms, value);
+        seq += 1;
+        let stamp = view::Stamp {
+            wall_ns,
+            monotonic_ns: seq,
+        };
+        view.apply(seq, stamp, &tick);
+        for (observer, delay) in [(&mut head, 0), (&mut late, 1_000_000_000)] {
             observer.observe(&tick).unwrap();
-            observer.public.record(&view,std::slice::from_ref(&tick),seq,
-                view::Stamp {wall_ns:wall_ns+delay,..stamp}, &observer.paths,&observer.units).unwrap();
+            observer
+                .public
+                .record(
+                    &view,
+                    std::slice::from_ref(&tick),
+                    seq,
+                    view::Stamp {
+                        wall_ns: wall_ns + delay,
+                        ..stamp
+                    },
+                    &observer.paths,
+                    &observer.units,
+                )
+                .unwrap();
         }
-        let law = head.law(&fixing(row.ms+61_000), &instant(row.ms)).unwrap().law;
-        let source = (String::from("control"),scoped_key(id.id()));
-        let market = head.public.at(&view,&head.units);
-        assert!(!late.public.at(&view,&late.units).lead_inputs(&brti()).contains(&source));
-        if market.lead_inputs(&brti()).contains(&source) {
-            let price=market.price(&brti(),&law,(law.reference,law.reference));
-            assert!(price.engines.contains("control prospective response"));
-            assert_eq!(price.guards.len(),1);
-            let (lo,hi) = market.response_bounds(&brti(),&law).unwrap();
-            frozen=Some((law.reference,lo,hi));
-            issued+=1;
-            if current.is_none() {current=Some((head.snapshot(),view.clone(),law));}
+        let law = head
+            .law(&fixing(row.ms + 61_000), &instant(row.ms))
+            .unwrap()
+            .law;
+        let source = (String::from("control"), scoped_key(id.id()));
+        let market = head.public.at(&view, &head.units);
+        let late_market = late.public.at(&view, &late.units);
+        assert!(late_market.response_bounds(&brti(), &law).is_none());
+        let price = market.price(&brti(), &law, (law.reference, law.reference));
+        if !delayed {
+            assert!(!market.lead_inputs(&brti()).contains(&source));
+        }
+        if (delayed && market.lead_inputs(&brti()).contains(&source))
+            || (!delayed && price.engines.contains("publisher response"))
+        {
+            assert!(price.model.is_some());
+            assert_eq!(price.guards.len(), usize::from(delayed));
+            assert_eq!(
+                price.engines.contains("control prospective response"),
+                delayed
+            );
+            let (lo, hi) = market.response_bounds(&brti(), &law).unwrap();
+            frozen = Some((law.reference, lo, hi));
+            issued += 1;
+            if current.is_none() {
+                current = Some((head.snapshot(), view.clone(), law));
+            }
         }
     }
-    assert!(issued>0 && loss<baseline);
-    eprintln!("recorded average control: {issued} forecasts, squared loss {loss}, persistence {baseline}");
-    let (mut head,view,law)=current.unwrap();
+    assert!(issued > 0 && loss < baseline);
+    eprintln!("response control delayed={delayed}: {issued} forecasts, {scored} scores, squared loss {loss}, persistence {baseline}");
+    let (mut head, view, law) = current.unwrap();
     head.public.check_commitment();
-    let before=head.digest();
-    head.public.retire(&mut drivers::Anchors::default(),"control",Some(&id));
+    if !delayed {
+        head.public.reset_basis();
+        head.public.check_commitment();
+        assert!(head
+            .public
+            .at(&view, &head.units)
+            .response_bounds(&brti(), &law)
+            .is_none());
+        return;
+    }
+    let before = head.digest();
+    head.public
+        .retire(&mut drivers::Anchors::default(), "control", Some(&id));
     head.public.check_commitment();
-    assert_ne!(head.digest(),before);
-    let market=head.public.at(&view,&head.units);
-    assert!(!market.lead_inputs(&brti()).contains(&(String::from("control"),scoped_key(id.id()))));
-    assert!(market.price(&brti(),&law,(law.reference,law.reference)).model.is_none());
+    assert_ne!(head.digest(), before);
+    let market = head.public.at(&view, &head.units);
+    assert!(!market
+        .lead_inputs(&brti())
+        .contains(&(String::from("control"), scoped_key(id.id()))));
+    assert!(!market
+        .price(&brti(), &law, (law.reference, law.reference))
+        .engines
+        .contains("control prospective response"));
 }

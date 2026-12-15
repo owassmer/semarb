@@ -6,14 +6,20 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use view::{Key, Stamp};
 
-type Book = (String, Key);
+// Indexed counterparts of the public stream and book guard sources.
+// The publisher identity is shared by the entire response graph.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Source {
+    Publication,
+    Book(String, Key),
+}
 
 #[derive(Default, Clone)]
 pub(super) struct Responses {
-    last: BTreeMap<Book, Midpoint>,
-    fits: BTreeMap<Book, Fit>,
-    pending: BTreeMap<Book, Trial>,
-    live: BTreeMap<Book, Prediction>,
+    last: BTreeMap<Source, Midpoint>,
+    fits: BTreeMap<Source, Fit>,
+    pending: BTreeMap<Source, Trial>,
+    live: BTreeMap<Source, Prediction>,
 }
 
 #[derive(Clone)]
@@ -22,6 +28,7 @@ struct Fit {
     xx: f64,
     xy: f64,
     score: EProcess,
+    incremental: EProcess,
 }
 
 #[derive(Clone)]
@@ -62,6 +69,16 @@ impl Responses {
             commitment.set(response_key(series, book), None);
         }
         self.live.clear();
+        // Both forecasts were frozen before this label. An external
+        // source must also beat the publisher's own fitted dynamics.
+        let own = match self
+            .pending
+            .get(&Source::Publication)
+            .and_then(|t| t.forecast)
+        {
+            Some(value) => value,
+            None => 0.0,
+        };
         for (book, trial) in std::mem::take(&mut self.pending) {
             let fit = self.fits.get_mut(&book).expect("issued response fit");
             if cut <= trial.cut
@@ -74,6 +91,10 @@ impl Responses {
             let actual = spot.ln() - trial.reference.ln();
             if let Some(prediction) = trial.forecast {
                 fit.score.update(actual, prediction, fit.alpha);
+                if book != Source::Publication {
+                    fit.incremental
+                        .update(actual - own, prediction - own, fit.alpha);
+                }
             }
             fit.xx += trial.change * trial.change;
             fit.xy += trial.change * actual;
@@ -82,7 +103,7 @@ impl Responses {
 
     pub fn observe(
         &mut self,
-        book: &Book,
+        book: &Source,
         source: Option<Midpoint>,
         anchor: &Anchor,
         allocate: impl FnOnce() -> Result<f64, String>,
@@ -90,7 +111,7 @@ impl Responses {
         let Some(source) = source.filter(|t| {
             t.value.is_finite()
                 && t.value > 0.0
-                && t.cut < anchor.cut
+                && (t.cut < anchor.cut || (*book == Source::Publication && t.cut == anchor.cut))
                 && t.wall_ns <= anchor.stamp.wall_ns
         }) else {
             self.last.remove(book);
@@ -111,11 +132,19 @@ impl Responses {
                     xx: 0.0,
                     xy: 0.0,
                     score: EProcess::default(),
+                    incremental: EProcess::default(),
                 }),
             };
-            if !fit.score.refuted {
-                let forecast = (fit.xx > 0.0).then(|| change * (fit.xy / fit.xx));
-                if let Some(movement) = forecast.filter(|_| fit.score.is_promoted(fit.alpha)) {
+            if !fit.score.refuted && !fit.incremental.refuted {
+                let forecast = if fit.xx > 0.0 {
+                    Some(change * (fit.xy / fit.xx))
+                } else {
+                    None
+                };
+                if let Some(movement) = forecast.filter(|_| {
+                    fit.score.is_promoted(fit.alpha)
+                        && (*book == Source::Publication || fit.incremental.is_promoted(fit.alpha))
+                }) {
                     let score = &fit.score;
                     // Prequential error already includes estimation error.
                     // Inflate uncertainty at high leverage.
@@ -150,7 +179,7 @@ impl Responses {
         Ok(Some(old.value))
     }
 
-    pub fn promoted(&self) -> impl Iterator<Item = (&Book, &Prediction)> {
+    pub fn promoted(&self) -> impl Iterator<Item = (&Source, &Prediction)> {
         self.live.iter()
     }
 
@@ -186,9 +215,10 @@ impl Responses {
         commitment: &mut Commitment,
     ) -> bool {
         let mut changed = false;
-        self.last.retain(|(who, key), _| !applies(who, key));
+        let remove = |source: &Source| matches!(source,Source::Book(who,key) if applies(who,key));
+        self.last.retain(|source, _| !remove(source));
         self.pending.retain(|book, _| {
-            if !applies(&book.0, &book.1) {
+            if !remove(book) {
                 return true;
             }
             if self.live.remove(book).is_some() {
@@ -197,7 +227,7 @@ impl Responses {
             }
             false
         });
-        self.fits.retain(|(who, key), _| !applies(who, key));
+        self.fits.retain(|source, _| !remove(source));
         changed
     }
 }
@@ -209,9 +239,11 @@ pub(super) struct Anchor {
     pub spot: f64,
 }
 
-fn response_key(series: &Series, book: &Book) -> [u8; 32] {
-    lead_id(
-        b"response",
-        &(series.clone(), book.0.clone(), book.1.clone()),
-    )
+fn response_key(series: &Series, book: &Source) -> [u8; 32] {
+    match book {
+        Source::Publication => super::identity(b"self-response", series).finalize().into(),
+        Source::Book(origin, key) => {
+            lead_id(b"response", &(series.clone(), origin.clone(), key.clone()))
+        }
+    }
 }

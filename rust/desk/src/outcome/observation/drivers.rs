@@ -16,6 +16,7 @@ use std::sync::Arc;
 use view::{scoped_key, Event, Folded, GuardSource, Key, QuoteGuard};
 
 mod response;
+use response::Source;
 mod surface;
 pub(super) use surface::Surfaces;
 mod transport;
@@ -859,7 +860,7 @@ impl Public {
                 self.last_discovery
                     .insert(series.clone(), (at_ms, spot, self.generation));
                 let r_series = prev_disc.map(|(_, ps, _)| (spot / ps).ln());
-                let mut candidates = BTreeSet::<(String, Key)>::new();
+                let mut candidates = BTreeMap::new();
                 // Always advance existing non-refuted hypotheses for this series.
                 let start = (series.clone(), String::new(), (Vec::new(), Vec::new()));
                 for ((_, origin, key), coh) in self
@@ -868,7 +869,7 @@ impl Public {
                     .take_while(|((s, ..), _)| s == &series)
                 {
                     if !coh.eproc.refuted {
-                        candidates.insert((origin.clone(), key.clone()));
+                        candidates.insert((origin.clone(), key.clone()), None);
                     }
                 }
                 let first_change = match prev_disc {
@@ -890,20 +891,33 @@ impl Public {
                     stamp,
                     &mut self.commitment,
                 );
-                let mut changed = BTreeMap::new();
+                let publication = Midpoint {
+                    value: spot,
+                    cut,
+                    wall_ns: stamp.wall_ns,
+                };
+                responses.observe(&Source::Publication, Some(publication), &anchor, || {
+                    allocate(risk, &mut self.nominations)
+                })?;
                 for (_, pair) in self.updates.range(first_change..) {
                     let source = midpoint(&pair.0, &pair.1);
-                    let previous = responses.observe(pair, source, &anchor, || {
-                        allocate(risk, &mut self.nominations)
-                    })?;
+                    let previous = responses.observe(
+                        &Source::Book(pair.0.clone(), pair.1.clone()),
+                        source,
+                        &anchor,
+                        || allocate(risk, &mut self.nominations),
+                    )?;
                     if !declared_set.contains(pair) {
-                        candidates.insert(pair.clone());
-                        changed.insert(pair.clone(), previous);
+                        candidates.insert(pair.clone(), Some((source, previous)));
                     }
                 }
                 responses.commit(&series, &mut self.commitment);
-                for (origin, key) in candidates {
-                    let Some(t) = midpoint(&origin, &key) else {
+                for ((origin, key), change) in candidates {
+                    let (source, previous) = match change {
+                        Some(row) => row,
+                        None => (midpoint(&origin, &key), None),
+                    };
+                    let Some(t) = source else {
                         continue;
                     };
                     if t.cut >= cut || t.wall_ns > stamp.wall_ns || t.value <= 0.0 {
@@ -933,9 +947,6 @@ impl Public {
                             }
                         }
                     } else {
-                        let previous = changed
-                            .remove(&(coh_key.1.clone(), coh_key.2.clone()))
-                            .flatten();
                         let (Some(r), Some(pb)) = (r_series, previous) else {
                             continue;
                         };
@@ -1042,7 +1053,12 @@ impl Market<'_> {
             .responses
             .get(series)
             .into_iter()
-            .flat_map(|responses| responses.promoted().map(|(book, _)| book.clone()));
+            .flat_map(|responses| {
+                responses.promoted().filter_map(|(source, _)| match source {
+                    Source::Publication => None,
+                    Source::Book(origin, key) => Some((origin.clone(), key.clone())),
+                })
+            });
         declared.chain(learned).chain(predictive).collect()
     }
 
@@ -1277,23 +1293,34 @@ impl Market<'_> {
         // from the post-anchor updates used above. A new book supersedes
         // the issued input; never count the same price twice.
         if let Some(responses) = self.public.responses.get(series) {
-            for ((origin, key), prediction) in responses.promoted() {
+            for (source, prediction) in responses.promoted() {
                 if prediction.reference_ms != law.reference_ms
                     || prediction.reference.to_bits() != law.reference.to_bits()
                 {
                     continue;
                 }
-                let instrument = Agreement::of(Scoped::of(&key.0, &key.1));
-                let Some(t) = touch(&self.view.market, origin, &instrument) else {
-                    continue;
+                let (spread, guard, engine) = match source {
+                    Source::Publication => (0.0, None, String::from("publisher response")),
+                    Source::Book(origin, key) => {
+                        let instrument = Agreement::of(Scoped::of(&key.0, &key.1));
+                        let Some(t) = touch(&self.view.market, origin, &instrument) else {
+                            continue;
+                        };
+                        if t.cut != prediction.cut || t.bid <= 0.0 {
+                            continue;
+                        }
+                        let spread = prediction.slope.abs() * (t.ask - t.bid) / (t.ask + t.bid);
+                        (
+                            spread,
+                            Some(t.guard),
+                            format!("{origin} prospective response"),
+                        )
+                    }
                 };
-                if t.cut != prediction.cut || t.bid <= 0.0 {
-                    continue;
-                }
-                let spread = prediction.slope.abs() * (t.ask - t.bid) / (t.ask + t.bid);
                 let variance = prediction.residual + spread * spread;
-                let reliability = prediction.baseline / (prediction.baseline + variance);
-                let movement = prediction.movement * reliability;
+                // Use the very log return frozen for prospective scoring.
+                // Precision weights act only when pooling multiple sources.
+                let movement = prediction.movement;
                 let noise = variance.sqrt();
                 let lo = law.reference * (movement - noise).exp_m1();
                 let hi = law.reference * (movement + noise).exp_m1();
@@ -1304,8 +1331,10 @@ impl Market<'_> {
                 lower += precision * lo;
                 upper += precision * hi;
                 weight += precision;
-                out.guards.push(t.guard);
-                out.engines.insert(format!("{origin} prospective response"));
+                if let Some(guard) = guard {
+                    out.guards.push(guard);
+                }
+                out.engines.insert(engine);
             }
         }
         if weight > 0.0 {
