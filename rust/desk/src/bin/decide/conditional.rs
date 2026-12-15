@@ -113,13 +113,29 @@ fn dependents(laws: &[Law]) -> BTreeMap<&Key, Vec<&Key>> {
 fn affected_claims<'a>(
     law: &'a ConditionalLaw,
     outputs: &BTreeMap<&'a Key, Vec<&'a Key>>,
+    listings: &BTreeMap<&'a Key, BTreeSet<&'a String>>,
 ) -> BTreeSet<(&'a String, &'a Key)> {
-    let mut pending: Vec<_> = law.claims.iter().map(|(o, k)| (o, k)).collect();
     let mut affected = BTreeSet::new();
-    while let Some((origin, key)) = pending.pop() {
-        if affected.insert((origin, key)) {
-            if let Some(next) = outputs.get(key) {
-                pending.extend(next.iter().map(|output| (origin, *output)));
+    let mut pending = Vec::new();
+    for (origin, key) in &law.claims {
+        if listings.get(key).is_some_and(|origins| origins.contains(origin)) {
+            affected.insert((origin, key));
+        }
+        pending.push(key);
+    }
+    // Combination identities use the listing registry and code. Their
+    // tradable outputs may be quoted at another origin than the input.
+    let mut visited = BTreeSet::new();
+    while let Some(key) = pending.pop() {
+        if !visited.insert(key) {
+            continue;
+        }
+        if let Some(next) = outputs.get(key) {
+            for &output in next {
+                if let Some(origins) = listings.get(output) {
+                    affected.extend(origins.iter().map(|&origin| (origin, output)));
+                }
+                pending.push(output);
             }
         }
     }
@@ -134,6 +150,8 @@ fn combined(joint: &Joint, reserved: &[Q], next: &Priced) -> Result<Option<Vec<Q
         || joint.columns.iter().zip(&next.joint.columns).any(|(a, b)| {
             a.source != b.source || a.units != b.units
         })
+        || joint.problem.portfolio_a != next.joint.problem.portfolio_a
+        || joint.problem.portfolio_b != next.joint.problem.portfolio_b
         || joint.reserved != next.joint.reserved
         || reserved.len() != joint.columns.len()
         || next.decision.units.len() != reserved.len()
@@ -174,13 +192,21 @@ pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
         return Ok(out);
     }
     let joint = &out.priced.joint;
+    // Funding every subset by the all-exercised point requires monotone
+    // debits. A negative ticket coefficient would let another ticket rely
+    // on proceeds that might never arrive.
+    if joint.problem.portfolio_a.coefficients.iter().any(|entry| {
+        entry.column < joint.columns.len() && entry.value.is_negative()
+    }) {
+        return Err("a portfolio row credits unexecuted contingent proceeds".into());
+    }
     // Only a native column can turn a forecast into an order. Index those
     // coordinates once, before running any additional portfolio searches.
     let outputs = dependents(input.branch_base);
-    let listings: BTreeSet<_> = joint.columns.iter()
-        .flat_map(|column| &column.unit)
-        .map(|leg| (&leg.origin, &leg.listing))
-        .collect();
+    let mut listings = BTreeMap::<_, BTreeSet<_>>::new();
+    for leg in joint.columns.iter().flat_map(|column| &column.unit) {
+        listings.entry(&leg.listing).or_default().insert(&leg.origin);
+    }
     let mut reserved: Vec<_> = joint.hold.iter().zip(&out.priced.decision.units)
         .map(|(held, chosen)| held.max(chosen)).collect();
     for (index, law) in input.contingent.iter().enumerate() {
@@ -192,8 +218,8 @@ pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
         if law.claims.is_empty() || law.guards.is_empty() || law.valid_until_ns <= at {
             return Err("invalid contingent observation horizon or coverage".into());
         }
-        let affected = affected_claims(law, &outputs);
-        if affected.is_disjoint(&listings) {
+        let affected = affected_claims(law, &outputs, &listings);
+        if affected.is_empty() {
             out.branches.push(json!({"index": index, "refusal": "no executable claim"}));
             continue;
         }

@@ -4177,7 +4177,7 @@ mod tests {
         };
         let contingent = [branch(q(55, 100)), branch(q(56, 100))];
         let times = InputTimes::at(&folded);
-        let price = |interrupted_branch| conditional::price(conditional::Pricing {
+        let price = |interrupted_branch, times: &InputTimes| conditional::price(conditional::Pricing {
             scoped: &scoped,
             bankroll: &bankroll,
             credal: &prior,
@@ -4189,7 +4189,7 @@ mod tests {
             sleeve_of: &|_| Sleeve::CertifiedSurplus,
             search_budget: None,
             force_budget_hit: false,
-            times: &times,
+            times,
             fixings: &Fixings::new(),
             dependencies: &BTreeMap::from([(claim.clone(), contingent[1].guards.clone())]),
             issued: stamp,
@@ -4198,7 +4198,7 @@ mod tests {
             cut: 1,
             deadline_monotonic_ns: 0,
         }).expect("price the guarded unwind");
-        let armed = price(None);
+        let armed = price(None, &times);
         assert_eq!(armed.active, 0);
         assert_eq!(armed.requests.len(), 1);
         assert_eq!(armed.acts.len(), 1);
@@ -4206,8 +4206,13 @@ mod tests {
         assert!(armed.requests[0].guards == contingent[0].guards);
         assert_eq!(armed.requests[0].deadline_monotonic_ns, contingent[0].valid_until_ns);
         assert_eq!(armed.branches[1]["refusal"], "shared exposure or depth");
-        assert!(price(Some(0)).requests.is_empty());
-        assert!(price(Some(1)).requests == armed.requests);
+        assert!(price(Some(0), &times).requests.is_empty());
+        assert!(price(Some(1), &times).requests == armed.requests);
+        let retired = price(None, &InputTimes::at(&Folded::default()));
+        assert!(retired.requests.is_empty());
+        assert!(retired.acts.is_empty());
+        assert!(retired.sleeve_orders.is_empty());
+        assert!(retired.branches.iter().all(|entry| entry["refusal"].is_string()));
     }
 
     #[test]
