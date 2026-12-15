@@ -1,32 +1,51 @@
-//! Bind the exact figures used at valuation to the same publication in shared memory.
-//! A newer cell is a different observation. Never give it the old price's authority.
-use desk::hot_path::market::{Dependency, Input, Publication};
-use exact::num::{Int, Mag, Sign};
+//! Freeze just the priced revisions a funded alternative can consume. The
+//! market may advance while the portfolio worker solves. That changes the
+//! exercise of a grant, never the publications used to price it.
+use desk::{
+    hot_path::market::{Dependency, Input, Publication},
+    outcome::{menu::Scoped, observation::Fixings},
+};
+use exact::name::{Agreement, Party, Quantity, Scoped as Name};
+use intake::markets::Markets;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::mpsc::Sender,
 };
-use tape::shm::cells::{CellRead, CellsReader, SeriesValue, NO_SEQUENCE, NO_STREAM, NO_VALID_TIME};
-use view::{encoding::Encoded, GuardSource, Ladder, Market};
+use tape::shm::cells::CellsReader;
+use view::{encoding::Encoded, scoped_key, GuardSource, Key, Market, QuoteGuard};
 
-pub(crate) struct Snapshot {
-    pub(super) cells: CellsReader,
-    pub(super) feed: PathBuf,
-    pub(super) prepare: Sender<super::Registration>,
-    book: CellRead,
-    series: SeriesValue,
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Book(String, Key),
+    Series(Key, Key),
 }
 
-fn same_levels(ladder: &Ladder, levels: &[(i64, i64)], scale: (u8, u8)) -> bool {
-    if let Some((p, q, stated)) = ladder.units() {
-        if (p, q) == scale {
-            return stated.eq(levels.iter().copied());
+impl Source {
+    fn of(source: &GuardSource) -> Self {
+        match source {
+            GuardSource::Book { origin, listing } => {
+                Self::Book(origin.clone(), scoped_key(listing.id()))
+            }
+            GuardSource::Stream { party, quantity } => {
+                Self::Series(scoped_key(party.id()), scoped_key(quantity.id()))
+            }
         }
     }
-    ladder.len() == levels.len()
-        && ladder.iter().zip(levels).all(|(level, &(p, q))| {
-            level.price == view::q_at(p, scale.0) && level.qty == view::q_at(q, scale.1)
-        })
+}
+
+struct Priced {
+    publication: Publication,
+    sequence: u64,
+    input: Input,
+}
+
+pub(crate) struct Snapshot {
+    pub(super) run: u64,
+    pub(super) chain: Option<[u8; 32]>,
+    pub(super) feed: PathBuf,
+    pub(super) prepare: Sender<super::Registration>,
+    prices: BTreeMap<Source, Result<Priced, &'static str>>,
 }
 
 impl Snapshot {
@@ -34,118 +53,168 @@ impl Snapshot {
         Ok(Self {
             feed: ring.with_extension("changes"),
             prepare,
-            cells: CellsReader::open(&ring.with_extension("cells")).map_err(|e| e.to_string())?,
-            book: CellRead::default(),
-            series: SeriesValue::default(),
+            chain: None,
+            run: CellsReader::open(&ring.with_extension("cells"))
+                .map_err(|e| e.to_string())?
+                .run(),
+            prices: BTreeMap::new(),
         })
     }
 
-    pub(crate) fn read(
+    pub(crate) fn freeze(
         &mut self,
         market: &Market,
+        source: &mut Markets,
+        scoped: &Scoped,
+        fixings: &Fixings,
+        dependencies: &BTreeMap<(String, Key), Vec<QuoteGuard>>,
+        menu: [u8; 32],
+    ) -> Result<(), String> {
+        self.prices.clear();
+        self.chain = None;
+        if self.run != source.run() {
+            return Err("valuation and reaction use different writers".into());
+        }
+        let mut capture = |guard: &GuardSource| {
+            self.prices
+                .entry(Source::of(guard))
+                .or_insert_with(|| revision(market, source, guard, scoped.cut, menu));
+        };
+        // A ladder can support many price, size and portfolio alternatives.
+        // Intern its borrowed name before constructing owned dependencies.
+        let mut books = BTreeSet::new();
+        for group in &scoped.menus {
+            for alternative in &group.alternatives {
+                for leg in &alternative.legs {
+                    books.insert((&leg.origin, &leg.listing));
+                }
+            }
+        }
+        for (origin, listing) in books {
+            capture(&GuardSource::Book {
+                origin: origin.clone(),
+                listing: Agreement::of(Name::of(&listing.0, &listing.1)),
+            });
+        }
+        for guard in dependencies.values().flatten() {
+            capture(&guard.source);
+        }
+        for branch in fixings.values().flatten() {
+            capture(&branch.guard.source);
+        }
+        self.chain = Some(scoped.chain);
+        Ok(())
+    }
+
+    pub(crate) fn priced(
+        &self,
         source: &GuardSource,
         generation: u64,
-        version: [u8; 32],
+        menu: [u8; 32],
         max_age_ns: u64,
     ) -> Result<Dependency, &'static str> {
-        let (slot, stream_id, receipt, stamp, sequence, input) = match source {
-            GuardSource::Book { origin, listing } => {
-                let priced = market.book(origin, listing).ok_or("missing priced depth")?;
-                let slot = self
-                    .cells
-                    .slot(origin, listing.id().registry(), listing.id().code())
-                    .ok_or("no market slot for priced book")?;
-                let now = &mut self.book;
-                if !self.cells.read(slot, now)
-                    || now.flags & !NO_SEQUENCE != 0
-                    || now.stream_id != priced.stream_id
-                    || now.epoch != priced.epoch
-                    || now.receipt != priced.cut
-                    || now.wall_ns != priced.updated_at.wall_ns
-                    || now.monotonic_ns != priced.updated_at.monotonic_ns
-                    || (now.flags & NO_SEQUENCE == 0).then_some(now.book_sequence)
-                        != priced.last_sequence
-                    || !same_levels(&priced.bids, &now.bids, now.bid_scales)
-                    || !same_levels(&priced.asks, &now.asks, now.ask_scales)
-                {
-                    return Err("depth changed since valuation");
-                }
-                (
-                    slot,
-                    Some(now.stream_id),
-                    now.receipt,
-                    priced.updated_at,
-                    now.seq,
-                    Input::Book { epoch: now.epoch },
-                )
-            }
-            GuardSource::Stream { party, quantity } => {
-                let ticks = market.stream_ticks_of(quantity);
-                let mut matching = ticks.into_iter().filter(|tick| tick.party == *party);
-                let priced = matching.next().ok_or("missing priced measurement")?;
-                if matching.next().is_some() {
-                    return Err("ambiguous measurement label");
-                }
-                let slot = self
-                    .cells
-                    .series(
-                        (party.id().registry(), party.id().code()),
-                        (quantity.id().registry(), quantity.id().code()),
-                        priced.stream_label.as_bytes(),
-                    )
-                    .ok_or("no slot for priced measurement")?;
-                let mut unit = Vec::new();
-                priced.unit.encode(&mut unit);
-                if self.cells.series_unit(slot) != Some(unit.as_slice()) {
-                    return Err("measurement unit changed since valuation");
-                }
-                let now = &mut self.series;
-                if !self.cells.read_series(slot, now)
-                    || now.receipt != priced.cut
-                    || now.wall_ns != priced.stamp.wall_ns
-                    || now.monotonic_ns != priced.stamp.monotonic_ns
-                    || Some(priced.unit.quantity(&priced.value))
-                        != intake::book_cells::series_quantity(now.value, now.scale, now.flags)
-                {
-                    return Err("measurement changed since valuation");
-                }
-                let valid = match (&priced.valid_at, now.flags & NO_VALID_TIME == 0) {
-                    (Some(t), true)
-                        if t.ticks_ns() == &Int::of(Sign::Pos, Mag::from_u64(now.valid_ns)) =>
-                    {
-                        Some(now.valid_ns..=u64::MAX)
-                    }
-                    (None, false) => None,
-                    _ => return Err("measurement validity changed since valuation"),
-                };
-                let stream = (now.flags & NO_STREAM == 0).then_some(now.stream_id);
-                (
-                    slot,
-                    stream,
-                    now.receipt,
-                    priced.stamp,
-                    now.seq,
-                    Input::Series {
-                        stream_label: priced.stream_label.clone(),
-                        valid,
-                    },
-                )
-            }
-        };
+        let price = self
+            .prices
+            .get(&Source::of(source))
+            .ok_or("order depends on a source outside the priced menu")?
+            .as_ref()
+            .map_err(|e| *e)?;
+        if price.publication.generation != generation || price.publication.version != menu {
+            return Err("order references a different priced menu");
+        }
         Ok(Dependency {
             source: source.clone(),
-            publication: Publication {
-                run: self.cells.run(),
-                slot,
-                stream_id,
-                generation,
-                version,
-                cut: receipt.checked_add(1).ok_or("market receipt overflow")?,
-                stamp,
-            },
-            sequence,
-            input,
+            publication: price.publication,
+            sequence: price.sequence,
+            input: price.input.clone(),
             max_age_ns,
         })
     }
+}
+
+/// Labels for one publisher and quantity are contiguous. A guard names
+/// neither label when there are two, so it must resolve uniquely.
+pub(crate) fn measurement<'a>(
+    market: &'a Market,
+    party: &Party,
+    quantity: &Quantity,
+) -> Result<&'a view::StreamTickState, &'static str> {
+    let first = (scoped_key(party.id()), scoped_key(quantity.id()), String::new());
+    let mut ticks = market.stream_ticks().range(first..)
+        .map(|(_, tick)| tick)
+        .take_while(|tick| tick.party == *party && tick.quantity == *quantity);
+    let tick = ticks.next().ok_or("missing priced measurement")?;
+    if ticks.next().is_some() {
+        return Err("ambiguous measurement label");
+    }
+    Ok(tick)
+}
+
+/// The overlay retains the exact seqlock read that materialized the view.
+/// Reading the live ladder here would throw away every price that moved.
+fn revision(
+    market: &Market,
+    source: &mut Markets,
+    guard: &GuardSource,
+    generation: u64,
+    version: [u8; 32],
+) -> Result<Priced, &'static str> {
+    let (slot, receipt, stamp, input) = match guard {
+        GuardSource::Book { origin, listing } => {
+            let priced = market.book(origin, listing).ok_or("missing priced depth")?;
+            let slot = source
+                .cells()
+                .slot(origin, listing.id().registry(), listing.id().code())
+                .ok_or("no market slot for priced book")?;
+            if source.revision(slot).map(|(_, made)| made.stream_id) != Some(priced.stream_id) {
+                return Err("priced depth has a different stream");
+            }
+            (
+                slot,
+                priced.cut,
+                priced.updated_at,
+                Input::Book {
+                    epoch: priced.epoch,
+                },
+            )
+        }
+        GuardSource::Stream { party, quantity } => {
+            let priced = measurement(market, party, quantity)?;
+            let cells = source.cells();
+            let slot = cells
+                .series(
+                    (party.id().registry(), party.id().code()),
+                    (quantity.id().registry(), quantity.id().code()),
+                    priced.stream_label.as_bytes(),
+                )
+                .ok_or("no slot for priced measurement")?;
+            let mut unit = Vec::new();
+            priced.unit.encode(&mut unit);
+            if cells.series_unit(slot) != Some(unit.as_slice()) {
+                return Err("measurement unit changed since valuation");
+            }
+            let input = Input::series(priced.stream_label.clone(), priced.valid_at.as_ref())?;
+            (slot, priced.cut, priced.stamp, input)
+        }
+    };
+    let (sequence, made) = source.revision(slot).ok_or("missing priced revision")?;
+    if made.receipt != receipt
+        || made.wall_ns != stamp.wall_ns
+        || made.monotonic_ns != stamp.monotonic_ns
+    {
+        return Err("revision does not name the publication used for pricing");
+    }
+    Ok(Priced {
+        publication: Publication {
+            run: source.run(),
+            slot,
+            stream_id: (made.stream_id != 0).then_some(made.stream_id),
+            generation,
+            version,
+            cut: receipt.checked_add(1).ok_or("market receipt overflow")?,
+            stamp,
+        },
+        sequence,
+        input,
+    })
 }

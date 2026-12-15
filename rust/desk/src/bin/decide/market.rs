@@ -35,7 +35,7 @@ impl Read {
 }
 
 pub(super) struct Feed {
-    source: Markets,
+    pub(super) source: Markets,
     begin: u64,
     run: u64,
     latest: Option<u64>,

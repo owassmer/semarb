@@ -24,7 +24,7 @@ use view::{encoding::Encoded, Exercise, MarketRead, OrderRequest};
 
 #[path = "reaction/snapshot.rs"]
 mod snapshot;
-pub(super) use snapshot::Snapshot;
+pub(super) use snapshot::{measurement, Snapshot};
 
 #[cfg(target_os = "linux")]
 #[path = "reaction/placement.rs"]
@@ -113,11 +113,15 @@ impl Plan {
         snapshot: &mut Snapshot,
         requests: Vec<OrderRequest>,
         inputs: &[Dependency],
+        source: &mut intake::markets::Markets,
     ) -> Result<Self, String> {
         let decision = requests
             .first()
             .and_then(|r| r.decision.clone())
             .ok_or("missing decision")?;
+        if snapshot.chain != Some(decision.chain) {
+            return Err("conditional order cites another ledger chain".into());
+        }
         let mut bindings = Bindings::new();
         let mut regions = Vec::with_capacity(requests.len());
         let mut grants = Vec::with_capacity(requests.len());
@@ -146,13 +150,12 @@ impl Plan {
             last_expiry = last_expiry.max(expiry);
         }
         let feed = ChangesReader::open(&snapshot.feed).map_err(|e| e.to_string())?;
-        if feed.run() != snapshot.cells.run() {
+        if feed.run() != snapshot.run || source.run() != snapshot.run {
             return Err("market feed and cells from different writers".into());
         }
-        let mut live = bindings
-            .compile(regions)?
-            .attach(&mut snapshot.cells, feed.position())?;
-        live.prime(&mut snapshot.cells)?;
+        let cells = source.cells();
+        let mut live = bindings.compile(regions)?.attach(cells, feed.position())?;
+        live.prime(cells)?;
         let grant = Arc::new(Grant {
             cut: decision.cut,
             boundary: AtomicU64::new(u64::MAX),
@@ -461,7 +464,7 @@ impl Handle {
 
     pub(super) fn snapshot(&self, ring: &Path) -> Result<Snapshot, String> {
         let snapshot = Snapshot::open(ring, self.prepare.clone())?;
-        if snapshot.cells.run() != self.feed.run() {
+        if snapshot.run != self.feed.run() {
             return Err("snapshot and reaction feed from different runs".into());
         }
         Ok(snapshot)

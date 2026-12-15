@@ -41,21 +41,11 @@ impl Address {
                 (book.cut, book.updated_at, Input::Book { epoch: book.epoch })
             }
             GuardSource::Stream { party, quantity } => {
-                let mut ticks = market
-                    .stream_ticks_of(quantity)
-                    .into_iter()
-                    .filter(|t| t.party == *party);
-                let tick = ticks.next().ok_or("missing cited measurement")?;
-                if ticks.next().is_some() {
-                    return Err("multiple labels match cited measurement".into());
-                }
+                let tick = reaction::measurement(market, party, quantity)?;
                 (
                     tick.cut,
                     tick.stamp,
-                    Input::Series {
-                        stream_label: tick.stream_label.clone(),
-                        valid: None,
-                    },
+                    Input::series(tick.stream_label.clone(), tick.valid_at.as_ref())?,
                 )
             }
         };
@@ -151,7 +141,7 @@ fn commit(made: &mut Made, inputs: &[Dependency], grants: &[Value]) -> Result<()
 
 pub(super) fn prepare(
     made: &mut Made,
-    market: &Market,
+    market: &mut intake::markets::Markets,
     snapshot: &mut reaction::Snapshot,
 ) -> Result<(), String> {
     let orders: Vec<_> = entries(made).cloned().collect();
@@ -160,10 +150,10 @@ pub(super) fn prepare(
     }
     let inputs = dependencies(made, |source, decision, age| {
         snapshot
-            .read(market, source, decision.cut, decision.menu, age)
+            .priced(source, decision.cut, decision.menu, age)
             .map_err(str::to_owned)
     })?;
-    let plan = reaction::Plan::prepare(snapshot, orders, &inputs)?;
+    let plan = reaction::Plan::prepare(snapshot, orders, &inputs, market)?;
     commit(made, &inputs, plan.authorizations())?;
     made.requests
         .retain(|r| !matches!(r.act, Act::Enter { .. }));

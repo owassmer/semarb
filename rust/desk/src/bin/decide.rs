@@ -616,6 +616,7 @@ fn decide_at(
         deadline_monotonic_ns,
         search_budget,
         force_budget_hit,
+        None,
     )?
     .map(|work| work())
     .transpose()
@@ -636,6 +637,7 @@ fn prepare_at(
     deadline_monotonic_ns: u64,
     search_budget: Option<Duration>,
     force_budget_hit: bool,
+    reaction: Option<(&mut reaction::Snapshot, &mut intake::markets::Markets)>,
 ) -> Result<Option<Valuation>, String> {
     let cut = view.cut_u64();
     if evidence.cut > cut {
@@ -685,6 +687,9 @@ fn prepare_at(
     scoped.require_inputs(|leg| times.require_current(leg, &fixings, &dependencies, issued));
     let menu = menu_digest(&scoped);
     let obs_law_count = obs_laws.laws.len();
+    if let Some((snapshot, source)) = reaction {
+        snapshot.freeze(&view.market, source, &scoped, &fixings, &dependencies, menu)?;
+    }
     // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
     let (credal, refused) = CredalSet::from_system_one(lowered, &source_risk(2), kinds)?;
     for (reason, n) in refused {
@@ -2291,7 +2296,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             if let Some(made) = finished {
                 searching = None;
                 let made = made.and_then(|mut decision| {
-                    conditional::prepare(&mut decision, &follower.folded().market, &mut snapshot)?;
+                    conditional::prepare(&mut decision, &mut market.source, &mut snapshot)?;
                     Ok(decision)
                 });
                 if let Ok(decision) = &made {
@@ -2378,6 +2383,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     0,
                     budget,
                     false,
+                    Some((&mut snapshot, &mut market.source)),
                 )
             });
             match prepared {

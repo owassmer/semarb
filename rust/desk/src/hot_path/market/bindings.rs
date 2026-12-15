@@ -17,6 +17,7 @@ pub use live::Live;
 
 /// The initial sequence is the even seqlock value of the observation used for pricing.
 /// A series' valid interval includes the publisher's clock uncertainty, when required.
+#[derive(Clone)]
 pub enum Input {
     Book {
         epoch: u64,
@@ -25,6 +26,25 @@ pub enum Input {
         stream_label: String,
         valid: Option<RangeInclusive<u64>>,
     },
+}
+
+impl Input {
+    pub fn series(
+        stream_label: String,
+        valid_at: Option<&exact::instant::UtcInstant>,
+    ) -> Result<Self, &'static str> {
+        let valid = valid_at
+            .map(|at| {
+                let lower = u64::try_from(int_i128(at.ticks_ns())?)
+                    .map_err(|_| "measurement time outside the publisher clock")?;
+                Ok::<_, &'static str>(lower..=u64::MAX)
+            })
+            .transpose()?;
+        Ok(Self::Series {
+            stream_label,
+            valid,
+        })
+    }
 }
 
 pub struct Dependency {

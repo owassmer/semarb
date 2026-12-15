@@ -1,8 +1,7 @@
 use super::*;
 use exact::{
-    instant::{Precision, UtcInstant},
-    name::{Agreement, Asset, Clock, Party, Quantity, Scoped},
-    num::{Int, Mag, PosMag, PosQ, Sign, Q},
+    name::{Agreement, Asset, Party, Quantity, Scoped},
+    num::{PosQ, Q},
     schema::{BookExtent, BookLevel},
     unit::{Denominator, Dimension, UnitSpec},
 };
@@ -54,15 +53,20 @@ fn receive(mut incoming: Incoming) -> PendingSubmission {
 
 #[test]
 fn recorded_crossing_reaches_the_order_socket_with_the_priced_guard_and_ioc_depth() {
-    exercise_crossing(false);
+    exercise_crossing(false, false);
 }
 
 #[test]
 fn a_take_across_two_levels_fires_on_the_publication_restoring_the_second_level() {
-    exercise_crossing(true);
+    exercise_crossing(true, false);
 }
 
-fn exercise_crossing(sweep: bool) {
+#[test]
+fn a_passive_price_enters_on_the_recorded_signal_with_its_book_guard() {
+    exercise_crossing(false, true);
+}
+
+fn exercise_crossing(sweep: bool, passive: bool) {
     let csv =
         include_str!("../../../../../../rows/evidence/fixtures/kalshi/cfbenchmarks_brti_0436Z.csv");
     let ticks: Vec<_> = csv
@@ -188,7 +192,10 @@ fn exercise_crossing(sweep: bool) {
             .unwrap();
     };
     let top = book.asks.first().unwrap();
-    let (limit, size) = if sweep {
+    let (limit, size) = if passive {
+        let bid = book.bids.first().unwrap();
+        (bid.price, bid.qty)
+    } else if sweep {
         let next = book.asks.iter().nth(1).unwrap();
         (next.price, top.qty.add(&next.qty))
     } else {
@@ -260,38 +267,78 @@ fn exercise_crossing(sweep: bool) {
                 }],
             )
             .unwrap();
-        Stamp {
-            wall_ns: *ns,
-            monotonic_ns,
-        }
     };
-    let first = publish(0);
-    market.apply_delivery(
-        2,
-        first,
-        &Event::StreamTick {
-            party,
-            quantity,
-            stream_label: "BRTI".into(),
-            value: ticks[0].1.clone(),
-            unit,
-            valid_at: Some(UtcInstant::on(
-                Clock::of(Scoped::of(b"clock", b"cfbenchmarks")),
-                Int::of(Sign::Pos, Mag::from_u64(ticks[0].0)),
-                Precision::of(PosMag::one()),
-            )),
-        },
-        false,
-        None,
-        state,
-    );
+    publish(0);
+    let mut source = intake::markets::Markets::open_oldest(&ring).unwrap();
+    let mut head = desk::outcome::observation::Head::new(&desk::outcome::credal::total_risk());
+    head.overlay(&mut market, &mut source, |_| {}).unwrap();
     let mut handle = Handle::start(&dir, &ring).unwrap();
     let mut snapshot = handle.snapshot(&ring).unwrap();
     let version = Sha256::digest(recorded).into();
     let age = 30_000_000_000;
     // The market writer has already published receipt 2 while the ledger
     // decision covers [0, 2). Both source clocks must survive exercise.
-    let inputs = [&stream, &depth].map(|s| snapshot.read(&market, s, 2, version, age).unwrap());
+    let priced = desk::outcome::menu::Scoped {
+        cut: 2,
+        chain: Sha256::digest(csv.as_bytes()).into(),
+        menus: Vec::new(),
+        refusals: Default::default(),
+        timing: Default::default(),
+    };
+    let measure = QuoteGuard {
+        source: stream.clone(),
+        low: Some(Q::from_u64(47210)),
+        high: None,
+    };
+    let touch = QuoteGuard {
+        source: depth.clone(),
+        low: Some(
+            market
+                .book(origin, &listing)
+                .unwrap()
+                .bids
+                .first()
+                .unwrap()
+                .price,
+        ),
+        high: None,
+    };
+    let guards = std::collections::BTreeMap::from([(
+        (origin.to_owned(), view::scoped_key(listing.id())),
+        vec![measure.clone(), touch.clone()],
+    )]);
+    snapshot
+        .freeze(
+            &market,
+            &mut source,
+            &priced,
+            &Default::default(),
+            &guards,
+            version,
+        )
+        .unwrap();
+    // A new benchmark update enters the strategic view during the solve.
+    // The answer still binds the first tick and exercises on the third.
+    if sweep {
+        publish(1);
+        head.overlay(&mut market, &mut source, |_| {}).unwrap();
+        assert_eq!(source.revision(series).unwrap().0, 4);
+    }
+    assert!(snapshot.priced(&stream, 3, version, age).is_err());
+    let inputs = [&stream, &depth].map(|s| snapshot.priced(s, 2, version, age).unwrap());
+    assert_eq!(inputs[0].sequence, 2);
+    assert_eq!(inputs[0].publication.cut, 3);
+    let mut conflict = measurement(&market, &party, &quantity).unwrap().clone();
+    conflict.stream_label.push_str("-alternate");
+    market.tick(
+        (
+            view::scoped_key(party.id()),
+            view::scoped_key(quantity.id()),
+            conflict.stream_label.clone(),
+        ),
+        conflict,
+    );
+    assert!(measurement(&market, &party, &quantity).is_err());
     let order = OrderRequest {
         origin: origin.into(),
         account: None,
@@ -301,35 +348,38 @@ fn exercise_crossing(sweep: bool) {
             intent: OrderIntent::BuyLong,
             limit,
             quantity: size,
-            immediate: true,
-            post_only: false,
+            immediate: !passive,
+            post_only: passive,
         },
         deadline_monotonic_ns: start + age,
         decision: Some(DecisionRef {
             cut: 2,
             menu: version,
             alternative: 0,
-            chain: Sha256::digest(csv.as_bytes()).into(),
+            chain: priced.chain,
         }),
-        guards: vec![QuoteGuard {
-            source: stream.clone(),
-            low: Some(Q::from_u64(47210)),
-            high: None,
-        }],
+        guards: if passive {
+            vec![measure, touch]
+        } else {
+            vec![measure]
+        },
     };
     let mut wrong = order.clone();
+    wrong.decision.as_mut().unwrap().chain[0] ^= 1;
+    assert!(Plan::prepare(&mut snapshot, vec![wrong], &inputs, &mut source).is_err());
+    let mut wrong = order.clone();
     wrong.decision.as_mut().unwrap().cut = 3;
-    assert!(Plan::prepare(&mut snapshot, vec![wrong], &inputs).is_err());
+    assert!(Plan::prepare(&mut snapshot, vec![wrong], &inputs, &mut source).is_err());
     let mut wrong = order.clone();
     wrong.decision.as_mut().unwrap().menu[0] ^= 1;
-    assert!(Plan::prepare(&mut snapshot, vec![wrong], &inputs).is_err());
-    let plan = Plan::prepare(&mut snapshot, vec![order.clone()], &inputs).unwrap();
+    assert!(Plan::prepare(&mut snapshot, vec![wrong], &inputs, &mut source).is_err());
+    let plan = Plan::prepare(&mut snapshot, vec![order.clone()], &inputs, &mut source).unwrap();
     let grant = plan.authorizations()[0].clone();
     // A tick between pricing and WAL acknowledgement must be included at activation.
-    publish(1);
-    assert!(snapshot.read(&market, &stream, 2, version, age).is_err());
     if sweep {
         publish_depth(4, 1);
+    } else {
+        publish(1);
     }
     handle.publish(2, Some(plan)).unwrap();
     assert!(handle.publish(2, None).is_err());

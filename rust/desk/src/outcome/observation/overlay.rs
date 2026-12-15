@@ -158,14 +158,13 @@ impl Head {
     }
 
     fn refresh(&mut self, market: &mut Market, source: &mut Markets) -> Result<(), String> {
-        let cells = source.cells();
         let mut current = Vec::new();
         let mut state = SeriesValue::default();
-        for slot in 0..cells.named() {
-            let Some(name) = cells.series_name(slot) else {
+        for slot in 0..source.cells().named() {
+            let Some(name) = source.cells().series_name(slot) else {
                 continue;
             };
-            if !cells.read_series(slot, &mut state) {
+            if !source.read_series(slot, &mut state) {
                 continue;
             }
             let label = std::str::from_utf8(&name.label).map_err(|_| "invalid cell label")?;
@@ -179,7 +178,7 @@ impl Head {
             }
             let value = intake::book_cells::series_quantity(state.value, state.scale, state.flags)
                 .ok_or_else(|| format!("series slot {slot} requires the tape at receipt {}", state.receipt))?;
-            let bytes = cells.series_unit(slot).ok_or("series lacks its unit")?;
+            let bytes = source.cells().series_unit(slot).ok_or("series lacks its unit")?;
             let unit: UnitSpec =
                 view::encoding::decode_all(bytes).map_err(|_| "invalid series unit")?;
             let made = Made {
