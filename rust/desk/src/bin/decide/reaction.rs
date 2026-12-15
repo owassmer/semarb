@@ -7,7 +7,7 @@ use desk::hot_path::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -385,6 +385,52 @@ fn consume(plans: Receiver<Registration>, current: Arc<AtomicU64>, dispatch: Sen
     }
 }
 
+/// Give a started IPC frame one more nonblocking write. A completed frame
+/// still owns its reply when a newer decision has superseded its grant.
+fn advance_write(
+    attempt: &mut Result<Writing, WriteFailure>,
+    order: &OrderRequest,
+    current: &AtomicU64,
+) -> bool {
+    let Ok(frame) = attempt else { return true };
+    if frame.complete() {
+        return true;
+    }
+    match frame.advance(|| authorized(order, current)) {
+        Ok(()) => frame.complete(),
+        Err(error) => {
+            *attempt = Err(error);
+            true
+        }
+    }
+}
+
+/// Admit one new attempt each turn while rotating partial frames. Only sleep
+/// when no socket has outstanding bytes.
+fn next_write(
+    packets: &Receiver<Attempt>,
+    partial: &mut VecDeque<Attempt>,
+    current: &AtomicU64,
+) -> Option<Attempt> {
+    loop {
+        let (packet, mut write) = if partial.is_empty() {
+            let Ok(packet) = packets.recv() else {
+                return None;
+            };
+            packet
+        } else {
+            if let Ok(packet) = packets.try_recv() {
+                partial.push_back(packet);
+            }
+            partial.pop_front()?
+        };
+        if advance_write(&mut write, &packet.request, current) {
+            return Some((packet, write));
+        }
+        partial.push_back((packet, write));
+    }
+}
+
 /// The socket worker sleeps between crossings. It can finish a partial
 /// frame but never starts a second frame for an order the reader attempted.
 struct Batch {
@@ -399,7 +445,8 @@ impl Batch {
         replies: &Sender<(String, Timing, PendingReply)>,
         tracker: &wire::Tracker,
     ) -> Result<(), &'static str> {
-        for (packet, start) in self.packets {
+        let mut partial = VecDeque::new();
+        while let Some((packet, start)) = next_write(&self.packets, &mut partial, current) {
             let request = packet.request;
             let mut timing = packet.timing;
             let valid = || authorized(&request, current);

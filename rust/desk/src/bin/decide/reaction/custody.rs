@@ -1,6 +1,6 @@
 //! A durable decision supersedes its predecessor. Only custody's response
 //! to its exact ordered templates can arm any of the new alternatives.
-use super::{authorized, template, Activation, Handle, Plan};
+use super::{advance_write, authorized, template, Activation, Handle, Plan};
 use intake::execution::GrantReady;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -83,6 +83,13 @@ impl Prepared {
         handle: &Handle,
         orders: &[OrderRequest],
     ) -> Vec<serde_json::Value> {
+        let mut partial: Vec<_> = (0..self.cancels.len()).collect();
+        while !partial.is_empty() {
+            partial.retain(|&index| {
+                let cancel = &mut self.cancels[index];
+                !advance_write(&mut cancel.write, &orders[cancel.slot], &handle.current)
+            });
+        }
         let pending: Vec<_> = self
             .cancels
             .drain(..)

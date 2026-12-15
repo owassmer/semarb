@@ -613,6 +613,52 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     }
     packet.reply(false, "recorded control").unwrap();
     if peer_column == Some(1) && !refuse_peer {
+        // Hold a real IPC frame mid-write. Its sibling must finish first,
+        // and superseding the cut must retire the prefix without resending.
+        let submitter = Submitter::new(&tape);
+        let blocked = submitter.prepare().unwrap();
+        let _held = prewarmed(&socket);
+        let free = submitter.prepare().unwrap();
+        let ready = prewarmed(&socket);
+        let (tx, packets) = sync_channel(orders.len());
+        let current = AtomicU64::new(orders[0].decision.as_ref().unwrap().cut);
+        let mut wide = Vec::new();
+        // Exercise the actual length-prefixed grant wire with enough
+        // witnesses to exceed the Unix socket send buffer.
+        GrantTrigger::write(
+            &mut wide,
+            8,
+            0,
+            orders[0].deadline_monotonic_ns,
+            &exercise.reads.iter().cycle().take(65_536).cloned().collect::<Vec<_>>(),
+        );
+        let stalled = blocked.start(wide, || authorized(&orders[0], &current)).unwrap();
+        assert!(!stalled.complete());
+        let mut sibling = Vec::new();
+        GrantTrigger::write(&mut sibling, 8, 1, orders[1].deadline_monotonic_ns, &exercise.reads);
+        let peer = free.start(sibling, || authorized(&orders[1], &current)).unwrap();
+        for (slot, frame) in [stalled, peer].into_iter().enumerate() {
+            let packet = Dispatch {
+                request: orders[slot].clone(),
+                timing: Timing::default(),
+                slot,
+                read_count: 0,
+                bytes: Vec::new(),
+            };
+            assert!(tx.try_send((packet, Ok(frame))).is_ok());
+        }
+        drop(tx);
+        let mut partial = VecDeque::new();
+        let (peer, frame) = next_write(&packets, &mut partial, &current).unwrap();
+        assert_eq!(peer.slot, 1);
+        assert!(frame.unwrap().complete());
+        assert!(decode(&receive(ready).payload, 1).request == orders[1]);
+        current.fetch_add(1, Ordering::Release);
+        let (first, refused) = next_write(&packets, &mut partial, &current).unwrap();
+        assert_eq!(first.slot, 0);
+        assert!(matches!(refused, Err(WriteFailure::Uncertain(_))));
+        assert!(next_write(&packets, &mut partial, &current).is_none());
+
         let mut cancels = orders.clone();
         for order in &mut cancels {
             order.act = Act::Cancel {

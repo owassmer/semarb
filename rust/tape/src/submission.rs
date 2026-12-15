@@ -395,7 +395,8 @@ impl Writing {
         self.written == self.header.len() + self.payload.len()
     }
 
-    fn advance(&mut self, authorized: impl FnOnce() -> bool) -> Result<(), WriteFailure> {
+    /// Attempt one nonblocking write on an incomplete frame at its current offset.
+    pub fn advance(&mut self, authorized: impl FnOnce() -> bool) -> Result<(), WriteFailure> {
         let failure = |e| if self.written > 0 { WriteFailure::Uncertain(e) } else { WriteFailure::Unsent(e) };
         if self.connection.expired() {
             return Err(failure(io::ErrorKind::TimedOut.into()));
