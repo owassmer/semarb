@@ -1400,7 +1400,8 @@ impl Replica {
                 | Op::RetireKeeperStream { .. }
                 | Op::KeeperDelivery(_)
                 | Op::HistoryRevision { .. }
-                | Op::PinListing { .. } => {}
+                | Op::PinListing { .. }
+                | Op::OpenSet { .. } => {}
             }
         }
         self.next = *cut + 1;

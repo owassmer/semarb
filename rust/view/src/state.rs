@@ -1595,6 +1595,9 @@ pub struct View {
     /// cut it was extracted at (`Op::PinListing`'s `held`), the same in every plane that folds pin
     /// records.
     pinned: BTreeMap<Key, crate::custody::Pinned>,
+    /// Each endpoint's whole set of open listings, by (origin, channel, path), as its walks' pages
+    /// state it (`Op::OpenSet`).
+    open_sets: BTreeMap<(String, String, String), OpenSet>,
     /// Plane 1 Custody mode: drops public market data, forecasts, official releases, and unpinned
     /// catalog listings/agreements in O(1) before interning names or digests.
     custody_only: bool,
@@ -1614,6 +1617,19 @@ fn push_unique_record(records: &mut Vec<Mag>, rec: Mag) {
     if !records.iter().any(|r| r == &rec) {
         records.push(rec);
     }
+}
+
+/// The members of one endpoint's whole set of open listings, as its walks' pages state them, and
+/// its latest complete walk.
+#[derive(Clone, Default)]
+pub struct OpenSet {
+    /// Each member and the cut of its latest page or explicit venue activation.
+    pub members: BTreeMap<Key, (Agreement, u64)>,
+    /// The latest complete walk: the cut of its first request and of its last page.
+    pub completed: Option<(u64, u64)>,
+    /// Each listing a complete walk of the endpoint closed by its absence, with that walk's last
+    /// page's cut, until a page of the endpoint lists it again.
+    pub closed: BTreeMap<Key, (Agreement, u64)>,
 }
 
 /// The cut a record states: a receipt's, below 2^64, so a [`Mag::Small`]; `None` for a
@@ -1762,6 +1778,86 @@ impl View {
     /// What custody holds of the listing `key` names, where a pin record has pinned it.
     pub fn held_pin(&self, key: &Key) -> Option<&crate::custody::Pinned> {
         self.pinned.get(key)
+    }
+
+    /// Each endpoint's whole set of open listings, by (origin, channel, path).
+    pub fn open_sets(&self) -> &BTreeMap<(String, String, String), OpenSet> {
+        &self.open_sets
+    }
+
+    /// The members of the endpoint's open set that a complete walk begun at `began` omits: each
+    /// one last stated before the walk's first request, and not among `stated`, its last page's.
+    /// Every earlier page of the walk restated the members it listed at its own cut, after
+    /// `began`, so those stay.
+    pub fn open_set_omitted(
+        &self,
+        endpoint: &(String, String, String),
+        began: u64,
+        stated: &[Agreement],
+    ) -> Vec<Agreement> {
+        let listed: BTreeSet<Key> = stated.iter().map(|listing| scoped_key(listing.id())).collect();
+        self.open_sets
+            .get(endpoint)
+            .into_iter()
+            .flat_map(|set| set.members.iter())
+            .filter(|(key, (_, at))| *at < began && !listed.contains(*key))
+            .map(|(_, (listing, _))| listing.clone())
+            .collect()
+    }
+
+    /// The listings among `stated`, a page of the endpoint's walk, that a complete walk of the
+    /// endpoint closed by their absence and whose life its venue last stated is still that close:
+    /// listed again, each is among the venue's open listings there once more. A listing whose
+    /// venue stated its life since (a determination, its own close) is not among them, so a
+    /// walk's listing never reopens what the venue itself ended.
+    pub fn open_set_relisted(&self, endpoint: &(String, String, String), stated: &[Agreement]) -> Vec<Agreement> {
+        let Some(set) = self.open_sets.get(endpoint) else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        stated
+            .iter()
+            .filter(|listing| {
+                let key = scoped_key(listing.id());
+                set.closed.get(&key).is_some_and(|(_, closed_at)| {
+                    self.lifecycle(&endpoint.0, listing)
+                        .is_some_and(|life| life.kind == LifecycleKind::Closed && life.cut == *closed_at)
+                }) && self.payout_fix(listing).is_none() && seen.insert(key)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// A page states `stated` as members of the endpoint's open set at `cut`; a complete walk's
+    /// last page (`completes`, its first request's cut) also leaves the set holding only the
+    /// members stated since, and is the set's latest completion.
+    pub(crate) fn state_open_set(
+        &mut self,
+        origin: &str,
+        channel: &str,
+        path: &str,
+        stated: &[Agreement],
+        completes: Option<u64>,
+        cut: u64,
+    ) {
+        let set = self
+            .open_sets
+            .entry((origin.to_owned(), channel.to_owned(), path.to_owned()))
+            .or_default();
+        for listing in stated {
+            let key = scoped_key(listing.id());
+            set.closed.remove(&key);
+            set.members.insert(key, (listing.clone(), cut));
+        }
+        if let Some(began) = completes {
+            let (kept, left): (BTreeMap<_, _>, BTreeMap<_, _>) =
+                std::mem::take(&mut set.members).into_iter().partition(|(_, (_, at))| *at >= began);
+            set.members = kept;
+            for (key, (listing, _)) in left {
+                set.closed.insert(key, (listing, cut));
+            }
+            set.completed = Some((began, cut));
+        }
     }
 
     /// Custody holds `held`, unless it holds a pin of the listing extracted at a later catalog cut:
@@ -2567,6 +2663,18 @@ impl View {
                 effective_at,
             } => {
                 let key = scoped_key(target.id());
+                // An activation received during a walk supersedes the walk's older
+                // absence evidence. It can refresh only a membership already established
+                // by that endpoint. The next walk starts after this statement.
+                if matches!(kind, LifecycleKind::Activated | LifecycleKind::Resumed) {
+                    for ((issuer, _, _), set) in &mut self.open_sets {
+                        if issuer == origin {
+                            if let Some((_, last)) = set.members.get_mut(&key) {
+                                *last = cut;
+                            }
+                        }
+                    }
+                }
                 self.lifecycle_signals
                     .entry(key.clone())
                     .or_default()
@@ -3949,6 +4057,7 @@ impl View {
             ("listing_records", n(self.listings.values().map(|l| l.records.len()).sum())),
             ("pinned_listings", n(self.retirement.held().0)),
             ("pins_held", n(self.pinned.len())),
+            ("open_set_members", n(self.open_sets.values().map(|set| set.members.len()).sum())),
             ("ended_listings_waiting", n(self.retirement.held().1)),
             ("retired_listings", n(self.retirement.held().2)),
             ("agreements", n(self.agreements.len())),
@@ -10341,4 +10450,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, custody_only });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only });
+crate::encoding::record!(OpenSet { members, completed, closed });

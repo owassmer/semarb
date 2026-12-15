@@ -1852,7 +1852,8 @@
             "phase_offset": 0,
             "extract_governing_urls": true,
             "dedup_unchanged": true,
-            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "ticker" }
+            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "ticker" },
+            "states_whole_set": "open listing"
           },
           {
             "channel": "rest/mve_collections",

@@ -1443,6 +1443,7 @@ choice!(Op {
     12 => KeeperDelivery(f0),
     14 => HistoryRevision { stream, id, sources },
     15 => PinListing { agreement, held },
+    16 => OpenSet { origin, channel, path, stated, completes },
 });
 choice!(Event {
     0 => ListingDeclared { listing, constituting_source, params, legs },

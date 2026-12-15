@@ -236,6 +236,18 @@ pub enum Op {
         agreement: Agreement,
         held: Option<Pinned>,
     },
+    /// `View::state_open_set`: a page of a walk whose endpoint states the venue's whole set of open
+    /// listings (`states_whole_set`) states `stated` as members of that endpoint's set (`origin`,
+    /// `channel`, `path`) at its cut. The walk's last page, marked complete, carries `completes`,
+    /// the cut of the walk's first request: the set then holds no member last stated before it
+    /// that the page does not list.
+    OpenSet {
+        origin: String,
+        channel: String,
+        path: String,
+        stated: Vec<Agreement>,
+        completes: Option<u64>,
+    },
 }
 
 impl Op {
@@ -256,7 +268,8 @@ impl Op {
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
             | Op::HistoryRevision { .. }
-            | Op::PinListing { .. } => None,
+            | Op::PinListing { .. }
+            | Op::OpenSet { .. } => None,
         }
     }
 
@@ -284,7 +297,8 @@ impl Op {
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
             | Op::HistoryRevision { .. }
-            | Op::PinListing { .. } => false,
+            | Op::PinListing { .. }
+            | Op::OpenSet { .. } => false,
         }
     }
 }
@@ -358,6 +372,16 @@ impl View {
                 if let Some(held) = held {
                     self.hold_pin(held);
                 }
+            }
+            Op::OpenSet {
+                origin,
+                channel,
+                path,
+                stated,
+                completes,
+            } => {
+                self.advance(cut, stamp);
+                self.state_open_set(origin, channel, path, stated, *completes, cut);
             }
         }
     }

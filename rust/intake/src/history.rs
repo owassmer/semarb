@@ -110,7 +110,7 @@ pub(crate) struct HistoryCompiler {
     /// For each walk of an endpoint that states a whole set, keyed (stream, origin, account,
     /// channel): the receipt cut of its first request (page 1, no cursor), where a completed walk's
     /// set begins.
-    whole_set_starts: BTreeMap<(u64, String, String, String), u64>,
+    whole_set_starts: BTreeMap<(u64, String, String, String), (u64, String)>,
 }
 
 fn document(
@@ -266,17 +266,32 @@ impl HistoryCompiler {
     }
 
     /// The cut of the first request of the walk whose completion `stream`'s marker for `origin`,
-    /// `account` and `channel` states, where this fold saw it: the walk's set is the venue's whole
-    /// set as of that request. Taken once, by the completion.
+    /// `account` and `channel` states, where this fold saw it, and the endpoint path it walked:
+    /// the walk's set is that endpoint's whole set as of that request. Taken once, by the
+    /// completion.
     pub fn take_whole_set_start(
         &mut self,
         stream: u64,
         origin: &str,
         account: &str,
         channel: &str,
-    ) -> Option<u64> {
+    ) -> Option<(u64, String)> {
         self.whole_set_starts
             .remove(&(stream, origin.to_owned(), account.to_owned(), channel.to_owned()))
+    }
+
+    /// The endpoint path of the whole-set walk `stream` has open for `origin`, `account` and
+    /// `channel`, whose pages state members of that endpoint's set.
+    pub fn whole_set_path(
+        &self,
+        stream: u64,
+        origin: &str,
+        account: &str,
+        channel: &str,
+    ) -> Option<&str> {
+        self.whole_set_starts
+            .get(&(stream, origin.to_owned(), account.to_owned(), channel.to_owned()))
+            .map(|(_, path)| path.as_str())
     }
 
     fn withdraw(&mut self, key: &StreamKey) {
@@ -365,7 +380,7 @@ impl HistoryCompiler {
         if states_whole_set && page == 1 && cursor.is_none() {
             self.whole_set_starts.insert(
                 (*stream_id, native_origin.to_owned(), account.clone(), native_channel.to_owned()),
-                env.seq.0,
+                (env.seq.0, path.to_owned()),
             );
         }
         let naming: Vec<_> = view

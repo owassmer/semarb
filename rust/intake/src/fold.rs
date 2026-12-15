@@ -14,8 +14,8 @@ use serde_json::Value;
 use tape::blob::BlobStore;
 use tape::record::{Direction, DispatchStatus, Envelope, Record};
 use view::encoding::{Encoded, Input, Malformed};
-use view::terms::utc_from_wall_ns;
-use view::{DispatchOutcome, Event, Folded, Op, RfqAction, Stamp, Transition, View};
+use view::terms::{utc_from_wall_ns, OPEN_LISTING};
+use view::{DispatchOutcome, Event, Folded, LifecycleKind, Op, RfqAction, Stamp, Transition, View};
 
 /// Per-`(origin, channel)` accounting tally produced by [`Fold`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1036,20 +1036,111 @@ fn whole_set_of(
     Ok(first.map(str::to_owned))
 }
 
+/// The listings a page lists: those it declares.
+fn stated_listings(page: &[Event]) -> Vec<Agreement> {
+    page.iter()
+        .filter_map(|event| {
+            if let Event::ListingDeclared { listing, .. } = event {
+                Some(listing.clone())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// A page of a walk whose endpoint states the venue's whole set of open listings states the
+/// listings it lists as members of that endpoint's set (`View::state_open_set`); the walk's last
+/// page also completes it, from the walk's first request (`completes`).
+fn state_open_set(
+    folded: &mut Folded,
+    ops: &mut Vec<Op>,
+    cut: u64,
+    stamp: Stamp,
+    endpoint: (String, String, String),
+    page: &[Event],
+    completes: Option<u64>,
+) {
+    let (origin, channel, path) = endpoint;
+    let op = Op::OpenSet {
+        origin,
+        channel,
+        path,
+        stated: stated_listings(page),
+        completes,
+    };
+    folded.apply_op(cut, stamp, &op);
+    ops.push(op);
+}
+
+/// A page of a walk whose endpoint states the venue's whole set of open listings lists again
+/// each listing a complete walk of the endpoint closed by its absence (`View::open_set_relisted`):
+/// it is among the venue's open listings there once more, which is stated as a lifecycle of its
+/// own. An offset walk can miss a listing when one ahead of it leaves the list mid-walk, so a
+/// close by absence stands only until the endpoint lists the listing again.
+fn relisted(view: &View, endpoint: &(String, String, String), page: &[Event]) -> Vec<Event> {
+    let (origin, channel, path) = endpoint;
+    // A listing can appear alongside an explicit halt, settlement or determination.
+    // Membership alone cannot override a fact carried by the same page.
+    let mut explicit = std::collections::BTreeSet::new();
+    for event in page {
+        if let Event::LifecycleSignal { target: listing, .. }
+        | Event::Determination { listing, .. }
+        | Event::SettlementFinalized { listing } = event
+        {
+            explicit.insert(view::scoped_key(listing.id()));
+        }
+    }
+    view.open_set_relisted(endpoint, &stated_listings(page))
+        .into_iter()
+        .filter(|listing| !explicit.contains(&view::scoped_key(listing.id())))
+        .map(|listing| Event::LifecycleSignal {
+            origin: origin.clone(),
+            target: listing,
+            kind: LifecycleKind::Activated,
+            detail: format!(
+                "listed again by a walk of {channel} {path}, which states the venue's whole set of open listings there"
+            ),
+            effective_at: None,
+        })
+        .collect()
+}
+
 /// What a completed walk of a venue's whole set closes. For "open rfq": every RFQ of `origin` the
 /// state holds open whose record was received before the walk's first request (`start`) and that
 /// the walk's last page does not list. Each earlier page restated the RFQs it listed at its own
 /// cut, after `start`, and an RFQ created during the walk was received after it, so both stay.
-/// A set the state holds no collection for is refused.
+/// For "open listing", the same of the walked endpoint's own set (`path`), whose members its
+/// pages state: each one it omits has left the venue's open listings there, which is stated as a
+/// lifecycle of its own. A set the state holds no collection for is refused.
 fn close_absent(
     folded: &Folded,
     origin: &str,
     channel: &str,
+    path: &str,
     set: &str,
     start: u64,
     last_page: &[Event],
 ) -> Result<Vec<Event>, DecodeError> {
     match set {
+        OPEN_LISTING => Ok(folded
+            .view
+            .open_set_omitted(
+                &(origin.to_owned(), channel.to_owned(), path.to_owned()),
+                start,
+                &stated_listings(last_page),
+            )
+            .into_iter()
+            .map(|listing| Event::LifecycleSignal {
+                origin: origin.to_owned(),
+                target: listing,
+                kind: LifecycleKind::Closed,
+                detail: format!(
+                    "absent from a complete walk of {channel} {path}, which states the venue's whole set of open listings there"
+                ),
+                effective_at: None,
+            })
+            .collect()),
         "open rfq" => {
             let listed: std::collections::BTreeSet<&str> = last_page
                 .iter()
@@ -1929,6 +2020,7 @@ impl Fold {
                                     if delivery.retire {
                                         retire_stream_books(&mut self.folded, &mut self.ops, cut, stamp, origin, *stream_id);
                                     }
+                                    let mut relisted_now: Vec<Event> = Vec::new();
                                     if *kind == FRAME_KIND_HISTORY_COMPLETE {
                                     match whole_set_of(&self.folded.view, origin, channel, stamp) {
                                     Err(err) => {
@@ -1939,11 +2031,11 @@ impl Fold {
                                     // set: it closes every member received before the walk began that no
                                     // page listed. It never goes through cash history.
                                     Ok(Some(set)) => {
-                                        if let Some(start) = self.history.take_whole_set_start(
+                                        if let Some((start, path)) = self.history.take_whole_set_start(
                                             *stream_id, origin, account, channel,
                                         ) {
                                             match with_market(&mut self.folded, self.lane.as_deref(), market_through, |folded| {
-                                                close_absent(folded, origin, channel, &set, start, &decoded)
+                                                close_absent(folded, origin, channel, &path, &set, start, &decoded)
                                             }) {
                                                 Ok(closed) => decoded.extend(closed),
                                                 Err(err) => {
@@ -1951,14 +2043,36 @@ impl Fold {
                                                     decode_error = Some(err);
                                                 }
                                             }
+                                            if set == OPEN_LISTING {
+                                                let endpoint = (origin.to_owned(), channel.to_owned(), path);
+                                                relisted_now = relisted(&self.folded.view, &endpoint, &decoded);
+                                                state_open_set(&mut self.folded, &mut self.ops, cut, stamp, endpoint, &decoded, Some(start));
+                                            }
                                         }
                                     }
                                     // Any other walk's end: the cash law reads every page a walk
                                     // returns and never the marker that it ended.
                                     Ok(None) => {}
                                     }
+                                } else if let Some(path) = self
+                                    .history
+                                    .whole_set_path(*stream_id, origin, account, channel)
+                                    .map(str::to_owned)
+                                {
+                                    // A page of a walk whose endpoint states the venue's whole set
+                                    // of open listings: the listings it lists are members of that
+                                    // endpoint's set, stated at this cut (before restatements
+                                    // leave the page, so an unchanged listing is stated too).
+                                    if matches!(whole_set_of(&self.folded.view, origin, channel, stamp), Ok(Some(set)) if set == OPEN_LISTING) {
+                                        let endpoint = (origin.to_owned(), channel.to_owned(), path);
+                                        relisted_now = relisted(&self.folded.view, &endpoint, &decoded);
+                                        state_open_set(&mut self.folded, &mut self.ops, cut, stamp, endpoint, &decoded, None);
+                                    }
                                 }
                                 self.history.retain_new_statement_facts(&self.folded.view, origin, channel, payload, &mut decoded);
+                                // A relisting is stated after restatements leave the page: the
+                                // page restates the listing, and the reopening is new.
+                                decoded.append(&mut relisted_now);
                                 let compile_accounting = decoded.iter().any(|event| {
                                     matches!(
                                         event,

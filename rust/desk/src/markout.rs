@@ -1507,7 +1507,8 @@ impl Fold {
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
             | Op::HistoryRevision { .. }
-            | Op::PinListing { .. } => {}
+            | Op::PinListing { .. }
+            | Op::OpenSet { .. } => {}
             Op::KeeperDelivery(_) => {
                 self.global_terms_epoch += 1;
             }

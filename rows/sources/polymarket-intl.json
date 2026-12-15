@@ -90,7 +90,8 @@
             "pagination": { "kind": "cursor", "cursor_param": "after_cursor", "cursor_field": "next_cursor", "limit": 100, "full_walk_once": true, "stamp_complete": false },
             "every_n_cycles": 2,
             "phase_offset": 0,
-            "dedup_unchanged": true
+            "dedup_unchanged": true,
+            "states_whole_set": "open listing"
           },
           {
             "channel": "rest/sampling_markets",

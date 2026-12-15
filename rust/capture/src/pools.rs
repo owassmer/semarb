@@ -210,7 +210,8 @@ fn touched(view: &View, transition: &Transition) -> Touched {
             | Op::RetireSessionBooks
             | Op::Observation(..)
             | Op::DecisionReceipt { .. }
-            | Op::PinListing { .. } => continue,
+            | Op::PinListing { .. }
+            | Op::OpenSet { .. } => continue,
         };
         accounts.insert((named.0.clone(), named.1.clone()));
     }

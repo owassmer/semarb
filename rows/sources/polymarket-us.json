@@ -929,7 +929,8 @@
             "phase_offset": 0,
             "extract_governing_urls": true,
             "dedup_unchanged": true,
-            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" }
+            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" },
+            "states_whole_set": "open listing"
           },
           {
             "channel": "rest/events_spreads",
@@ -943,7 +944,8 @@
             "phase_offset": 0,
             "extract_governing_urls": true,
             "dedup_unchanged": true,
-            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" }
+            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" },
+            "states_whole_set": "open listing"
           },
           {
             "channel": "rest/events_totals",
@@ -957,7 +959,8 @@
             "phase_offset": 0,
             "extract_governing_urls": true,
             "dedup_unchanged": true,
-            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" }
+            "extract_symbols": { "kind": "nested_event_markets", "events_field": "events", "markets_field": "markets", "symbol_field": "slug" },
+            "states_whole_set": "open listing"
           },
           {
             "channel": "rest/events_props",
@@ -970,7 +973,8 @@
             "every_n_cycles": 1,
             "phase_offset": 0,
             "extract_governing_urls": true,
-            "dedup_unchanged": true
+            "dedup_unchanged": true,
+            "states_whole_set": "open listing"
           },
           {
             "channel": "rest/activities",

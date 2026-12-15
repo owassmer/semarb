@@ -405,7 +405,8 @@ impl GuardBook {
                 | Op::RetireKeeperStream { .. }
                 | Op::KeeperDelivery(_)
                 | Op::HistoryRevision { .. }
-                | Op::PinListing { .. } => {}
+                | Op::PinListing { .. }
+                | Op::OpenSet { .. } => {}
             }
         }
         if breached.is_empty() {

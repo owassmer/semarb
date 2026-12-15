@@ -959,6 +959,10 @@ pub struct RestEndpointSpec {
     pub states_whole_set: Option<String>,
 }
 
+/// The whole set a walk of a venue's open listings states ([`RestEndpointSpec::states_whole_set`]):
+/// the endpoint's own set, whose members its pages state (`Op::OpenSet`).
+pub const OPEN_LISTING: &str = "open listing";
+
 /// Authentication mechanism for a WebSocket stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsAuthMode {

@@ -191,7 +191,8 @@
               "online_value": "true",
               "allowed_quotes": [],
               "expiry": {"field": "expiration_timestamp", "per_second": 1000}
-            }
+            },
+            "states_whole_set": "open listing"
           },
           {
             "channel": "rest/instruments_eth",
@@ -213,7 +214,8 @@
               "online_value": "true",
               "allowed_quotes": [],
               "expiry": {"field": "expiration_timestamp", "per_second": 1000}
-            }
+            },
+            "states_whole_set": "open listing"
           },
           {
             "channel": "rest/instruments_usdc",
@@ -226,7 +228,8 @@
               "kind": "single"
             },
             "every_n_cycles": 60,
-            "phase_offset": 0
+            "phase_offset": 0,
+            "states_whole_set": "open listing"
           }
         ],
         "ws_streams": [

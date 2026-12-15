@@ -80,7 +80,7 @@ use tape::{
 use view::{
     custody::{catalog_forms, CatalogReply, CatalogRequest, Pinned},
     encoding::{decode_all, Encoded},
-    scoped_key, BlobRead, Event, Key, Op, ScheduledTradingClose, Transition, View,
+    scoped_key, terms::OPEN_LISTING, BlobRead, Event, Key, Op, ScheduledTradingClose, Transition, View,
 };
 
 #[global_allocator]
@@ -559,6 +559,35 @@ fn take(
     }
 }
 
+/// Each issuer every one of whose endpoints that states its whole set of open listings has a
+/// complete walk in the view: the issuers a search names all the open listings of, at its cut.
+fn complete_issuers(view: &View) -> Vec<String> {
+    let Some(stamp) = view.last_stamp() else {
+        return Vec::new();
+    };
+    let at = view::terms::utc_from_wall_ns(stamp.wall_ns);
+    let walked: BTreeSet<&str> = view.open_sets().keys().map(|(origin, _, _)| origin.as_str()).collect();
+    walked
+        .into_iter()
+        .filter(|origin| {
+            view.feed_manifest(origin, &at).is_some_and(|manifest| {
+                let mut endpoints = manifest
+                    .rest_endpoints
+                    .iter()
+                    .filter(|endpoint| endpoint.states_whole_set.as_deref() == Some(OPEN_LISTING))
+                    .peekable();
+                endpoints.peek().is_some()
+                    && endpoints.all(|endpoint| {
+                        view.open_sets()
+                            .get(&((*origin).to_owned(), endpoint.channel.clone(), endpoint.path.clone()))
+                            .is_some_and(|set| set.completed.is_some())
+                    })
+            })
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 /// A request answered from the catalog's view at its cut; `chain` is the publisher's chain
 /// through that cut, which a pin names.
 fn answer(publisher: &Publisher, request: CatalogRequest, read: Option<BlobRead<'_>>) -> CatalogReply {
@@ -621,12 +650,10 @@ fn answer(publisher: &Publisher, request: CatalogRequest, read: Option<BlobRead<
                 })
                 .map(|listing| listing.agreement)
                 .collect();
-            // No issuer's walk is stated complete in the view yet (the walks' completion is ukdah's
-            // to declare, #3003), so none is named.
             CatalogReply::Found {
                 cut,
                 listings,
-                complete: Vec::new(),
+                complete: complete_issuers(view),
             }
         }
         CatalogRequest::Factors { .. } | CatalogRequest::FactorsSince { .. } => CatalogReply::Unknown {

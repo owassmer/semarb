@@ -158,7 +158,8 @@
               "online_value": "active",
               "disabled_field": null,
               "allowed_quotes": []
-            }
+            },
+            "states_whole_set": "open listing"
           },
           {
             "channel": "rest/margin_risk_parameters",

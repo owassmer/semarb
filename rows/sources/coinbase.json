@@ -868,7 +868,8 @@
               "online_value": "online",
               "disabled_field": "trading_disabled",
               "allowed_quotes": []
-            }
+            },
+            "states_whole_set": "open listing"
           },
           {
             "channel": "rest/products",
@@ -890,7 +891,8 @@
               "online_value": "true",
               "disabled_field": "trading_disabled",
               "allowed_quotes": []
-            }
+            },
+            "states_whole_set": "open listing"
           },
           {
             "channel": "rest/transactions",

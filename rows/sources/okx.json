@@ -115,7 +115,8 @@
             "pagination": { "kind": "single" },
             "every_n_cycles": 60,
             "phase_offset": 0,
-            "extract_symbols": { "kind": "online_products", "array_field": "data", "symbol_field": "instId", "status_field": "state", "online_value": "live", "allowed_quotes": [] }
+            "extract_symbols": { "kind": "online_products", "array_field": "data", "symbol_field": "instId", "status_field": "state", "online_value": "live", "allowed_quotes": [] },
+            "states_whole_set": "open listing"
           }
         ],
         "ws_streams": [
