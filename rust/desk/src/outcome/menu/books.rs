@@ -124,9 +124,12 @@ pub(super) struct Course {
     pub admits_sell: bool,
 }
 
+type AccountCourses = Vec<(String, Result<Course, String>)>;
+
 pub(super) struct Binding {
     pub listing: Arc<Listing>,
-    pub accounts: Vec<(String, Result<Course, String>)>,
+    pub accounts: Result<AccountCourses, String>,
+    retry_body: bool,
     pub settlement: Option<Arc<super::Settlement>>,
     readers: Vec<Key>,
 }
@@ -162,7 +165,7 @@ impl Courses {
             .filter(|p| p.origin == origin)
             .map(|p| p.account.as_str());
         let accounts = intake::clearing::clearing_accounts(view, origin, &listing, at, eligible)
-            .map_err(|reason| format!("book: {reason}"))?;
+            .map_err(|reason| format!("book: {reason}"));
         let resolve = |account: &str| -> Result<Course, String> {
             let (venue, lot, tick, units, admits_sell) =
                 Fold::venue_for(view, origin, &listing, Some(account), at)
@@ -177,24 +180,31 @@ impl Courses {
                 plans: Arc::default(),
             })
         };
-        let mut accounts: Vec<_> = accounts
-            .into_iter()
-            .map(|a| (a.to_owned(), resolve(a)))
-            .collect();
         let mut settlement = None;
-        let claim = |course: &Result<Course, String>| matches!(course, Ok(c) if matches!(&*c.venue, Venue::Claim(_)));
-        if accounts.iter().any(|(_, course)| claim(course)) {
-            match compiler.compile(view, &listing) {
-                Ok(s) => settlement = Some(Arc::new(s)),
-                Err(reason) => {
-                    for (_, course) in &mut accounts {
-                        if claim(course) {
-                            *course = Err(format!("book: settlement terms: {reason}"));
+        let mut retry_body = false;
+        let accounts = accounts.map(|selected| {
+            let mut courses: AccountCourses = selected.into_iter()
+                .map(|a| (a.to_owned(), resolve(a)))
+                .collect();
+            let claim = |course: &Result<Course, String>| {
+                matches!(course, Ok(c) if matches!(&*c.venue, Venue::Claim(_)))
+            };
+            if courses.iter().any(|(_, course)| claim(course)) {
+                match compiler.compile_tracking(view, &listing, &mut |_| retry_body = true) {
+                    Ok(s) => settlement = Some(Arc::new(s)),
+                    Err(reason) => {
+                        for (_, course) in &mut courses {
+                            if claim(course) {
+                                *course = Err(format!("book: settlement terms: {reason}"));
+                            }
                         }
                     }
                 }
             }
-        }
+            courses
+        });
+        // Rejected routes read the same declarations and ancestors. Register
+        // them so a new account, term or previously absent parent wakes them.
         let mut readers: Vec<_> = view
             .agreement_lineage(agreement)
             .iter()
@@ -211,6 +221,7 @@ impl Courses {
         Ok(self.0.get_or_init(|| Binding {
             listing,
             accounts,
+            retry_body,
             settlement,
             readers,
         }))
@@ -527,7 +538,7 @@ impl MenuState {
                 self.directory.dirty.insert(slot);
                 continue;
             };
-            if binding.accounts.iter().any(|(_, result)| result.is_err()) {
+            if binding.retry_body {
                 // A missing body can arrive outside the receipt stream.
                 self.retry.insert(slot);
             }
@@ -693,6 +704,45 @@ mod tests {
         schema::BookExtent,
     };
     use view::{market::MarketClockIndex, Event, OriginState, Stamp};
+
+    #[test]
+    fn refused_clearing_route_wakes_on_new_account_without_another_tick() {
+        use crate::outcome::world::{BankrollState, PoolAccount};
+        let (fold, _) = crate::markout::tests::coinbase_book();
+        let view = fold.folded();
+        let listing = fold.view().resolved_listing_by_code("coinbase", "BTC-USD").unwrap();
+        let key = scoped_key(listing.agreement.id());
+        let slot = BookIndex::at(view).books[&("coinbase".to_owned(), key.clone())].slot;
+        let now = fold.view().current_utc().unwrap();
+        let mut compiler = reading::outcome::Compiler::default();
+        let mut state = MenuState::default();
+        let delivery = intake::forecast::delivery(fold.view(), &listing).unwrap().unwrap();
+        let asset = scoped_key(delivery.exchange.quote.id());
+        let mut funds = BankrollState::new(asset.clone(), vec![], vec![], vec![]).unwrap();
+        state.advance(view, &funds, &now).unwrap();
+        let binding = state.courses[slot].bind(
+            fold.view(), "coinbase", &listing.agreement, &funds, &now, &mut compiler,
+        ).unwrap();
+        assert!(matches!(&binding.accounts, Err(reason) if reason == "book: no eligible clearing account"));
+        state.register(&view.market, vec![slot]);
+        assert!(state.retry.is_empty());
+        assert!(state.readers[&key].contains(&slot));
+        state.advance(view, &funds, &now).unwrap();
+        assert!(state.courses[slot].compiled());
+        funds.pools.push(PoolAccount {
+            origin: "coinbase".into(), account: "account".into(), asset,
+            available_cash: Q::one(), maintenance_floor: Q::zero(), numeraire_rate: Q::one(),
+        });
+        state.advance(view, &funds, &now).unwrap();
+        assert!(!state.courses[slot].compiled());
+        let rebound = state.courses[slot].bind(
+            fold.view(), "coinbase", &listing.agreement, &funds, &now, &mut compiler,
+        ).unwrap();
+        let accounts = rebound.accounts.as_ref().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].0, "account");
+        assert!(accounts[0].1.is_ok());
+    }
 
     #[test]
     fn moved_claims_retain_evidence_until_revision_or_retirement() {
