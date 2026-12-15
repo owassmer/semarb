@@ -1,13 +1,17 @@
 //! A durable decision supersedes its predecessor. Only custody's response
 //! to its exact ordered templates can arm any of the new alternatives.
-use super::{template, Activation, Handle, Plan};
+use super::{authorized, template, Activation, Handle, Plan};
 use intake::execution::GrantReady;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::Ordering,
     time::Duration,
 };
-use tape::submission::Submitter;
+use tape::{
+    clock,
+    submission::{Submitter, WriteFailure, Writing},
+};
+use view::encoding::GrantTrigger;
 use view::{Act, OrderRequest};
 
 #[derive(serde::Serialize)]
@@ -59,6 +63,56 @@ pub(super) fn membership(
     Ok(columns)
 }
 
+struct Cancel {
+    slot: usize,
+    started: u64,
+    write: Result<Writing, WriteFailure>,
+}
+
+pub(crate) struct Prepared {
+    pub(crate) ack: GrantReady,
+    pub(crate) unavailable: BTreeMap<u64, String>,
+    cancels: Vec<Cancel>,
+}
+
+impl Prepared {
+    /// Start every cancellation before waiting on any reply. Even partial
+    /// IPC frames finish before a venue can delay another cancellation.
+    pub(crate) fn collect(
+        &mut self,
+        handle: &Handle,
+        orders: &[OrderRequest],
+    ) -> Vec<serde_json::Value> {
+        let pending: Vec<_> = self
+            .cancels
+            .drain(..)
+            .map(|cancel| {
+                let order = &orders[cancel.slot];
+                let reply = cancel
+                    .write
+                    .and_then(|frame| frame.finish(|| authorized(order, &handle.current)));
+                (order, cancel.started, reply)
+            })
+            .collect();
+        pending
+            .into_iter()
+            .map(|(order, started, pending)| {
+                let reply = match pending {
+                    Ok(reply) => reply.finish().map_err(|error| error.to_string()),
+                    Err(reason) => Err(format!("{reason:?}")),
+                };
+                serde_json::json!({
+                    "id": order.client_order_id,
+                    "deadline_ns": order.deadline_monotonic_ns,
+                    "submission_started_ns": started,
+                    "capture_reply_ns": clock::now().monotonic_ns,
+                    "reply": reply,
+                })
+            })
+            .collect()
+    }
+}
+
 impl Handle {
     pub(crate) fn prepare_grant(
         &self,
@@ -68,7 +122,7 @@ impl Handle {
         decisions: &Submitter,
         orders: &Submitter,
         timeout: Duration,
-    ) -> Result<GrantReady, String> {
+    ) -> Result<Prepared, String> {
         let (kind, value) = recorded.split_once(':').ok_or("missing decision receipt")?;
         if kind != "recorded" {
             return Err("unexpected decision receipt".into());
@@ -99,8 +153,7 @@ impl Handle {
             .map_err(|e| e.to_string())?;
         let ack =
             serde_json::from_str(&receipt).map_err(|e| format!("invalid grant receipt: {e}"))?;
-        self.arm(seq, requests, plan, &ack, orders)?;
-        Ok(ack)
+        self.arm(seq, requests, plan, ack, orders)
     }
 
     pub(super) fn arm(
@@ -108,46 +161,100 @@ impl Handle {
         seq: u64,
         requests: &[OrderRequest],
         plan: Option<&Plan>,
-        ack: &GrantReady,
+        ack: GrantReady,
         orders: &Submitter,
-    ) -> Result<(), String> {
+    ) -> Result<Prepared, String> {
         let cut = self.current.load(Ordering::Acquire);
-        let columns = membership(cut, seq, requests, ack)?;
-        let Some(plan) = plan else { return Ok(()) };
-        if plan.cut != cut {
+        let columns = membership(cut, seq, requests, &ack)?;
+        if plan.is_some_and(|plan| plan.cut != cut) {
             return Err("superseded conditional grant".into());
         }
-        let mut withdrawn = Vec::new();
-        for (region, column) in plan.columns.iter().enumerate() {
-            if !columns
-                .get(column)
-                .ok_or("custody omitted a priced alternative")?
-            {
-                withdrawn.push(region);
-            }
-        }
+        let mut prepared = Prepared {
+            ack,
+            unavailable: BTreeMap::new(),
+            cancels: Vec::new(),
+        };
         let mut sockets = Vec::with_capacity(requests.len());
-        let mut remaining = 0;
         for request in requests {
-            let reference = request.decision.as_ref().ok_or("missing grant reference")?;
-            if columns[&reference.alternative] && !matches!(request.act, Act::Cancel { .. }) {
-                sockets.push(Some(orders.prepare().map_err(|e| e.to_string())?));
-                remaining += 1;
+            let column = request
+                .decision
+                .as_ref()
+                .ok_or("missing grant reference")?
+                .alternative;
+            let socket = if columns[&column] && !prepared.unavailable.contains_key(&column) {
+                match orders.prepare() {
+                    Ok(socket) => Some(socket),
+                    Err(error) => {
+                        prepared.unavailable.insert(column, error.to_string());
+                        None
+                    }
+                }
             } else {
-                sockets.push(None);
+                None
+            };
+            sockets.push((column, socket));
+        }
+        for (column, socket) in &sockets {
+            if socket.as_ref().is_some_and(|socket| socket.expired()) {
+                prepared
+                    .unavailable
+                    .insert(*column, "prepared socket expired".into());
             }
         }
-        if sockets.iter().flatten().any(|socket| socket.expired()) {
-            return Err("prepared order connection expired before activation".into());
+        let mut remaining = 0;
+        let mut entries = Vec::with_capacity(sockets.len());
+        for (slot, (column, socket)) in sockets.into_iter().enumerate() {
+            let order = &requests[slot];
+            let mut entry = None;
+            if let Some(socket) = socket.filter(|_| !prepared.unavailable.contains_key(&column)) {
+                if matches!(order.act, Act::Cancel { .. }) {
+                    let mut bytes = Vec::new();
+                    GrantTrigger::write(&mut bytes, seq, slot, order.deadline_monotonic_ns, &[]);
+                    let started = clock::now().monotonic_ns;
+                    let write = socket.start(bytes, || authorized(order, &self.current));
+                    prepared.cancels.push(Cancel {
+                        slot,
+                        started,
+                        write,
+                    });
+                } else {
+                    entry = Some(socket);
+                    remaining += 1;
+                }
+            }
+            entries.push(entry);
         }
-        plan.activate
-            .try_send(Activation {
-                seq,
-                boundary: self.feed.reserved(),
-                sockets,
-                remaining,
-                withdrawn,
-            })
-            .map_err(|_| "reaction policy retired before custody readiness".to_string())
+        if let Some(plan) = plan {
+            let mut withdrawn = Vec::new();
+            for (region, column) in plan.columns.iter().enumerate() {
+                if !columns
+                    .get(column)
+                    .ok_or("custody omitted a priced alternative")?
+                    || prepared.unavailable.contains_key(column)
+                {
+                    withdrawn.push(region);
+                }
+            }
+            if plan
+                .activate
+                .try_send(Activation {
+                    seq,
+                    boundary: self.feed.reserved(),
+                    sockets: entries,
+                    remaining,
+                    withdrawn,
+                })
+                .is_err()
+            {
+                for &column in &plan.columns {
+                    if columns[&column] {
+                        prepared.unavailable.entry(column).or_insert_with(|| {
+                            "reaction policy retired before custody readiness".into()
+                        });
+                    }
+                }
+            }
+        }
+        Ok(prepared)
     }
 }

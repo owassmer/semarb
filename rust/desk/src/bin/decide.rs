@@ -2087,6 +2087,7 @@ fn submitter_loop(
                 let mut sent = Vec::new();
                 let mut published_ns = None;
                 let mut preparation = None;
+                let mut unavailable = BTreeMap::new();
                 if let Ok(receipt) = &recorded {
                     reactor.recorded(job.cut)?;
                     if made.requests.is_empty() {
@@ -2095,26 +2096,12 @@ fn submitter_loop(
                         let ready = reactor.prepare_grant(
                             receipt, &made.requests, made.plan.as_ref(), &decisions, &orders, job.timeout,
                         );
-                        if let Ok(ack) = &ready {
+                        let ready = ready.map(|mut prepared| {
                             published_ns = Some(tape::clock::now().monotonic_ns);
-                            let mut bytes = Vec::new();
-                            for (slot, r) in made.requests.iter().enumerate() {
-                                if !matches!(r.act, Act::Cancel { .. }) || ack.failed.contains_key(&r.client_order_id) {
-                                    continue;
-                                }
-                                view::encoding::GrantTrigger::write(&mut bytes, ack.seq, slot, r.deadline_monotonic_ns, &[]);
-                                let started = tape::clock::now().monotonic_ns;
-                                let reply = orders.send_within(&bytes, job.timeout).map_err(|e| e.to_string());
-                                let finished = tape::clock::now().monotonic_ns;
-                                sent.push(json!({
-                                    "id": r.client_order_id,
-                                    "deadline_ns": r.deadline_monotonic_ns,
-                                    "submission_started_ns": started,
-                                    "capture_reply_ns": finished,
-                                    "reply": reply,
-                                }));
-                            }
-                        }
+                            sent = prepared.collect(&reactor, &made.requests);
+                            unavailable = prepared.unavailable;
+                            prepared.ack
+                        });
                         preparation = Some(ready);
                     }
                     recorded_ledger = Some((made.equity, made.at_ns));
@@ -2126,6 +2113,7 @@ fn submitter_loop(
                     "recording_finished_ns": recording_finished,
                     "published_ns": published_ns,
                     "preparation": preparation,
+                    "unavailable_columns": unavailable,
                     "sent": sent,
                     "timing": made.timing,
                 });

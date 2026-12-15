@@ -551,7 +551,8 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
                 Duration::from_secs(1),
             )
             .unwrap();
-        assert_eq!(prepared, ack);
+        assert_eq!(prepared.ack, ack);
+        assert!(prepared.unavailable.is_empty());
         server.join().unwrap()
     });
     let decode = |payload: &[u8], slot: usize| {
@@ -611,6 +612,49 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         next.reply(false, "second recorded control").unwrap();
     }
     packet.reply(false, "recorded control").unwrap();
+    if peer_column == Some(1) && !refuse_peer {
+        let mut cancels = orders.clone();
+        for order in &mut cancels {
+            order.act = Act::Cancel {
+                client_order_id: order.client_order_id.clone(),
+            };
+            order.client_order_id.push_str("-cancel");
+            order.guards.clear();
+        }
+        let mut receipt = ack.clone();
+        receipt.seq += 1;
+        receipt.through += 1;
+        receipt.ready = cancels.iter().map(|r| r.client_order_id.clone()).collect();
+        let mut prepared = handle
+            .arm(receipt.seq, &cancels, None, receipt, &Submitter::new(&tape))
+            .unwrap();
+        let packets: Vec<_> = cancels
+            .iter()
+            .enumerate()
+            .map(|(slot, order)| {
+                let packet = receive(
+                    socket
+                        .try_begin()
+                        .unwrap()
+                        .expect("both cancels before any reply"),
+                );
+                let trigger = GrantTrigger::decode(&packet.payload).unwrap().unwrap();
+                assert_eq!(
+                    (trigger.seq, trigger.slot, trigger.deadline),
+                    (9, slot, order.deadline_monotonic_ns)
+                );
+                packet
+            })
+            .collect();
+        for packet in packets.into_iter().rev() {
+            packet.reply(true, "cancel recorded").unwrap();
+        }
+        let sent = prepared.collect(&handle, &cancels);
+        assert_eq!(sent.len(), 2);
+        assert!(sent
+            .iter()
+            .all(|row| row["reply"]["Ok"] == "cancel recorded"));
+    }
     handle.recorded(4).unwrap();
     drop(handle);
     assert!(socket.try_begin().unwrap().is_none());
