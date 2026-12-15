@@ -582,3 +582,71 @@ fn coinbase_cde_custody_mode_matches_full_fold_bounds_while_dropping_other_produ
     assert!(admit_full.worst_debit == admit_pin.worst_debit);
     assert!(admit_full.worst_loss == admit_pin.worst_loss);
 }
+
+#[test]
+fn recorded_book_capacity_survives_freezes_and_reach_changes_without_depth_duplication() {
+    use exact::schema::Side;
+    use std::sync::Arc;
+    use tape::record::{Direction, Record, Seq};
+    use view::liquidity::{DepthIndex, LiquidityInventory, NativeRouteKey, OrderReach};
+
+    let mut fold = Fold::new();
+    let product: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../../rows/evidence/fixtures/coinbase/rest_product_spot.json"
+    )).unwrap();
+    let snapshot = include_bytes!("../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json");
+    for (channel, kind, payload) in [
+        ("rest/product", 200, serde_json::to_vec(&product["payload"]).unwrap()),
+        ("ws/advanced", 1, snapshot.to_vec()),
+    ] {
+        let cut = fold.view().cut_u64();
+        let step = fold.take(&Envelope {
+            seq: Seq(cut),
+            stamp: tape::clock::Stamp {
+                wall_ns: 1_796_961_337_917_580_000 + cut,
+                monotonic_ns: cut,
+            },
+            record: Record::Frame {
+                stream_id: 1,
+                origin: "coinbase".into(),
+                channel: channel.into(),
+                account: String::new(),
+                direction: Direction::In,
+                kind,
+                payload,
+            },
+        });
+        assert!(step.decode_error.is_none());
+    }
+    let folded = fold.folded_mut();
+    let listing = folded.view.resolved_listing_by_code("coinbase", "BTC-USD").unwrap().agreement;
+    let at = folded.view.current_utc().unwrap();
+    let mut index = DepthIndex::default();
+    let mut freeze = |reaches: Option<Vec<Option<OrderReach>>>| {
+        let slots = folded.market.take_changed_slots();
+        let orders = reaches.into_iter().map(|r| ("coinbase".into(), listing.clone(), r));
+        index.snapshot(&folded.view, &folded.market, &at, &slots, orders)
+    };
+    let initial = freeze(Some(vec![None, None]));
+    let warm = freeze(None);
+    assert!(Arc::ptr_eq(&initial, &warm));
+    let buy_only = freeze(Some(vec![Some(OrderReach { buy: Q::one(), sell: Q::zero() })]));
+    let removed = freeze(Some(vec![]));
+    let cold = LiquidityInventory::for_orders(folded, &at, [("coinbase".into(), listing.clone())]);
+    for (side, price, qty) in [
+        (Side::Buy, "46517.37", "0.29960809"),
+        (Side::Sell, "46517.36", "0.00446767"),
+    ] {
+        let key = NativeRouteKey {
+            origin: "coinbase".into(), listing: listing.clone(), side, price: dec(price),
+        };
+        let id = initial.route_id(&key).unwrap();
+        let route = initial.route_capacity(id).unwrap();
+        let capacity = initial.resource_capacity(route.resource_id).unwrap();
+        assert!(route.capacity == dec(qty) && capacity.capacity == route.capacity);
+        assert!(cold.route_capacity(cold.route(&key).unwrap().id).unwrap().capacity == route.capacity);
+        assert_eq!(buy_only.route_id(&key).is_some(), matches!(side, Side::Buy));
+        assert!(buy_only.route_capacity(id).is_none());
+        assert!(removed.route_id(&key).is_none());
+    }
+}

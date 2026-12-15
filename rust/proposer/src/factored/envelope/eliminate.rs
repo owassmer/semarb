@@ -252,7 +252,7 @@ fn project(p: &FactoredProblem, hold: &[Q]) -> Result<Option<(FactoredProblem, E
             rows: count,
             columns: n + count,
             coefficients,
-        },
+        }.into(),
         portfolio_b: resources.select(&p.portfolio_b),
     };
     Ok(Some((

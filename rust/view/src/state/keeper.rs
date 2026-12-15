@@ -373,6 +373,7 @@ impl View {
     /// The operator's selection of a live account expires at the run boundary.
     /// This identifies the intended counterparty, not a balance or a grant.
     pub fn designate_account(&mut self, origin: &str, account: &str, seq: u64) {
+        self.depth_events.account(seq, origin, account);
         self.funding_index.clear();
         self.keeper_reports
             .designated

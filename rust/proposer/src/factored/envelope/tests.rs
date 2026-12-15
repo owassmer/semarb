@@ -14,7 +14,7 @@ fn problem(scopes: Vec<FactoredScope>, bounds: Vec<Q>, columns: usize) -> Factor
             rows: 0,
             columns,
             coefficients: Vec::new(),
-        },
+        }.into(),
         portfolio_b: Vec::new(),
     }
 }
@@ -507,7 +507,7 @@ fn same_law_selects_a_different_portfolio_with_stochastic_held_wealth() {
                 value: Q::one(),
             })
             .collect(),
-    };
+    }.into();
     let epsilon = crate::qmath::q_ratio_u64(1, 1_000_000).unwrap();
     let (_, best) = allocate(
         &p,
@@ -618,7 +618,7 @@ fn unobserved_surplus_competes_for_depth_even_when_no_execution_is_possible_unde
                 value: Q::from_u64(value),
             })
             .collect(),
-    };
+    }.into();
     let hold = vec![Q::zero(); 4];
     let (_, best) = allocate(
         &p,
@@ -661,7 +661,7 @@ fn independent_zero_directions_leave_only_the_funded_winner() {
         coefficients: (0..4).map(|column| SparseCoefficient {
             row: 0, column, value: Q::one(),
         }).collect(),
-    };
+    }.into();
     let hold = vec![Q::zero(); 3];
     let upper = vec![Q::one(); 3];
     let screen = |p: &FactoredProblem| support::screen(p, &hold, &upper).unwrap();
@@ -678,9 +678,9 @@ fn independent_zero_directions_leave_only_the_funded_winner() {
     assert!(result.upper.is_zero());
     assert!(held.support.iter().all(|point| point.fills[0][0] && point.fills[2][0]));
     p.portfolio_b[0] = Q::one();
-    p.portfolio_a.coefficients[0].value = Q::one().neg();
+    std::sync::Arc::make_mut(&mut p.portfolio_a).coefficients[0].value = Q::one().neg();
     assert!(matches!(screen(&p), support::Reduction::Active(v, _) if v == [true; 3]));
-    p.portfolio_a.coefficients[0].value = Q::one();
+    std::sync::Arc::make_mut(&mut p.portfolio_a).coefficients[0].value = Q::one();
     p.domain.scopes[1].legs[0].cash[0] = Q::zero();
     assert!(matches!(screen(&p), support::Reduction::Stationary(_)));
     let (_, held) = direction::incumbent(&p, &hold, &upper, 8, &law).unwrap().unwrap();

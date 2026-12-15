@@ -426,7 +426,7 @@ pub struct OrderReach {
 type Scope = BTreeMap<String, BTreeMap<Key, (Agreement, Option<OrderReach>)>>;
 
 mod index;
-pub use index::{DepthIndex, PortfolioInventory};
+pub use index::{DepthIndex, MenuChanges, PortfolioInventory};
 pub(crate) use index::DepthEvents;
 
 fn accumulate(total: &mut Option<OrderReach>, reach: &Option<OrderReach>) {

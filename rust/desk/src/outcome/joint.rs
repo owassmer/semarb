@@ -81,9 +81,9 @@ pub struct Column {
 
 /// A decision problem assembled from a cut's scopes, ready for the factored search.
 pub struct Joint {
-    depth: depth::Depth,
+    depth: Arc<depth::Depth>,
     pub problem: FactoredProblem,
-    pub columns: Vec<Column>,
+    pub columns: Arc<Vec<Column>>,
     /// Holding: every column's units when nothing new is done.
     pub hold: Vec<Q>,
     /// The bankroll, in the numeraire, that wealth is counted in units of.
@@ -99,7 +99,7 @@ pub struct Joint {
     /// Each pool's budget row among the portfolio rows; `None` where no column draws on it.
     pub pool_rows: Vec<Option<usize>>,
     /// Per column, what one unit reserves of each pool.
-    pub reserved: Vec<Debits>,
+    pub reserved: Arc<Vec<Debits>>,
     /// Latest stated release across all filled outcomes of each column.
     /// Unknown if a reachable release has no stated date.
     pub release: Vec<Option<Q>>,
@@ -1331,7 +1331,7 @@ pub fn assemble(
     credal: &CredalSet,
     rates: &BTreeMap<view::state::AccountKey, Q>,
 ) -> Result<Joint, String> {
-    assemble_until(scoped, bankroll, credal, rates, &Budget::default())
+    assemble_until(&PricingCut::new(scoped, bankroll), credal, rates, &Budget::default())
         .map_err(|err| match err {
             BuildError::Invalid(reason) => reason,
             BuildError::Interrupted => unreachable!("unbounded construction"),
@@ -1372,40 +1372,55 @@ impl Budget<'_> {
     }
 }
 
-fn assemble_until(
+/// Immutable inputs common to the active decision, every contingent
+/// branch and each shadow-price iteration. Neither laws nor rates enter
+/// the executable geometry. A different cut must bind new coordinates.
+pub struct PricingCut<'a> {
+    scoped: &'a Scoped,
+    bankroll: &'a BankrollState,
+    funding: std::sync::Mutex<Option<Arc<Funding>>>,
+}
+
+struct Funding {
+    columns: Arc<Vec<Column>>,
+    on_scope: Vec<Vec<usize>>,
+    reserved: Arc<Vec<Debits>>,
+    depth: Arc<depth::Depth>,
+    matrix: Arc<SparseMatrix>,
+    bounds: Vec<Q>,
+    pool_rows: Vec<Option<usize>>,
+    free: Q,
+    total: PosQ,
+    scale: PosQ,
+    precision: Q,
+    refusals: BTreeMap<String, u64>,
+}
+
+impl<'a> PricingCut<'a> {
+    pub fn new(scoped: &'a Scoped, bankroll: &'a BankrollState) -> Self {
+        Self { scoped, bankroll, funding: Default::default() }
+    }
+
+    fn funding(&self, budget: &Budget<'_>) -> Result<Arc<Funding>, BuildError> {
+        let mut cache = self.funding.lock().map_err(|_| "funding construction failed")?;
+        budget.check()?;
+        if let Some(funding) = &*cache {
+            return Ok(funding.clone());
+        }
+        let funding = Arc::new(build_funding(self.scoped, self.bankroll, budget)?);
+        *cache = Some(funding.clone());
+        Ok(funding)
+    }
+}
+
+fn build_funding(
     scoped: &Scoped,
     bankroll: &BankrollState,
-    credal: &CredalSet,
-    rates: &BTreeMap<view::state::AccountKey, Q>,
     budget: &Budget<'_>,
-) -> Result<Joint, BuildError> {
-    budget.check()?;
-    let profile = std::env::var_os("SEMARB_JOINT_PROFILE").is_some();
-    let t_start = Instant::now();
+) -> Result<Funding, BuildError> {
     let total = bankroll.total_liquid_numeraire()?;
     let scale = power_of_two_scale(&total)?;
     let mut refusals: BTreeMap<String, u64> = scoped.refusals.clone();
-    // Laws constrain execution after construction. Lack of a fill estimate
-    // leaves its bit free, including zero and every adverse realization.
-    // Conditioning admission on a marginal would erase hedges and trades
-    // whose surplus follows directly from the contract.
-    let mut by_order = BTreeMap::new();
-    for (i, law) in credal.laws.iter().enumerate() {
-        budget.check()?;
-        let mut index = |key| {
-            by_order.entry(key).or_insert_with(Vec::new).push(i);
-        };
-        match law {
-            Law::Event { parts, .. } => {
-                for part in parts {
-                    index(part.order.key());
-                }
-            }
-            Law::Accrual(accrual) => index(accrual.order.key()),
-            Law::ConditionalFill { order, .. } | Law::Contact { order, .. } => index(order.key()),
-            Law::Rows { .. } | Law::World { .. } | Law::Combination { .. } => {} // Bound once by world_events.
-        }
-    }
     let threads = match std::thread::available_parallelism() {
         Ok(n) => n.get(),
         Err(_) => 1,
@@ -1510,7 +1525,7 @@ fn assemble_until(
             *refusals.entry(reason).or_default() += count;
         }
     }
-    let t_cols = Instant::now();
+
 
     // Portfolio rows: each column's units, each pool's budget, each route and resource.
     let mut rows = Rows {
@@ -1681,16 +1696,99 @@ fn assemble_until(
         Some(p) => p,
         None => Q::one(),
     };
+    let native = columns.len();
+    let n_rows = rows.bounds.len();
+    let mut coefficients = rows.entries;
+    coefficients.reserve(n_rows);
+    for r in 0..n_rows {
+        budget.check()?;
+        coefficients.push(SparseCoefficient {
+            row: r,
+            column: native + r,
+            value: Q::one(),
+        });
+    }
+    budget.check()?;
+    coefficients.sort_unstable_by_key(|e| (e.row, e.column));
+    coefficients.dedup_by(|next, prior| {
+        if next.row == prior.row && next.column == prior.column {
+            prior.value = prior.value.add(&next.value);
+            true
+        } else {
+            false
+        }
+    });
+    coefficients.retain(|e| !e.value.is_zero());
+    Ok(Funding {
+        columns: Arc::new(columns),
+        on_scope,
+        reserved: Arc::new(reserved),
+        depth: Arc::new(depth),
+        matrix: Arc::new(SparseMatrix { rows: n_rows, columns: native + n_rows, coefficients }),
+        bounds: rows.bounds,
+        pool_rows,
+        free: free.over(Sign::Pos, &scale),
+        scale,
+        total,
+        precision,
+        refusals,
+    })
+}
+
+fn assemble_until(
+    cut: &PricingCut<'_>,
+    credal: &CredalSet,
+    rates: &BTreeMap<view::state::AccountKey, Q>,
+    budget: &Budget<'_>,
+) -> Result<Joint, BuildError> {
+    budget.check()?;
+    let profile = std::env::var_os("SEMARB_JOINT_PROFILE").is_some();
+    let t_start = Instant::now();
+    let scoped = cut.scoped;
+    let bankroll = cut.bankroll;
+    let funding = cut.funding(budget)?;
+    let columns = &funding.columns;
+    let on_scope = &funding.on_scope;
+    let precision = &funding.precision;
+    let scale = &funding.scale;
+    let t_funded = Instant::now();
+    // Laws constrain execution after construction. Lack of a fill estimate
+    // leaves its bit free, including zero and every adverse realization.
+    // Conditioning admission on a marginal would erase hedges and trades
+    // whose surplus follows directly from the contract.
+    let mut by_order = BTreeMap::new();
+    for (i, law) in credal.laws.iter().enumerate() {
+        budget.check()?;
+        let mut index = |key| {
+            by_order.entry(key).or_insert_with(Vec::new).push(i);
+        };
+        match law {
+            Law::Event { parts, .. } => {
+                for part in parts {
+                    index(part.order.key());
+                }
+            }
+            Law::Accrual(accrual) => index(accrual.order.key()),
+            Law::ConditionalFill { order, .. } | Law::Contact { order, .. } => index(order.key()),
+            Law::Rows { .. } | Law::World { .. } | Law::Combination { .. } => {} // Bound once by world_events.
+        }
+    }
+    let threads = match std::thread::available_parallelism() {
+        Ok(n) => n.get(),
+        Err(_) => 1,
+    };
+    // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on small cuts
+    let parallel_threshold = 64usize;
     // Each discount factor within an eighth of it.
     let enclosure = precision.over(Sign::Pos, &PosQ::whole(two_to(3)));
 
-    let t_rows = Instant::now();
+
     // Scopes: worlds, held wealth, legs, and the credal laws that speak to them.
     let mut credal_rows = Credal {
         bounds: Vec::new(),
         terms: vec![Vec::new(); scoped.menus.len()],
     };
-    let (mut atoms, needed) = world_events(scoped, &credal.laws, &on_scope, &mut credal_rows, budget)?;
+    let (mut atoms, needed) = world_events(scoped, &credal.laws, on_scope, &mut credal_rows, budget)?;
     let kept: Vec<usize> = (0..scoped.menus.len())
         .filter(|&s| !on_scope[s].is_empty() || !scoped.menus[s].holdings.is_empty() || needed[s])
         .collect();
@@ -1714,7 +1812,7 @@ fn assemble_until(
         let mut base = Vec::with_capacity(worlds);
         for w in 0..worlds {
             budget.check()?;
-            base.push(held_wealth(bankroll, &scale, &clock, menu, w)?);
+            base.push(held_wealth(bankroll, scale, &clock, menu, w)?);
         }
         let mut legs: Vec<FactoredLeg> = Vec::new();
         let mut orders: Vec<(usize, &Leg)> = Vec::new();
@@ -1734,7 +1832,7 @@ fn assemble_until(
                     Source::Menu { scope, alternative } => scoped.menus[scope].alternatives[alternative].compiled(),
                     Source::Working { .. } => None,
                 };
-                let (cash, last) = leg_profile(bankroll, &scale, &clock, &menu.domain, leg, compiled)?;
+                let (cash, last) = leg_profile(bankroll, scale, &clock, &menu.domain, leg, compiled)?;
                 latest = latest.zip(last).map(|(a, b)| a.max(&b));
                 legs.push(FactoredLeg { column: c, cash });
                 let issued = match columns[c].source {
@@ -2033,69 +2131,33 @@ fn assemble_until(
                 .map_err(|_| "settlement scope omitted")?;
         }
     }
-    let t_scopes = Instant::now();
-
     let native = columns.len();
-    let n_rows = rows.bounds.len();
-    let mut coefficients = rows.entries;
-    coefficients.reserve(n_rows);
-    for r in 0..n_rows {
-        budget.check()?;
-        coefficients.push(SparseCoefficient {
-            row: r,
-            column: native + r,
-            value: Q::one(),
-        });
-    }
-    budget.check()?;
-    coefficients.sort_unstable_by_key(|e| (e.row, e.column));
-    coefficients.dedup_by(|next, prior| {
-        if next.row == prior.row && next.column == prior.column {
-            prior.value = prior.value.add(&next.value);
-            true
-        } else {
-            false
-        }
-    });
-    coefficients.retain(|e| !e.value.is_zero());
     if profile {
-        eprintln!(
-            "assemble: {} cols, {} scopes, cols={:?} rows={:?} scopes={:?} matrix={:?} total={:?}",
-            native,
-            scopes.len(),
-            t_cols - t_start,
-            t_rows - t_cols,
-            t_scopes - t_rows,
-            t_scopes.elapsed(),
-            t_start.elapsed(),
-        );
+        eprintln!("assemble: {native} cols, {} scopes, funding={:?} pricing={:?}",
+                  scopes.len(), t_funded - t_start, t_funded.elapsed());
     }
-    let hold: Vec<Q> = columns.iter().map(|c| c.hold.clone()).collect();
+    let hold = columns.iter().map(|c| c.hold.clone()).collect();
     Ok(Joint {
-        depth,
+        depth: funding.depth.clone(),
         problem: FactoredProblem {
             domain: FactoredDomain {
                 atoms,
-                free_wealth: free.over(Sign::Pos, &scale),
+                free_wealth: funding.free.clone(),
                 scopes,
                 bounds: credal_rows.bounds,
                 columns: native,
             },
-            portfolio_a: SparseMatrix {
-                rows: n_rows,
-                columns: native + n_rows,
-                coefficients,
-            },
-            portfolio_b: rows.bounds,
+            portfolio_a: funding.matrix.clone(),
+            portfolio_b: funding.bounds.clone(),
         },
-        columns,
+        columns: columns.clone(),
         hold,
-        bankroll: total,
-        wealth_scale: scale,
-        precision,
-        refusals,
-        pool_rows,
-        reserved,
+        bankroll: funding.total.clone(),
+        wealth_scale: scale.clone(),
+        precision: precision.clone(),
+        refusals: funding.refusals.clone(),
+        pool_rows: funding.pool_rows.clone(),
+        reserved: funding.reserved.clone(),
         release,
     })
 }
@@ -2376,96 +2438,113 @@ pub fn price_until(
     sleeve_of: Option<&dyn Fn(&Column) -> Sleeve>,
     control: SearchBudget,
 ) -> Result<Priced, String> {
-    let SearchBudget { duration: search_budget, interrupt, replay_after } = control;
-    let deadline = search_budget.map(|b| Instant::now() + b);
-    let budget = Budget { deadline, interrupt: interrupt.as_deref() };
-    let mut rates = base.clone();
-    let mut searches = 0usize;
-    let mut acted: Option<Priced> = None;
-    let mut taken: Vec<Vec<Q>> = Vec::new();
-    'pricing: loop {
-        let build = if replay_after == Some(searches) {
-            Err(BuildError::Interrupted)
-        } else {
-            assemble_until(scoped, bankroll, credal, &rates, &budget)
-        };
-        let joint = match build {
-            Ok(joint) => joint,
-            Err(BuildError::Invalid(reason)) => return Err(reason),
-            Err(BuildError::Interrupted) => break,
-        };
-        let mut col_sleeves = Vec::new();
-        if let Some(classify) = sleeve_of {
-            col_sleeves.reserve(joint.columns.len());
-            for column in &joint.columns {
-                if budget.check().is_err() {
-                    break 'pricing;
+    PricingCut::new(scoped, bankroll).price_until(credal, base, goal, sleeves, sleeve_of, control)
+}
+
+impl PricingCut<'_> {
+    pub fn price_until(
+        &self,
+        credal: &CredalSet,
+        base: &BTreeMap<view::state::AccountKey, Q>,
+        goal: Goal,
+        sleeves: &SleeveLedger,
+        sleeve_of: Option<&dyn Fn(&Column) -> Sleeve>,
+        control: SearchBudget,
+    ) -> Result<Priced, String> {
+        let scoped = self.scoped;
+        let bankroll = self.bankroll;
+        let SearchBudget { duration: search_budget, interrupt, replay_after } = control;
+        let deadline = search_budget.map(|b| Instant::now() + b);
+        let budget = Budget { deadline, interrupt: interrupt.as_deref() };
+        let mut rates = base.clone();
+        let mut searches = 0usize;
+        let mut acted: Option<Priced> = None;
+        let mut taken: Vec<Vec<Q>> = Vec::new();
+        'pricing: loop {
+            let build = if replay_after == Some(searches) {
+                Err(BuildError::Interrupted)
+            } else {
+                assemble_until(self, credal, &rates, &budget)
+            };
+            let joint = match build {
+                Ok(joint) => joint,
+                Err(BuildError::Invalid(reason)) => return Err(reason),
+                Err(BuildError::Interrupted) => break,
+            };
+            let mut col_sleeves = Vec::new();
+            if let Some(classify) = sleeve_of {
+                col_sleeves.reserve(joint.columns.len());
+                for column in joint.columns.iter() {
+                    if budget.check().is_err() {
+                        break 'pricing;
+                    }
+                    col_sleeves.push(classify(column));
                 }
-                col_sleeves.push(classify(column));
             }
+            if budget.check().is_err() {
+                break;
+            }
+            let decision = proposer::factored::with_interrupt(interrupt.clone(), || {
+                fast::decide_exact(&joint, sleeves, &col_sleeves, deadline, goal)
+            })?;
+            if decision.timed_out {
+                break;
+            }
+            searches += 1;
+            if decision.tier.is_none() || taken.contains(&decision.units) {
+                return Ok(match acted {
+                    Some(mut last) => {
+                        last.searches = searches;
+                        last
+                    }
+                    None => Priced {
+                        joint,
+                        decision,
+                        rates,
+                        searches,
+                    },
+                });
+            }
+            taken.push(decision.units.clone());
+            let raise = binding_rates(&joint, &decision, bankroll)?;
+            let current = Priced {
+                joint,
+                decision,
+                rates: rates.clone(),
+                searches,
+            };
+            if raise.is_empty() {
+                return Ok(current);
+            }
+            for (pool, more) in raise {
+                let slot = rates.entry(pool).or_insert_with(Q::zero);
+                *slot = slot.add(&more);
+            }
+            acted = Some(current);
         }
-        if budget.check().is_err() {
-            break;
+        if let Some(mut last) = acted {
+            last.decision.interrupted_after = Some(searches);
+            last.searches = searches;
+            return Ok(last);
         }
-        let decision = proposer::factored::with_interrupt(interrupt.clone(), || {
-            fast::decide_exact(&joint, sleeves, &col_sleeves, deadline, goal)
-        })?;
-        if decision.timed_out {
-            break;
-        }
-        searches += 1;
-        if decision.tier.is_none() || taken.contains(&decision.units) {
-            return Ok(match acted {
-                Some(mut last) => {
-                    last.searches = searches;
-                    last
-                }
-                None => Priced {
-                    joint,
-                    decision,
-                    rates,
-                    searches,
-                },
-            });
-        }
-        taken.push(decision.units.clone());
-        let raise = binding_rates(&joint, &decision, bankroll)?;
-        let current = Priced {
-            joint,
-            decision,
-            rates: rates.clone(),
-            searches,
+        // Never publish a prefix of the matrix. Live and replay both carry zero
+        // evaluated columns and no comparison if no certificate was completed.
+        let unevaluated = Scoped {
+            cut: scoped.cut,
+            chain: scoped.chain,
+            menus: Vec::new(),
+            refusals: scoped.refusals.clone(),
+            timing: BTreeMap::new(),
         };
-        if raise.is_empty() {
-            return Ok(current);
-        }
-        for (pool, more) in raise {
-            let slot = rates.entry(pool).or_insert_with(Q::zero);
-            *slot = slot.add(&more);
-        }
-        acted = Some(current);
+        let joint = assemble(&unevaluated, bankroll, &CredalSet::vacuous(), base)?;
+        Ok(Priced {
+            decision: fast::timed_out_decision(&joint),
+            joint,
+            rates,
+            searches: 0,
+        })
     }
-    if let Some(mut last) = acted {
-        last.decision.interrupted_after = Some(searches);
-        last.searches = searches;
-        return Ok(last);
-    }
-    // Never publish a prefix of the matrix. Live and replay both carry zero
-    // evaluated columns and no comparison if no certificate was completed.
-    let unevaluated = Scoped {
-        cut: scoped.cut,
-        chain: scoped.chain,
-        menus: Vec::new(),
-        refusals: scoped.refusals.clone(),
-        timing: BTreeMap::new(),
-    };
-    let joint = assemble(&unevaluated, bankroll, &CredalSet::vacuous(), base)?;
-    Ok(Priced {
-        decision: fast::timed_out_decision(&joint),
-        joint,
-        rates,
-        searches: 0,
-    })
+
 }
 
 /// The orders a decision sends: every column taken at more units than holding keeps, each order

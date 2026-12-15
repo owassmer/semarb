@@ -62,20 +62,175 @@ fn mirror_rules(view: &View, at: &UtcInstant) -> BTreeMap<String, Vec<Rule>> {
     rules
 }
 
-/// Last change of each lifecycle or agreement target. Multiple freezes
-/// and skipped valuation cuts can read the same receipt interval.
+/// One latest receipt per input identity. Reader cursors are independent,
+/// so a failed or skipped valuation never drains another reader's interval.
 #[derive(Default, Clone)]
 pub(crate) struct DepthEvents {
-    latest: BTreeMap<Key, u64>,
-    by_cut: BTreeSet<(u64, Key)>,
+    start: Option<u64>,
+    latest: BTreeMap<Arc<Change>, u64>,
+    by_cut: BTreeMap<u64, BTreeSet<Arc<Change>>>,
+}
+
+#[derive(Ord, PartialOrd, Eq, PartialEq)]
+enum Change {
+    Listing(Key),
+    Agreement(Key),
+    Lifecycle(Key),
+    Source(Key),
+    Account(String, String),
+    Origin(String),
+    Funding,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct MenuChanges {
+    pub listings: BTreeSet<Key>,
+    pub agreements: BTreeSet<Key>,
+    pub lifecycle: BTreeSet<Key>,
+    pub sources: BTreeSet<Key>,
+    pub accounts: BTreeSet<(String, String)>,
+    pub origins: BTreeSet<String>,
+    pub all_funding: bool,
+}
+
+impl View {
+    /// Inclusive receipt interval [first, cut). After restoration the
+    /// retained state supports a full read; older deltas require rebase.
+    pub fn menu_changes_since(&self, first: u64) -> Option<MenuChanges> {
+        let events = &self.depth_events;
+        let start = match events.start {
+            Some(cut) => cut,
+            None => self.cut_u64(),
+        };
+        if first > self.cut_u64() || first < start {
+            return None;
+        }
+        let mut changes = MenuChanges::default();
+        for change in events.by_cut.range(first..).flat_map(|(_, keys)| keys) {
+            match change.as_ref() {
+                Change::Listing(key) => {
+                    changes.listings.insert(key.clone());
+                }
+                Change::Agreement(key) => {
+                    changes.agreements.insert(key.clone());
+                }
+                Change::Lifecycle(key) => {
+                    changes.lifecycle.insert(key.clone());
+                }
+                Change::Source(key) => {
+                    changes.sources.insert(key.clone());
+                }
+                Change::Account(origin, account) => {
+                    changes.accounts.insert((origin.clone(), account.clone()));
+                }
+                Change::Origin(origin) => {
+                    changes.origins.insert(origin.clone());
+                }
+                Change::Funding => changes.all_funding = true,
+            }
+        }
+        Some(changes)
+    }
 }
 
 impl DepthEvents {
-    pub(crate) fn record(&mut self, cut: u64, key: Key) {
-        if let Some(old) = self.latest.insert(key.clone(), cut) {
-            self.by_cut.remove(&(old, key.clone()));
+    pub(crate) fn begin(&mut self, cut: u64) {
+        self.start.get_or_insert(cut);
+    }
+
+    fn record(&mut self, cut: u64, key: Change) {
+        let key = Arc::new(key);
+        if self.latest.get(&key).is_some_and(|at| *at >= cut) {
+            return;
         }
-        self.by_cut.insert((cut, key));
+        if let Some(old) = self.latest.insert(key.clone(), cut) {
+            let keys = self.by_cut.get_mut(&old).expect("indexed receipt");
+            keys.remove(&key);
+            if keys.is_empty() {
+                self.by_cut.remove(&old);
+            }
+        }
+        self.by_cut.entry(cut).or_default().insert(key);
+    }
+
+    pub(crate) fn listing(&mut self, cut: u64, key: Key) {
+        self.record(cut, Change::Listing(key));
+    }
+
+    pub(crate) fn funding(&mut self, cut: u64) {
+        self.record(cut, Change::Funding);
+    }
+
+    pub(crate) fn account(&mut self, cut: u64, origin: &str, account: &str) {
+        self.record(cut, Change::Account(origin.to_owned(), account.to_owned()));
+    }
+
+    pub(crate) fn observe(&mut self, cut: u64, event: &crate::Event) {
+        use crate::Event;
+        let change = match event {
+            Event::LifecycleSignal { target, .. }
+            | Event::Determination {
+                listing: target, ..
+            }
+            | Event::SettlementFinalized { listing: target } => {
+                Change::Lifecycle(scoped_key(target.id()))
+            }
+            Event::AccountTerms {
+                origin, account, ..
+            }
+            | Event::AccountLifecycle {
+                origin, account, ..
+            }
+            | Event::AccountEvidence {
+                origin, account, ..
+            }
+            | Event::PositionEvidence {
+                origin, account, ..
+            }
+            | Event::AccountSourceServed {
+                origin, account, ..
+            }
+            | Event::BalanceAttested {
+                origin, account, ..
+            }
+            | Event::PositionAttested {
+                origin, account, ..
+            }
+            | Event::CashPosting {
+                origin, account, ..
+            }
+            | Event::OrderState {
+                origin, account, ..
+            }
+            | Event::Fill {
+                origin, account, ..
+            }
+            | Event::OrderSubmitted {
+                origin, account, ..
+            }
+            | Event::OrderDispatched {
+                origin, account, ..
+            } => Change::Account(origin.clone(), account.clone()),
+            Event::VenueTermDeclared(term) => Change::Origin(term.origin.clone()),
+            Event::Maintenance { origin, .. } | Event::RfqSignal { origin, .. } => {
+                Change::Origin(origin.clone())
+            }
+            Event::SourceServed { source, .. } | Event::SourceUnavailable { source, .. } => {
+                Change::Source(scoped_key(source.id()))
+            }
+            Event::WordStated { .. } | Event::ClockReading { .. } => Change::Funding,
+            Event::AgreementTerms { agreement, .. } => {
+                Change::Agreement(scoped_key(agreement.id()))
+            }
+            Event::ListingDeclared { .. }
+            | Event::OfficialRelease { .. }
+            | Event::ForecastIssued { .. }
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::StreamTick { .. }
+            | Event::TradePrint { .. } => return,
+        };
+        self.record(cut, change);
     }
 }
 
@@ -175,10 +330,19 @@ impl DepthIndex {
 
     fn advance(&mut self, view: &View, at: &UtcInstant, dirty: &mut BTreeSet<BookKey>) {
         if let Some(first) = self.previous_cut.replace(view.cut_u64()) {
-            for (_, target) in view.depth_events.by_cut.range((first, Key::default())..) {
-                if let Some(keys) = self.readers.get(target) {
-                    dirty.extend(keys.iter().cloned());
+            if let Some(changes) = view.menu_changes_since(first) {
+                for target in changes
+                    .listings
+                    .iter()
+                    .chain(&changes.agreements)
+                    .chain(&changes.lifecycle)
+                {
+                    if let Some(keys) = self.readers.get(target) {
+                        dirty.extend(keys.iter().cloned());
+                    }
                 }
+            } else {
+                dirty.extend(self.targets.keys().cloned());
             }
         }
         let start = Boundary(at.ticks_ns().clone());

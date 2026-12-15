@@ -107,7 +107,7 @@ fn problem(b_yes_floor: Q, extra: Option<(Q, usize)>) -> FactoredProblem {
             rows,
             columns: native + rows,
             coefficients,
-        },
+        }.into(),
         portfolio_b: vec![q(40, 1), q(40, 1), q(40, 1), q(1, 2)],
     }
 }
