@@ -180,6 +180,8 @@ pub struct MenuState {
     pub(super) worlds: super::super::world::WorldCache,
     pub(super) depth: view::liquidity::DepthIndex,
     pending: BTreeSet<usize>,
+    roster: BTreeMap<Name, Roster>,
+    depth_funding: Arc<[super::super::world::PoolAccount]>,
     prior: BTreeMap<Name, super::WorldDomain>,
     delta: MenuDelta,
     pub(super) courses: Vec<Courses>,
@@ -215,7 +217,72 @@ fn same_claim(left: &super::ClaimEntry, right: &super::ClaimEntry) -> bool {
         })
 }
 
+struct Roster {
+    agreement: super::Agreement,
+    exposed: bool,
+    accounts: Vec<AccountReach>,
+}
+
+struct AccountReach {
+    plans: Arc<super::plan::Plans>,
+    settlement: Option<Arc<super::Settlement>>,
+    bids: Arc<[BookLevel]>,
+    asks: Arc<[BookLevel]>,
+    buy: bool,
+    sell: bool,
+}
+
+impl AccountReach {
+    fn matches(&self, m: &super::LiveBook) -> bool {
+        Arc::ptr_eq(&self.plans, &m.plans)
+            && Arc::ptr_eq(&self.bids, &m.bids)
+            && Arc::ptr_eq(&self.asks, &m.asks)
+            && self.buy == m.admits_buy && self.sell == m.admits_sell
+            && self.settlement.as_ref().map(|s| &s.asset) == m.settlement.as_ref().map(|s| &s.asset)
+    }
+}
+
 impl MenuState {
+    pub(super) fn inventory(
+        &mut self, view: &view::Folded, now: &UtcInstant,
+        bankroll: &super::BankrollState, by_listing: BTreeMap<Name, Vec<usize>>,
+        markets: &[super::LiveBook],
+    ) -> Arc<super::PortfolioInventory> {
+        let exposed: BTreeSet<_> = bankroll.holdings.iter()
+            .map(|h| (h.origin.clone(), h.holding.listing.clone()))
+            .chain(bankroll.working_orders.iter().map(|w| (w.origin.clone(), scoped_key(w.listing.id()))))
+            .collect();
+        let changed_funding = !Arc::ptr_eq(&self.depth_funding, &self.funding);
+        let mut changes = Vec::new();
+        self.roster.retain(|name, old| {
+            let retained = by_listing.get(name).is_some_and(|ids| ids.iter().any(|&i| markets[i].immediate));
+            if !retained {
+                changes.push((name.0.clone(), old.agreement.clone(), Vec::new()));
+            }
+            retained
+        });
+        for (name, ids) in by_listing {
+            let active = ids.iter().map(|&i| &markets[i]).filter(|m| m.immediate);
+            let Some(first) = active.clone().next() else { continue };
+            let held = exposed.contains(&name);
+            if !changed_funding && self.roster.get(&name).is_some_and(|old| {
+                old.exposed == held && old.accounts.len() == active.clone().count()
+                    && old.accounts.iter().zip(active.clone()).all(|(a,m)| a.matches(m))
+            }) {
+                continue;
+            }
+            let reaches = active.clone().map(|m| if held { None } else { super::order_reach(m, bankroll) }).collect();
+            let accounts = active.map(|m| AccountReach {
+                plans: m.plans.clone(), settlement: m.settlement.clone(),
+                bids: m.bids.clone(), asks: m.asks.clone(), buy: m.admits_buy, sell: m.admits_sell,
+            }).collect();
+            changes.push((name.0.clone(), first.agreement.clone(), reaches));
+            self.roster.insert(name, Roster { agreement: first.agreement.clone(), exposed: held, accounts });
+        }
+        self.depth_funding = self.funding.clone();
+        self.depth.snapshot(&view.view, &view.market, now, &self.pending, changes)
+    }
+
     pub fn delta(&self) -> &MenuDelta {
         &self.delta
     }
@@ -285,6 +352,12 @@ impl MenuState {
         self.terms = terms;
         self.cut = view.cut_u64();
         self.courses.resize_with(view.market.cells().len(), Courses::default);
+        for &slot in &self.pending {
+            let cell = &view.market.cells()[slot];
+            if cell.book.is_none() && cell.top.is_none() {
+                self.courses[slot] = Courses::default();
+            }
+        }
         Ok(())
     }
 }

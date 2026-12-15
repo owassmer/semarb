@@ -486,13 +486,6 @@ fn claim_reach(
 /// The conversion search also reads the touch even when a lot cannot
 /// be funded. Keep it, and let the same reservation rows reject the lot.
 fn order_reach(book: &LiveBook, bankroll: &BankrollState) -> Option<OrderReach> {
-    if bankroll.working_orders.iter().any(|w| {
-        w.origin == book.origin && w.listing == book.agreement
-    }) || bankroll.holdings.iter().any(|h| {
-        h.origin == book.origin && h.holding.listing == book.key
-    }) {
-        return None;
-    }
     let reach = |side, levels: &[BookLevel], round: Rounding| {
         let Some(first) = levels.first().filter(|_| book.admits(side)) else {
             return Some(Q::zero());
@@ -1295,10 +1288,7 @@ impl Scoped {
         }
         lap("books", &mut timing);
 
-        let roster = markets.iter().filter(|m| m.immediate).map(|m| {
-            (m.origin.clone(), m.agreement.clone(), order_reach(m, bankroll))
-        });
-        let inventory = state.depth.snapshot(&view.view, &view.market, &now, roster);
+        let inventory = state.inventory(view, &now, bankroll, by_listing, &markets);
         let reserved = Arc::new(inventory.reserved_uses(view).map_err(|e| format!("{e:?}"))?);
         lap("inventory", &mut timing);
         // Claim nodes: books first, then held claims and working orders with no book.
