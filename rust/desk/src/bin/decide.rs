@@ -140,12 +140,12 @@ fn account_equity(view: &View, bankroll: &BankrollState) -> AccountEquity {
             pool.numeraire_rate.clone(),
         );
         let cash = pool.available_cash.mul(&pool.numeraire_rate);
-        if cash.is_positive() {
-            let entry = eq
-                .entry((pool.origin.clone(), pool.account.clone()))
-                .or_insert_with(Q::zero);
-            *entry = entry.add(&cash);
-        }
+        // A funded account at zero is still present. Its opening capital remains
+        // part of the comparison even when the last cent has left this account.
+        let entry = eq
+            .entry((pool.origin.clone(), pool.account.clone()))
+            .or_insert_with(Q::zero);
+        *entry = entry.add(&cash);
     }
     for ((origin, account, _), reserve) in view.open_reserves() {
         if !reserve.worst_debit.is_positive() {
@@ -192,9 +192,8 @@ impl Ledger {
         }
     }
 
-    /// The realized log growth per second from the baseline of the currently established accounts
-    /// to their current total numeraire equity at `at_ns`, at its lower enclosure; zero before any
-    /// and never below zero.
+    /// The nonnegative capital charge per second from the growth of aggregate account equity.
+    /// Only a complete comparison to the established accounts can raise the charge.
     fn rate(&self, equity: &AccountEquity, at_ns: &Q) -> Result<Q, String> {
         let Some(first_ns) = &self.first_ns else {
             return Ok(Q::zero());
@@ -203,12 +202,12 @@ impl Ledger {
         if !elapsed.is_positive() {
             return Ok(Q::zero());
         }
+        if self.opening.keys().any(|key| !equity.contains_key(key)) {
+            return Ok(Q::zero());
+        }
         let mut total_now = Q::zero();
         let mut baseline = Q::zero();
         for (key, eq_now) in equity {
-            if !eq_now.is_positive() {
-                continue;
-            }
             total_now = total_now.add(eq_now);
             let open = match self.opening.get(key) {
                 Some(v) => v,
@@ -3132,6 +3131,50 @@ mod tests {
         .unwrap();
         let eq2 = account_equity(&empty_view, &grown);
         assert!(ledger.rate(&eq2, &t2).unwrap().is_positive());
+    }
+
+    #[test]
+    fn established_capital_stays_in_the_denominator_when_an_account_empties() {
+        use desk::outcome::world::PoolAccount;
+        let pool = |account: &str, amount| PoolAccount {
+            origin: "kalshi".into(),
+            account: account.into(),
+            asset: numeraire(),
+            available_cash: Q::from_u64(amount),
+            numeraire_rate: Q::one(),
+            maintenance_floor: Q::zero(),
+        };
+        let equity = |a, b| {
+            let state = BankrollState::new(
+                numeraire(),
+                vec![pool("a", a), pool("b", b)],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+            account_equity(&View::default(), &state)
+        };
+        let mut ledger = Ledger::default();
+        ledger.note(&equity(100, 100), &Q::zero());
+        let later = Q::from_u64(3_600_000_000_000);
+        let rate = |eq: AccountEquity| ledger.rate(&eq, &later).unwrap();
+        // Consolidating cash creates no growth. A loss cannot become a gain merely
+        // because the losing account reached zero.
+        assert!(rate(equity(200, 0)).is_zero());
+        assert!(rate(equity(110, 0)).is_zero());
+        assert!(rate(equity(110, 1)).is_zero());
+        // Given the same opening balances, every split of $210 earns the same rate.
+        let growth = rate(equity(100, 110));
+        assert!(growth.is_positive());
+        for a in 0..=210 {
+            assert!(rate(equity(a, 210 - a)) == growth);
+        }
+        // A missing account is not a confirmed zero. Until its balance is available
+        // the incomplete comparison cannot raise the capital charge.
+        let mut incomplete = equity(210, 0);
+        incomplete.remove(&("kalshi".into(), "b".into()));
+        assert!(rate(incomplete).is_zero());
+        assert!(rate(equity(210, 0)) == growth);
     }
 
     fn test_binary_venue_and_settlement(
