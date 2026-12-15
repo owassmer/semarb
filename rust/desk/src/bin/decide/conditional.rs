@@ -2,16 +2,23 @@
 //! Replay restores only the physical cell address from the WAL. The price,
 //! epoch, source, clock and dependency order come from the replayed market.
 use super::{
-    decide_priced_with_sleeves, reaction, requests_with_sleeves, validity_ns, BankrollState,
-    Column, CredalSet, Fixings, InputTimes, Key, Made, Priced, QuoteGuard, Scoped, Sleeve,
-    SleeveLedger, SleeveOrderRecord, Q,
+    reaction, requests_with_sleeves, validity_ns, BankrollState, Column, CredalSet, Fixings,
+    InputTimes, Key, Made, Priced, QuoteGuard, Scoped, Sleeve, SleeveLedger, SleeveOrderRecord, Q,
 };
 use desk::hot_path::market::{Bindings, Dependency, Input, Publication, Source};
-use desk::outcome::{credal::Law, joint::Joint, observation::ConditionalLaw};
+use desk::outcome::{
+    credal::Law,
+    joint::{Joint, PricingCut, SearchBudget},
+    observation::ConditionalLaw,
+};
 use exact::{certificate::Verdict, sparse::check_sparse_primal};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock,
+};
 use std::time::{Duration, Instant};
 use view::market::MarketClocks;
 use view::{Act, DecisionRef, GuardSource, Market, OrderRequest};
@@ -26,9 +33,10 @@ pub(super) struct Pricing<'a> {
     pub sleeves: &'a SleeveLedger,
     pub sleeve_of: &'a (dyn Fn(&Column) -> Sleeve + Sync),
     pub search_budget: Option<Duration>,
-    pub force_budget_hit: bool,
+    pub replay_after: Option<usize>,
     pub selection_limit: Option<usize>,
     pub interrupted_branches: Vec<usize>,
+    pub repriced_branches: BTreeMap<usize, usize>,
     pub times: &'a InputTimes,
     pub fixings: &'a Fixings,
     pub dependencies: &'a BTreeMap<(String, Key), Vec<QuoteGuard>>,
@@ -47,45 +55,52 @@ pub(super) struct Bundle {
     pub selection_limit: Option<usize>,
     pub displaced: Option<Value>,
     pub interrupted: Vec<usize>,
+    pub repriced: BTreeMap<usize, usize>,
     pub branches: Vec<Value>,
     pub acts: Vec<Value>,
+}
+
+// The active law and all contingent laws use identical funding coordinates.
+// The cancellation signal ends speculative assembly once selection closes.
+struct Auction<'a> {
+    cut: PricingCut<'a>,
+    stop: Arc<AtomicBool>,
+    funded: OnceLock<Joint>,
 }
 
 impl Pricing<'_> {
     fn solve(
         &self,
         credal: &CredalSet,
-        branch: Option<&ConditionalLaw>,
+        index: Option<usize>,
         start: Instant,
+        auction: &Auction<'_>,
     ) -> Result<Priced, String> {
-        let mut priced = decide_priced_with_sleeves(
-            self.scoped,
-            self.bankroll,
+        let branch = index.map(|id| &self.contingent[id]);
+        let mut priced = auction.cut.price_until(
             credal,
             self.rates,
             proposer::factored::envelope::Goal::Publish,
             self.sleeves,
             Some(self.sleeve_of),
-            self.search_budget
-                .map(|limit| limit - start.elapsed().min(limit)),
-            branch.is_none() && self.force_budget_hit,
+            SearchBudget {
+                duration: self
+                    .search_budget
+                    .map(|limit| limit - start.elapsed().min(limit)),
+                interrupt: Some(Arc::clone(&auction.stop)),
+                replay_after: match index {
+                    Some(id) => self.repriced_branches.get(&id).copied(),
+                    None => self.replay_after,
+                },
+            },
         )?;
-        // A binding-rate search can return a previous incumbent on timeout.
-        // Replay cannot infer which reprice was interrupted from that incumbent.
-        // Use the same recorded timeout path as a first-round interruption.
-        if priced.searches > 1
-            && self
-                .search_budget
-                .is_some_and(|limit| start.elapsed() >= limit)
-        {
-            return self.timeout(credal);
-        }
         if priced.decision.tier.is_some()
             && priced.joint.columns.iter().enumerate().any(|(i, col)| {
                 priced.decision.units[i] != priced.joint.hold[i] && self.unavailable(col, branch)
             })
         {
             let hold = priced.joint.hold.clone();
+            let interrupted = priced.decision.interrupted_after;
             priced.decision = self.search_remaining(
                 &mut priced.joint,
                 &hold,
@@ -93,24 +108,25 @@ impl Pricing<'_> {
                 branch,
             )?;
             if priced.decision.timed_out {
-                return self.timeout(credal);
+                return self.timeout(auction);
             }
+            priced.decision.interrupted_after = interrupted;
             priced.searches += 1;
         }
         Ok(priced)
     }
 
-    fn timeout(&self, credal: &CredalSet) -> Result<Priced, String> {
-        decide_priced_with_sleeves(
-            self.scoped,
-            self.bankroll,
-            credal,
+    fn timeout(&self, auction: &Auction<'_>) -> Result<Priced, String> {
+        auction.cut.price_until(
+            self.credal,
             self.rates,
             proposer::factored::envelope::Goal::Publish,
             self.sleeves,
             Some(self.sleeve_of),
-            None,
-            true,
+            SearchBudget {
+                replay_after: Some(0),
+                ..SearchBudget::default()
+            },
         )
     }
 
@@ -154,13 +170,12 @@ impl Pricing<'_> {
             .map_err(|error| error.to_string())?;
         let mut remaining = point.split_off(joint.columns.len());
         let sleeves: Vec<_> = joint.columns.iter().map(self.sleeve_of).collect();
-        let mut caps = Vec::new();
-        for (index, column) in joint.columns.iter_mut().enumerate() {
+        let original = Arc::clone(&joint.columns);
+        for (index, column) in original.iter().enumerate() {
             if incremental[index].is_positive() || self.unavailable(column, branch) {
-                caps.push((
-                    index,
-                    std::mem::replace(&mut column.units, joint.hold[index].clone()),
-                ));
+                Arc::make_mut(&mut joint.columns)[index]
+                    .units
+                    .clone_from(&joint.hold[index]);
             }
         }
         std::mem::swap(&mut joint.problem.portfolio_b, &mut remaining);
@@ -171,9 +186,7 @@ impl Pricing<'_> {
             deadline,
         );
         joint.problem.portfolio_b = remaining;
-        for (index, cap) in caps {
-            joint.columns[index].units = cap;
-        }
+        joint.columns = original;
         decision
     }
 
@@ -295,12 +308,20 @@ fn affected_claims<'a>(
 // Exercise is one-shot per native column. Never spend the proceeds of a
 // pending cancellation, nor assume that two disjoint price bands are OCO.
 fn coordinates(joint: &Joint, next: &Joint) -> Result<(), String> {
+    if Arc::ptr_eq(&joint.columns, &next.columns)
+        && Arc::ptr_eq(&joint.problem.portfolio_a, &next.problem.portfolio_a)
+        && Arc::ptr_eq(&joint.reserved, &next.reserved)
+        && joint.hold == next.hold
+        && joint.problem.portfolio_b == next.problem.portfolio_b
+    {
+        return Ok(());
+    }
     if joint.hold != next.hold
         || joint.columns.len() != next.columns.len()
         || joint
             .columns
             .iter()
-            .zip(&next.columns)
+            .zip(next.columns.iter())
             .any(|(a, b)| a.source != b.source || a.units != b.units)
         || joint.problem.portfolio_a != next.problem.portfolio_a
         || joint.problem.portfolio_b != next.problem.portfolio_b
@@ -537,7 +558,7 @@ enum Proposal {
 
 enum Answer {
     Active(Box<Priced>),
-    Future(usize, Proposal),
+    Future(usize, Proposal, Option<usize>),
 }
 
 impl Pricing<'_> {
@@ -546,17 +567,18 @@ impl Pricing<'_> {
         index: usize,
         affected: &BTreeSet<(&String, &Key)>,
         start: Instant,
-        reference: &std::sync::OnceLock<Joint>,
-    ) -> Result<Proposal, String> {
+        auction: &Auction<'_>,
+    ) -> Result<Answer, String> {
         if self
             .search_budget
             .is_some_and(|limit| start.elapsed() >= limit)
         {
-            return Ok(Proposal::Interrupted);
+            return Ok(Answer::Future(index, Proposal::Interrupted, None));
         }
         let law = &self.contingent[index];
         let credal = replace(self.branch_base, law)?;
-        let priced = self.solve(&credal, Some(law), start)?;
+        let priced = self.solve(&credal, Some(index), start, auction)?;
+        let reference = &auction.funded;
         let proposal = self.classify(&priced, index, affected)?;
         // Retain a single funding reference and release every other world
         // graph as soon as its grant has been compiled.
@@ -567,7 +589,7 @@ impl Pricing<'_> {
                 coordinates(reference.get().ok_or("missing funding reference")?, &other)?;
             }
         }
-        Ok(proposal)
+        Ok(Answer::Future(index, proposal, priced.decision.interrupted_after))
     }
 
     fn classify(
@@ -593,7 +615,7 @@ impl Answer {
     fn qualified(&self) -> bool {
         match self {
             Self::Active(p) => p.decision.tier.is_some(),
-            Self::Future(_, result) => matches!(result, Proposal::Qualified(_)),
+            Self::Future(_, result, _) => matches!(result, Proposal::Qualified(_)),
         }
     }
 }
@@ -601,6 +623,7 @@ impl Answer {
 struct Answers {
     active: Option<Priced>,
     results: BTreeMap<usize, Proposal>,
+    repriced: BTreeMap<usize, usize>,
     cutoff: Option<Instant>,
 }
 
@@ -611,9 +634,12 @@ fn collect(
 ) -> Result<Answers, String> {
     let mut active = None;
     let mut results = BTreeMap::new();
+    let mut repriced = BTreeMap::new();
     let mut cutoff = None::<Instant>;
     loop {
-        let answer = match cutoff {
+        // Even when no lane has yet returned an actionable bid, the whole
+        // cut has one deadline. A stalled constructor must not hold the WAL.
+        let answer = match cutoff.or_else(|| budget.map(|limit| start + limit)) {
             None => match answers.recv() {
                 Ok(answer) => answer,
                 Err(_) => break,
@@ -641,7 +667,10 @@ fn collect(
         }
         match answer {
             Answer::Active(priced) => active = Some(*priced),
-            Answer::Future(index, proposal) => {
+            Answer::Future(index, proposal, completed) => {
+                if let Some(count) = completed {
+                    repriced.insert(index, count);
+                }
                 results.insert(index, proposal);
             }
         }
@@ -649,6 +678,7 @@ fn collect(
     Ok(Answers {
         active,
         results,
+        repriced,
         cutoff,
     })
 }
@@ -667,6 +697,8 @@ pub(super) fn assert_ready_before_straggler(priced: Priced) {
         }
     });
     let ready = collect(&answers, Instant::now(), Some(Duration::ZERO)).unwrap();
+    let empty = collect(&answers, Instant::now(), Some(Duration::ZERO)).unwrap();
+    assert!(empty.active.is_none() && empty.results.is_empty());
     assert!(ready.active.is_some() && ready.results.is_empty());
     release.send(()).unwrap();
     slow.join().unwrap();
@@ -725,8 +757,13 @@ pub(super) fn publish(
         };
         branches.push(status);
     }
+    let auction = Auction {
+        cut: PricingCut::new(input.scoped, input.bankroll),
+        stop: Arc::default(),
+        funded: OnceLock::new(),
+    };
     if work.is_empty() {
-        let priced = input.solve(input.credal, None, start)?;
+        let priced = input.solve(input.credal, None, start, &auction)?;
         let (requests, sleeve_orders) = input.requests(&priced, None)?;
         return finish(Bundle {
             priced,
@@ -738,13 +775,13 @@ pub(super) fn publish(
             selection_limit: None,
             displaced: None,
             interrupted: input.interrupted_branches,
+            repriced: BTreeMap::new(),
         });
     }
 
     // Every lane sees the same cut. A completed qualified proposal gives
     // competing lanes one observed pricing interval to return their bids.
     // The WAL records exactly which solves were interrupted for replay.
-    let reference = std::sync::OnceLock::<Joint>::new();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let workers = (std::thread::available_parallelism()
         .map_err(|e| e.to_string())?
@@ -754,14 +791,14 @@ pub(super) fn publish(
     .min(work.len());
     let (send, answers) = std::sync::mpsc::channel::<Result<Answer, String>>();
     std::thread::scope(|scope| {
+        let auction = &auction;
         let active_sender = send.clone();
         let pricing = &input;
         scope.spawn(move || {
-            let active = pricing.solve(pricing.credal, None, start);
+            let active = pricing.solve(pricing.credal, None, start, auction);
             let _ = active_sender.send(active.map(|p| Answer::Active(Box::new(p))));
         });
         for _ in 0..workers {
-            let reference = &reference;
             let input = &input;
             let work = &work;
             let next = &next;
@@ -770,9 +807,9 @@ pub(super) fn publish(
                 while let Some((index, affected)) =
                     work.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {
-                    let proposal = input.propose(*index, affected, start, reference);
+                    let proposal = input.propose(*index, affected, start, auction);
                     if sender
-                        .send(proposal.map(|p| Answer::Future(*index, p)))
+                        .send(proposal)
                         .is_err()
                     {
                         break;
@@ -784,19 +821,31 @@ pub(super) fn publish(
         let Answers {
             active,
             mut results,
+            repriced,
             cutoff,
         } = collect(&answers, start, input.search_budget)?;
+        auction.stop.store(true, Ordering::Relaxed);
         drop(answers);
         next.store(work.len(), std::sync::atomic::Ordering::Relaxed);
         let incomplete = active.is_none() || results.len() < work.len();
         let mut priced = match active {
             Some(priced) => priced,
-            None => input.timeout(input.credal)?,
+            None => input.timeout(auction)?,
         };
         for (index, _) in &work {
             results.entry(*index).or_insert(Proposal::Interrupted);
         }
-        let joint = &priced.joint;
+        // A timed-out active assembly has zero evaluated columns. The
+        // completed branch still has the full funding and depth certificate.
+        let qualified = results.values().any(|result| matches!(result, Proposal::Qualified(_)));
+        let joint = match auction.funded.get().filter(|_| qualified) {
+            Some(funded) if priced.decision.timed_out => funded,
+            Some(funded) => {
+                coordinates(&priced.joint, funded)?;
+                &priced.joint
+            }
+            None => &priced.joint,
+        };
         if joint
             .problem
             .portfolio_a
@@ -811,9 +860,6 @@ pub(super) fn publish(
             bids.push(input.bid(&priced, None, &BTreeSet::new())??);
         }
         let mut interrupted = input.interrupted_branches.clone();
-        if let Some(reference) = reference.get() {
-            coordinates(joint, reference)?;
-        }
         for (index, proposal) in results {
             match proposal {
                 Proposal::Interrupted => {
@@ -949,6 +995,7 @@ pub(super) fn publish(
             sleeve_orders: vec![],
             active: 0,
             interrupted,
+            repriced,
             branches,
             acts: vec![],
         };

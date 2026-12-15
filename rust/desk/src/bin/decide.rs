@@ -33,7 +33,7 @@ use desk::outcome::menu::{BookIndex, current_at, validity_ns};
 use desk::outcome::{
     credal::{source_risk, CredalSet, JointRead},
     fills::Fills,
-    joint::{decide_priced_with_sleeves, orders, Column, Decision, Joint, Priced, Source, Tier},
+    joint::{orders, Column, Decision, Joint, Priced, Source, Tier},
     menu::{ActKind, Scoped},
     observation::{q_f64, Fixings, Forecast, Head as ObservationHead},
     reward::Rewards,
@@ -573,6 +573,7 @@ fn save_seed_evidence(path: &Path, seed: &SeedEvidence) -> Result<(), String> {
 struct EvidenceRef<'a> {
     selection_limit: Option<usize>,
     interrupted_branches: Vec<usize>,
+    repriced_branches: BTreeMap<usize, usize>,
     market: Option<market::Read>,
     cut: u64,
     gaps: &'a [(u64, u64)],
@@ -596,6 +597,7 @@ impl Evidence {
         EvidenceRef {
             selection_limit: None,
             interrupted_branches: Vec::new(),
+            repriced_branches: BTreeMap::new(),
             market: None,
             cut: self.cut,
             gaps: &self.gaps,
@@ -797,6 +799,7 @@ fn prepare_at(
 
     let selection_limit = evidence.selection_limit;
     let interrupted_branches = evidence.interrupted_branches;
+    let repriced_branches = evidence.repriced_branches;
     let mut ev_obj = json!({
         "cut": evidence.cut,
         "gaps": evidence.gaps,
@@ -859,17 +862,18 @@ fn prepare_at(
                 branch_base: &credal.laws[..branch_laws],
                 selection_limit,
                 interrupted_branches,
+                repriced_branches,
                 rates: &rates,
                 sleeves: &sleeves,
                 sleeve_of: &sleeve_of,
                 search_budget,
-                force_budget_hit: replay_after == Some(0),
+                replay_after,
                 times: &times,
                 fixings: &fixings,
                 dependencies: &dependencies,
                 issued, menu, chain, cut, deadline_monotonic_ns,
             }, |bundle| {
-                let conditional::Bundle { priced, mut requests, sleeve_orders, branches, acts, active, interrupted, selection_limit, displaced } = bundle;
+                let conditional::Bundle { priced, mut requests, sleeve_orders, branches, acts, active, interrupted, repriced, selection_limit, displaced } = bundle;
                 let Priced { joint, decision, rates: priced, searches } = priced;
                 let t2 = Instant::now();
                 let t3 = t2;
@@ -899,6 +903,9 @@ fn prepare_at(
                 }
                 if let Some(displaced) = displaced {
                     record["displaced_active"] = displaced;
+                }
+                if !repriced.is_empty() {
+                    ev_obj["repriced_branches"] = json!(repriced);
                 }
                 if !interrupted.is_empty() {
                     ev_obj["interrupted_branches"] = json!(interrupted);
@@ -1857,6 +1864,7 @@ impl Tally {
         Ok(EvidenceRef {
             selection_limit: None,
             interrupted_branches: Vec::new(),
+            repriced_branches: BTreeMap::new(),
             market: None,
             cut: self.cut,
             gaps: &self.gaps,
@@ -3033,6 +3041,13 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let mut priced_evidence = evidence.as_ref();
             priced_evidence.selection_limit = recorded["evidence"].get("selection_limit")
                 .map(|n| serde_json::from_value(n.clone())).transpose().map_err(|e| e.to_string())?;
+            if let Some(repriced) = recorded["evidence"].get("repriced_branches") {
+                priced_evidence.repriced_branches =
+                    serde_json::from_value(repriced.clone()).map_err(|e| e.to_string())?;
+                if priced_evidence.repriced_branches.values().any(|n| *n == 0) {
+                    return Err("invalid completed contingent searches".into());
+                }
+            }
             if let Some(interrupted) = recorded["evidence"].get("interrupted_branches") {
                 priced_evidence.interrupted_branches =
                     serde_json::from_value(interrupted.clone()).map_err(|e| e.to_string())?;
@@ -4239,7 +4254,7 @@ mod tests {
         };
         let contingent = [branch(q(55, 100)), branch(q(56, 100))];
         let times = InputTimes::at(&folded);
-        let price = |interrupted_branches: Vec<usize>, force_budget_hit,
+        let price = |interrupted_branches: Vec<usize>, force_budget_hit: bool,
                      times: &InputTimes,
                      scoped: &Scoped,
                      prior: &CredalSet,
@@ -4252,10 +4267,11 @@ mod tests {
             branch_base: &prior.laws,
             selection_limit: None,
             interrupted_branches,
+            repriced_branches: BTreeMap::new(),
             sleeves: &SleeveLedger::new(),
             sleeve_of: &|_| Sleeve::CertifiedSurplus,
             search_budget: None,
-            force_budget_hit,
+            replay_after: force_budget_hit.then_some(0),
             times,
             fixings: &Fixings::new(),
             dependencies: &BTreeMap::from([(claim.clone(), contingent[1].guards.clone())]),
