@@ -1253,16 +1253,12 @@ impl Scoped {
                 for chunk in cells.chunks(cells.len().div_ceil(threads)) {
                     let mut local = compiler.fork();
                     let build = &build_books;
-                    workers.push(scope.spawn(move || {
-                        let (batch, fresh) = build(chunk, &mut local);
-                        (local, batch, fresh)
-                    }));
+                    workers.push(scope.spawn(move || build(chunk, &mut local)));
                 }
                 let mut updates = Vec::with_capacity(cells.len());
                 let mut fresh = Vec::new();
                 for worker in workers {
-                    let (local, batch, slots) = worker.join().expect("book compiler panicked");
-                    compiler.merge(local);
+                    let (batch, slots) = worker.join().expect("book compiler panicked");
                     updates.extend(batch);
                     fresh.extend(slots);
                 }

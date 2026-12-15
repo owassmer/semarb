@@ -17,7 +17,10 @@ use exact::{
     schema::{FixBasis, ParamValue, Side, SourceVersion},
     unit::{Denominator, Dimension},
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
+};
 use view::{
     scoped_key, terms::MeasuredAward, AssetExchange, Key, Listing, PayoutFix, TermCitation,
     VenueTermRecord, View,
@@ -38,6 +41,8 @@ pub struct Witness {
     pub passages: [PassageText; 2],
 }
 
+type Checked = RwLock<BTreeMap<(String, String), Cached>>;
+
 struct Cached {
     citations: Vec<TermCitation>,
     witnesses: Arc<[Witness]>,
@@ -47,7 +52,7 @@ struct Cached {
 /// the caller's cut, even on a hit. No cached entry authorizes an old edition.
 #[derive(Default)]
 pub struct Compiler {
-    checked: BTreeMap<(String, String), Cached>,
+    checked: Arc<Checked>,
     prior: Option<Arc<Prior>>,
     /// The tape's blob read, for the bodies the view retains by digest.
     bodies: Option<crate::corpus::Bodies>,
@@ -149,7 +154,7 @@ impl Compiler {
     pub fn historical(prior: Arc<Prior>) -> Self {
         Self {
             prior: Some(prior),
-            checked: BTreeMap::new(),
+            checked: Arc::default(),
             bodies: None,
         }
     }
@@ -166,20 +171,13 @@ impl Compiler {
         self.bodies.clone()
     }
 
-    /// Create an independent worker compiler sharing the immutable `prior` and `bodies`
-    /// handles so independent listings can compile in parallel and merge back via [`Self::merge`].
+    /// Share verified proofs across workers. Each compilation resolves
+    /// its own editions before consulting this table.
     pub fn fork(&self) -> Self {
         Self {
-            checked: BTreeMap::new(),
+            checked: self.checked.clone(),
             prior: self.prior.clone(),
             bodies: self.bodies.clone(),
-        }
-    }
-
-    /// Fold verified immutable entries compiled on a worker back into this compiler's cache.
-    pub fn merge(&mut self, other: Self) {
-        for (k, v) in other.checked {
-            self.checked.entry(k).or_insert(v);
         }
     }
 
@@ -212,15 +210,16 @@ impl Compiler {
             prior.check(c, view.last_stamp().ok_or("missing cut clock")?.wall_ns)?;
             editions.push((None, Provenance::Archived(prior.pin().clone())));
         }
-        if let Some(old) = self.checked.get(&name).filter(|old| {
-            old.citations.iter().eq(citations.iter().copied())
-                && old
-                    .witnesses
-                    .iter()
-                    .zip(&editions)
-                    .all(|(w, (_, p))| &w.provenance == p)
-        }) {
-            return Ok(old.witnesses.clone());
+        {
+            let checked = self.checked.read().map_err(|_| "settlement proof lock poisoned")?;
+            if let Some(old) = checked.get(&name).filter(|old| {
+                old.witnesses.len() == editions.len()
+                    && old.citations.iter().eq(citations.iter().copied())
+                    && old.witnesses.iter().zip(&editions)
+                        .all(|(w, (_, p))| &w.provenance == p)
+            }) {
+                return Ok(old.witnesses.clone());
+            }
         }
         let mut proofs = Vec::with_capacity(editions.len());
         for (c, (recorded, provenance)) in citations.iter().copied().zip(editions) {
@@ -242,7 +241,10 @@ impl Compiler {
             });
         }
         let witnesses: Arc<[Witness]> = proofs.into();
-        self.checked.insert(
+        // Competing cuts may publish a different edition under the
+        // same name. Return this cut's verified proof directly.
+        let mut checked = self.checked.write().map_err(|_| "settlement proof lock poisoned")?;
+        checked.insert(
             name,
             Cached {
                 citations: citations.into_iter().cloned().collect(),
