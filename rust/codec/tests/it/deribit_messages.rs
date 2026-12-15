@@ -320,6 +320,9 @@ fn the_tick_reader_holds_a_percent_as_its_fraction() {
         .expect("the mark iv");
     let stated = q(&data["mark_iv"]).scaled(exact::num::Sign::Pos, &hundredth());
     assert!(mark_iv.value == view::Decimal64::of(&stated));
+    // The unit the value is in: a ratio, at scale one, since the percent is already applied.
+    assert!(matches!(mark_iv.unit.numerator(), exact::unit::Dimension::Ratio));
+    assert!(mark_iv.unit.quantity(&stated) == stated);
     assert!(mark_iv.valid_ns.is_some());
     assert!(ticks.len() == 5);
 }

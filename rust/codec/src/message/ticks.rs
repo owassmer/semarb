@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use exact::instant::UtcInstant;
 use exact::name::{Party, Quantity};
-use exact::num::{Int, Mag, Sign};
+use exact::num::{Int, Mag, PosQ, Sign};
 use exact::unit::UnitSpec;
 use view::{Decimal64, Event};
 
@@ -26,7 +26,8 @@ pub struct SeriesTick {
     /// The quantity: the venue's figure times its unit's scale, as whole units of 10^-scale.
     /// `None` where it is no decimal 64 bits hold in units no finer than 10^-18.
     pub value: Option<Decimal64>,
-    /// The unit the quantity is in, its scale already applied to the value above.
+    /// The unit `value` is in: the declared unit's dimensions at scale one, since its scale is
+    /// already applied. Reading `value` through it again leaves it as it is.
     pub unit: UnitSpec,
     /// When the publisher says it is the value, in nanoseconds since its clock's epoch. `None`
     /// where it states no instant, or one before the epoch or past 64 bits.
@@ -70,7 +71,7 @@ impl TickReader {
                     quantity,
                     label: stream_label,
                     value: Decimal64::of(&quantity_value),
-                    unit,
+                    unit: UnitSpec::of(unit.numerator().clone(), unit.denominator().clone(), PosQ::one()),
                     valid_ns: valid_ns(valid_at.as_ref()),
                 });
             }
