@@ -60,6 +60,9 @@ struct Event<'a> {
     over: Option<u64>,
     affirmative: &'a str,
     negative: &'a str,
+    // A league in the source schedule and a sport in the target schedule
+    // require an independent, shared fixture identifier.
+    league_fixture: bool,
 }
 
 fn source(body: &str) -> Option<Event<'_>> {
@@ -70,7 +73,25 @@ fn source(body: &str) -> Option<Event<'_>> {
     if a == b || a.is_empty() || b.is_empty() {
         return None;
     }
-    let (_, clause) = terms.split_once("This market will resolve to ")?;
+    let (_, rules) = terms.split_once("):")?;
+    let mut lines = rules.lines().filter(|line| !line.is_empty());
+    let first_rule = lines.next()?;
+    if first_rule == format!("If the {a} win, the market will resolve to \"{a}\".")
+        && lines.next()? == format!("If the {b} win, the market will resolve to \"{b}\".")
+    {
+        return Some(Event {
+            game,
+            a,
+            b,
+            over: None,
+            affirmative: a,
+            negative: b,
+            league_fixture: true,
+        });
+    }
+    let ("This market", clause) = rules.trim_start().split_once(" will resolve to ")? else {
+        return None;
+    };
     let first = clause.lines().next()?;
     if first == format!("\"{a}\" if {a} win the game.") {
         if clause.lines().nth(1)?
@@ -85,6 +106,7 @@ fn source(body: &str) -> Option<Event<'_>> {
             over: None,
             affirmative: a,
             negative: b,
+            league_fixture: false,
         });
     }
     let (predicate, comparison) = first.split_once(" combine to score ")?;
@@ -110,6 +132,7 @@ fn source(body: &str) -> Option<Event<'_>> {
         over: Some(n),
         affirmative: "Over",
         negative: "Under",
+        league_fixture: false,
     })
 }
 
@@ -119,6 +142,72 @@ fn names_team(long: &str, short: &str) -> bool {
         .split_whitespace()
         .rev()
         .all(|word| words.next() == Some(word))
+}
+
+fn fixture_side(
+    event: &Event<'_>,
+    source: &str,
+    target: &str,
+    body: &str,
+    long: &[u8],
+    short: &[u8],
+) -> Option<bool> {
+    let game = parse_game(body)?;
+    if event.game.start != game.start || event.game.zone != game.zone {
+        return None;
+    }
+    if !event.league_fixture {
+        return (event.game == game).then(|| compatible(event, body, long, short))?;
+    }
+    let ("aec", fixture) = target.split_once('-')? else {
+        return None;
+    };
+    let mut identity = source.splitn(4, '-');
+    let (league, away, home, date) = (
+        identity.next()?,
+        identity.next()?,
+        identity.next()?,
+        identity.next()?,
+    );
+    if fixture != source
+        || !league.eq_ignore_ascii_case(event.game.sport)
+        || away.is_empty()
+        || home.is_empty()
+        || away == home
+        || date != game.start.date().to_string()
+    {
+        return None;
+    }
+    let ("This market will settle to the winner", rest) = body.split_once(" of the ")? else {
+        return None;
+    };
+    let (title, _) = rest.split_once(" game scheduled for ")?;
+    let competition = include_str!("competitions.tsv").lines().find_map(|row| {
+        let (name, wording) = row.split_once('\t')?;
+        (name == event.game.sport).then_some(wording)
+    })?;
+    let (matchup, "") = title.rsplit_once(&format!(" {competition}"))? else {
+        return None;
+    };
+    let (first, second) = matchup.split_once(" vs ")?;
+    let (Ok(long), Ok(short)) = (std::str::from_utf8(long), std::str::from_utf8(short)) else {
+        return None;
+    };
+    if long.is_empty() || short.is_empty() || long == short {
+        return None;
+    }
+    let identifies = |team: &str, side: &str, declared: &str| {
+        (declared == side && names_team(team, declared)) || declared == format!("{team} {side}")
+    };
+    let aligns = |a: &str, b: &str| {
+        (identifies(first, a, event.a) && identifies(second, b, event.b))
+            || (identifies(second, a, event.a) && identifies(first, b, event.b))
+    };
+    match (aligns(long, short), aligns(short, long)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
 }
 
 fn compatible(event: &Event<'_>, body: &str, long: &[u8], short: &[u8]) -> Option<bool> {
@@ -222,7 +311,7 @@ impl Market<'_> {
                 continue;
             }
             events
-                .entry(event.game.clone())
+                .entry((event.game.start, event.game.zone))
                 .or_insert_with(Vec::new)
                 .push((event, book));
         }
@@ -242,7 +331,10 @@ impl Market<'_> {
             let Some(game) = parse_game(body) else {
                 continue;
             };
-            let Some(sources) = events.get(&game) else {
+            let Some(sources) = events.get(&(game.start, game.zone)) else {
+                continue;
+            };
+            let Ok(code) = std::str::from_utf8(&key.1) else {
                 continue;
             };
             let (Some(long), Some(short)) = (
@@ -252,7 +344,7 @@ impl Market<'_> {
                 continue;
             };
             for (event, book) in sources {
-                let Some(same) = compatible(event, body, long, short) else {
+                let Some(same) = fixture_side(event, &book.subject, code, body, long, short) else {
                     continue;
                 };
                 let quote = |label: &str| {
@@ -313,6 +405,101 @@ impl Market<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_public_game_prices_the_funded_side_with_both_quote_guards() {
+        // 0043Z receipt 61656, rest/events_open, and the corresponding Gamma page.
+        let domestic: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixture_winner.json")).unwrap();
+        let public: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../../../rows/evidence/fixtures/polymarket-intl/rest_markets_keyset.json"
+        ))
+        .unwrap();
+        let codecs = intake::declared_codecs().unwrap();
+        let mut folded = view::Folded::default();
+        let mut active = BTreeMap::new();
+        for (venue, channel, data) in [
+            (
+                "polymarket-intl",
+                "rest/markets_active",
+                public["payload"].clone(),
+            ),
+            (
+                "polymarket-us",
+                "rest/events",
+                serde_json::json!({"events":[{"markets":[domestic]}]}),
+            ),
+        ] {
+            let events = codecs
+                .decode(venue, channel, "", 1, &serde_json::to_vec(&data).unwrap())
+                .unwrap();
+            for event in events {
+                if let view::Event::ListingDeclared { listing, .. } = &event {
+                    if listing.id().code() == b"aec-nba-bkn-det-2026-12-14" {
+                        active.insert((venue.to_owned(), view::scoped_key(listing.id())), Q::one());
+                    }
+                }
+                folded.apply(
+                    1,
+                    view::Stamp {
+                        wall_ns: 1,
+                        monotonic_ns: 1,
+                    },
+                    &event,
+                );
+            }
+        }
+        assert_eq!(active.len(), 1);
+        let drivers = super::super::Public::default();
+        let prices = drivers.at(&folded).contests(&active);
+        assert_eq!(prices.len(), 1);
+        let price = &prices[0];
+        assert_eq!(price.guards.len(), 2);
+        assert_eq!(price.engine, "polymarket-intl");
+        let (lo, hi) = (q_f64(&price.bounds.0), q_f64(&price.bounds.1));
+        assert!(lo < 0.195 && hi > 0.195 && hi < 0.5);
+    }
+
+    #[test]
+    fn league_fixture_joins_named_outcomes_only_for_the_declared_full_game() {
+        let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../../../rows/evidence/fixtures/polymarket-intl/rest_markets_keyset.json"
+        ))
+        .unwrap();
+        let market = &fixture["payload"]["markets"][1];
+        let id = market["slug"].as_str().unwrap();
+        let event = source(market["description"].as_str().unwrap()).unwrap();
+        let target = "aec-nba-bkn-det-2026-12-14";
+        let body = "This market will settle to the winner of the BKN Nets vs DET Pistons professional basketball game scheduled for December 14, 2026 at 7:00PM ET (as of the listing of the event's first instrument). Overtime is included if played.";
+        let side = |key, text, long: &str, short: &str| {
+            fixture_side(&event, id, key, text, long.as_bytes(), short.as_bytes())
+        };
+        assert_eq!(side(target, body, "Nets", "Pistons"), Some(true));
+        assert_eq!(side(target, body, "Pistons", "Nets"), Some(false));
+        assert_eq!(side(target, body, "Nets", "Yes"), None);
+        assert_eq!(
+            side("aec-nba-bkn-det-2026-12-15", body, "Nets", "Pistons"),
+            None
+        );
+        for (before, after) in [
+            ("7:00PM", "7:30PM"),
+            ("Pistons", "Pacers"),
+            ("professional", "first half of professional"),
+            ("basketball", "football"),
+        ] {
+            assert_eq!(
+                fixture_side(
+                    &event,
+                    id,
+                    target,
+                    &body.replace(before, after),
+                    b"Nets",
+                    b"Pistons"
+                ),
+                None
+            );
+        }
+    }
 
     #[test]
     fn quoted_contest_requires_the_same_sides_period_threshold_and_time() {
