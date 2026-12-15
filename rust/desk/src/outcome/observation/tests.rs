@@ -393,20 +393,57 @@ fn intermediate_publications_reprice_only_unobserved_seconds() {
     assert!(late.paths[&brti()].intermediate.is_empty());
 }
 
+fn kalshi_listing(market: &serde_json::Value) -> view::Listing {
+    let codecs = intake::declared_codecs().unwrap();
+    let payload = serde_json::to_vec(&serde_json::json!({"markets":[market]})).unwrap();
+    let mut view = view::Folded::default();
+    for event in codecs.decode("kalshi", "rest/markets", "", 1, &payload).unwrap() {
+        view.apply(1, view::Stamp { wall_ns: 1, monotonic_ns: 1 }, &event);
+    }
+    view.resolved_listing_by_code("kalshi", market["ticker"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn unrounded_means_bind_each_recorded_index_without_inventing_quantization() {
+    // 0501Z ledger 14, one contract per distinct secondary clause.
+    // The four CF publisher messages are from ledger 0.
+    let markets: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("tests/crypto_average.json")).unwrap();
+    let codecs = intake::declared_codecs().unwrap();
+    let mut head = Head::new(&risk());
+    for (market, (id, ms, value)) in markets.iter().zip([
+        ("SOLUSD_RTI", 1_797_310_897_400_i64, "55.48"),
+        ("HYPEUSD_RTI", 1_797_310_898_000, "60.4442"),
+        ("ETHUSD_RTI", 1_797_310_897_400, "1380.62"),
+        ("BRTI", 1_797_310_897_400, "44750.83"),
+    ]) {
+        let data = serde_json::json!({"type":"value","time":ms,"id":id,"value":value});
+        let frame = serde_json::json!({"type":"cfbenchmarks_value_5hz","msg":{"data":data.to_string()}});
+        for tick in codecs.decode("kalshi", "ws/v2", "", 1, &serde_json::to_vec(&frame).unwrap()).unwrap() {
+            head.observe(&tick).unwrap();
+        }
+        let listing = kalshi_listing(market);
+        let read = drivers::hypothesis::read(&listing, &head.paths, None).unwrap();
+        assert_eq!(read.fixing.series.id, id);
+        let program = Program::of(&read.fixing).unwrap();
+        assert_eq!((program.seconds, program.places), (60, None));
+        assert_eq!(program.last_second_ms(), program.end_ms - 1000);
+        let law = head.law(&read.fixing, &instant(ms)).unwrap().law;
+        let strike = intake::forecast::number(&market["floor_strike"].to_string()).unwrap();
+        assert!(law.boundary(&strike, true).unwrap() == strike);
+        let mut changed = market.clone();
+        changed["rules_secondary"] = market["rules_secondary"].as_str().unwrap()
+            .replace("resolve to No", "resolve to Yes").into();
+        assert!(drivers::hypothesis::read(&kalshi_listing(&changed), &head.paths, None).is_none());
+    }
+}
+
 #[test]
 fn fx_midpoint_uses_the_stated_publisher_instant_and_strict_award() {
     // Kalshi 0501Z ledger 14 market fields and receipt 12001 CAD publication.
     let raw: serde_json::Value = serde_json::from_str(include_str!("tests/pyth_fx.json")).unwrap();
     let codecs = intake::declared_codecs().unwrap();
-    let decode = |market: &serde_json::Value| {
-        let payload = serde_json::to_vec(&serde_json::json!({"markets":[market]})).unwrap();
-        let mut view = view::Folded::default();
-        for event in codecs.decode("kalshi", "rest/markets", "", 1, &payload).unwrap() {
-            view.apply(1, view::Stamp { wall_ns: 1, monotonic_ns: 1 }, &event);
-        }
-        view.resolved_listing_by_code("kalshi", market["ticker"].as_str().unwrap()).unwrap()
-    };
-    let listing = decode(&raw);
+    let listing = kalshi_listing(&raw);
     let mut head = Head::new(&risk());
     assert!(drivers::hypothesis::read(&listing, &head.paths, None).is_none());
     let binary = include_bytes!("../../../../codec/tests/fixtures/pyth_cad.sbe");
@@ -443,13 +480,13 @@ fn fx_midpoint_uses_the_stated_publisher_instant_and_strict_award() {
     ] {
         let mut changed = raw.clone();
         changed[field] = raw[field].as_str().unwrap().replace(from, to).into();
-        assert!(drivers::hypothesis::read(&decode(&changed), &head.paths, None).is_none());
+        assert!(drivers::hypothesis::read(&kalshi_listing(&changed), &head.paths, None).is_none());
     }
     let mut moved = raw.clone();
     for field in ["occurrence_datetime", "expected_expiration_time", "close_time"] {
         moved[field] = raw[field].as_str().unwrap().replace("14:30", "14:31").into();
     }
-    assert!(drivers::hypothesis::read(&decode(&moved), &head.paths, None).is_none());
+    assert!(drivers::hypothesis::read(&kalshi_listing(&moved), &head.paths, None).is_none());
 }
 
 #[test]

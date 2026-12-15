@@ -1,0 +1,94 @@
+[
+  {
+    "ticker": "KXSOLEVENT-27JAN271530-T6500",
+    "event_ticker": "KXSOLEVENT-27JAN271530",
+    "market_type": "binary",
+    "strike_type": "greater",
+    "floor_strike": 65,
+    "notional_value_dollars": "1.0000",
+    "status": "active",
+    "expected_expiration_time": "2027-01-27T20:30:00Z",
+    "close_time": "2027-01-27T20:30:00Z",
+    "occurrence_datetime": "2027-01-27T20:30:00Z",
+    "rules_primary": "If the simple average of CF Benchmarks' CME CF Solana-Dollar Real Time Index (SOLUSD_RTI) over the 60 seconds immediately before 3:30pm EST on Jan 27, 2027 is above $65 per unit of Solana (SOL), then the market resolves to Yes.",
+    "rules_secondary": "Settlement uses the simple average of CF Benchmarks' CME CF Solana-Dollar Real Time Index (SOLUSD_RTI) over the 60 seconds immediately before the specified observation time. If data are unavailable or incomplete at expiration, affected markets resolve to No.",
+    "price_ranges": [
+      {
+        "end": "1.0000",
+        "start": "0.0000",
+        "step": "0.0100"
+      }
+    ],
+    "price_level_structure": "linear_cent",
+    "settlement_bounds_type": "default"
+  },
+  {
+    "ticker": "KXHYPEEVENT-04FEB270915-T6700",
+    "event_ticker": "KXHYPEEVENT-04FEB270915",
+    "market_type": "binary",
+    "strike_type": "greater",
+    "floor_strike": 67,
+    "notional_value_dollars": "1.0000",
+    "status": "active",
+    "expected_expiration_time": "2027-02-04T14:15:00Z",
+    "close_time": "2027-02-04T14:15:00Z",
+    "occurrence_datetime": "2027-02-04T14:15:00Z",
+    "rules_primary": "If the simple average of CF Benchmarks' CF Hyperliquid-Dollar Spot Rate (HYPEUSD_RTI) over the 60 seconds immediately before 9:15am EST on Feb 4, 2027 is above $67 per unit of HYPE (HYPE), then the market resolves to Yes.",
+    "rules_secondary": "Settlement uses the simple average of CF Benchmarks' CF Hyperliquid-Dollar Spot Rate (HYPEUSD_RTI) over the 60 seconds immediately before the specified observation time. If data are unavailable or incomplete at expiration, affected markets resolve to No.",
+    "price_ranges": [
+      {
+        "end": "1.0000",
+        "start": "0.0000",
+        "step": "0.0100"
+      }
+    ],
+    "price_level_structure": "linear_cent",
+    "settlement_bounds_type": "default"
+  },
+  {
+    "ticker": "KXETHEVENT-20JAN270300-T165000",
+    "event_ticker": "KXETHEVENT-20JAN270300",
+    "market_type": "binary",
+    "strike_type": "greater",
+    "floor_strike": 1650,
+    "notional_value_dollars": "1.0000",
+    "status": "active",
+    "expected_expiration_time": "2027-01-20T08:00:00Z",
+    "close_time": "2027-01-20T08:00:00Z",
+    "occurrence_datetime": "2027-01-20T08:00:00Z",
+    "rules_primary": "If the simple average of CF Benchmarks' CME CF Ether-Dollar Real Time Index (ETHUSD_RTI) over the 60 seconds immediately before 3:00am EST on Jan 20, 2027 is above $1650 per unit of Ethereum (ETH), then the market resolves to Yes.",
+    "rules_secondary": "Settlement uses the simple average of CF Benchmarks' CME CF Ether-Dollar Real Time Index (ETHUSD_RTI) over the 60 seconds immediately before the specified observation time. If data are unavailable or incomplete at expiration, affected markets resolve to No.",
+    "price_ranges": [
+      {
+        "end": "1.0000",
+        "start": "0.0000",
+        "step": "0.0100"
+      }
+    ],
+    "price_level_structure": "linear_cent",
+    "settlement_bounds_type": "default"
+  },
+  {
+    "ticker": "KXBTCEVENT-20JAN270300-T5050000",
+    "event_ticker": "KXBTCEVENT-20JAN270300",
+    "market_type": "binary",
+    "strike_type": "greater",
+    "floor_strike": 50500,
+    "notional_value_dollars": "1.0000",
+    "status": "active",
+    "expected_expiration_time": "2027-01-20T08:00:00Z",
+    "close_time": "2027-01-20T08:00:00Z",
+    "occurrence_datetime": "2027-01-20T08:00:00Z",
+    "rules_primary": "If the simple average of CF Benchmarks' Bitcoin Real-Time Index (BRTI) over the 60 seconds immediately before 3:00am EST on Jan 20, 2027 is above $50500 per bitcoin, then the market resolves to Yes.",
+    "rules_secondary": "Settlement uses the simple average of CF Benchmarks' Bitcoin Real-Time Index (BRTI) over the 60 seconds immediately before the specified observation time. If data are unavailable or incomplete at expiration, affected markets resolve to No.",
+    "price_ranges": [
+      {
+        "end": "1.0000",
+        "start": "0.0000",
+        "step": "0.0100"
+      }
+    ],
+    "price_level_structure": "linear_cent",
+    "settlement_bounds_type": "default"
+  }
+]

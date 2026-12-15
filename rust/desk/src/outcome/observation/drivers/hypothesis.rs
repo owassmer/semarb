@@ -126,7 +126,7 @@ fn sampled(
     series: &Series,
     end: &exact::instant::UtcInstant,
     seconds: u64,
-    places: u64,
+    places: Option<u64>,
     interval: &[u8],
 ) -> Option<Fixing> {
     let parameter = |name: &[u8]| key(b"parameter", name);
@@ -139,31 +139,29 @@ fn sampled(
     let Ok(id) = String::from_utf8(series.id.clone()) else {
         return None;
     };
+    let mut operators = vec![Operator {
+        op: key(b"operator", b"trailing_mean"),
+        params: BTreeMap::from([
+            (parameter(b"end"), ParamValue::Instant { value: end.clone() }),
+            (parameter(b"seconds"), count(seconds)),
+            (parameter(b"interval"), quantity(interval)),
+        ]),
+    }];
+    if let Some(places) = places {
+        operators.push(Operator {
+            op: key(b"operator", b"round"),
+            params: BTreeMap::from([
+                (parameter(b"places"), count(places)),
+                (parameter(b"mode"), quantity(b"nearest")),
+            ]),
+        });
+    }
     Some(Fixing {
         series: PublishedSeries {
             publisher: series.publisher.clone(),
             id,
         },
-        operators: vec![
-            Operator {
-                op: key(b"operator", b"trailing_mean"),
-                params: BTreeMap::from([
-                    (
-                        parameter(b"end"),
-                        ParamValue::Instant { value: end.clone() },
-                    ),
-                    (parameter(b"seconds"), count(seconds)),
-                    (parameter(b"interval"), quantity(interval)),
-                ]),
-            },
-            Operator {
-                op: key(b"operator", b"round"),
-                params: BTreeMap::from([
-                    (parameter(b"places"), count(places)),
-                    (parameter(b"mode"), quantity(b"nearest")),
-                ]),
-            },
-        ],
+        operators,
     })
 }
 
@@ -229,11 +227,58 @@ fn midpoint(listing: &Listing, paths: &BTreeMap<Series, Path>) -> Option<Predict
         return None;
     }
     Some(Prediction {
-        fixing: sampled(series, end, 1, number(digits)?, b"start_open_end_closed")?,
+        fixing: sampled(series, end, 1, Some(number(digits)?), b"start_open_end_closed")?,
         tail: 0,
         running_maximum: None,
         regions: None,
     })
+}
+
+/// The issuer specifies the mean and the window, without a quantizer.
+/// The sampling schedule remains inferred. An absent publisher observation
+/// is not evidence that the exchange has determined an incomplete fixing.
+fn simple_average(listing: &Listing, series: &Series, seconds: u64) -> Option<()> {
+    let Ok(primary) = std::str::from_utf8(named(listing, b"primary rules")?) else {
+        return None;
+    };
+    let Ok(secondary) = std::str::from_utf8(named(listing, b"secondary rules")?) else {
+        return None;
+    };
+    let (condition, rule) = primary.split_once(" the simple average of ")?;
+    let (index, rest) = rule.split_once(" over the ")?;
+    let (provider, instrument) = index.split_once("' ")?;
+    let (_, symbol) = instrument.rsplit_once(" (")?;
+    let (code, trailing) = symbol.split_once(')')?;
+    let (duration, timed) = rest.split_once(" seconds immediately before ")?;
+    let (when, comparison) = timed.split_once(" is above $")?;
+    let (amount, conclusion) = comparison.split_once(" per ")?;
+    let (_, result) = conclusion.split_once(", then ")?;
+    let expected = format!(
+        "Settlement uses the simple average of {index} over the {seconds} seconds immediately before the specified observation time. If data are unavailable or incomplete at expiration, affected markets resolve to No."
+    );
+    if condition != "If" || result != "the market resolves to Yes."
+        || !trailing.is_empty() || code.as_bytes() != series.id
+        || !provider.as_bytes().eq_ignore_ascii_case(&series.publisher.1)
+        || number(duration)? != seconds || secondary != expected
+        || named(listing, b"strike type")? != b"greater"
+        || exact::decimal::read(amount.as_bytes(), exact::decimal::Exponents::None)?
+            != scalar(listing, b"floor strike")?
+    {
+        return None;
+    }
+    let (clock, date) = when.split_once(" on ")?;
+    let (time, zone) = clock.split_once(' ')?;
+    let Ok(local) = chrono::NaiveDateTime::parse_from_str(
+        &format!("{date} {time}"), "%b %e, %Y %I:%M%p"
+    ) else { return None };
+    let published = local.and_local_timezone(chrono_tz::America::New_York).single()?;
+    let occurrence = field(listing, b"occurrence_datetime")?;
+    let ParamValue::Instant { value } = occurrence else { return None };
+    (chrono_tz::OffsetName::abbreviation(published.offset()) == Some(zone)
+        && field(listing, b"close time")? == occurrence
+        && field(listing, b"expected_expiration_time")? == occurrence
+        && super::instant_ns(value) == Ok(i128::from(published.timestamp_nanos_opt()?)))
+        .then_some(())
 }
 
 pub(in crate::outcome::observation) fn read(
@@ -330,10 +375,11 @@ pub(in crate::outcome::observation) fn read(
             }
         }
     }
-    if spans.len() != 1 || precision.len() != 1 {
+    if spans.len() != 1 || precision.len() > 1 {
         return None;
     }
-    if !trimmed
+    let unrounded = precision.is_empty() && full.is_none() && !trimmed && until.is_none();
+    if !trimmed && !unrounded
         && (!has("average")
             || !(has("before") || has("preceding"))
             || counts != spans
@@ -343,7 +389,7 @@ pub(in crate::outcome::observation) fn read(
         return None;
     }
     let seconds = spans.pop_first()?;
-    let places = precision.pop_first()?;
+    let places = precision.pop_first();
     let tail = if trimmed {
         let mut percentages = BTreeMap::new();
         for pair in words.windows(2) {
@@ -383,6 +429,11 @@ pub(in crate::outcome::observation) fn read(
     let series = sources.next()?;
     if sources.next().is_some() || index.is_some_and(|id| id != series.id) {
         return None;
+    }
+    if unrounded {
+        simple_average(listing, series, seconds)?;
+    } else {
+        places?;
     }
     let fixing = sampled(series, end, seconds, places, b"start_closed_end_open")?;
     let mut running_maximum = None;
@@ -469,7 +520,7 @@ pub(in crate::outcome::observation) fn read(
                     b"ASSET_PRICE_DIRECTION_DOWN" if has("below") && !has("above") => false,
                     _ => return None,
                 };
-                inclusive = includes_strike(listing, upward, &k, places)?;
+                inclusive = includes_strike(listing, upward, &k, places?)?;
                 running_maximum = Some((upward, beginning()?));
                 if upward {
                     (Some(k), None)
