@@ -122,11 +122,29 @@ fn exercise_crossing(sweep: bool, passive: bool) {
         epoch: 0,
         in_maintenance: false,
     };
+    let quiet = crate::validity_ns(false);
     let stamp = Stamp {
         wall_ns: frame["payload"]["sending_ts_ms"].as_u64().unwrap() * 1_000_000,
-        monotonic_ns: start,
+        monotonic_ns: start - quiet,
     };
     market.apply_delivery(1, stamp, &book_event, false, None, state);
+    // A second listing on the same stream advances continuity without
+    // changing the book we intend to trade.
+    let sibling: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot.json"
+    )).unwrap();
+    let sibling = Event::BookSnapshot {
+        origin: origin.into(),
+        stream_id: 7,
+        listing: Agreement::of(Scoped::of(
+            origin.as_bytes(),
+            sibling["payload"]["msg"]["market_ticker"].as_str().unwrap().as_bytes(),
+        )),
+        extent: BookExtent::Full,
+        bids: Vec::new(),
+        asks: Vec::new(),
+        sequence: sibling["payload"]["seq"].as_u64(),
+    };
     let book = market.book(origin, &listing).unwrap();
     let (bp, bq, bids) = book.bids.units().unwrap();
     let (ap, aq, asks) = book.asks.units().unwrap();
@@ -140,7 +158,7 @@ fn exercise_crossing(sweep: bool, passive: bool) {
         receipt: book.cut,
         epoch: book.epoch,
         wall_ns: stamp.wall_ns,
-        monotonic_ns: start,
+        monotonic_ns: stamp.monotonic_ns,
         stream_id: book.stream_id,
         bid_scales: (bp, bq),
         ask_scales: (ap, aq),
@@ -272,10 +290,13 @@ fn exercise_crossing(sweep: bool, passive: bool) {
     let mut source = intake::markets::Markets::open_oldest(&ring).unwrap();
     let mut head = desk::outcome::observation::Head::new(&desk::outcome::credal::total_risk());
     head.overlay(&mut market, &mut source, |_| {}).unwrap();
+    let later = Stamp { monotonic_ns: start, wall_ns: stamp.wall_ns + quiet };
+    market.apply_delivery(2, later, &sibling, false, None, state);
     let mut handle = Handle::start(&dir, &ring).unwrap();
     let mut snapshot = handle.snapshot(&ring).unwrap();
     let version = Sha256::digest(recorded).into();
-    let age = 30_000_000_000;
+    let age = crate::validity_ns(!passive);
+    assert!(stamp.monotonic_ns + age <= start);
     // The market writer has already published receipt 2 while the ledger
     // decision covers [0, 2). Both source clocks must survive exercise.
     let priced = desk::outcome::menu::Scoped {
@@ -322,6 +343,8 @@ fn exercise_crossing(sweep: bool, passive: bool) {
             version,
         )
         .unwrap();
+    assert_eq!(snapshot.liveness[&(origin.to_owned(), 7)], later.monotonic_ns);
+    let priced_market = market.clone();
     // A new benchmark update enters the strategic view during the solve.
     // The answer still binds the first tick and exercises on the third.
     if sweep {
@@ -378,7 +401,26 @@ fn exercise_crossing(sweep: bool, passive: bool) {
     let mut wrong = order.clone();
     wrong.decision.as_mut().unwrap().menu[0] ^= 1;
     assert!(Plan::prepare(&mut snapshot, vec![wrong], &inputs, &mut source).is_err());
-    let plan = Plan::prepare(&mut snapshot, vec![order.clone()], &inputs, &mut source).unwrap();
+    let mut made = crate::Made {
+        plan: None,
+        requests: vec![order.clone()],
+        record: json!({
+            "evidence": {"market": {"monotonic_ns": clock::now().monotonic_ns}},
+            "authorizations": [null]
+        }),
+        equity: Default::default(),
+        at_ns: Q::zero(),
+        timing: Value::Null,
+    };
+    crate::conditional::prepare(&mut made, &mut source, &mut snapshot).unwrap();
+    let plan = made.plan.take().unwrap();
+    let live_record = made.record.clone();
+    made.requests.push(order.clone());
+    made.record["authorizations"] = json!([null]);
+    crate::conditional::replay(&mut made, &priced_market, &live_record["market_cells"]).unwrap();
+    assert_eq!(made.record, live_record);
+    made.record["evidence"]["market"]["monotonic_ns"] = json!(start - 1);
+    assert!(crate::conditional::replay(&mut made, &priced_market, &live_record["market_cells"]).is_err());
     let grant = plan.authorizations()[0].clone();
     // A tick between pricing and WAL acknowledgement must be included at activation.
     if sweep {
@@ -406,6 +448,10 @@ fn exercise_crossing(sweep: bool, passive: bool) {
     assert_eq!(exercise.reads[0].cell_sequence, 6);
     assert_eq!(exercise.reads[1].cell_sequence, if sweep { 6 } else { 2 });
     assert!(exercise.reads[1].source == depth);
+    assert_eq!(exercise.reads[1].max_age_ns, age + quiet);
+    if !sweep {
+        assert_eq!(exercise.reads[1].stamp.monotonic_ns, stamp.monotonic_ns);
+    }
     assert_eq!(
         grant["market_sha256"],
         json!(MarketRead::commitment(&exercise.reads))
