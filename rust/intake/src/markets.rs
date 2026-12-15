@@ -208,13 +208,14 @@ impl Markets {
     /// market ([`crate::bus::Follower::market_mut`]) has this as its one writer.
     pub fn overlay(&mut self, market: &mut view::Market, mut each: impl FnMut(Observed)) -> io::Result<Overlaid> {
         let mut done = Overlaid::default();
+        let mut prefix = 0;
         if !self.cells.current() {
             let ring = self.ring.clone();
             *self = Self::open_oldest(&ring)?;
         }
         if !self.whole {
             each(Observed::Discontinuity { run: self.run, from: 0, to: self.changes.position() });
-            self.reread(market);
+            prefix = self.invalidate(market, false);
             done.reread = true;
         }
         let bound = self.changes.reserved();
@@ -227,29 +228,28 @@ impl Markets {
                 Ok(false) => break,
                 Err(gap) => {
                     each(Observed::Discontinuity { run: self.run, from: gap.from, to: gap.to });
-                    self.reread(market);
+                    prefix = self.invalidate(market, done.reread);
                     done.reread = true;
                 }
             }
         }
-        done.books = self.apply_changed(market);
+        done.books = self.apply_changed(market, prefix);
         if !self.cells.current() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "capture restarted during overlay"));
         }
         Ok(done)
     }
 
-    /// Rebuild the books from their cells. The view retains RFQs across a market refresh.
-    fn reread(&mut self, market: &mut view::Market) {
-        let _ = market.retire_all();
+    /// Books enter the market only after the batch. The first gap retires the
+    /// prior image. Each later gap invalidates just the intervening changes.
+    fn invalidate(&mut self, market: &mut view::Market, retired: bool) -> u32 {
+        if !retired {
+            let _ = market.retire_all();
+        }
         self.changed.clear();
         self.revisions.clear();
-        for slot in 0..self.cells.named() {
-            if self.cells.book_name(slot).is_some_and(|name| !name.is_origin()) {
-                self.changed.insert(slot);
-            }
-        }
         self.whole = true;
+        self.cells.named()
     }
 
     /// One receipt's changes: a book's is kept to apply at its latest, every other is applied
@@ -312,14 +312,17 @@ impl Markets {
     }
 
     /// Apply each changed book to `market` once, as its cell holds it now. Say how many were held.
-    fn apply_changed(&mut self, market: &mut view::Market) -> usize {
+    fn apply_changed(&mut self, market: &mut view::Market, prefix: u32) -> usize {
         let mut applied = 0;
-        for slot in std::mem::take(&mut self.changed) {
+        // Visit the named prefix at the last gap once, then any new slots
+        // published since. Resolve names first to preserve series revisions.
+        let changed = std::mem::take(&mut self.changed);
+        for slot in (0..prefix).chain(changed.range(prefix..).copied()) {
+            let Some((origin, listing)) = self.named(slot) else { continue };
             self.revisions.remove(&slot);
             if !self.cells.read(slot, &mut self.read) {
                 continue;
             }
-            let Some((origin, listing)) = self.named(slot) else { continue };
             if market.is_retired(&listing) {
                 continue;
             }
@@ -661,6 +664,48 @@ mod tests {
         assert!(market.book("kalshi", &b).is_none() && market.is_retired(&b));
         assert_eq!(markets.revision(sb), None);
         assert_eq!(markets.overlay(&mut market, |_| {}).expect("overlay"), Overlaid::default(), "nothing more");
+
+        // Replay four consecutive BRTI prints through a two-entry ring. The
+        // fourth arrives during recovery, overwriting the next unread tick.
+        let writer = tape::shm::changes::ChangesWriter::create(&ring.with_extension("changes"), 2, 5).unwrap();
+        let mut markets = Markets::open(&ring).unwrap();
+        let csv = include_str!("../../../rows/evidence/fixtures/kalshi/cfbenchmarks_brti_0436Z.csv");
+        let mut ticks = csv.lines().filter(|line| line.as_bytes().first().is_some_and(u8::is_ascii_digit));
+        let mut publish = |receipt| {
+            let mut row = ticks.next().unwrap().split(',');
+            let valid_ns = row.next().unwrap().parse::<u64>().unwrap() * 1_000_000;
+            let units = row.next().unwrap().replace('.', "").parse().unwrap();
+            let stamp = made(receipt);
+            let state = SeriesValue {
+                receipt, value: units, valid_ns,
+                wall_ns: stamp.wall_ns, monotonic_ns: stamp.monotonic_ns,
+                ..value
+            };
+            let cell_seq = cells.write_series(brti, &state);
+            let value = Value { units, valid_ns, ..stated };
+            writer.publish(stamp, &[Change::Series { slot: brti, cell_seq, value }]).unwrap();
+            cell_seq
+        };
+        publish(19);
+        publish(20);
+        let retained = publish(21);
+        let mut gaps = Vec::new();
+        let mut latest = 0;
+        let done = markets.overlay(&mut market, |observed| {
+            if let Observed::Discontinuity { from, to, .. } = observed {
+                gaps.push((from, to));
+                if to == 1 {
+                    latest = publish(22);
+                }
+            }
+        }).unwrap();
+        assert_eq!(gaps, [(0, 0), (0, 1), (1, 2)]);
+        assert_eq!((done.books, done.receipts), (1, 1));
+        assert_eq!(markets.revision(brti), Some((retained, made(21))));
+        assert!(same_book(&market, &mut markets, "kalshi", &a));
+        assert!(market.is_retired(&b) && market.book("kalshi", &b).is_none());
+        markets.overlay(&mut market, |_| {}).unwrap();
+        assert_eq!(markets.revision(brti), Some((latest, made(22))));
 
         // Capture begins a new run: the reader opens its files, says so, and reads them whole.
         drop(cells);
