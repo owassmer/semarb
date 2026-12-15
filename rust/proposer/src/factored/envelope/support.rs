@@ -21,7 +21,7 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-fn components(d: &FactoredDomain) -> Vec<Component> {
+fn components(d: &FactoredDomain, funding: Option<&SparseMatrix>) -> Vec<Component> {
     let n = d.scopes.len();
     let mut parent: Vec<_> = (0..n + d.bounds.len()).collect();
     let mut join = |scope, row| {
@@ -39,6 +39,37 @@ fn components(d: &FactoredDomain) -> Vec<Component> {
             join(test.scope, atom.row);
         }
     }
+    if let Some(matrix) = funding {
+        // Every nonnegative resource row can be relaxed for an upper
+        // bound: deleting a purchase only releases capacity. A signed
+        // row can finance another trade, so keep its entire incidence.
+        let mut owners = vec![None; d.columns];
+        for (s, scope) in d.scopes.iter().enumerate() {
+            for leg in &scope.legs {
+                let first = *owners[leg.column].get_or_insert(s);
+                let a = root(&mut parent, first);
+                let b = root(&mut parent, s);
+                parent[b] = a;
+            }
+        }
+        let mut signed = vec![false; matrix.rows];
+        for e in &matrix.coefficients {
+            if e.column < d.columns && e.value.is_negative() {
+                signed[e.row] = true;
+            }
+        }
+        let mut first = vec![None; matrix.rows];
+        for e in &matrix.coefficients {
+            if e.column < d.columns && signed[e.row] {
+                if let Some(s) = owners[e.column] {
+                    let other = *first[e.row].get_or_insert(s);
+                    let a = root(&mut parent, other);
+                    let b = root(&mut parent, s);
+                    parent[b] = a;
+                }
+            }
+        }
+    }
     let mut groups = BTreeMap::<usize, Component>::new();
     for r in 0..d.bounds.len() {
         groups
@@ -49,7 +80,10 @@ fn components(d: &FactoredDomain) -> Vec<Component> {
     }
     // Scopes absent from all evidence rows may retain the initial contact.
     for s in 0..n {
-        if let Some(group) = groups.get_mut(&root(&mut parent, s)) {
+        let id = root(&mut parent, s);
+        if funding.is_some() {
+            groups.entry(id).or_default().scopes.push(s);
+        } else if let Some(group) = groups.get_mut(&id) {
             group.scopes.push(s);
         }
     }
@@ -159,6 +193,10 @@ fn couple(mut point: FactoredPoint, mut parts: Vec<Marginal>) -> Result<Support>
 /// change of sign. Infeasibility here leaves the original problem open.
 /// The caller verifies the actual gradient over the funding polytope.
 pub(super) fn adverse(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<Option<Support>> {
+    solve(&adverse_domain(d, hold, upper)?)
+}
+
+fn adverse_domain(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<FactoredDomain> {
     use exact::factored::FactoredTerm;
     let (low, high) = wealth_range(d, hold);
     let mut model = d.clone();
@@ -194,7 +232,75 @@ pub(super) fn adverse(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<Opt
         }
         scope.terms.sort_by_key(|t| (t.world, t.row));
     }
-    solve(&model)
+    Ok(model)
+}
+
+pub(super) enum Reduction {
+    Stationary(Support),
+    Active(Vec<bool>),
+}
+
+/// A zero upper bound on a component is witnessed by one feasible
+/// marginal law with nonpositive expected signed cash on every column.
+/// The wealth-range scaling also bounds its log derivative under any
+/// coupling with incumbent wealth. No numerical sign can drop a trade.
+pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Reduction> {
+    let d = &p.domain;
+    let model = adverse_domain(d, hold, upper)?;
+    let mut protected: Vec<_> = hold.iter().map(Q::is_positive).collect();
+    for e in &p.portfolio_a.coefficients {
+        if e.column < d.columns && e.value.is_negative() {
+            protected[e.column] = true;
+        }
+    }
+    let mut active = vec![false; d.scopes.len()];
+    let point = direction::contact(&model);
+    let activity = evaluate(&model, &vec![Q::zero(); d.columns], &point)?.2;
+    let mut parts = Vec::new();
+    let groups = components(&model, Some(&p.portfolio_a));
+    let count = groups.len();
+    for group in groups {
+        check_deadline()?;
+        if group.scopes.is_empty() {
+            continue;
+        }
+        let required = group.scopes.iter().any(|&s| {
+            d.scopes[s].legs.iter().any(|leg| protected[leg.column])
+        });
+        if !required {
+            if group.rows.iter().all(|&r| !q_lt(&activity[r], &model.bounds[r])) {
+                continue;
+            }
+            let local = group.domain(&model);
+            // The relaxed LP may give inconsistent joint events. Accept
+            // the reconstructed dual only after testing all products.
+            let ends = match fill_orientations(&local) {
+                Some(ends) => ends,
+                None => local.scopes.iter().map(|s| vec![false; s.legs.len()]).collect(),
+            };
+            let witness = linear(&local, &ends, true)?;
+            if let Some(support) = witness {
+                parts.push(Marginal {
+                    scopes: group.scopes,
+                    support,
+                    cursor: 0,
+                    end: Q::zero(),
+                });
+                continue;
+            }
+        }
+        for s in group.scopes {
+            active[s] = true;
+        }
+    }
+    if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
+        eprintln!("direction components: {count}, active scopes {} of {}", active.iter().filter(|v| **v).count(), active.len());
+    }
+    if active.iter().any(|v| *v) {
+        Ok(Reduction::Active(active))
+    } else {
+        couple(point, parts).map(Reduction::Stationary)
+    }
 }
 
 pub(super) fn feasible(d: &FactoredDomain) -> Result<Support> {
@@ -206,7 +312,7 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
     let zero = vec![Q::zero(); d.columns];
     let activity = evaluate(d, &zero, &contact)?.2;
     let mut parts = Vec::new();
-    for group in components(d) {
+    for group in components(d, None) {
         check_deadline()?;
         if group
             .rows
@@ -241,6 +347,10 @@ pub(super) fn orientations(d: &FactoredDomain) -> Option<Vec<Vec<bool>>> {
     if !d.atoms.is_empty() {
         return None;
     }
+    fill_orientations(d)
+}
+
+fn fill_orientations(d: &FactoredDomain) -> Option<Vec<Vec<bool>>> {
     let mut polarities = Vec::new();
     for scope in &d.scopes {
         let mut edges = vec![Vec::new(); scope.legs.len()];
@@ -284,7 +394,7 @@ pub(super) fn orientations(d: &FactoredDomain) -> Option<Vec<Vec<bool>>> {
     Some(polarities)
 }
 
-fn linear(d: &FactoredDomain, suffix: &[Vec<bool>]) -> Result<Option<Support>> {
+fn linear(d: &FactoredDomain, suffix: &[Vec<bool>], screen: bool) -> Result<Option<Support>> {
     // Bound each row price by one. The dual then pays unit cost for any
     // violated mass, and a zero optimum is exact feasibility.
     let mut matrix = Rows::default();
@@ -294,11 +404,26 @@ fn linear(d: &FactoredDomain, suffix: &[Vec<bool>]) -> Result<Option<Support>> {
     }
     let mut cost = Vec::new();
     let events = direction::price_worlds(&mut matrix, &mut cost, d, None)?;
-    let lp = matrix.minimize(cost, &mut GrowingMaster::default())?;
+    let lp = if screen {
+        // A failed numerical basis cannot justify elimination. Keep
+        // that component rather than pivoting a rational tableau.
+        let native = cost.len();
+        let (a, b, c) = matrix.standard(cost);
+        let Some(face) = crate::sparse_portfolio::numerical::checked_face(&a, &b, &c, native, true)? else {
+            return Ok(None);
+        };
+        face
+    } else {
+        matrix.minimize(cost, &mut GrowingMaster::default())?
+    };
     if !lp.objective.is_zero() {
         return Ok(None);
     }
-    reconstruct(d, &events, &lp.dual, suffix).map(Some)
+    let law = reconstruct(d, &events, &lp.dual, suffix)?;
+    if screen && !meets_rows(d, &law)? {
+        return Ok(None);
+    }
+    Ok(Some(law))
 }
 
 pub(super) fn reconstruct(
@@ -352,11 +477,17 @@ pub(super) fn reconstruct(
     couple(seed(d), parts)
 }
 
+enum Coupling {
+    Infeasible,
+    Witness(Support),
+    Separate,
+}
+
 /// Try the common-uniform coupling of the local marginals before
 /// separating joint predicates. Relax entire rows touched by atoms,
 /// including any local terms in those rows. Only a witness satisfying
 /// every original row can leave this function.
-fn coupled_witness(d: &FactoredDomain) -> Result<Option<Support>> {
+fn coupled_witness(d: &FactoredDomain) -> Result<Coupling> {
     let mut joint = vec![false; d.bounds.len()];
     let mut local = d.clone();
     for atom in local.atoms.drain(..) {
@@ -366,9 +497,20 @@ fn coupled_witness(d: &FactoredDomain) -> Result<Option<Support>> {
     for scope in &mut local.scopes {
         scope.terms.retain(|term| !joint[term.row]);
     }
+    // Removing a joint row relaxes the feasible set. An empty
+    // relaxation rules out the original system, including a proposed
+    // adverse law, without enumerating any joint world.
     let Some(candidate) = solve(&local)? else {
-        return Ok(None);
+        return Ok(Coupling::Infeasible);
     };
+    if meets_rows(d, &candidate)? {
+        Ok(Coupling::Witness(candidate))
+    } else {
+        Ok(Coupling::Separate)
+    }
+}
+
+fn meets_rows(d: &FactoredDomain, candidate: &Support) -> Result<bool> {
     let mut totals = vec![Q::zero(); d.bounds.len()];
     let zero = vec![Q::zero(); d.columns];
     for (point, mass) in candidate.points.iter().zip(&candidate.masses) {
@@ -380,10 +522,7 @@ fn coupled_witness(d: &FactoredDomain) -> Result<Option<Support>> {
             }
         }
     }
-    if totals.iter().zip(&d.bounds).any(|(a, b)| q_lt(a, b)) {
-        return Ok(None);
-    }
-    Ok(Some(candidate))
+    Ok(totals.iter().zip(&d.bounds).all(|(a, b)| !q_lt(a, b)))
 }
 
 /// Minimize total row shortfall. Centering each column by its required
@@ -407,12 +546,14 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
         );
     }
     if !d.atoms.is_empty() {
-        if let Some(witness) = coupled_witness(d)? {
-            return Ok(Some(witness));
+        match coupled_witness(d)? {
+            Coupling::Infeasible => return Ok(None),
+            Coupling::Witness(witness) => return Ok(Some(witness)),
+            Coupling::Separate => {}
         }
     }
     if let Some(suffix) = orientations(d) {
-        return linear(d, &suffix);
+        return linear(d, &suffix, false);
     }
     let contact = direction::contact(d);
     let zero = [Q::zero()];

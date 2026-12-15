@@ -67,12 +67,12 @@ pub(super) fn adverse_point(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Opti
     Some(full)
 }
 
-struct Index {
-    old: Vec<usize>,
-    new: Vec<usize>,
+pub(super) struct Index {
+    pub(super) old: Vec<usize>,
+    pub(super) new: Vec<usize>,
 }
 impl Index {
-    fn keep(mask: &[bool]) -> Self {
+    pub(super) fn keep(mask: &[bool]) -> Self {
         let mut old = Vec::new();
         let mut new = vec![0; mask.len()];
         for (i, &retain) in mask.iter().enumerate() {
@@ -83,10 +83,10 @@ impl Index {
         }
         Self { old, new }
     }
-    fn select<T: Clone>(&self, values: &[T]) -> Vec<T> {
+    pub(super) fn select<T: Clone>(&self, values: &[T]) -> Vec<T> {
         self.old.iter().map(|&i| values[i].clone()).collect()
     }
-    fn restore(&self, values: &[Q]) -> Vec<Q> {
+    pub(super) fn restore(&self, values: &[Q]) -> Vec<Q> {
         let mut full = vec![Q::zero(); self.new.len()];
         for (&i, v) in self.old.iter().zip(values) {
             full[i] = v.clone();

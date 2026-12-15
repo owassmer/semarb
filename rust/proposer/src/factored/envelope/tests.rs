@@ -638,3 +638,43 @@ fn unobserved_surplus_competes_for_depth_even_when_no_execution_is_possible_unde
     ))
     .unwrap());
 }
+
+#[test]
+fn independent_zero_directions_leave_only_the_funded_winner() {
+    let scopes = (0..3).map(|column| FactoredScope {
+        worlds: 1,
+        base: vec![Q::zero()],
+        continuation: vec![Q::zero()],
+        legs: vec![FactoredLeg {
+            column,
+            cash: vec![if column == 1 { Q::one() } else { Q::one().neg() }],
+        }],
+        terms: vec![FactoredTerm {
+            world: 0, row: column, legs: vec![0], coefficient: Q::one(),
+        }],
+    }).collect();
+    let mut p = problem(scopes, vec![Q::one(); 3], 3);
+    p.portfolio_b.push(Q::one());
+    p.portfolio_a = SparseMatrix {
+        rows: 1,
+        columns: 4,
+        coefficients: (0..4).map(|column| SparseCoefficient {
+            row: 0, column, value: Q::one(),
+        }).collect(),
+    };
+    let hold = vec![Q::zero(); 3];
+    let upper = vec![Q::one(); 3];
+    let screen = |p: &FactoredProblem| support::screen(p, &hold, &upper).unwrap();
+    assert!(matches!(screen(&p), support::Reduction::Active(v) if v == [false, true, false]));
+    let law = support::feasible(&p.domain).unwrap();
+    let (_, result) = direction::incumbent(&p, &hold, &upper, 8, &law).unwrap().unwrap();
+    assert!(result.units == [Q::zero(), Q::one(), Q::zero()]);
+    assert!(result.gain.is_positive());
+    p.portfolio_a.coefficients[0].value = Q::one().neg();
+    assert!(matches!(screen(&p), support::Reduction::Active(v) if v == [true; 3]));
+    p.portfolio_a.coefficients[0].value = Q::one();
+    p.domain.scopes[1].legs[0].cash[0] = Q::zero();
+    assert!(matches!(screen(&p), support::Reduction::Stationary(_)));
+    let (_, held) = direction::incumbent(&p, &hold, &upper, 8, &law).unwrap().unwrap();
+    assert!(held.units == hold && held.upper.is_zero());
+}

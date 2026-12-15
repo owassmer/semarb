@@ -147,41 +147,88 @@ pub(super) fn incumbent(
     law: &Support,
 ) -> Result<Option<(WorstCase, Allocation)>> {
     let d = &p.domain;
-    let n = d.columns;
-    let at = hold_point(p, hold)?;
-    let mut matrix = Rows {
-        rhs: at[n..].to_vec(),
-        ..Rows::default()
+    let active = match support::screen(p, hold, upper)? {
+        support::Reduction::Stationary(witness) => {
+            return stationary(p, hold, upper, terms, witness);
+        }
+        support::Reduction::Active(mask) => mask,
     };
-    let retire: Vec<_> = hold
-        .iter()
-        .zip(upper)
-        .map(|(h, u)| h.is_positive() && h == u)
-        .collect();
-    for e in &p.portfolio_a.coefficients {
-        if e.column < n {
-            matrix.add(
-                e.row,
-                e.column,
-                if retire[e.column] {
-                    e.value.neg()
-                } else {
-                    e.value.clone()
-                },
-            );
+    let scopes = eliminate::Index::keep(&active);
+    let mut columns = vec![false; d.columns];
+    let mut rows = vec![false; d.bounds.len()];
+    for &s in &scopes.old {
+        for leg in &d.scopes[s].legs {
+            columns[leg.column] = true;
+        }
+        for term in &d.scopes[s].terms {
+            rows[term.row] = true;
         }
     }
+    for atom in &d.atoms {
+        if atom.tests.iter().any(|t| active[t.scope]) {
+            rows[atom.row] = true;
+        }
+    }
+    let at = hold_point(p, hold)?;
+    let mut resources = vec![false; p.portfolio_b.len()];
+    for e in &p.portfolio_a.coefficients {
+        if e.column < d.columns && columns[e.column] {
+            resources[e.row] = true;
+        }
+    }
+    let resources = eliminate::Index::keep(&resources);
+    let cols = eliminate::Index::keep(&columns);
+    let laws = eliminate::Index::keep(&rows);
+    let n = cols.old.len();
+    let mut local = FactoredDomain {
+        columns: n,
+        scopes: scopes.select(&d.scopes),
+        bounds: laws.select(&d.bounds),
+        atoms: d.atoms.iter().filter(|a| rows[a.row]).cloned().collect(),
+        free_wealth: d.free_wealth.clone(),
+    };
+    for scope in &mut local.scopes {
+        for leg in &mut scope.legs {
+            leg.column = cols.new[leg.column];
+        }
+        for term in &mut scope.terms {
+            term.row = laws.new[term.row];
+        }
+    }
+    for atom in &mut local.atoms {
+        atom.row = laws.new[atom.row];
+        for test in &mut atom.tests {
+            test.scope = scopes.new[test.scope];
+        }
+    }
+    let mut matrix = Rows {
+        rhs: resources.select(&at[d.columns..]),
+        ..Rows::default()
+    };
+    let retire: Vec<_> = cols.old.iter()
+        .map(|&j| hold[j].is_positive() && hold[j] == upper[j])
+        .collect();
+    for e in &p.portfolio_a.coefficients {
+        if e.column < d.columns && columns[e.column] {
+            let j = cols.new[e.column];
+            matrix.add(resources.new[e.row], j,
+                if retire[j] { e.value.neg() } else { e.value.clone() });
+        }
+    }
+    if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
+        eprintln!("direction funding: {n} of {} columns, {} rows", d.columns, matrix.rhs.len());
+    }
     let mut cost = vec![Q::zero(); n];
-    for (j, u) in upper.iter().enumerate() {
+    for (j, &original) in cols.old.iter().enumerate() {
         let cap = if retire[j] {
-            hold[j].clone()
+            hold[original].clone()
         } else {
-            u.sub(&hold[j])
+            upper[original].sub(&hold[original])
         };
         let i = matrix.push(cap);
         matrix.add(i, j, Q::one());
     }
-    let events = price_worlds(&mut matrix, &mut cost, d, Some(&retire))?;
+    let events = price_worlds(&mut matrix, &mut cost, &local, Some(&retire))?;
     let native = cost.len();
     let (matrix, rhs, cost) = matrix.standard(cost);
     if let Some(proposal) = crate::sparse_portfolio::numerical::suggest(
@@ -189,21 +236,21 @@ pub(super) fn incumbent(
         &rhs,
         &cost,
         native,
-        n + d.bounds.len(),
+        n + local.bounds.len(),
     )? {
-        let mut units = Vec::with_capacity(n);
+        let mut units = hold.to_vec();
         for (j, amount) in proposal.coordinates[..n].iter().enumerate() {
             let change = amount
                 .add(&q_div(&Q::one(), &Q::from_u64(2))?)
                 .floored()
                 .floor
                 .to_q();
-            let value = if retire[j] {
-                hold[j].sub(&change).max(&Q::zero())
+            let original = cols.old[j];
+            units[original] = if retire[j] {
+                hold[original].sub(&change).max(&Q::zero())
             } else {
-                hold[j].add(&change).min(&upper[j].floored().floor.to_q())
+                hold[original].add(&change).min(&upper[original].floored().floor.to_q())
             };
-            units.push(value);
         }
         if units != hold {
             if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
@@ -214,7 +261,7 @@ pub(super) fn incumbent(
             }
             let candidate = Direction {
                 units,
-                multipliers: proposal.coordinates[n..].to_vec(),
+                multipliers: laws.restore(&proposal.coordinates[n..]),
                 marginal: proposal.scale,
             };
             if let Some(checked) = certify(p, hold, upper, terms, law, candidate)? {
@@ -222,7 +269,18 @@ pub(super) fn incumbent(
             }
         }
     }
-    let solution = GrowingMaster::default().solve(&matrix, &rhs, &cost, native)?;
+    // Reconstruct only the selected face. If it cannot be certified,
+    // seek a feasible supporting law directly. A failed witness leaves
+    // the original problem open for the full same-law search.
+    let Some(solution) = crate::sparse_portfolio::numerical::checked_face(
+        &matrix, &rhs, &cost, native, false,
+    )?
+    else {
+        let Some(witness) = support::adverse(d, hold, upper)? else {
+            return Ok(None);
+        };
+        return stationary(p, hold, upper, terms, witness);
+    };
     if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
         eprintln!(
             "direction: {} columns, {} pivots, favorable={}",
@@ -232,7 +290,7 @@ pub(super) fn incumbent(
         );
     }
     if !solution.objective.is_negative() {
-        let projected = support::orientations(d)
+        let projected = (scopes.old.len() == d.scopes.len()).then(|| support::orientations(d)).flatten()
             .map(|ends| support::reconstruct(d, &events, &solution.dual, &ends))
             .transpose()?;
         // Dual prices already encode a candidate least-favorable law.
@@ -248,18 +306,15 @@ pub(super) fn incumbent(
         };
         return stationary(p, hold, upper, terms, witness);
     }
-    let units = solution.primal[..n]
-        .iter()
-        .enumerate()
-        .map(|(i, x)| {
-            let count = x.floored().floor.to_q();
-            if retire[i] {
-                hold[i].sub(&count)
-            } else {
-                hold[i].add(&count)
-            }
-        })
-        .collect();
+    let mut units = hold.to_vec();
+    for (i, &j) in cols.old.iter().enumerate() {
+        let count = solution.primal[i].floored().floor.to_q();
+        units[j] = if retire[i] {
+            hold[j].sub(&count)
+        } else {
+            hold[j].add(&count)
+        };
+    }
     certify(
         p,
         hold,
@@ -268,7 +323,7 @@ pub(super) fn incumbent(
         law,
         Direction {
             units,
-            multipliers: solution.primal[n..n + d.bounds.len()].to_vec(),
+            multipliers: laws.restore(&solution.primal[n..n + local.bounds.len()]),
             marginal: solution.objective.neg(),
         },
     )
@@ -282,12 +337,54 @@ fn upper_tangent(
 ) -> Result<(Vec<Q>, Q)> {
     let d = &p.domain;
     let mut slope = vec![Q::zero(); d.columns];
-    for (point, mass) in law.points.iter().zip(&law.masses) {
-        let wealth = evaluate(d, hold, point)?.0;
-        let scale = q_div(mass, &wealth)?;
-        for (g, flow) in slope.iter_mut().zip(cash(d, point)) {
-            *g = g.add(&flow.mul(&scale));
+    // The common-uniform coupling repeats each local outcome across
+    // other scopes' breakpoints. Sum mass / held wealth once, then
+    // charge each leg once per run of identical local cash flow.
+    if law.points.len() != law.masses.len() {
+        return Err(invalid("tangent support length"));
+    }
+    // The price denominator depends only on held cash flows. The
+    // original evidence rows are checked by absolute() for both laws.
+    let mut held = d.clone();
+    held.atoms.clear();
+    held.bounds.clear();
+    for scope in &mut held.scopes {
+        scope.terms.clear();
+    }
+    let mut prefix = vec![Q::zero()];
+    for (i, (point, mass)) in law.points.iter().zip(&law.masses).enumerate() {
+        check_deadline()?;
+        let wealth = evaluate(&held, hold, point)?.0;
+        prefix.push(prefix[i].add(&q_div(mass, &wealth)?));
+    }
+    for (s, scope) in d.scopes.iter().enumerate() {
+        check_deadline()?;
+        for (i, leg) in scope.legs.iter().enumerate() {
+            let mut start = 0;
+            while start < law.points.len() {
+                let point = &law.points[start];
+                let world = point.worlds[s];
+                let filled = point.fills[s][i];
+                let mut end = start + 1;
+                while end < law.points.len()
+                    && law.points[end].fills[s][i] == filled
+                    && (!filled || law.points[end].worlds[s] == world)
+                {
+                    end += 1;
+                }
+                if filled && !leg.cash[world].is_zero() {
+                    let weight = prefix[end].sub(&prefix[start]);
+                    let g = &mut slope[leg.column];
+                    *g = g.add(&leg.cash[world].mul(&weight));
+                }
+                start = end;
+            }
         }
+    }
+    if slope.iter().zip(hold).zip(upper).all(|((g, h), u)| {
+        (!g.is_positive() || h == u) && (!g.is_negative() || h.is_zero())
+    }) {
+        return Ok((vec![Q::zero(); p.portfolio_b.len()], Q::zero()));
     }
     let (_, prices, ceiling) = maximize(p, &slope, upper)?;
     Ok((prices, ceiling.sub(&q_dot(&slope, hold)?)))

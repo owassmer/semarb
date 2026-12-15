@@ -70,6 +70,7 @@ pub(super) struct Dictionary {
 enum PivotRule {
     Bland,
     Direction,
+    Screen,
 }
 
 impl Dictionary {
@@ -171,7 +172,7 @@ impl Dictionary {
             .filter(|(_, value)| **value < -NOISE);
         match rule {
             PivotRule::Bland => eligible.next(),
-            PivotRule::Direction => eligible.min_by(|a, b| a.1.total_cmp(b.1)),
+            PivotRule::Direction | PivotRule::Screen => eligible.min_by(|a, b| a.1.total_cmp(b.1)),
         }
         .map(|(column, _)| column)
     }
@@ -204,7 +205,7 @@ impl Dictionary {
                         a.1.total_cmp(&b.1)
                             .then_with(|| match rule {
                                 PivotRule::Bland => std::cmp::Ordering::Equal,
-                                PivotRule::Direction => {
+                                PivotRule::Direction | PivotRule::Screen => {
                                     self.rows[a.0].len().cmp(&self.rows[b.0].len())
                                 }
                             })
@@ -217,6 +218,11 @@ impl Dictionary {
             let Some((i, j)) = next else {
                 return Ok(false);
             };
+            // Screening is optional. After a pass the size of the
+            // basis, leave the unresolved component in the funded LP.
+            if matches!(rule, PivotRule::Screen) && self.pivots >= self.rows.len() {
+                return Ok(false);
+            }
             if !self.pivot(i, j) {
                 return Ok(false);
             }
@@ -390,6 +396,21 @@ fn dyadic(value: f64) -> Option<Q> {
     let denominator =
         exact::num::PosMag::from_mag(crate::qmath::mag_pow2(power.max(shift) - power))?;
     Some(Q::from_ratio(Sign::Pos, numerator, denominator))
+}
+
+pub(crate) fn checked_face(
+    matrix: &SparseMatrix,
+    b: &[Q],
+    c: &[Q],
+    native: usize,
+    screening: bool,
+) -> Result<Option<SparseSolution>> {
+    let mut face = Dictionary::default();
+    let rule = if screening { PivotRule::Screen } else { PivotRule::Direction };
+    if !face.select(matrix, b, c, native, rule)? {
+        return Ok(None);
+    }
+    face.recover(matrix, b, c, native)
 }
 
 pub(crate) fn suggest(
