@@ -40,7 +40,6 @@ impl Anchor {
 
 #[derive(Clone, Default)]
 pub(super) struct Responses {
-    last: BTreeMap<Source, Midpoint>,
     horizons: BTreeMap<i64, Horizon>,
     anchor: Option<Anchor>,
     first_ms: Option<i64>,
@@ -239,35 +238,37 @@ impl Responses {
         now: Anchor,
         path: &Path,
         commitment: &mut Commitment,
-    ) {
+    ) -> Option<Anchor> {
         self.withdraw(series, commitment);
-        self.anchor = Some(now);
+        let previous = self.anchor.replace(now);
         self.first_ms.get_or_insert(now.at_ms);
         for (&horizon, state) in &mut self.horizons {
             state.resolve(horizon, now, path);
         }
+        previous
     }
 
     pub fn observe(
         &mut self,
         source: &Source,
         input: Option<Midpoint>,
-        anchor: &Anchor,
+        previous: Option<(Midpoint, Anchor)>,
         allocate: impl FnMut() -> Result<f64, String>,
     ) -> Result<Option<f64>, String> {
-        let Some(point) = input.filter(|t| {
-            t.value.is_finite()
-                && t.value > 0.0
-                && (t.cut < anchor.cut || (*source == Source::Publication && t.cut == anchor.cut))
-                && t.monotonic_ns <= anchor.stamp.monotonic_ns
-                && t.wall_ns <= anchor.stamp.wall_ns
-        }) else {
-            self.last.remove(source);
+        let (Some(point), Some((old, before)), Some(anchor)) = (input, previous, self.anchor)
+        else {
             return Ok(None);
         };
-        let Some(old) = self.last.insert(source.clone(), point) else {
-            return Ok(None);
+        let usable = |p: Midpoint, a: Anchor| {
+            p.value.is_finite()
+                && p.value > 0.0
+                && (p.cut < a.cut || (*source == Source::Publication && p.cut == a.cut))
+                && p.monotonic_ns <= a.stamp.monotonic_ns
+                && p.wall_ns <= a.stamp.wall_ns
         };
+        if !usable(point, anchor) || !usable(old, before) {
+            return Ok(None);
+        }
         if point.cut <= old.cut
             || point.wall_ns < old.wall_ns
             || point.monotonic_ns <= old.monotonic_ns
@@ -358,7 +359,6 @@ impl Responses {
         remove: &impl Fn(&Source) -> bool,
         commitment: &mut Commitment,
     ) -> bool {
-        self.last.retain(|source, _| !remove(source));
         let mut changed = false;
         for (&h, state) in &mut self.horizons {
             state.pending.retain(|_, trials| {
@@ -433,7 +433,7 @@ fn publish(
 // and replaces any still-live forecasts from that same source.
 #[derive(Default, Clone)]
 pub(super) struct Network {
-    order: BTreeMap<u128, Series>,
+    order: BTreeMap<(u64, u128), Series>,
     latest: BTreeMap<Series, (u128, Anchor)>,
     dependents: BTreeMap<Series, BTreeSet<Series>>,
     live: BTreeMap<Series, BTreeSet<Series>>,
@@ -449,9 +449,35 @@ impl Public {
     }
 
     pub(super) fn invalidate_publisher(&mut self, series: &Series) {
+        // The same corrected measurement trained the book basis and
+        // the signed responses. Retire only this publisher's incident rows.
+        let start = (series.clone(), String::new(), (Vec::new(), Vec::new()));
+        let keys = self
+            .basis
+            .range(start.clone()..)
+            .take_while(|((s, ..), _)| s == series)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in keys {
+            self.basis.remove(&id);
+            self.commitment.set(lead_id(b"basis", &id), None);
+        }
+        for rows in [&mut self.coherence, &mut self.studies] {
+            let keys = rows
+                .range(start.clone()..)
+                .take_while(|((s, ..), _)| s == series)
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            for id in keys {
+                if rows.remove(&id).is_some_and(|c| c.is_promoted()) {
+                    self.commitment.set(lead_id(b"coherence", &id), None);
+                }
+            }
+        }
+        self.leads.record(series);
         let net = &mut self.network;
-        if let Some((id, _)) = net.latest.remove(series) {
-            net.order.remove(&id);
+        if let Some((id, old)) = net.latest.remove(series) {
+            net.order.remove(&(old.cut, id));
         }
         net.live.remove(series);
         let key = Source::Stream(series.clone());
@@ -464,18 +490,17 @@ impl Public {
         }
         if let Some(mut old) = self.responses.remove(series) {
             old.withdraw(series, &mut self.commitment);
-            self.leads.record(series);
         }
     }
 
     pub(super) fn propagate(&mut self, series: &Series, now: Anchor) -> Result<(), String> {
         let net = &mut self.network;
         net.generation += 1;
-        net.order.insert(net.generation, series.clone());
+        net.order.insert((now.cut, net.generation), series.clone());
         let Some((id, old)) = net.latest.insert(series.clone(), (net.generation, now)) else {
             return Ok(());
         };
-        net.order.remove(&id);
+        net.order.remove(&(old.cut, id));
         let mut targets = net
             .live
             .remove(series)
@@ -488,9 +513,13 @@ impl Public {
             && now.stamp.wall_ns >= old.stamp.wall_ns
             && i128::from(now.at_ms) * 1_000_000 <= i128::from(now.stamp.wall_ns);
         if change != 0.0 && causal {
+            // A receipt can contain thousands of simultaneous publications.
+            // None can predict another on that cut. Query the open upper
+            // endpoint directly instead of constructing all same-cut pairs.
             targets.extend(
                 net.order
-                    .range((id + 1)..net.generation)
+                    .range((old.cut, id + 1)..(now.cut, 0))
+                    .filter(|((_, generation), _)| *generation > id)
                     .map(|(_, target)| target.clone()),
             );
         }

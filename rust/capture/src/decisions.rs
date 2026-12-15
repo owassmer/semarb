@@ -266,12 +266,50 @@ fn persist(pending: PendingSubmission, writer: &TapeWriter, publication: &mut Pu
     }
 }
 
-pub(crate) fn serve(submissions: Submissions, writer: Arc<TapeWriter>, stop: StopSignal, mut publication: Publication) {
-    if let Err(err) =
-        crate::orders::serve_records(submissions, &stop, |request| persist(request, &writer, &mut publication))
-    {
-        eprintln!("capture: derived record listener failed: {err}");
-        stop.trigger("decision_listener_failed");
+pub(crate) fn serve(
+    submissions: Submissions,
+    writer: Arc<TapeWriter>,
+    stop: StopSignal,
+    mut publication: Publication,
+    preparation: Option<crate::orders::prepare::Context>,
+) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<PendingSubmission>(1);
+    let grants = publication.grants.clone();
+    let tape = writer.clone();
+    let worker = std::thread::Builder::new().name("custody-prepare".into()).spawn(move || {
+        let Some(mut context) = preparation else { return };
+        for pending in rx {
+            let result = serde_json::from_slice(&pending.payload)
+                .map_err(|_| "malformed_grant_preparation".to_owned())
+                .and_then(|request| context.prepare(&tape, &grants, request))
+                .and_then(|reply| serde_json::to_string(&reply).map_err(|err| err.to_string()));
+            match result {
+                Ok(body) => { let _ = pending.reply(true, &body); }
+                Err(reason) => { let _ = pending.reply(false, &reason); }
+            }
+        }
+    });
+    #[derive(Deserialize)]
+    struct Header { kind: String }
+    let result = crate::orders::serve_records(submissions, &stop, |pending| {
+        if matches!(serde_json::from_slice::<Header>(&pending.payload), Ok(h) if h.kind == "prepare_grant") {
+            if let Err(error) = tx.try_send(pending) {
+                let pending = match error {
+                    std::sync::mpsc::TrySendError::Full(p) | std::sync::mpsc::TrySendError::Disconnected(p) => p,
+                };
+                let _ = pending.reply(false, "custody_preparation_unavailable");
+            }
+        } else {
+            persist(pending, &writer, &mut publication);
+        }
+    });
+    if let Err(error) = result {
+        eprintln!("decision records: {error}");
+        stop.trigger("decision_record_failed");
+    }
+    drop(tx);
+    if let Ok(handle) = worker {
+        let _ = handle.join();
     }
 }
 

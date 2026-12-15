@@ -92,7 +92,7 @@ fn an_order_the_venue_states_open_at_the_tape_start_is_held_and_its_cancel_admit
         host: None,
         credential_account: String::new(),
         credentialed: false,
-        sessions: BTreeMap::new(),
+        sessions: Default::default(),
     };
     if let Err(refusal) = wire_request(view, &request, &local) {
         panic!("the gate refuses the held order's cancel: {}", refusal.reason);

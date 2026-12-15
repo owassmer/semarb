@@ -1,0 +1,301 @@
+//! Preparation is a read of the live ledger, never a reservation. All
+//! members of a column share one validity check and one custody prefix.
+use super::*;
+use crate::decisions::grants::Shared;
+use exact::name::Agreement;
+use intake::execution::GrantReady;
+use std::collections::BTreeSet;
+use view::encoding::{decode_all, GrantTrigger};
+use view::state::CustodyBinding;
+use view::Exercise;
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub(crate) enum Request {
+    #[serde(rename = "prepare_grant")]
+    Prepare { seq: u64, requests: Vec<Vec<u8>> },
+}
+
+pub(crate) struct Context {
+    pub ledger: Ledger,
+    pub credentials: Arc<Credentials>,
+    pub catalog: CatalogClient,
+    pub stop: StopSignal,
+}
+
+pub(crate) struct Slot {
+    template: std::sync::Mutex<Arc<Exercise>>,
+    pub(super) cancel: bool,
+    pub(super) wire: PreparedSubmission,
+    pub(super) account: String,
+    group: Arc<[Evidence]>,
+}
+
+struct Evidence {
+    binding: CustodyBinding,
+    venue: Arc<CustodyBinding>,
+    expires: u64,
+    prepared_at: u64,
+    until: Option<UtcInstant>,
+}
+
+impl Slot {
+    /// The template is allocated before publication. Bind it once and share
+    /// that exact exercise through admission, retry and the durable audit.
+    pub(super) fn exercise(&self, trigger: &GrantTrigger<'_>) -> Result<Arc<Exercise>, &'static str> {
+        let mut template = self.template.try_lock().map_err(|_| "grant_in_use")?;
+        if template.request.deadline_monotonic_ns == 0 {
+            trigger.apply(Arc::get_mut(&mut template).ok_or("unbound_grant_shared")?)?;
+        } else if !trigger.same_witness(&template) {
+            return Err("grant_witness_changed");
+        }
+        Ok(Arc::clone(&template))
+    }
+
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
+        check_group(&self.group)
+    }
+}
+
+fn check_group(group: &[Evidence]) -> Result<(), &'static str> {
+        let now = clock::now();
+        let at = utc_from_wall_ns(now.wall_ns);
+        for evidence in group {
+            if !evidence.binding.current() || !evidence.venue.current() {
+                return Err("custody_evidence_changed");
+            }
+            if now.monotonic_ns >= evidence.expires || now.wall_ns < evidence.prepared_at
+                || evidence.until.as_ref().is_some_and(|end| at.starts_at_or_after(end))
+            {
+                return Err("prepared_evidence_expired");
+            }
+        }
+        Ok(())
+}
+
+fn listings(view: &View, request: &OrderRequest) -> Result<Vec<Agreement>, &'static str> {
+    match &request.act {
+        Act::Cancel { .. } => Ok(Vec::new()),
+        Act::Enter { listing, .. } => Ok(vec![listing.clone()]),
+        Act::RfqQuote { listing, rfq_id, rfq_cut, observed, .. } => {
+            let tender = view.open_rfqs().get(&(request.origin.clone(), rfq_id.clone()))
+                .ok_or("unknown_rfq_id")?;
+            if tender.cut != *rfq_cut || tender.stamp != *observed || tender.listing != *listing
+                || tender.action != view::RfqAction::Created
+            {
+                return Err("rfq_evidence_changed");
+            }
+            let mut all = vec![listing.clone()];
+            for leg in &tender.details.legs {
+                all.push(leg.listing.clone().ok_or("unbound_rfq_leg")?);
+            }
+            Ok(all)
+        }
+    }
+}
+
+fn earlier(until: &mut Option<UtcInstant>, next: &UtcInstant) {
+    if until.as_ref().is_none_or(|old| old.starts_at_or_after(next)) {
+        *until = Some(next.clone());
+    }
+}
+
+fn bind(
+    folded: &view::Folded,
+    exercise: &Exercise,
+    expires: u64,
+    creds: &Credentials,
+    failures: &BTreeMap<(String, view::Key), String>,
+    venues: &mut BTreeMap<String, (Arc<CustodyBinding>, Option<UtcInstant>)>,
+    pending: &[PendingIntent],
+) -> Result<(PreparedSubmission, String, Evidence), String> {
+    let view = &folded.view;
+    let mut request = exercise.request.clone();
+    request.deadline_monotonic_ns = expires;
+    let origin = &request.origin;
+    let now = clock::now();
+    if now.monotonic_ns >= expires {
+        return Err("decision_order_expired_or_extended".into());
+    }
+    let local = Local {
+        wall_ns: now.wall_ns,
+        monotonic_ns: now.monotonic_ns,
+        credential_account: creds.account_id(origin).to_owned(),
+        credentialed: creds.get(origin).is_some(),
+        ..Local::default()
+    };
+    let at = utc_from_wall_ns(now.wall_ns);
+    let (_, _, account) = destination(view, origin, request.account.as_deref(), &local, &at)
+        .map_err(|err| err.reason)?;
+    let targets = listings(view, &request)?;
+    let (venue, mut until) = venues.entry(origin.clone()).or_insert_with(|| {
+        let (binding, until) = view.bind_venue(origin, &at);
+        (Arc::new(binding), until)
+    }).clone();
+    for listing in &targets {
+        let key = view::scoped_key(listing.id());
+        if let Some(reason) = failures.get(&(origin.clone(), key.clone())) {
+            return Err(reason.clone());
+        }
+        if view.is_custody_only() && view.held_pin(&key).is_none_or(|pin| pin.origin != *origin) {
+            return Err("custody_listing_unbound".into());
+        }
+        let code = std::str::from_utf8(listing.id().code()).map_err(|_| "listing_code_is_not_text")?;
+        if !view.resolved_listing_by_code(origin, code).is_some_and(|l| l.agreement == *listing) {
+            return Err("listing_not_declared".into());
+        }
+        if listing == &targets[0] {
+            listing_trades(view, origin, listing)?;
+            match view.scheduled_trading_close(listing) {
+                view::ScheduledTradingClose::Declared(close) => earlier(&mut until, &close),
+                view::ScheduledTradingClose::Conflicting(_) => return Err("conflicting_trading_close".into()),
+                view::ScheduledTradingClose::Absent => {}
+            }
+        }
+        if view.payout_fix(listing).is_some_and(|fix| fix.disputed) {
+            return Err("disputed_settlement".into());
+        }
+    }
+    let wire = prepare_request_bytes(folded, &request, &local).map_err(|err| err.reason)?;
+    if let Some((decoded, debit, _)) = &wire.decoded {
+        let asset = Asset::of(Scoped::of(b"asset", wire.asset.as_bytes()));
+        let prior: Vec<_> = pending.iter().collect();
+        check_pending_funding(view, origin, &account, &asset, debit, &prior).map_err(|err| err.reason)?;
+        check_order_account(view, origin, &account, decoded, &at, &prior).map_err(|err| err.reason)?;
+        check_shard(view, origin, &account, decoded, &asset, debit, &prior).map_err(|err| err.reason)?;
+    }
+    let tender = match &request.act {
+        Act::RfqQuote { rfq_id, .. } => Some(rfq_id.as_str()),
+        Act::Enter { .. } | Act::Cancel { .. } => None,
+    };
+    let binding = view.bind_custody(origin, &account, &targets, tender);
+    Ok((wire, account, Evidence { binding, venue, expires, prepared_at: now.wall_ns, until }))
+}
+
+impl Context {
+    pub(crate) fn prepare(
+        &mut self,
+        writer: &TapeWriter,
+        grants: &Shared,
+        Request::Prepare { seq, requests }: Request,
+    ) -> Result<GrantReady, String> {
+        let mut templates = Vec::with_capacity(requests.len());
+        let mut ids = BTreeMap::new();
+        for (i, bytes) in requests.iter().enumerate() {
+            let exercise: Exercise = decode_all(bytes).map_err(|_| "malformed_grant_template")?;
+            let mut reset = exercise.clone();
+            GrantTrigger::reset(&mut reset);
+            if reset != exercise || ids.insert(exercise.request.client_order_id.clone(), i).is_some() {
+                return Err("invalid_grant_template".into());
+            }
+            templates.push(exercise);
+        }
+        let expires = {
+            let current = grants.lock().map_err(|_| "decision_publication_lost")?;
+            if current.seq != Some(seq) || current.slots != ids || templates.is_empty() {
+                return Err("grant_membership_mismatch".into());
+            }
+            templates.iter().map(|t| current.template(t)).collect::<Result<Vec<_>, _>>()?
+        };
+        let templates = Arc::new(templates);
+        let scan = templates.clone();
+        let missing = self.ledger.view_at(Seq(seq.checked_add(1).ok_or("invalid_decision_seq")?), move |v| {
+            let mut missing = BTreeSet::new();
+            if v.is_custody_only() {
+                for template in scan.iter() {
+                    let request = &template.request;
+                    if let Ok(targets) = listings(v, request) {
+                        for listing in targets {
+                            let key = view::scoped_key(listing.id());
+                            if v.held_pin(&key).is_none_or(|pin| pin.origin != request.origin) {
+                                missing.insert((request.origin.clone(), key));
+                            }
+                        }
+                    }
+                }
+            }
+            missing
+        }).map_err(|_| "custody_ledger_ended")?;
+        let failures = pins::preload(missing, &mut self.catalog, writer, &self.ledger, &self.stop)?;
+        let creds = self.credentials.clone();
+        let work = templates.clone();
+        let (through, bound) = self.ledger.now(move |folded| {
+            folded.view.prune_custody_bindings();
+            let mut venues = BTreeMap::new();
+            let mut alternatives = BTreeMap::<u64, Vec<PendingIntent>>::new();
+            let rows = work.iter().zip(expires).map(|(exercise, expiry)| {
+                let column = exercise.request.decision.as_ref().ok_or("missing_decision_reference")?.alternative;
+                let pending = alternatives.entry(column).or_default();
+                let row = bind(folded, exercise, expiry, &creds, &failures, &mut venues, pending)?;
+                let (wire, account, _) = &row;
+                if let Some((decoded, debit, _)) = &wire.decoded {
+                    pending.push(PendingIntent {
+                        seq: folded.view.cut_u64(),
+                        origin: wire.origin.clone(), account: account.clone(),
+                        client_order_id: wire.client_order_id.clone(),
+                        asset: Asset::of(Scoped::of(b"asset", wire.asset.as_bytes())),
+                        worst_debit: debit.clone(), listing_code: Some(decoded.listing_code.clone()),
+                        position: decoded.position_commitment(), liquidity: None, released: false, acted: false,
+                    });
+                }
+                Ok::<_, String>(row)
+            }).collect::<Vec<_>>();
+            (folded.view.cut_u64(), rows)
+        }).map_err(|_| "custody_ledger_ended")?;
+        let mut result = GrantReady {
+            seq, through, orders: u64::try_from(templates.len()).map_err(|_| "grant_count_overflow")?, ready: Vec::new(), failed: BTreeMap::new(),
+        };
+        let mut groups = BTreeMap::<u64, Vec<_>>::new();
+        for (i, (template, row)) in templates.iter().zip(bound).enumerate() {
+            let column = template.request.decision.as_ref().ok_or("missing_decision_reference")?.alternative;
+            groups.entry(column).or_default().push((i, row));
+        }
+        let mut prepared = vec![None; templates.len()];
+        for rows in groups.into_values() {
+            let required = rows.len();
+            let mut evidence = Vec::new();
+            let mut members = Vec::new();
+            for (i, row) in rows {
+                match row {
+                    Ok((wire, account, binding)) => {
+                        members.push((i, wire, account));
+                        evidence.push(binding);
+                    }
+                    Err(reason) => {
+                        result.failed.insert(templates[i].request.client_order_id.clone(), reason);
+                    }
+                }
+            }
+            let failure = if members.len() == required {
+                check_group(&evidence)
+            } else {
+                Err("alternative_incomplete")
+            };
+            let group: Arc<[Evidence]> = evidence.into();
+            for (i, wire, account) in members {
+                let template = templates[i].clone();
+                let id = template.request.client_order_id.clone();
+                let slot = Arc::new(Slot {
+                    cancel: matches!(template.request.act, Act::Cancel { .. }),
+                    template: std::sync::Mutex::new(Arc::new(template)),
+                    wire,
+                    account,
+                    group: group.clone(),
+                });
+                if let Err(reason) = failure {
+                    result.failed.insert(id, reason.into());
+                } else {
+                    result.ready.push(id);
+                    prepared[i] = Some(slot);
+                }
+            }
+        }
+        let mut current = grants.lock().map_err(|_| "decision_publication_lost")?;
+        if current.seq != Some(seq) || current.consumed() || !current.prepared.is_empty() {
+            return Err("decision_superseded_or_consumed".into());
+        }
+        current.prepared = prepared;
+
+        Ok(result)
+    }
+}

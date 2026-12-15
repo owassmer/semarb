@@ -62,7 +62,6 @@ struct BookMeta {
     quote: Option<String>,
     asset_pair: bool,
     direct_series: Option<Vec<u8>>,
-    has_legs: bool,
 }
 
 fn param_value<'a>(params: &'a [Param], label: &[u8]) -> Option<&'a ParamValue> {
@@ -91,10 +90,9 @@ fn param_text(params: &[Param], label: &[u8]) -> Option<String> {
 
 fn extract_book_meta(params: &[Param], has_legs: bool) -> BookMeta {
     if has_legs {
-        return BookMeta {
-            has_legs: true,
-            ..BookMeta::default()
-        };
+        // A combined payoff has no declared one-to-one basis. Its
+        // observed price remains eligible for prospective discovery.
+        return BookMeta::default();
     }
     let asset_pair = [b"base_currency".as_slice(), b"quote_currency"]
         .iter()
@@ -116,7 +114,6 @@ fn extract_book_meta(params: &[Param], has_legs: bool) -> BookMeta {
         quote,
         asset_pair,
         direct_series,
-        has_legs: false,
     }
 }
 
@@ -195,6 +192,68 @@ struct Midpoint {
     cut: u64,
     wall_ns: u64,
     monotonic_ns: u64,
+}
+
+type Book = (String, Key);
+
+/// One midpoint per book vintage shared by all publisher cursors. The
+/// latest update index coalesces writes between observations. A vintage
+/// survives a later write only while a cursor can still read it.
+#[derive(Clone, Default)]
+struct Vintages {
+    through: u128,
+    readers: BTreeMap<u128, usize>,
+    history: BTreeMap<Book, BTreeMap<u128, Option<Midpoint>>>,
+}
+
+impl Vintages {
+    fn freeze(
+        &mut self,
+        generation: u128,
+        updates: &BTreeMap<u128, Book>,
+        midpoint: &impl Fn(&str, &Key) -> Option<Midpoint>,
+    ) {
+        if generation == self.through {
+            return;
+        }
+        for (&version, book) in updates.range(self.through + 1..) {
+            let history = self.history.entry(book.clone()).or_default();
+            let mut end = version;
+            let mut expired = Vec::new();
+            for &start in history.keys().rev() {
+                if self.readers.range(start..end).next().is_none() {
+                    expired.push(start);
+                }
+                end = start;
+            }
+            for start in expired {
+                history.remove(&start);
+            }
+            history.insert(version, midpoint(&book.0, &book.1));
+        }
+        self.through = generation;
+    }
+
+    fn at(&self, book: &Book, version: u128) -> Option<Midpoint> {
+        *self.history.get(book)?.range(..=version).next_back()?.1
+    }
+
+    fn advance(&mut self, old: Option<u128>) {
+        if old == Some(self.through) {
+            return;
+        }
+        if let Some(version) = old {
+            let count = self
+                .readers
+                .get_mut(&version)
+                .expect("prior publisher cursor");
+            *count -= 1;
+            if *count == 0 {
+                self.readers.remove(&version);
+            }
+        }
+        *self.readers.entry(self.through).or_default() += 1;
+    }
 }
 
 /// Live midpoint snapshot across all active books on the SHM overlay (zero static list).
@@ -333,10 +392,31 @@ struct Basis {
     eproc: EProcess,
 }
 
+/// For a quiet predictor m=0, the relative score is zero and its
+/// squared loss equals the reference loss. Keep that common increment
+/// once per publisher, including the number of nonzero trials.
+#[derive(Default, Clone, Copy)]
+struct Quiet {
+    count: u64,
+    loss: f64,
+}
+impl Quiet {
+    fn note(&mut self, r: f64) {
+        let square = r * r;
+        if square > 0.0 && square.is_finite() {
+            self.loss += square;
+            self.count += 1;
+        }
+    }
+}
+
 /// Allocate the error budget once, before the first scored observation.
 /// Book retirement and stream resets never recycle this hypothesis number.
 #[derive(Clone)]
 struct Coherence {
+    prefix: Quiet,
+    book: f64,
+    available: bool,
     alpha: f64,
     last_ms: i64,
     cut: u64,
@@ -346,6 +426,18 @@ struct Coherence {
 }
 
 impl Coherence {
+    fn catch_up(&mut self, prior: Quiet, spot: f64) {
+        if !self.available {
+            return;
+        }
+        let loss = prior.loss - self.prefix.loss;
+        self.eproc.trials += prior.count - self.prefix.count;
+        self.eproc.sum_r2 += loss;
+        self.eproc.sum_e2 += loss;
+        self.last_spot = spot;
+        self.prefix = prior;
+    }
+
     fn is_promoted(&self) -> bool {
         self.eproc.is_promoted(self.alpha)
     }
@@ -393,8 +485,12 @@ pub(super) struct Public {
     latest: BTreeMap<(String, Key), u128>,
     generation: u128,
     basis: BTreeMap<(Series, String, Key), Basis>,
-    coherence: BTreeMap<(Series, String, Key), Coherence>,
+    // Only promoted edges participate in price, surface and guard walks.
+    coherence: BTreeMap<LeadId, Coherence>,
+    studies: BTreeMap<LeadId, Coherence>,
+    quiet: BTreeMap<Series, Quiet>,
     last_discovery: BTreeMap<Series, (i64, f64, u128)>,
+    vintages: Vintages,
 }
 
 type LeadId = (Series, String, Key);
@@ -463,14 +559,14 @@ impl Public {
             generation: 0,
             basis: BTreeMap::new(),
             coherence: BTreeMap::new(),
+            studies: Default::default(),
+            quiet: Default::default(),
             last_discovery: BTreeMap::new(),
+            vintages: Default::default(),
         }
     }
 
     pub(super) fn index_book(&mut self, origin: &str, key: &Key) {
-        if self.catalog.book_meta.get(key).is_some_and(|m| m.has_legs) {
-            return;
-        }
         let entry = (origin.to_owned(), key.clone());
         // One live position per book. Each series reads just the changes
         // since its previous publication, regardless of elapsed wall time.
@@ -562,6 +658,7 @@ impl Public {
     }
 
     fn invalidate_leads(&mut self, applies: impl Fn(&str, &Key) -> bool) {
+        self.vintages.history.retain(|(o, k), _| !applies(o, k));
         for (series, responses) in &mut self.responses {
             if responses.retire(series, &applies, &mut self.commitment) {
                 self.leads.record(series);
@@ -581,6 +678,7 @@ impl Public {
             }
             retained
         });
+        self.studies.retain(|(_, o, k), _| !applies(o, k));
         self.coherence.retain(|id, c| {
             let retained = keep(id);
             if !retained && c.is_promoted() {
@@ -595,11 +693,14 @@ impl Public {
         self.commitment = Commitment::default();
         self.basis.clear();
         self.coherence.clear();
+        self.studies.clear();
+        self.quiet.clear();
         self.responses.clear();
         self.network = Default::default();
         self.latest.clear();
         self.updates.clear();
         self.last_discovery.clear();
+        self.vintages = Default::default();
     }
 
     pub(super) fn retire(
@@ -642,7 +743,7 @@ impl Public {
 
     pub(super) fn digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"semarb:observation-public:v6");
+        h.update(b"semarb:observation-public:v7");
         h.update(self.nominations.to_le_bytes());
         h.update(self.commitment.root());
         h.finalize().into()
@@ -722,9 +823,7 @@ impl Public {
             }
             for cell in view.market.cells() {
                 let key = scoped_key(cell.listing.id());
-                if !self.catalog.book_meta.get(&key).is_some_and(|m| m.has_legs) {
-                    self.index_book(&cell.origin, &key);
-                }
+                self.index_book(&cell.origin, &key);
             }
         }
         for event in events {
@@ -744,9 +843,7 @@ impl Public {
             } = event
             {
                 let key = scoped_key(listing.id());
-                if !self.catalog.book_meta.get(&key).is_some_and(|m| m.has_legs) {
-                    self.index_book(origin, &key);
-                }
+                self.index_book(origin, &key);
             }
         }
         self.record_at(
@@ -890,8 +987,15 @@ impl Public {
                 self.last_discovery
                     .insert(series.clone(), (at_ms, spot, self.generation));
                 let r_series = prev_disc.map(|(_, ps, _)| (spot / ps).ln());
+                let clock = self.quiet.entry(series.clone()).or_default();
+                let prior_clock = *clock;
+                if let Some(r) = r_series {
+                    clock.note(r);
+                }
+                let current_clock = *clock;
                 let mut candidates = BTreeMap::new();
-                // Always advance existing non-refuted hypotheses for this series.
+                // A published basis needs a new anchor. Unpublished studies
+                // wake only on an input change and catch up in constant time.
                 let start = (series.clone(), String::new(), (Vec::new(), Vec::new()));
                 for ((_, origin, key), coh) in self
                     .coherence
@@ -904,8 +1008,10 @@ impl Public {
                 }
                 let first_change = match prev_disc {
                     Some((_, _, last)) => last + 1,
-                    None => 0,
+                    None => self.generation + 1,
                 };
+                self.vintages
+                    .freeze(self.generation, &self.updates, &midpoint);
                 let responses = self.responses.entry(series.clone()).or_default();
                 let anchor = response::Anchor {
                     cut,
@@ -913,23 +1019,31 @@ impl Public {
                     at_ms,
                     spot,
                 };
-                responses.resolve(&series, anchor, path, &mut self.commitment);
+                let prior = responses.resolve(&series, anchor, path, &mut self.commitment);
                 let publication = anchor.point();
-                responses.observe(&Source::Publication, Some(publication), &anchor, || {
-                    allocate(risk, &mut self.nominations)
-                })?;
+                responses.observe(
+                    &Source::Publication,
+                    Some(publication),
+                    prior.map(|a| (a.point(), a)),
+                    || allocate(risk, &mut self.nominations),
+                )?;
                 for (_, pair) in self.updates.range(first_change..) {
-                    let source = midpoint(&pair.0, &pair.1);
+                    let source = self.vintages.at(pair, self.generation);
+                    let before = prior.zip(prev_disc).and_then(|(a, (_, _, generation))| {
+                        self.vintages.at(pair, generation).map(|point| (point, a))
+                    });
                     let previous = responses.observe(
                         &Source::Book(pair.0.clone(), pair.1.clone()),
                         source,
-                        &anchor,
+                        before,
                         || allocate(risk, &mut self.nominations),
                     )?;
                     if !declared_set.contains(pair) {
                         candidates.insert(pair.clone(), Some((source, previous)));
                     }
                 }
+                self.vintages
+                    .advance(prev_disc.map(|(_, _, version)| version));
                 responses.commit(&series, &mut self.commitment);
                 self.propagate(&series, anchor)?;
                 for ((origin, key), change) in candidates {
@@ -937,36 +1051,43 @@ impl Public {
                         Some(row) => row,
                         None => (midpoint(&origin, &key), None),
                     };
-                    let Some(t) = source else {
-                        continue;
-                    };
-                    if t.cut >= cut || t.wall_ns > stamp.wall_ns || t.value <= 0.0 {
-                        continue;
-                    }
-                    let ratio = t.value / spot;
                     let coh_key = (series.clone(), origin, key);
-                    if let Some(coh) = self.coherence.get_mut(&coh_key) {
-                        if !coh.eproc.refuted && (coh.cut == 0 || coh.last_ms < at_ms) {
-                            let was_live = coh.is_promoted();
-                            if coh.last_spot > 0.0 && coh.last_ratio > 0.0 {
-                                let r = (spot / coh.last_spot).ln();
-                                let old_b = coh.last_ratio * coh.last_spot;
-                                let m = (t.value / old_b).ln();
-                                coh.eproc.update(r, m, coh.alpha);
+                    let source = source
+                        .filter(|t| t.cut < cut && t.wall_ns <= stamp.wall_ns && t.value > 0.0);
+                    let live = self.coherence.remove(&coh_key);
+                    let was_live = live.is_some();
+                    if let Some(mut coh) = live.or_else(|| self.studies.remove(&coh_key)) {
+                        if !coh.eproc.refuted {
+                            if let Some((_, prior_spot, _)) = prev_disc {
+                                coh.catch_up(prior_clock, prior_spot);
                             }
-                            coh.last_ms = at_ms;
-                            coh.cut = t.cut;
-                            coh.last_spot = spot;
-                            coh.last_ratio = ratio;
-                            let promoted = coh.is_promoted();
-                            if promoted || was_live {
-                                self.commitment.set(
-                                    lead_id(b"coherence", &coh_key),
-                                    promoted.then(|| coherence_value(coh)),
-                                );
+                            coh.available = source.is_some();
+                            if let Some(t) = source {
+                                let r = (spot / coh.last_spot).ln();
+                                let movement = (t.value / coh.book).ln();
+                                coh.eproc.update(r, movement, coh.alpha);
+                                coh.last_ms = at_ms;
+                                coh.cut = t.cut;
+                                coh.book = t.value;
+                                coh.last_spot = spot;
+                                coh.last_ratio = t.value / spot;
+                                coh.prefix = current_clock;
                             }
                         }
-                    } else {
+                        let promoted = coh.available && coh.is_promoted();
+                        if promoted || was_live {
+                            self.commitment.set(
+                                lead_id(b"coherence", &coh_key),
+                                promoted.then(|| coherence_value(&coh)),
+                            );
+                        }
+                        if promoted {
+                            self.coherence.insert(coh_key, coh);
+                        } else {
+                            self.studies.insert(coh_key, coh);
+                        }
+                    } else if let Some(t) = source {
+                        let ratio = t.value / spot;
                         let (Some(r), Some(pb)) = (r_series, previous) else {
                             continue;
                         };
@@ -976,10 +1097,13 @@ impl Public {
                         let error = (t.value / pb).ln() - r;
                         if error * error < r * r {
                             let alpha = allocate(risk, &mut self.nominations)?;
-                            self.coherence.insert(
+                            self.studies.insert(
                                 coh_key,
                                 Coherence {
                                     alpha,
+                                    prefix: current_clock,
+                                    book: t.value,
+                                    available: true,
                                     last_ms: at_ms,
                                     cut: t.cut,
                                     last_spot: spot,
@@ -1487,5 +1611,76 @@ mod tests {
         public.nominations = tracking.trials;
         public.reset_basis();
         assert_eq!(public.nominations, tracking.trials);
+    }
+
+    #[test]
+    fn publisher_cursors_share_quotes_and_expire_only_unreferenced_vintages() {
+        let rows = super::super::tests::rows();
+        let book = (String::from("observed"), (vec![], vec![]));
+        let mut vintages = Vintages::default();
+        let reads = std::cell::Cell::new(0);
+        for i in 1..=4u128 {
+            let updates = BTreeMap::from([(i, book.clone())]);
+            let point = |_: &str, _: &Key| {
+                reads.set(reads.get() + 1);
+                Some(Midpoint {
+                    cut: u64::try_from(i).unwrap(),
+                    wall_ns: 0,
+                    monotonic_ns: 0,
+                    at_ms: None,
+                    value: q_f64(&rows[usize::try_from(i).unwrap()].value),
+                })
+            };
+            vintages.freeze(i, &updates, &point);
+            vintages.freeze(i, &updates, &point);
+            if i == 1 {
+                vintages.advance(None);
+                vintages.advance(None);
+            } else {
+                if i < 4 {
+                    assert_eq!(vintages.at(&book, 1).unwrap().cut, 1);
+                }
+                if i == 2 || i == 3 {
+                    vintages.advance(Some(1));
+                }
+            }
+        }
+        assert_eq!(reads.get(), 4);
+        assert!(vintages.at(&book, 1).is_none());
+        assert_eq!(vintages.at(&book, 2).unwrap().cut, 2);
+        assert_eq!(vintages.at(&book, 3).unwrap().cut, 3);
+    }
+
+    #[test]
+    fn dormant_score_catches_up_exactly_on_recorded_returns() {
+        let mut prefix = Quiet::default();
+        let mut eager = EProcess::default();
+        let rows = super::super::tests::rows();
+        let alpha = q_f64(&crate::outcome::credal::source_risk(1));
+        let mut study = Coherence {
+            alpha,
+            prefix,
+            book: 1.0,
+            available: true,
+            last_ms: 0,
+            cut: 0,
+            last_spot: q_f64(&rows[0].value),
+            last_ratio: 1.0,
+            eproc: EProcess::default(),
+        };
+        let mut spot = study.last_spot;
+        for row in &rows[1..] {
+            let now = q_f64(&row.value);
+            let r = (now / spot).ln();
+            prefix.note(r);
+            eager.update(r, 0.0, alpha);
+            spot = now;
+        }
+        study.catch_up(prefix, spot);
+        assert_eq!(study.eproc.trials, eager.trials);
+        assert_eq!(study.eproc.sum_e2, eager.sum_e2);
+        assert_eq!(study.eproc.sum_r2, eager.sum_r2);
+        assert_eq!(study.eproc.log_e, eager.log_e);
+        assert_eq!(study.last_spot, spot);
     }
 }

@@ -134,7 +134,8 @@ struct Reading {
     error: f64,
 }
 
-/// Claims on a common declared publisher, series, sampling window and rounding law.
+/// Claims on one measured statistic. Contract rounding belongs to the
+/// individual reading and is pulled back before the shared draw is priced.
 struct Group {
     calibrated: Calibrated,
     readings: Vec<Reading>,
@@ -157,16 +158,60 @@ struct Atom {
 #[derive(Default)]
 pub(super) struct Joint(BTreeMap<GroupKey, Group>);
 
+impl Program {
+    pub(super) fn measurement(&self) -> Self {
+        let mut raw = self.clone();
+        raw.places = None;
+        raw
+    }
+}
+
+// On the raw axis each reported knot contributes two transitions, into
+// and out of equality. Coincident transitions skip unattainable prices.
+// At a half tick either neighboring award remains possible.
+fn raw_regions(
+    law: &super::observation::Law,
+    regions: ClaimRegions,
+) -> Result<ClaimRegions, Refusal> {
+    if law.program.places.is_none() {
+        return Ok(regions);
+    }
+    let mut edges = Vec::new();
+    for k in &regions.knots {
+        edges.push(law.boundary(k, true)?);
+        edges.push(law.boundary(k, false)?);
+    }
+    let mut knots = Vec::new();
+    let mut cells = vec![regions.cells[0].clone()];
+    let mut start = 0;
+    while start < edges.len() {
+        let boundary = &edges[start];
+        let mut end = start + 1;
+        while end < edges.len() && &edges[end] == boundary {
+            end += 1;
+        }
+        knots.push(boundary.clone());
+        let mut tie = regions.cells[start].clone();
+        tie.extend_from_slice(&regions.cells[end]);
+        cells.push(tie);
+        cells.push(regions.cells[end].clone());
+        start = end;
+    }
+    Ok(ClaimRegions { knots, cells })
+}
+
 impl Joint {
     pub(super) fn add(
         &mut self,
         series: Series,
-        calibrated: Calibrated,
+        mut calibrated: Calibrated,
         origins: &[String],
         key: Key,
         regions: ClaimRegions,
         error: f64,
-    ) {
+    ) -> Result<(), Refusal> {
+        let regions = raw_regions(&calibrated.law, regions)?;
+        calibrated.law.program.places = None;
         let group = self
             .0
             .entry((series, calibrated.law.program.clone()))
@@ -181,6 +226,7 @@ impl Joint {
             regions,
             error,
         });
+        Ok(())
     }
 
     #[cfg(test)]

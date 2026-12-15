@@ -14,6 +14,7 @@ struct Connecting {
 #[derive(Default)]
 pub(super) struct Pool {
     pub live: BTreeMap<String, TwsOrderSession>,
+    pub sessions: Arc<BTreeMap<String, (String, u32)>>,
     connecting: BTreeMap<String, Connecting>,
     pub waiting: Vec<(Instant, String, PendingSubmission)>,
     pub ready: bool,
@@ -71,6 +72,8 @@ impl Pool {
         self.connecting.retain(|host, dial| {
             match dial.result.try_recv() {
                 Ok(Ok(session)) => {
+                    Arc::make_mut(&mut self.sessions)
+                        .insert(host.clone(), (session.account.clone(), session.client_id));
                     self.live.insert(host.clone(), session);
                 }
                 Ok(Err(e)) => {
@@ -97,6 +100,7 @@ impl Pool {
         for (_, job) in std::mem::take(&mut self.connecting) {
             let _ = job.worker.join();
         }
+        self.sessions = Arc::default();
         std::mem::take(&mut self.live)
             .into_values()
             .flat_map(|s| s.pending.into_values().map(|(_, d)| d))
@@ -109,7 +113,7 @@ impl Pool {
     ) -> Vec<(Dispatch, DispatchResult, Option<u64>)> {
         self.ready = false;
         let mut done = Vec::new();
-        self.live.retain(|_, s| {
+        self.live.retain(|host, s| {
             let now = Instant::now();
             let mut lost = s.broken;
             if !lost {
@@ -148,6 +152,7 @@ impl Pool {
             // On timeout invalidate the stream before any reuse, especially
             // where a cancel and its original submit share a native order id.
             if lost || s.pending.values().any(|(end, _)| *end <= now) {
+                Arc::make_mut(&mut self.sessions).remove(host);
                 for (_, d) in std::mem::take(&mut s.pending).into_values() {
                     done.push((
                         d,

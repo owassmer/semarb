@@ -1636,16 +1636,19 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         key.clone(),
         evaluate_claim_regions(&range_claim).unwrap().unwrap(),
         0.0,
-    );
+    ).unwrap();
     let other = (key.0.clone(), b"threshold".to_vec());
+    // The sibling observes the same raw sample without the range's rounding.
+    let mut sibling = calibrated.clone();
+    sibling.law.program.places = None;
     joint.add(
         brti(),
-        calibrated.clone(),
+        sibling,
         std::slice::from_ref(&origin),
         other.clone(),
         evaluate_claim_regions(&bin_claim).unwrap().unwrap(),
         0.0,
-    );
+    ).unwrap();
     let issued = view::Stamp {
         wall_ns: u64::try_from(at_ms).unwrap() * 1_000_000,
         monotonic_ns: 1234,
@@ -1732,7 +1735,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
                 key.clone(),
                 regions.clone(),
                 error,
-            );
+            ).unwrap();
         }
         joint
     };
@@ -1774,7 +1777,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         binary,
         evaluate_claim_regions(&bin_claim).unwrap().unwrap(),
         0.0,
-    );
+    ).unwrap();
     separate.add(
         brti(),
         other,
@@ -1782,7 +1785,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         range,
         evaluate_claim_regions(&range_claim).unwrap().unwrap(),
         0.0,
-    );
+    ).unwrap();
     let mut laws = Vec::new();
     separate.extend(&mut laws, |reason| panic!("{reason}"));
     assert!(laws.is_empty());
@@ -2307,6 +2310,20 @@ fn empirical_return_coherence_discovers_cde_futures_and_rejects_distinct_assets(
         view::GuardSource::Book { listing, .. } if listing == &cde_id
     ));
     assert!(price.model.unwrap().cdf(law.reference).0 < law.band(law.reference).0);
+    let correction = Event::StreamTick {
+        party: Party::of(Scoped::of(&s.publisher.0, &s.publisher.1)),
+        quantity: Quantity::of(Scoped::of(&s.publisher.1, &s.id)),
+        stream_label: f_spec.series.id.clone(),
+        valid_at: Some(instant(last_ms)),
+        unit: head.units[&s].clone(),
+        value: Q::one(),
+    };
+    head.observe(&correction).unwrap();
+    seq += 1;
+    head.public.record(&folded, &[correction], seq, stamp(last_ms + 501, seq), &head.paths, &head.units).unwrap();
+    head.public.check_commitment();
+    assert!(!head.public.at(&folded, &head.units).lead_inputs(&s)
+        .contains(&(String::from("coinbase"), scoped_key(cde_id.id()))));
 }
 
 #[test]
@@ -2653,6 +2670,10 @@ fn check_response(delayed: bool) {
     let mut late = Head::new(&risk());
     let mut view = view::Folded::default();
     let id = exact::name::Agreement::of(Scoped::of(b"response control", b"reciprocal"));
+    // A composite book can lead a fixing without a declared linear basis.
+    for observer in [&mut head, &mut late] {
+        observer.public.declare_listing(&id, &[], true);
+    }
     let mut seq = 0;
     let mut issued = 0;
     let mut frozen: Option<(f64, f64, f64)> = None;

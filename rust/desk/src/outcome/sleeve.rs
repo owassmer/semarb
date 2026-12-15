@@ -113,6 +113,45 @@ impl SleeveOrderRecord {
     }
 }
 
+/// A policy's portfolio comparison, shared by every leg it authorizes.
+/// Monetary and log-growth bounds are exact ratios. They are never summed
+/// across legs or included in keeper cash.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForecastAttribution {
+    pub cut: u64,
+    pub digest: String,
+    pub revision: String,
+    pub comparison_id: String,
+    pub issued_monotonic_ns: u64,
+    pub valid_until_ns: Option<u64>,
+    pub branch: Option<usize>,
+    pub same_law_log_growth_lower: Option<String>,
+    pub modeled_discounted_net_lower_usd: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AttributedOrder {
+    #[serde(flatten)]
+    pub leg: SleeveOrderRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<ForecastAttribution>,
+}
+
+// The WAL uses arbitrary-precision JSON. Serde flatten buffers numeric
+// tokens as maps, so decode the original leg through the JSON number reader.
+impl<'de> Deserialize<'de> for AttributedOrder {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut row = serde_json::Value::deserialize(deserializer)?;
+        let forecast = row.as_object_mut()
+            .and_then(|object| object.remove("forecast"))
+            .map(serde_json::from_value)
+            .transpose().map_err(D::Error::custom)?;
+        let leg = serde_json::from_value(row).map_err(D::Error::custom)?;
+        Ok(Self { leg, forecast })
+    }
+}
+
 /// Permanent association with the WAL, independent of pending quote
 /// retirement, statistical lot matching and later grant replacement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +159,8 @@ struct Commitment {
     cut: u64,
     wall_ns: u64,
     sleeves: BTreeSet<Sleeve>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forecast: Option<ForecastAttribution>,
 }
 
 /// One open filled lot tracked FIFO until unwound via an opposite fill or settled at final
@@ -238,7 +279,7 @@ pub struct SleeveState {
     /// Attribution for the current grant set, replaced at the same WAL boundary as
     /// capture's grants. A bilateral quote has two legs under one client ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    policy: BTreeMap<String, Vec<SleeveOrderRecord>>,
+    policy: BTreeMap<String, Vec<AttributedOrder>>,
     /// Keep orders across restarts and late fills. Only keeper evidence retires them.
     pub pending_orders: BTreeMap<String, SleeveOrderRecord>,
     /// Only bilateral quotes have a second contingent outcome. Both
@@ -282,7 +323,7 @@ impl SleeveLedger {
     }
 
     pub fn attributed_sides(&self) -> impl Iterator<Item = &SleeveOrderRecord> {
-        self.pending_sides().chain(self.policy.values().flatten())
+        self.pending_sides().chain(self.policy.values().flatten().map(|order| &order.leg))
     }
 
     /// Publication and submission are serialized by capture. The next publication
@@ -291,17 +332,20 @@ impl SleeveLedger {
     pub fn observe_receipt(&mut self, receipt: &Receipt) -> Result<(), String> {
         match receipt {
             Receipt::AttributedDecision { orders } => {
-                let legs: Vec<SleeveOrderRecord> = serde_json::from_str(orders)
+                let legs: Vec<AttributedOrder> = serde_json::from_str(orders)
                     .map_err(|e| format!("invalid order attribution: {e}"))?;
-                if legs.iter().any(SleeveOrderRecord::missing_complement) {
+                if legs.iter().any(|order| order.leg.missing_complement()) {
                     return Err("short order without declared complementary payoff".into());
                 }
-                if !self.policy.is_empty() {
-                    self.policy.clear();
+                let mut policy = BTreeMap::<String, Vec<AttributedOrder>>::new();
+                for order in legs {
+                    let sides = policy.entry(order.leg.client_order_id.clone()).or_default();
+                    if sides.first().is_some_and(|first| first.forecast != order.forecast) {
+                        return Err("conflicting forecast attribution for one order".into());
+                    }
+                    sides.push(order);
                 }
-                for leg in legs {
-                    self.policy.entry(leg.client_order_id.clone()).or_default().push(leg);
-                }
+                self.policy = policy;
             }
             Receipt::Began { .. } | Receipt::Stopped { .. } | Receipt::EconomicDecision => {
                 if !self.policy.is_empty() {
@@ -378,13 +422,15 @@ impl SleeveLedger {
                             cut: step.cut,
                             wall_ns: step.stamp.wall_ns,
                             sleeves: BTreeSet::new(),
+                            forecast: None,
                         });
                     }
                     let state = &mut **self;
                     let Some(legs) = state.policy.get(client_order_id) else {
                         continue;
                     };
-                    if !legs.iter().all(|leg| {
+                    if !legs.iter().all(|order| {
+                        let leg = &order.leg;
                         leg.origin == *origin && leg.account == *account
                             && listing.as_ref().is_none_or(|l| leg.listing == scoped_key(l.id()))
                             && order_intent.is_none_or(|intent| {
@@ -397,10 +443,11 @@ impl SleeveLedger {
                         if commitment.cut != step.cut {
                             continue;
                         }
-                        commitment.sleeves.extend(legs.iter().map(|leg| leg.sleeve));
+                        commitment.sleeves.extend(legs.iter().map(|order| order.leg.sleeve));
+                        commitment.forecast = legs.first().and_then(|order| order.forecast.clone());
                     }
-                    for leg in self.policy.remove(client_order_id).expect("matched policy") {
-                        self.register_order(leg);
+                    for order in self.policy.remove(client_order_id).expect("matched policy") {
+                        self.register_order(order.leg);
                     }
                 }
                 Event::OrderState {
@@ -547,10 +594,15 @@ impl SleeveLedger {
         view.release_changes_from(first).map(|release| {
             let (origin, account, asset) = release.pool();
             let recovered = self.release_wall_ns.get(&release.at).copied();
+            let mut comparisons = BTreeMap::new();
             let clients = release.clients.iter().map(|key| {
                 let sent = view.submission_cut(key);
                 let commitment = self.commitments.get(key)
                     .filter(|c| Some(c.cut) == sent && !view.held_order(key));
+                let forecast = commitment.and_then(|c| c.forecast.as_ref());
+                if let Some(f) = forecast {
+                    comparisons.insert(&f.comparison_id, f);
+                }
                 let started = commitment.map(|c| c.wall_ns);
                 let duration = recovered.zip(started)
                     .filter(|_| release.retracted_at.is_none())
@@ -561,6 +613,7 @@ impl SleeveLedger {
                     "commitment_cut": sent,
                     "commitment_wall_ns": started,
                     "tau_wall_ns": duration,
+                    "forecast_comparison": forecast.map(|f| &f.comparison_id),
                     "sleeves": commitment.map(|c| c.sleeves.iter().map(|s| s.name()).collect::<Vec<_>>()),
                 })
             }).collect::<Vec<_>>();
@@ -570,6 +623,7 @@ impl SleeveLedger {
                     .map(|b| format!("{b:02x}")).collect::<String>(),
                 "asset": asset,
                 "listing": release.listing(), "clients": clients,
+                "forecast_comparisons": comparisons,
                 "release_cut": release.at, "release_wall_ns": recovered,
                 "inventory_cut": release.inventory, "available_cut": release.available,
                 "retracted_at": release.retracted_at,
@@ -1124,7 +1178,20 @@ mod tests {
         let mut opening = vec![Event::WordStated { acting: vec!["test".into()] }, source.into_event()];
         opening.extend(statement());
         apply(&mut ledger, &mut folded, make_step(0, opening));
-        ledger.observe_receipt(&publish(&[quote(false)])).unwrap();
+        let attribution = ForecastAttribution {
+            cut: 0, digest: "recorded-control".into(), revision: "v".into(), comparison_id: "v/0".into(),
+            issued_monotonic_ns: 1, valid_until_ns: Some(2_000_000_000),
+            branch: Some(0), same_law_log_growth_lower: Some("1/100".into()),
+            modeled_discounted_net_lower_usd: None,
+        };
+        let order = AttributedOrder { leg: quote(false), forecast: Some(attribution.clone()) };
+        let issue = |orders: &[AttributedOrder]| Receipt::AttributedDecision {
+            orders: serde_json::to_string(orders).unwrap(),
+        };
+        ledger.observe_receipt(&issue(std::slice::from_ref(&order))).unwrap();
+        let conflict = AttributedOrder { leg: quote(true), forecast: None };
+        assert!(ledger.observe_receipt(&issue(&[order, conflict])).is_err());
+        ledger = serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
         let mut order = submit("account", Some(OrderIntent::BuyLong));
         if let Event::OrderSubmitted { body_sha256, .. } = &mut order.events[0] {
             *body_sha256 = Some(view::source::sha256_digest(b"order"));
@@ -1147,6 +1214,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["clients"][0]["tau_wall_ns"], 3_000_000_000_u64);
         assert_eq!(rows[0]["clients"][0]["sleeves"][0], "mve_rfq");
+        assert_eq!(rows[0]["forecast_comparisons"]["v/0"], serde_json::json!(attribution));
         assert_eq!(rows[0]["net_native"], intake::order_wire::format_ratio(&Q::zero()));
         folded.view.record_decision_receipt(5, 5);
         assert!(ledger.realized_cash(&folded.view).is_empty());
@@ -1155,6 +1223,7 @@ mod tests {
         assert_eq!(corrected[0]["retracted_at"], 5);
         assert!(corrected[0]["net_native"].is_null());
         assert!(corrected[0]["clients"][0]["tau_wall_ns"].is_null());
+        assert_eq!(corrected[0]["forecast_comparisons"]["v/0"], serde_json::json!(attribution));
     }
 
     #[test]

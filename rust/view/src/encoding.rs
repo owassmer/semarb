@@ -115,6 +115,8 @@ use crate::transition::Act;
 use crate::transition::DecisionRef;
 use crate::transition::GuardSource;
 use crate::transition::{Exercise, MarketRead};
+mod trigger;
+pub use trigger::GrantTrigger;
 use crate::transition::Op;
 use crate::transition::OrderRequest;
 use crate::transition::QuoteGuard;
@@ -2071,6 +2073,22 @@ mod tests {
         exercise.encode(&mut bytes);
         assert!(decode_all::<Exercise>(&bytes).expect("exercise") == exercise);
         assert!(decode_all::<OrderRequest>(&bytes).is_err());
+        let mut frame = Vec::new();
+        for original in [&exercise, &Exercise { request: cancel.clone(), reads: Vec::new() }] {
+            let mut template = original.clone();
+            GrantTrigger::reset(&mut template);
+            GrantTrigger::write(&mut frame, 100, 3, original.request.deadline_monotonic_ns, &original.reads);
+            assert!(decode_all::<OrderRequest>(&frame).is_err());
+            assert!(decode_all::<Exercise>(&frame).is_err());
+            let trigger = GrantTrigger::decode(&frame).unwrap().unwrap();
+            assert_eq!((trigger.seq, trigger.slot), (100, 3));
+            trigger.apply(&mut template).unwrap();
+            assert!(template == *original);
+            assert!(trigger.apply(&mut template).is_err());
+            frame.pop();
+            assert!(GrantTrigger::decode(&frame).is_err());
+        }
+        assert!(GrantTrigger::decode(&bytes).unwrap().is_none());
         let mut fresh = exercise.reads;
         fresh[0].cell_sequence += 2;
         fresh[0].cut += 1;
