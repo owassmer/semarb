@@ -1993,6 +1993,133 @@ fn parse_str_array(
     Ok(out)
 }
 
+fn symbol_extraction(origin: &str, stated: Option<&Value>) -> Result<Option<SymbolExtractSpec>, DecodeError> {
+    Ok(match stated {
+        None | Some(Value::Null) => None,
+        Some(es) => {
+            let kind = es.get("kind").and_then(Value::as_str).ok_or_else(|| {
+                DecodeError::new(origin, "venue/terms", "extract_symbols missing kind")
+            })?;
+            match kind {
+                "nested_event_markets" => Some(SymbolExtractSpec::NestedEventMarkets {
+                    events_field: es
+                        .get("events_field")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "nested_event_markets missing events_field",
+                            )
+                        })?
+                        .to_owned(),
+                    markets_field: es
+                        .get("markets_field")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "nested_event_markets missing markets_field",
+                            )
+                        })?
+                        .to_owned(),
+                    symbol_field: es
+                        .get("symbol_field")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "nested_event_markets missing symbol_field",
+                            )
+                        })?
+                        .to_owned(),
+                }),
+                "online_products" => Some(SymbolExtractSpec::OnlineProducts {
+                    array_field: es
+                        .get("array_field")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "online_products missing array_field",
+                            )
+                        })?
+                        .to_owned(),
+                    symbol_field: es
+                        .get("symbol_field")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "online_products missing symbol_field",
+                            )
+                        })?
+                        .to_owned(),
+                    status_field: es
+                        .get("status_field")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "online_products missing status_field",
+                            )
+                        })?
+                        .to_owned(),
+                    online_value: es
+                        .get("online_value")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "online_products missing online_value",
+                            )
+                        })?
+                        .to_owned(),
+                    disabled_field: es
+                        .get("disabled_field")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    allowed_quotes: parse_str_array(
+                        origin,
+                        "allowed_quotes",
+                        es.get("allowed_quotes"),
+                    )?,
+                    expiry: match es.get("expiry") {
+                        None => None,
+                        Some(stated) => {
+                            let field = stated.get("field").and_then(Value::as_str).filter(|f| !f.is_empty());
+                            let per_second = stated.get("per_second").and_then(Value::as_u64).filter(|n| *n > 0);
+                            match (field, per_second) {
+                                (Some(field), Some(per_second)) => Some((field.to_owned(), per_second)),
+                                (Some(_), None) | (None, Some(_)) | (None, None) => {
+                                    return Err(DecodeError::new(
+                                        origin,
+                                        "venue/terms",
+                                        "online_products expiry states its field and per_second",
+                                    ))
+                                }
+                            }
+                        }
+                    },
+                }),
+                other => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        format!("unsupported extract_symbols kind {other:?}"),
+                    ))
+                }
+            }
+        }
+    })
+}
+
 fn parse_feed_manifest(
     origin: &str,
     obj: &serde_json::Map<String, Value>,
@@ -2386,130 +2513,7 @@ fn parse_feed_manifest(
                     })
                 }
             };
-            let extract_symbols = match ep.get("extract_symbols") {
-                None | Some(Value::Null) => None,
-                Some(es) => {
-                    let kind = es.get("kind").and_then(Value::as_str).ok_or_else(|| {
-                        DecodeError::new(origin, "venue/terms", "extract_symbols missing kind")
-                    })?;
-                    match kind {
-                        "nested_event_markets" => Some(SymbolExtractSpec::NestedEventMarkets {
-                            events_field: es
-                                .get("events_field")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    DecodeError::new(
-                                        origin,
-                                        "venue/terms",
-                                        "nested_event_markets missing events_field",
-                                    )
-                                })?
-                                .to_owned(),
-                            markets_field: es
-                                .get("markets_field")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    DecodeError::new(
-                                        origin,
-                                        "venue/terms",
-                                        "nested_event_markets missing markets_field",
-                                    )
-                                })?
-                                .to_owned(),
-                            symbol_field: es
-                                .get("symbol_field")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    DecodeError::new(
-                                        origin,
-                                        "venue/terms",
-                                        "nested_event_markets missing symbol_field",
-                                    )
-                                })?
-                                .to_owned(),
-                        }),
-                        "online_products" => Some(SymbolExtractSpec::OnlineProducts {
-                            array_field: es
-                                .get("array_field")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    DecodeError::new(
-                                        origin,
-                                        "venue/terms",
-                                        "online_products missing array_field",
-                                    )
-                                })?
-                                .to_owned(),
-                            symbol_field: es
-                                .get("symbol_field")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    DecodeError::new(
-                                        origin,
-                                        "venue/terms",
-                                        "online_products missing symbol_field",
-                                    )
-                                })?
-                                .to_owned(),
-                            status_field: es
-                                .get("status_field")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    DecodeError::new(
-                                        origin,
-                                        "venue/terms",
-                                        "online_products missing status_field",
-                                    )
-                                })?
-                                .to_owned(),
-                            online_value: es
-                                .get("online_value")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    DecodeError::new(
-                                        origin,
-                                        "venue/terms",
-                                        "online_products missing online_value",
-                                    )
-                                })?
-                                .to_owned(),
-                            disabled_field: es
-                                .get("disabled_field")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            allowed_quotes: parse_str_array(
-                                origin,
-                                "allowed_quotes",
-                                es.get("allowed_quotes"),
-                            )?,
-                            expiry: match es.get("expiry") {
-                                None => None,
-                                Some(stated) => {
-                                    let field = stated.get("field").and_then(Value::as_str).filter(|f| !f.is_empty());
-                                    let per_second = stated.get("per_second").and_then(Value::as_u64).filter(|n| *n > 0);
-                                    match (field, per_second) {
-                                        (Some(field), Some(per_second)) => Some((field.to_owned(), per_second)),
-                                        (Some(_), None) | (None, Some(_)) | (None, None) => {
-                                            return Err(DecodeError::new(
-                                                origin,
-                                                "venue/terms",
-                                                "online_products expiry states its field and per_second",
-                                            ))
-                                        }
-                                    }
-                                }
-                            },
-                        }),
-                        other => {
-                            return Err(DecodeError::new(
-                                origin,
-                                "venue/terms",
-                                format!("unsupported extract_symbols kind {other:?}"),
-                            ))
-                        }
-                    }
-                }
-            };
+            let extract_symbols = symbol_extraction(origin, ep.get("extract_symbols"))?;
             let key_query = if let Some(query) = ep.get("key_query") {
                 let invalid = || DecodeError::new(origin, "venue/terms", "invalid key query");
                 let parameter = query["parameter"].as_str().ok_or_else(invalid)?;
@@ -2726,7 +2730,25 @@ fn parse_feed_manifest(
                     DecodeError::new(origin, "venue/terms", "ws symbols_expiring_within_secs is a count of seconds")
                 })?),
             };
+            let symbol_source = match ws.get("symbol_source") {
+                None => None,
+                Some(source) => {
+                    let invalid = || DecodeError::new(origin, "venue/terms", "invalid socket symbol source");
+                    let channels = parse_str_array(origin, "channels", source.get("channels"))?;
+                    let extract = symbol_extraction(origin, source.get("extract_symbols"))?.ok_or_else(invalid)?;
+                    let mut seen = std::collections::BTreeSet::new();
+                    if !uses_discovered_symbols || subscribe.symbols.is_empty() || channels.is_empty()
+                        || source.as_object().map(|fields| fields.len()) != Some(2)
+                        || channels.iter().any(|name| !seen.insert(name)
+                            || !rest_endpoints.iter().any(|ep| &ep.channel == name && !ep.require_auth))
+                    {
+                        return Err(invalid());
+                    }
+                    Some((channels, extract))
+                }
+            };
             ws_streams.push(WsStreamSpec {
+                symbol_source,
                 channel,
                 default_hosts,
                 server_override_key,

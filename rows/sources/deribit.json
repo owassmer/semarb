@@ -251,8 +251,6 @@
                 "deribit_price_index.eth_usd",
                 "deribit_volatility_index.btc_usd",
                 "deribit_volatility_index.eth_usd",
-                "markprice.options.btc_usd",
-                "markprice.options.eth_usd",
                 "trades.future.BTC.100ms",
                 "trades.future.ETH.100ms",
                 "trades.option.BTC.100ms",
@@ -305,6 +303,38 @@
             "uses_discovered_symbols": true,
             "wait_for_symbols": true,
             "symbols_expiring_within_secs": 604800
+          },
+          {
+            "channel": "ws/api/v2",
+            "default_hosts": ["www.deribit.com"],
+            "server_override_key": "deribit/ws/api/v2",
+            "path": "/ws/api/v2",
+            "subprotocol": null,
+            "auth_mode": "none",
+            "shards": 1,
+            "chunk_size": 100,
+            "max_symbols_per_connection": 500,
+            "uses_discovered_symbols": true,
+            "wait_for_symbols": true,
+            "symbol_source": {
+              "channels": ["rest/instruments_btc", "rest/instruments_eth", "rest/instruments_usdc"],
+              "extract_symbols": {
+                "kind": "online_products",
+                "array_field": "result",
+                "symbol_field": "price_index",
+                "status_field": "kind",
+                "online_value": "option",
+                "allowed_quotes": []
+              }
+            },
+            "subscribe": {
+              "symbols": [
+                {"jsonrpc": "2.0", "id": "$id", "method": "public/subscribe", "params": {"channels": "$topics"}}
+              ],
+              "symbol_topics": [
+                {"$join": ".", "parts": ["markprice", "options", "$symbol"]}
+              ]
+            }
           }
         ],
         "brokerage_session": null

@@ -1,0 +1,169 @@
+{
+  "tape": "20261215T0501Z",
+  "origin": "deribit",
+  "projection": "Subscription fields for two options per price index and one future per walk",
+  "pages": {
+    "rest/instruments_btc": {
+      "seq": 7919,
+      "result": [
+        {
+          "kind": "option",
+          "price_index": "btc_usd",
+          "instrument_name": "BTC-15DEC26-38000-C",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "btc_usd",
+          "instrument_name": "BTC-15DEC26-38000-P",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "future",
+          "price_index": "btc_usd",
+          "instrument_name": "BTC-PERPETUAL",
+          "is_active": true,
+          "expiration_timestamp": 32503708800000
+        }
+      ]
+    },
+    "rest/instruments_eth": {
+      "seq": 9324,
+      "result": [
+        {
+          "kind": "option",
+          "price_index": "eth_usd",
+          "instrument_name": "ETH-15DEC26-1200-C",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "eth_usd",
+          "instrument_name": "ETH-15DEC26-1200-P",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "future",
+          "price_index": "eth_usd",
+          "instrument_name": "ETH-PERPETUAL",
+          "is_active": true,
+          "expiration_timestamp": 32503708800000
+        }
+      ]
+    },
+    "rest/instruments_usdc": {
+      "seq": 11361,
+      "result": [
+        {
+          "kind": "option",
+          "price_index": "avax_usdc",
+          "instrument_name": "AVAX_USDC-15DEC26-5-C",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "avax_usdc",
+          "instrument_name": "AVAX_USDC-15DEC26-5-P",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "btc_usdc",
+          "instrument_name": "BTC_USDC-15DEC26-38000-C",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "btc_usdc",
+          "instrument_name": "BTC_USDC-15DEC26-38000-P",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "eth_usdc",
+          "instrument_name": "ETH_USDC-15DEC26-1200-C",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "eth_usdc",
+          "instrument_name": "ETH_USDC-15DEC26-1200-P",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "hype_usdc",
+          "instrument_name": "HYPE_USDC-15DEC26-52-C",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "hype_usdc",
+          "instrument_name": "HYPE_USDC-15DEC26-52-P",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "sol_usdc",
+          "instrument_name": "SOL_USDC-15DEC26-50-C",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "sol_usdc",
+          "instrument_name": "SOL_USDC-15DEC26-50-P",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "trx_usdc",
+          "instrument_name": "TRX_USDC-15DEC26-0d25-C",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "trx_usdc",
+          "instrument_name": "TRX_USDC-15DEC26-0d25-P",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "xrp_usdc",
+          "instrument_name": "XRP_USDC-15DEC26-0d7-C",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "option",
+          "price_index": "xrp_usdc",
+          "instrument_name": "XRP_USDC-15DEC26-0d7-P",
+          "is_active": true,
+          "expiration_timestamp": 1797321600000
+        },
+        {
+          "kind": "future",
+          "price_index": "1000bonk_usdc",
+          "instrument_name": "1000BONK_USDC-PERPETUAL",
+          "is_active": true,
+          "expiration_timestamp": 32503708800000
+        }
+      ]
+    }
+  }
+}

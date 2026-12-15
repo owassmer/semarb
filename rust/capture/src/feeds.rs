@@ -958,7 +958,8 @@ pub(crate) fn run_rest_manifest_poller(
             }
             let n = u64::from(ep.every_n_cycles.max(1));
             let phase = u64::from(ep.phase_offset);
-            let force_initial_symbols = ep.extract_symbols.is_some() && symbol_bus.is_empty();
+            let mut walks = symbol_bus.walks(&manifest, ep);
+            let force_initial_symbols = walks.iter().any(|walk| walk.bus.is_empty());
             if !force_initial_symbols && cycle % n != phase % n {
                 continue;
             }
@@ -977,8 +978,6 @@ pub(crate) fn run_rest_manifest_poller(
             };
 
             let catalogue = catalogue_source(host, ep);
-            let mut ep_symbols: Vec<String> = Vec::new();
-            let mut ep_seen_symbols: BTreeSet<String> = BTreeSet::new();
             let mut ep_walk_completed = false;
             let live_query = ep.key_query.as_ref().and_then(|query| query.lifecycle.as_ref());
             if live_query.is_some() {
@@ -998,11 +997,8 @@ pub(crate) fn run_rest_manifest_poller(
                     );
                     let _ = governing.extract_and_enqueue_from_json(val);
                 }
-                if let Some(ref sym_spec) = ep.extract_symbols {
-                    let prev_len = ep_symbols.len();
-                    extract_symbols_from_page(sym_spec, val, &mut ep_symbols, &mut ep_seen_symbols);
-                    symbol_bus.note_ends(&extract_ends_from_page(sym_spec, val));
-                    symbol_bus.publish_page(&catalogue, &ep_symbols[prev_len..]);
+                for walk in &mut walks {
+                    walk.page(&catalogue, val);
                 }
                 if live_query.is_some() {
                     if let Ok(events) = writer.codecs().decode(&origin, &ep.channel, &account, stream_id, body) {
@@ -1496,8 +1492,10 @@ pub(crate) fn run_rest_manifest_poller(
                 }
             }
 
-            if ep.extract_symbols.is_some() && ep_walk_completed {
-                symbol_bus.replace(&catalogue, ep_seen_symbols);
+            if ep_walk_completed {
+                for walk in walks {
+                    walk.complete(&catalogue);
+                }
             }
             symbol_bus.prune_expired_live_declared(clock::now().wall_ns / 1_000_000_000);
         }
@@ -3827,8 +3825,8 @@ mod tests {
                 Some(manifest)
             })
             .unwrap();
-        let [stream, _ticker] = manifest.ws_streams.as_slice() else {
-            panic!("Deribit's book stream and its ticker stream");
+        let [stream, _ticker, _indices] = manifest.ws_streams.as_slice() else {
+            panic!("Deribit's book, ticker and index streams");
         };
         let view::WsSubscribe { connect, fixed_topics, symbol_topics, .. } = &stream.subscribe;
         let [message] = connect.as_slice() else {
@@ -3851,6 +3849,51 @@ mod tests {
                 assert!(accepted.contains(&topic), "{topic} is a topic Deribit accepted");
             }
         }
+    }
+
+    #[test]
+    fn catalog_indices_are_subscribed_once_across_strikes_and_separately_from_books() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        let evidence: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/option_indices.json"
+        )).unwrap();
+        let terms = codec::terms::decode_venue_terms(include_bytes!("../../../rows/sources/deribit.json")).unwrap();
+        let manifest = terms.iter().find_map(|event| {
+            let view::Event::VenueTermDeclared(term) = event else { return None };
+            let view::VenueTermRule::FeedManifest(manifest) = &term.rule else { return None };
+            Some(manifest)
+        }).unwrap();
+        let bus = Arc::new(super::SymbolBus::for_manifest(manifest));
+        let (index, stream) = manifest.ws_streams.iter().enumerate()
+            .find(|(_, stream)| stream.symbol_source.is_some()).unwrap();
+        let indices = bus.for_stream(index);
+        let mut expected = BTreeSet::new();
+        for (channel, page) in evidence["pages"].as_object().unwrap() {
+            let ep = manifest.rest_endpoints.iter().find(|ep| &ep.channel == channel).unwrap();
+            for mut walk in bus.walks(manifest, ep) {
+                walk.page(channel, page);
+                walk.complete(channel);
+            }
+            for option in page["result"].as_array().unwrap().iter().filter(|v| v["kind"] == "option") {
+                expected.insert(option["price_index"].as_str().unwrap().to_owned());
+            }
+        }
+        let all = super::WsSlotAssignment::HashShard { shard_idx: 0, shard_count: 1 };
+        assert_eq!(indices.snapshot_for(all), expected);
+        assert!(expected.contains("sol_usdc") && expected.contains("btc_usd"));
+        assert!(bus.snapshot_for(all).is_disjoint(&expected));
+        let [topic] = stream.subscribe.symbol_topics.as_slice() else { panic!("one topic per index") };
+        for name in &expected {
+            assert_eq!(super::template_topic(topic, Some(name)).unwrap(), format!("markprice.options.{name}"));
+        }
+        let ep = manifest.rest_endpoints.iter().find(|ep| ep.channel == "rest/instruments_usdc").unwrap();
+        drop(bus.walks(manifest, ep));
+        assert_eq!(indices.snapshot_for(all), expected);
+        for walk in bus.walks(manifest, ep) {
+            walk.complete(&ep.channel);
+        }
+        assert_eq!(indices.snapshot_for(all), BTreeSet::from(["btc_usd".to_owned(), "eth_usd".to_owned()]));
     }
 
     /// A declared subscribe template's parts.
@@ -4107,7 +4150,7 @@ mod tests {
         assert!(!within_a_year.contains("an instrument no list states"));
         // The ticker stream declares its window, and the book stream none.
         let windows: Vec<Option<u64>> = manifest.ws_streams.iter().map(|stream| stream.symbols_expiring_within_secs).collect();
-        assert_eq!(windows, [None, Some(7 * 86_400)]);
+        assert_eq!(windows, [None, Some(7 * 86_400), None]);
     }
 
     /// A declared message's places: a member for an authenticated connection alone or for a
@@ -4723,6 +4766,7 @@ mod tests {
             max_symbols_per_connection: None,
             subscribe: json_grammar.clone(),
             symbols_expiring_within_secs: None,
+            symbol_source: None,
             uses_discovered_symbols: false,
             wait_for_symbols: false,
         };

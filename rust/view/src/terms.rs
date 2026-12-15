@@ -1052,6 +1052,9 @@ pub struct WsStreamSpec {
     /// expiry (`SymbolExtractSpec::OnlineProducts::expiry`) no later than this many seconds from
     /// now. A symbol whose expiry no source states is not subscribed by such a stream.
     pub symbols_expiring_within_secs: Option<u64>,
+    /// Where this stream subscribes a different coordinate of the catalog,
+    /// the walks that state it and how to read their symbols.
+    pub symbol_source: Option<(Vec<String>, SymbolExtractSpec)>,
     pub uses_discovered_symbols: bool,
     /// When `true`, wait for REST discovery to populate at least one symbol for this shard before
     /// dialing the WebSocket connection (prevents idle disconnects on symbol-only endpoints).

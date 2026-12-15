@@ -1036,6 +1036,7 @@ fn run_with(
 
         // 1. Plan declared WebSocket streams (fixed or dynamically capacity-scaled pools).
         for (ws_idx, ws_spec) in manifest.ws_streams.iter().enumerate() {
+            let symbol_bus = symbol_bus.for_stream(ws_idx);
             if !has_creds
                 && matches!(
                     ws_spec.auth_mode,

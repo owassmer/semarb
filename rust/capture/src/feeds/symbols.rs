@@ -94,6 +94,9 @@ pub(super) struct LifecycleTarget {
 
 #[derive(Default)]
 pub struct SymbolBus {
+    /// Streams that subscribe a different coordinate of the same REST pages
+    /// own independent symbol sets, wakeups and slot assignments.
+    projections: BTreeMap<usize, Arc<SymbolBus>>,
     catalog: RwLock<Catalog>,
     lookups: BTreeMap<String, view::terms::LifecycleQuery>,
     nominations: Mutex<BTreeMap<String, LifecycleTarget>>,
@@ -120,10 +123,35 @@ impl SymbolBus {
                 Some((ep.channel.clone(), lookup.clone()))
             })
             .collect();
+        let projections = manifest.ws_streams.iter().enumerate()
+            .filter(|(_, stream)| stream.symbol_source.is_some())
+            .map(|(index, _)| (index, Arc::new(Self::new())))
+            .collect();
         Self {
+            projections,
             lookups,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn for_stream(self: &Arc<Self>, index: usize) -> Arc<Self> {
+        match self.projections.get(&index) {
+            Some(bus) => Arc::clone(bus),
+            None => Arc::clone(self),
+        }
+    }
+
+    pub(super) fn walks<'a>(
+        &'a self, manifest: &'a view::FeedManifestSpec, endpoint: &'a view::RestEndpointSpec,
+    ) -> Vec<SymbolWalk<'a>> {
+        let primary = endpoint.extract_symbols.iter().map(|spec| (self, spec));
+        let projected = self.projections.iter().filter_map(|(index, bus)| {
+            let (channels, spec) = manifest.ws_streams[*index].symbol_source.as_ref()?;
+            channels.contains(&endpoint.channel).then_some((bus.as_ref(), spec))
+        });
+        primary.chain(projected).map(|(bus, spec)| SymbolWalk {
+            bus, spec, seen: BTreeSet::new(),
+        }).collect()
     }
 
     pub(super) fn parent_target(
@@ -441,5 +469,26 @@ impl SymbolBus {
     }
     pub(super) fn global_snapshot(&self, assignment: WsSlotAssignment) -> (BTreeSet<String>, u64) {
         self.snapshot(assignment, &self.version)
+    }
+}
+
+/// One walk owns exactly the observations of its own source. Pages add
+/// symbols immediately. Only a complete walk can withdraw them.
+pub(super) struct SymbolWalk<'a> {
+    pub(super) bus: &'a SymbolBus,
+    spec: &'a view::SymbolExtractSpec,
+    seen: BTreeSet<String>,
+}
+
+impl SymbolWalk<'_> {
+    pub(super) fn page(&mut self, source: &str, value: &serde_json::Value) {
+        let mut added = Vec::new();
+        super::extract_symbols_from_page(self.spec, value, &mut added, &mut self.seen);
+        self.bus.note_ends(&super::extract_ends_from_page(self.spec, value));
+        self.bus.publish_page(source, &added);
+    }
+
+    pub(super) fn complete(self, source: &str) {
+        self.bus.replace(source, self.seen);
     }
 }
