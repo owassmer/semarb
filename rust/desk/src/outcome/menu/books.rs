@@ -51,22 +51,40 @@ impl BookIndex {
             (None, None) => return,
         };
         if stream != 0 {
-            self.streams.entry(cell.origin.clone()).or_default()
-                .entry(stream).or_default().insert((stamp, slot));
+            self.streams
+                .entry(cell.origin.clone())
+                .or_default()
+                .entry(stream)
+                .or_default()
+                .insert((stamp, slot));
         }
-        self.books.insert(name, IndexedBook {
-            slot, stream, stamp, levels: OnceLock::new(), touch: OnceLock::new(),
-        });
+        self.books.insert(
+            name,
+            IndexedBook {
+                slot,
+                stream,
+                stamp,
+                levels: OnceLock::new(),
+                touch: OnceLock::new(),
+            },
+        );
     }
 
     pub(super) fn arrival(&self, origin: &str, book: &IndexedBook) -> u64 {
         if book.stream == 0 {
             return book.stamp;
         }
-        self.streams[origin][&book.stream].last().expect("live stream").0
+        self.streams[origin][&book.stream]
+            .last()
+            .expect("live stream")
+            .0
     }
 
-    pub(in crate::outcome) fn touch(&self, market: &Market, key: &Name) -> Option<&(Option<Q>, Option<Q>)> {
+    pub(in crate::outcome) fn touch(
+        &self,
+        market: &Market,
+        key: &Name,
+    ) -> Option<&(Option<Q>, Option<Q>)> {
         let entry = self.books.get(key)?;
         Some(entry.touch.get_or_init(|| {
             let cell = &market.cells()[entry.slot];
@@ -75,7 +93,10 @@ impl BookIndex {
                 (None, Some(top)) => (&top.bids, &top.asks),
                 (None, None) => unreachable!("retired cell in frozen market"),
             };
-            (bids.first().map(|level| level.price), asks.first().map(|level| level.price))
+            (
+                bids.first().map(|level| level.price),
+                asks.first().map(|level| level.price),
+            )
         }))
     }
 
@@ -107,7 +128,10 @@ impl BookChanges {
 }
 
 use crate::markout::{cash::Venue, Fold};
-use exact::{instant::UtcInstant, num::{PosQ, Q}};
+use exact::{
+    instant::UtcInstant,
+    num::{PosQ, Q},
+};
 use view::{Listing, View};
 
 /// Values derived from the applicable terms. Never includes balance, depth,
@@ -153,8 +177,15 @@ impl Courses {
         at: &UtcInstant,
     ) -> Result<Course, String> {
         let mut prior = self.0.lock().map_err(|_| "book terms poisoned")?;
-        if prior.as_ref().is_none_or(|old| old.origin != origin || !old.matches(listing)) {
-            *prior = Some(Binding { origin: origin.to_owned(), listing: listing.clone(), accounts: BTreeMap::new() });
+        if prior
+            .as_ref()
+            .is_none_or(|old| old.origin != origin || !old.matches(listing))
+        {
+            *prior = Some(Binding {
+                origin: origin.to_owned(),
+                listing: listing.clone(),
+                accounts: BTreeMap::new(),
+            });
         }
         let binding = prior.as_mut().expect("bound listing");
         if let Some(course) = binding.accounts.get(account) {
@@ -164,7 +195,14 @@ impl Courses {
             Fold::venue_for(view, origin, listing, Some(account), at)
                 .map_err(|e| format!("book: venue terms: {e}"))?;
         let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
-        let course = Course { venue: Arc::new(venue), lot, tick, units, admits_sell, plans: Arc::default() };
+        let course = Course {
+            venue: Arc::new(venue),
+            lot,
+            tick,
+            units,
+            admits_sell,
+            plans: Arc::default(),
+        };
         // A delivery also reads current source revisions in forecast::delivery.
         // Recheck those proofs on every cut. Claim proofs are independently
         // rebound by Compiler::compile, including on a terms hit.
@@ -205,16 +243,21 @@ pub struct MenuDelta {
 fn same_claim(left: &super::ClaimEntry, right: &super::ClaimEntry) -> bool {
     let a = &left.settlement;
     let b = &right.settlement;
-    left.origin == right.origin && left.listing == right.listing
+    left.origin == right.origin
+        && left.listing == right.listing
         && left.admits_void_refund == right.admits_void_refund
         && left.close == right.close
-        && a.asset == b.asset && a.term_id == b.term_id && a.records == b.records
-        && a.law == b.law && a.schedule == b.schedule
+        && a.asset == b.asset
+        && a.term_id == b.term_id
+        && a.records == b.records
+        && a.law == b.law
+        && a.schedule == b.schedule
         && a.quotation_multiplier == b.quotation_multiplier
         && a.witnesses.len() == b.witnesses.len()
-        && a.witnesses.iter().zip(b.witnesses.iter()).all(|(x,y)| {
-            x.version == y.version && x.provenance == y.provenance
-        })
+        && a.witnesses
+            .iter()
+            .zip(b.witnesses.iter())
+            .all(|(x, y)| x.version == y.version && x.provenance == y.provenance)
 }
 
 struct Roster {
@@ -237,25 +280,38 @@ impl AccountReach {
         Arc::ptr_eq(&self.plans, &m.plans)
             && Arc::ptr_eq(&self.bids, &m.bids)
             && Arc::ptr_eq(&self.asks, &m.asks)
-            && self.buy == m.admits_buy && self.sell == m.admits_sell
+            && self.buy == m.admits_buy
+            && self.sell == m.admits_sell
             && self.settlement.as_ref().map(|s| &s.asset) == m.settlement.as_ref().map(|s| &s.asset)
     }
 }
 
 impl MenuState {
     pub(super) fn inventory(
-        &mut self, view: &view::Folded, now: &UtcInstant,
-        bankroll: &super::BankrollState, by_listing: BTreeMap<Name, Vec<usize>>,
+        &mut self,
+        view: &view::Folded,
+        now: &UtcInstant,
+        bankroll: &super::BankrollState,
+        by_listing: BTreeMap<Name, Vec<usize>>,
         markets: &[super::LiveBook],
     ) -> Arc<super::PortfolioInventory> {
-        let exposed: BTreeSet<_> = bankroll.holdings.iter()
+        let exposed: BTreeSet<_> = bankroll
+            .holdings
+            .iter()
             .map(|h| (h.origin.clone(), h.holding.listing.clone()))
-            .chain(bankroll.working_orders.iter().map(|w| (w.origin.clone(), scoped_key(w.listing.id()))))
+            .chain(
+                bankroll
+                    .working_orders
+                    .iter()
+                    .map(|w| (w.origin.clone(), scoped_key(w.listing.id()))),
+            )
             .collect();
         let changed_funding = !Arc::ptr_eq(&self.depth_funding, &self.funding);
         let mut changes = Vec::new();
         self.roster.retain(|name, old| {
-            let retained = by_listing.get(name).is_some_and(|ids| ids.iter().any(|&i| markets[i].immediate));
+            let retained = by_listing
+                .get(name)
+                .is_some_and(|ids| ids.iter().any(|&i| markets[i].immediate));
             if !retained {
                 changes.push((name.0.clone(), old.agreement.clone(), Vec::new()));
             }
@@ -263,24 +319,56 @@ impl MenuState {
         });
         for (name, ids) in by_listing {
             let active = ids.iter().map(|&i| &markets[i]).filter(|m| m.immediate);
-            let Some(first) = active.clone().next() else { continue };
+            let Some(first) = active.clone().next() else {
+                continue;
+            };
             let held = exposed.contains(&name);
-            if !changed_funding && self.roster.get(&name).is_some_and(|old| {
-                old.exposed == held && old.accounts.len() == active.clone().count()
-                    && old.accounts.iter().zip(active.clone()).all(|(a,m)| a.matches(m))
-            }) {
+            if !changed_funding
+                && self.roster.get(&name).is_some_and(|old| {
+                    old.exposed == held
+                        && old.accounts.len() == active.clone().count()
+                        && old
+                            .accounts
+                            .iter()
+                            .zip(active.clone())
+                            .all(|(a, m)| a.matches(m))
+                })
+            {
                 continue;
             }
-            let reaches = active.clone().map(|m| if held { None } else { super::order_reach(m, bankroll) }).collect();
-            let accounts = active.map(|m| AccountReach {
-                plans: m.plans.clone(), settlement: m.settlement.clone(),
-                bids: m.bids.clone(), asks: m.asks.clone(), buy: m.admits_buy, sell: m.admits_sell,
-            }).collect();
+            let reaches = active
+                .clone()
+                .map(|m| {
+                    if held {
+                        None
+                    } else {
+                        super::order_reach(m, bankroll)
+                    }
+                })
+                .collect();
+            let accounts = active
+                .map(|m| AccountReach {
+                    plans: m.plans.clone(),
+                    settlement: m.settlement.clone(),
+                    bids: m.bids.clone(),
+                    asks: m.asks.clone(),
+                    buy: m.admits_buy,
+                    sell: m.admits_sell,
+                })
+                .collect();
             changes.push((name.0.clone(), first.agreement.clone(), reaches));
-            self.roster.insert(name, Roster { agreement: first.agreement.clone(), exposed: held, accounts });
+            self.roster.insert(
+                name,
+                Roster {
+                    agreement: first.agreement.clone(),
+                    exposed: held,
+                    accounts,
+                },
+            );
         }
         self.depth_funding = self.funding.clone();
-        self.depth.snapshot(&view.view, &view.market, now, &self.pending, changes)
+        self.depth
+            .snapshot(&view.view, &view.market, now, &self.pending, changes)
     }
 
     pub fn delta(&self) -> &MenuDelta {
@@ -288,19 +376,35 @@ impl MenuState {
     }
 
     pub(super) fn publish(&mut self, menus: &[super::Menu]) -> Result<(), String> {
-        let revision = self.delta.revision.checked_add(1).ok_or("menu revision overflow")?;
+        let revision = self
+            .delta
+            .revision
+            .checked_add(1)
+            .ok_or("menu revision overflow")?;
         let mut changed = BTreeSet::new();
         let mut next = BTreeMap::new();
         let mut mark = |domain: &super::WorldDomain| {
-            changed.extend(domain.claims.iter().map(|c| (c.origin.clone(), c.listing.clone())));
+            changed.extend(
+                domain
+                    .claims
+                    .iter()
+                    .map(|c| (c.origin.clone(), c.listing.clone())),
+            );
         };
         for menu in menus {
             let domain = &menu.domain;
-            let Some(first) = domain.claims.first() else { continue };
+            let Some(first) = domain.claims.first() else {
+                continue;
+            };
             let key = (first.origin.clone(), first.listing.clone());
             if let Some(old) = self.prior.remove(&key) {
-                if old.same_grid(domain) && old.claims.len() == domain.claims.len()
-                    && old.claims.iter().zip(&domain.claims).all(|(a,b)| same_claim(a,b))
+                if old.same_grid(domain)
+                    && old.claims.len() == domain.claims.len()
+                    && old
+                        .claims
+                        .iter()
+                        .zip(&domain.claims)
+                        .all(|(a, b)| same_claim(a, b))
                 {
                     next.insert(key, old);
                     continue;
@@ -324,7 +428,6 @@ impl MenuState {
         Ok(())
     }
 
-
     pub(super) fn advance(
         &mut self,
         view: &view::Folded,
@@ -334,14 +437,27 @@ impl MenuState {
         // Public payout selects schedules at the ledger clock. Execution
         // terms use the overlay clock. Either interval boundary matters.
         let ledger = view.current_utc().ok_or("market without a custody clock")?;
-        let terms: Vec<_> = view.all_structural_venue_terms().map(|term| {
-            (term.clone(), view::terms::is_term_active_at(term, issued),
-             view::terms::is_term_active_at(term, &ledger))
-        }).collect();
-        let accounts: BTreeSet<_> = bankroll.pools.iter()
-            .map(|pool| (pool.origin.clone(), pool.account.clone())).collect();
-        if self.cut > view.cut_u64() || self.terms != terms || self.accounts != accounts
-            || accounts.iter().any(|(o, a)| view.account_terms_changed_since(o, a, self.cut))
+        let terms: Vec<_> = view
+            .all_structural_venue_terms()
+            .map(|term| {
+                (
+                    term.clone(),
+                    view::terms::is_term_active_at(term, issued),
+                    view::terms::is_term_active_at(term, &ledger),
+                )
+            })
+            .collect();
+        let accounts: BTreeSet<_> = bankroll
+            .pools
+            .iter()
+            .map(|pool| (pool.origin.clone(), pool.account.clone()))
+            .collect();
+        if self.cut > view.cut_u64()
+            || self.terms != terms
+            || self.accounts != accounts
+            || accounts
+                .iter()
+                .any(|(o, a)| view.account_terms_changed_since(o, a, self.cut))
         {
             self.courses.clear();
         }
@@ -351,7 +467,8 @@ impl MenuState {
         self.accounts = accounts;
         self.terms = terms;
         self.cut = view.cut_u64();
-        self.courses.resize_with(view.market.cells().len(), Courses::default);
+        self.courses
+            .resize_with(view.market.cells().len(), Courses::default);
         for &slot in &self.pending {
             let cell = &view.market.cells()[slot];
             if cell.book.is_none() && cell.top.is_none() {

@@ -31,7 +31,7 @@ mod fast;
 
 use super::{
     credal::{CredalSet, Law, Part},
-    menu::{least_role_course, ActKind, Menu, Scoped},
+    menu::{least_role_course, ActKind, Alternative, Menu, Scoped},
     opposite,
     sleeve::{Sleeve, SleeveLedger},
     world::{BankrollState, ClaimEntry, RuleBasisTag, WorldDomain, WorldPoint},
@@ -54,7 +54,7 @@ use proposer::{
 use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
 use std::time::{Duration, Instant};
 use view::Key;
@@ -340,7 +340,6 @@ fn leg_release(
 /// claim would have paid at its release.
 fn leg_cash(
     bankroll: &BankrollState,
-    total: &PosQ,
     clock: &Clock<'_>,
     domain: &WorldDomain,
     w: usize,
@@ -373,7 +372,7 @@ fn leg_cash(
             cash = cash.add(&discounted(&value.neg(), release.as_ref(), rate, &clock.precision)?);
         }
     }
-    Ok((cash.over(Sign::Pos, total), release))
+    Ok((cash, release))
 }
 
 /// A delivery settles at execution in exactly two assets. Other marks
@@ -385,7 +384,18 @@ fn leg_profile(
     clock: &Clock<'_>,
     domain: &WorldDomain,
     leg: &Leg,
+    compiled: Option<&CompiledOrder>,
 ) -> Result<(Vec<Q>, Option<Q>), String> {
+    // Only a claim paying the numeraire with zero scarcity price has
+    // time- and mark-independent cash. Recompute release even on a hit.
+    let memo = if let Some(order) = compiled {
+        let asset = leg.asset()?;
+        let rate = rate_of(clock.rates, &leg.origin, leg.account.as_deref(), &asset, &clock.zero);
+        (asset == bankroll.numeraire && rate.is_zero()).then_some(&order.cash)
+    } else {
+        None
+    };
+    let mut fresh = BTreeMap::new();
     let mut cash: Vec<Q> = Vec::with_capacity(domain.worlds.len());
     let mut latest = Some(Q::zero());
     let pair = match leg.venue().map(|v| &**v) {
@@ -405,9 +415,26 @@ fn leg_profile(
             }
             seen.push((rates, w));
         }
-        let (value, release) = leg_cash(bankroll, total, clock, domain, w, leg)?;
-        cash.push(value);
+        let (value, release) = if let Some(cache) = memo {
+            let resolution = resolution_of(domain, world, leg)?;
+            let values = match cache.get() { Some(values) => values, None => &fresh };
+            if let Some(value) = values.get(&resolution) {
+                (value.clone(), leg_release(clock, domain, w, leg)?)
+            } else {
+                let result = leg_cash(bankroll, clock, domain, w, leg)?;
+                if cache.get().is_none() {
+                    fresh.insert(resolution, result.0.clone());
+                }
+                result
+            }
+        } else {
+            leg_cash(bankroll, clock, domain, w, leg)?
+        };
+        cash.push(value.over(Sign::Pos, total));
         latest = latest.zip(release).map(|(a, b)| a.max(&b));
+    }
+    if let Some(cache) = memo {
+        cache.get_or_init(|| fresh);
     }
     Ok((cash, latest))
 }
@@ -628,6 +655,41 @@ fn bind_account(bankroll: &BankrollState, leg: &mut Leg) -> Result<(), String> {
         leg.account = Some(bankroll.pools[k].account.clone());
     }
     Ok(())
+}
+
+/// A validated single claim order, independent of pool numbering and
+/// funding availability. Unit debit is in the native settlement asset.
+/// Cash coefficients are indexed by actual resolutions, never by the
+/// ordinal of a world, which can change when factors join or split.
+#[derive(Default)]
+pub(super) struct CompiledOrder {
+    unit: OnceLock<(Q, Option<Q>)>,
+    cash: OnceLock<BTreeMap<Resolution, Q>>,
+}
+
+fn funded_alternative(
+    bankroll: &BankrollState,
+    domain: &WorldDomain,
+    alternative: &Alternative,
+) -> Result<(Vec<Leg>, Q, Debits), String> {
+    let Some(order) = alternative.compiled() else {
+        return funded_unit(bankroll, domain, &alternative.legs, &alternative.lots);
+    };
+    let leg = &alternative.legs[0];
+    if let Some((units, debit)) = order.unit.get() {
+        let mut debits = Vec::new();
+        if let Some(amount) = debit {
+            let pool = bankroll.pool_index(&leg.origin, leg.account.as_deref(), &leg.asset()?)?;
+            debits.push((pool, amount.clone()));
+        }
+        return Ok((vec![leg.with_quantity(alternative.lots[0].to_q())?], units.clone(), debits));
+    }
+    let (unit, units, debits) = funded_unit(bankroll, domain, &alternative.legs, &alternative.lots)?;
+    let asset = leg.asset()?;
+    if debits.len() <= 1 && debits.iter().all(|(pool, _)| bankroll.pools[*pool].asset == asset) {
+        order.unit.get_or_init(|| (units.clone(), debits.first().map(|(_, amount)| amount.clone())));
+    }
+    Ok((unit, units, debits))
 }
 
 /// Bind funding before adding a column. An unavailable debit or an
@@ -1362,7 +1424,7 @@ fn assemble_until(
                 if alt.kind == ActKind::Hold {
                     continue;
                 }
-                match funded_unit(bankroll, &menu.domain, &alt.legs, &alt.lots) {
+                match funded_alternative(bankroll, &menu.domain, alt) {
                     Ok((unit, units, debits)) => {
                         local_cols.push((
                             s,
@@ -1668,7 +1730,11 @@ fn assemble_until(
             budget.check()?;
             let mut latest: Option<Q> = Some(Q::zero());
             for (i, leg) in columns[c].unit.iter().enumerate() {
-                let (cash, last) = leg_profile(bankroll, &scale, &clock, &menu.domain, leg)?;
+                let compiled = match columns[c].source {
+                    Source::Menu { scope, alternative } => scoped.menus[scope].alternatives[alternative].compiled(),
+                    Source::Working { .. } => None,
+                };
+                let (cash, last) = leg_profile(bankroll, &scale, &clock, &menu.domain, leg, compiled)?;
                 latest = latest.zip(last).map(|(a, b)| a.max(&b));
                 legs.push(FactoredLeg { column: c, cash });
                 let issued = match columns[c].source {

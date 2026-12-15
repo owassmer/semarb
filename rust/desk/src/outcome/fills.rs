@@ -339,6 +339,7 @@ impl Fills {
         index: &mut FillIndex,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
         index.update(&self.kinds)?;
+        let mut bands = BTreeMap::new();
         let mut bilateral = BTreeMap::<_, QuoteContacts>::new();
         for ticket in view.quote_contacts() {
             let mut offered: Offered = ticket.exercises.iter().map(|s| {
@@ -394,9 +395,9 @@ impl Fills {
                 if let Some(observations) = index.contexts.get_mut(&context) {
                     trials = observations.at_size(&leg.quantity);
                 }
-                let [local, paid, unpaid] = trials;
+                let local = trials[0];
                 let conditions = priced.contains(&(order.origin.clone(), order.listing.clone()));
-                let (marginal, positive, nonpositive) = if order.immediate {
+                let prior = if order.immediate {
                     let marketable = if order.buy {
                         ask.is_some_and(|px| leg.limit.compare(px) != Cmp::Less)
                     } else {
@@ -412,38 +413,50 @@ impl Fills {
                         Some(trials) => *trials,
                         None => Trials::default(),
                     };
-                    let prior = cohort.siblings(local, IOC);
-                    let marginal = down(local.band(prior).0);
-                    let conditional = |trials: Trials, favorable: bool| {
-                        if !conditions && trials.n == 0.0 {
-                            return Q::zero();
-                        }
-                        // classified(estimated_band): adverse selection reduces winning contact at launch
-                        let shift = if favorable { 0.80 } else { 1.05 };
-                        down(trials.band((prior * shift).min(1.0)).0)
-                    };
-                    (
-                        marginal,
-                        conditional(paid, order.buy),
-                        conditional(unpaid, !order.buy),
-                    )
+                    cohort.siblings(local, IOC)
                 } else {
-                    let contact = self.contact(view, leg, menu.at);
-                    let prior = match contact {
+                    match self.contact(view, leg, menu.at) {
                         Some(flow) => flow.whole,
                         None => 0.0,
-                    };
-                    let marginal = resting::floor(local, prior);
-                    let conditional = |sample: Trials, favorable: bool| {
-                        if !conditions && sample.n == 0.0 {
-                            return Q::zero();
-                        }
-                        // classified(estimated_band): thin the winning-side launch intensity for adverse selection
-                        let center = if favorable { prior * 0.80 } else { prior };
-                        resting::floor(sample, center)
-                    };
-                    (marginal, conditional(paid, order.buy), conditional(unpaid, !order.buy))
+                    }
                 };
+                let key = BandInputs {
+                    trials: trials.map(|sample| (sample.n.to_bits(), sample.hits.to_bits())),
+                    center: prior.to_bits(), conditions, immediate: order.immediate, buy: order.buy,
+                };
+                let (marginal, positive, nonpositive) = bands.entry(key).or_insert_with(|| {
+                    if let Some(values) = index.bands.remove(&key) {
+                        return values;
+                    }
+                    let [local, paid, unpaid] = trials;
+                    if order.immediate {
+                        let marginal = down(local.band(prior).0);
+                        let conditional = |trials: Trials, favorable: bool| {
+                            if !conditions && trials.n == 0.0 {
+                                return Q::zero();
+                            }
+                            // classified(estimated_band): adverse selection reduces winning contact at launch
+                            let shift = if favorable { 0.80 } else { 1.05 };
+                            down(trials.band((prior * shift).min(1.0)).0)
+                        };
+                        (
+                            marginal,
+                            conditional(paid, order.buy),
+                            conditional(unpaid, !order.buy),
+                        )
+                    } else {
+                        let marginal = resting::floor(local, prior);
+                        let conditional = |sample: Trials, favorable: bool| {
+                            if !conditions && sample.n == 0.0 {
+                                return Q::zero();
+                            }
+                            // classified(estimated_band): thin the winning-side launch intensity for adverse selection
+                            let center = if favorable { prior * 0.80 } else { prior };
+                            resting::floor(sample, center)
+                        };
+                        (marginal, conditional(paid, order.buy), conditional(unpaid, !order.buy))
+                    }
+                }).clone();
                 if marginal.is_positive() {
                     laws.push(Law::Event {
                         parts: vec![Part {
@@ -470,8 +483,20 @@ impl Fills {
                 }
             }
         }
+        index.bands = bands;
         Ok((CredalSet { laws }, refusals))
     }
+}
+
+/// Recompute the market and time dependent prior before looking up the
+/// calibration. Bitwise inputs preserve the exact estimator evaluation.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BandInputs {
+    trials: [(u64, u64); 3],
+    center: u64,
+    conditions: bool,
+    immediate: bool,
+    buy: bool,
 }
 
 /// Prefix totals for sizes at least as large as the proposed order.
@@ -535,6 +560,7 @@ impl Context {
 /// each affected sum in original Kind order to preserve numerical identity.
 #[derive(Default)]
 pub struct FillIndex {
+    bands: BTreeMap<BandInputs, (Q, Q, Q)>,
     counts: BTreeMap<Kind, Count>,
     contexts: BTreeMap<Context, DepthEvidence>,
     peers: BTreeMap<(String, bool), Trials>,

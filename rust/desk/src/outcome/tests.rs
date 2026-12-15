@@ -111,7 +111,7 @@ fn an_exchange_posts_both_assets_at_execution_and_an_unfilled_order_posts_nothin
 /// The recorded Kalshi fifteen-minute ETH market under its own fee schedule and contract terms:
 /// the fold holding them, the listing's name, its venue and settlement terms, its least fill,
 /// and the yes ask and bid it was declared with.
-fn eth_market() -> (intake::Fold, Agreement, Arc<Venue>, Arc<reading::outcome::Settlement>, exact::num::PosQ, Q, Q) {
+pub(super) fn eth_market() -> (intake::Fold, Agreement, Arc<Venue>, Arc<reading::outcome::Settlement>, exact::num::PosQ, Q, Q) {
     let mut f = intake::Fold::new();
     // Kalshi's own declarations and the governing documents they cite: the
     // fee schedule an order trades under and the contract terms it pays under.
@@ -309,7 +309,7 @@ fn a_claim_pays_its_award_at_settlement_and_closing_it_returns_its_collateral() 
 /// The decision on the recorded market: one take of its yes ask against holding, under no
 /// evidence, under a conditional read with an edge, and under a rate of capital that its
 /// lockup to the latest declared expiration does not repay.
-mod decision {
+pub(super) mod decision {
     use super::super::{
         credal::{Accrual, CredalSet, JointRead, Law, OrderRef, Part},
         joint::{after_business_days, assemble, decide, decide_priced, exp_neg, Tier},
@@ -338,7 +338,7 @@ mod decision {
 
     /// The market's menu: holding, and buying `lots` least fills at its yes ask at once; a
     /// bankroll of $100 in one Kalshi pool; the clock ten minutes before the market's close.
-    fn one_take(lots: u64) -> (Scoped, BankrollState, Leg) {
+    pub(in crate::outcome) fn one_take(lots: u64) -> (Scoped, BankrollState, Leg) {
         let (f, name, venue, settlement, lot, ask, _) = eth_market();
         let numeraire = scoped_key(settlement.asset.id());
         let bankroll = BankrollState::new(

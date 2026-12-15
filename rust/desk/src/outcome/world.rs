@@ -50,22 +50,30 @@ pub enum RuleBasisTag {
 #[derive(Clone, PartialEq, Eq)]
 struct OrderedAssignment(Vec<Option<(Resolution, RuleBasisTag)>>);
 
-fn cmp_resolution(a: &Resolution, b: &Resolution) -> std::cmp::Ordering {
-    match (a, b) {
-        (Resolution::Pending, Resolution::Pending)
-        | (Resolution::VoidRefund, Resolution::VoidRefund) => std::cmp::Ordering::Equal,
-        (Resolution::Pending, Resolution::Determined(_) | Resolution::VoidRefund) => {
-            std::cmp::Ordering::Less
-        }
-        (Resolution::Determined(_), Resolution::Pending) => std::cmp::Ordering::Greater,
-        (Resolution::Determined(x), Resolution::Determined(y)) => match x.compare(y) {
-            Cmp::Less => std::cmp::Ordering::Less,
-            Cmp::Equal => std::cmp::Ordering::Equal,
-            Cmp::Greater => std::cmp::Ordering::Greater,
-        },
-        (Resolution::Determined(_), Resolution::VoidRefund) => std::cmp::Ordering::Less,
-        (Resolution::VoidRefund, Resolution::Pending | Resolution::Determined(_)) => {
-            std::cmp::Ordering::Greater
+impl PartialOrd for Resolution {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Resolution {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Resolution::Pending, Resolution::Pending)
+            | (Resolution::VoidRefund, Resolution::VoidRefund) => std::cmp::Ordering::Equal,
+            (Resolution::Pending, Resolution::Determined(_) | Resolution::VoidRefund) => {
+                std::cmp::Ordering::Less
+            }
+            (Resolution::Determined(_), Resolution::Pending) => std::cmp::Ordering::Greater,
+            (Resolution::Determined(x), Resolution::Determined(y)) => match x.compare(y) {
+                Cmp::Less => std::cmp::Ordering::Less,
+                Cmp::Equal => std::cmp::Ordering::Equal,
+                Cmp::Greater => std::cmp::Ordering::Greater,
+            },
+            (Resolution::Determined(_), Resolution::VoidRefund) => std::cmp::Ordering::Less,
+            (Resolution::VoidRefund, Resolution::Pending | Resolution::Determined(_)) => {
+                std::cmp::Ordering::Greater
+            }
         }
     }
 }
@@ -79,7 +87,7 @@ impl Ord for OrderedAssignment {
                     (None, Some(_)) => std::cmp::Ordering::Less,
                     (Some(_), None) => std::cmp::Ordering::Greater,
                     (Some((ra, ta)), Some((rb, tb))) => {
-                        cmp_resolution(ra, rb).then_with(|| ta.cmp(tb))
+                        ra.cmp(rb).then_with(|| ta.cmp(tb))
                     }
                 };
                 if ord != std::cmp::Ordering::Equal {

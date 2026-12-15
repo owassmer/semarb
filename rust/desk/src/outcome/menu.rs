@@ -83,6 +83,7 @@ pub struct Alternative {
     pub lots: Vec<PosQ>,
     /// Shared-liquidity route consumptions for `exact::liquidity::check_shared_liquidity`.
     pub route_uses: Vec<RouteLadder>,
+    shape: Option<Arc<plan::OrderShape>>,
 }
 
 /// A working order of the bankroll, as the order it is.
@@ -140,6 +141,7 @@ impl Alternative {
             legs: Vec::new(),
             lots: Vec::new(),
             route_uses: Vec::new(),
+            shape: None,
         }
     }
 
@@ -166,10 +168,22 @@ impl Alternative {
             legs,
             lots,
             route_uses,
+            shape: None,
         })
     }
 
     pub fn id(&self) -> AlternativeId {
+        match self.shape.as_ref().filter(|order| order.matches(self)) {
+            Some(order) => *order.id.get_or_init(|| self.compute_id()),
+            None => self.compute_id(),
+        }
+    }
+
+    pub(super) fn compiled(&self) -> Option<&super::joint::CompiledOrder> {
+        self.shape.as_ref().filter(|order| order.matches(self)).map(|order| &order.column)
+    }
+
+    fn compute_id(&self) -> AlternativeId {
         let mut h = Sha256::new();
         h.update(b"semarb:alternative:v3");
         h.update([self.kind.tag()]);
@@ -1945,7 +1959,7 @@ impl Scoped {
                 }
             }
             if complete_routes {
-                inputs.remember(&alternatives[start..], reasons)?;
+                inputs.remember(&mut alternatives[start..], reasons)?;
             }
         }
         // Conversion circuits across the scope's spot books.
