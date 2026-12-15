@@ -6,12 +6,10 @@
 //!
 //! - A listing's **family** is its issuer (the source constituting it) and the categorical terms
 //!   it declares (each parameter whose value is a named quantity or a flag, by name and value).
-//!   A declared number is a **coordinate** of the family once two of its listings declare it
-//!   differently: a strike is, a notional value every listing shares is not, and a number the
-//!   text happens to write that equals a constant (a "1" in "Dec 1") is no coordinate. A
-//!   listing's **construction** is its family and which of the family's coordinates its governing
-//!   text writes as a numeral. Its listings differ in those numbers and in nothing their
-//!   declarations tell apart.
+//!   A number becomes a coordinate when distinct declared values move with the same written
+//!   place. Each listing takes only the coordinates it writes. An outcome name that varies
+//!   independently at fixed numbers supplies a word coordinate alongside them.
+//!   The family and those coordinate names identify the listing's construction.
 //! - A construction's **programs** are the version space its determinations leave
 //!   ([`VersionSpace`]). Each determination is a trial: its history is the value the venue states
 //!   the determination rests on, each declared number the construction's texts write, and their
@@ -269,24 +267,31 @@ impl Read {
         (self.pool.clone(), self.terms.clone())
     }
 
-    /// The coordinates of its family's constructions ([`Family::layout`]) its governing text
-    /// writes, in parameter order.
-    fn written(&self, coordinates: &BTreeSet<String>) -> Vec<Written> {
-        let mut out: Vec<Written> = Vec::new();
-        for (name, value) in &self.scalars {
-            if !coordinates.contains(name) || out.iter().any(|(n, _, _)| n == name) {
-                continue;
-            }
-            if let Some((_, span)) = self.numerals.iter().find(|(q, _)| q == value) {
-                out.push((name.clone(), Coordinate::Number(value.clone()), span.clone()));
+    /// A numeric place is local to one declared text. Pair a field only with exact occurrences
+    /// of its value. Keep every occurrence so a coincident day before a strike cannot hide it.
+    fn matches(&self) -> impl Iterator<Item = (Place, &Q, &Range<usize>)> {
+        self.text_spans.iter().flat_map(move |(text, body)| {
+            let first = self.numerals.partition_point(|(_, span)| span.start < body.start);
+            self.numerals[first..]
+                .iter()
+                .take_while(move |(_, span)| span.end <= body.end)
+                .enumerate()
+                .flat_map(move |(index, (number, span))| {
+                    self.scalars.iter()
+                        .filter(move |(_, value)| value == number)
+                        .map(move |(field, value)| ((field.clone(), text.clone(), index), value, span))
+                })
+        })
+    }
+
+    fn numbers(&self, places: &BTreeSet<Place>) -> Vec<(Place, &Q, &Range<usize>)> {
+        let mut numbers = BTreeMap::new();
+        for (place, value, span) in self.matches() {
+            if places.contains(&place) {
+                numbers.entry(place.0.clone()).or_insert((place, value, span));
             }
         }
-        if let Some((name, word, span)) = self.outcome() {
-            if coordinates.contains(name) {
-                out.push((name.to_owned(), Coordinate::Word(word.clone()), span));
-            }
-        }
-        out
+        numbers.into_values().collect()
     }
 
     /// The parameter its declaration names as the outcome's name, where that parameter is one of
@@ -841,7 +846,7 @@ impl Construction {
 /// One listing as the fold holds it.
 struct Listed {
     read: Read,
-    /// The coordinates of its family's constructions ([`Family::layout`]) its text writes.
+    /// The coordinates of its family's constructions ([`Family::written`]) its text writes.
     written: Vec<Written>,
     construction: String,
     /// The digest of its form, its construction and the agreements it is declared under: each of
@@ -1092,8 +1097,7 @@ pub struct SystemOne {
     /// restates its unifications.
     kinds: BTreeMap<(String, String), BTreeSet<ClaimKey>>,
     untried: BTreeMap<ClaimKey, Untried>,
-    /// Each family: the first value each declared number took, and the numbers its listings
-    /// declare differently, which are its coordinates.
+    /// Each family's active pairings and independent outcome names.
     families: BTreeMap<(String, Vec<(String, String)>), Family>,
     /// The declared path's compiler: each listing's terms as the desk compiles them.
     compiler: Compiler,
@@ -1149,73 +1153,138 @@ pub struct SystemOne {
     observed: Observed,
 }
 
-/// What a family's listings declare: each number's first value, which numbers differ, and how
-/// many of its listings declare each number and how many of those write its value in their text.
+/// Declared field, text parameter and numeral position within that text.
+type Place = (String, String, usize);
+type Numbers = Vec<(Place, Declared)>;
+
+/// Count a pair in or out. Empty entries disappear on withdrawal, including the last witness
+/// for a coordinate. The key of an exact numeral pair is just its value: both sides are equal.
+fn count<K: Ord>(counts: &mut BTreeMap<K, usize>, key: K, add: bool) {
+    if add {
+        *counts.entry(key).or_default() += 1;
+    } else {
+        let n = counts.get_mut(&key).expect("a departing member contributed its pair");
+        *n -= 1;
+        if *n == 0 {
+            counts.remove(&key);
+        }
+    }
+}
+
+/// A field value witnesses a place only if every declaration of that value writes
+/// it there. This excludes coincidences such as an exchange index equal to a date.
+/// Other values still witness the place even if this value has a counterexample.
+#[derive(Default)]
+struct Occurrences {
+    declarations: usize,
+    written: BTreeMap<Place, usize>,
+}
+
+impl Occurrences {
+    fn witnesses(&self) -> impl Iterator<Item = &Place> {
+        self.written.iter().filter_map(|(place, n)| (*n == self.declarations).then_some(place))
+    }
+}
+
 #[derive(Default)]
 struct Family {
-    first: BTreeMap<String, Q>,
-    coordinates: BTreeSet<String>,
-    /// The outcome's name each listing's declaration names, its first words, and the names
-    /// whose words differ between two listings.
-    first_word: BTreeMap<String, Arc<str>>,
-    words: BTreeSet<String>,
     members: BTreeSet<ClaimKey>,
-    declaring: BTreeMap<String, usize>,
-    writing: BTreeMap<String, usize>,
+    pairs: BTreeMap<(String, Declared), Occurrences>,
+    support: BTreeMap<Place, usize>,
+    places: BTreeSet<Place>,
+    /// At each tuple of written numbers, the outcome names stated there.
+    outcomes: BTreeMap<(String, Numbers), BTreeMap<Arc<str>, usize>>,
+    /// Independent variation applies where the same places write the numbers. A field
+    /// name alone can be shared by a price ladder and a team's winning margin.
+    words: BTreeMap<(String, Vec<Place>), usize>,
 }
 
 impl Family {
-    /// The coordinates its constructions name: those every listing that declares one writes in
-    /// its text. A number one listing writes by coincidence (an hour that equals a declared
-    /// constant) is written by that listing alone, so it names no construction, and a family's
-    /// listings are one construction whatever their texts happen to contain.
-    fn layout(&self) -> BTreeSet<String> {
-        let every = |name: &&String| {
-            self.declaring
-                .get(*name)
-                .is_some_and(|declares| self.writing.get(*name) == Some(declares))
-        };
-        let numbers: BTreeSet<String> = self.coordinates.iter().filter(every).cloned().collect();
-        // Where the numbers are the coordinates, they are the outcome's coordinates too: the
-        // name a listing gives its outcome there restates them ("45° to 46°"). Elsewhere the
-        // outcome's name, where it differs from one listing to the next, is the coordinate.
-        if !numbers.is_empty() {
-            return numbers;
+    fn written(&self, read: &Read) -> Vec<Written> {
+        let numbers = read.numbers(&self.places);
+        let mut written: Vec<Written> = numbers.iter()
+            .map(|(place, q, span)| (place.0.clone(), Coordinate::Number((*q).clone()), (*span).clone()))
+            .collect();
+        if let Some((name, word, span)) = read.outcome() {
+            let layout = numbers.into_iter().map(|(place, _, _)| place).collect();
+            if self.words.contains_key(&(name.to_owned(), layout)) {
+                written.push((name.to_owned(), Coordinate::Word(word.clone()), span));
+            }
         }
-        self.words.iter().filter(every).cloned().collect()
+        written
     }
 
-    /// Count what a listing declares and writes in (`add`), or out.
-    fn tally(&mut self, read: &Read, add: bool) {
-        // An outcome's name is its own text, so every listing that names one writes it.
-        if let Some((name, _, _)) = read.outcome() {
-            bump(&mut self.declaring, name, add);
-            bump(&mut self.writing, name, add);
+    fn outcome(&mut self, read: &Read, add: bool) {
+        let Some((name, word, _)) = read.outcome() else { return };
+        let numbers: Numbers = read.numbers(&self.places).into_iter()
+            .map(|(place, q, _)| (place, Declared::Number(q.clone())))
+            .collect();
+        let key = (name.to_owned(), numbers);
+        let words = self.outcomes.entry(key.clone()).or_default();
+        let varied = words.len() > 1;
+        count(words, word.clone(), add);
+        if varied != (words.len() > 1) {
+            let layout = key.1.iter().map(|(field, _)| field.clone()).collect();
+            count(&mut self.words, (name.to_owned(), layout), add);
         }
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        if words.is_empty() {
+            self.outcomes.remove(&key);
+        }
+    }
+
+    /// A place needs two distinct pairs. If the numeric layout moves, regroup words once
+    /// against the new tuples, using the declarations held even for retired siblings.
+    fn tally(&mut self, read: &Read, add: bool, listings: &BTreeMap<ClaimKey, Listed>) -> bool {
+        let before: Vec<_> = self.words.keys().cloned().collect();
+        let mut affected = BTreeSet::new();
+        let mut matches = BTreeMap::<_, BTreeSet<Place>>::new();
         for (name, value) in &read.scalars {
-            if !seen.insert(name.as_str()) {
-                continue;
+            matches.entry((name.clone(), Declared::Number(value.clone()))).or_default();
+        }
+        for (place, value, _) in read.matches() {
+            matches.entry((place.0.clone(), Declared::Number(value.clone()))).or_default().insert(place);
+        }
+        for (key, places) in matches {
+            let pairs = self.pairs.entry(key.clone()).or_default();
+            for place in pairs.witnesses() {
+                affected.insert(place.clone());
+                count(&mut self.support, place.clone(), false);
             }
-            bump(&mut self.declaring, name, add);
-            if read.numerals.iter().any(|(q, _)| q == value) {
-                bump(&mut self.writing, name, add);
+            if add {
+                pairs.declarations += 1;
+            } else {
+                pairs.declarations -= 1;
+            }
+            for place in places {
+                count(&mut pairs.written, place, add);
+            }
+            for place in pairs.witnesses() {
+                affected.insert(place.clone());
+                count(&mut self.support, place.clone(), true);
+            }
+            if pairs.declarations == 0 {
+                self.pairs.remove(&key);
             }
         }
-    }
-}
-
-/// One more (`add`) or one fewer of `name` in `counts`, none being no entry.
-fn bump(counts: &mut BTreeMap<String, usize>, name: &str, add: bool) {
-    if add {
-        *counts.entry(name.to_owned()).or_default() += 1;
-        return;
-    }
-    if let Some(count) = counts.get_mut(name) {
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(name);
+        let mut moved = false;
+        for place in affected {
+            if self.support.get(&place).is_some_and(|n| *n > 1) {
+                moved |= self.places.insert(place);
+            } else {
+                moved |= self.places.remove(&place);
+            }
         }
+        if moved {
+            self.outcomes.clear();
+            self.words.clear();
+            for claim in self.members.clone() {
+                self.outcome(&listings[&claim].read, true);
+            }
+        }
+        if add || !moved {
+            self.outcome(read, add);
+        }
+        moved || self.words.keys().ne(before.iter())
     }
 }
 
@@ -1792,11 +1861,8 @@ impl SystemOne {
         view.holds_listing(&agreement).then_some(agreement)
     }
 
-    /// A listing declared, amended or withdrawn: read it again and restate what changed. A number
-    /// its family's listings now declare differently becomes a coordinate of the family; where
-    /// that, or what the family's listings write, changes which coordinates its constructions
-    /// name, every other listing of it takes the written numbers of its new construction
-    /// ([`Self::rewritten`]).
+    /// Update the pairings on declaration, amendment and withdrawal. Restate siblings when
+    /// the supported places or independent words change.
     fn declared(&mut self, view: &View, agreement: &exact::name::Agreement) -> Result<(), String> {
         let claim = match scoped(agreement.id()) {
             Ok((registry, code)) => ClaimKey { registry, code },
@@ -1827,15 +1893,16 @@ impl SystemOne {
                 None
             }
         };
+        if self.listings.get(&claim).map(|l| &l.read) == fresh.as_ref() && fresh.is_some() {
+            return Ok(());
+        }
         // The family learns what this listing declares, in place of what it declared before.
         let mut moved: Vec<(String, Vec<(String, String)>)> = Vec::new();
         if let Some(previous) = self.listings.get(&claim) {
             let key = previous.read.family();
             if let Some(family) = self.families.get_mut(&key) {
-                let before = family.layout();
-                family.tally(&previous.read, false);
                 family.members.remove(&claim);
-                if family.layout() != before {
+                if family.tally(&previous.read, false, &self.listings) {
                     moved.push(key);
                 }
             }
@@ -1843,36 +1910,10 @@ impl SystemOne {
         if let Some(read) = &fresh {
             let key = read.family();
             let family = self.families.entry(key.clone()).or_default();
-            let before = family.layout();
-            family.members.insert(claim.clone());
-            for (name, value) in &read.scalars {
-                match family.first.get(name) {
-                    None => {
-                        family.first.insert(name.clone(), value.clone());
-                    }
-                    Some(first) => {
-                        if first != value {
-                            family.coordinates.insert(name.clone());
-                        }
-                    }
-                }
-            }
-            if let Some((name, word, _)) = read.outcome() {
-                match family.first_word.get(name) {
-                    None => {
-                        family.first_word.insert(name.to_owned(), word.clone());
-                    }
-                    Some(first) => {
-                        if first != word {
-                            family.words.insert(name.to_owned());
-                        }
-                    }
-                }
-            }
-            family.tally(read, true);
-            if family.layout() != before && !moved.contains(&key) {
+            if family.tally(read, true, &self.listings) && !moved.contains(&key) {
                 moved.push(key);
             }
+            family.members.insert(claim.clone());
         }
         let mut newly: BTreeSet<ClaimKey> = BTreeSet::new();
         for key in &moved {
@@ -1882,11 +1923,7 @@ impl SystemOne {
         }
         let fresh = match fresh {
             Some(read) => {
-                let layout = match self.families.get(&read.family()) {
-                    Some(f) => f.layout(),
-                    None => BTreeSet::new(),
-                };
-                let written = read.written(&layout);
+                let written = self.families[&read.family()].written(&read);
                 Some((read, written))
             }
             None => None,
@@ -1914,11 +1951,7 @@ impl SystemOne {
         let Some(listed) = self.listings.get(claim) else {
             return Ok(());
         };
-        let layout = match self.families.get(&listed.read.family()) {
-            Some(f) => f.layout(),
-            None => BTreeSet::new(),
-        };
-        let written = listed.read.written(&layout);
+        let written = self.families[&listed.read.family()].written(&listed.read);
         if written == listed.written {
             return Ok(());
         }
@@ -3215,21 +3248,26 @@ impl SystemOne {
                 .iter()
                 .filter_map(|member| self.listings.get(member))
                 .collect();
-            let mut coordinates = Vec::with_capacity(family.coordinates.len());
-            for name in &family.coordinates {
-                let mut declaring = 0;
-                let mut writing = 0;
-                for listed in &held {
-                    let Some((_, value)) = listed.read.scalars.iter().find(|(n, _)| n == name) else {
+            let mut fields = BTreeMap::new();
+            for listed in &held {
+                let mut seen = BTreeSet::new();
+                for (name, value) in &listed.read.scalars {
+                    if !seen.insert(name) {
                         continue;
-                    };
-                    declaring += 1;
+                    }
+                    let (first, varies, declaring, writing) =
+                        fields.entry(name.as_str()).or_insert((value, false, 0, 0));
+                    *varies |= *first != value;
+                    *declaring += 1;
                     if listed.read.numerals.iter().any(|(q, _)| q == value) {
-                        writing += 1;
+                        *writing += 1;
                     }
                 }
-                coordinates.push((name.as_str(), declaring, writing));
             }
+            let coordinates = fields.into_iter()
+                .filter(|(_, (_, varies, _, _))| *varies)
+                .map(|(name, (_, _, declaring, writing))| (name, declaring, writing))
+                .collect();
             out.push(FamilyCoordinates {
                 pool: pool.as_str(),
                 terms: terms.as_slice(),

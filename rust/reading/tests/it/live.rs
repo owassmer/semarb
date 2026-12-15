@@ -321,6 +321,70 @@ fn the_fold_reads_every_settled_market_and_shares_an_observation_only_where_text
     assert_eq!(shape(&whole.lowered().expect("lowered")), shape(&lowered));
 }
 
+/// A sibling whose strike is absent from its texts cannot take the other siblings' slots
+/// away. A subtitle that varies at fixed strikes must survive alongside the numbers.
+#[test]
+fn written_places_and_independent_words_follow_the_members_that_stated_them() {
+    let reply: Value = serde_json::from_str(REPLY).expect("the reply");
+    // Two distinct bounds after taking one writer away, and the same bucket on
+    // another date to distinguish variation of the outcome at fixed bounds.
+    let mut by_floor = BTreeMap::<i64, Vec<&Value>>::new();
+    for market in reply["markets"].as_array().expect("markets") {
+        if market["strike_type"] == "between" {
+            by_floor.entry(market["floor_strike"].as_i64().expect("floor")).or_default().push(market);
+        }
+    }
+    let repeated = by_floor.values().find(|group| group.len() > 1).expect("repeated bounds");
+    let mut others = by_floor.values().filter(|group| group[0]["floor_strike"] != repeated[0]["floor_strike"]);
+    let mut buckets = vec![
+        repeated[0].clone(),
+        others.next().expect("second bound")[0].clone(),
+        others.next().expect("third bound")[0].clone(),
+        repeated[1].clone(),
+    ];
+    let layouts = |rows: &[Value]| {
+        let bytes = serde_json::to_vec(&json!({"markets": rows})).expect("markets");
+        let (_, one) = folded(&bytes);
+        let mut out = BTreeMap::new();
+        for placement in one.placements().expect("each placement") {
+            let (_, fields) = placement.construction.rsplit_once(" | writes ").expect("fields");
+            out.insert(placement.claim.code.clone(), fields.to_owned());
+        }
+        assert_eq!(out.len(), rows.len());
+        out
+    };
+    let numeric = layouts(&buckets);
+    assert!(numeric.values().all(|v| v == "cap strike, floor strike"), "{numeric:?}");
+
+    // Two exchange indices each coincide with a different floor once. The same
+    // indices accompany other floors too, so neither supports that position.
+    let mut coincidences = buckets.clone();
+    for i in 0..coincidences.len() {
+        coincidences[i]["exchange_index"] = buckets[i % 2]["floor_strike"].clone();
+    }
+    assert_eq!(layouts(&coincidences), numeric);
+    coincidences.reverse();
+    assert_eq!(layouts(&coincidences), numeric);
+
+    // Change a single declaration, preserving every byte of its texts and all other strikes.
+    let changed = buckets[0]["ticker"].as_str().expect("code").to_owned();
+    let floor = buckets[0]["floor_strike"].take();
+    buckets[0]["floor_strike"] = json!(10000);
+    let mut expected = numeric.clone();
+    expected.insert(changed, "cap strike".to_owned());
+    assert_eq!(layouts(&buckets), expected);
+    buckets.reverse();
+    assert_eq!(layouts(&buckets), expected);
+    buckets.reverse();
+    buckets[0]["floor_strike"] = floor;
+
+    buckets[0]["yes_sub_title"] = buckets[1]["yes_sub_title"].clone();
+    let independent = layouts(&buckets);
+    assert!(independent.values().all(|v| v == "cap strike, floor strike, yes_sub_title"));
+    buckets.reverse();
+    assert_eq!(layouts(&buckets), independent);
+}
+
 /// Adversarial: one bucket whose settlement contradicts every other bucket's (it says it paid
 /// one where the high settled outside it). No program of the search language explains its
 /// construction, so none of the buckets is read as a program, no factor over them stands, and the
