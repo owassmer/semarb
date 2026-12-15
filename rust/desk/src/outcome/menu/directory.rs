@@ -15,6 +15,15 @@ enum Clock {
     Receipt(usize),
 }
 
+impl Clock {
+    fn selected(index: &BookIndex, key: &Name, slot: usize) -> Self {
+        match index.clocks.continuity(key) {
+            Some((stream, epoch)) => Self::Stream(key.0.clone(), stream, epoch),
+            None => Self::Receipt(slot),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Group {
     members: BTreeSet<usize>,
@@ -182,8 +191,25 @@ impl Directory {
             self.scheduled.remove(&slot);
             self.dirty.insert(slot);
         }
+        // A price publication on an existing connection can move the
+        // socket clock in either direction. Keep its membership and ledger
+        // deadline unless the selected source or a ledger dependency moved.
+        for &slot in pending {
+            if self.dirty.contains(&slot) {
+                continue;
+            }
+            let cell = &view.market.cells()[slot];
+            if cell.book.is_some() || cell.top.is_some() {
+                let key = name(slot);
+                let clock = Clock::selected(index, &key, slot);
+                if self.members.get(&slot) == Some(&clock) {
+                    changed.insert(clock);
+                    continue;
+                }
+            }
+            self.dirty.insert(slot);
+        }
         let mut dirty = std::mem::take(&mut self.dirty);
-        dirty.extend(pending);
         for &slot in &dirty {
             let key = name(slot);
             if let Some(time) = self.scheduled.remove(&slot) {
@@ -208,10 +234,7 @@ impl Directory {
                 continue;
             }
             self.by_origin.entry(key.0.clone()).or_default().insert(slot);
-            let clock = match index.clocks.continuity(&key) {
-                Some((stream, epoch)) => Clock::Stream(key.0.clone(), stream, epoch),
-                None => Clock::Receipt(slot),
-            };
+            let clock = Clock::selected(index, &key, slot);
             self.groups
                 .entry(clock.clone())
                 .or_default()
@@ -238,6 +261,8 @@ impl Directory {
                 }
             }
         }
+        // Every publication still rebinds economic depth and authority.
+        dirty.extend(pending);
         for clock in changed {
             let group = self.groups.get_mut(&clock).expect("known deadline");
             if let Some(next) = group.next.take() {

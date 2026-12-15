@@ -1153,11 +1153,12 @@ impl Market {
     fn drop_socket(&mut self, slot: usize, stream_id: u64, underflow: bool, epoch: u64) {
         let cell = &mut self.cells[slot];
         self.sockets.remove(&(cell.origin.clone(), stream_id, slot));
-        self.changed.insert(slot);
         if !cell.book.as_ref().is_some_and(|b| b.stream_id == stream_id) {
+            // Retiring a shadow socket leaves both published ladders intact.
             cell.alternates.retain(|b| b.stream_id != stream_id);
             return;
         }
+        self.changed.insert(slot);
         cell.book = None;
         let next = cell
             .alternates
@@ -1886,7 +1887,14 @@ mod tests {
         assert!(restored.stream_id == u64::MAX && restored.cut == 2 && all(&restored.bids) == [lvl(42, 3)]);
         assert_eq!(f.market.retire_stream_books("feed", 0, 0), 0);
         f.apply(7, stamp(17), &snap(0, 2));
+        let slot = f.market.slot("feed", &m).unwrap();
+        assert_eq!(f.market.take_changed_slots(), BTreeSet::from([slot]));
+        let mut shadow = f.market.clone();
+        assert_eq!(shadow.retire_stream_books("feed", u64::MAX, 0), 1);
+        assert!(shadow.take_changed_slots().is_empty());
+        assert_eq!(shadow.book("feed", &m).unwrap().stream_id, 0);
         assert_eq!(f.market.retire_stream_books("feed", 0, 0), 1);
+        assert_eq!(f.market.take_changed_slots(), BTreeSet::from([slot]));
         assert!(all(&f.market.book("feed", &m).expect("alternate").bids) == [lvl(42, 3)]);
         assert_eq!(f.market.retire_stream_books("feed", u64::MAX, 0), 1);
         assert!(f.market.book("feed", &m).is_none());

@@ -49,6 +49,14 @@ impl BookIndex {
             }
             return;
         }
+        if let Some(current) = self.books.get_mut(&name) {
+            // Slot identity is stable within a market. A publication changes
+            // the levels and their touch, not the listing's reverse incidence.
+            debug_assert_eq!(current.slot, slot);
+            current.levels.take();
+            current.touch.take();
+            return;
+        }
         self.by_key.entry(name.1.clone()).or_default().insert(slot);
         self.books.insert(
             name,
@@ -914,14 +922,37 @@ mod tests {
             assert!(super::super::current_at(observed, 12_000_000_000, true).is_err());
             assert!(next.observed(&("another".into(), key.1.clone())).is_none());
             drop(next);
+            // Reuse the frozen directory on the same socket, then move
+            // the listing and ensure the old socket no longer refreshes it.
+            apply(&mut market, &full, stream, 13_000_000_000);
+            let renewal = freeze(&mut market, 13_000_000_001);
+            let refreshed = advance(&market, &renewal, BTreeSet::from([slot]), 13_000_000_001);
+            assert!(refreshed.contains(&slot));
+            assert_eq!(refreshed.contains(&sibling_slot), stream == 7);
+            assert_eq!(renewal.observed(&key), Some(13_000_000_000));
+            assert!(renewal.touch(&market, &key).unwrap().0.is_some());
+            drop(renewal);
+            apply(&mut market, &full, 9, 14_000_000_000);
+            let replacement = freeze(&mut market, 14_000_000_001);
+            assert_eq!(replacement.clocks.continuity(&key), Some((9, 0)));
+            let moved = advance(&market, &replacement, BTreeSet::from([slot]), 14_000_000_001);
+            assert!(moved.contains(&slot));
+            assert_eq!(moved.contains(&sibling_slot), stream == 7);
+            drop(replacement);
+            apply(&mut market, &other, 7, 15_000_000_000);
+            let later = freeze(&mut market, 15_000_000_001);
+            assert_eq!(later.observed(&key), Some(14_000_000_000));
+            assert_eq!(later.observed(&sibling), Some(15_000_000_000));
+            advance(&market, &later, BTreeSet::from([sibling_slot]), 15_000_000_001);
+            drop(later);
             let stamp = Stamp {
-                wall_ns: 12_000_000_000,
-                monotonic_ns: 12_000_000_000,
+                wall_ns: 16_000_000_000,
+                monotonic_ns: 16_000_000_000,
             };
-            market.apply_op(12_000_000_000, stamp, &view::Op::RetireSessionBooks, state);
-            let retired = freeze(&mut market, 12_000_000_001);
+            market.apply_op(16_000_000_000, stamp, &view::Op::RetireSessionBooks, state);
+            let retired = freeze(&mut market, 16_000_000_001);
             let retired_slots = BTreeSet::from([slot, sibling_slot]);
-            advance(&market, &retired, retired_slots, 12_000_000_001);
+            advance(&market, &retired, retired_slots, 16_000_000_001);
             assert!(advance(&market, &retired, BTreeSet::new(), 18_000_000_000).is_empty());
             assert!(retired.observed(&key).is_none());
             assert!(retired.clocks.continuity(&key).is_none());
