@@ -647,8 +647,13 @@ fn collect(
         let deadline = cutoff.or_else(|| budget.map(|limit| start + limit));
         let answer = if let Some(deadline) = deadline {
             let remaining = match deadline.checked_duration_since(Instant::now()) {
-                Some(duration) => duration,
-                None => Duration::ZERO,
+                Some(duration) if !duration.is_zero() => duration,
+                // A nonempty channel returns immediately even with zero wait.
+                // Stop new work before draining already delivered comparisons.
+                Some(_) | None => {
+                    stop.store(true, Ordering::Release);
+                    Duration::ZERO
+                }
             };
             match answers.recv_timeout(remaining) {
                 Ok(answer) => answer,
@@ -699,6 +704,19 @@ fn collect(
         repriced,
         cutoff,
     })
+}
+
+#[test]
+fn a_busy_answer_channel_cannot_defer_the_pricing_interrupt() {
+    let (sender, answers) = std::sync::mpsc::channel();
+    for index in 0..2 {
+        assert!(sender.send(Ok(Answer::Future(index, Proposal::Hold, None))).is_ok());
+    }
+    drop(sender);
+    let stop = AtomicBool::new(false);
+    let ready = collect(&answers, Instant::now(), Some(Duration::ZERO), &stop).unwrap();
+    assert!(stop.load(Ordering::Acquire));
+    assert_eq!(ready.results.len(), 2);
 }
 
 #[cfg(test)]
