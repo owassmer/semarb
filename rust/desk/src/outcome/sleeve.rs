@@ -3,6 +3,7 @@
 
 use crate::{markout::Sha256, outcome::observation::q_f64};
 use exact::num::Q;
+use intake::bus::Receipt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use view::{scoped_key, Event, Key, OrderIntent, View};
@@ -84,7 +85,7 @@ pub struct SleeveStats {
     pub halted: bool,
 }
 
-/// One emitted order registered at decision time so subsequent live or replayed `OrderState`,
+/// One leg of a recorded policy. After submission, live or replayed `OrderState`,
 /// `Fill`, `Determination`, `SettlementFinalized`, and `CashPosting` events attribute realized
 /// after-fee returns directly to the originating strategy sleeve.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,6 +105,12 @@ pub struct SleeveOrderRecord {
     pub limit: f64,
     /// Certified expected after-fee return on risked capital lower bound (`>= 0`) at decision time.
     pub predicted_return: f64,
+}
+
+impl SleeveOrderRecord {
+    pub fn missing_complement(&self) -> bool {
+        self.is_short_leg && self.complement_scale.is_none_or(|v| !v.is_finite() || v <= 0.0)
+    }
 }
 
 /// One open filled lot tracked FIFO until unwound via an opposite fill or settled at final
@@ -158,6 +165,10 @@ mod map_as_pairs {
 pub struct SleeveLedger {
     #[serde(default)]
     pub sleeves: BTreeMap<Sleeve, SleeveStats>,
+    /// Attribution for the current grant set, replaced at the same WAL boundary as
+    /// capture's grants. A bilateral quote has two legs under one client ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    policy: BTreeMap<String, Vec<SleeveOrderRecord>>,
     /// Keep orders across restarts and late fills. Only keeper evidence retires them.
     pub pending_orders: BTreeMap<String, SleeveOrderRecord>,
     /// Only bilateral quotes have a second contingent outcome. Both
@@ -171,6 +182,9 @@ pub struct SleeveLedger {
     /// Exposure and predicted reward by funding account.
     #[serde(with = "map_as_pairs")]
     pub lip_risk_by_origin: BTreeMap<(String, String), (f64, f64)>,
+    /// Acknowledgement, resting state and fills can all attest the same quote.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    participating: BTreeSet<String>,
     seen_fills: BTreeSet<KeeperId>,
     seen_postings: BTreeSet<KeeperId>,
 }
@@ -197,14 +211,47 @@ impl SleeveLedger {
         self.pending_orders.values().chain(self.alternate_orders.values())
     }
 
-    fn retire_order(&mut self, client: &str) {
-        self.pending_orders.remove(client);
-        self.alternate_orders.remove(client);
+    pub fn attributed_sides(&self) -> impl Iterator<Item = &SleeveOrderRecord> {
+        self.pending_sides().chain(self.policy.values().flatten())
     }
 
-    /// Register an emitted `Act::Enter` order so subsequent fills, unwinds, settlements, and
-    /// venue reward postings automatically feed `observe_episode`.
-    pub fn register_order(&mut self, order: SleeveOrderRecord) {
+    /// Publication and submission are serialized by capture. The next publication
+    /// supersedes all unexercised grants. A reader's clock cannot retire an intent
+    /// already sequenced behind the decision it cites.
+    pub fn observe_receipt(&mut self, receipt: &Receipt) -> Result<(), String> {
+        match receipt {
+            Receipt::AttributedDecision { orders } => {
+                let legs: Vec<SleeveOrderRecord> = serde_json::from_str(orders)
+                    .map_err(|e| format!("invalid order attribution: {e}"))?;
+                if legs.iter().any(SleeveOrderRecord::missing_complement) {
+                    return Err("short order without declared complementary payoff".into());
+                }
+                self.policy.clear();
+                for leg in legs {
+                    self.policy.entry(leg.client_order_id.clone()).or_default().push(leg);
+                }
+            }
+            Receipt::Began { .. } | Receipt::Stopped { .. } | Receipt::EconomicDecision => {
+                self.policy.clear();
+            }
+            Receipt::Frame { .. } | Receipt::OrderIntent | Receipt::OrderOutcome
+            | Receipt::Forecast | Receipt::Word => {}
+        }
+        Ok(())
+    }
+
+    fn retire_order(&mut self, origin: &str, account: &str, client: &str) {
+        if !self.pending_orders.get(client)
+            .is_some_and(|o| o.origin == origin && o.account == account)
+        {
+            return;
+        }
+        self.pending_orders.remove(client);
+        self.alternate_orders.remove(client);
+        self.participating.remove(client);
+    }
+
+    fn register_order(&mut self, order: SleeveOrderRecord) {
         if let Some(entry) = self.pending_orders.get(&order.client_order_id) {
             if entry.is_short_leg != order.is_short_leg && entry.origin == order.origin
                 && entry.account == order.account && entry.listing == order.listing {
@@ -212,7 +259,16 @@ impl SleeveLedger {
             }
             return;
         }
-        if order.sleeve == Sleeve::LipQuoting && order.remaining_qty > MIN_LOT_QTY {
+        self.pending_orders
+            .insert(order.client_order_id.clone(), order);
+    }
+
+    fn note_participation(&mut self, origin: &str, account: &str, client: &str) {
+        let Some(order) = self.pending_orders.get(client) else { return };
+        if order.origin == origin && order.account == account
+            && order.sleeve == Sleeve::LipQuoting && order.remaining_qty > MIN_LOT_QTY
+            && self.participating.insert(client.to_owned())
+        {
             let unit_risk = if order.is_short_leg {
                 (order
                     .complement_scale
@@ -231,8 +287,6 @@ impl SleeveLedger {
             let weighted_pred = (entry.0 * entry.1 + risk * order.predicted_return) / next_risk;
             *entry = (next_risk, weighted_pred);
         }
-        self.pending_orders
-            .insert(order.client_order_id.clone(), order);
     }
 
     /// Observe every canonical event in one `FoldOutcome` step, automatically scoring realized
@@ -240,6 +294,25 @@ impl SleeveLedger {
     pub fn observe_step(&mut self, view: &View, step: &intake::FoldOutcome) {
         for event in &step.events {
             match event {
+                Event::OrderSubmitted {
+                    origin, account, client_order_id, listing, order_intent, ..
+                } => {
+                    let Some(legs) = self.policy.get(client_order_id) else {
+                        continue;
+                    };
+                    if !legs.iter().all(|leg| {
+                        leg.origin == *origin && leg.account == *account
+                            && listing.as_ref().is_none_or(|l| leg.listing == scoped_key(l.id()))
+                            && order_intent.is_none_or(|intent| {
+                                leg.is_buy == intent.is_buy() && leg.is_short_leg == intent.is_short_leg()
+                            })
+                    }) {
+                        continue;
+                    }
+                    for leg in self.policy.remove(client_order_id).expect("matched policy") {
+                        self.register_order(leg);
+                    }
+                }
                 Event::OrderState {
                     origin,
                     account,
@@ -263,22 +336,25 @@ impl SleeveLedger {
                         && !client_order_id.is_empty()
                         && matches!(filled, Some(q) if q.is_zero())
                     {
-                        self.retire_order(client_order_id);
+                        self.retire_order(origin, account, client_order_id);
+                    } else if !*terminal || filled.as_ref().is_some_and(Q::is_positive) {
+                        self.note_participation(origin, account, client_order_id);
                     }
                 }
                 Event::OrderDispatched {
+                    origin,
+                    account,
                     client_order_id,
                     outcome,
-                    ..
-                } => {
-                    if matches!(
-                        outcome,
-                        view::DispatchOutcome::PreSendRefused
-                            | view::DispatchOutcome::VenueRejected
-                    ) {
-                        self.retire_order(client_order_id);
+                } => match outcome {
+                    view::DispatchOutcome::PreSendRefused | view::DispatchOutcome::VenueRejected => {
+                        self.retire_order(origin, account, client_order_id);
                     }
-                }
+                    view::DispatchOutcome::Accepted => {
+                        self.note_participation(origin, account, client_order_id);
+                    }
+                    view::DispatchOutcome::WireUncertain => {}
+                },
                 Event::Fill {
                     origin,
                     account,
@@ -358,7 +434,6 @@ impl SleeveLedger {
                 | Event::SourceUnavailable { .. }
                 | Event::Maintenance { .. }
                 | Event::WordStated { .. }
-                | Event::OrderSubmitted { .. }
                 | Event::ForecastIssued { .. } => {}
             }
         }
@@ -394,22 +469,26 @@ impl SleeveLedger {
         let is_buy = intent.is_buy();
         // Matching a side and a listing is not order attribution. Resolve the keeper's ID
         // in its account, then check all of the exposure coordinates before consuming it.
-        let cid = match self.order_id_map.get(&(
+        let native = self.order_id_map.get(&(
             origin.to_owned(),
             account.to_owned(),
             order_id.to_owned(),
-        )) {
-            Some(id) => id.as_str(),
+        )).cloned();
+        let cid = match native.as_deref() {
+            Some(client) => client,
             None => order_id,
         };
+        let matches = |o: &SleeveOrderRecord| {
+            o.origin == origin
+                && o.account == account
+                && o.listing == listing_key
+                && o.is_short_leg == is_short_leg
+                && o.is_buy == is_buy
+        };
+        if self.pending_orders.get(cid).is_some_and(matches) {
+            self.note_participation(origin, account, cid);
+        }
         let matched_meta = self.pending_orders.get_mut(cid).and_then(|entry| {
-            let matches = |o: &SleeveOrderRecord| {
-                o.origin == origin
-                    && o.account == account
-                    && o.listing == listing_key
-                    && o.is_short_leg == is_short_leg
-                    && o.is_buy == is_buy
-            };
             if !matches(entry) {
                 self.alternate_orders.get(cid).filter(|other| matches(other))?;
                 *entry = self.alternate_orders.remove(cid)?;
@@ -422,7 +501,7 @@ impl SleeveLedger {
         if matched_meta.is_some() && self.pending_orders.get(cid)
             .is_some_and(|entry| entry.remaining_qty <= MIN_LOT_QTY)
         {
-            self.pending_orders.remove(cid);
+            self.retire_order(origin, account, cid);
         }
 
         let lot_key: LotKey = (
@@ -826,25 +905,68 @@ mod tests {
         assert!(ledger.open_lots.is_empty());
     }
 
+    fn quote(is_short_leg: bool) -> SleeveOrderRecord {
+        let listing = Agreement::of(Name::of(b"claim", b"combo"));
+        SleeveOrderRecord {
+            client_order_id: "quote".into(),
+            origin: "test".into(),
+            account: "account".into(),
+            listing: scoped_key(listing.id()),
+            sleeve: Sleeve::MveRfq,
+            is_short_leg,
+            is_buy: true,
+            remaining_qty: 2.0,
+            limit: 1.0,
+            predicted_return: if is_short_leg { 0.5 } else { 0.25 },
+            complement_scale: Some(2.0),
+        }
+    }
+
+    fn publish(orders: &[SleeveOrderRecord]) -> Receipt {
+        Receipt::AttributedDecision {
+            orders: serde_json::to_string(orders).unwrap(),
+        }
+    }
+
+    fn submit(account: &str, intent: Option<OrderIntent>) -> intake::FoldOutcome {
+        make_step(1, vec![Event::OrderSubmitted {
+            origin: "test".into(),
+            account: account.into(),
+            asset: Asset::of(Name::of(b"iso4217", b"USD")),
+            client_order_id: "quote".into(),
+            worst_debit: Q::from_u64(2),
+            worst_loss: Q::from_u64(2),
+            order_intent: intent,
+            listing: Some(Agreement::of(Name::of(b"claim", b"combo"))),
+            body_sha256: None,
+            body_bytes: 0,
+            governing_term_sources: Vec::new(),
+        }])
+    }
+
     #[test]
     fn either_quote_side_survives_restart_until_first_fill() {
         let listing = Agreement::of(Name::of(b"claim", b"combo"));
         let mut ledger = SleeveLedger::new();
-        for is_short_leg in [false, true] {
-            ledger.register_order(SleeveOrderRecord {
-                client_order_id: "quote".into(),
-                origin: "test".into(),
-                account: "account".into(),
-                listing: scoped_key(listing.id()),
-                sleeve: Sleeve::MveRfq,
-                is_short_leg,
-                is_buy: true,
-                remaining_qty: 2.0,
-                limit: 1.0,
-                predicted_return: if is_short_leg { 0.5 } else { 0.25 },
-                complement_scale: Some(2.0),
-            });
-        }
+        let legs = [quote(false), quote(true)];
+        let mut invalid = quote(true);
+        invalid.complement_scale = None;
+        assert!(ledger.observe_receipt(&publish(&[invalid])).is_err());
+        let view = View::default();
+        let intent = submit("account", None);
+        ledger.observe_receipt(&publish(&legs)).unwrap();
+        assert_eq!(ledger.pending_sides().count(), 0);
+        let mut superseded = ledger.clone();
+        superseded.observe_receipt(&Receipt::EconomicDecision).unwrap();
+        superseded.observe_step(&view, &intent);
+        assert_eq!(superseded, SleeveLedger::new());
+        ledger.observe_step(&view, &submit("other", None));
+        assert!(ledger.pending_orders.is_empty());
+        ledger = serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        ledger.observe_step(&view, &intent);
+        ledger.observe_receipt(&Receipt::EconomicDecision).unwrap();
+        assert_eq!(ledger.pending_sides().count(), 2);
+
         let encoded = serde_json::to_vec(&ledger).unwrap();
         for intent in [OrderIntent::BuyLong, OrderIntent::BuyShort] {
             let mut restored: SleeveLedger = serde_json::from_slice(&encoded).unwrap();
@@ -859,6 +981,38 @@ mod tests {
             assert_eq!(lot.sleeve, Sleeve::MveRfq);
             assert_eq!(lot.predicted_return, pending.predicted_return);
         }
+    }
+
+    #[test]
+    fn refused_or_unconfirmed_quotes_never_inflate_lip_reward_exposure() {
+        let view = View::default();
+        let mut lip = quote(false);
+        lip.sleeve = Sleeve::LipQuoting;
+        let mut submitted = SleeveLedger::new();
+        submitted.observe_receipt(&publish(&[lip])).unwrap();
+        let dispatch = |account: &str, outcome| make_step(2, vec![Event::OrderDispatched {
+            origin: "test".into(),
+            account: account.into(),
+            client_order_id: "quote".into(),
+            outcome,
+        }]);
+        use view::DispatchOutcome::{Accepted, PreSendRefused, VenueRejected, WireUncertain};
+        submitted.observe_step(&view, &submit("account", Some(OrderIntent::BuyShort)));
+        assert!(submitted.pending_orders.is_empty());
+        submitted.observe_step(&view, &submit("account", Some(OrderIntent::BuyLong)));
+        submitted.observe_step(&view, &dispatch("other", PreSendRefused));
+        submitted.observe_step(&view, &dispatch("account", WireUncertain));
+        assert_eq!(submitted.pending_orders.len(), 1);
+        assert!(submitted.lip_risk_by_origin.is_empty());
+        for outcome in [PreSendRefused, VenueRejected] {
+            let mut refused = submitted.clone();
+            refused.observe_step(&view, &dispatch("account", outcome));
+            assert_eq!(refused, SleeveLedger::new());
+        }
+        submitted.observe_step(&view, &dispatch("account", Accepted));
+        submitted = serde_json::from_slice(&serde_json::to_vec(&submitted).unwrap()).unwrap();
+        submitted.observe_step(&view, &dispatch("account", Accepted));
+        assert_eq!(submitted.lip_risk_by_origin[&("test".into(), "account".into())], (2.0, 0.25));
     }
 
     #[test]

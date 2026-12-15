@@ -249,6 +249,7 @@ impl Counted {
             | Receipt::OrderOutcome
             | Receipt::Forecast
             | Receipt::EconomicDecision
+            | Receipt::AttributedDecision { .. }
             | Receipt::Word
             | Receipt::Stopped { .. } => None,
         };
