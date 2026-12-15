@@ -2510,6 +2510,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 return Err(format!("the submitter stopped: {reason}"));
             }
             if let Some((equity, at_ns)) = guard.recorded_ledger.take() {
+                market.as_mut().ok_or("decision ACK without market feed")?.recorded()?;
                 ledger.note(&equity, &at_ns);
             }
             guard.idle && guard.pending.is_none()
@@ -2960,7 +2961,10 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
             let run = market["run"].as_u64().ok_or("missing market run")?;
             if split.is_none() {
-                split = Some(reaction::replay::Split::open(&tape, run)?);
+                let reads = cited.iter().filter_map(|(&cut, citation)| {
+                    citation.market.as_ref().map(|read| (cut, read))
+                });
+                split = Some(reaction::replay::Split::open(&tape, run, reads)?);
             }
         }
     }
@@ -2993,10 +2997,11 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if let Some(&gap) = gaps.iter().find(|(_, to)| *to == seq) {
             tally.gaps.push(gap);
         }
-        if let (Some(replay), Some(market)) = (
-            split.as_mut(), cited.get(&seq).and_then(|c| c.market.as_ref())
-        ) {
-            replay.advance(market, &mut tally)?;
+        if let Some(replay) = split.as_mut() {
+            replay.drain_at(seq, &mut tally)?;
+            if let Some(market) = cited.get(&seq).and_then(|c| c.market.as_ref()) {
+                replay.advance(market, &mut tally)?;
+            }
         }
         let folded = match &split {
             Some(replay) => replay.folded(),
@@ -3500,10 +3505,36 @@ mod tests {
                 "cmd": "subscribe",
                 "params": {"channels": ["orderbook_delta"], "use_yes_price": true}
             }))?;
+            // The lower tape receipt is delivered later by a different
+            // socket. Drain twice at this same cut, as the live worker can.
+            let delayed = writer.append(Record::Frame {
+                origin: "coinbase".into(),
+                channel: "ws/advanced".into(),
+                stream_id: 81,
+                account: String::new(),
+                direction: Direction::In,
+                kind: 1,
+                payload: include_bytes!("../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json").to_vec(),
+            }).map_err(|e| e.to_string())?;
             let receipt = publish(Direction::In, fixture["payload"].clone())?;
             let mut feed = market::Feed::open(&ring, false)?;
+            // Discard an unrecorded valuation. Its drain must still be
+            // cited by the next decision that reaches custody.
+            let skipped = feed.read(&mut follower, &mut tally)?;
+            assert_eq!(skipped.schedule.len(), 1);
+            sockets.take(&delayed)?;
             let read = feed.read(&mut follower, &mut tally)?;
             assert_eq!(json!(&read)["last_receipt"], receipt);
+            assert_eq!(read.schedule.len(), 2);
+            assert_eq!(read.schedule[0].runs, [market::Run(receipt, 7, 1)]);
+            assert_eq!(read.schedule[1].runs, [market::Run(delayed.seq.0, 81, 1)]);
+            feed.recorded()?;
+            assert!(feed.read(&mut follower, &mut tally)?.schedule.is_empty());
+            let mut bad = read.clone();
+            bad.schedule[1].runs[0].2 += 1;
+            let forged = json!(bad);
+            let cut = follower.view().cut_u64();
+            assert!(reaction::replay::Split::open(dir, 1, [(cut, &forged)].into_iter()).is_err());
             Some(read)
         } else {
             None
