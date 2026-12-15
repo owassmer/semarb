@@ -1,12 +1,11 @@
 //! Declarations recorded by earlier releases, read in this build's grammar (`codec::superseded`).
-//! Each fixture is a release's `rows/sources` file, the bytes its recorder wrote, and none states
-//! its grammar, as no declaration did before declarations stated theirs: IBKR's as release
+//! The early fixtures are releases' `rows/sources` files, written before declarations stated
+//! their grammar: IBKR's as release
 //! 64fc5d55 recorded it (tape 0436Z; its measured awards name their series in words), IBKR's as
 //! b8c89f05 did (tape 0536Z; its awards state observations and no threshold), every
 //! socket-bearing source as 23b3c437 did (tape 1557Z; each subscription an envelope grammar), and
 //! every source with a history declaration as 29cd6034 did (the custody write-ahead release; its
-//! history names `required_streams` and `stamp_genesis`). One fixture for each grammar a recorder
-//! wrote before this build's.
+//! history names `required_streams` and `stamp_genesis`). Coinbase 0757Z states its own grammar.
 
 use std::path::{Path, PathBuf};
 
@@ -88,6 +87,34 @@ fn binds_tws(declaration: &[u8]) {
     let mut codecs = Codecs::default();
     codecs.declare(declaration).expect("its readers bind");
     assert!(codecs.reader("ibkr", "tws/v228").is_ok());
+}
+
+#[test]
+fn recorded_conversion_status_is_supplied_only_when_the_earlier_writer_omitted_it() {
+    // tape-20261215T0757Z, ledger 0, sequence 5. The next writer added the field under the same grammar.
+    let recorded = fixture("coinbase_0757Z.json");
+    let mut expected = json_of(&recorded);
+    let grammar = expected.as_object_mut().unwrap().remove(STATEMENT).unwrap();
+    let endpoint = expected["terms"]
+        .as_array().unwrap().iter()
+        .position(|term| term["rule"]["kind"] == "conversion_endpoint")
+        .expect("recorded conversion route");
+    let quote = json_of(include_bytes!("../fixtures/convert.json"));
+    expected["terms"][endpoint]["rule"]["quote_status"] = quote["reply"]["trade"]["status"].clone();
+    let read = read_recorded(&recorded).unwrap();
+    assert_eq!(json_of(&read), expected);
+    let mut session = SessionDecoder::new();
+    session.decode_inbound("coinbase", DECLARATIONS, "", 0, &recorded).unwrap();
+
+    let current = stated(&recorded).unwrap();
+    assert!(session.decode_inbound("coinbase", DECLARATIONS, "", 0, &current).is_err());
+    for status in [quote["reply"]["trade"]["status"].clone(), json!("OTHER"), Value::Null] {
+        expected["terms"][endpoint]["rule"]["quote_status"] = status;
+        let mut written = expected.clone();
+        written[STATEMENT] = grammar.clone();
+        let bytes = serde_json::to_vec(&written).unwrap();
+        assert_eq!(json_of(&read_recorded(&bytes).unwrap()), expected);
+    }
 }
 
 #[test]

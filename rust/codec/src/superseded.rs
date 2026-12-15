@@ -67,6 +67,10 @@ pub const CHANGES: &[Change] = &[
         commit: "contract-spec-members",
         read: contract_spec_members_as_this_build_states,
     },
+    Change {
+        commit: "conversion-quote-status",
+        read: conversion_quote_status,
+    },
 ];
 
 /// The place in [`CHANGES`] of the change `commit` made.
@@ -391,6 +395,17 @@ fn history_and_completion_by_name(doc: &mut Value) -> Result<(), DecodeError> {
 /// its recorded value, a spec this build does not state reads as recorded, and no other member is
 /// added (a measured award an earlier change reads away stays away).
 fn contract_spec_members_as_this_build_states(doc: &mut Value) -> Result<(), DecodeError> {
+    read_members(doc, "contract_spec", &["exchange", "trading_close", "settlement_currency"])
+}
+
+/// The conversion endpoint gained the status that identifies a quote in a venue reply.
+/// Some writers already stated it before the grammar named this change.
+fn conversion_quote_status(doc: &mut Value) -> Result<(), DecodeError> {
+    read_members(doc, "conversion_endpoint", &["quote_status"])
+}
+
+/// Only supply missing wire interpretation fields from the same origin, term id and rule kind.
+fn read_members(doc: &mut Value, kind: &str, members: &[&str]) -> Result<(), DecodeError> {
     let refused = |detail: String| DecodeError::new("terms", DECLARATIONS, detail);
     let Some(object) = doc.as_object_mut() else {
         return Ok(());
@@ -401,6 +416,9 @@ fn contract_spec_members_as_this_build_states(doc: &mut Value) -> Result<(), Dec
     let Some(Value::Array(terms)) = object.get_mut("terms") else {
         return Ok(());
     };
+    if !terms.iter().any(|term| term["rule"]["kind"].as_str() == Some(kind)) {
+        return Ok(());
+    }
     let mut ours = None;
     for (_, payload) in crate::codecs::SOURCES {
         let declared: Value = serde_json::from_slice(payload).map_err(|e| refused(format!("this build's declaration: {e}")))?;
@@ -419,7 +437,7 @@ fn contract_spec_members_as_this_build_states(doc: &mut Value) -> Result<(), Dec
         let Some(Value::Object(rule)) = term.get_mut("rule") else {
             continue;
         };
-        if rule.get("kind").and_then(Value::as_str) != Some("contract_spec") {
+        if rule.get("kind").and_then(Value::as_str) != Some(kind) {
             continue;
         }
         let Some(Value::Object(our_rule)) = our_terms
@@ -432,10 +450,8 @@ fn contract_spec_members_as_this_build_states(doc: &mut Value) -> Result<(), Dec
         if our_rule.get("kind") != rule.get("kind") {
             continue;
         }
-        // The members the kind gained that say how the venue's records are read; a rule an earlier
-        // change reads away (a measured award) stays away.
         for (member, value) in our_rule {
-            if matches!(member.as_str(), "exchange" | "trading_close" | "settlement_currency") && !rule.contains_key(member) {
+            if members.contains(&member.as_str()) && !rule.contains_key(member) {
                 rule.insert(member.clone(), value.clone());
             }
         }
