@@ -806,6 +806,58 @@ def _extract_last_error(lines: list[str]) -> str | None:
     return lines[-1] if lines else None
 
 
+_BALANCE_FIELDS = {"cash", "funds", "usdfundable", "usd_fundable", "usd fundable", "balance"}
+_ACCOUNT_FIELDS = {"account", "account_id", "accountid", "account id", "account_sha256_prefix"}
+_ACCOUNT_ROWS = {("pools",), ("audit",), ("state", "pendingOrders")}
+
+
+def _protect(value: Any, balances: bool, path=()) -> Any:
+    if isinstance(value, list):
+        return [_protect(item, balances, path) for item in value]
+    if isinstance(value, dict):
+        clean = {}
+        for key, item in value.items():
+            field = key.casefold()
+            if not balances and field in _BALANCE_FIELDS:
+                clean[key] = None
+            elif field in _ACCOUNT_FIELDS:
+                # The normalizer already hashed these columns. Other account
+                # fields, including ones in embedded JSON, are raw identifiers.
+                prefix = key == "account_sha256_prefix" or (key == "account" and path in _ACCOUNT_ROWS)
+                valid = (
+                    isinstance(item, str)
+                    and len(item) == 8
+                    and all(c in "0123456789abcdef" for c in item)
+                )
+                clean[key if prefix else "account_sha256_prefix"] = (
+                    item if prefix and valid else hash_account_prefix(item)
+                )
+            else:
+                clean[key] = _protect(item, balances, (*path, key))
+        return clean
+    # Logs and diagnostics may themselves be serialized records. This must
+    # also cover copies in alert subtitles and feed warnings, including partial lines.
+    if isinstance(value, str) and (":" in value or "=" in value):
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                decoded = json.loads(value)
+            except ValueError:
+                pass
+            else:
+                clean = _protect(decoded, balances, ("log",))
+                if clean == decoded:
+                    return value
+                return json.dumps(clean, separators=(",", ":"), allow_nan=False)
+        fields = _ACCOUNT_FIELDS if balances else _ACCOUNT_FIELDS | _BALANCE_FIELDS
+        text = value.casefold()
+        for key in fields:
+            if key in text and any(
+                part.lstrip("\"' \t").startswith((":", "=")) for part in text.split(key)[1:]
+            ):
+                return "[private fields omitted]"
+    return value
+
+
 def normalize_probe_frame(raw: Row, *, balances: bool = False) -> Row:
     """Validate, enrich, classify, and enforce privacy boundaries on a probe-2 telemetry frame."""
     if not isinstance(raw, dict) or raw.get("schema") != 1:
@@ -895,7 +947,7 @@ def normalize_probe_frame(raw: Row, *, balances: bool = False) -> Row:
                 fundingStatus=funding_label,
                 cause=cause_str,
                 causeSummary=cause_human,
-                funds=raw_funds if balances else None,
+                funds=raw_funds,
             )
         )
 
@@ -975,7 +1027,7 @@ def normalize_probe_frame(raw: Row, *, balances: bool = False) -> Row:
                 atNs=str(at_ns_raw or ""),
                 chain=str(d.get("chain") or ""),
                 menu=str(d.get("menu") or ""),
-                cash=d.get("cash") if balances else None,
+                cash=d.get("cash"),
                 tier=d.get("tier"),
                 chosen=d.get("chosen"),
                 holding=d.get("holding"),
@@ -1261,7 +1313,7 @@ def normalize_probe_frame(raw: Row, *, balances: bool = False) -> Row:
                 code="pools_unfundable",
                 title=f"Unfundable pools ({', '.join(by_org)})",
                 subtitle=(blocked_acting[0]["causeSummary"] or blocked_acting[0]["cause"] or blocked_acting[0]["fundingStatus"])[:96],
-                metric=f"{len(blocked_acting)} POOLS",
+                metric="1 POOL" if len(blocked_acting) == 1 else f"{len(blocked_acting)} POOLS",
                 action="tab:2",
             )
         )
@@ -1335,25 +1387,6 @@ def normalize_probe_frame(raw: Row, *, balances: bool = False) -> Row:
     sev_rank = {"critical": 0, "warn": 1, "info": 2}
     alerts.sort(key=lambda a: sev_rank.get(a["severity"], 9))
 
-    # 8b. Defense-in-depth sanitization of log streams: hash any embedded raw "account":"..." fields.
-    logs_clean: dict[str, list[str]] = {}
-    for stream_name, lines in logs_raw.items():
-        if not isinstance(lines, list):
-            continue
-        cleaned_lines: list[str] = []
-        for ln in lines:
-            text = str(ln)
-            if '"account"' in text:
-                try:
-                    obj = json.loads(text)
-                    if isinstance(obj, dict) and "account" in obj:
-                        obj["account_sha256_prefix"] = hash_account_prefix(obj.pop("account"))
-                        text = json.dumps(obj, separators=(",", ":"))
-                except ValueError:
-                    text = "[redacted account line]"
-            cleaned_lines.append(text)
-        logs_clean[stream_name] = cleaned_lines
-
     # Build canonical normalized snapshot.
     payload: Row = dict(
         mode="ashburn",
@@ -1414,7 +1447,7 @@ def normalize_probe_frame(raw: Row, *, balances: bool = False) -> Row:
             recorderArchivedCount=int(recorder.get("archived_count") or 0),
         ),
         bankroll=dict(
-            usdFundable=_format_fraction(usd_fundable_sum) if balances else None,
+            usdFundable=_format_fraction(usd_fundable_sum),
             usdFundablePools=usd_fundable_count,
             poolsTotal=len(pools_clean),
             poolsFundable=sum(1 for p in pools_clean if p["fundable"]),
@@ -1429,7 +1462,7 @@ def normalize_probe_frame(raw: Row, *, balances: bool = False) -> Row:
         audit=audit_clean,
         alerts=alerts,
         deferredPins=deferred_pins,
-        logs=logs_clean,
+        logs=logs_raw,
         telemetry=raw.get("telemetry") or {"catalogHistory": [], "tapeHistory": [], "ringHistory": []},
         # Shared Session metadata keys (keeps Session.publish unified across modes):
         resourceCount=latest_decision["scopes"] if latest_decision else 0,
@@ -1445,6 +1478,22 @@ def normalize_probe_frame(raw: Row, *, balances: bool = False) -> Row:
         ),
     )
 
+    return project_probe_snapshot(payload, balances=balances)
+
+
+def project_probe_snapshot(snapshot: Row, *, balances: bool = False) -> Row:
+    """Apply the same privacy boundary to new frames, opened files and downloads.
+
+    Compute the digest over what the user actually sees. Browser exports used to
+    include transient session fields, and can have rounded 64-bit timestamps.
+    """
+    if type(snapshot.get("balances")) is not bool:
+        raise ValueError("missing snapshot privacy mode")
+    reveal = balances and snapshot["balances"]
+    payload = _protect(snapshot, reveal)
+    for key in ("id", "run", "digest"):
+        payload.pop(key, None)
+    payload["balances"] = reveal
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     ).hexdigest()

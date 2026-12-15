@@ -111,8 +111,8 @@ def server(session, port=0):
                     return
                 if path == "index":
                     body = json.dumps(session.index(int(n))).encode()
-                elif path == "sample":
-                    body = session.get(int(n))
+                elif path in {"sample", "export"}:
+                    body = session.export(int(n)) if path == "export" else session.get(int(n))
                     if body is None:
                         self.send_error(410)
                         return
