@@ -336,6 +336,7 @@ fn menu_digest(scoped: &Scoped) -> [u8; 32] {
 
 /// One decision at a cut and what it sends.
 struct Made {
+    clocks: Arc<view::market::MarketClocks>,
     plan: Option<reaction::Plan>,
     record: Value,
     requests: Vec<OrderRequest>,
@@ -976,6 +977,7 @@ fn prepare_at(
                     "laws": zstar_law_count,
                 });
                 ready.send(Ok(Made {
+                    clocks: Arc::clone(&times.clocks),
                     plan: None,
                     record,
                     requests,

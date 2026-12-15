@@ -1221,11 +1221,15 @@ pub(super) fn prepare(
     snapshot: &mut reaction::Snapshot,
 ) -> Result<(), String> {
     let orders: Vec<_> = entries(made).cloned().collect();
+    // Public revisions can advance between freezes at one custody cut.
+    if !std::sync::Arc::ptr_eq(&made.clocks, &snapshot.clocks) {
+        return Err("reaction snapshot differs from the priced clock revision".into());
+    }
     snapshot.register(&orders, &made.record);
     if orders.is_empty() {
         return Ok(());
     }
-    let inputs = dependencies(made, &snapshot.clocks, |source, decision, age| {
+    let inputs = dependencies(made, &made.clocks, |source, decision, age| {
         snapshot
             .priced(source, decision.cut, decision.menu, age)
             .map_err(str::to_owned)
@@ -1242,13 +1246,7 @@ pub(super) fn replay(made: &mut Made, market: &Market, cells: &Value) -> Result<
     let addresses: Vec<Address> =
         serde_json::from_value(cells.clone()).map_err(|e| e.to_string())?;
     let mut addresses = addresses.iter();
-    let cut = entries(made)
-        .next()
-        .and_then(|request| request.decision.as_ref())
-        .ok_or("missing replay decision")?
-        .cut;
-    let clocks = MarketClocks::at(market, cut);
-    let inputs = dependencies(made, &clocks, |source, decision, age| {
+    let inputs = dependencies(made, &made.clocks, |source, decision, age| {
         addresses
             .next()
             .ok_or("missing market citation")?
