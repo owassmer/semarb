@@ -66,6 +66,7 @@ struct Auction<'a> {
     cut: PricingCut<'a>,
     stop: Arc<AtomicBool>,
     funded: OnceLock<Joint>,
+    sleeves: OnceLock<Vec<Sleeve>>,
 }
 
 impl Pricing<'_> {
@@ -102,6 +103,7 @@ impl Pricing<'_> {
             let hold = priced.joint.hold.clone();
             let interrupted = priced.decision.interrupted_after;
             priced.decision = self.search_remaining(
+                auction,
                 &mut priced.joint,
                 &hold,
                 self.search_budget.map(|limit| start + limit),
@@ -156,38 +158,23 @@ impl Pricing<'_> {
     // original problem for the final all-exercised certificate.
     fn search_remaining(
         &self,
+        auction: &Auction<'_>,
         joint: &mut Joint,
         reserved: &[Q],
         deadline: Option<Instant>,
         branch: Option<&ConditionalLaw>,
     ) -> Result<super::Decision, String> {
-        let incremental: Vec<_> = reserved
-            .iter()
-            .zip(&joint.hold)
-            .map(|(used, held)| used.sub(held))
-            .collect();
-        let mut point = proposer::factored::hold_point(&joint.problem, &incremental)
-            .map_err(|error| error.to_string())?;
-        let mut remaining = point.split_off(joint.columns.len());
-        let sleeves: Vec<_> = joint.columns.iter().map(self.sleeve_of).collect();
-        let original = Arc::clone(&joint.columns);
-        for (index, column) in original.iter().enumerate() {
-            if incremental[index].is_positive() || self.unavailable(column, branch) {
-                Arc::make_mut(&mut joint.columns)[index]
-                    .units
-                    .clone_from(&joint.hold[index]);
-            }
-        }
-        std::mem::swap(&mut joint.problem.portfolio_b, &mut remaining);
-        let decision = desk::outcome::joint::decide_with_sleeves_bounded(
+        let sleeves = auction
+            .sleeves
+            .get_or_init(|| joint.columns.iter().map(self.sleeve_of).collect());
+        desk::outcome::joint::decide_remaining(
             joint,
+            reserved,
             self.sleeves,
-            &sleeves,
+            sleeves,
+            &|column| self.unavailable(column, branch),
             deadline,
-        );
-        joint.problem.portfolio_b = remaining;
-        joint.columns = original;
-        decision
+        )
     }
 
     fn requests(
@@ -589,7 +576,11 @@ impl Pricing<'_> {
                 coordinates(reference.get().ok_or("missing funding reference")?, &other)?;
             }
         }
-        Ok(Answer::Future(index, proposal, priced.decision.interrupted_after))
+        Ok(Answer::Future(
+            index,
+            proposal,
+            priced.decision.interrupted_after,
+        ))
     }
 
     fn classify(
@@ -761,6 +752,7 @@ pub(super) fn publish(
         cut: PricingCut::new(input.scoped, input.bankroll),
         stop: Arc::default(),
         funded: OnceLock::new(),
+        sleeves: OnceLock::new(),
     };
     if work.is_empty() {
         let priced = input.solve(input.credal, None, start, &auction)?;
@@ -808,10 +800,7 @@ pub(super) fn publish(
                     work.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {
                     let proposal = input.propose(*index, affected, start, auction);
-                    if sender
-                        .send(proposal)
-                        .is_err()
-                    {
+                    if sender.send(proposal).is_err() {
                         break;
                     }
                 }
@@ -837,7 +826,9 @@ pub(super) fn publish(
         }
         // A timed-out active assembly has zero evaluated columns. The
         // completed branch still has the full funding and depth certificate.
-        let qualified = results.values().any(|result| matches!(result, Proposal::Qualified(_)));
+        let qualified = results
+            .values()
+            .any(|result| matches!(result, Proposal::Qualified(_)));
         let joint = match auction.funded.get().filter(|_| qualified) {
             Some(funded) if priced.decision.timed_out => funded,
             Some(funded) => {
@@ -934,14 +925,14 @@ pub(super) fn publish(
                         let reserved = &reserved;
                         handles.push(scope.spawn(move || {
                             let credal = replace(input.branch_base, law)?;
-                            let mut residual = desk::outcome::joint::assemble(
-                                input.scoped,
-                                input.bankroll,
-                                &credal,
-                                rates,
-                            )?;
+                            let Some(mut residual) =
+                                auction.cut.assemble_bounded(&credal, rates, cutoff)?
+                            else {
+                                return Ok(Proposal::Interrupted);
+                            };
                             coordinates(joint, &residual)?;
                             let decision = input.search_remaining(
+                                auction,
                                 &mut residual,
                                 reserved,
                                 cutoff,
