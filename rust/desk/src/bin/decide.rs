@@ -779,6 +779,7 @@ fn prepare_at(
     let semantic_revision_claims = evidence.semantic_delta.changed_claims.len();
     let system_one = lowered_summary(&evidence.census, &evidence.totals, lowered, &credal);
     let sleeves = evidence.sleeves.clone();
+    let realized_cash = sleeves.realized_cash(&view.view);
     let series = obs.paths.len();
     let fill_kinds = fills.kinds.len();
     let unmeasured = fills.unmeasured;
@@ -911,6 +912,7 @@ fn prepare_at(
             "laws": reward_law_count,
         });
         record["sleeves"] = json!({
+            "realized_cash_changes": realized_cash,
             "open_lots": sleeves.open_lots.values().map(VecDeque::len).sum::<usize>(),
             "pending_orders": sleeves.pending_orders.len(),
             "halted": Sleeve::ALL

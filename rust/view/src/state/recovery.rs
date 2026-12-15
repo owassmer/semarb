@@ -298,6 +298,9 @@ pub(super) struct Recoveries {
     active: BTreeMap<ReserveKey, usize>,
     last_change: Option<u64>,
     history: Vec<CapitalRelease>,
+    // Derived from the two recorded cuts. The last change of each row
+    // indexes the exact correction interval consumed by decision reports.
+    changed: std::sync::OnceLock<BTreeSet<(u64, usize)>>,
     submitted: BTreeMap<ReserveKey, (u64, Reserve)>,
     entries: BTreeMap<ReserveKey, (ReserveKey, [SourceVersion; 2])>,
     deleted_tickets: BTreeMap<ReserveKey, u64>,
@@ -1173,6 +1176,15 @@ impl View {
     pub fn capital_releases(&self) -> &[CapitalRelease] {
         &self.recoveries.history
     }
+    pub fn release_changes_from(&self, first: u64) -> impl Iterator<Item = &CapitalRelease> {
+        let history = &self.recoveries.history;
+        self.recoveries.changed.get_or_init(|| {
+            history.iter().enumerate().map(|(index, row)| {
+                (match row.retracted_at { Some(cut) => cut, None => row.at }, index)
+            }).collect()
+        }).range((first, 0)..).map(|(_, index)| &history[*index])
+    }
+
     pub fn capital_release(&self, key: &ReserveKey) -> Option<&CapitalRelease> {
         self.recoveries
             .active
@@ -1653,6 +1665,10 @@ impl View {
             self.recoveries.last_change = Some(cut);
         }
         for i in revoked {
+            if let Some(changes) = self.recoveries.changed.get_mut() {
+                changes.remove(&(self.recoveries.history[i].at, i));
+                changes.insert((cut, i));
+            }
             self.recoveries.history[i].retracted_at = Some(cut);
             let r = self.recoveries.history[i].clone();
             for (key, mut reserve) in r.reserves {
@@ -1674,6 +1690,9 @@ impl View {
                     .active
                     .insert(key.clone(), self.recoveries.history.len());
             }
+            if let Some(changes) = self.recoveries.changed.get_mut() {
+                changes.insert((r.at, self.recoveries.history.len()));
+            }
             self.recoveries.history.push(r);
         }
     }
@@ -1684,4 +1703,4 @@ impl View {
 // stated here stops the build at the statement that lacks it.
 crate::encoding::record!(ClaimCash { orders, trades, without_principal, without_matching_commission, discharges, postings });
 crate::encoding::record!(CapitalRelease { at, inventory, available, clients, cash, retracted_at, pool, listing, reserves });
-crate::encoding::record!(Recoveries { active, last_change, history, submitted, entries, deleted_tickets, disputed_tickets, quote_entries, exercises, limits, contradicted, held, held_filled });
+crate::encoding::record!(Recoveries { active, last_change, history, submitted, entries, deleted_tickets, disputed_tickets, quote_entries, exercises, limits, contradicted, held, held_filled; derived changed });

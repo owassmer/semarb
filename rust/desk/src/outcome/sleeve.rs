@@ -113,6 +113,15 @@ impl SleeveOrderRecord {
     }
 }
 
+/// Permanent association with the WAL, independent of pending quote
+/// retirement, statistical lot matching and later grant replacement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Commitment {
+    cut: u64,
+    wall_ns: u64,
+    sleeves: BTreeSet<Sleeve>,
+}
+
 /// One open filled lot tracked FIFO until unwound via an opposite fill or settled at final
 /// determination, persisting across restarts inside `SeedEvidence`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -148,6 +157,15 @@ mod map_as_pairs {
         pairs.serialize(serializer)
     }
 
+    pub fn shared<'de, D, K, V>(deserializer: D) -> Result<std::sync::Arc<BTreeMap<K, V>>, D::Error>
+    where
+        D: Deserializer<'de>,
+        K: Ord + Deserialize<'de>,
+        V: Deserialize<'de>,
+    {
+        deserialize(deserializer).map(std::sync::Arc::new)
+    }
+
     pub fn deserialize<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
     where
         D: Deserializer<'de>,
@@ -165,6 +183,10 @@ mod map_as_pairs {
 pub struct SleeveLedger {
     #[serde(default)]
     pub sleeves: BTreeMap<Sleeve, SleeveStats>,
+    #[serde(default, serialize_with = "map_as_pairs::serialize", deserialize_with = "map_as_pairs::shared", skip_serializing_if = "BTreeMap::is_empty")]
+    commitments: std::sync::Arc<BTreeMap<view::ReserveKey, Commitment>>,
+    #[serde(default, serialize_with = "map_as_pairs::serialize", deserialize_with = "map_as_pairs::shared", skip_serializing_if = "BTreeMap::is_empty")]
+    release_wall_ns: std::sync::Arc<BTreeMap<u64, u64>>,
     /// Attribution for the current grant set, replaced at the same WAL boundary as
     /// capture's grants. A bilateral quote has two legs under one client ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -297,6 +319,14 @@ impl SleeveLedger {
                 Event::OrderSubmitted {
                     origin, account, client_order_id, listing, order_intent, ..
                 } => {
+                    let key = (origin.clone(), account.clone(), client_order_id.clone());
+                    if view.submission_cut(&key) == Some(step.cut) {
+                        std::sync::Arc::make_mut(&mut self.commitments).entry(key.clone()).or_insert_with(|| Commitment {
+                            cut: step.cut,
+                            wall_ns: step.stamp.wall_ns,
+                            sleeves: BTreeSet::new(),
+                        });
+                    }
                     let Some(legs) = self.policy.get(client_order_id) else {
                         continue;
                     };
@@ -308,6 +338,12 @@ impl SleeveLedger {
                             })
                     }) {
                         continue;
+                    }
+                    if let Some(commitment) = std::sync::Arc::make_mut(&mut self.commitments).get_mut(&key) {
+                        if commitment.cut != step.cut {
+                            continue;
+                        }
+                        commitment.sleeves.extend(legs.iter().map(|leg| leg.sleeve));
                     }
                     for leg in self.policy.remove(client_order_id).expect("matched policy") {
                         self.register_order(leg);
@@ -437,6 +473,59 @@ impl SleeveLedger {
                 | Event::ForecastIssued { .. } => {}
             }
         }
+        if view.last_capital_change() == Some(step.cut)
+            && view.capital_releases().last().is_some_and(|r| r.at == step.cut)
+        {
+            std::sync::Arc::make_mut(&mut self.release_wall_ns).entry(step.cut).or_insert(step.stamp.wall_ns);
+        }
+    }
+
+    /// One row per keeper discharge, even when several clients or sleeves
+    /// share a settlement. Corrections stay auditable but contribute no cash.
+    /// Durations use receipt wall time across sessions, never sequence distance.
+    pub fn realized_cash(&self, view: &View) -> Vec<serde_json::Value> {
+        use intake::order_wire::format_ratio;
+        use serde_json::json;
+
+        // The previous valuation saw the half-open tape prefix [0, cut).
+        // Include later changes even when several decisions were skipped.
+        let first = match view.decision_receipt() {
+            Some((_, cut)) => cut,
+            None => 0,
+        };
+        view.release_changes_from(first).map(|release| {
+            let (origin, account, asset) = release.pool();
+            let recovered = self.release_wall_ns.get(&release.at).copied();
+            let clients = release.clients.iter().map(|key| {
+                let sent = view.submission_cut(key);
+                let commitment = self.commitments.get(key)
+                    .filter(|c| Some(c.cut) == sent && !view.held_order(key));
+                let started = commitment.map(|c| c.wall_ns);
+                let duration = recovered.zip(started)
+                    .filter(|_| release.retracted_at.is_none())
+                    .and_then(|(end, start)| end.checked_sub(start));
+                json!({
+                    "client_order_id": key.2,
+                    "held_at_adoption": view.held_order(key),
+                    "commitment_cut": sent,
+                    "commitment_wall_ns": started,
+                    "tau_wall_ns": duration,
+                    "sleeves": commitment.map(|c| c.sleeves.iter().map(|s| s.name()).collect::<Vec<_>>()),
+                })
+            }).collect::<Vec<_>>();
+            json!({
+                "origin": origin,
+                "account_sha256": tape::blob::sha256_bytes(account.as_bytes()).iter()
+                    .map(|b| format!("{b:02x}")).collect::<String>(),
+                "asset": asset,
+                "listing": release.listing(), "clients": clients,
+                "release_cut": release.at, "release_wall_ns": recovered,
+                "inventory_cut": release.inventory, "available_cut": release.available,
+                "retracted_at": release.retracted_at,
+                "posting_ids": release.cash.postings.keys().collect::<Vec<_>>(),
+                "net_native": release.retracted_at.is_none().then(|| format_ratio(&release.cash.net())),
+            })
+        }).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -942,6 +1031,76 @@ mod tests {
             body_bytes: 0,
             governing_term_sources: Vec::new(),
         }])
+    }
+
+    #[test]
+    fn recovery_waits_for_keeper_coverage_and_retracts_after_restart() {
+        use exact::name::Source;
+        use view::{AccountFact, PositionFact, RetainedSourceDocument};
+
+        let mut folded = view::Folded::default();
+        let mut ledger = SleeveLedger::new();
+        let apply = |ledger: &mut SleeveLedger, folded: &mut view::Folded, step: intake::FoldOutcome| {
+            for event in &step.events {
+                folded.apply(step.cut, step.stamp, event);
+            }
+            ledger.observe_step(&folded.view, &step);
+        };
+        let source = RetainedSourceDocument::from_bytes(
+            Source::of(Name::of(b"test", b"statement")), b"cash and positions".to_vec(),
+        );
+        let version = source.version().clone();
+        let asset = Asset::of(Name::of(b"iso4217", b"USD"));
+        let statement = || vec![
+            Event::AccountEvidence {
+                origin: "test".into(), account: "account".into(), asset: asset.clone(),
+                fact: AccountFact::AttestationSource { source: version.clone() },
+            },
+            Event::PositionEvidence {
+                origin: "test".into(), account: "account".into(),
+                fact: PositionFact::Inventory { attestations: vec![] },
+            },
+            Event::BalanceAttested {
+                origin: "test".into(), account: "account".into(), asset: asset.clone(),
+                total_cash: Some(Q::from_u64(5)), available: Some(Q::from_u64(5)),
+                hold: Some(Q::zero()), net_liquidation: None, as_of: None,
+                includes: None, params: vec![],
+            },
+        ];
+        let mut opening = vec![Event::WordStated { acting: vec!["test".into()] }, source.into_event()];
+        opening.extend(statement());
+        apply(&mut ledger, &mut folded, make_step(0, opening));
+        ledger.observe_receipt(&publish(&[quote(false)])).unwrap();
+        let mut order = submit("account", Some(OrderIntent::BuyLong));
+        if let Event::OrderSubmitted { body_sha256, .. } = &mut order.events[0] {
+            *body_sha256 = Some(view::source::sha256_digest(b"order"));
+        }
+        apply(&mut ledger, &mut folded, order);
+        let key = ("test".into(), "account".into(), "quote".into());
+        folded.view.record_order_limit(key, 1, Q::from_u64(2), Q::one()).unwrap();
+        let terminal = |filled| Event::OrderState {
+            origin: "test".into(), account: "account".into(), asset: asset.clone(),
+            listing: Agreement::of(Name::of(b"claim", b"combo")),
+            client_order_id: "quote".into(), order_id: "native".into(),
+            side: Side::Buy, intent: OrderIntent::BuyLong, limit: Q::one(),
+            qty: Q::from_u64(2), filled: Some(filled), terminal: true, status: "canceled".into(),
+        };
+        apply(&mut ledger, &mut folded, make_step(2, vec![terminal(Q::zero())]));
+        assert!(ledger.realized_cash(&folded.view).is_empty());
+        ledger = serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        apply(&mut ledger, &mut folded, make_step(4, statement()));
+        let rows = ledger.realized_cash(&folded.view);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["clients"][0]["tau_wall_ns"], 3_000_000_000_u64);
+        assert_eq!(rows[0]["clients"][0]["sleeves"][0], "mve_rfq");
+        assert_eq!(rows[0]["net_native"], intake::order_wire::format_ratio(&Q::zero()));
+        folded.view.record_decision_receipt(5, 5);
+        assert!(ledger.realized_cash(&folded.view).is_empty());
+        apply(&mut ledger, &mut folded, make_step(5, vec![terminal(Q::one())]));
+        let corrected = ledger.realized_cash(&folded.view);
+        assert_eq!(corrected[0]["retracted_at"], 5);
+        assert!(corrected[0]["net_native"].is_null());
+        assert!(corrected[0]["clients"][0]["tau_wall_ns"].is_null());
     }
 
     #[test]
