@@ -126,7 +126,7 @@ fn invalid(message: &str) -> ProposerError {
 #[derive(Clone)]
 pub struct FactoredProblem {
     pub domain: FactoredDomain,
-    pub portfolio_a: SparseMatrix,
+    pub portfolio_a: std::sync::Arc<SparseMatrix>,
     pub portfolio_b: Vec<Q>,
 }
 
@@ -517,7 +517,7 @@ pub fn master_problem(
         projection.push(row);
     }
     Ok(SparseGrowthProblem {
-        portfolio_a: problem.portfolio_a.clone(),
+        portfolio_a: problem.portfolio_a.as_ref().clone(),
         portfolio_b: problem.portfolio_b.clone(),
         credal: ProjectedCredalDomain { a, b, projection },
         bankroll: PosQ::one(),
