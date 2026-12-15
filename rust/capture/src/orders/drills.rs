@@ -4290,6 +4290,15 @@ mod plane1_custody_drills {
             let shortened = GrantTrigger::decode(&other).unwrap().unwrap();
             assert!(matches!(slot.exercise(&shortened), Err("grant_witness_changed")));
             assert!(std::sync::Arc::ptr_eq(&bound, &slot.exercise(&trigger).unwrap()));
+            slot.bind_full(&bound).expect("same full exercise");
+            let mut full = exercise.clone();
+            full.request.deadline_monotonic_ns -= 1;
+            other.clear();
+            full.encode(&mut other);
+            assert_eq!(
+                submitter.send(&other).expect_err("full retry changed the witness").to_string(),
+                "submission refused: grant_witness_changed"
+            );
         }
         let take_ack = submitter
             .send(&bytes)

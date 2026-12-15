@@ -2879,6 +2879,7 @@ fn handle_order(
                     exercise::check(exercise, now)?;
                     let slot = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?
                         .preflight(exercise, now)?;
+                    slot.bind_full(exercise)?;
                     return Ok((message, Some(slot)));
                 }
                 Asked::Request(_) => {}

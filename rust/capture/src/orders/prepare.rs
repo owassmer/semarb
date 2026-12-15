@@ -54,6 +54,18 @@ impl Slot {
         Ok(Arc::clone(&template))
     }
 
+    // The full request has passed both canonical commitments. It must
+    // still agree with any earlier trigger bound to this same slot.
+    pub(super) fn bind_full(&self, exercise: &Arc<Exercise>) -> Result<(), &'static str> {
+        let mut template = self.template.try_lock().map_err(|_| "grant_in_use")?;
+        if template.request.deadline_monotonic_ns == 0 {
+            *template = Arc::clone(exercise);
+        } else if *template != *exercise {
+            return Err("grant_witness_changed");
+        }
+        Ok(())
+    }
+
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         self.group.check()
     }
