@@ -96,7 +96,7 @@ pub struct Settlement {
 /// A declared observation at the settlement's evidence cut. The bound coordinate
 /// is the award's PaysOn::Observation. The declaration retains the citations for
 /// each operator, including any vintage, window and rounding requirements.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FixingEvidence {
     pub observation: view::terms::ObservationTerm,
     pub unit_registry: Option<String>,

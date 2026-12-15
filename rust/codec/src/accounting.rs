@@ -294,6 +294,7 @@ pub fn archived_documents(
 ) -> Result<Vec<Event>, crate::DecodeError> {
     let mut events = Vec::new();
     let mut retained = std::collections::BTreeSet::new();
+    let mut verified = std::collections::BTreeSet::new();
     for event in declarations {
         let Event::VenueTermDeclared(declaration) = event else {
             continue;
@@ -305,7 +306,12 @@ pub fn archived_documents(
                 format!("term {} cites {file}: {detail}", declaration.id),
             )
         };
-        for citation in &declaration.provenance {
+        for citation in declaration.contract_citations() {
+            // A workbook can supply hundreds of passages. Read and hash each
+            // cited file/version once per bundle, including every distinct path.
+            if !verified.insert((&citation.file, citation.version_key())) {
+                continue;
+            }
             let rows = sources_dir.parent().ok_or_else(|| {
                 refused(
                     &citation.file,
