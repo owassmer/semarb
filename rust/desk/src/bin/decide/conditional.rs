@@ -2,8 +2,8 @@
 //! Replay restores only the physical cell address from the WAL. The price,
 //! epoch, source, clock and dependency order come from the replayed market.
 use super::{
-    reaction, requests_with_sleeves, validity_ns, BankrollState, Column, Fixings,
-    InputTimes, Key, Made, Priced, QuoteGuard, Scoped, Sleeve, SleeveLedger, SleeveOrderRecord, Q,
+    reaction, requests_with_sleeves, validity_ns, BankrollState, Column, Fixings, InputTimes, Key,
+    Made, Priced, QuoteGuard, Scoped, Sleeve, SleeveLedger, SleeveOrderRecord, Q,
 };
 use desk::hot_path::market::{Bindings, Dependency, Input, Publication, Source};
 use desk::outcome::{
@@ -22,7 +22,10 @@ use std::time::{Duration, Instant};
 use view::market::MarketClocks;
 use view::{Act, DecisionRef, GuardSource, Market, OrderRequest};
 
+pub(super) type Listings = BTreeMap<Key, BTreeSet<String>>;
+
 pub(super) struct Pricing<'a> {
+    pub listings: &'a Listings,
     pub scoped: &'a Scoped,
     pub bankroll: &'a BankrollState,
     pub credal: &'a LawBook<'a>,
@@ -221,7 +224,7 @@ fn dependents<'a>(laws: impl Iterator<Item = &'a Law>) -> BTreeMap<&'a Key, Vec<
 fn affected_claims<'a>(
     law: &'a ConditionalLaw,
     outputs: &BTreeMap<&'a Key, Vec<&'a Key>>,
-    listings: &BTreeMap<&'a Key, BTreeSet<&'a String>>,
+    listings: &'a Listings,
 ) -> BTreeSet<(&'a String, &'a Key)> {
     let mut affected = BTreeSet::new();
     let mut pending = Vec::new();
@@ -244,7 +247,7 @@ fn affected_claims<'a>(
         if let Some(next) = outputs.get(key) {
             for &output in next {
                 if let Some(origins) = listings.get(output) {
-                    affected.extend(origins.iter().map(|&origin| (origin, output)));
+                    affected.extend(origins.iter().map(|origin| (origin, output)));
                 }
                 pending.push(output);
             }
@@ -264,35 +267,11 @@ fn coordinates(joint: &Joint, next: &Joint) -> Result<(), String> {
 
 type Armed = BTreeMap<usize, Q>;
 
-// The reversible search state contains only new positive obligations.
-// Working positions stay in the index even if an active order cancels them.
-fn reserve(joint: &Joint, armed: &mut Armed, bid: &Bid) -> Result<bool, String> {
-    if bid
-        .units
-        .iter()
-        .any(|(column, _)| armed.contains_key(column))
-    {
-        return Ok(false);
-    }
-    armed.extend(bid.units.iter().cloned());
-    if joint.can_arm(armed)? {
-        return Ok(true);
-    }
-    release(armed, bid);
-    Ok(false)
-}
-
-fn release(armed: &mut Armed, bid: &Bid) {
-    for (column, _) in &bid.units {
-        armed.remove(column);
-    }
-}
-
 // A bid is a complete, independently certified portfolio. Its legs are
 // indivisible at admission even when the venue can fill only part of it.
 struct Bid {
     index: Option<usize>,
-    units: Vec<(usize, Q)>,
+    units: Armed,
     gain: Q,
     key: Vec<u8>,
     orders: Vec<OrderRequest>,
@@ -419,13 +398,16 @@ fn select(
     bids: &[Bid],
     search: &mut Search,
 ) -> Result<Vec<usize>, String> {
+    if bids.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut best = Vec::new();
     let mut chosen: Vec<usize> = Vec::new();
-    let mut reserved = base.clone();
+    let mut reserved = joint.admissions(base)?;
     let mut pending = vec![(0, 0)];
     while let Some((mut i, prefix)) = pending.pop() {
-        for index in chosen.drain(prefix..) {
-            release(&mut reserved, &bids[index]);
+        for _ in chosen.drain(prefix..) {
+            reserved.pop();
         }
         while i < bids.len() && chosen.len() + bids.len() - i > best.len() {
             if !best.is_empty() && search.stopped() {
@@ -437,7 +419,7 @@ fn select(
             }
             search.completed += 1;
             let bid = &bids[i];
-            if reserve(joint, &mut reserved, bid)? {
+            if reserved.push(&bid.units)? {
                 pending.push((i + 1, chosen.len()));
                 chosen.push(i);
             }
@@ -661,6 +643,11 @@ pub(super) fn assert_ready_before_straggler(priced: Priced) {
         assert!(funded && joint.shared_depth_available(&dense).unwrap());
         assert!(joint.can_arm(entries).unwrap());
     }
+    let mut search = joint.admissions(&Armed::new()).unwrap();
+    assert!(search.push(&added).unwrap());
+    assert!(!search.push(&added).unwrap());
+    search.pop();
+    assert!(search.push(&added).unwrap());
     let column = priced.decision.changed[0];
     let excess = joint.columns[column].units.add(&Q::one());
     assert!(!joint.can_arm(&Armed::from([(column, excess)])).unwrap());
@@ -702,22 +689,9 @@ pub(super) fn publish(
     finish: impl FnOnce(Bundle) -> Result<(), String>,
 ) -> Result<(), String> {
     let start = Instant::now();
-    let mut listings = BTreeMap::<_, BTreeSet<_>>::new();
     let outputs = if input.contingent.is_empty() {
         BTreeMap::new()
     } else {
-        for leg in input
-            .scoped
-            .menus
-            .iter()
-            .flat_map(|menu| &menu.alternatives)
-            .flat_map(|a| &a.legs)
-        {
-            listings
-                .entry(&leg.listing)
-                .or_default()
-                .insert(&leg.origin);
-        }
         dependents(input.credal.base_settlement())
     };
     let mut branches = Vec::new();
@@ -727,7 +701,7 @@ pub(super) fn publish(
         if law.claims.is_empty() || law.guards.is_empty() || law.valid_until_ns <= at {
             return Err("invalid contingent observation horizon or coverage".into());
         }
-        let affected = affected_claims(law, &outputs, &listings);
+        let affected = affected_claims(law, &outputs, input.listings);
         let status = if input.interrupted_branches.contains(&index) {
             json!({"index":index, "search_budget_hit":true})
         } else if affected.is_empty() {
@@ -858,7 +832,7 @@ pub(super) fn publish(
         let mut armed = Armed::new();
         let chosen = select(joint, &armed, &bids, &mut search)?;
         for &i in &chosen {
-            armed.extend(bids[i].units.iter().cloned());
+            armed.extend(bids[i].units.clone());
         }
         let mut displaced = None;
         let mut selected = Vec::new();
@@ -904,7 +878,10 @@ pub(super) fn publish(
                     let mut handles = Vec::new();
                     for (index, rates) in batch.iter().take(remaining) {
                         let law = &input.contingent[*index];
-                        let affected = affected_claims(law, &outputs, &listings);
+                        let slot = work
+                            .binary_search_by_key(index, |(i, _)| *i)
+                            .map_err(|_| "resize without a priced branch")?;
+                        let affected = &work[slot].1;
                         let input = &input;
                         let reserved = &armed;
                         handles.push(scope.spawn(move || {
@@ -928,7 +905,7 @@ pub(super) fn publish(
                                 rates: rates.clone(),
                                 searches: 1,
                             };
-                            input.classify(&priced, *index, &affected)
+                            input.classify(&priced, *index, affected)
                         }));
                     }
                     handles
@@ -953,7 +930,7 @@ pub(super) fn publish(
                 let chosen = select(joint, &armed, &smaller, &mut search)?;
                 for (i, bid) in smaller.into_iter().enumerate() {
                     if chosen.binary_search(&i).is_ok() {
-                        armed.extend(bid.units.iter().cloned());
+                        armed.extend(bid.units.clone());
                         selected.push(bid);
                     }
                 }
@@ -1279,7 +1256,9 @@ mod tests {
         };
         let book = LawBook::new(&prior, &[]);
         let revised = book.replace(&branch).unwrap();
-        assert!(matches!(revised.settlement().collect::<Vec<_>>().as_slice(), [Law::World { at, .. }] if at == &[event("other")]));
+        assert!(
+            matches!(revised.settlement().collect::<Vec<_>>().as_slice(), [Law::World { at, .. }] if at == &[event("other")])
+        );
         branch.credal.laws.push(bound(vec![event("other")]));
         assert!(book.replace(&branch).is_err());
     }

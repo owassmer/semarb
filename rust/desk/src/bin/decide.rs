@@ -737,19 +737,31 @@ fn prepare_at(
     // Every price/size on a native ladder uses the same evidence clocks.
     // Limit-dependent guard values are built from the actual selected leg.
     // RFQs carry their own evidence even on the same agreement.
-    let mut checked = std::collections::HashMap::<_, Result<(), String>>::new();
-    scoped.require_inputs(|leg| {
-        let mut check = || {
-            times.require_current(&view.market, leg, &fixings, &dependencies, issued, &replacements)
-        };
-        if leg.quote.is_some() {
-            return check();
-        }
-        let immediate = leg.mode.immediate();
-        let needs_bid = !immediate && leg.side == Side::Buy;
-        let key = (leg.origin.clone(), leg.listing.clone(), immediate, needs_bid);
-        checked.entry(key).or_insert_with(check).clone()
-    });
+    let mut listings = conditional::Listings::new();
+    let mut checked = std::collections::HashMap::<_, Result<usize, String>>::new();
+    let mut next_slot = 0;
+    scoped.require_inputs(
+        |leg| {
+            let mut check = || {
+                times.require_current(&view.market, leg, &fixings, &dependencies, issued, &replacements)?;
+                let slot = next_slot;
+                next_slot += 1;
+                Ok(slot)
+            };
+            if leg.quote.is_some() {
+                return check();
+            }
+            let immediate = leg.mode.immediate();
+            let needs_bid = !immediate && leg.side == Side::Buy;
+            let key = (leg.origin.clone(), leg.listing.clone(), immediate, needs_bid);
+            checked.entry(key).or_insert_with(check).clone()
+        },
+        |leg| {
+            if !conditional.is_empty() {
+                listings.entry(leg.listing.clone()).or_default().insert(leg.origin.clone());
+            }
+        },
+    );
     drop(checked);
     let menu = menu_digest(&scoped);
     let obs_law_count: usize = forecast_delta.segments().values().map(|rows| rows.len()).sum();
@@ -867,6 +879,7 @@ fn prepare_at(
                 bankroll: &bankroll,
                 credal: &laws,
                 contingent: &conditional,
+                listings: &listings,
                 selection_limit,
                 interrupted_branches,
                 repriced_branches,
@@ -4285,12 +4298,21 @@ mod tests {
         };
         let contingent = [branch(q(55, 100)), branch(q(56, 100))];
         let times = InputTimes::at(&folded);
+        let mut listings = conditional::Listings::new();
+        scoped.require_inputs(
+            |_| Ok(0),
+            |leg| {
+                listings.entry(leg.listing.clone()).or_default().insert(leg.origin.clone());
+            },
+        );
+        assert_eq!(listings.len(), 1);
         let price = |interrupted_branches: Vec<usize>, force_budget_hit: bool,
                      times: &InputTimes,
                      scoped: &Scoped,
                      prior: &CredalSet,
                      contingent: &[desk::outcome::observation::ConditionalLaw]| conditional::price(conditional::Pricing {
             scoped,
+            listings: &listings,
             bankroll: &bankroll,
             credal: &desk::outcome::joint::LawBook::new(&prior.laws, &[]),
             rates: &rates,
@@ -4383,6 +4405,17 @@ mod tests {
         for (order, expected) in split.requests.iter().zip([10, 15]) {
             assert!(matches!(&order.act, Act::Enter { quantity, .. } if *quantity == Q::from_u64(expected)));
         }
+        // A valid first leg cannot make a rejected bundle executable.
+        let offers = &mut scoped.menus[0].alternatives;
+        let other = offers.pop().unwrap();
+        offers[1].legs.push(other.legs[0].clone());
+        let mut admitted = 0;
+        scoped.require_inputs(
+            |leg| if leg.limit == q(25, 100) { Err("withdrawn".into()) } else { Ok(0) },
+            |_| admitted += 1,
+        );
+        assert_eq!(admitted, 0);
+        assert_eq!(scoped.menus[0].alternatives.len(), 1);
     }
 
     #[test]
