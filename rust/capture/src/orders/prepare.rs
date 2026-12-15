@@ -28,7 +28,7 @@ pub(crate) struct Slot {
     pub(super) cancel: bool,
     pub(super) wire: PreparedSubmission,
     pub(super) account: String,
-    group: Arc<[Evidence]>,
+    group: Arc<Group>,
 }
 
 struct Evidence {
@@ -53,24 +53,48 @@ impl Slot {
     }
 
     pub(crate) fn check(&self) -> Result<(), &'static str> {
-        check_group(&self.group)
+        self.group.check()
     }
 }
 
-fn check_group(group: &[Evidence]) -> Result<(), &'static str> {
-        let now = clock::now();
-        let at = utc_from_wall_ns(now.wall_ns);
-        for evidence in group {
-            if !evidence.binding.current() || !evidence.venue.current() {
-                return Err("custody_evidence_changed");
-            }
-            if now.monotonic_ns >= evidence.expires || now.wall_ns < evidence.prepared_at
-                || evidence.until.as_ref().is_some_and(|end| at.starts_at_or_after(end))
-            {
-                return Err("prepared_evidence_expired");
+struct Group {
+    valid: view::state::CustodyValidity,
+    expires: u64,
+    prepared_at: u64,
+    until: Option<UtcInstant>,
+}
+
+impl Group {
+    fn bind(rows: &[Evidence]) -> Self {
+        let valid = CustodyBinding::subscribe(rows.iter().flat_map(|e| [&e.binding, &*e.venue]));
+        let mut group = Self {
+            valid,
+            expires: rows[0].expires,
+            prepared_at: rows[0].prepared_at,
+            until: None,
+        };
+        for row in rows {
+            group.expires = group.expires.min(row.expires);
+            group.prepared_at = group.prepared_at.max(row.prepared_at);
+            if let Some(end) = &row.until {
+                earlier(&mut group.until, end);
             }
         }
+        group
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        if !self.valid.current() {
+            return Err("custody_evidence_changed");
+        }
+        let now = clock::now();
+        if now.monotonic_ns >= self.expires || now.wall_ns < self.prepared_at
+            || self.until.as_ref().is_some_and(|end| utc_from_wall_ns(now.wall_ns).starts_at_or_after(end))
+        {
+            return Err("prepared_evidence_expired");
+        }
         Ok(())
+    }
 }
 
 fn listings(view: &View, request: &OrderRequest) -> Result<Vec<Agreement>, &'static str> {
@@ -261,28 +285,31 @@ impl Context {
                     }
                 }
             }
-            let failure = if members.len() == required {
-                check_group(&evidence)
+            let group = if members.len() == required {
+                let group = Group::bind(&evidence);
+                group.check().map(|()| Arc::new(group))
             } else {
                 Err("alternative_incomplete")
             };
-            let group: Arc<[Evidence]> = evidence.into();
             for (i, wire, account) in members {
                 let template = templates[i].clone();
                 let id = template.request.client_order_id.clone();
+                let group = match &group {
+                    Ok(group) => group.clone(),
+                    Err(reason) => {
+                        result.failed.insert(id, (*reason).into());
+                        continue;
+                    }
+                };
                 let slot = Arc::new(Slot {
                     cancel: matches!(template.request.act, Act::Cancel { .. }),
                     template: std::sync::Mutex::new(Arc::new(template)),
                     wire,
                     account,
-                    group: group.clone(),
+                    group,
                 });
-                if let Err(reason) = failure {
-                    result.failed.insert(id, reason.into());
-                } else {
-                    result.ready.push(id);
-                    prepared[i] = Some(slot);
-                }
+                result.ready.push(id);
+                prepared[i] = Some(slot);
             }
         }
         let mut current = grants.lock().map_err(|_| "decision_publication_lost")?;

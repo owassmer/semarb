@@ -12,7 +12,6 @@
 //! - an unlinked foreign account is refused (`account_mismatch`);
 //! - sending the same order against the spot account (`$0.16` USD) is refused
 //!   (`insufficient_buying_power`).
-use std::collections::BTreeMap;
 
 use capture::orders::{admit, admit_with_overlay, wire_request, Local, PendingIntent};
 use exact::decimal::{read as read_decimal, Exponents};

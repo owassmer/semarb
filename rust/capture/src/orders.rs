@@ -2824,8 +2824,9 @@ fn handle_order(
                 Asked::Request(exercise) if exercise.request.decision.is_some() => {
                     let now = clock::now().monotonic_ns;
                     exercise::check(exercise, now)?;
-                    inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?
+                    let slot = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?
                         .preflight(exercise, now)?;
+                    return Ok((message, Some(slot)));
                 }
                 Asked::Request(_) => {}
                 #[cfg(test)]
@@ -3453,7 +3454,11 @@ fn handle_order(
                 let _ = pending.reply(false, "invalid_authorized_request");
                 return;
             };
-            let consumed = current.consume_live(request, prepared.as_ref(), clock::now().monotonic_ns);
+            let Some(slot) = &prepared else {
+                let _ = pending.reply(false, "grant_not_prepared");
+                return;
+            };
+            let consumed = current.consume_live(request, slot, clock::now().monotonic_ns);
             if let Err(reason) = consumed {
                 let _ = pending.reply(false, reason);
                 return;
