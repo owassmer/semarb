@@ -23,7 +23,7 @@ use super::network::Coder;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Weak},
+    sync::Arc,
 };
 use view::{scoped_key, Key, Stamp, Transition, View};
 
@@ -133,7 +133,11 @@ pub struct History {
     uncoded: Vec<(Subject, usize)>,
     last_scale: BTreeMap<Key, f32>,
     reported_by_quantity: BTreeMap<Key, BTreeSet<Vec<u8>>>,
-    sources: BTreeMap<[u8; 32], Weak<Vec<u32>>>,
+    /// Every text's tokens this run has read, by the text's key: a passage stated inline, a
+    /// document whole, or a passage cited from one. Tokens are a function of the text, so a text a
+    /// run meets again (a leg every combination of it states, a document every row of its venue
+    /// cites) is tokenized once, and a document is not read again to cut a passage already cut.
+    sources: BTreeMap<[u8; 32], Arc<Vec<u32>>>,
 }
 #[derive(Clone)]
 pub struct Text {
@@ -500,7 +504,7 @@ impl History {
             source: source.clone(),
             digest: Digest::from_bytes(&key).ok_or("inline digest")?,
         };
-        if let Some(tokens) = self.sources.get(&key).and_then(Weak::upgrade) {
+        if let Some(tokens) = self.sources.get(&key).cloned() {
             return Ok(Text {
                 version,
                 key,
@@ -508,7 +512,7 @@ impl History {
             });
         }
         let tokens = Arc::new(inline_tokens(bytes, processor)?);
-        self.sources.insert(key, Arc::downgrade(&tokens));
+        self.sources.insert(key, Arc::clone(&tokens));
         Ok(Text {
             version,
             key,
@@ -622,7 +626,7 @@ impl History {
             .bytes()
             .try_into()
             .map_err(|_| "source digest length")?;
-        if let Some(tokens) = self.sources.get(&key).and_then(Weak::upgrade) {
+        if let Some(tokens) = self.sources.get(&key).cloned() {
             return Ok(Text {
                 version,
                 key,
@@ -635,7 +639,7 @@ impl History {
             ids.extend(processor.raw_ids(text.page(page).ok_or("missing source page")?)?);
         }
         let tokens = Arc::new(ids);
-        self.sources.insert(key, Arc::downgrade(&tokens));
+        self.sources.insert(key, Arc::clone(&tokens));
         Ok(Text {
             version,
             key,
@@ -661,7 +665,11 @@ impl History {
         h.update([0]);
         h.update(citation.through.as_bytes());
         let key: [u8; 32] = h.finalize().into();
-        if let Some(tokens) = self.sources.get(&key).and_then(Weak::upgrade) {
+        // A citation the document was read once and did not locate says nothing, as it did then.
+        if self.unlocated.contains(&key) {
+            return Ok(None);
+        }
+        if let Some(tokens) = self.sources.get(&key).cloned() {
             return Ok(Some(Text {
                 version,
                 key,
@@ -721,7 +729,7 @@ impl History {
             ids.extend(processor.raw_ids(span)?);
         }
         let tokens = Arc::new(ids);
-        self.sources.insert(key, Arc::downgrade(&tokens));
+        self.sources.insert(key, Arc::clone(&tokens));
         Ok(Some(Text {
             version,
             key,
