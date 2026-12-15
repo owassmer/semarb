@@ -1992,7 +1992,7 @@ mod tests {
         assert!(open.row(&row(&second), None).is_err());
     }
 
-    fn reading_rows(n: usize) -> Vec<(Example, Option<f32>)> {
+    fn reading_rows(n: usize) -> Vec<(Example, Option<Reference>)> {
         (0..n)
             .map(|_| {
                 (
@@ -2028,7 +2028,7 @@ mod tests {
             assert_eq!((&back.layers, &back.slots), (&written.layers, &written.slots));
             assert_eq!(back.bodies, written.bodies);
         }
-        let again: Vec<(Example, Option<f32>)> =
+        let again: Vec<(Example, Option<Reference>)> =
             read.rows.into_iter().map(|row| (row.example, row.table)).collect();
         assert_eq!(sealed(&again), bytes);
     }
