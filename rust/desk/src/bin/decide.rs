@@ -1561,7 +1561,6 @@ struct Tally {
     reset_market: bool,
     one: SystemOne,
     kept: Option<Publication>,
-    census: Option<Value>,
     obs: ObservationHead,
     panel: Markout,
     fills: Fills,
@@ -1589,7 +1588,6 @@ impl Tally {
             reset_market: true,
             one: SystemOne::new(SYSTEM_ONE)?.with_bodies(bodies),
             kept: None,
-            census: None,
             obs: ObservationHead::new(&source_risk(1)),
             // Only issue counterfactual orders on routes with a measured delay, at that arrival
             // horizon alone (zero wasted burst work before latency reports arrive).
@@ -1689,9 +1687,6 @@ impl Tally {
     }
 
     fn apply_semantics(&mut self, view: &View, events: &[view::Event]) -> Result<(), String> {
-        if events.iter().any(|e| semantic_event(e) && !matches!(e, view::Event::StreamTick { .. })) {
-            self.census = None;
-        }
         self.one.apply_transition(view, events)
     }
 
@@ -1720,7 +1715,6 @@ impl Tally {
         for event in &receipt.events {
             if !matches!(event, view::Event::StreamTick { .. }) {
                 self.s1_view.apply(receipt.seq, receipt.stamp, event);
-                self.census = None;
             }
         }
         self.one.apply_transition(&self.s1_view, &receipt.events)
@@ -1830,9 +1824,7 @@ impl Tally {
         }
         match &mut self.kept {
             Some(kept) => {
-                if !kept.update(&mut self.one)?.is_empty() {
-                    self.census = None;
-                }
+                kept.update(&mut self.one)?;
             }
             None => self.kept = Some(Publication::start(&mut self.one)?),
         }
@@ -1845,10 +1837,7 @@ impl Tally {
         h.update(self.fills.digest());
         h.update(self.rewards.digest());
         h.update(self.sleeves.digest());
-        if let Some(cached) = &self.census {
-            return (cached.clone(), h.finalize().into());
-        }
-        let census = self.one.census();
+        let census = self.one.decision_census();
         let census_json = json!({
             "listings": census.listings,
             "unread": census.unread,
@@ -1863,7 +1852,6 @@ impl Tally {
             "unexplained": census.unexplained,
             "refuted_kinds": census.refuted_kinds,
         });
-        self.census = Some(census_json.clone());
         (census_json, h.finalize().into())
     }
 

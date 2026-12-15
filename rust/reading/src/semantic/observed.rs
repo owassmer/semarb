@@ -27,6 +27,7 @@
 //! series has no value in the window is in no term here.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use exact::instant::UtcInstant;
 use exact::name::{Quantity, Scoped};
@@ -234,7 +235,12 @@ pub struct Observed {
     /// change.
     revisit: BTreeSet<String>,
     stale: BTreeSet<String>,
+    // A new publisher can affect only declarations mentioning its
+    // identifier and searches that explicitly range over every series.
+    mentions: BTreeMap<String, BTreeSet<Arc<ClaimKey>>>,
+    unrestricted: BTreeSet<String>,
     new_series: bool,
+    ambiguous: BTreeMap<String, BTreeSet<String>>,
     changed_groups: BTreeSet<String>,
     changed_pools: BTreeSet<String>,
     by_pool: BTreeMap<String, BTreeSet<ClaimKey>>,
@@ -403,12 +409,51 @@ impl Observed {
         if ns.rem_euclid(NS_PER_MS) != 0 || ms.rem_euclid(MS_PER_S) != 0 {
             return;
         }
-        self.new_series |= self.ids.entry(id.clone()).or_default().insert(publisher.clone());
+        if !self.ids.get(&id).is_some_and(|publishers| publishers.contains(&publisher)) {
+            self.register_series(&id, &publisher);
+        }
         let series = Series { publisher, id };
         if let Some(keys) = self.waiting.get_mut(&series).and_then(|times| times.remove(&ms)) {
             self.stale.extend(keys);
         }
         self.paths.entry(series).or_default().entry(ms).or_insert_with(|| value.clone());
+    }
+
+    fn register_series(&mut self, id: &str, publisher: &[u8]) {
+        let affected: Vec<_> = self.mentions.get(id).into_iter().flatten()
+            .filter_map(|claim| self.listings.get(claim.as_ref())
+                .map(|stated| (claim.clone(), self.group_key(stated))))
+            .collect();
+        self.ids.entry(id.to_owned()).or_default().insert(publisher.to_vec());
+        self.new_series = true;
+        for (claim, old) in affected {
+            let next = self.group_key(&self.listings[claim.as_ref()]);
+            if old == next {
+                continue;
+            }
+            self.leave(&old, &claim);
+            self.members.entry(next.clone()).or_default().insert((*claim).clone());
+            if let Some(trial) = self.groups.get_mut(&old).and_then(|g| g.tried.remove(claim.as_ref())) {
+                self.trialed.insert((*claim).clone(), next.clone());
+                self.groups.entry(next.clone()).or_default().tried.insert((*claim).clone(), trial);
+                self.stale.insert(old);
+                self.stale.insert(next.clone());
+            }
+            self.changed_groups.insert(next);
+        }
+    }
+
+    fn forget_mentions(&mut self, claim: &ClaimKey) {
+        if let Some(stated) = self.listings.get(claim) {
+            for token in &stated.tokens {
+                if let Some(claims) = self.mentions.get_mut(token) {
+                    claims.remove(claim);
+                    if claims.is_empty() {
+                        self.mentions.remove(token);
+                    }
+                }
+            }
+        }
     }
 
     /// A listing declared or amended: what it states that a term can bind.
@@ -492,6 +537,11 @@ impl Observed {
         self.by_pool.entry(pool.to_owned()).or_default().insert(claim.clone());
         self.members.entry(key.clone()).or_default().insert(claim.clone());
         let moved = self.trialed.get(claim).is_some_and(|k| *k != key);
+        self.forget_mentions(claim);
+        let shared = Arc::new(claim.clone());
+        for token in &stated.tokens {
+            self.mentions.entry(token.clone()).or_default().insert(shared.clone());
+        }
         self.listings.insert(claim.clone(), stated);
         if moved {
             self.retract(claim);
@@ -499,6 +549,7 @@ impl Observed {
     }
 
     pub fn withdrawn(&mut self, claim: &ClaimKey) {
+        self.forget_mentions(claim);
         if let Some(previous) = self.listings.remove(claim) {
             if let Some(members) = self.by_pool.get_mut(&previous.pool) {
                 members.remove(claim);
@@ -749,6 +800,7 @@ impl Observed {
         }
         self.refresh(key);
         if empty {
+            self.unrestricted.remove(key);
             self.groups.remove(key);
         }
     }
@@ -757,24 +809,7 @@ impl Observed {
     pub fn settle(&mut self) -> Vec<ClaimKey> {
         let mut out = Vec::new();
         if std::mem::take(&mut self.new_series) {
-            // A newly published identifier can split a group or make a
-            // formerly unique name ambiguous. Move the original trials,
-            // without treating later evidence as a tick-zero prediction.
-            for (old, claims) in std::mem::take(&mut self.members) {
-                for claim in claims {
-                    let Some(stated) = self.listings.get(&claim) else { continue };
-                    let key = self.group_key(stated);
-                    if key != old {
-                        out.push(claim.clone());
-                        if let Some(trial) = self.groups.get_mut(&old).and_then(|g| g.tried.remove(&claim)) {
-                            self.trialed.insert(claim.clone(), key.clone());
-                            self.groups.entry(key.clone()).or_default().tried.insert(claim.clone(), trial);
-                        }
-                    }
-                    self.members.entry(key).or_default().insert(claim);
-                }
-            }
-            self.stale.extend(self.groups.keys().cloned());
+            self.stale.extend(self.unrestricted.iter().cloned());
         }
         while let Some(key) = self.stale.first().cloned() {
             let before = self.groups.get(&key).and_then(|g| g.reads.clone());
@@ -822,8 +857,14 @@ impl Observed {
             Some(true) => None,
             Some(false) | None => {
                 let series: Vec<Series> = match self.named(stated) {
-                    Some(series) => vec![series],
-                    None => self.paths.keys().cloned().collect(),
+                    Some(series) => {
+                        self.unrestricted.remove(key);
+                        vec![series]
+                    }
+                    None => {
+                        self.unrestricted.insert(key.to_owned());
+                        self.paths.keys().cloned().collect()
+                    }
                 };
                 let mut windows = BTreeMap::new();
                 for s in &series {
@@ -945,6 +986,11 @@ impl Observed {
         };
         let pool = group.pool.clone();
         let mut survivors = group.survivors();
+        if survivors.len() > 1 {
+            self.ambiguous.entry(pool.clone()).or_default().insert(key.to_owned());
+        } else if let Some(others) = self.ambiguous.get_mut(&pool) {
+            others.remove(key);
+        }
         let (now, identified) = if survivors.len() == 1 {
             (survivors.pop(), true)
         } else if survivors.len() > 1 {
@@ -995,11 +1041,7 @@ impl Observed {
         if moved {
             // The issuer's identified windows changed: every group of it left with several is
             // read again when the fold next settles.
-            for (other, g) in &self.groups {
-                if g.pool == pool && !g.identified && other != key {
-                    self.revisit.insert(other.clone());
-                }
-            }
+            self.revisit.extend(self.ambiguous.get(&pool).into_iter().flatten().cloned());
         }
     }
 
