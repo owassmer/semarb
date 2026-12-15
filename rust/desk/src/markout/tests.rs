@@ -271,6 +271,26 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
         assert!(cell.exits == 1 && cell.round_trip == proceeds.add(&closing));
     }
     assert!(table.for_action(&action, &base, 2).is_none());
+    let gaps = panel.interrupt(delta.cut + 1);
+    assert!(!gaps.is_empty());
+    assert!(gaps
+        .into_iter()
+        .all(|r| matches!(r, Emitted::Label(l) if l.censored)));
+    assert!(panel.interrupt(delta.cut + 2).is_empty());
+}
+
+#[test]
+fn private_reports_between_book_updates_count_only_at_delays_they_reached() {
+    let (mut f, delta) = coinbase_book();
+    let market = f
+        .view()
+        .resolved_listing_by_code("coinbase", "BTC-USD")
+        .unwrap()
+        .agreement;
+    let book = f.folded().market.book("coinbase", &market).unwrap();
+    let bid = book.bids.first().unwrap();
+    let mut panel = Fold::on_request(vec![1, 2, 3, 4, 5], Routes::default()).unwrap();
+    assert!(panel.step(f.folded(), &delta).unwrap().is_empty());
     // The desk's own order: issued when its intent is written, against the
     // book standing then, and labelled only by what the venue reports.
     let quote = intake::forecast::delivery(f.view(), &f.view().listing(&market).unwrap())
@@ -278,8 +298,9 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
         .unwrap()
         .exchange
         .quote;
-    // One whole unit, which the venue's least fill divides.
+    // Two fills of one whole unit, which the venue's least fill divides.
     let lot = Q::one();
+    let size = lot.add(&lot);
     // The order as the write-ahead log holds it, before any venue reply.
     let entered = |n: u64| Transition {
         cut: delta.cut + n,
@@ -297,7 +318,7 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
                 immediate: true,
                 post_only: false,
                 limit: bid.price.clone(),
-                quantity: lot.clone(),
+                quantity: size.clone(),
                 decision: Some(view::DecisionRef {
                     menu: [7; 32],
                     alternative: 0,
@@ -347,7 +368,7 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
                 side: Side::Sell,
                 intent: view::OrderIntent::SellLong,
                 limit: bid.price.clone(),
-                qty: lot.clone(),
+                qty: size.clone(),
                 filled: None,
                 terminal: false,
                 status: "open".into(),
@@ -375,7 +396,7 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
         .collect(),
     };
     f.folded_mut().apply_transition(&report);
-    let mut reported = 0;
+    let mut posted = None;
     for item in panel.step(f.folded(), &report).unwrap() {
         if let Emitted::Label(row) = item {
             if row.action != own.id() {
@@ -401,16 +422,67 @@ fn depth_deterioration_does_not_become_a_paid_fill_or_a_gap_loss() {
                 .sub(&cash)
                 .sub(&Q::from_u64(1))
                 .is_negative());
-            reported += 1;
+            assert!(posted.replace(cash).is_none());
         }
     }
-    assert_eq!(reported, 1, "{:?}", panel.refusals);
-    let gaps = panel.interrupt(report.cut + 1);
+    let cash = posted.expect("one private report");
+    // A second identical fill at delay 4. No book or request advanced the
+    // order at delays 1, 2 or 3. Both reports must still change it at once.
+    let mut later = report.clone();
+    later.cut += 1;
+    later.stamp.wall_ns += 2;
+    later.stamp.monotonic_ns += 2;
+    later.ops.remove(0);
+    let Op::Apply {
+        event: Event::Fill { trade_id, .. },
+        ..
+    } = &mut later.ops[0]
+    else {
+        panic!("second private fill")
+    };
+    *trade_id = "trade-2".into();
+    f.folded_mut().apply_transition(&later);
+    let total = cash.add(&cash);
+    let changes = panel.step(f.folded(), &later).unwrap();
+    assert!(matches!(&changes[..], [Emitted::Label(l)]
+        if l.action == own.id() && l.change && l.horizon_ns == 4 && l.usable == later.cut
+        && matches!(&l.kind, Kind::Fill { filled, basis: Basis::Venue { fill_seq }, cash: Some(c) }
+            if *filled == size && *c == total && *fill_seq == Some(later.cut))));
+
+    let rows = panel
+        .request(f.folded(), &later, "coinbase", &market, &[1], 1)
+        .unwrap();
+    let mut fills = Vec::new();
+    for item in rows {
+        if let Emitted::Label(row) = item {
+            if row.action == own.id() {
+                assert!(!row.change && !row.censored && row.usable == later.cut);
+                if let Kind::Fill {
+                    filled,
+                    basis: Basis::Venue { fill_seq },
+                    cash: Some(c),
+                } = row.kind
+                {
+                    fills.push((row.horizon_ns, filled, c, fill_seq));
+                }
+            }
+        }
+    }
+    assert!(
+        fills
+            == [
+                (1, Q::zero(), Q::zero(), None),
+                (2, lot.clone(), cash.clone(), Some(report.cut)),
+                (3, lot, cash, Some(report.cut)),
+                (4, size, total, Some(later.cut)),
+            ]
+    );
+    let gaps = panel.interrupt(later.cut + 1);
     assert!(!gaps.is_empty());
     assert!(gaps
         .into_iter()
         .all(|r| matches!(r, Emitted::Label(l) if l.censored)));
-    assert!(panel.interrupt(report.cut + 2).is_empty());
+    assert!(panel.interrupt(later.cut + 2).is_empty());
 }
 fn own_units(f: &intake::Fold, market: &exact::name::Agreement) -> Q {
     intake::forecast::delivery(f.view(), &f.view().listing(market).unwrap())
@@ -854,7 +926,7 @@ fn top_quotes_lifecycle_halts_and_rejected_own_orders_label_exact_physics() {
 
     // 1. Retire the full book stream and supply a top-of-book quote alone:
     // the fold issues touch actions on TopQuote with inclusion_prob == 1.
-    let mut panel = Fold::new(vec![2], Routes::default()).unwrap();
+    let mut panel = Fold::new(vec![1, 2], Routes::default()).unwrap();
     let top_only = Transition {
         cut: t.cut + 1,
         stamp: view::Stamp {
@@ -938,8 +1010,8 @@ fn top_quotes_lifecycle_halts_and_rejected_own_orders_label_exact_physics() {
     let reject_and_fill = Transition {
         cut: enter_own.cut + 1,
         stamp: view::Stamp {
-            wall_ns: enter_own.stamp.wall_ns + 1,
-            monotonic_ns: enter_own.stamp.monotonic_ns + 1,
+            wall_ns: enter_own.stamp.wall_ns + 2,
+            monotonic_ns: enter_own.stamp.monotonic_ns + 2,
         },
         ops: [
             Event::OrderState {
@@ -1023,8 +1095,7 @@ fn top_quotes_lifecycle_halts_and_rejected_own_orders_label_exact_physics() {
     f.folded_mut().apply_transition(&halt);
     assert!(f.folded().market.top("coinbase", &listing).is_some());
     let halted_rows = panel.step(f.folded(), &halt).unwrap();
-    // Counterfactual market paths were censored on halt, while the rejected own
-    // order's horizon fill label stays uncensored at zero!
+    // Only the second delay had a rejection on record when it fell due.
     assert!(halted_rows
         .iter()
         .any(|item| matches!(item, Emitted::Label(l) if l.action != own.id() && l.censored)));
@@ -1033,8 +1104,19 @@ fn top_quotes_lifecycle_halts_and_rejected_own_orders_label_exact_physics() {
         Emitted::Label(l)
             if l.action == own.id()
                 && !l.change
+                && l.horizon_ns == 1
+                && l.censored
+                && matches!(&l.kind, Kind::Fill { basis: Basis::Venue { fill_seq: None }, .. })
+    )));
+    assert!(halted_rows.iter().any(|item| matches!(
+        item,
+        Emitted::Label(l)
+            if l.action == own.id()
+                && !l.change
+                && l.horizon_ns == 2
                 && !l.censored
-                && matches!(&l.kind, Kind::Fill { filled, cash: Some(c), .. } if filled.is_zero() && c.is_zero())
+                && matches!(&l.kind, Kind::Fill { filled, cash: Some(c), basis: Basis::Venue { fill_seq } }
+                    if filled.is_zero() && c.is_zero() && *fill_seq == Some(reject_and_fill.cut))
     )));
 }
 
