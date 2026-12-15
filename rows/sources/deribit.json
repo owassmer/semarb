@@ -391,6 +391,11 @@
           "as": "unix_millis"
         },
         {
+          "at": "$.expiration_timestamp",
+          "states": "close time",
+          "as": "unix_millis"
+        },
+        {
           "at": "$.contract_size",
           "states": "contract size",
           "as": "decimal"
