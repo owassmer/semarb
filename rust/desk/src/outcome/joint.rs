@@ -983,7 +983,7 @@ fn world_events(
     }
     let mut needed = vec![false; scoped.menus.len()];
     let mut atoms = Vec::new();
-    for law in laws {
+    for &law in &laws {
         budget.check()?;
         match law {
             Law::World { at, lower, upper } => {
