@@ -216,10 +216,6 @@ impl Alternative {
         *self.0.id.get_or_init(|| self.compute_id())
     }
 
-    pub(super) fn identity(&self) -> std::sync::Weak<Orders> {
-        Arc::downgrade(&self.0)
-    }
-
     pub(super) fn compiled(&self) -> Option<&super::joint::CompiledOrder> {
         self.0.compiled.as_ref()
     }
@@ -256,6 +252,49 @@ impl Alternative {
     }
 }
 
+/// An immutable ordered batch carries a single identity through native
+/// planning, admission, fill pricing and projection. Any edit detaches
+/// weak references, even if the menu is the only remaining owner.
+#[derive(Clone)]
+pub struct Alternatives(Arc<Vec<Alternative>>);
+
+pub(super) type BatchId = std::sync::Weak<Vec<Alternative>>;
+
+impl From<Vec<Alternative>> for Alternatives {
+    fn from(rows: Vec<Alternative>) -> Self {
+        Self(Arc::new(rows))
+    }
+}
+
+impl std::ops::Deref for Alternatives {
+    type Target = Vec<Alternative>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Alternatives {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl Alternatives {
+    pub(super) fn identity(&self) -> BatchId {
+        Arc::downgrade(&self.0)
+    }
+
+    fn admit(&mut self, mut allowed: impl FnMut(&Alternative) -> bool) {
+        let Some(first) = self.iter().position(|alt| !allowed(alt)) else { return };
+        let mut position = 0;
+        self.retain(|alt| {
+            let keep = position < first || (position > first && allowed(alt));
+            position += 1;
+            keep
+        });
+    }
+}
+
 /// Content-addressed menu of one scope's acts at a single decision cut, bound to the bus
 /// chain digest and the cut's deduplicated [`PortfolioInventory`].
 pub struct Menu {
@@ -268,7 +307,7 @@ pub struct Menu {
     pub inventory: Arc<PortfolioInventory>,
     pub reserved_uses: Arc<Vec<RouteUse>>,
     /// `alternatives[0]` is always [`Alternative::hold`].
-    pub alternatives: Vec<Alternative>,
+    pub alternatives: Alternatives,
     /// The bankroll's held claims in this scope (indices into its holdings), each in exactly
     /// one scope of the cut.
     pub holdings: Vec<usize>,
@@ -325,10 +364,11 @@ impl Menu {
         domain: WorldDomain,
         inventory: Arc<PortfolioInventory>,
         reserved_uses: Arc<Vec<RouteUse>>,
-        alternatives: Vec<Alternative>,
+        alternatives: impl Into<Alternatives>,
         holdings: Vec<usize>,
         working: Vec<Working>,
     ) -> Result<Self, String> {
+        let alternatives = alternatives.into();
         if alternatives.is_empty() || alternatives[0].kind != ActKind::Hold {
             return Err("menu must start with Alternative::hold() at index 0".into());
         }
@@ -1087,7 +1127,7 @@ impl Scoped {
         let mut pending = Vec::new();
         for menu in &mut self.menus {
             let before = menu.alternatives.len();
-            menu.alternatives.retain(|alternative| {
+            menu.alternatives.admit(|alternative| {
                 pending.clear();
                 for (index, leg) in alternative.legs.iter().enumerate() {
                     match check(leg) {
@@ -1700,9 +1740,11 @@ impl Scoped {
             }
         }
         let factors = scope_factors(lowered, factors_by_claim, &claims, refusals)?;
-        let mut alternatives = vec![Alternative::hold()];
+        let mut alternatives = Alternatives::from(vec![Alternative::hold()]);
         for m in &books {
-            alternatives.extend_from_slice(&m.quotes);
+            if !m.quotes.is_empty() {
+                alternatives.extend_from_slice(&m.quotes);
+            }
             if !m.immediate && !m.resting {
                 continue;
             }
@@ -1978,7 +2020,7 @@ impl Scoped {
                 }
             }
             if complete_routes {
-                inputs.remember(&alternatives[start..], reasons)?;
+                inputs.remember(&alternatives, start, reasons)?;
             }
         }
         // Conversion circuits across the scope's spot books.
@@ -1987,7 +2029,10 @@ impl Scoped {
             .copied()
             .filter(|m| m.immediate && matches!(&*m.venue, Venue::Delivery(..)))
             .collect();
-        alternatives.extend(circuits(&spot, bankroll, inventory, refusals));
+        let conversions = circuits(&spot, bankroll, inventory, refusals);
+        if !conversions.is_empty() {
+            alternatives.extend(conversions);
+        }
         let bounds = Self::asset_bounds(bankroll, &books, &claims, &working, &alternatives, reward_anchors);
         let domain = worlds.compile(claims, &factors, &bounds)
             .map_err(|e| format!("world domain: {e}"))?;

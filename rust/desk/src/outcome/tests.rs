@@ -639,6 +639,11 @@ pub(super) mod decision {
         for size in [9, 8] {
             scoped.menus.extend(one_take(size).0.menus);
         }
+        for menu in &mut scoped.menus {
+            let alt = &mut menu.alternatives[1];
+            let leg = alt.legs[0].clone().in_account(&funds.pools[0].account);
+            *alt = Alternative::orders(alt.kind, vec![leg], alt.lots.clone(), Vec::new()).unwrap();
+        }
         let state = FundingState::default();
         let evidence = CredalSet { laws: Vec::new() };
         let rates = BTreeMap::new();

@@ -9,7 +9,7 @@ use super::{
 };
 use crate::outcome::{credal::OrderRef, menu::least_role_course, observation::ConditionalLaw, Due};
 use crate::outcome::{
-    menu::Orders,
+    menu::BatchId,
     world::{PoolAccount, WorldGrid},
 };
 use exact::schema::Side;
@@ -124,7 +124,7 @@ pub(super) fn record<'a>(law: &'a Law, rows: &mut BTreeMap<&'a Key, Requirements
 /// witness for every nonnegative price of capital. Weak references exclude
 /// reused addresses without retaining retired market data.
 pub(super) struct Cached {
-    orders: Vec<Weak<Orders>>,
+    orders: BatchId,
     grid: Weak<WorldGrid>,
     pools: Arc<[PoolAccount]>,
     numeraire: Key,
@@ -166,13 +166,7 @@ pub(super) fn reuse(
         || !cached.grid.ptr_eq(&menu.domain.grid_identity())
         || &cached.scale != scale
         || cached.pools.as_ref() != bankroll.pools.as_slice()
-        || cached.orders.len() + 1 != menu.alternatives.len()
-        || menu.alternatives[0].kind != super::ActKind::Hold
-        || !cached
-            .orders
-            .iter()
-            .zip(&menu.alternatives[1..])
-            .all(|(old, alt)| old.ptr_eq(&alt.identity()))
+        || !cached.orders.ptr_eq(&menu.alternatives.identity())
     {
         return None;
     }
@@ -193,10 +187,7 @@ pub(super) fn remember(
     };
     order.projection.get_or_init(|| {
         Box::new(Cached {
-            orders: menu.alternatives[1..]
-                .iter()
-                .map(|alt| alt.identity())
-                .collect(),
+            orders: menu.alternatives.identity(),
             grid: menu.domain.grid_identity(),
             pools: pools.clone(),
             numeraire: numeraire.clone(),

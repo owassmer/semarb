@@ -1421,11 +1421,16 @@ struct Comparison {
     decision: Decision,
 }
 
+struct NativeSpan {
+    range: std::ops::Range<usize>,
+    orders: super::menu::BatchId,
+    fixed_accounts: bool,
+}
+
 struct Geometry {
     comparison: std::sync::Mutex<Option<Comparison>>,
     capital: BankrollState,
-    identities: Vec<std::sync::Weak<super::menu::Orders>>,
-    spans: BTreeMap<usize, std::ops::Range<usize>>,
+    spans: BTreeMap<usize, NativeSpan>,
     exposure: Arc<ExposureIndex>,
     columns: Arc<Vec<Column>>,
     reserved: Arc<Vec<Debits>>,
@@ -1442,26 +1447,24 @@ impl Geometry {
     /// fresh binding. Structural screening is handled before this lookup.
     fn binds(&self, scope: usize, menu: &Menu) -> bool {
         let Some(span) = self.spans.get(&scope) else { return false };
-        menu.working.is_empty() && menu.alternatives.len() == span.len() + 1
-            && span.clone().zip(&menu.alternatives[1..]).all(|(index, order)| {
-                order.compiled().is_some() && self.identities[index].ptr_eq(&order.identity())
-            })
+        menu.working.is_empty() && menu.alternatives.len() == span.range.len() + 1
+            && span.fixed_accounts && span.orders.ptr_eq(&menu.alternatives.identity())
     }
 
     fn current(&self, scoped: &Scoped, bankroll: &BankrollState, columns: &[Column]) -> bool {
         if self.columns.len() != columns.len() || !self.capital.same_funding(bankroll) {
             return false;
         }
-        for (index, (prior, current)) in self.columns.iter().zip(columns).enumerate() {
+        for (prior, current) in self.columns.iter().zip(columns) {
             if prior.source != current.source {
                 return false;
             }
-            let Source::Menu { scope, alternative } = current.source else {
-                // A working order is rebound to the latest venue terms.
+            if matches!(current.source, Source::Working { .. }) {
                 return false;
-            };
-            let order = &scoped.menus[scope].alternatives[alternative];
-            if !self.identities[index].ptr_eq(&order.identity()) {
+            }
+        }
+        for (&scope, span) in &self.spans {
+            if !span.orders.ptr_eq(&scoped.menus[scope].alternatives.identity()) {
                 return false;
             }
         }
@@ -1716,7 +1719,7 @@ fn build_funding<'a>(
         prior.clone()
     } else {
         let retained_count = retained.iter().map(|scope| {
-            compatible.expect("retained span has funding").spans[scope].len()
+            compatible.expect("retained span has funding").spans[scope].range.len()
         }).sum::<usize>();
         let count = retained_count + fresh.iter().map(Vec::len).sum::<usize>();
         let mut columns = Vec::with_capacity(count);
@@ -1731,7 +1734,7 @@ fn build_funding<'a>(
                 reserved.push(debit);
             }
             let prior = compatible.expect("retained span has funding");
-            let span = prior.spans[&s].clone();
+            let span = prior.spans[&s].range.clone();
             columns.extend_from_slice(&prior.columns[span.clone()]);
             reserved.extend_from_slice(&prior.reserved[span]);
         }
@@ -1943,17 +1946,22 @@ fn compile_geometry(
     }
     let mut tick: Option<Q> = None;
     let mut spans = BTreeMap::new();
-    let mut identities = Vec::with_capacity(columns.len());
     for (index, column) in columns.iter().enumerate() {
         let scope = match column.source {
             Source::Menu { scope, .. } | Source::Working { scope, .. } => scope,
         };
-        spans.entry(scope).or_insert(index..index).end = index + 1;
-        budget.check()?;
-        identities.push(match column.source {
-            Source::Menu { scope, alternative } => scoped.menus[scope].alternatives[alternative].identity(),
-            Source::Working { .. } => std::sync::Weak::new(),
+        let alternatives = &scoped.menus[scope].alternatives;
+        let span = spans.entry(scope).or_insert_with(|| NativeSpan {
+            range: index..index,
+            orders: alternatives.identity(),
+            fixed_accounts: true,
         });
+        span.range.end = index + 1;
+        span.fixed_accounts &= match column.source {
+            Source::Menu { alternative, .. } => alternatives[alternative].compiled().is_some(),
+            Source::Working { .. } => false,
+        };
+        budget.check()?;
         for leg in &column.unit {
             if let Some(v) = tick_value(bankroll, scale, leg) {
                 tick = Some(match tick {
@@ -1992,7 +2000,6 @@ fn compile_geometry(
     Ok(Geometry {
         comparison: Default::default(),
         capital: bankroll.clone(),
-        identities,
         spans,
         exposure: Arc::new(exposure),
         columns: Arc::new(columns),
@@ -2075,7 +2082,7 @@ fn assemble_until(
         let mut orders: Vec<(usize, &Leg)> = Vec::new();
         let mut lot_sizes = Vec::new();
         let span = match funding.spans.get(&s) {
-            Some(range) => range.clone(),
+            Some(span) => span.range.clone(),
             None => 0..0, // settlement or held claim without native columns
         };
         let mut releases = Vec::with_capacity(span.len());

@@ -4171,7 +4171,7 @@ mod tests {
             domain,
             inventory: Arc::new(view::liquidity::PortfolioInventory::default()),
             reserved_uses: Arc::new(Vec::new()),
-            alternatives: vec![Alternative::hold(), unwind_alt],
+            alternatives: vec![Alternative::hold(), unwind_alt].into(),
             holdings: vec![0],
             working: Vec::new(),
             now: now.clone(),
