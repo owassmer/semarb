@@ -22,10 +22,9 @@ use super::{Leg, Resolution};
 use reading::semantic::egraph::{Allowed, LoweredJointRelation, WallAuthority};
 use std::collections::BTreeMap;
 use exact::{
-    num::{PosMag, Sign, Q},
+    num::{Cmp, PosMag, Sign, Q},
     schema::Side,
 };
-use intake::order_wire::format_ratio;
 use view::Key;
 
 /// The desk's total risk: the chance it accepts that some evidence bound it trades on fails,
@@ -50,6 +49,35 @@ pub fn source_risk(k: u64) -> Q {
 /// A claim at a resolution.
 pub type At = (String, Key, Resolution);
 
+/// Exact rational wrapper with total order via `Q::compare`, eliminating `format_ratio`
+/// heap allocations in hot order-index and deduplication keys.
+#[derive(Clone)]
+pub(super) struct OrderedQ<T = Q>(pub T);
+
+impl<T: std::borrow::Borrow<Q>> PartialEq for OrderedQ<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl<T: std::borrow::Borrow<Q>> Eq for OrderedQ<T> {}
+
+impl<T: std::borrow::Borrow<Q>> PartialOrd for OrderedQ<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: std::borrow::Borrow<Q>> Ord for OrderedQ<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match self.0.borrow().compare(other.0.borrow()) {
+            Cmp::Less => std::cmp::Ordering::Less,
+            Cmp::Equal => std::cmp::Ordering::Equal,
+            Cmp::Greater => std::cmp::Ordering::Greater,
+        }
+    }
+}
+
 /// What identifies an order a read speaks to: where it is sent, on which listing, its side, how
 /// it executes, its limit, and the quantity it was read at. An order of the same identity at a
 /// smaller quantity fills whole at least as often.
@@ -63,20 +91,58 @@ pub struct OrderRef {
     pub buy: bool,
     pub immediate: bool,
     pub post_only: bool,
-    pub limit: String,
+    pub limit: Q,
     pub quantity: Q,
 }
 
-pub(super) type OrderKey = (String, Option<String>, Option<String>, Key, bool, bool, bool, bool, String);
+/// Borrow immutable identity coordinates from the frozen cut. Quantity
+/// stays separate because larger whole fills cover smaller orders.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct OrderKey<'a> {
+    origin: &'a str,
+    account: Option<&'a str>,
+    solicitation: Option<&'a str>,
+    listing: &'a Key,
+    buy: bool,
+    closing: bool,
+    immediate: bool,
+    post_only: bool,
+    limit: OrderedQ<&'a Q>,
+}
+
+impl<'a> OrderKey<'a> {
+    pub(super) fn of(leg: &'a Leg) -> Self {
+        Self {
+            origin: &leg.origin,
+            account: leg.account.as_deref(),
+            solicitation: leg.quote.as_ref().map(|plan| plan.rfq_id.as_str()),
+            listing: &leg.listing,
+            buy: leg.side == Side::Buy,
+            closing: leg.closing,
+            immediate: leg.mode.immediate(),
+            post_only: leg.mode.post_only,
+            limit: OrderedQ(&leg.limit),
+        }
+    }
+
+    pub(super) fn sized(leg: &'a Leg) -> (Self, OrderedQ<&'a Q>) {
+        (Self::of(leg), OrderedQ(&leg.quantity))
+    }
+}
 
 impl OrderRef {
-    /// A size study can cover a smaller executable size only at the same
-    /// account, exposure change, limit and mode.
-    pub(super) fn key(&self) -> OrderKey {
-        (
-            self.origin.clone(), self.account.clone(), self.solicitation.clone(), self.listing.clone(),
-            self.buy, self.closing, self.immediate, self.post_only, self.limit.clone(),
-        )
+    pub(super) fn key(&self) -> OrderKey<'_> {
+        OrderKey {
+            origin: &self.origin,
+            account: self.account.as_deref(),
+            solicitation: self.solicitation.as_deref(),
+            listing: &self.listing,
+            buy: self.buy,
+            closing: self.closing,
+            immediate: self.immediate,
+            post_only: self.post_only,
+            limit: OrderedQ(&self.limit),
+        }
     }
 
     pub fn of(leg: &Leg) -> Self {
@@ -89,23 +155,14 @@ impl OrderRef {
             buy: leg.side == Side::Buy,
             immediate: leg.mode.immediate(),
             post_only: leg.mode.post_only,
-            limit: format_ratio(&leg.limit),
+            limit: leg.limit.clone(),
             quantity: leg.quantity.clone(),
         }
     }
 
     /// Whether `leg` is this order at no more than the quantity read.
     pub fn covers(&self, leg: &Leg) -> bool {
-        leg.origin == self.origin
-            && leg.account == self.account
-            && leg.quote.as_ref().map(|p| &p.rfq_id) == self.solicitation.as_ref()
-            && leg.closing == self.closing
-            && leg.listing == self.listing
-            && (leg.side == Side::Buy) == self.buy
-            && leg.mode.immediate() == self.immediate
-            && leg.mode.post_only == self.post_only
-            && format_ratio(&leg.limit) == self.limit
-            && leg.quantity.compare(&self.quantity) != exact::num::Cmp::Greater
+        self.key() == OrderKey::of(leg) && leg.quantity.compare(&self.quantity) != Cmp::Greater
     }
 }
 

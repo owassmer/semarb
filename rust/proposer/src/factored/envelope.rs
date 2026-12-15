@@ -8,8 +8,8 @@
 //! mask, product of scopes, or coordinate-wise choice of a hostile law.
 
 use super::{
-    check_deadline, current_deadline, evaluate, hold_point, invalid, poorest, seed, with_deadline,
-    worker_threads, FactoredProblem, WorstCase,
+    check_deadline, current_deadline, current_interrupt, evaluate, hold_point, invalid, poorest,
+    seed, with_deadline, with_interrupt, worker_threads, FactoredProblem, WorstCase,
 };
 use crate::qmath::{q_div, q_dot, q_lt, verdict_to_result, ProposerError};
 use crate::sparse_portfolio::{GrowingMaster, SparseSolution};
@@ -621,8 +621,11 @@ impl Search<'_> {
         }
     }
 
-    fn solve(&mut self, root: Node) -> Result<Allocation> {
+    fn solve(&mut self, root: Node, goal: Goal) -> Result<Allocation> {
         let mut pending = vec![root];
+        // Until the first split, every relaxation covers all descendants.
+        // A child bound cannot certify the siblings still on the stack.
+        let mut root_upper = None;
         let mut best: Option<Allocation> = None;
         let mut ceiling: Option<Q> = None;
         while let Some(node) = pending.pop() {
@@ -633,6 +636,9 @@ impl Search<'_> {
                 let Some((lp, bound)) = self.master(&node, &mut basis)? else {
                     break;
                 };
+                if pending.is_empty() && root_upper.is_none() {
+                    root_upper = Some(bound.clone());
+                }
                 if best
                     .as_ref()
                     .is_some_and(|a| !q_lt(&a.gain.add(self.tolerance), &bound))
@@ -701,7 +707,7 @@ impl Search<'_> {
                     break;
                 }
                 let prices = lp.dual[..p.portfolio_b.len()].iter().map(Q::neg).collect();
-                best = Some(Allocation {
+                let candidate = Allocation {
                     units: x,
                     worst,
                     gain,
@@ -709,7 +715,14 @@ impl Search<'_> {
                     prices,
                     rounds: self.rounds,
                     generated: self.cuts.len(),
-                });
+                };
+                if goal == Goal::Publish && candidate.gain.is_positive() && !pending.is_empty() {
+                    return Ok(Allocation {
+                        upper: root_upper.ok_or_else(|| invalid("missing root relaxation"))?,
+                        ..candidate
+                    });
+                }
+                best = Some(candidate);
                 break;
             }
         }
@@ -901,10 +914,11 @@ fn solve_master(
         tolerance,
         rounds: 0,
     };
-    let result = search.solve(Node {
+    let root = Node {
         lower: vec![Q::zero(); d.columns],
         upper: upper.iter().map(|v| v.floored().floor.to_q()).collect(),
-    })?;
+    };
+    let result = search.solve(root, goal)?;
     let end = if low == high { low.add(&low) } else { high };
     let dual = FactoredDual {
         normalization: Q::zero(),

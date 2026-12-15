@@ -1689,8 +1689,7 @@ impl Rewards {
                 if !self.of_market.contains_key(&leg.listing) {
                     continue;
                 }
-                let order = OrderRef::of(leg);
-                if seen.insert((order.key(), format_ratio(&leg.quantity))) {
+                if seen.insert(super::credal::OrderKey::sized(leg)) {
                     alts.push(a_idx);
                 }
             }

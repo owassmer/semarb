@@ -505,7 +505,7 @@ mod decision {
         let joint = assemble(&scoped, &bankroll, &CredalSet { laws: Vec::new() }, &BTreeMap::new()).unwrap();
         assert_eq!(joint.columns.len(), 1);
         assert!(joint.columns[0].units == Q::one());
-        assert!(joint.reserved[0][0] == cap);
+        assert!(joint.reserved[0] == vec![(0, cap)]);
         let scope = &joint.problem.domain.scopes[0];
         assert_eq!(scope.legs.len(), 2);
         for world in 0..scope.worlds {
@@ -580,7 +580,7 @@ mod decision {
         // take and not the wealth it risks.)
         let mut short = bankroll.clone();
         // Cash for three of the ten.
-        short.pools[0].available_cash = idle.joint.reserved[0][0].mul(&Q::from_u64(3));
+        short.pools[0].available_cash = idle.joint.reserved[0][0].1.mul(&Q::from_u64(3));
         short.pools.push(PoolAccount {
             origin: "elsewhere".into(),
             account: "control".into(),
@@ -655,6 +655,60 @@ mod decision {
         // The end of Monday 2026-12-14 is the start of day 20802.
         assert!(end == Q::from_u64(20_802).mul(&per_day));
         assert!(after_business_days(&friday_noon, 0).unwrap() == friday_noon);
+    }
+
+    #[test]
+    fn settlement_grid_reuses_only_identical_structural_inputs() {
+        use super::super::world::{ScopeFactor, WorldCache};
+        let (scoped, _, _) = one_take(10);
+        let mut claims = scoped.menus[0].domain.claims.clone();
+        let mut cache = WorldCache::default();
+        let first = cache.compile(claims.clone(), &[], &[]).unwrap();
+        claims[0].close = None;
+        let rebound = cache.compile(claims.clone(), &[], &[]).unwrap();
+        assert!(std::ptr::eq(&first.worlds, &rebound.worlds));
+        assert!(rebound.claims[0].close.is_none());
+        assert!(first.claims[0].close.is_some());
+        claims[0].admits_void_refund = false;
+        let revised = cache.compile(claims.clone(), &[], &[]).unwrap();
+        assert!(revised.worlds.len() < first.worlds.len());
+        let rows = |award| ScopeFactor::Rows {
+            claims: vec![0],
+            rows: vec![vec![Some(Resolution::Determined(award))]],
+            observation: true,
+        };
+        for award in [Q::one(), Q::zero()] {
+            let factors = [rows(award)];
+            let warm = cache.compile(claims.clone(), &factors, &[]).unwrap();
+            let cold = WorldDomain::compile(claims.clone(), &factors, &[]).unwrap();
+            assert!(warm.worlds == cold.worlds);
+            assert!(warm.observed_with == cold.observed_with);
+        }
+        cache.retain_live().unwrap();
+    }
+
+    #[test]
+    fn cooperative_stop_precedes_assembly_and_does_not_contaminate_the_next_cut() {
+        use super::super::{joint::decide_priced_with_interrupt, sleeve::SleeveLedger};
+        use proposer::factored::envelope::Goal;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (scoped, bankroll, leg) = one_take(10);
+        let signal = Arc::new(AtomicBool::new(true));
+        let price = |laws: &CredalSet| decide_priced_with_interrupt(
+            &scoped, &bankroll, laws, &BTreeMap::new(), Goal::Publish,
+            &SleeveLedger::new(), None, None, Some(signal.clone()), false,
+        );
+        let invalid = CredalSet { laws: vec![Law::World {
+            at: Vec::new(), lower: Q::one(), upper: Q::zero(),
+        }] };
+        let interrupted = price(&invalid).unwrap();
+        assert!(interrupted.decision.timed_out);
+        assert!(interrupted.decision.chosen.is_none());
+        assert!(interrupted.decision.holding.is_none());
+        assert!(interrupted.joint.columns.is_empty());
+        signal.store(false, Ordering::Relaxed);
+        assert!(price(&invalid).is_err());
+        assert_eq!(price(&edge(&leg)).unwrap().decision.tier, Some(Tier::CredalGrowth));
     }
 
     #[test]
@@ -1110,8 +1164,8 @@ mod decision {
         let decision = decide_with_sleeves(&joint, &sleeves, &col_sleeves).unwrap();
         assert_eq!(decision.tier, Some(Tier::CredalGrowth));
 
-        let first = joint.reserved[0][0].mul(&decision.units[0]);
-        let second = joint.reserved[1][0].mul(&decision.units[1]);
+        let first = joint.reserved[0][0].1.mul(&decision.units[0]);
+        let second = joint.reserved[1][0].1.mul(&decision.units[1]);
         assert!(first.compare(&Q::from_u64(25)) == Cmp::Greater);
         assert!(first.add(&second).compare(&Q::from_u64(100)) != Cmp::Greater);
         let lower = decision.same_law_lower.as_ref().unwrap();

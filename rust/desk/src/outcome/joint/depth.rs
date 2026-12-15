@@ -31,12 +31,17 @@ fn invalid(reason: &str) -> ProposerError {
 }
 
 impl Depth {
-    pub(super) fn bind(scoped: &Scoped, columns: &[Column]) -> Result<Self, String> {
+    pub(super) fn bind_until(
+        scoped: &Scoped,
+        columns: &[Column],
+        budget: &super::Budget<'_>,
+    ) -> Result<Self, super::BuildError> {
         let Some(menu) = scoped.menus.first() else {
             return Ok(Self::default());
         };
         let mut ladder = Vec::new();
         for (c, col) in columns.iter().enumerate() {
+            budget.check()?;
             let Source::Menu { scope, alternative } = col.source else {
                 continue;
             };

@@ -383,11 +383,10 @@ impl Fills {
         }
         for menu in &scoped.menus {
             for (alt, leg) in menu.alternatives.iter().flat_map(|alt| alt.legs.iter().map(move |leg| (alt, leg))) {
-                let order = OrderRef::of(leg);
-                let identity = (order.key(), format_ratio(&leg.quantity));
-                if !seen.insert(identity) {
+                if !seen.insert(super::credal::OrderKey::sized(leg)) {
                     continue;
                 }
+                let order = OrderRef::of(leg);
                 if order.solicitation.is_some() {
                     let mut offered: Offered = alt.legs.iter().map(|s| {
                         (s.side == Side::Buy, format_ratio(&s.limit), format_ratio(&s.quantity))

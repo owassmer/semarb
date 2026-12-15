@@ -29,7 +29,11 @@ use exact::num::{PosMag, PosQ, Q};
 use exact::opt::Opt;
 use exact::sparse::{SparseGrowthProblem, SparseMatrix};
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Instant;
 
 use crate::qmath::{q_floor_on_grid, q_lt, verdict_to_result, ProposerError};
@@ -38,6 +42,7 @@ use crate::sparse_portfolio::{propose_joint_portfolio, JointPortfolioProposal};
 
 thread_local! {
     static SEARCH_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static SEARCH_INTERRUPT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
 struct DeadlineGuard {
@@ -47,6 +52,16 @@ struct DeadlineGuard {
 impl Drop for DeadlineGuard {
     fn drop(&mut self) {
         SEARCH_DEADLINE.with(|slot| slot.set(self.previous));
+    }
+}
+
+struct InterruptGuard {
+    previous: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        SEARCH_INTERRUPT.with(|slot| *slot.borrow_mut() = self.previous.take());
     }
 }
 
@@ -60,9 +75,24 @@ pub fn with_deadline<T>(deadline: Option<Instant>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Check the current thread's active wall-clock search deadline (zero cost when unset).
+/// Run `f` under an optional cooperative interrupt flag checked alongside [`with_deadline`].
+/// Setting the flag returns `ProposerError::BudgetExceeded` cleanly at the next check point.
+pub fn with_interrupt<T>(interrupt: Option<Arc<AtomicBool>>, f: impl FnOnce() -> T) -> T {
+    let previous = SEARCH_INTERRUPT.with(|slot| slot.replace(interrupt));
+    let _guard = InterruptGuard { previous };
+    f()
+}
+
+/// Check the current thread's active wall-clock search deadline and cooperative interrupt flag.
 pub(crate) fn check_deadline() -> Result<(), ProposerError> {
     if SEARCH_DEADLINE.with(|slot| slot.get().is_some_and(|d| Instant::now() >= d)) {
+        return Err(ProposerError::BudgetExceeded);
+    }
+    if SEARCH_INTERRUPT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }) {
         return Err(ProposerError::BudgetExceeded);
     }
     Ok(())
@@ -71,6 +101,11 @@ pub(crate) fn check_deadline() -> Result<(), ProposerError> {
 /// Read the current thread's search deadline so scoped worker threads inherit the exact budget.
 pub(crate) fn current_deadline() -> Option<Instant> {
     SEARCH_DEADLINE.with(Cell::get)
+}
+
+/// Read the current thread's cooperative interrupt flag so scoped worker threads inherit it.
+pub(crate) fn current_interrupt() -> Option<Arc<AtomicBool>> {
+    SEARCH_INTERRUPT.with(|slot| slot.borrow().clone())
 }
 
 /// Available worker threads for deterministic parallel component and block solves.

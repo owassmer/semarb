@@ -102,7 +102,7 @@ impl PartialOrd for OrderedAssignment {
 type Factor = (Vec<usize>, Vec<Vec<(Resolution, RuleBasisTag)>>);
 
 /// One of System One's certified factors over a scope's claims, by their index in the scope.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ScopeFactor {
     /// The joint resolutions the claims admit: one completion per claim, in `claims` order.
     /// `None` is a review or an undefined outcome, open to every award the claim's terms allow.
@@ -156,11 +156,85 @@ pub struct WorldPoint {
 #[derive(Clone)]
 pub struct WorldDomain {
     pub claims: Vec<ClaimEntry>,
+    grid: Arc<WorldGrid>,
+}
+
+impl std::ops::Deref for WorldDomain {
+    type Target = WorldGrid;
+
+    fn deref(&self) -> &Self::Target {
+        &self.grid
+    }
+}
+
+/// Immutable settlement coordinates. All claim metadata is rebound at each cut.
+pub struct WorldGrid {
     pub assets: Vec<Key>,
     pub worlds: Vec<WorldPoint>,
     /// Per claim: the certified observation it pays on with others, as the index of the factor
     /// stating it, so a portfolio's measured tails are checked together where they share one.
     pub observed_with: Vec<Option<usize>>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct GridKey {
+    branches: Vec<OrderedAssignment>,
+    marks: Vec<(Key, [super::credal::OrderedQ; 2])>,
+    // Distinguish unrelated factor programs with the same marginal supports.
+    // Equality of the programs themselves is checked on every hit.
+    coupled: Vec<(String, Key)>,
+}
+
+struct CachedGrid {
+    factors: Vec<ScopeFactor>,
+    grid: Arc<WorldGrid>,
+}
+
+#[derive(Default)]
+pub struct WorldCache {
+    grids: std::sync::RwLock<BTreeMap<GridKey, CachedGrid>>,
+}
+
+impl WorldCache {
+    pub(super) fn compile(
+        &self,
+        claims: Vec<ClaimEntry>,
+        factors: &[ScopeFactor],
+        bounds: &[(Key, [Q; 2])],
+    ) -> Result<WorldDomain, String> {
+        use super::credal::OrderedQ;
+        let key = GridKey {
+            branches: claims.iter().map(|claim| {
+                OrderedAssignment(own_branches(claim).into_iter().map(Some).collect())
+            }).collect(),
+            marks: bounds.iter().map(|(asset, ends)| {
+                (asset.clone(), ends.clone().map(OrderedQ))
+            }).collect(),
+            coupled: if factors.is_empty() {
+                Vec::new()
+            } else {
+                claims.iter().map(|c| (c.origin.clone(), c.listing.clone())).collect()
+            },
+        };
+        {
+            let grids = self.grids.read().map_err(|_| "world cache poisoned")?;
+            if let Some(entry) = grids.get(&key).filter(|entry| entry.factors == factors) {
+                return Ok(WorldDomain { claims, grid: entry.grid.clone() });
+            }
+        }
+        // The join can be expensive. Never hold the shared lock while compiling.
+        let domain = WorldDomain::compile(claims, factors, bounds)?;
+        let mut grids = self.grids.write().map_err(|_| "world cache poisoned")?;
+        grids.insert(key, CachedGrid { factors: factors.to_vec(), grid: domain.grid.clone() });
+        Ok(domain)
+    }
+
+    // Called after all builders join, while the current cut owns its grids.
+    pub(super) fn retain_live(&mut self) -> Result<(), String> {
+        self.grids.get_mut().map_err(|_| "world cache poisoned")?
+            .retain(|_, entry| Arc::strong_count(&entry.grid) > 1);
+        Ok(())
+    }
 }
 
 impl WorldDomain {
@@ -432,9 +506,7 @@ impl WorldDomain {
 
         Ok(Self {
             claims,
-            assets,
-            worlds,
-            observed_with,
+            grid: Arc::new(WorldGrid { assets, worlds, observed_with }),
         })
     }
 

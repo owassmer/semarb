@@ -329,6 +329,7 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
     let screened: Vec<(Vec<usize>, Option<Support>, bool)> =
         if threads > 1 && groups.len() >= parallel_threshold {
             let deadline = current_deadline();
+            let interrupt = current_interrupt();
             let chunk_size = groups.len().div_ceil(threads);
             let mut indexed: Vec<Vec<Component>> = Vec::new();
             let mut iter = groups.into_iter();
@@ -343,13 +344,16 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
                 let mut handles = Vec::with_capacity(indexed.len());
                 for batch in indexed {
                     let run = &screen_group;
+                    let int_flag = interrupt.clone();
                     handles.push(s.spawn(move || {
                         with_deadline(deadline, || {
-                            let mut out = Vec::with_capacity(batch.len());
-                            for group in batch {
-                                out.push(run(group)?);
-                            }
-                            Ok(out)
+                            with_interrupt(int_flag, || {
+                                let mut out = Vec::with_capacity(batch.len());
+                                for group in batch {
+                                    out.push(run(group)?);
+                                }
+                                Ok(out)
+                            })
                         })
                     }));
                 }
@@ -432,6 +436,7 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
     let parallel_threshold = 32usize;
     if threads > 1 && groups.len() >= parallel_threshold {
         let deadline = current_deadline();
+        let interrupt = current_interrupt();
         let chunk_size = groups.len().div_ceil(threads);
         let mut batches: Vec<Vec<Component>> = Vec::new();
         let mut iter = groups.into_iter();
@@ -446,18 +451,21 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
             let mut handles = Vec::with_capacity(batches.len());
             for batch in batches {
                 let run = &solve_group;
+                let int_flag = interrupt.clone();
                 handles.push(s.spawn(move || {
                     with_deadline(deadline, || {
-                        let mut out = Vec::new();
-                        for group in batch {
-                            let Some(part) = run(group)? else {
-                                return Ok(None);
-                            };
-                            if let Some(marginal) = part {
-                                out.push(marginal);
+                        with_interrupt(int_flag, || {
+                            let mut out = Vec::new();
+                            for group in batch {
+                                let Some(part) = run(group)? else {
+                                    return Ok(None);
+                                };
+                                if let Some(marginal) = part {
+                                    out.push(marginal);
+                                }
                             }
-                        }
-                        Ok(Some(out))
+                            Ok(Some(out))
+                        })
                     })
                 }));
             }

@@ -33,7 +33,7 @@ use desk::outcome::menu::{book_liveness_map, book_observed_ns, current_at, valid
 use desk::outcome::{
     credal::{source_risk, CredalSet, JointRead},
     fills::Fills,
-    joint::{decide_priced_with_sleeves, orders, Column, Decision, Joint, Priced, Source, Tier},
+    joint::{price_until, SearchBudget, orders, Column, Decision, Joint, Priced, Source, Tier},
     menu::{ActKind, Scoped},
     observation::{q_f64, Fixings, Forecast, Head as ObservationHead},
     reward::Rewards,
@@ -617,7 +617,7 @@ fn decide_at(
     ledger: &Ledger,
     deadline_monotonic_ns: u64,
     search_budget: Option<Duration>,
-    force_budget_hit: bool,
+    replay_after: Option<usize>,
 ) -> Result<Option<Made>, String> {
     prepare_at(
         view,
@@ -628,7 +628,8 @@ fn decide_at(
         ledger,
         deadline_monotonic_ns,
         search_budget,
-        force_budget_hit,
+        replay_after,
+        &mut desk::outcome::world::WorldCache::default(),
         None,
     )?
     .map(|work| work())
@@ -649,7 +650,8 @@ fn prepare_at(
     ledger: &Ledger,
     deadline_monotonic_ns: u64,
     search_budget: Option<Duration>,
-    force_budget_hit: bool,
+    replay_after: Option<usize>,
+    worlds: &mut desk::outcome::world::WorldCache,
     reaction: Option<(&mut reaction::Snapshot, &mut intake::markets::Markets)>,
 ) -> Result<Option<Valuation>, String> {
     let cut = view.cut_u64();
@@ -680,7 +682,7 @@ fn prepare_at(
     let rates = BTreeMap::new();
     let t0 = Instant::now();
     let anchors = rewards.anchors(view, &now, issued.monotonic_ns);
-    let mut scoped = Scoped::from_view(view, compiler, lowered, chain, &bankroll, &anchors, issued)?;
+    let mut scoped = Scoped::from_view_cached(view, compiler, lowered, chain, &bankroll, &anchors, issued, worlds)?;
     let t1 = Instant::now();
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
     // source of the desk's risk (`source_risk(1)`).
@@ -799,7 +801,7 @@ fn prepare_at(
             decision,
             rates: priced,
             searches,
-        } = decide_priced_with_sleeves(
+        } = price_until(
             &scoped,
             &bankroll,
             &credal,
@@ -807,8 +809,7 @@ fn prepare_at(
             proposer::factored::envelope::Goal::Publish,
             &sleeves,
             Some(&sleeve_of),
-            search_budget,
-            force_budget_hit,
+            SearchBudget { duration: search_budget, interrupt: None, replay_after },
         )?;
         let t2 = Instant::now();
         let t3 = t2;
@@ -848,6 +849,9 @@ fn prepare_at(
         record["system_one"] = system_one;
         if decision.timed_out {
             ev_obj["search_budget_hit"] = json!(true);
+        }
+        if let Some(completed) = decision.interrupted_after {
+            ev_obj["repricing_interrupted_after"] = json!(completed);
         }
         record["evidence"] = ev_obj;
         // Only shadow prices from binding portfolio rows price the capital here.
@@ -987,7 +991,9 @@ fn parse_zstar_joint_read(val: &Value, max_cut: u64) -> Option<JointRead> {
         let buy = ov.get("buy")?.as_bool()?;
         let immediate = ov.get("immediate")?.as_bool()?;
         let post_only = ov.get("post_only")?.as_bool()?;
-        let limit = ov.get("limit")?.as_str()?.to_owned();
+        let Ok(limit) = parse_ratio(ov.get("limit")?.as_str()?) else {
+            return None;
+        };
         let Ok(quantity) = parse_ratio(ov.get("quantity")?.as_str()?) else {
             return None;
         };
@@ -1091,7 +1097,7 @@ fn decision_predicted_return(joint: &Joint, decision: &Decision) -> f64 {
             continue;
         }
         let delta_f = q_f64(&delta);
-        let unit_res: f64 = joint.reserved[c].iter().map(q_f64).sum();
+        let unit_res: f64 = joint.reserved[c].iter().map(|(_, amount)| q_f64(amount)).sum();
         new_risk_usd += delta_f * unit_res;
     }
     if new_risk_usd <= 0.0 {
@@ -1258,8 +1264,8 @@ fn economics(
         let recover = combine(&exposure,&joint.release[j]);
         duration = combine(&duration,&exposure);
         lock = combine(&lock,&recover);
-        for (pool, use_per_lot) in joint.reserved[j].iter().enumerate() {
-            cash_used = cash_used.add(&use_per_lot.mul(&added).mul(&bankroll.pools[pool].numeraire_rate));
+        for (pool, use_per_lot) in &joint.reserved[j] {
+            cash_used = cash_used.add(&use_per_lot.mul(&added).mul(&bankroll.pools[*pool].numeraire_rate));
         }
         selected.push(json!({
             "column":j, "exposure_seconds":exposure.as_ref().map(ratio),
@@ -2318,6 +2324,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     // restore. Authority still comes exclusively from recorded decisions.
     let reactor = reaction::Handle::start(&tape, &ring)?;
     let mut snapshot = reactor.snapshot(&ring)?;
+    let mut worlds = desk::outcome::world::WorldCache::default();
     let mut market: Option<market::Feed> = None;
     let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
         .map_err(|e| format!("ring: {e}"))?;
@@ -2526,7 +2533,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     &ledger,
                     0,
                     budget,
-                    false,
+                    None,
+                    &mut worlds,
                     Some((&mut snapshot, &mut market.source)),
                 )
             });
@@ -2724,7 +2732,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 &ledger,
                 0,
                 None,
-                false,
+                None,
             ),
             Err(reason) => Err(reason),
         };
@@ -2769,7 +2777,7 @@ struct Cited {
     gaps: Vec<(u64, u64)>,
     s1_deferred: Vec<S1Batch>,
     counts: String,
-    search_budget_hit: bool,
+    replay_after: Option<usize>,
 }
 
 fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
@@ -2865,10 +2873,18 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         gaps = stated.clone();
         all_s1_deferred = stated_deferred.clone();
-        let search_budget_hit = evidence
-            .get("search_budget_hit")
-            .and_then(Value::as_bool)
-            .is_some_and(|v| v);
+        let replay_after = match (
+            evidence.get("search_budget_hit"),
+            evidence.get("repricing_interrupted_after"),
+        ) {
+            (None, None) => None,
+            (Some(Value::Bool(true)), None) => Some(0),
+            (None, Some(count)) => {
+                let n = count.as_u64().filter(|&n| n > 0).ok_or("invalid completed searches")?;
+                Some(usize::try_from(n).map_err(|_| "search count overflow")?)
+            }
+            _ => return Err("conflicting interruption evidence".into()),
+        };
         cited.insert(
             *cut,
             Cited {
@@ -2876,7 +2892,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 gaps: stated,
                 s1_deferred: stated_deferred,
                 counts: counts.to_owned(),
-                search_budget_hit,
+                replay_after,
             },
         );
     }
@@ -2942,7 +2958,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 gaps: stated,
                 s1_deferred: stated_deferred,
                 counts,
-                search_budget_hit,
+                replay_after,
             } = cited.get(*cut).ok_or("a decision without its evidence")?;
             let evidence = read.get(at).ok_or_else(|| {
                 format!("the evidence the decision at {cut} cites was never read")
@@ -2964,7 +2980,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 &ledger,
                 0,
                 None,
-                *search_budget_hit,
+                *replay_after,
             )?
             .ok_or_else(|| format!("a decision was recorded at cut {cut} with no funded pool"))?;
             if let Some(cells) = recorded.get("market_cells") {
@@ -3415,7 +3431,7 @@ mod tests {
                 &ledger,
                 0,
                 None,
-                false,
+                None,
             )?.expect("funded decision at market read");
             let now = view::terms::utc_from_wall_ns(issued.wall_ns);
             assert_eq!(valued.record["at_ns"], ratio(&now.ticks_ns().to_q()));
@@ -3431,7 +3447,7 @@ mod tests {
             &ledger,
             0,
             None,
-            false,
+            None,
         )?
         .ok_or_else(|| {
             let bankroll = BankrollState::from_view(follower.folded(), &mut compiler, numeraire(), &follower.view().current_utc().expect("clock"));

@@ -155,6 +155,23 @@ impl Compiler {
         self.bodies.clone()
     }
 
+    /// Create an independent worker compiler sharing the immutable `prior` and `bodies`
+    /// handles so independent listings can compile in parallel and merge back via [`Self::merge`].
+    pub fn fork(&self) -> Self {
+        Self {
+            checked: BTreeMap::new(),
+            prior: self.prior.clone(),
+            bodies: self.bodies.clone(),
+        }
+    }
+
+    /// Fold verified immutable entries compiled on a worker back into this compiler's cache.
+    pub fn merge(&mut self, other: Self) {
+        for (k, v) in other.checked {
+            self.checked.entry(k).or_insert(v);
+        }
+    }
+
     fn witnesses(&mut self, view: &View, term: &VenueTermRecord) -> Result<Arc<[Witness]>, String> {
         if term.provenance.is_empty() {
             return Err("uncited settlement terms".into());

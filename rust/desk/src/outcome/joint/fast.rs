@@ -35,6 +35,7 @@ fn unchanged(joint: &Joint) -> Decision {
         refusals: joint.refusals.clone(),
         prices: Vec::new(),
         timed_out: false,
+        interrupted_after: None,
     }
 }
 
@@ -169,5 +170,6 @@ pub(crate) fn decide_exact(
         refusals: joint.refusals.clone(),
         prices: solution.prices,
         timed_out: false,
+        interrupted_after: None,
     })
 }

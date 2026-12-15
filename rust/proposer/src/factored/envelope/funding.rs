@@ -167,6 +167,7 @@ pub(super) fn solve(
     // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on small problems
     let parallel_threshold = 32usize;
     let deadline = current_deadline();
+    let interrupt = current_interrupt();
     let profile = std::env::var_os("SEMARB_JOINT_PROFILE").is_some();
     loop {
         rounds += 1;
@@ -209,16 +210,19 @@ pub(super) fn solve(
                 for (chunk_idx, chunk) in blocks.chunks_mut(chunk_size).enumerate() {
                     let base_id = chunk_idx * chunk_size;
                     let run = &price_one;
+                    let int_flag = interrupt.clone();
                     handles.push(s.spawn(move || {
                         with_deadline(deadline, || {
-                            let mut local_pivots = 0usize;
-                            let mut chunk_proposals = Vec::new();
-                            for (offset, block) in chunk.iter_mut().enumerate() {
-                                if let Some(prop) = run(base_id + offset, block, prices_ref, &mut local_pivots)? {
-                                    chunk_proposals.push(prop);
+                            with_interrupt(int_flag, || {
+                                let mut local_pivots = 0usize;
+                                let mut chunk_proposals = Vec::new();
+                                for (offset, block) in chunk.iter_mut().enumerate() {
+                                    if let Some(prop) = run(base_id + offset, block, prices_ref, &mut local_pivots)? {
+                                        chunk_proposals.push(prop);
+                                    }
                                 }
-                            }
-                            Ok((local_pivots, chunk_proposals))
+                                Ok((local_pivots, chunk_proposals))
+                            })
                         })
                     }));
                 }
