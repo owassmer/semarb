@@ -2305,14 +2305,13 @@ fn assemble_until(
         budget.check()?;
         let base_row = credal_rows.bounds.len();
         credal_rows.bounds.extend(built.local_bounds);
-        let mut terms = match credal_rows.terms.remove(&built.scope_idx) {
-            Some(terms) => terms,
-            None => Vec::new(), // no settlement row refers to this scope
-        };
-        terms.reserve(built.local_terms.len());
-        for mut t in built.local_terms {
-            t.row += base_row;
-            terms.push(t);
+        let mut terms = built.local_terms;
+        for term in &mut terms {
+            term.row += base_row;
+        }
+        if let Some(mut settlement) = credal_rows.terms.remove(&built.scope_idx) {
+            settlement.append(&mut terms);
+            terms = settlement;
         }
         terms.sort_by(|a, b| (a.world, a.row, &a.legs).cmp(&(b.world, b.row, &b.legs)));
         terms.dedup_by(|next, prior| {
