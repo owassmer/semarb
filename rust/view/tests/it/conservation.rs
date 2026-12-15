@@ -317,6 +317,40 @@ fn distinct_keeper_ids_cannot_post_one_term_on_one_occurrence_twice() {
 }
 
 #[test]
+fn warm_funding_matches_a_fresh_checkpoint_through_pending_and_durable_intent() {
+    use view::encoding::{decode_all, Encoded};
+    let mut fold = admitted_account();
+    let assert_cold = |view: &View| {
+        let mut bytes = Vec::new();
+        view.encode(&mut bytes);
+        let cold: View = decode_all(&bytes).unwrap();
+        for amount in ["0", "3", "7", "10", "11"] {
+            let debit = q(amount);
+            assert!(cold.check_funded("control", "account", &usd(), &debit)
+                == view.check_funded("control", "account", &usd(), &debit));
+        }
+    };
+    assert_cold(&fold.view);
+    let unit = usd();
+    let held = q("3");
+    let pending = fold.check_funded_with_pending("control", "account", &unit, &q("7"),
+        std::iter::once(("control", "account", &unit, &held)));
+    assert!(matches!(&pending, Funded::Admits { left } if left.is_zero()));
+    assert_cold(&fold.view);
+    fold.apply(2, stamp(), &Event::OrderSubmitted {
+        client_order_id: "one".into(), origin: "control".into(), account: "account".into(),
+        asset: unit.clone(), worst_debit: held.clone(), worst_loss: held,
+        order_intent: None, listing: None, body_sha256: None, body_bytes: 0,
+        governing_term_sources: Vec::new(),
+    });
+    assert!(pending == fold.check_funded("control", "account", &unit, &q("7")));
+    assert_cold(&fold.view);
+    fold.apply(3, stamp(), &Event::Maintenance { origin: "control".into(), active: true });
+    assert!(matches!(fold.check_funded("control", "account", &unit, &q("1")), Funded::Invalid { .. }));
+    assert_cold(&fold.view);
+}
+
+#[test]
 fn closure_is_retained_until_reconciliation_and_never_omits_a_linked_posting() {
     let mut view = admitted_account();
     view.apply(

@@ -153,3 +153,229 @@ impl View {
         Ok(component)
     }
 }
+
+// A basis is a derived reading of one frozen ledger. Neither the caller's
+// debit nor unreflected boundary reservations ever enter it. Checkpoint
+// hydration starts cold and derives it from the restored keeper evidence.
+#[derive(Default, Clone)]
+pub(super) struct FundingIndex {
+    pools: std::sync::OnceLock<BTreeMap<AccountKey, BasisCell>>,
+}
+
+type BasisCell = std::sync::OnceLock<Result<FundingBasis, FundingInvalid>>;
+
+#[derive(Clone)]
+pub(super) struct FundingBasis {
+    pub(super) attested: Opt<Q>,
+    pub(super) reserves: Vec<Opt<Q>>,
+    accounts: BTreeSet<(String, String)>,
+}
+
+impl FundingBasis {
+    pub(super) fn shares(&self, origin: &str, account: &str) -> bool {
+        self.accounts
+            .iter()
+            .any(|(o, a)| o == origin && a == account)
+    }
+}
+
+impl FundingIndex {
+    pub(super) fn clear(&mut self) {
+        self.pools.take();
+    }
+
+    pub(super) fn observe(&mut self, event: &Event) {
+        if self.pools.get().is_none() {
+            return;
+        }
+        let (origin, account) = match event {
+            Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::StreamTick { .. }
+            | Event::ForecastIssued { .. } => return,
+            // A new unit or recourse edge changes the graph itself.
+            Event::AccountEvidence { .. }
+            | Event::BalanceAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::OrderState { .. }
+            | Event::Fill { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::WordStated { .. }
+            | Event::ClockReading { .. }
+            | Event::Maintenance { .. }
+            | Event::SourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::RfqSignal { .. }
+            | Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. }
+            | Event::LifecycleSignal { .. }
+            | Event::Determination { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::OfficialRelease { .. } => return self.clear(),
+            Event::OrderSubmitted {
+                origin, account, ..
+            }
+            | Event::OrderDispatched {
+                origin, account, ..
+            }
+            | Event::PositionEvidence {
+                origin, account, ..
+            }
+            | Event::PositionAttested {
+                origin, account, ..
+            } => (origin, account),
+        };
+        if let Some(pools) = self.pools.get_mut() {
+            for cell in pools.values_mut() {
+                if cell.get().is_some_and(|result| match result {
+                    Ok(basis) => basis.shares(origin, account),
+                    Err(_) => true,
+                }) {
+                    cell.take();
+                }
+            }
+        }
+    }
+}
+
+impl View {
+    pub(super) fn funding_basis(
+        &self,
+        origin: &str,
+        account: &str,
+        asset: &Asset,
+    ) -> Result<&FundingBasis, FundingInvalid> {
+        let pools = self.funding_index.pools.get_or_init(|| {
+            self.accounts
+                .keys()
+                .map(|key| (key.clone(), BasisCell::default()))
+                .collect()
+        });
+        let key = (
+            origin.to_owned(),
+            account.to_owned(),
+            scoped_key(asset.id()),
+        );
+        let cell = pools.get(&key).ok_or(FundingInvalid::ConservationRefused)?;
+        cell.get_or_init(|| self.derive_basis(origin, account, asset))
+            .as_ref()
+            .map_err(|reason| *reason)
+    }
+
+    fn derive_basis(
+        &self,
+        origin: &str,
+        account: &str,
+        asset: &Asset,
+    ) -> Result<FundingBasis, FundingInvalid> {
+        let Ok(component) = self.funding_component(origin, account, asset) else {
+            return Err(FundingInvalid::ConservationRefused);
+        };
+        let coverage = self.keeper_coverage(origin, account, asset);
+        // A unit's available figure can count cash other units hold: the units it is liable to
+        // (its component), and the units liable for it with the rest of their accounts (a futures
+        // account's buying power counts the spot cash that backs it). Every
+        // posting in those units must be placed within the statement. An
+        // open order on a backer may encumber the same cash.
+        let root = (
+            origin.to_owned(),
+            account.to_owned(),
+            scoped_key(asset.id()),
+        );
+        let backers: BTreeSet<(&str, &str)> = self
+            .accounts
+            .values()
+            .filter(|unit| unit.recourse.contains(&root))
+            .map(|unit| (unit.origin.as_str(), unit.account.as_str()))
+            .collect();
+        let restated = |reporting: &AccountLedger, cut: u64| {
+            let own = |unit: &AccountLedger| {
+                unit.origin == origin && unit.account == account && unit.asset == *asset
+            };
+            let none_since =
+                |unit: &AccountLedger| self.unreflected(unit, reporting, cut).is_empty();
+            component.iter().all(|unit| own(unit) || none_since(unit))
+                && self
+                    .accounts
+                    .values()
+                    .filter(|unit| backers.contains(&(unit.origin.as_str(), unit.account.as_str())))
+                    .all(|unit| {
+                        none_since(unit) && unit.orders.values().all(|order| order.terminal)
+                    })
+        };
+        // The balance an order is funded from: the latest available figure, less every debit
+        // its statement cannot reflect, or the figure itself, whichever is lower.
+        let attested = match self.account(origin, account, asset) {
+            Some(ledger) if ledger.holds_covered(&coverage) => match coverage
+                .available
+                .filter(|cut| restated(ledger, *cut))
+                .and_then(|cut| ledger.available_at(cut).map(|held| (cut, held)))
+            {
+                Some((cut, held)) => {
+                    let latest = match &ledger.attested_available {
+                        Some(avail) => Opt::Some {
+                            value: avail.clone(),
+                        },
+                        None => Opt::None,
+                    };
+                    established_or_lower(
+                        &less_debits(
+                            &Opt::Some {
+                                value: held.clone(),
+                            },
+                            &self.unreflected(ledger, ledger, cut),
+                        ),
+                        &latest,
+                    )
+                }
+                None => Opt::None,
+            },
+            Some(_) | None => Opt::None,
+        };
+        let mut accounts = BTreeSet::from([(origin.to_owned(), account.to_owned())]);
+        for group in self.collateral_groups() {
+            if group.contains(&(origin, account)) {
+                accounts.extend(group.into_iter().map(|(o, a)| (o.to_owned(), a.to_owned())));
+            }
+        }
+        let mut basis = FundingBasis {
+            attested,
+            accounts,
+            reserves: Vec::new(),
+        };
+        for r in self.open_reserves.values() {
+            if r.worst_debit.is_zero() {
+                continue;
+            }
+            if r.origin == origin && r.account == account && r.asset == *asset {
+                basis.reserves.push(Opt::Some {
+                    value: r.worst_debit.clone(),
+                });
+            } else if basis.shares(&r.origin, &r.account) {
+                return Err(FundingInvalid::ReserveMissing);
+            }
+        }
+        // Collapse only well-formed amounts. A negative row must still
+        // reach the exact verifier and retain its typed rejection.
+        if basis.reserves.len() > 1 {
+            let amounts: Option<Vec<_>> = basis
+                .reserves
+                .iter()
+                .map(|row| match row {
+                    Opt::Some { value } if !value.is_negative() => Some(value.clone()),
+                    Opt::None | Opt::Some { .. } => None,
+                })
+                .collect();
+            if let Some(amounts) = amounts {
+                basis.reserves = vec![Opt::Some {
+                    value: sum_postings(&amounts),
+                }];
+            }
+        }
+        Ok(basis)
+    }
+}

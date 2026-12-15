@@ -220,6 +220,7 @@ impl View {
     /// Publish only after the native events have been applied. No change to
     /// the meaning, sequence or coverage horizon of any of their values.
     pub fn record_keeper_delivery(&mut self, delivery: Delivery) {
+        self.funding_index.clear();
         let Delivery {
             origin,
             account,
@@ -372,6 +373,7 @@ impl View {
     /// The operator's selection of a live account expires at the run boundary.
     /// This identifies the intended counterparty, not a balance or a grant.
     pub fn designate_account(&mut self, origin: &str, account: &str, seq: u64) {
+        self.funding_index.clear();
         self.keeper_reports
             .designated
             .insert((origin.to_owned(), account.to_owned()), seq);
@@ -442,6 +444,7 @@ impl View {
         self.account_positions(origin, account)?.execution_span
     }
     pub fn retire_keeper_stream(&mut self, origin: &str, stream: u64) {
+        self.funding_index.clear();
         // SessionDecoder publishes report changes after folding the frame.
         if let Some(cut) = self.cut_u64().checked_sub(1) {
             self.keeper_reports.retire(origin, stream, cut);

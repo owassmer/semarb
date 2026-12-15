@@ -1274,16 +1274,16 @@ impl<I: Encoded> Encoded for ScalarExpr<I> {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! encoded_record {
-    ($ty:ident { $($field:ident),* $(,)? }) => {
+    ($ty:ident { $($field:ident),* $(,)? $(; derived $($derived:ident),+)? }) => {
         impl $crate::encoding::Encoded for $ty {
             fn encode(&self, out: &mut ::std::vec::Vec<u8>) {
-                let $ty { $($field),* } = self;
+                let $ty { $($field,)* $($($derived: _,)+)? } = self;
                 $($crate::encoding::Encoded::encode($field, out);)*
             }
             fn decode(
                 input: &mut $crate::encoding::Input<'_>,
             ) -> ::std::result::Result<Self, $crate::encoding::Malformed> {
-                ::std::result::Result::Ok($ty { $($field: $crate::encoding::Encoded::decode(input)?),* })
+                ::std::result::Result::Ok($ty { $($field: $crate::encoding::Encoded::decode(input)?,)* $($($derived: ::std::default::Default::default(),)+)? })
             }
             fn form(form: &mut $crate::encoding::Form) {
                 form.record(
