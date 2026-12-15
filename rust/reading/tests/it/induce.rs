@@ -65,6 +65,33 @@ fn evidence() -> Vec<Trial> {
     .map(|(x, y)| one(x, y))
     .collect()
 }
+/// A second report can omit a coordinate the first report supplied. The
+/// retained observations still constrain every candidate, in either order.
+#[test]
+fn induction_uses_only_inputs_bound_on_every_history() -> Result<(), String> {
+    let keys = [port("maturity")];
+    let mut trials = evidence();
+    for trial in &mut trials {
+        let value = trial.history["return"].clone();
+        trial.history.insert("also reported".into(), value);
+    }
+    let last = trials.last_mut().expect("the last example");
+    last.history.remove("also reported");
+    let expected = Solutions::synthesize(&src(TERMS), &keys, &evidence())?;
+    for _ in 0..2 {
+        let solved = Solutions::synthesize(&src(TERMS), &keys, &trials)?;
+        assert!(solved.graphs == expected.graphs);
+        for graph in &solved.graphs {
+            assert!(!graph.ports().contains("also reported"));
+            for trial in &trials {
+                assert!(graph.evaluate(&trial.history)? == trial.awards);
+            }
+        }
+        trials.reverse();
+    }
+    Ok(())
+}
+
 #[test]
 fn exact_solutions_must_respect_the_whole_cited_obligation() -> Result<(), String> {
     let src = src(TERMS);

@@ -1177,6 +1177,37 @@ fn a_frozen_reader_scores_every_lesson_as_the_reader_does() -> Result<(), String
 
 const KXAHLGAME: &str = include_str!("../fixtures/kalshi_kxahlgame_markets_reply.json");
 
+/// Six listings from tape0043. Two gas contracts write the same strike with
+/// different names. This makes the word an independent slot shared by a
+/// basketball spread settled on "Yes" and two earnings contracts settled on
+/// 4.8. Only the latter two supply the difference from the numeric strike.
+#[test]
+fn a_word_and_a_number_can_settle_listings_with_the_same_written_slots() {
+    let mut reply: Value = serde_json::from_str(include_str!("../fixtures/kalshi_mixed_histories.json"))
+        .expect("recorded markets");
+    for _ in 0..2 {
+        let (_, one) = folded(&serde_json::to_vec(&reply).expect("markets"));
+        let placements = one.placements().expect("every placement");
+        assert_eq!(placements.len(), 6);
+        let determined: Vec<_> = placements.iter().filter(|p| p.determined).collect();
+        assert_eq!(determined.len(), 3);
+        let names: BTreeSet<_> = determined.iter().map(|p| p.construction).collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        let name = names.first().expect("one construction");
+        let (_, fields) = name.rsplit_once(" | writes ").expect("written slots");
+        assert_eq!(fields, "floor strike, yes_sub_title");
+        let lowered = one.lowered().expect("lower mixed histories");
+        for claim in &lowered.claims {
+            if claim.claim.code == "KXNCAAMBSPREAD-26MAR20WRSTUVA-UVA5" {
+                for program in &claim.programs {
+                    assert!(!program.ports().contains("underlying-slot0"));
+                }
+            }
+        }
+        reply["markets"].as_array_mut().expect("markets").reverse();
+    }
+}
+
 /// A market whose outcome is a word is tried on the word its settlement states: real KXAHLGAME
 /// games, each market's yes_sub_title naming a team (the outcome Kalshi's declaration names) and
 /// its expiration_value the team that won. Every settlement is a trial, the series' markets are
