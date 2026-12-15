@@ -8,6 +8,7 @@
 //!         [--bus RING_PATH=BYTES] [--ops-carry RECEIPTS]
 //! capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog]
 //!         [--keep newest|every] [--blob-dir PATH]
+//! capture verify TAPE_DIR [--plane custody] [--blob-dir PATH]
 //! ```
 //!
 //! `--ops-carry RECEIPTS` keeps the ops store beside the tape ([`intake::ops`]): the fold restarts
@@ -20,8 +21,8 @@
 //! one before, keeping them all. It goes on from the state it holds while another is due, and
 //! exits once none is, printing each as it is written. With `--plane` it builds those of the store
 //! one plane's fold keeps ([`intake::ops::plane_dir`]): the catalog service's, whose state is the
-//! one too large to encode inside the process that folds it. It is the same binary as the process
-//! whose store it reads, since a store is that build's. Run on a timer beside that process, it is
+//! one too large to encode inside the process that folds it. It reads the store in this binary's
+//! forms, the one the capture of its release writes. Run on a timer beside that process, it is
 //! the one process that holds a second copy of the state, and only while it builds.
 
 use std::collections::BTreeMap;
@@ -48,7 +49,8 @@ const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
                      [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] \
                      [--floor BYTES] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES] [--ops-carry RECEIPTS] [--thread-cpus ROLE=CPUS;...]\n\
-                     capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog] [--keep newest|every] [--blob-dir PATH]";
+                     capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog] [--keep newest|every] [--blob-dir PATH]\n\
+                     capture verify TAPE_DIR [--plane custody] [--blob-dir PATH]";
 
 const DEFAULT_FLOOR: u64 = 1_000_000_000;
 
@@ -222,6 +224,50 @@ fn receipts(flag: &str, val: &str) -> Result<NonZeroU64, String> {
 
 /// `capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog] [--keep newest|every]
 /// [--blob-dir PATH]`.
+/// `capture verify`: whether a restart from the tape's store holds what this binary holds
+/// folding the tape itself ([`capture::verify_store`]), said in one line either way.
+fn verify(mut args: impl Iterator<Item = String>) -> Result<bool, String> {
+    let tape = PathBuf::from(args.next().ok_or_else(|| USAGE.to_owned())?);
+    let mut plane = None;
+    let mut blob_dir = None;
+    while let Some(flag) = args.next() {
+        let val = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--plane" => {
+                plane = Some(
+                    intake::ops::plane_named(&val)
+                        .ok_or_else(|| format!("--plane {val:?} is none of custody, market and catalog"))?,
+                )
+            }
+            "--blob-dir" => blob_dir = Some(PathBuf::from(val)),
+            other => return Err(format!("unknown flag {other:?}; {USAGE}")),
+        }
+    }
+    let started = std::time::Instant::now();
+    let found = capture::verify_store(&tape, plane, blob_dir)?;
+    let hex = |bytes: &[u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if found.holds() {
+        println!(
+            "capture: the store of {} is this binary's fold of the tape through {}: chain {} ({} ms)",
+            tape.display(),
+            found.through,
+            hex(&found.cold_chain),
+            started.elapsed().as_millis()
+        );
+    } else {
+        println!(
+            "capture: the store of {} is not this binary's fold of the tape through {}: the tape folds to chain {}, the store holds {}, and their states are {} ({} ms)",
+            tape.display(),
+            found.through,
+            hex(&found.cold_chain),
+            hex(&found.stored_chain),
+            if found.same_state { "the same" } else { "different" },
+            started.elapsed().as_millis()
+        );
+    }
+    Ok(found.holds())
+}
+
 fn checkpoint(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let tape = PathBuf::from(args.next().ok_or_else(|| USAGE.to_owned())?);
     let mut every = None;
@@ -271,6 +317,17 @@ fn checkpoint(mut args: impl Iterator<Item = String>) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1).peekable();
+    if args.peek().is_some_and(|first| first == "verify") {
+        args.next();
+        return match verify(args) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(err) => {
+                eprintln!("capture verify: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.peek().is_some_and(|first| first == "checkpoint") {
         args.next();
         return match checkpoint(args) {

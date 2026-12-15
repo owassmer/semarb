@@ -149,15 +149,18 @@ pub(crate) struct Paths {
 
 impl Paths {
     fn discover() -> Result<Paths, String> {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let rust_dir = manifest_dir
-            .parent()
-            .ok_or_else(|| "cannot locate rust/ directory".to_owned())?
+        // A shared target directory can supply an executable built in another
+        // checkout. Resolve the invocation's workspace each time it runs.
+        let start = match env::var_os("CARGO_MANIFEST_DIR") {
+            Some(path) => PathBuf::from(path),
+            None => env::current_dir().map_err(|err| err.to_string())?,
+        };
+        let repo_root = start
+            .ancestors()
+            .find(|root| root.join("rust/xtask/Cargo.toml").is_file() && root.join("rust/Cargo.toml").is_file())
+            .ok_or_else(|| format!("no SemArb workspace above {}", start.display()))?
             .to_path_buf();
-        let repo_root = rust_dir
-            .parent()
-            .ok_or_else(|| "cannot locate repository root".to_owned())?
-            .to_path_buf();
+        let rust_dir = repo_root.join("rust");
         let lean_dir = repo_root.join("lean");
 
         let home = env::var("HOME").map_err(|_| "HOME environment variable is unset".to_owned())?;
