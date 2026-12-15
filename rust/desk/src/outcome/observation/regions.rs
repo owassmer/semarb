@@ -16,9 +16,25 @@ pub struct ConditionalLaw {
     pub credal: CredalSet,
 }
 
+/// Frozen contiguous view for the policy compiler. Unchanged publications
+/// share the previous buffer, including the exact conditional rows.
+#[derive(Clone, Default)]
+pub struct Branches(pub(super) std::sync::Arc<Vec<ConditionalLaw>>);
+
+impl std::ops::Deref for Branches {
+    type Target = [ConditionalLaw];
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl<'a> IntoIterator for &'a Branches {
+    type Item = &'a ConditionalLaw;
+    type IntoIter = std::slice::Iter<'a, ConditionalLaw>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+
 pub struct Forecast {
     pub delta: super::ForecastDelta,
-    pub conditional: Vec<ConditionalLaw>,
+    pub conditional: Branches,
     pub refusals: BTreeMap<String, u64>,
     pub regions: std::sync::Arc<Fixings>,
     pub dependencies: std::sync::Arc<BTreeMap<(String, Key), Vec<QuoteGuard>>>,

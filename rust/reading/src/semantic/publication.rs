@@ -71,16 +71,38 @@ fn patch<T, K: Ord>(
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Owner {
     Declaration(ClauseId),
-    Claim(ClaimKey),
+    Claim(view::Key),
     Listing(view::Key),
     Authority(String),
 }
 
+fn listing_key(claim: &ClaimKey) -> view::Key {
+    (
+        claim.registry.as_bytes().to_vec(),
+        claim.code.as_bytes().to_vec(),
+    )
+}
+
 fn factor_owners(factor: &JointFactor) -> Vec<Owner> {
-    let mut owners = match &factor.declared_by {
-        Some(id) => vec![Owner::Declaration(id.clone())],
-        None => factor.claims.iter().cloned().map(Owner::Claim).collect(),
-    };
+    // A declared combination is replaced only by its declaring clause.
+    // Its legs still participate in pricing incidence.
+    let mut owners = Vec::new();
+    if let Some(id) = &factor.declared_by {
+        owners.push(Owner::Declaration(id.clone()));
+        owners.extend(
+            factor
+                .claims
+                .iter()
+                .map(|claim| Owner::Listing(listing_key(claim))),
+        );
+    } else {
+        owners.extend(
+            factor
+                .claims
+                .iter()
+                .map(|claim| Owner::Claim(listing_key(claim))),
+        );
+    }
     for authority in &factor.authorities {
         if let WallAuthority::Inferred { kind, .. } = authority {
             owners.push(Owner::Authority(kind.clone()));
@@ -147,9 +169,37 @@ pub struct Delta {
     pub lowered_claims: usize,
     relation: Arc<LoweredJointRelation>,
     claims: Rows<Owner>,
+    factors: Rows<Owner>,
+    credal_factors: Rows<Owner>,
+}
+
+fn incident<'a>(
+    index: &'a Rows<Owner>,
+    rows: &'a [JointFactor],
+    key: &view::Key,
+) -> impl Iterator<Item = &'a JointFactor> {
+    static EMPTY: BTreeSet<usize> = BTreeSet::new();
+    let direct = match index.get(&Owner::Claim(key.clone())) {
+        Some(slots) => slots,
+        None => &EMPTY,
+    };
+    let declared = match index.get(&Owner::Listing(key.clone())) {
+        Some(slots) => slots,
+        None => &EMPTY,
+    };
+    direct.union(declared).map(|&slot| &rows[slot])
 }
 
 impl Delta {
+    /// Every incident factor in the same order as a full valuation.
+    pub fn factors(&self, key: &view::Key) -> impl Iterator<Item = &JointFactor> {
+        incident(&self.factors, &self.relation.factors, key).chain(incident(
+            &self.credal_factors,
+            &self.relation.credal_factors,
+            key,
+        ))
+    }
+
     /// Current candidates for any market identity, including when only the
     /// market moved. The row index and its immutable relation share a revision.
     pub fn readings(&self, key: &view::Key) -> impl Iterator<Item = &LoweredClaim> {
@@ -167,8 +217,6 @@ pub struct Publication {
     totals: Totals,
     delta: Arc<Delta>,
     clauses: BTreeMap<ClaimKey, ClauseId>,
-    factors: Rows<Owner>,
-    credal_factors: Rows<Owner>,
     walls: Rows<ClauseId>,
     credal_walls: Rows<ClauseId>,
     programs: Rows<ClauseId>,
@@ -204,7 +252,11 @@ impl Publication {
         let kept = self.snapshot();
         let mut owners: BTreeSet<_> = scope.iter().cloned().map(Owner::Declaration).collect();
         let claims = select(&self.delta.claims, &kept.claims, &owners);
-        owners.extend(claims.iter().map(|claim| Owner::Claim(claim.claim.clone())));
+        owners.extend(
+            claims
+                .iter()
+                .map(|claim| Owner::Claim(listing_key(&claim.claim))),
+        );
         let layers: BTreeSet<_> = scope.iter().map(|clause| clause.layer.clone()).collect();
         let roots: BTreeSet<_> = layers
             .iter()
@@ -218,8 +270,8 @@ impl Publication {
         LoweredJointRelation {
             coordinate_classes,
             claims,
-            factors: select(&self.factors, &kept.factors, &owners),
-            credal_factors: select(&self.credal_factors, &kept.credal_factors, &owners),
+            factors: select(&self.delta.factors, &kept.factors, &owners),
+            credal_factors: select(&self.delta.credal_factors, &kept.credal_factors, &owners),
             walls: select(&self.walls, &kept.walls, scope),
             credal_walls: select(&self.credal_walls, &kept.credal_walls, scope),
             normative_programs: select(&self.programs, &kept.normative_programs, scope),
@@ -239,8 +291,8 @@ impl Publication {
             || counts.keys().any(|kind| {
                 let owner = Owner::Authority(kind.clone());
                 self.delta.claims.contains_key(&owner)
-                    || self.factors.contains_key(&owner)
-                    || self.credal_factors.contains_key(&owner)
+                    || self.delta.factors.contains_key(&owner)
+                    || self.delta.credal_factors.contains_key(&owner)
             })
         {
             let delta = Arc::make_mut(&mut self.delta);
@@ -276,8 +328,8 @@ impl Publication {
                 }
             }
             for (index, rows) in [
-                (&self.factors, &mut kept.factors),
-                (&self.credal_factors, &mut kept.credal_factors),
+                (&delta.factors, &mut kept.factors),
+                (&delta.credal_factors, &mut kept.credal_factors),
             ] {
                 for &slot in index.get(&key).into_iter().flatten() {
                     let factor = &mut rows[slot];
@@ -312,14 +364,14 @@ impl Publication {
                 .into_iter()
                 .flatten()
             {
-                owners.insert(Owner::Claim(kept.claims[*slot].claim.clone()));
+                owners.insert(Owner::Claim(listing_key(&kept.claims[*slot].claim)));
             }
         }
         owners.extend(
             incoming
                 .claims
                 .iter()
-                .map(|c| Owner::Claim(c.claim.clone())),
+                .map(|c| Owner::Claim(listing_key(&c.claim))),
         );
         patch(
             &mut delta.claims,
@@ -329,10 +381,7 @@ impl Publication {
             |claim| {
                 let mut keys = vec![
                     Owner::Declaration(claim.clause.clone()),
-                    Owner::Listing((
-                        claim.claim.registry.as_bytes().to_vec(),
-                        claim.claim.code.as_bytes().to_vec(),
-                    )),
+                    Owner::Listing(listing_key(&claim.claim)),
                 ];
                 if let Some(WallAuthority::Inferred { kind, .. }) = &claim.basis {
                     keys.push(Owner::Authority(kind.clone()));
@@ -353,7 +402,7 @@ impl Publication {
             },
         );
         patch(
-            &mut self.factors,
+            &mut delta.factors,
             &mut kept.factors,
             &owners,
             incoming.factors,
@@ -364,7 +413,7 @@ impl Publication {
             },
         );
         patch(
-            &mut self.credal_factors,
+            &mut delta.credal_factors,
             &mut kept.credal_factors,
             &owners,
             incoming.credal_factors,
