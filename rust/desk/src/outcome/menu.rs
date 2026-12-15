@@ -1074,56 +1074,42 @@ pub fn resolution_of(outcome: &NormativeOutcome) -> Option<Resolution> {
 /// System One's certified factors over a scope's claims, each restricted to the claims the scope
 /// holds: a factor's rows projected onto them (what they allow of those claims, whatever the
 /// claims the scope does not hold resolve to), and a combination kept where its legs and the
-/// combination are all held. Uses a pre-built `factors_by_claim` index so each scope visits only
-/// the factors touching its own claims in O(|scope|) rather than scanning all factors.
+/// combination are all held. Each claim visits its indexed factor positions.
 fn scope_factors(
     lowered: &LoweredJointRelation,
-    factors_by_claim: &BTreeMap<Key, Vec<usize>>,
+    factors_by_claim: &layout::Incidence,
     claims: &[ClaimEntry],
 ) -> Result<Vec<ScopeFactor>, String> {
-    let mut candidate_factors: BTreeSet<usize> = BTreeSet::new();
-    for c in claims {
-        if let Some(indices) = factors_by_claim.get(&c.listing) {
-            for &fi in indices {
-                candidate_factors.insert(fi);
+    // A combination spanning n singleton scopes used to search all n
+    // inputs in each scope. Join once per incident coordinate, retaining
+    // program order and the first local listing match at every position.
+    let mut local = BTreeMap::<usize, BTreeMap<usize, usize>>::new();
+    for (i, claim) in claims.iter().enumerate() {
+        if let Some(occurrences) = factors_by_claim.get(&claim.listing) {
+            for &(factor, position) in occurrences {
+                local.entry(factor).or_default().entry(position).or_insert(i);
             }
         }
     }
-    if candidate_factors.is_empty() {
-        return Ok(Vec::new());
-    }
-    let index = |claim: &ClaimKey| {
-        let key = claim_key(claim);
-        claims.iter().position(|c| c.listing == key)
-    };
-    let mut out = Vec::with_capacity(candidate_factors.len());
-    for fi in candidate_factors {
+    let mut out = Vec::new();
+    for (fi, held) in local {
         let factor = &lowered.factors[fi];
-        let held: Vec<(usize, usize)> = factor
-            .claims
-            .iter()
-            .enumerate()
-            .filter_map(|(k, c)| index(c).map(|i| (k, i)))
-            .collect();
-        if held.is_empty() {
-            continue;
-        }
         match &factor.allowed {
             Allowed::Rows(rows) => {
-                let mut projected: Vec<Vec<Option<Resolution>>> = Vec::new();
+                let mut distinct = BTreeMap::new();
                 for row in rows {
                     if row.len() != factor.claims.len() {
                         return Err("a System One factor's row does not state every claim".into());
                     }
-                    let p: Vec<Option<Resolution>> =
-                        held.iter().map(|&(k, _)| resolution_of(&row[k])).collect();
-                    if !projected.contains(&p) {
-                        projected.push(p);
-                    }
+                    let projected: Vec<_> = held.keys().map(|&k| resolution_of(&row[k])).collect();
+                    let next = distinct.len();
+                    distinct.entry(projected).or_insert(next);
                 }
+                let mut ordered: Vec<_> = distinct.into_iter().collect();
+                ordered.sort_unstable_by_key(|&(_, first)| first);
                 out.push(ScopeFactor::Rows {
-                    claims: held.iter().map(|&(_, i)| i).collect(),
-                    rows: projected,
+                    claims: held.into_values().collect(),
+                    rows: ordered.into_iter().map(|(row, _)| row).collect(),
                     observation: factor.observation.is_some(),
                 });
             }
@@ -1135,7 +1121,7 @@ fn scope_factors(
                     continue;
                 }
                 out.push(ScopeFactor::Function {
-                    claims: held.iter().map(|&(_, i)| i).collect(),
+                    claims: held.into_values().collect(),
                     program: program.graph().clone(),
                 });
             }
@@ -1437,7 +1423,8 @@ impl Scoped {
             for job in jobs {
                 let orders = job.working.iter().map(|&i| working[i].clone()).collect();
                 match Self::scope_menu(
-                    view, bankroll, lowered, &layout.factors, &markets, &job.books,
+                    view, bankroll, &layout::Projection { job, lowered, by_claim: &layout.factors },
+                    &markets,
                     job.holdings.clone(), orders, &now, cut, &at, chain, &inventory,
                     &reserved, &mut refused, reward_anchors, &state.worlds, &state.funding,
                 ) {
@@ -1546,10 +1533,8 @@ impl Scoped {
     fn scope_menu(
         view: &View,
         bankroll: &BankrollState,
-        lowered: &LoweredJointRelation,
-        factors_by_claim: &BTreeMap<Key, Vec<usize>>,
+        projection: &layout::Projection<'_>,
         markets: &[Arc<LiveBook>],
-        scope: &[usize],
         holdings: Vec<usize>,
         working: Vec<BoundWorking>,
         now: &exact::instant::UtcInstant,
@@ -1566,11 +1551,11 @@ impl Scoped {
         // Funding identity governs reuse. Bind current cut, route inventory
         // and reservations on every hit.
         let retained = scope::Inputs::new(
-            markets, scope, bankroll, funding, reward_anchors,
+            markets, &projection.job.books, bankroll, funding, reward_anchors,
             holdings.is_empty() && working.is_empty(),
         );
         if let Some(inputs) = &retained {
-            if let Some(prior) = inputs.find(lowered, factors_by_claim)? {
+            if let Some(prior) = inputs.find(projection)? {
                 for (reason, n) in &prior.refusals {
                     *refusals.entry(reason.clone()).or_default() += *n;
                 }
@@ -1583,7 +1568,7 @@ impl Scoped {
         }
         let mut local = BTreeMap::new();
         let result = Self::compile_scope(
-            view, bankroll, lowered, factors_by_claim, markets, scope, holdings, working,
+            view, bankroll, projection, markets, holdings, working,
             now, cut, at, chain, inventory, reserved, &mut local, reward_anchors, worlds, funding,
         );
         for (reason, count) in &local {
@@ -1600,10 +1585,8 @@ impl Scoped {
     fn compile_scope(
         view: &View,
         bankroll: &BankrollState,
-        lowered: &LoweredJointRelation,
-        factors_by_claim: &BTreeMap<Key, Vec<usize>>,
+        projection: &layout::Projection<'_>,
         markets: &[Arc<LiveBook>],
-        scope: &[usize],
         holdings: Vec<usize>,
         working: Vec<BoundWorking>,
         now: &exact::instant::UtcInstant,
@@ -1616,8 +1599,8 @@ impl Scoped {
         reward_anchors: &Anchors,
         worlds: &super::world::WorldCache,
         funding: &scope::Funding,
-    ) -> Result<(Menu, Vec<ScopeFactor>), String> {
-        let books: Vec<&LiveBook> = scope.iter().map(|&i| markets[i].as_ref()).collect();
+    ) -> Result<(Menu, layout::Factors), String> {
+        let books: Vec<&LiveBook> = projection.job.books.iter().map(|&i| markets[i].as_ref()).collect();
         let mut claims: Vec<ClaimEntry> = Vec::new();
         let add = |claims: &mut Vec<ClaimEntry>, entry: ClaimEntry| {
             if !claims.iter().any(|c| c.origin == entry.origin && c.listing == entry.listing) {
@@ -1644,7 +1627,7 @@ impl Scoped {
                 add(&mut claims, claim_entry(view, &w.leg.origin, &w.leg.listing, venue, s));
             }
         }
-        let factors = scope_factors(lowered, factors_by_claim, &claims)?;
+        let factors = projection.factors(&claims)?;
         let mut alternatives = Alternatives::from(vec![Alternative::hold()]);
         for m in &books {
             if !m.quotes.is_empty() {
@@ -1943,7 +1926,7 @@ impl Scoped {
             alternatives.extend(conversions);
         }
         let bounds = Self::asset_bounds(bankroll, &books, &claims, &working, &alternatives, reward_anchors);
-        let domain = worlds.compile(claims, &factors, &bounds)
+        let domain = worlds.compile(claims, factors.rows(), &bounds)
             .map_err(|e| format!("world domain: {e}"))?;
         // The scope's Tier-1 surplus, where its books admit one.
         let claim_books: Vec<&LiveBook> = books
@@ -1961,7 +1944,7 @@ impl Scoped {
             domain, inventory.clone(), reserved.clone(), alternatives, holdings,
             working.into_iter().map(|(w, _)| w).collect(),
         )?;
-        Ok((menu, factors))
+        Ok((menu, factors.clone()))
     }
 }
 
@@ -2362,14 +2345,19 @@ mod tests {
         directory.insert(name.clone(), directory::Entry {
             books: vec![Arc::new(book)], refused: BTreeMap::new(),
         });
+        let mut job = layout::Job::default();
+        job.books.push(0);
+        let projection = layout::Projection {
+            job: &job, lowered: &LoweredJointRelation::default(), by_claim: &BTreeMap::new(),
+        };
         let build = |directory: &mut directory::Directory, cut, rewards: &Anchors, funding: &scope::Funding| {
             let (markets, mut refused) = directory.materialize();
             let inventory = Arc::new(view::liquidity::LiquidityInventory::for_orders(
                 fold.folded(), &now, [(name.0.clone(), markets[0].agreement.clone())],
             ).into());
             let menu = Scoped::scope_menu(
-                fold.view(), &funds, &LoweredJointRelation::default(), &BTreeMap::new(),
-                &markets, &[0], Vec::new(), Vec::new(), &now, cut, &stamp, [0; 32],
+                fold.view(), &funds, &projection,
+                &markets, Vec::new(), Vec::new(), &now, cut, &stamp, [0; 32],
                 &inventory, &Arc::default(), &mut refused, rewards,
                 &super::super::world::WorldCache::default(), funding,
             ).unwrap();

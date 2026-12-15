@@ -2,8 +2,8 @@
 //! Ordered book identities include clearing account, settlement and depth.
 //! A route rebind detaches the book even if its displayed levels did not move.
 use super::{
-    scope_factors, Alternatives, Anchors, Arc, BTreeMap, BTreeSet, BankrollState, Key, LiveBook,
-    LoweredJointRelation, Menu, ScopeFactor, WorldDomain,
+    layout, Alternatives, Anchors, Arc, BTreeMap, BTreeSet, BankrollState, Key, LiveBook, Menu,
+    WorldDomain,
 };
 use crate::outcome::{reward::AnchorQuote, world::PoolAccount};
 use std::sync::{Mutex, Weak};
@@ -60,7 +60,7 @@ pub(super) struct Compiled {
     marks: Weak<()>,
     numeraire: Key,
     rewards: Rewards,
-    factors: Vec<ScopeFactor>,
+    factors: layout::Factors,
     pub domain: Arc<WorldDomain>,
     pub alternatives: Alternatives,
     pub refusals: BTreeMap<String, u64>,
@@ -126,8 +126,7 @@ impl<'a> Inputs<'a> {
 
     pub fn find(
         &self,
-        lowered: &LoweredJointRelation,
-        factors: &BTreeMap<Key, Vec<usize>>,
+        projection: &layout::Projection<'_>,
     ) -> Result<Option<Arc<Compiled>>, String> {
         let prior = self
             .slot
@@ -143,7 +142,9 @@ impl<'a> Inputs<'a> {
             || !prior.books.iter().zip(self.members).all(|(book, &index)| {
                 std::ptr::eq(book.as_ptr(), Arc::as_ptr(&self.markets[index]))
             })
-            || prior.factors != scope_factors(lowered, factors, &prior.domain.claims)?
+            || !prior
+                .factors
+                .same(projection.factors(&prior.domain.claims)?)
         {
             return Ok(None);
         }
@@ -153,7 +154,7 @@ impl<'a> Inputs<'a> {
     pub fn publish(
         self,
         menu: &Menu,
-        factors: Vec<ScopeFactor>,
+        factors: layout::Factors,
         refusals: BTreeMap<String, u64>,
     ) -> Result<(), String> {
         let compiled = Compiled {
