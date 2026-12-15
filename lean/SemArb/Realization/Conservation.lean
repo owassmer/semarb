@@ -541,6 +541,18 @@ theorem remaining_commitment_positive (cap paid : num.Q) (hc : QWF cap) (hp : QW
     have hvalue := hspec.2.2.2.2.2
     exact False.elim (by linarith)
 
+/-- A coherent order needs precisely one binding execution price for
+each direction. The sell check also requires a nonnegative native cap. -/
+theorem execution_price_bounds (prices : List ℚ) (low high limit : ℚ)
+    (lo : low ∈ prices) (hi : high ∈ prices)
+    (bounds : ∀ p ∈ prices, low ≤ p ∧ p ≤ high) :
+    ((∀ p ∈ prices, 0 ≤ limit ∧ p ≤ limit) ↔ 0 ≤ limit ∧ high ≤ limit) ∧
+    ((∀ p ∈ prices, 0 ≤ p ∧ limit ≤ p) ↔ 0 ≤ low ∧ limit ≤ low) := by
+  constructor
+  · exact ⟨fun h => h high hi, fun h p hp => ⟨h.1, le_trans (bounds p hp).2 h.2⟩⟩
+  · exact ⟨fun h => h low lo, fun h p hp =>
+      ⟨le_trans h.1 (bounds p hp).1, le_trans h.2 (bounds p hp).1⟩⟩
+
 /-- One row per distinct open commitment in a common clearing unit.
 The signed debit is the cumulative posting sum at the observed cut. -/
 structure CoveredPrefix where

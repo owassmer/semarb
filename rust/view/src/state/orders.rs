@@ -1,12 +1,13 @@
 //! Rebuild secondary indexes from the canonical checkpoint maps. A new
 //! execution touches one order. A second native id for a client remains
 //! visible as ambiguity even after a restart.
-use super::{AccountLedger, FillRecord, ReserveKey};
+use super::{AccountLedger, FillRecord, OrderRecord, ReserveKey};
 use crate::encoding::{Encoded, Form, Input, Malformed};
-use exact::conservation::sum_postings;
+use exact::conservation::{conservation_admits, remaining_commitment, sum_postings};
 use exact::cumulative::{cumulative_from_total, Cumulative};
-use exact::num::Q;
+use exact::num::{Cmp, Q};
 use exact::opt::Opt;
+use exact::schema::Side;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Names = BTreeMap<ReserveKey, String>;
@@ -64,9 +65,33 @@ impl Encoded for NativeOrders {
 type Trades = BTreeMap<String, FillRecord>;
 
 #[derive(Clone)]
-struct OrderFills {
+pub(super) struct OrderFills {
     trades: BTreeSet<String>,
-    quantity: Q,
+    pub(super) quantity: Q,
+    pub(super) earliest: u64,
+    pub(super) latest: u64,
+    coherent: bool,
+    listing: exact::name::Agreement,
+    intent: super::OrderIntent,
+    side: Side,
+    highest: Q,
+    lowest: Q,
+}
+
+impl OrderFills {
+    // For a buy, the highest execution is the strongest lower bound on
+    // the submitted limit. For a sell the lowest execution is binding.
+    pub(super) fn within(&self, order: &OrderRecord) -> bool {
+        let (cap, debit) = match self.side {
+            Side::Buy => (&order.limit, &self.highest),
+            Side::Sell => (&self.lowest, &order.limit),
+        };
+        self.coherent
+            && self.listing == order.listing
+            && self.intent == order.intent
+            && self.side == order.side
+            && conservation_admits(&remaining_commitment(cap, debit))
+    }
 }
 
 /// Immutable trade-id lookup with the inverse incidence of each order.
@@ -93,13 +118,37 @@ impl Executions {
             .or_insert_with(|| OrderFills {
                 trades: BTreeSet::new(),
                 quantity: Q::zero(),
+                earliest: fill.cut,
+                latest: fill.cut,
+                coherent: true,
+                listing: fill.listing.clone(),
+                intent: fill.intent,
+                side: fill.side,
+                highest: fill.price.clone(),
+                lowest: fill.price.clone(),
             });
         assert!(
             order.trades.insert(id.clone()),
             "duplicate execution after identity check"
         );
+        order.coherent &= fill.qty.is_positive()
+            && fill.listing == order.listing
+            && fill.intent == order.intent
+            && fill.side == order.side;
+        order.earliest = order.earliest.min(fill.cut);
+        order.latest = order.latest.max(fill.cut);
+        if matches!(fill.price.compare(&order.highest), Cmp::Greater) {
+            order.highest = fill.price.clone();
+        }
+        if matches!(fill.price.compare(&order.lowest), Cmp::Less) {
+            order.lowest = fill.price.clone();
+        }
         order.quantity = sum_postings(&[order.quantity.clone(), fill.qty.clone()]);
         self.trades.insert(id, fill);
+    }
+
+    pub(super) fn prefix(&self, id: &str) -> Option<&OrderFills> {
+        self.by_order.get(id)
     }
 
     pub(super) fn compare(&self, id: &str, stated: &Opt<Q>, terminal: bool) -> Cumulative {
