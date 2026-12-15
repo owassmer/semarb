@@ -1315,7 +1315,12 @@ impl Rewards {
         now_ns: u64,
         now_utc: &Q,
     ) {
-        let printed = self.printed.contains(origin);
+        // A window can open only after a print from this origin. An
+        // interruption clears both the windows and the observed origins,
+        // so the initial book reread has no trials to advance either.
+        if !self.printed.contains(origin) {
+            return;
+        }
         let bid_walk = walk(program, tick, true, bids);
         let ask_walk = walk(program, tick, false, asks);
         let spread = spread_tier(bid_walk.best.as_ref(), ask_walk.best.as_ref(), tick);
@@ -1389,7 +1394,7 @@ impl Rewards {
                 if ended {
                     windows[slot] = None;
                 }
-                if windows[slot].is_none() && printed && counted && own.scores.is_positive() {
+                if windows[slot].is_none() && counted && own.scores.is_positive() {
                     // Open the followed window at the program's anchor price (on PMUS `anchor ==
                     // best`; on Kalshi `anchor` is the 1/5-target reference level where
                     // multiplier == 1.0 even behind a small top-of-book order).
@@ -1941,6 +1946,50 @@ mod tests {
     }
 
     #[test]
+    fn rereading_a_book_after_a_gap_is_inert_until_the_origin_prints_again() {
+        use intake::forecast::number;
+        use serde_json::Value;
+
+        let recorded: Value = serde_json::from_slice(include_bytes!(
+            "../../../../rows/evidence/fixtures/polymarket-us/catalog/rest_market_book.json"
+        )).unwrap();
+        let book = &recorded["payload"]["marketData"];
+        let levels = |side: &str| -> Vec<BookLevel> {
+            book[side].as_array().unwrap().iter().map(|row| BookLevel {
+                price: number(row["px"]["value"].as_str().unwrap()).unwrap(),
+                qty: number(row["qty"].as_str().unwrap()).unwrap(),
+            }).collect()
+        };
+        let bids = levels("bids");
+        let asks = levels("offers");
+        let origin = "polymarket-us";
+        let id = scoped_key(Agreement::of(Name::of(b"program", b"liquidity")).id());
+        let p = program(4000, q(3, 10), Q::zero(), false, None);
+        let score = |rewards: &mut Rewards, second: u64| {
+            let at = second * NS_PER_SECOND;
+            rewards.score(origin, &id, &p, &cent(), &bids, &asks, at, &Q::from_u64(at));
+        };
+        let mut rewards = Rewards::default();
+        rewards.state(id.clone(), p.clone());
+        rewards.print(origin, &market(), &bids[0].price, &bids[0].qty);
+        score(&mut rewards, 1);
+        assert!(!rewards.open.is_empty());
+        rewards.interrupt();
+        let mut fresh = rewards.counts();
+        rewards.print("another origin", &market(), &asks[0].price, &asks[0].qty);
+        score(&mut rewards, 3);
+        assert!(rewards.open.is_empty());
+        assert!(rewards.kinds.is_empty());
+        for reader in [&mut rewards, &mut fresh] {
+            reader.print(origin, &market(), &asks[0].price, &asks[0].qty);
+            score(reader, 4);
+            score(reader, 5);
+        }
+        assert!(fresh.kinds.values().any(|count| count.windows != 0));
+        assert_eq!(rewards.digest(), fresh.digest());
+    }
+
+    #[test]
     fn restatement_removes_only_its_own_trials_and_previous_market_binding() {
         let mut rewards = Rewards::default();
         let mut p = program(1000, q(1, 2), Q::zero(), false, None);
@@ -1977,7 +2026,7 @@ mod tests {
         let second = NS_PER_SECOND;
         let t = |k: u64| Q::from_u64(k * second);
         rewards.score("control", &id, &p, &cent(), &bids, &asks, second, &t(1));
-        assert!(rewards.open.values().flat_map(|seats| seats.values()).all(|w| w.iter().all(Option::is_none)));
+        assert!(rewards.open.is_empty());
         rewards.print("control", &market(), &q(51, 100), &Q::zero());
         rewards.score("control", &id, &p, &cent(), &bids, &asks, second, &t(1));
         // A second later the others at the bid have doubled: the quote's share is at least half.
