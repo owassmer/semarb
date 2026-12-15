@@ -96,7 +96,7 @@ pub struct Joint {
     pub problem: FactoredProblem,
     pub columns: Arc<Vec<Column>>,
     /// Holding: every column's units when nothing new is done.
-    pub hold: Vec<Q>,
+    pub hold: Arc<Vec<Q>>,
     /// The bankroll, in the numeraire, that wealth is counted in units of.
     pub bankroll: PosQ,
     /// Exact power-of-two numeraire unit dividing every cash flow inside `problem.domain`.
@@ -178,7 +178,7 @@ pub struct Decision {
     /// `None` where holding is kept.
     pub tier: Option<Tier>,
     /// Units of every column the decision takes (holding's where it holds).
-    pub units: Vec<Q>,
+    pub units: Arc<Vec<Q>>,
     /// Native coordinates differing from holding, in replay order.
     pub changed: Vec<usize>,
     /// The worst cases of what is taken and of holding; `None` where the cut offers no act at
@@ -196,7 +196,7 @@ pub struct Decision {
     pub refusals: BTreeMap<String, u64>,
     /// The shadow price of every portfolio row at the searched portfolio: the growth one more
     /// unit of the row's bound would add. Empty where nothing was searched.
-    pub prices: Vec<Q>,
+    pub prices: Arc<Vec<Q>>,
     /// True when a hard wall-clock search budget expired and the decision held cleanly so the
     /// decider could re-decide on fresh evidence instead of one solve owning the process.
     pub timed_out: bool,
@@ -1432,7 +1432,8 @@ struct NativeSpan {
 }
 
 struct Geometry {
-    comparison: std::sync::Mutex<Option<Comparison>>,
+    comparison: std::sync::Mutex<Option<Arc<Comparison>>>,
+    hold: Arc<Vec<Q>>,
     capital: BankrollState,
     spans: BTreeMap<usize, NativeSpan>,
     exposure: Arc<ExposureIndex>,
@@ -1950,7 +1951,9 @@ fn compile_geometry(
     }
     let mut tick: Option<Q> = None;
     let mut spans = BTreeMap::new();
+    let mut hold = Vec::with_capacity(columns.len());
     for (index, column) in columns.iter().enumerate() {
+        hold.push(column.hold.clone());
         let scope = match column.source {
             Source::Menu { scope, .. } | Source::Working { scope, .. } => scope,
         };
@@ -2003,6 +2006,7 @@ fn compile_geometry(
     );
     Ok(Geometry {
         comparison: Default::default(),
+        hold: Arc::new(hold),
         capital: bankroll.clone(),
         spans,
         exposure: Arc::new(exposure),
@@ -2410,7 +2414,6 @@ fn assemble_until(
         eprintln!("assemble: {native} cols, {} scopes, funding={:?} pricing={:?}",
                   scopes.len(), t_funded - t_start, t_funded.elapsed());
     }
-    let hold = columns.iter().map(|c| c.hold.clone()).collect();
     Ok(Joint {
         exposure: Arc::clone(&funding.exposure),
         depth: funding.depth.clone(),
@@ -2427,7 +2430,7 @@ fn assemble_until(
             portfolio_b: funding.bounds.clone(),
         },
         columns: columns.clone(),
-        hold,
+        hold: funding.hold.clone(),
         bankroll: funding.total.clone(),
         wealth_scale: scale.clone(),
         precision: precision.clone(),
@@ -2574,13 +2577,22 @@ fn binding_rates(
     if upper.sub(gain).compare(&joint.precision) == Cmp::Greater {
         return Ok(out);
     }
-    let point = proposer::factored::hold_point(&joint.problem, &decision.units)
-        .map_err(|e| e.to_string())?;
+    // compile_geometry charges standing orders before creating each pool
+    // row. Only new positive quantities enter its left side. Cancellation
+    // cannot restore headroom. Read the exact same sparse rows as resize.
+    let mut added = BTreeMap::new();
+    for &column in &decision.changed {
+        let units = decision.units[column].sub(&joint.hold[column]);
+        if units.is_positive() {
+            added.insert(column, units);
+        }
+    }
+    let slack = joint.exposure.remaining(&added, &joint.problem.portfolio_b)?;
     for (k, pool) in bankroll.pools.iter().enumerate() {
         let Some(row) = joint.pool_rows[k] else {
             continue;
         };
-        if point[joint.columns.len() + row].is_positive() {
+        if !slack.get(&row).is_some_and(Q::is_zero) {
             continue;
         }
         let Some(price) = decision.prices.get(row).filter(|p| p.is_positive()) else {
@@ -2589,11 +2601,11 @@ fn binding_rates(
         let mut drawn = Q::zero();
         let mut drawn_seconds = Q::zero();
         let mut stated = true;
-        for (c, units) in decision.units.iter().enumerate() {
+        for (&c, units) in &added {
             let Some((_, debit)) = joint.reserved[c].iter().find(|(pool, _)| *pool == k) else {
                 continue;
             };
-            let taken = units.sub(&joint.hold[c]).mul(debit);
+            let taken = units.mul(debit);
             if !taken.is_positive() {
                 continue;
             }
@@ -2772,7 +2784,7 @@ impl PricingCut<'_> {
         let mut rates = base.clone();
         let mut searches = 0usize;
         let mut acted: Option<Priced> = None;
-        let mut taken: Vec<Vec<Q>> = Vec::new();
+        let mut taken = Vec::new();
         'pricing: loop {
             let build = if replay_after == Some(searches) {
                 Err(BuildError::Interrupted)
@@ -2812,7 +2824,9 @@ impl PricingCut<'_> {
                 };
                 let eligible: Vec<_> = col_sleeves.iter().map(|&s| sleeves.is_active(s)).collect();
                 let slot = || funding.comparison.lock().map_err(|_| "comparison state poisoned");
-                let prior = slot()?.take();
+                // A competing or interrupted solve cannot withdraw a completed
+                // comparison. Replace it only after another solve finishes.
+                let prior = slot()?.clone();
                 let matched = prior.filter(|saved| {
                     saved.goal == goal && saved.precision == joint.precision
                         && saved.eligible == eligible && saved.domain == joint.problem.domain
@@ -2820,18 +2834,17 @@ impl PricingCut<'_> {
                 if let Some(saved) = matched {
                     let mut decision = saved.decision.clone();
                     decision.refusals.clone_from(&joint.refusals);
-                    *slot()? = Some(saved);
                     decision
                 } else {
                     let decision = solve()?;
                     if !decision.timed_out {
-                        *slot()? = Some(Comparison {
+                        *slot()? = Some(Arc::new(Comparison {
                             domain: joint.problem.domain.clone(),
                             precision: joint.precision.clone(),
                             eligible,
                             goal,
                             decision: decision.clone(),
-                        });
+                        }));
                     }
                     decision
                 }

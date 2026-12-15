@@ -508,13 +508,12 @@ fn select(
 
 fn hold(priced: &mut Priced) {
     let decision = &mut priced.decision;
-    for column in decision.changed.drain(..) {
-        decision.units[column].clone_from(&priced.joint.hold[column]);
-    }
+    decision.units = priced.joint.hold.clone();
+    decision.changed.clear();
     decision.tier = None;
     decision.chosen.clone_from(&decision.holding);
     decision.same_law_lower = None;
-    decision.prices.clear();
+    decision.prices = Default::default();
     *decision
         .refusals
         .entry("shared exposure or depth".into())
@@ -699,7 +698,7 @@ pub(super) fn assert_ready_before_straggler(priced: Priced) {
         .collect();
     assert!(!added.is_empty());
     for entries in [&Armed::new(), &added] {
-        let mut dense = joint.hold.clone();
+        let mut dense = joint.hold.as_ref().clone();
         for (&column, value) in entries {
             dense[column].clone_from(value);
         }
