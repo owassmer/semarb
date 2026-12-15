@@ -76,14 +76,49 @@ impl ActKind {
 
 /// One act in a [`Menu`]: orders sent together. No orders is [`ActKind::Hold`].
 #[derive(Clone)]
-pub struct Alternative {
+pub struct Alternative(Arc<Orders>);
+
+/// Orders are shared between the issuing plan and successive frozen menus.
+/// A quantity, price, role, lot or route edit detaches the entire bundle.
+pub struct Orders {
     pub kind: ActKind,
     pub legs: Vec<Leg>,
     /// Least fill (`lot`) per leg in `legs`.
     pub lots: Vec<PosQ>,
     /// Shared-liquidity route consumptions for `exact::liquidity::check_shared_liquidity`.
     pub route_uses: Vec<RouteLadder>,
-    shape: Option<Arc<plan::OrderShape>>,
+    id: OnceLock<AlternativeId>,
+    compiled: Option<super::joint::CompiledOrder>,
+}
+
+impl Clone for Orders {
+    fn clone(&self) -> Self {
+        Self {
+            kind: self.kind,
+            legs: self.legs.clone(),
+            lots: self.lots.clone(),
+            route_uses: self.route_uses.clone(),
+            id: OnceLock::new(),
+            compiled: None,
+        }
+    }
+}
+
+impl std::ops::Deref for Alternative {
+    type Target = Orders;
+
+    fn deref(&self) -> &Orders {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Alternative {
+    fn deref_mut(&mut self) -> &mut Orders {
+        let orders = Arc::make_mut(&mut self.0);
+        orders.id.take();
+        orders.compiled = None;
+        orders
+    }
 }
 
 /// A working order of the bankroll, as the order it is.
@@ -136,13 +171,14 @@ pub(crate) fn least_role_course(
 
 impl Alternative {
     pub fn hold() -> Self {
-        Self {
+        Self(Arc::new(Orders {
             kind: ActKind::Hold,
             legs: Vec::new(),
             lots: Vec::new(),
             route_uses: Vec::new(),
-            shape: None,
-        }
+            id: OnceLock::new(),
+            compiled: None,
+        }))
     }
 
     pub fn orders(
@@ -163,24 +199,24 @@ impl Alternative {
                 Opt::None => return Err("order quantity off its least-fill grid".into()),
             }
         }
-        Ok(Self {
-            kind,
-            legs,
-            lots,
-            route_uses,
-            shape: None,
-        })
+        let compiled = match legs.as_slice() {
+            [leg] if leg.quote.is_none() && leg.account.is_some() && leg.settlement().is_some() =>
+                Some(super::joint::CompiledOrder::default()),
+            _ => None,
+        };
+        Ok(Self(Arc::new(Orders {
+            kind, legs, lots, route_uses,
+            id: OnceLock::new(),
+            compiled,
+        })))
     }
 
     pub fn id(&self) -> AlternativeId {
-        match self.shape.as_ref().filter(|order| order.matches(self)) {
-            Some(order) => *order.id.get_or_init(|| self.compute_id()),
-            None => self.compute_id(),
-        }
+        *self.0.id.get_or_init(|| self.compute_id())
     }
 
     pub(super) fn compiled(&self) -> Option<&super::joint::CompiledOrder> {
-        self.shape.as_ref().filter(|order| order.matches(self)).map(|order| &order.column)
+        self.0.compiled.as_ref()
     }
 
     fn compute_id(&self) -> AlternativeId {
@@ -1630,7 +1666,7 @@ impl Scoped {
                     .map(|h| h.holding.clone()).collect(),
                 rewards: reward_anchors,
             };
-            if inputs.reuse(inventory, &mut alternatives, refusals)? {
+            if inputs.reuse(&mut alternatives, refusals)? {
                 continue;
             }
             let start = alternatives.len();
@@ -1893,7 +1929,7 @@ impl Scoped {
                 }
             }
             if complete_routes {
-                inputs.remember(&mut alternatives[start..], reasons)?;
+                inputs.remember(&alternatives[start..], reasons)?;
             }
         }
         // Conversion circuits across the scope's spot books.

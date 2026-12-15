@@ -1626,6 +1626,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
     assert!(issue(Some(1_000_000_000)).is_empty());
     let future = issue(Some(123));
     assert_eq!(future.len(), 2);
+    check_output_deltas(&future, &fixings);
     for branch in future {
         assert_eq!(
             branch.valid_until_ns,
@@ -1867,17 +1868,17 @@ fn check_declared_strike(claim: &mut LoweredClaim) {
         listings: std::collections::BTreeSet::from([key.clone()]),
     };
     let input = |award| Some(Ok(plans::Input { exchange: false, origin: &origin, listing: &key, award: Some(award) }));
-    let original = cache.update(7, &view.market, std::slice::from_ref(claim), input(&award), Some(change(1, 1, true))).unwrap();
-    let reused = cache.update(7, &view.market, &[], std::iter::once_with(|| panic!("unchanged menu scanned")), Some(change(2, 1, false))).unwrap();
+    let original = cache.update(7, &view.market, std::slice::from_ref(claim), input(&award), Some(&change(1, 1, true))).unwrap();
+    let reused = cache.update(7, &view.market, &[], std::iter::once_with(|| panic!("unchanged menu scanned")), Some(&change(2, 1, false))).unwrap();
     assert!(std::sync::Arc::ptr_eq(&original.active, &reused.active));
-    let withdrawn = cache.update(7, &view.market, &[], input(&award), Some(change(2, 2, false))).unwrap();
+    let withdrawn = cache.update(7, &view.market, &[], input(&award), Some(&change(2, 2, false))).unwrap();
     assert!(withdrawn.active.is_empty());
     assert_eq!(withdrawn.refusals.values().sum::<u64>(), 1);
-    let removed = cache.update(7, &view.market, &[], None, Some(change(3, 2, true))).unwrap();
+    let removed = cache.update(7, &view.market, &[], None, Some(&change(3, 2, true))).unwrap();
     assert!(removed.active.is_empty() && removed.refusals.is_empty());
     let mut revised = award.clone();
     revised.determination = Some((Q::zero(), Q::one()));
-    let jumped = cache.update(7, &view.market, std::slice::from_ref(claim), input(&revised), Some(change(5, 2, false))).unwrap();
+    let jumped = cache.update(7, &view.market, std::slice::from_ref(claim), input(&revised), Some(&change(5, 2, false))).unwrap();
     assert!(lower(&original.active[&name].regions).is_positive());
     assert!(lower(&jumped.active[&name].regions).is_zero());
     award.determination = Some((Q::zero(), Q::one()));
@@ -2521,4 +2522,53 @@ fn decision_snapshots_share_only_causally_equal_law_nodes() {
     writer.observe(&spot(at, &Q::one())).unwrap();
     assert!(writer.law(&open, &instant(next.ms)).is_err());
     assert!(frozen.law(&horizon, &instant(at)).is_ok());
+}
+
+/// Replay the actual BRTI branch rows through successive publications.
+fn check_output_deltas(branches: &[ConditionalLaw], fixings: &Fixings) {
+    let publisher = delta::Publisher::default();
+    let names = std::collections::BTreeSet::new();
+    let change = |menu| plans::Changes {
+        current: plans::Revision { cut: 10, menu, semantics: 1 },
+        parent_cut: Some(10),
+        parent_semantics: None,
+        names: &names,
+        listings: Default::default(),
+    };
+    let mut laws = branches[0].credal.laws.clone();
+    let claim = branches[0].claims[0].clone();
+    let sibling = branches[0].claims[1].clone();
+    let guards = BTreeMap::from([(claim.clone(), branches[0].guards.clone())]);
+    let first = publisher.publish(Some(&change(1)), &laws, branches, &guards, fixings).unwrap();
+    assert!(first.parent.is_none() && &first.changed == first.incidence());
+    let same = publisher.publish(Some(&change(2)), &laws, branches, &guards, fixings).unwrap();
+    assert_eq!(same.parent, Some(first.revision));
+    assert!(same.changed.is_empty() && same.withdrawn.is_empty());
+    let mut different = branches.to_vec();
+    different[0].valid_until_ns -= 1;
+    let renewed = publisher.publish(Some(&change(3)), &laws, &different, &guards, fixings).unwrap();
+    assert_eq!(renewed.changed.len(), 2);
+    let empty = BTreeMap::new();
+    let cleared = publisher.publish(Some(&change(4)), &laws, &different, &empty, fixings).unwrap();
+    assert_eq!(cleared.changed.len(), 1);
+    assert!(cleared.changed[&claim].dependencies_changed);
+    assert!(!cleared.changed[&claim].regions_changed);
+    let joint = laws.iter().find(|law| matches!(law, CredalLaw::World {at, ..} if at.len() == 2)).unwrap().clone();
+    laws.insert(0, joint);
+    let shifted = publisher.publish(Some(&change(5)), &laws, &different, &empty, fixings).unwrap();
+    assert!(shifted.changed[&claim].laws.contains(&0));
+    assert!(shifted.changed[&sibling].laws.contains(&0));
+    let CredalLaw::World { lower, upper, .. } = &mut laws[0] else { panic!() };
+    *lower = Q::zero();
+    *upper = Q::one();
+    let repriced = publisher.publish(Some(&change(6)), &laws, &different, &empty, fixings).unwrap();
+    assert_eq!(repriced.changed.len(), 2);
+    let reduced = publisher.publish(Some(&change(7)), &[], &[], &empty, fixings).unwrap();
+    assert!(reduced.withdrawn.contains(&sibling));
+    assert!(reduced.changed[&claim].laws.is_empty());
+    assert!(reduced.changed[&claim].conditional.is_empty());
+    let missed = publisher.publish(Some(&change(9)), &laws, branches, &guards, fixings).unwrap();
+    assert!(missed.parent.is_none() && &missed.changed == missed.incidence());
+    let replay = publisher.publish(None, &laws, branches, &guards, fixings).unwrap();
+    assert!(replay.parent.is_none() && replay.incidence() == missed.incidence());
 }

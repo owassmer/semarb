@@ -329,6 +329,9 @@ impl MenuState {
                 .get(name)
                 .is_some_and(|ids| ids.iter().any(|&i| markets[i].immediate));
             if !retained {
+                for account in &old.accounts {
+                    account.plans.invalidate();
+                }
                 changes.push((name.0.clone(), old.agreement.clone(), Vec::new()));
             }
             retained
@@ -383,8 +386,17 @@ impl MenuState {
             );
         }
         self.depth_funding = self.funding.clone();
-        self.depth
-            .snapshot(&view.view, &view.market, now, &self.pending, changes)
+        let inventory = self.depth.snapshot(&view.view, &view.market, now, &self.pending, changes);
+        // A mirror, standing reservation or authority change can replace a
+        // native route even if this listing received no price update.
+        for name in self.depth.changed_books() {
+            if let Some(roster) = self.roster.get(name) {
+                for account in &roster.accounts {
+                    account.plans.invalidate();
+                }
+            }
+        }
+        inventory
     }
 
     pub fn delta(&self) -> &MenuDelta {

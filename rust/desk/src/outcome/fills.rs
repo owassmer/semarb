@@ -327,16 +327,42 @@ impl Fills {
         scoped: &Scoped,
         pricing: &CredalSet,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
-        self.laws_indexed(view, scoped, pricing, &BookIndex::at(view), &mut FillIndex::default())
+        let mut priced = BTreeSet::new();
+        for law in &pricing.laws {
+            if let Law::World { at, .. } = law {
+                for (origin, key, _) in at {
+                    priced.insert((origin.clone(), key.clone()));
+                }
+            }
+        }
+        self.price_orders(view, scoped, &BookIndex::at(view), &mut FillIndex::default(),
+            |key| priced.contains(key))
     }
 
+    /// The frozen publisher supplies complete current incidence, including
+    /// after missed parents. System One contributes row and combination
+    /// laws, so only the forecast supplies the World events at this stage.
     pub fn laws_indexed(
         &self,
         view: &Folded,
         scoped: &Scoped,
-        pricing: &CredalSet,
+        forecast: &super::observation::ForecastDelta,
         books: &BookIndex,
         index: &mut FillIndex,
+    ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
+        let incidence = forecast.incidence();
+        self.price_orders(view, scoped, books, index, |key| {
+            incidence.get(key).is_some_and(|output| !output.laws.is_empty())
+        })
+    }
+
+    fn price_orders(
+        &self,
+        view: &Folded,
+        scoped: &Scoped,
+        books: &BookIndex,
+        index: &mut FillIndex,
+        priced: impl Fn(&(String, Key)) -> bool,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
         index.update(&self.kinds)?;
         let mut bands = BTreeMap::new();
@@ -356,14 +382,6 @@ impl Fills {
         let mut laws = Vec::new();
         let mut seen = BTreeSet::new();
         let mut refusals = BTreeMap::new();
-        let mut priced = BTreeSet::new();
-        for law in &pricing.laws {
-            if let Law::World { at, .. } = law {
-                for (origin, key, _) in at {
-                    priced.insert((origin.clone(), key.clone()));
-                }
-            }
-        }
         for menu in &scoped.menus {
             for (alt, leg) in menu.alternatives.iter().flat_map(|alt| alt.legs.iter().map(move |leg| (alt, leg))) {
                 if !seen.insert(super::credal::OrderKey::sized(leg)) {
@@ -379,7 +397,8 @@ impl Fills {
                         .laws(&offered, order, &mut laws);
                     continue;
                 }
-                let touch = books.touch(&view.market, &(leg.origin.clone(), leg.listing.clone()));
+                let name = (leg.origin.clone(), leg.listing.clone());
+                let touch = books.touch(&view.market, &name);
                 let bid = touch.and_then(|t| t.0.as_ref());
                 let ask = touch.and_then(|t| t.1.as_ref());
                 let opposite = if order.buy { ask } else { bid };
@@ -396,7 +415,7 @@ impl Fills {
                     trials = observations.at_size(&leg.quantity);
                 }
                 let local = trials[0];
-                let conditions = priced.contains(&(order.origin.clone(), order.listing.clone()));
+                let conditions = priced(&name);
                 let prior = if order.immediate {
                     let marketable = if order.buy {
                         ask.is_some_and(|px| leg.limit.compare(px) != Cmp::Less)
