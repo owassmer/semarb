@@ -1865,6 +1865,14 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
                 assert!(kept.delta().changed_claims.contains(&claim.claim));
             }
         }
+        let current = kept.snapshot();
+        let all = || current.factors.iter().chain(&current.credal_factors);
+        let participants: std::collections::BTreeSet<_> = all().flat_map(|f| &f.claims).collect();
+        for participant in participants {
+            let key = (participant.registry.as_bytes().to_vec(), participant.code.as_bytes().to_vec());
+            let expected = all().filter(|f| f.claims.contains(participant));
+            assert!(kept.delta().factors(&key).map(std::ptr::from_ref).eq(expected.map(std::ptr::from_ref)));
+        }
         let mut connected = scope.clone();
         one.expand_scope(&mut connected);
         same_relation(&kept.project(&connected), &one.lower_changed(&connected).expect("scope"))
