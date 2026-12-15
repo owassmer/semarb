@@ -66,22 +66,28 @@ impl ExposureIndex {
     pub(super) fn remaining(
         &self,
         added: &BTreeMap<usize, Q>,
-        bounds: &[Q],
-    ) -> Result<Vec<Q>, String> {
+        bounds: &proposer::factored::Bounds,
+    ) -> Result<BTreeMap<usize, Q>, String> {
         if self.proceeds || bounds.len() != self.matrix.rows {
             return Err("invalid armed funding cut".into());
         }
-        let mut remaining = bounds.to_vec();
+        let mut remaining = BTreeMap::new();
         for (&column, units) in added {
             if column >= self.head.len() || !units.is_positive() {
                 return Err("invalid added reservation".into());
             }
             for term in self.terms(column) {
-                let slack = &mut remaining[term.row];
-                *slack = slack.sub(&term.value.mul(units));
+                // Several armed orders can draw on one pool or depth row.
+                // Only its first charge reads the original bound.
+                let previous = match remaining.get(&term.row) {
+                    Some(value) => value,
+                    None => &bounds[term.row],
+                };
+                let slack = previous.sub(&term.value.mul(units));
                 if slack.is_negative() {
                     return Err("armed reservation exceeds portfolio row".into());
                 }
+                remaining.insert(term.row, slack);
             }
         }
         Ok(remaining)
