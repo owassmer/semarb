@@ -81,6 +81,36 @@ def ci(*args: str) -> str:
     return run([sys.executable, str(REPO / '.agents' / 'tools' / 'ci.py'), *args])
 
 
+def release_sources(mirror, sha, destinations, trees):
+    """Read the exact tree blobs without starting a git process for each source."""
+    import io
+    import subprocess
+
+    git = ['git', '--git-dir', str(mirror)]
+    paths = dict(destinations)
+    for name, directory in trees.items():
+        raw = subprocess.check_output([*git, 'ls-tree', '-rz', '--name-only', sha, '--', directory + '/'])
+        if not raw:
+            raise ValueError(f'the commit has no {directory}')
+        for source in raw.decode().split('\0')[:-1]:
+            paths[name + source[len(directory):]] = source
+    if any('\n' in source for source in paths.values()):
+        raise ValueError('newline in release source')
+    query = ''.join(f'{sha}:{source}\n' for source in paths.values()).encode()
+    reply = io.BytesIO(subprocess.check_output([*git, 'cat-file', '--batch'], input=query))
+    files = {}
+    for name, source in paths.items():
+        header = reply.readline().split()
+        if len(header) != 3 or header[1] != b'blob':
+            raise ValueError(f'expected a blob for {source}')
+        files[name] = reply.read(int(header[2]))
+        if reply.read(1) != b'\n':
+            raise ValueError(f'incomplete git reply for {source}')
+    if reply.read(1):
+        raise ValueError('unexpected trailing git output')
+    return files
+
+
 # Runs on the gate: lay the release out from the runner's mirror and its built binaries.
 ASSEMBLE = r'''
 import fcntl, hashlib, json, os, shutil, subprocess, sys, tarfile, io
@@ -93,21 +123,7 @@ lock = (out.parent / (sha + '.lock')).open('a')
 fcntl.flock(lock, fcntl.LOCK_EX)
 shutil.rmtree(out, ignore_errors=True)
 out.mkdir(parents=True)
-def show(path):
-    return subprocess.run(['git', '--git-dir', gate['mirror'], 'show', f'{sha}:{path}'],
-                          stdout=subprocess.PIPE, check=True).stdout
-def tree(path):
-    names = subprocess.run(['git', '--git-dir', gate['mirror'], 'ls-tree', '-r', '--name-only', sha, path + '/'],
-                           stdout=subprocess.PIPE, check=True).stdout.decode().splitlines()
-    if not names:
-        raise SystemExit(f'the commit has no {path}')
-    return names
-files = {}
-for name, path in host['files'].items():
-    files[name] = show(path)
-for name, path in host['trees'].items():
-    for source in tree(path):
-        files[name + source[len(path):]] = show(source)
+files = release_sources(gate['mirror'], sha, host['files'], host['trees'])
 for binary in host['binaries']:
     built = Path(gate['bins']) / sha[:12] / binary['name']
     data = built.read_bytes()
@@ -661,7 +677,7 @@ def stage(host, sha: str) -> dict:
             raise SystemExit(f'release gate for {sha} did not publish {name}')
         digests[name] = published[name]['sha256']
     # The gate writes the manifest with this file's own definition of it.
-    assemble = inspect.getsource(manifest) + ASSEMBLE
+    assemble = inspect.getsource(manifest) + inspect.getsource(release_sources) + ASSEMBLE
     assembled = json.loads(on_gate(host, assemble, json.dumps(host), sha, json.dumps(digests)))
     unpacked = json.loads(on_desk(host, UNPACK, json.dumps(host), sha, assembled['manifest']))
     return {'sha': sha, **assembled, **unpacked}

@@ -55,7 +55,7 @@ def test_a_manifest_names_only_files_inside_the_release():
 def test_the_remote_scripts_compile_and_the_gate_gets_this_manifest_definition():
     for name in ("ASSEMBLE", "UNPACK", "START", "UPGRADE", "STATUS", "RETIRE"):
         compile(getattr(release, name), name, "exec")
-    compile(inspect.getsource(release.manifest) + release.ASSEMBLE, "assemble", "exec")
+    compile(inspect.getsource(release.manifest) + inspect.getsource(release.release_sources) + release.ASSEMBLE, "assemble", "exec")
 
 
 def test_every_program_a_unit_starts_is_in_the_release_and_runs_there():
@@ -369,3 +369,21 @@ def test_both_activations_replace_running_and_dormant_recorders_with_one_service
     for call in calls:
         if call[1] in ('enable', 'restart'):
             assert [name for name in call if 'recorder' in name] == ['semarb-recorder']
+
+
+def test_release_sources_read_exact_committed_bytes_in_one_batch(tmp_path):
+    import subprocess
+
+    git = ['git', '-C', str(tmp_path)]
+    subprocess.check_call([*git, 'init', '-q'])
+    (tmp_path / 'nested').mkdir()
+    (tmp_path / 'nested/raw data').write_bytes(b'\0\nbytes\xff')
+    (tmp_path / 'launcher').write_bytes(b'original')
+    subprocess.check_call([*git, 'add', '.'])
+    tree = subprocess.check_output([*git, 'write-tree'], text=True).strip()
+    (tmp_path / 'launcher').write_bytes(b'uncommitted')
+    mirror = tmp_path / '.git'
+    assert release.release_sources(mirror, tree, {'start': 'launcher'}, {'rows': 'nested'}) == {
+        'start': b'original', 'rows/raw data': b'\0\nbytes\xff'}
+    with pytest.raises(ValueError, match='expected a blob'):
+        release.release_sources(mirror, tree, {'missing': 'missing'}, {})
