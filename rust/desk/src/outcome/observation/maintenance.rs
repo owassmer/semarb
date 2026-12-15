@@ -192,7 +192,7 @@ impl State {
                     .keys()
                     .map(|(p, q, _)| (p.clone(), q.clone())),
             );
-        } else if let Some(change) = cut.changes {
+        } else if let Some(change) = cut.changes.filter(|_| snapshot.menu_changed) {
             sources.clone_from(change.streams);
             declarations.clone_from(change.declarations);
             market_keys.extend(declarations.iter().cloned());
@@ -758,6 +758,8 @@ pub(super) fn check_replay(
                     head,
                     &cut,
                     Snapshot {
+                        menu_changed: reset,
+                        listings: Default::default(),
                         active: Arc::new(active),
                         touched,
                         projection: Default::default(),

@@ -73,7 +73,6 @@ pub(super) struct Changes<'a> {
     pub(super) parent_cut: Option<u64>,
     pub(super) parent_semantics: Option<u64>,
     pub(super) names: &'a BTreeSet<Name>,
-    pub(super) listings: BTreeSet<Key>,
     pub(super) slots: &'a BTreeSet<usize>,
     pub(super) streams: &'a BTreeSet<(Key, Key)>,
     pub(super) declarations: &'a BTreeSet<Key>,
@@ -120,6 +119,8 @@ impl Projection {
 }
 
 pub(super) struct Snapshot {
+    pub(super) listings: BTreeSet<Key>,
+    pub(super) menu_changed: bool,
     pub(super) touched: BTreeSet<Name>,
     pub(super) projection: Projection,
     pub(super) active: Active,
@@ -127,15 +128,6 @@ pub(super) struct Snapshot {
 }
 
 impl State {
-    fn snapshot(&self, touched: BTreeSet<Name>) -> Snapshot {
-        Snapshot {
-            touched,
-            projection: self.projection.clone(),
-            active: self.active.clone(),
-            refusals: self.counts.clone(),
-        }
-    }
-
     fn remove(&mut self, key: &Name) {
         let members = Arc::make_mut(&mut self.projection.members);
         if let Some(origins) = members.get_mut(&key.1) {
@@ -247,7 +239,7 @@ impl Plans {
                     dirty.extend(delta.names.iter().cloned());
                 }
                 if old.semantics != delta.current.semantics {
-                    listings.clone_from(&delta.listings);
+                    listings.extend(delta.semantic.changed_claims.iter().map(claim_key));
                 }
                 for name in &dirty {
                     state.remove(name);
@@ -284,8 +276,8 @@ impl Plans {
                 }
             }
         }
-        for listing in listings {
-            if let Some(origins) = state.projection.members.get(&listing) {
+        for listing in &listings {
+            if let Some(origins) = state.projection.members.get(listing) {
                 dirty.extend(origins.iter().map(|o| (o.clone(), listing.clone())));
             }
         }
@@ -336,6 +328,13 @@ impl Plans {
         }
         state.projection.append(market);
         state.revision = current;
-        Ok(state.snapshot(dirty))
+        Ok(Snapshot {
+            listings,
+            menu_changed: !incremental || previous.map(|r| r.menu) != current.map(|r| r.menu),
+            touched: dirty,
+            projection: state.projection.clone(),
+            active: state.active.clone(),
+            refusals: state.counts.clone(),
+        })
     }
 }

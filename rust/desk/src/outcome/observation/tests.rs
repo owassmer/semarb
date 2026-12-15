@@ -1876,7 +1876,8 @@ fn check_declared_strike(claim: &mut LoweredClaim) {
     let streams = Default::default();
     let declarations = Default::default();
     let menu_delta = Default::default();
-    let semantic = Default::default();
+    let mut semantic = reading::semantic::publication::Delta::default();
+    semantic.changed_claims.insert(claim.claim.clone());
     let change = |menu, semantics, changed| plans::Changes {
         menu: &menu_delta, semantic: &semantic,
         slots: &slots, streams: &streams, declarations: &declarations,
@@ -1884,7 +1885,6 @@ fn check_declared_strike(claim: &mut LoweredClaim) {
         parent_cut: Some(7),
         parent_semantics: semantics.checked_sub(1),
         names: if changed { &names } else { &empty },
-        listings: std::collections::BTreeSet::from([key.clone()]),
     };
     let input = |award| Some(Ok(plans::Input { exchange: false, origin: &origin, listing: &key, award: Some(award) }));
     let original = cache.update(7, &view.market, std::slice::from_ref(claim), input(&award), Some(&change(1, 1, true))).unwrap();

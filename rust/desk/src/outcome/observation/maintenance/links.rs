@@ -26,11 +26,12 @@ pub(super) struct Links {
 }
 
 impl Links {
-    fn refresh_factors(&mut self, cut: &Cut<'_>, reset: bool) -> BTreeSet<Key> {
-        let mut touched = BTreeSet::new();
-        if let Some(changes) = cut.changes {
-            touched.clone_from(&changes.listings);
-        }
+    fn refresh_factors(
+        &mut self,
+        cut: &Cut<'_>,
+        reset: bool,
+        mut touched: BTreeSet<Key>,
+    ) -> BTreeSet<Key> {
         if !reset && touched.is_empty() {
             return touched;
         }
@@ -163,8 +164,12 @@ impl Links {
     ) -> BTreeSet<Name> {
         let (market_keys, labels) = inputs;
         let (prior, updates) = publication;
-        let mut targets = self.refresh_factors(cut, reset);
-        let mut dirty = self.refresh_domains(cut, reset);
+        let mut targets = self.refresh_factors(cut, reset, snapshot.listings.clone());
+        let mut dirty = if snapshot.menu_changed {
+            self.refresh_domains(cut, reset)
+        } else {
+            BTreeSet::new()
+        };
         for name in &snapshot.touched {
             if self.factors.contains_key(&name.1) {
                 targets.insert(name.1.clone());
