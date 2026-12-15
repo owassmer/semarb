@@ -96,9 +96,46 @@ fn a_spread_and_a_total_are_declared_under_the_event_that_nests_them() {
         for (market, (listing, params)) in markets.iter().zip(&declared) {
             let slug = market["slug"].as_str().expect("slug");
             assert!(*listing == Agreement::of(Scoped::of(b"polymarket-us market", slug.as_bytes())));
+            for (key, registry, code) in [
+                ("market_type", "polymarket-us market type", kind),
+                ("outcome", "declared parameter", "long_side_description"),
+                ("grouping", "declared parameter", id.as_str()),
+            ] {
+                assert!(params.iter().any(|p| p.quantity.id().code() == key.as_bytes()
+                    && p.value == ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(registry.as_bytes(), code.as_bytes()))
+                    }), "{slug} lacks {key}");
+            }
+            for side in market["marketSides"].as_array().expect("sides") {
+                let field = if side["long"] == true { "long_side_description" } else { "short_side_description" };
+                let description = side["description"].as_str().expect("side description");
+                assert!(params.iter().any(|p| p.quantity.id().code() == field.as_bytes()
+                    && matches!(&p.value, ParamValue::Inline { text, .. } if text.is(description.as_bytes()))));
+            }
             assert!(params.iter().any(|param| param.quantity == membership
                 && param.value
                     == ParamValue::Quantity { quantity: Quantity::of(Scoped::of(b"polymarket-us event", id.as_bytes())) }));
         }
     }
+}
+
+#[test]
+fn resolved_moneylines_name_the_winner_only_from_the_parent_matched_pair() {
+    let (mut page, _) = recorded("catalog/rest_markets_list");
+    let decode = |page: &Value| {
+        codec::declared_frame("polymarket-us", "rest/markets", "", 1,
+            &serde_json::to_vec(page).unwrap()).unwrap()
+    };
+    let winners = |events: &[Event]| events.iter().filter_map(|event| {
+        let Event::Determination { stated_underlying: Some(word), .. } = event else { return None };
+        assert!(word.value.is_none());
+        Some(word.text.clone())
+    }).collect::<Vec<_>>();
+    let expected = ["Chargers", "Panthers"];
+    assert_eq!(winners(&decode(&page)), expected);
+    let sides = page["markets"][0]["marketSides"].as_array_mut().unwrap();
+    sides.reverse();
+    assert_eq!(winners(&decode(&page)), expected);
+    page["markets"][0]["marketSides"][0]["marketId"] = 2.into();
+    assert_eq!(winners(&decode(&page)), ["Panthers"]);
 }

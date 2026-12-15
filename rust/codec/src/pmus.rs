@@ -12,14 +12,13 @@
 //!   COMPLETED posts signed `amount.value`, PENDING posts signed `advancedAmount.value`, REJECTED
 //!   posts `0`.
 
-use exact::name::{Agreement, Asset, Quantity, Scoped, Source};
+use exact::name::{Agreement, Asset, Quantity, Scoped};
 use exact::num::Q;
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
-use exact::text::Text;
 use serde_json::Value;
 use view::{
     AccountFact, Event, LifecycleKind, OrderFeeInputs, OrderIntent, PositionFact, PostingInputs,
-    RfqAction, RfqDetails, RfqLegSelection, SettlementClaimInput, StatedValue, TermRole,
+    RfqAction, RfqDetails, RfqLegSelection, SettlementClaimInput, TermRole,
 };
 
 use crate::num::{parse_q_value, parse_rfc3339, usd_asset, usd_per_contract};
@@ -31,16 +30,11 @@ fn listing(slug: &str) -> Agreement {
     Agreement::of(Scoped::of(b"polymarket-us market", slug.as_bytes()))
 }
 
-fn source(code: &str) -> Source {
-    Source::of(Scoped::of(b"polymarket-us source", code.as_bytes()))
-}
-
 /// The messages a Polymarket US channel carries, bound by declaration
 /// (`"polymarket-us.<name>"`, [`crate::Codecs`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reader {
     Activities,
-    EventsOrMarkets,
     Book,
     Orders,
     Positions,
@@ -52,7 +46,6 @@ impl Reader {
     pub fn named(name: &str) -> Option<Self> {
         Some(match name {
             "activities" => Self::Activities,
-            "events_or_markets" => Self::EventsOrMarkets,
             "book" => Self::Book,
             "orders" => Self::Orders,
             "positions" => Self::Positions,
@@ -65,7 +58,6 @@ impl Reader {
     pub fn name(self) -> &'static str {
         match self {
             Self::Activities => "activities",
-            Self::EventsOrMarkets => "events_or_markets",
             Self::Book => "book",
             Self::Orders => "orders",
             Self::Positions => "positions",
@@ -95,7 +87,6 @@ pub fn read(
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
     match reader {
         Reader::Activities => decode_activities(channel, account, &val),
-        Reader::EventsOrMarkets => decode_events_or_markets(channel, &val),
         Reader::Book => decode_rest_book(channel, stream_id, &val),
         Reader::Orders => decode_orders(channel, account, &val),
         Reader::Positions => decode_positions(channel, account, &val),
@@ -245,7 +236,11 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                 position_inputs.kind = "execution_position".to_owned();
                 if let Some(mkt) = tr.get("market").filter(|m| m.is_object()) {
                     if mkt.get("slug").and_then(Value::as_str).is_some() {
-                        push_pmus_market(channel, &mut events, mkt, None)?;
+                        let frame = crate::message::Frame { origin: ORIGIN, channel, account, stream_id: 0 };
+                        let trade = serde_json::to_vec(tr)
+                            .map_err(|err| DecodeError::new(ORIGIN, channel, err.to_string()))?;
+                        let message = crate::message::Message::PolymarketUsEventsOrMarkets;
+                        events.extend(crate::message::read(message, frame, &trade)?.events);
                     }
                 }
                 if let Some(currency) = quote_currency(
@@ -823,550 +818,6 @@ fn book_currency_event(channel: &str, book: &Value, slug: &str) -> Result<Vec<Ev
         }],
         None => Vec::new(),
     })
-}
-
-fn parse_money_or_scalar_q(
-    channel: &str,
-    field: &str,
-    val: &Value,
-) -> Result<Option<Q>, DecodeError> {
-    if val.is_null() {
-        return Ok(None);
-    }
-    let raw = match val.get("value") {
-        Some(v) => v,
-        None => val,
-    };
-    if raw.is_null() || matches!(raw, Value::String(s) if s.is_empty()) {
-        return Ok(None);
-    }
-    Ok(Some(parse_q_value(ORIGIN, channel, field, raw)?))
-}
-
-/// Extract a canonical non-empty identifier from either a JSON string or unsigned integer (as PMUS
-/// serializes parent market `id` as string `"3180461"` and `marketSides[].marketId` as integer
-/// `3180461`). Any missing, empty, boolean, float, negative, array, or object value returns `None`.
-fn json_id_string(val: Option<&Value>) -> Option<String> {
-    match val {
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-        Some(Value::Number(n)) => n.as_u64().map(|u| u.to_string()),
-        None
-        | Some(
-            Value::Null | Value::Bool(_) | Value::String(_) | Value::Array(_) | Value::Object(_),
-        ) => None,
-    }
-}
-
-fn push_pmus_market(
-    channel: &str,
-    events: &mut Vec<Event>,
-    m: &Value,
-    membership: Option<&str>,
-) -> Result<(), DecodeError> {
-    let slug = m
-        .get("slug")
-        .and_then(Value::as_str)
-        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "market missing slug"))?;
-    let mut params = Vec::new();
-    if let Some(id) = membership {
-        // A publisher grouping is neither term inheritance nor settlement
-        // authority. Keep overlapping memberships distinct in the fold.
-        params.push(Param {
-            quantity: Quantity::of(Scoped::of(b"polymarket-us membership", id.as_bytes())),
-            value: ParamValue::Quantity {
-                quantity: Quantity::of(Scoped::of(b"polymarket-us event", id.as_bytes())),
-            },
-        });
-    }
-    let quotes = ["bestBidQuote", "bestAskQuote"]
-        .into_iter()
-        .filter_map(|field| m.get(field))
-        .chain(
-            m.get("marketSides")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|side| side.get("quote")),
-        );
-    if let Some(currency) = quote_currency(channel, quotes)? {
-        params.push(currency);
-    }
-    if let Some(desc) = m.get("description").and_then(Value::as_str) {
-        if !desc.is_empty() {
-            params.push(Param {
-                quantity: Quantity::of(Scoped::of(b"quantity", b"description")),
-                value: ParamValue::Inline {
-                    source: Source::of(Scoped::of(b"polymarket-us description", slug.as_bytes())),
-                    text: Text::from_bytes(desc.as_bytes()),
-                },
-            });
-        }
-    }
-    if let Some(url) = m.get("contractTermsUrl").and_then(Value::as_str) {
-        if !url.is_empty() {
-            params.push(Param {
-                quantity: Quantity::of(Scoped::of(b"quantity", b"contract_terms_url")),
-                value: ParamValue::Source {
-                    source: Source::of(Scoped::of(b"url", url.as_bytes())),
-                },
-            });
-        }
-    }
-    if let Some(tick) = m.get("orderPriceMinTickSize").filter(|v| !v.is_null()) {
-        let q = parse_q_value(ORIGIN, channel, "orderPriceMinTickSize", tick)?;
-        params.push(Param {
-            quantity: Quantity::of(Scoped::of(b"term", b"price_tick")),
-            value: ParamValue::Scalar { value: q },
-        });
-    }
-    if let Some(min_qty) = m.get("minimumTradeQty").filter(|v| !v.is_null()) {
-        let q = parse_q_value(ORIGIN, channel, "minimumTradeQty", min_qty)?;
-        params.push(Param {
-            quantity: Quantity::of(Scoped::of(b"term", b"least_fill")),
-            value: ParamValue::Scalar { value: q },
-        });
-    }
-    if let Some(fc) = m.get("feeCoefficient").filter(|v| !v.is_null()) {
-        let q = parse_q_value(ORIGIN, channel, "feeCoefficient", fc)?;
-        params.push(Param {
-            quantity: Quantity::of(Scoped::of(b"term", b"fee_coefficient")),
-            value: ParamValue::Scalar { value: q },
-        });
-    }
-    let schedule: &[u8] = if m.get("assetPriceTerms").is_some_and(Value::is_object) {
-        b"asset_window"
-    } else {
-        b"expiration"
-    };
-    params.push(Param {
-        quantity: Quantity::of(Scoped::of(b"term", b"schedule_basis")),
-        value: ParamValue::Quantity {
-            quantity: Quantity::of(Scoped::of(b"polymarket-us schedule", schedule)),
-        },
-    });
-    // Public declaration timestamps (`startDate`, `endDate`).
-    for (json_key, param_code) in [
-        ("startDate", b"start_date".as_slice()),
-        ("endDate", b"end_date".as_slice()),
-    ] {
-        if let Some(ts_str) = m
-            .get(json_key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(inst) = parse_rfc3339(ORIGIN, ts_str) {
-                params.push(Param {
-                    quantity: Quantity::of(Scoped::of(b"term", param_code)),
-                    value: ParamValue::Instant { value: inst },
-                });
-            }
-        }
-    }
-    // Public `assetPriceTerms` declaration fields (window, source index, target/strike/range,
-    // precision). `settlementPrice` is strictly excluded from declaration terms and emitted ONLY
-    // on an orthogonal final `Event::Determination` under documented `MARKET_STATUS_RESOLVED`.
-    let mut settlement_underlying: Option<StatedValue> = None;
-    if let Some(apt) = m.get("assetPriceTerms").filter(|v| v.is_object()) {
-        if let Some(mt) = apt
-            .get("marketType")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && *s != "ASSET_PRICE_MARKET_TYPE_UNSPECIFIED")
-        {
-            params.push(Param {
-                quantity: Quantity::of(Scoped::of(b"term", b"asset_price_market_type")),
-                value: ParamValue::Quantity {
-                    quantity: Quantity::of(Scoped::of(
-                        b"polymarket-us asset_price_market_type",
-                        mt.as_bytes(),
-                    )),
-                },
-            });
-        }
-        if let Some(asset_obj) = apt.get("asset").filter(|v| v.is_object()) {
-            if let Some(sym) = asset_obj
-                .get("symbol")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                params.push(Param {
-                    quantity: Quantity::of(Scoped::of(b"term", b"asset_symbol")),
-                    value: ParamValue::Quantity {
-                        quantity: Quantity::of(Scoped::of(
-                            b"polymarket-us asset_symbol",
-                            sym.as_bytes(),
-                        )),
-                    },
-                });
-            }
-            if let Some(cls) = asset_obj
-                .get("assetClass")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty() && *s != "ASSET_CLASS_UNSPECIFIED")
-            {
-                params.push(Param {
-                    quantity: Quantity::of(Scoped::of(b"term", b"asset_class")),
-                    value: ParamValue::Quantity {
-                        quantity: Quantity::of(Scoped::of(
-                            b"polymarket-us asset_class",
-                            cls.as_bytes(),
-                        )),
-                    },
-                });
-            }
-        }
-        for (json_key, param_code, reg) in [
-            (
-                "indexSymbol",
-                b"index_symbol".as_slice(),
-                b"polymarket-us index_symbol".as_slice(),
-            ),
-            (
-                "horizon",
-                b"horizon".as_slice(),
-                b"polymarket-us horizon".as_slice(),
-            ),
-            (
-                "rangeKind",
-                b"range_kind".as_slice(),
-                b"polymarket-us range_kind".as_slice(),
-            ),
-            (
-                "direction",
-                b"direction".as_slice(),
-                b"polymarket-us direction".as_slice(),
-            ),
-            (
-                "assetName",
-                b"asset_name".as_slice(),
-                b"polymarket-us asset_name".as_slice(),
-            ),
-            (
-                "priceUnit",
-                b"price_unit".as_slice(),
-                b"polymarket-us price_unit".as_slice(),
-            ),
-            (
-                "contractMonth",
-                b"contract_month".as_slice(),
-                b"polymarket-us contract_month".as_slice(),
-            ),
-        ] {
-            if let Some(val_s) = apt.get(json_key).and_then(Value::as_str).filter(|s| {
-                !s.is_empty()
-                    && *s != "ASSET_PRICE_RANGE_KIND_UNSPECIFIED"
-                    && *s != "ASSET_PRICE_DIRECTION_UNSPECIFIED"
-            }) {
-                params.push(Param {
-                    quantity: Quantity::of(Scoped::of(b"term", param_code)),
-                    value: ParamValue::Quantity {
-                        quantity: Quantity::of(Scoped::of(reg, val_s.as_bytes())),
-                    },
-                });
-            }
-        }
-        for (json_key, param_code) in [
-            ("windowStart", b"window_start".as_slice()),
-            ("windowEnd", b"window_end".as_slice()),
-            ("nextWindowStart", b"next_window_start".as_slice()),
-        ] {
-            if let Some(ts_str) = apt
-                .get(json_key)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                if let Some(inst) = parse_rfc3339(ORIGIN, ts_str) {
-                    params.push(Param {
-                        quantity: Quantity::of(Scoped::of(b"term", param_code)),
-                        value: ParamValue::Instant { value: inst },
-                    });
-                }
-            }
-        }
-        let mut asset_price_ccy: Option<&str> = None;
-        for (json_key, param_code) in [
-            ("priceToBeat", b"price_to_beat".as_slice()),
-            ("strike", b"strike".as_slice()),
-            ("rangeLower", b"range_lower".as_slice()),
-            ("rangeUpper", b"range_upper".as_slice()),
-            ("priceDecimals", b"price_decimals".as_slice()),
-        ] {
-            if let Some(raw) = apt.get(json_key) {
-                if asset_price_ccy.is_none() {
-                    if let Some(ccy) = raw
-                        .get("currency")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        asset_price_ccy = Some(ccy);
-                    }
-                }
-                if let Some(q) = parse_money_or_scalar_q(channel, json_key, raw)? {
-                    params.push(Param {
-                        quantity: Quantity::of(Scoped::of(b"term", param_code)),
-                        value: ParamValue::Scalar { value: q },
-                    });
-                }
-            }
-        }
-        if let Some(ccy) = asset_price_ccy {
-            params.push(Param {
-                quantity: Quantity::of(Scoped::of(b"term", b"asset_price_currency")),
-                value: ParamValue::Quantity {
-                    quantity: Quantity::of(Scoped::of(
-                        b"polymarket-us asset_price_currency",
-                        ccy.as_bytes(),
-                    )),
-                },
-            });
-        }
-        if let Some(sp) = apt.get("settlementPrice").filter(|v| !v.is_null()) {
-            let raw_val = match sp.get("value") {
-                Some(v) => v,
-                None => sp,
-            };
-            let sp_ccy = sp
-                .get("currency")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            let exponents = exact::decimal::Exponents::UpTo { greatest: 64 };
-            match raw_val {
-                Value::String(s) => {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        let text = match sp_ccy {
-                            Some(ccy) => format!("{s} {ccy}"),
-                            None => s.clone(),
-                        };
-                        settlement_underlying = Some(StatedValue {
-                            text,
-                            value: exact::decimal::read(trimmed.as_bytes(), exponents),
-                        });
-                    }
-                }
-                Value::Number(n) => {
-                    let raw_text = n.to_string();
-                    let value = exact::decimal::read(raw_text.as_bytes(), exponents);
-                    let text = match sp_ccy {
-                        Some(ccy) => format!("{raw_text} {ccy}"),
-                        None => raw_text,
-                    };
-                    settlement_underlying = Some(StatedValue { text, value });
-                }
-                Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => {}
-            }
-        }
-    }
-    // Named `marketSides` declarative side identities (strictly descriptive labels, never prices).
-    // Reject any array that does not consist of exactly one `long=true` and one `long=false` side
-    // (never silently skipping extra sides or sides missing boolean `long`).
-    let mut long_side: Option<&Value> = None;
-    let mut short_side: Option<&Value> = None;
-    let mut sides_valid = false;
-    if let Some(sides) = m.get("marketSides").and_then(Value::as_array) {
-        sides_valid = sides.len() == 2;
-        for side in sides {
-            match side.get("long").and_then(Value::as_bool) {
-                Some(true) => {
-                    if long_side.is_some() {
-                        sides_valid = false;
-                    } else {
-                        long_side = Some(side);
-                    }
-                }
-                Some(false) => {
-                    if short_side.is_some() {
-                        sides_valid = false;
-                    } else {
-                        short_side = Some(side);
-                    }
-                }
-                None => {
-                    sides_valid = false;
-                }
-            }
-        }
-        if sides_valid {
-            if let Some(desc) = long_side
-                .and_then(|s| s.get("description"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                params.push(Param {
-                    quantity: Quantity::of(Scoped::of(b"term", b"long_side_description")),
-                    value: ParamValue::Quantity {
-                        quantity: Quantity::of(Scoped::of(
-                            b"polymarket-us side_description",
-                            desc.as_bytes(),
-                        )),
-                    },
-                });
-            }
-            if let Some(desc) = short_side
-                .and_then(|s| s.get("description"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                params.push(Param {
-                    quantity: Quantity::of(Scoped::of(b"term", b"short_side_description")),
-                    value: ParamValue::Quantity {
-                        quantity: Quantity::of(Scoped::of(
-                            b"polymarket-us side_description",
-                            desc.as_bytes(),
-                        )),
-                    },
-                });
-            }
-        }
-    }
-    let is_combo = m
-        .get("legs")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
-    let product_kind: &[u8] = if is_combo { b"combo" } else { b"straight" };
-    params.push(Param {
-        quantity: Quantity::of(Scoped::of(b"term", b"product_kind")),
-        value: ParamValue::Quantity {
-            quantity: Quantity::of(Scoped::of(b"polymarket-us product kind", product_kind)),
-        },
-    });
-    events.push(Event::ListingDeclared {
-        listing: listing(slug),
-        constituting_source: source("pmus_rulebook"),
-        params,
-        legs: Vec::new(),
-    });
-
-    // Orthogonal final determination: assert finality ONLY when the issuer explicitly reports
-    // `status == "MARKET_STATUS_RESOLVED"` AND `closed == true`, reading payouts strictly from
-    // unique complementary named `marketSides` (`long=true` / `long=false`) whose side IDs are
-    // present & distinct, whose `marketId` matches the parent market `id`, whose `identifier`
-    // (when present) matches `slug`, and whose verbatim side `description`s are non-empty (NEVER
-    // synthesizing "Yes"/"No" and NEVER reading positional `outcomes[i]` / `outcomePrices[i]`).
-    let issuer_resolved = m.get("status").and_then(Value::as_str) == Some("MARKET_STATUS_RESOLVED")
-        && m.get("closed").and_then(Value::as_bool) == Some(true);
-    if issuer_resolved && sides_valid {
-        if let (Some(ls), Some(ss), Some(parent_id)) =
-            (long_side, short_side, json_id_string(m.get("id")))
-        {
-            let ids_ok = match (json_id_string(ls.get("id")), json_id_string(ss.get("id"))) {
-                (Some(lid), Some(sid)) => lid != sid,
-                (None, _) | (Some(_), None) => false,
-            };
-            let market_ids_ok = match (
-                json_id_string(ls.get("marketId")),
-                json_id_string(ss.get("marketId")),
-            ) {
-                (Some(lmid), Some(smid)) => lmid == parent_id && smid == parent_id,
-                (None, _) | (Some(_), None) => false,
-            };
-            let ident_ok = [ls, ss].into_iter().all(|s| match s.get("identifier") {
-                None | Some(Value::Null) => true,
-                Some(Value::String(ident)) => ident == slug,
-                Some(Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_)) => {
-                    false
-                }
-            });
-            let descs = (
-                ls.get("description")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty()),
-                ss.get("description")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty()),
-            );
-            if ids_ok && market_ids_ok && ident_ok {
-                if let ((Some(long_desc), Some(short_desc)), Some(lp_raw), Some(sp_raw)) = (
-                    descs,
-                    ls.get("price").filter(|v| !v.is_null()),
-                    ss.get("price").filter(|v| !v.is_null()),
-                ) {
-                    let yes_px = parse_q_value(ORIGIN, channel, "marketSides.long.price", lp_raw)?;
-                    let no_px = parse_q_value(ORIGIN, channel, "marketSides.short.price", sp_raw)?;
-                    if !yes_px.is_negative()
-                        && !no_px.is_negative()
-                        && yes_px.add(&no_px) == Q::one()
-                    {
-                        let label = if yes_px == Q::one() {
-                            long_desc.to_owned()
-                        } else if no_px == Q::one() {
-                            short_desc.to_owned()
-                        } else {
-                            format!("{long_desc} / {short_desc}")
-                        };
-                        events.push(Event::Determination {
-                            listing: listing(slug),
-                            value: yes_px,
-                            unit: usd_per_contract(),
-                            basis: None,
-                            label,
-                            preliminary: false,
-                            stated_underlying: settlement_underlying,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    // Closure withdraws executable depth even when side identity or
-    // settlement amounts have yet to be published.
-    let status = m.get("status").and_then(Value::as_str);
-    if matches!(
-        status,
-        Some("MARKET_STATUS_CLOSED" | "MARKET_STATUS_RESOLVED")
-    ) || m.get("closed").and_then(Value::as_bool) == Some(true)
-    {
-        events.push(Event::LifecycleSignal {
-            origin: ORIGIN.to_owned(),
-            target: listing(slug),
-            kind: LifecycleKind::Closed,
-            detail: match status {
-                Some(value) => value.to_owned(),
-                None => "closed".to_owned(),
-            },
-            effective_at: None,
-        });
-    }
-    Ok(())
-}
-
-fn decode_events_or_markets(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
-    let mut events = Vec::new();
-    let mut recognized = false;
-    if let Some(ev_list) = val.get("events").and_then(Value::as_array) {
-        recognized = true;
-        for ev in ev_list {
-            if let Some(markets) = ev.get("markets").and_then(Value::as_array) {
-                // An anonymous container makes no event membership assertion.
-                // Its independently named declarations still change the book.
-                let id = match ev.get("id") {
-                    None | Some(Value::Null) => None,
-                    Some(raw) => Some(json_id_string(Some(raw)).filter(|s| !s.trim().is_empty())
-                        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "invalid event id"))?),
-                };
-                for m in markets {
-                    push_pmus_market(channel, &mut events, m, id.as_deref())?;
-                }
-            }
-        }
-    }
-    if let Some(markets) = val.get("markets").and_then(Value::as_array) {
-        recognized = true;
-        for m in markets {
-            push_pmus_market(channel, &mut events, m, None)?;
-        }
-    }
-    if let Some(single) = val.get("market") {
-        recognized = true;
-        push_pmus_market(channel, &mut events, single, None)?;
-    }
-    if !recognized {
-        return Err(DecodeError::new(
-            ORIGIN,
-            channel,
-            "missing events/markets/market key",
-        ));
-    }
-    Ok(events)
 }
 
 fn parse_pmus_book_levels(

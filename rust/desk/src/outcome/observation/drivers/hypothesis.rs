@@ -44,10 +44,14 @@ fn field<'a>(listing: &'a Listing, parameter: &[u8]) -> Option<&'a ParamValue> {
 }
 
 pub(super) fn named<'a>(listing: &'a Listing, parameter: &[u8]) -> Option<&'a [u8]> {
-    let ParamValue::Quantity { quantity } = field(listing, parameter)? else {
-        return None;
-    };
-    Some(quantity.id().code())
+    match field(listing, parameter)? {
+        ParamValue::Quantity { quantity } => Some(quantity.id().code()),
+        ParamValue::Inline { text, .. } => Some(text.bytes()),
+        ParamValue::Asset { asset } => Some(asset.id().code()),
+        ParamValue::Scalar { .. } | ParamValue::Instant { .. }
+        | ParamValue::Flag { .. } | ParamValue::Legs { .. } | ParamValue::Agreement { .. }
+        | ParamValue::Source { .. } => None,
+    }
 }
 
 fn scalar(listing: &Listing, parameter: &[u8]) -> Option<Q> {
@@ -403,4 +407,30 @@ pub(in crate::outcome::observation) fn read(
         running_maximum,
         regions,
     })
+}
+
+#[test]
+fn declared_side_text_and_opening_currency_reach_the_prediction_driver() {
+    let fold = intake::Fold::declared().expect("declarations");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../rows/evidence/fixtures/polymarket-us/catalog");
+    for (file, channel, long, short) in [
+        ("rest_markets_list.json", "rest/markets", "Chargers", "Titans"),
+        ("rest_events_price_range.json", "rest/events", "Yes", "No"),
+    ] {
+        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join(file)).unwrap()).unwrap();
+        let payload = serde_json::to_vec(&record["payload"]).unwrap();
+        let events = fold.codecs().decode("polymarket-us", channel, "", 1, &payload).unwrap();
+        let Some(view::Event::ListingDeclared { listing, constituting_source, params, legs }) =
+            events.into_iter().next() else { panic!("missing recorded listing") };
+        let listing = Listing {
+            agreement: listing, constituting_source, params, legs,
+            records: Vec::new(), obligations: Vec::new(),
+        };
+        assert_eq!(named(&listing, b"long_side_description"), Some(long.as_bytes()));
+        assert_eq!(named(&listing, b"short_side_description"), Some(short.as_bytes()));
+        if channel == "rest/events" {
+            assert_eq!(named(&listing, b"asset_price_currency"), Some(b"USD".as_slice()));
+        }
+    }
 }

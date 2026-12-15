@@ -536,6 +536,7 @@ enum Declares {
 
 #[derive(Debug)]
 struct Record {
+    binary: Option<String>,
     venue: String,
     name: String,
     function: String,
@@ -610,6 +611,7 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         if !matches!(
             key.as_str(),
             "declares"
+                | "binary"
                 | "subject"
                 | "constituting_source"
                 | "whole"
@@ -945,10 +947,10 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
             });
             let how = match (reduce.as_str(), stated.get("as").and_then(Value::as_str)) {
                 (Some("coarsest"), Some("decimal")) if under_array => Reduce::Coarsest,
-                (Some("one"), Some("asset")) if under_array => Reduce::One,
+                (Some("one"), Some("asset")) => Reduce::One,
                 _ => {
                     return Err(within(
-                        "a reduction is \"coarsest\" of decimals or \"one\" of assets, under an array",
+                        "a reduction is \"coarsest\" of decimals under an array or \"one\" of assets",
                     ))
                 }
             };
@@ -1118,7 +1120,28 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
         }
     }
     shape.check("$")?;
+    let binary = match map.get("binary") {
+        Some(layout) if kind == Some("listing") && !map.contains_key("events") => {
+            let layout = layout.as_object().ok_or("binary is a layout")?;
+            let mut fields = Vec::new();
+            for key in ["id", "sides", "side_id", "parent", "identifier", "direction", "description",
+                        "price", "status", "closed", "closed_status", "resolved", "terms", "settlement",
+                        "legs", "long_text", "short_text", "side_registry", "product_registry",
+                        "schedule_registry", "unit", "value", "currency"] {
+                let token = layout.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("binary lacks {key}"))?;
+                fields.push(format!("{key}: {}", lit(token)));
+            }
+            if fields.len() != layout.len() || layout["unit"] != "usd_per_contract" {
+                return Err("unknown binary member or payout unit".into());
+            }
+            Some(fields.join(", "))
+        }
+        Some(_) => return Err("binary belongs to a listing and supplies its attached events".into()),
+        None => None,
+    };
     Ok(Record {
+        binary,
         venue: venue.to_owned(),
         name: name.to_owned(),
         function: format!("record_{}_{}", ident(origin), ident(name)),
@@ -1685,6 +1708,9 @@ fn write_record(out: &mut String, record: &Record) {
         let _ = writeln!(out, "    st.reduced_alone();");
     }
     read_shape(out, 1, &record.shape, "r", &[], 0);
+    if let Some(fields) = &record.binary {
+        let _ = writeln!(out, "    st.binary(r, &super::binary::Layout {{ {fields} }})?;");
+    }
     let _ = writeln!(out, "    Ok(st)");
     let _ = writeln!(out, "}}");
 }
@@ -1844,7 +1870,7 @@ fn finish(record: &Record) -> String {
                     format!("Some([{}, {}, {}, {}])", lit(instrument), lit(side), lit(long), lit(short))
                 }
             };
-            format!("st.listing({}, {}, {legs}, out)?;", lit(registry), lit(code))
+            format!("st.listing({}, {}, {legs}, {}, out)?;", lit(registry), lit(code), record.binary.is_some())
         }
         Declares::Agreement => "st.agreement_terms(out)?;".into(),
         Declares::AccountTerms { whole } => format!("st.account_terms({whole}, out)?;"),
@@ -1863,6 +1889,7 @@ fn finish(record: &Record) -> String {
 
 /// One place a message holds records, and the records each of those holds in turn.
 struct Place {
+    grouping: Option<[String; 3]>,
     each: Vec<Step>,
     record: String,
     inherits: Vec<(String, Field)>,
@@ -1882,7 +1909,7 @@ struct Place {
 fn place(stated: &Value, nested: bool) -> Result<Place, String> {
     let map = stated.as_object().ok_or("a place is not an object")?;
     for key in map.keys() {
-        if !matches!(key.as_str(), "each" | "record" | "holds" | "inherits" | "within" | "on") {
+        if !matches!(key.as_str(), "each" | "record" | "grouping" | "holds" | "inherits" | "within" | "on") {
             return Err(format!("a place states an unknown member {key:?}"));
         }
     }
@@ -1955,7 +1982,21 @@ fn place(stated: &Value, nested: bool) -> Result<Place, String> {
             on.push(token.as_str().ok_or("a dispatch token is text")?.to_owned());
         }
     }
-    Ok(Place { each, record, inherits, fills, within, holds, on })
+    let grouping = match map.get("grouping") {
+        Some(value) => {
+            if !matches!(each.as_slice(), [.., Step::Each, Step::Member(_), Step::Each]) {
+                return Err("grouping requires records nested under an array of groups".into());
+            }
+            let named = |key: &str| value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+                .map(str::to_owned).ok_or("grouping needs member, registry and membership");
+            if value.as_object().map(|v| v.len()) != Some(3) {
+                return Err("invalid grouping".into());
+            }
+            Some([named("member")?, named("registry")?, named("membership")?])
+        }
+        None => None,
+    };
+    Ok(Place { grouping, each, record, inherits, fills, within, holds, on })
 }
 
 /// The slots a place states for each record it holds are exactly the slots the record declares
@@ -2033,7 +2074,11 @@ fn write_place(
     let mut level = depth + 1;
     let mut closers = Vec::new();
     let mut found = !top;
-    for step in &stated.each {
+    let mut holder = String::new();
+    for (index, step) in stated.each.iter().enumerate() {
+        if index + 2 == stated.each.len() {
+            holder.clone_from(&var);
+        }
         *counter += 1;
         let next = format!("v{counter}");
         let pad = "    ".repeat(level);
@@ -2072,12 +2117,16 @@ fn write_place(
         let _ = writeln!(out, "{}found = true;", "    ".repeat(level));
     }
     let pad = "    ".repeat(level);
-    let binding = if stated.inherits.is_empty() && stated.within.is_none() && stated.fills.is_empty() {
+    let binding = if stated.grouping.is_none() && stated.inherits.is_empty() && stated.within.is_none() && stated.fills.is_empty() {
         "st"
     } else {
         "mut st"
     };
     let _ = writeln!(out, "{pad}let {binding} = {}(frame, {var})?;", record.function);
+    if let Some([member, registry, membership]) = &stated.grouping {
+        let _ = writeln!(out, "{pad}st.grouping({holder}.member({}), {}, {})?;",
+            lit(member), lit(registry), lit(membership));
+    }
     write_fills(out, &pad, stated, from);
     if let Some(member) = &stated.within {
         if record.subject.is_none() {

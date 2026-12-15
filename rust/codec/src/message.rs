@@ -15,6 +15,7 @@
 //! Every parameter comes with the bytes it was read from, so that a statement can be cited to
 //! its place in the payload as recorded.
 
+mod binary;
 pub mod scan;
 
 use exact::instant::UtcInstant;
@@ -1542,6 +1543,7 @@ impl<'f> Statement<'f> {
         registry: &str,
         code: &str,
         legs: Option<[&str; 4]>,
+        determination_first: bool,
         out: &mut Stated,
     ) -> Result<(), DecodeError> {
         self.reduce()?;
@@ -1559,8 +1561,13 @@ impl<'f> Statement<'f> {
                 legs,
             });
         }
-        self.attached_lifecycle(&listing, out)?;
-        self.determination(&listing, out)
+        if determination_first {
+            self.determination(&listing, out)?;
+            self.attached_lifecycle(&listing, out)
+        } else {
+            self.attached_lifecycle(&listing, out)?;
+            self.determination(&listing, out)
+        }
     }
 
     /// End the statement as terms of an agreement that listings are under.
