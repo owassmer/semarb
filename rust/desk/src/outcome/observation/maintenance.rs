@@ -588,7 +588,7 @@ fn next_time(head: &Head, price: &Price, c: &Calibrated, at: i64) -> Option<i64>
         schedule(first + n * 1000);
     }
     if let Some(first) = path.first_ms() {
-        let mut span = (law.program.seconds * 1000).max(60_000);
+        let mut span = super::Path::variance_lookback(law.program.seconds * 1000);
         loop {
             // variance_band excludes t < at-span+1000. The first
             // retained sample ceases to count at t+span-1000+1.
