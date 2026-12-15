@@ -788,7 +788,8 @@ fn prepare_at(
             t1 - t0, t1b - t1
         );
     }
-    Ok(Some(Box::new(move || {
+    let concurrent = search_budget.is_some() && !conditional.is_empty();
+    Ok(Some(conditional::valuation(concurrent, move |ready| {
         let sleeve_of = |col: &Column| -> Sleeve {
             if col.unit.iter().any(|leg| predicted_orders.iter().any(|order| order.covers(leg))) {
                 return Sleeve::ZStarLatent;
@@ -812,8 +813,7 @@ fn prepare_at(
                 ActKind::UnwindPosition | ActKind::Hold | ActKind::CancelOrder => Sleeve::SpreadMm,
             }
         };
-        let conditional::Bundle { priced, mut requests, sleeve_orders, branches, acts, active, interrupted, selection_limit, displaced } =
-            conditional::price(conditional::Pricing {
+        conditional::publish(conditional::Pricing {
                 scoped: &scoped,
                 bankroll: &bankroll,
                 credal: &credal,
@@ -830,101 +830,103 @@ fn prepare_at(
                 fixings: &fixings,
                 dependencies: &dependencies,
                 issued, menu, chain, cut, deadline_monotonic_ns,
-            })?;
-        let Priced { joint, decision, rates: priced, searches } = priced;
-        let t2 = Instant::now();
-        let t3 = t2;
-        let timing = json!({
-            "menus": (t1 - t0).as_secs_f64(),
-            "credal": (t1b - t1).as_secs_f64(),
-            "searches": (t2 - t1b).as_secs_f64(),
-            "decide": (t3 - t2).as_secs_f64(),
-            "columns": joint.columns.len(),
-            "scopes_kept": joint.problem.domain.scopes.len(),
-            "menu_stages": scoped.timing,
-        });
-        let authorizations =
-            authorize_requests(&mut requests, |request| times.observed(request, issued_at))?;
-        let mut record = record(
-            &joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests,
-        );
-        record["economics"] = economics(&joint, &decision, &bankroll, &requests[..active], &incentives, &by_engine)?;
-        if let Some(limit) = selection_limit {
-            ev_obj["selection_limit"] = json!(limit);
-        }
-        if let Some(displaced) = displaced {
-            record["displaced_active"] = displaced;
-        }
-        if !interrupted.is_empty() {
-            ev_obj["interrupted_branches"] = json!(interrupted);
-        }
-        if !branches.is_empty() {
-            record["branches"] = Value::Array(branches);
-            record["acts"].as_array_mut().ok_or("missing decision acts")?.extend(acts);
-        }
-        record["authorizations"] = Value::Array(authorizations);
-        if !sleeve_orders.is_empty() {
-            record["order_attribution"] = json!(sleeve_orders);
-        }
-        record["system_one"] = system_one;
-        if decision.timed_out {
-            ev_obj["search_budget_hit"] = json!(true);
-        }
-        record["evidence"] = ev_obj;
-        // Only shadow prices from binding portfolio rows price the capital here.
-        let mut capital: BTreeMap<String, String> = BTreeMap::new();
-        for ((origin, account, asset), at) in &priced {
-            if !at.is_zero() {
-                capital.insert(
-                    format!(
-                        "{origin} {account} {}:{}",
-                        String::from_utf8_lossy(&asset.0),
-                        String::from_utf8_lossy(&asset.1)
-                    ),
-                    ratio(at),
+            }, |bundle| {
+                let conditional::Bundle { priced, mut requests, sleeve_orders, branches, acts, active, interrupted, selection_limit, displaced } = bundle;
+                let Priced { joint, decision, rates: priced, searches } = priced;
+                let t2 = Instant::now();
+                let t3 = t2;
+                let timing = json!({
+                    "menus": (t1 - t0).as_secs_f64(),
+                    "credal": (t1b - t1).as_secs_f64(),
+                    "searches": (t2 - t1b).as_secs_f64(),
+                    "decide": (t3 - t2).as_secs_f64(),
+                    "columns": joint.columns.len(),
+                    "scopes_kept": joint.problem.domain.scopes.len(),
+                    "menu_stages": scoped.timing,
+                });
+                let authorizations =
+                    authorize_requests(&mut requests, |request| times.observed(request, issued_at))?;
+                let mut record = record(
+                    &joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests,
                 );
-            }
-        }
-        record["capital"] = json!({
-            "searches": searches,
-            "rates_per_second": capital,
-            "ledgers": ledgers,
-            "exposure_refusals": bankroll.refusals,
-        });
-        record["observation"] = json!({
-            "series": series,
-            "laws": obs_law_count,
-            "by_engine": by_engine,
-        });
-        record["fill_laws"] = json!({
-            "kinds_counted": fill_kinds,
-            "unmeasured_orders": unmeasured,
-            "laws": fill_law_count,
-        });
-        record["rewards"] = json!({
-            "programs": programs,
-            "kinds_counted": reward_kinds,
-            "laws": reward_law_count,
-        });
-        record["sleeves"] = json!({
-            "open_lots": sleeves.open_lots.values().map(VecDeque::len).sum::<usize>(),
-            "pending_orders": sleeves.pending_orders.len(),
-            "halted": Sleeve::ALL
-                .iter()
-                .filter(|&&s| !sleeves.is_active(s))
-                .map(|s| s.name())
-                .collect::<Vec<_>>(),
-        });
-        record["zstar"] = json!({
-            "laws": zstar_law_count,
-        });
-        Ok(Made {
-            plan: None,
-            record,
-            requests,
-            equity,
-            at_ns,
-            timing,
+                record["economics"] = economics(&joint, &decision, &bankroll, &requests[..active], &incentives, &by_engine)?;
+                if let Some(limit) = selection_limit {
+                    ev_obj["selection_limit"] = json!(limit);
+                }
+                if let Some(displaced) = displaced {
+                    record["displaced_active"] = displaced;
+                }
+                if !interrupted.is_empty() {
+                    ev_obj["interrupted_branches"] = json!(interrupted);
+                }
+                if !branches.is_empty() {
+                    record["branches"] = Value::Array(branches);
+                    record["acts"].as_array_mut().ok_or("missing decision acts")?.extend(acts);
+                }
+                record["authorizations"] = Value::Array(authorizations);
+                if !sleeve_orders.is_empty() {
+                    record["order_attribution"] = json!(sleeve_orders);
+                }
+                record["system_one"] = system_one;
+                if decision.timed_out {
+                    ev_obj["search_budget_hit"] = json!(true);
+                }
+                record["evidence"] = ev_obj;
+                // Only shadow prices from binding portfolio rows price the capital here.
+                let mut capital: BTreeMap<String, String> = BTreeMap::new();
+                for ((origin, account, asset), at) in &priced {
+                    if !at.is_zero() {
+                        capital.insert(
+                            format!(
+                                "{origin} {account} {}:{}",
+                                String::from_utf8_lossy(&asset.0),
+                                String::from_utf8_lossy(&asset.1)
+                            ),
+                            ratio(at),
+                        );
+                    }
+                }
+                record["capital"] = json!({
+                    "searches": searches,
+                    "rates_per_second": capital,
+                    "ledgers": ledgers,
+                    "exposure_refusals": bankroll.refusals,
+                });
+                record["observation"] = json!({
+                    "series": series,
+                    "laws": obs_law_count,
+                    "by_engine": by_engine,
+                });
+                record["fill_laws"] = json!({
+                    "kinds_counted": fill_kinds,
+                    "unmeasured_orders": unmeasured,
+                    "laws": fill_law_count,
+                });
+                record["rewards"] = json!({
+                    "programs": programs,
+                    "kinds_counted": reward_kinds,
+                    "laws": reward_law_count,
+                });
+                record["sleeves"] = json!({
+                    "open_lots": sleeves.open_lots.values().map(VecDeque::len).sum::<usize>(),
+                    "pending_orders": sleeves.pending_orders.len(),
+                    "halted": Sleeve::ALL
+                        .iter()
+                        .filter(|&&s| !sleeves.is_active(s))
+                        .map(|s| s.name())
+                        .collect::<Vec<_>>(),
+                });
+                record["zstar"] = json!({
+                    "laws": zstar_law_count,
+                });
+                ready.send(Ok(Made {
+                    plan: None,
+                    record,
+                    requests,
+                    equity,
+                    at_ns,
+                    timing,
+                })).map_err(|_| "policy receiver stopped".to_string())
         })
     })))
 }
@@ -4204,6 +4206,8 @@ mod tests {
             "IOC unwind must emit no resting guards"
         );
 
+        conditional::assert_ready_before_straggler(priced);
+
         // A future book band supplies the missing settlement law. Even a
         // second qualifying crossing cannot sell the same inventory twice.
         let claim = ("polymarket-us".to_string(), listing_key);
@@ -4262,6 +4266,22 @@ mod tests {
         assert!(price(vec![1], false, &times, &scoped, &prior, &contingent).requests == armed.requests);
         let reversed = [branch(q(56, 100)), branch(q(55, 100))];
         assert!(price(vec![], false, &times, &scoped, &prior, &reversed).requests == armed.requests);
+        // A stronger later bid must displace an earlier bid for the same
+        // inventory, including an already profitable active decision.
+        let mut competing = [branch(q(55, 100)), branch(q(56, 100))];
+        let desk::outcome::credal::Law::World { lower, .. } = &mut competing[0].credal.laws[0]
+            else { panic!("expected settlement bound") };
+        *lower = q(6, 10);
+        let mut weaker = prior.clone();
+        weaker.laws.extend(competing[0].credal.laws.clone());
+        let preferred = price(vec![], false, &times, &scoped, &weaker, &competing);
+        assert_eq!(preferred.active, 0);
+        assert!(preferred.displaced.is_some());
+        assert!(preferred.priced.decision.units == preferred.priced.joint.hold);
+        assert!(preferred.requests == survivor.requests);
+        competing.reverse();
+        let permuted = price(vec![], false, &times, &scoped, &weaker, &competing);
+        assert!(preferred.requests == permuted.requests);
         let mut stale = InputTimes::at(&folded);
         stale.conditional_only.insert((claim.0.clone(), claim.1.clone(), true));
         let replaced = price(vec![], false, &stale, &scoped, &fill_laws, &contingent);

@@ -70,16 +70,48 @@ impl Pricing<'_> {
                 .map(|limit| limit - start.elapsed().min(limit)),
             branch.is_none() && self.force_budget_hit,
         )?;
+        // A binding-rate search can return a previous incumbent on timeout.
+        // Replay cannot infer which reprice was interrupted from that incumbent.
+        // Use the same recorded timeout path as a first-round interruption.
+        if priced.searches > 1
+            && self
+                .search_budget
+                .is_some_and(|limit| start.elapsed() >= limit)
+        {
+            return self.timeout(credal);
+        }
         if priced.decision.tier.is_some()
             && priced.joint.columns.iter().enumerate().any(|(i, col)| {
                 priced.decision.units[i] != priced.joint.hold[i] && self.unavailable(col, branch)
             })
         {
             let hold = priced.joint.hold.clone();
-            priced.decision = self.search_remaining(&mut priced.joint, &hold, start, branch)?;
+            priced.decision = self.search_remaining(
+                &mut priced.joint,
+                &hold,
+                self.search_budget.map(|limit| start + limit),
+                branch,
+            )?;
+            if priced.decision.timed_out {
+                return self.timeout(credal);
+            }
             priced.searches += 1;
         }
         Ok(priced)
+    }
+
+    fn timeout(&self, credal: &CredalSet) -> Result<Priced, String> {
+        decide_priced_with_sleeves(
+            self.scoped,
+            self.bankroll,
+            credal,
+            self.rates,
+            proposer::factored::envelope::Goal::Publish,
+            self.sleeves,
+            Some(self.sleeve_of),
+            None,
+            true,
+        )
     }
 
     fn unavailable(&self, column: &Column, branch: Option<&ConditionalLaw>) -> bool {
@@ -110,7 +142,7 @@ impl Pricing<'_> {
         &self,
         joint: &mut Joint,
         reserved: &[Q],
-        start: Instant,
+        deadline: Option<Instant>,
         branch: Option<&ConditionalLaw>,
     ) -> Result<super::Decision, String> {
         let incremental: Vec<_> = reserved
@@ -136,7 +168,7 @@ impl Pricing<'_> {
             joint,
             self.sleeves,
             &sleeves,
-            self.search_budget.map(|limit| start + limit),
+            deadline,
         );
         joint.problem.portfolio_b = remaining;
         for (index, cap) in caps {
@@ -429,7 +461,7 @@ fn select(
     while let Some((mut i, prefix, mut reserved)) = pending.pop() {
         chosen.truncate(prefix);
         while i < bids.len() && chosen.len() + bids.len() - i > best.len() {
-            if (!best.is_empty() || !chosen.is_empty()) && search.stopped() {
+            if !best.is_empty() && search.stopped() {
                 return Ok(if chosen.len() > best.len() {
                     chosen
                 } else {
@@ -467,7 +499,193 @@ fn hold(priced: &mut Priced) {
         .or_default() += 1;
 }
 
+// A ready grant can leave the valuation worker while the scoped search
+// threads wind down. The sender has no custody authority. Only the one
+// returned result can proceed to the decision WAL.
+pub(super) fn valuation(
+    concurrent: bool,
+    run: impl FnOnce(&std::sync::mpsc::Sender<Result<Made, String>>) -> Result<(), String>
+        + Send
+        + 'static,
+) -> super::Valuation {
+    Box::new(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let execute = move || {
+            if let Err(reason) = run(&tx) {
+                let _ = tx.send(Err(reason));
+            }
+        };
+        if concurrent {
+            std::thread::Builder::new()
+                .name("policy-cut".into())
+                .spawn(execute)
+                .map_err(|e| e.to_string())?;
+        } else {
+            execute();
+        }
+        rx.recv()
+            .map_err(|_| "policy search stopped without a result")?
+    })
+}
+
+enum Proposal {
+    Interrupted,
+    Hold,
+    Refused(String),
+    Qualified(Box<Bid>),
+}
+
+enum Answer {
+    Active(Box<Priced>),
+    Future(usize, Proposal),
+}
+
+impl Pricing<'_> {
+    fn propose(
+        &self,
+        index: usize,
+        affected: &BTreeSet<(&String, &Key)>,
+        start: Instant,
+        reference: &std::sync::OnceLock<Joint>,
+    ) -> Result<Proposal, String> {
+        if self
+            .search_budget
+            .is_some_and(|limit| start.elapsed() >= limit)
+        {
+            return Ok(Proposal::Interrupted);
+        }
+        let law = &self.contingent[index];
+        let credal = replace(self.branch_base, law)?;
+        let priced = self.solve(&credal, Some(law), start)?;
+        let proposal = self.classify(&priced, index, affected)?;
+        // Retain a single funding reference and release every other world
+        // graph as soon as its grant has been compiled.
+        if matches!(proposal, Proposal::Qualified(_)) {
+            if let Some(first) = reference.get() {
+                coordinates(first, &priced.joint)?;
+            } else if let Err(other) = reference.set(priced.joint) {
+                coordinates(reference.get().ok_or("missing funding reference")?, &other)?;
+            }
+        }
+        Ok(proposal)
+    }
+
+    fn classify(
+        &self,
+        priced: &Priced,
+        index: usize,
+        affected: &BTreeSet<(&String, &Key)>,
+    ) -> Result<Proposal, String> {
+        if priced.decision.timed_out {
+            return Ok(Proposal::Interrupted);
+        }
+        if priced.decision.tier.is_none() {
+            return Ok(Proposal::Hold);
+        }
+        match self.bid(priced, Some(index), affected)? {
+            Ok(bid) => Ok(Proposal::Qualified(Box::new(bid))),
+            Err(reason) => Ok(Proposal::Refused(reason)),
+        }
+    }
+}
+
+impl Answer {
+    fn qualified(&self) -> bool {
+        match self {
+            Self::Active(p) => p.decision.tier.is_some(),
+            Self::Future(_, result) => matches!(result, Proposal::Qualified(_)),
+        }
+    }
+}
+
+struct Answers {
+    active: Option<Priced>,
+    results: BTreeMap<usize, Proposal>,
+    cutoff: Option<Instant>,
+}
+
+fn collect(
+    answers: &std::sync::mpsc::Receiver<Result<Answer, String>>,
+    start: Instant,
+    budget: Option<Duration>,
+) -> Result<Answers, String> {
+    let mut active = None;
+    let mut results = BTreeMap::new();
+    let mut cutoff = None::<Instant>;
+    loop {
+        let answer = match cutoff {
+            None => match answers.recv() {
+                Ok(answer) => answer,
+                Err(_) => break,
+            },
+            Some(deadline) => {
+                let remaining = match deadline.checked_duration_since(Instant::now()) {
+                    Some(duration) => duration,
+                    None => Duration::ZERO,
+                };
+                match answers.recv_timeout(remaining) {
+                    Ok(answer) => answer,
+                    Err(
+                        std::sync::mpsc::RecvTimeoutError::Timeout
+                        | std::sync::mpsc::RecvTimeoutError::Disconnected,
+                    ) => break,
+                }
+            }
+        };
+        let answer = answer?;
+        if cutoff.is_none() && answer.qualified() {
+            cutoff = budget.map(|limit| {
+                let elapsed = start.elapsed();
+                start + limit.min(elapsed + elapsed)
+            });
+        }
+        match answer {
+            Answer::Active(priced) => active = Some(*priced),
+            Answer::Future(index, proposal) => {
+                results.insert(index, proposal);
+            }
+        }
+    }
+    Ok(Answers {
+        active,
+        results,
+        cutoff,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn assert_ready_before_straggler(priced: Priced) {
+    let (sender, answers) = std::sync::mpsc::channel();
+    assert!(priced.decision.tier.is_some());
+    assert!(sender.send(Ok(Answer::Active(Box::new(priced)))).is_ok());
+    // Keep one sender open. A collector that waits for the outstanding
+    // scenario cannot deliver the result until that sender goes away.
+    let (release, wait) = std::sync::mpsc::channel();
+    let slow = std::thread::spawn(move || {
+        if wait.recv_timeout(Duration::from_secs(2)).is_err() {
+            let _ = sender.send(Err("publication waited for a straggler".into()));
+        }
+    });
+    let ready = collect(&answers, Instant::now(), Some(Duration::ZERO)).unwrap();
+    assert!(ready.active.is_some() && ready.results.is_empty());
+    release.send(()).unwrap();
+    slow.join().unwrap();
+}
+
+#[cfg(test)]
 pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
+    let mut result = None;
+    publish(input, |bundle| {
+        result = Some(bundle);
+        Ok(())
+    })?;
+    result.ok_or_else(|| "missing price".into())
+}
+
+pub(super) fn publish(
+    input: Pricing<'_>,
+    finish: impl FnOnce(Bundle) -> Result<(), String>,
+) -> Result<(), String> {
     let start = Instant::now();
     let outputs = dependents(input.branch_base);
     let mut listings = BTreeMap::<_, BTreeSet<_>>::new();
@@ -503,65 +721,10 @@ pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
         };
         branches.push(status);
     }
-    // The active search has its own lane. Each worker sees the same
-    // unreserved cut and absolute budget, including time spent in the queue.
-    let mut results = Vec::new();
-    let reference = std::sync::OnceLock::<Joint>::new();
-    let mut priced = std::thread::scope(|scope| -> Result<Priced, String> {
-        let cores = std::thread::available_parallelism()
-            .map_err(|e| e.to_string())?
-            .get();
-        let workers = (cores - 1).max(1).min(work.len());
-        let mut handles = Vec::new();
-        for lane in 0..workers {
-            let reference = &reference;
-            let input = &input;
-            let work = &work;
-            handles.push(scope.spawn(move || {
-                let mut results = Vec::new();
-                for (index, affected) in work.iter().skip(lane).step_by(workers) {
-                    let law = &input.contingent[*index];
-                    let proposal = if input
-                        .search_budget
-                        .is_some_and(|limit| start.elapsed() >= limit)
-                    {
-                        None
-                    } else {
-                        let credal = replace(input.branch_base, law)?;
-                        let priced = input.solve(&credal, Some(law), start)?;
-                        if priced.decision.timed_out {
-                            None
-                        } else if priced.decision.tier.is_none() {
-                            Some(Ok(None))
-                        } else {
-                            let bid = input.bid(&priced, Some(*index), affected)?;
-                            // Retain only one funding reference across all workers.
-                            // Release each scenario's full world graph immediately.
-                            if let Some(first) = reference.get() {
-                                coordinates(first, &priced.joint)?;
-                            } else if let Err(other) = reference.set(priced.joint) {
-                                coordinates(
-                                    reference.get().ok_or("missing funding reference")?,
-                                    &other,
-                                )?;
-                            }
-                            Some(bid.map(Some))
-                        }
-                    };
-                    results.push((*index, proposal));
-                }
-                Ok::<_, String>(results)
-            }));
-        }
-        let active = input.solve(input.credal, None, start)?;
-        for handle in handles {
-            results.extend(handle.join().map_err(|_| "contingent search panicked")??);
-        }
-        Ok(active)
-    })?;
     if work.is_empty() {
+        let priced = input.solve(input.credal, None, start)?;
         let (requests, sleeve_orders) = input.requests(&priced, None)?;
-        return Ok(Bundle {
+        return finish(Bundle {
             priced,
             active: requests.len(),
             requests,
@@ -573,177 +736,235 @@ pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
             interrupted: input.interrupted_branches,
         });
     }
-    let joint = &priced.joint;
-    if joint
-        .problem
-        .portfolio_a
-        .coefficients
-        .iter()
-        .any(|entry| entry.column < joint.columns.len() && entry.value.is_negative())
-    {
-        return Err("a portfolio row credits unexecuted contingent proceeds".into());
-    }
-    let mut bids = Vec::new();
-    if priced.decision.tier.is_some() {
-        bids.push(input.bid(&priced, None, &BTreeSet::new())??);
-    }
-    let mut interrupted = input.interrupted_branches.clone();
-    if let Some(reference) = reference.into_inner() {
-        coordinates(joint, &reference)?;
-    }
-    for (index, proposal) in results {
-        let Some(proposal) = proposal else {
-            interrupted.push(index);
-            branches[index] = json!({"index":index,"search_budget_hit":true});
-            continue;
+
+    // Every lane sees the same cut. A completed qualified proposal gives
+    // competing lanes one observed pricing interval to return their bids.
+    // The WAL records exactly which solves were interrupted for replay.
+    let reference = std::sync::OnceLock::<Joint>::new();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = (std::thread::available_parallelism()
+        .map_err(|e| e.to_string())?
+        .get()
+        - 1)
+    .max(1)
+    .min(work.len());
+    let (send, answers) = std::sync::mpsc::channel::<Result<Answer, String>>();
+    std::thread::scope(|scope| {
+        let active_sender = send.clone();
+        let pricing = &input;
+        scope.spawn(move || {
+            let active = pricing.solve(pricing.credal, None, start);
+            let _ = active_sender.send(active.map(|p| Answer::Active(Box::new(p))));
+        });
+        for _ in 0..workers {
+            let reference = &reference;
+            let input = &input;
+            let work = &work;
+            let next = &next;
+            let sender = send.clone();
+            scope.spawn(move || {
+                while let Some((index, affected)) =
+                    work.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    let proposal = input.propose(*index, affected, start, reference);
+                    if sender
+                        .send(proposal.map(|p| Answer::Future(*index, p)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(send);
+        let Answers {
+            active,
+            mut results,
+            cutoff,
+        } = collect(&answers, start, input.search_budget)?;
+        drop(answers);
+        next.store(work.len(), std::sync::atomic::Ordering::Relaxed);
+        let incomplete = active.is_none() || results.len() < work.len();
+        let mut priced = match active {
+            Some(priced) => priced,
+            None => input.timeout(input.credal)?,
         };
-        match proposal {
-            Ok(Some(bid)) => bids.push(bid),
-            Ok(None) => continue,
-            Err(reason) => branches[index] = json!({"index":index,"refusal":reason}),
+        for (index, _) in &work {
+            results.entry(*index).or_insert(Proposal::Interrupted);
         }
-    }
-    interrupted.sort_unstable();
-    bids.sort_by(rank);
-    let mut search = Search {
-        deadline: input.search_budget.map(|limit| start + limit),
-        limit: input.selection_limit,
-        completed: 0,
-    };
-    let chosen = select(joint, &joint.hold, &bids, &mut search)?;
-    let mut reserved = joint.hold.clone();
-    for &i in &chosen {
-        reserved = combined(joint, &reserved, &bids[i])?.ok_or("invalid selection")?;
-    }
-    let mut displaced = None;
-    let mut selected = Vec::new();
-    let mut resize = Vec::new();
-    for (i, bid) in bids.into_iter().enumerate() {
-        if chosen.binary_search(&i).is_ok() {
-            selected.push(bid);
-            continue;
+        let joint = &priced.joint;
+        if joint
+            .problem
+            .portfolio_a
+            .coefficients
+            .iter()
+            .any(|entry| entry.column < joint.columns.len() && entry.value.is_negative())
+        {
+            return Err("a portfolio row credits unexecuted contingent proceeds".into());
         }
-        if let Some(index) = bid.index {
-            branches[index] = json!({"index":index,"refusal":"shared exposure or depth","qualified":true,"same_law_lower":super::ratio(&bid.gain)});
-            resize.push((index, bid.rates));
-        } else {
-            displaced = Some(json!({
-                "economics":bid.economics,
-                "same_law_lower":super::ratio(&bid.gain),
-                "alternatives":bid.orders.iter().filter(|order| !matches!(order.act,Act::Cancel{..})).filter_map(|order| order.decision.as_ref().map(|d| d.alternative)).collect::<BTreeSet<_>>(),
-                "orders":bid.orders.iter().map(|order| &order.client_order_id).collect::<Vec<_>>()
-            }));
+        let mut bids = Vec::new();
+        if priced.decision.tier.is_some() {
+            bids.push(input.bid(&priced, None, &BTreeSet::new())??);
         }
-    }
-    // Price all possible reductions against the SAME certified reserve.
-    // A resize cannot claim cash or depth ahead of another resize.
-    if !resize.is_empty() && !search.stopped() {
-        let mut smaller = Vec::new();
-        let workers = std::thread::available_parallelism()
-            .map_err(|e| e.to_string())?
-            .get();
-        for batch in resize.chunks(workers) {
-            if search.stopped() {
-                break;
+        let mut interrupted = input.interrupted_branches.clone();
+        if let Some(reference) = reference.get() {
+            coordinates(joint, reference)?;
+        }
+        for (index, proposal) in results {
+            match proposal {
+                Proposal::Interrupted => {
+                    interrupted.push(index);
+                    branches[index] = json!({"index":index,"search_budget_hit":true});
+                }
+                Proposal::Qualified(bid) => bids.push(*bid),
+                Proposal::Hold => continue,
+                Proposal::Refused(reason) => {
+                    branches[index] = json!({"index":index,"refusal":reason})
+                }
             }
-            let remaining = match search.limit {
-                Some(limit) => limit
-                    .checked_sub(search.completed)
-                    .ok_or("selection evidence out of order")?,
-                None => batch.len(),
-            };
-            let options = std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for (index, rates) in batch.iter().take(remaining) {
-                    let law = &input.contingent[*index];
-                    let affected = affected_claims(law, &outputs, &listings);
-                    let input = &input;
-                    let reserved = &reserved;
-                    handles.push(scope.spawn(move || {
-                        let credal = replace(input.branch_base, law)?;
-                        let mut residual = desk::outcome::joint::assemble(
-                            input.scoped,
-                            input.bankroll,
-                            &credal,
-                            rates,
-                        )?;
-                        coordinates(joint, &residual)?;
-                        let decision =
-                            input.search_remaining(&mut residual, reserved, start, Some(law))?;
-                        if decision.timed_out {
-                            return Ok::<_, String>(None);
-                        }
-                        let bid = if decision.tier.is_some() {
-                            let proposal = Priced {
+        }
+        interrupted.sort_unstable();
+        bids.sort_by(rank);
+        let mut search = Search {
+            deadline: cutoff,
+            limit: input.selection_limit,
+            completed: 0,
+        };
+        let chosen = select(joint, &joint.hold, &bids, &mut search)?;
+        let mut reserved = joint.hold.clone();
+        for &i in &chosen {
+            reserved = combined(joint, &reserved, &bids[i])?.ok_or("invalid selection")?;
+        }
+        let mut displaced = None;
+        let mut selected = Vec::new();
+        let mut resize = Vec::new();
+        for (i, bid) in bids.into_iter().enumerate() {
+            if chosen.binary_search(&i).is_ok() {
+                selected.push(bid);
+                continue;
+            }
+            if let Some(index) = bid.index {
+                branches[index] = json!({"index":index,"refusal":"shared exposure or depth","qualified":true,"same_law_lower":super::ratio(&bid.gain)});
+                resize.push((index, bid.rates));
+            } else {
+                displaced = Some(json!({
+                    "economics":bid.economics,
+                    "same_law_lower":super::ratio(&bid.gain),
+                    "alternatives":bid.orders.iter().filter(|order| !matches!(order.act,Act::Cancel{..})).filter_map(|order| order.decision.as_ref().map(|d| d.alternative)).collect::<BTreeSet<_>>(),
+                    "orders":bid.orders.iter().map(|order| &order.client_order_id).collect::<Vec<_>>()
+                }));
+            }
+        }
+        // Price all possible reductions against the SAME certified reserve.
+        // A resize cannot claim cash or depth ahead of another resize.
+        if incomplete && !resize.is_empty() {
+            search.limit = Some(search.completed);
+        }
+        if !resize.is_empty() && !search.stopped() {
+            let mut smaller = Vec::new();
+            let workers = std::thread::available_parallelism()
+                .map_err(|e| e.to_string())?
+                .get();
+            for batch in resize.chunks(workers) {
+                if search.stopped() {
+                    break;
+                }
+                let remaining = match search.limit {
+                    Some(limit) => limit
+                        .checked_sub(search.completed)
+                        .ok_or("selection evidence out of order")?,
+                    None => batch.len(),
+                };
+                let options = std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for (index, rates) in batch.iter().take(remaining) {
+                        let law = &input.contingent[*index];
+                        let affected = affected_claims(law, &outputs, &listings);
+                        let input = &input;
+                        let reserved = &reserved;
+                        handles.push(scope.spawn(move || {
+                            let credal = replace(input.branch_base, law)?;
+                            let mut residual = desk::outcome::joint::assemble(
+                                input.scoped,
+                                input.bankroll,
+                                &credal,
+                                rates,
+                            )?;
+                            coordinates(joint, &residual)?;
+                            let decision = input.search_remaining(
+                                &mut residual,
+                                reserved,
+                                cutoff,
+                                Some(law),
+                            )?;
+                            let priced = Priced {
                                 joint: residual,
                                 decision,
                                 rates: rates.clone(),
                                 searches: 1,
                             };
-                            Some(input.bid(&proposal, Some(*index), &affected)?)
-                        } else {
-                            None
-                        };
-                        Ok(Some(bid))
-                    }));
+                            input.classify(&priced, *index, &affected)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().map_err(|_| "resize worker panicked")?)
+                        .collect::<Result<Vec<_>, String>>()
+                })?;
+                for option in options {
+                    match option {
+                        Proposal::Interrupted => {
+                            search.limit = Some(search.completed);
+                            break;
+                        }
+                        Proposal::Qualified(bid) => smaller.push(*bid),
+                        Proposal::Hold | Proposal::Refused(_) => {}
+                    }
+                    search.completed += 1;
                 }
-                handles
-                    .into_iter()
-                    .map(|handle| handle.join().map_err(|_| "resize worker panicked")?)
-                    .collect::<Result<Vec<_>, String>>()
-            })?;
-            for option in options {
-                let Some(bid) = option else {
-                    search.limit = Some(search.completed);
-                    break;
-                };
-                search.completed += 1;
-                if let Some(Ok(bid)) = bid {
-                    smaller.push(bid);
+            }
+            smaller.sort_by(rank);
+            if !smaller.is_empty() && !search.stopped() {
+                let chosen = select(joint, &reserved, &smaller, &mut search)?;
+                for (i, bid) in smaller.into_iter().enumerate() {
+                    if chosen.binary_search(&i).is_ok() {
+                        selected.push(bid);
+                    }
                 }
             }
         }
-        smaller.sort_by(rank);
-        if !smaller.is_empty() && !search.stopped() {
-            let chosen = select(joint, &reserved, &smaller, &mut search)?;
-            for (i, bid) in smaller.into_iter().enumerate() {
-                if chosen.binary_search(&i).is_ok() {
-                    selected.push(bid);
-                }
+        selected.sort_by_key(|bid| bid.index);
+        if priced.decision.tier.is_some() && !selected.iter().any(|bid| bid.index.is_none()) {
+            hold(&mut priced);
+        }
+        let mut out = Bundle {
+            priced,
+            selection_limit: search.limit,
+            displaced,
+            requests: vec![],
+            sleeve_orders: vec![],
+            active: 0,
+            interrupted,
+            branches,
+            acts: vec![],
+        };
+        for bid in selected {
+            if let Some(index) = bid.index {
+                out.branches[index] = json!({
+                    "index":index, "valid_until_ns":input.contingent[index].valid_until_ns,
+                    "economics":bid.economics,
+                    "orders": bid.orders.iter().map(|o| &o.client_order_id).collect::<Vec<_>>(),
+                    "same_law_lower":super::ratio(&bid.gain),
+                });
+                out.acts.extend(bid.acts);
+            } else {
+                out.active = bid.orders.len();
             }
+            out.requests.extend(bid.orders);
+            out.sleeve_orders.extend(bid.attribution);
         }
-    }
-    selected.sort_by_key(|bid| bid.index);
-    if priced.decision.tier.is_some() && !selected.iter().any(|bid| bid.index.is_none()) {
-        hold(&mut priced);
-    }
-    let mut out = Bundle {
-        priced,
-        selection_limit: search.limit,
-        displaced,
-        requests: vec![],
-        sleeve_orders: vec![],
-        active: 0,
-        interrupted,
-        branches,
-        acts: vec![],
-    };
-    for bid in selected {
-        if let Some(index) = bid.index {
-            out.branches[index] = json!({
-                "index":index, "valid_until_ns":input.contingent[index].valid_until_ns,
-                "economics":bid.economics,
-                "orders": bid.orders.iter().map(|o| &o.client_order_id).collect::<Vec<_>>(),
-                "same_law_lower":super::ratio(&bid.gain),
-            });
-            out.acts.extend(bid.acts);
-        } else {
-            out.active = bid.orders.len();
-        }
-        out.requests.extend(bid.orders);
-        out.sleeve_orders.extend(bid.attribution);
-    }
-    Ok(out)
+        finish(out)
+    })
 }
 
 #[derive(Serialize, Deserialize)]
