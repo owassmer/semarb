@@ -273,9 +273,9 @@ fn parse_architecture(
     architecture.check()?;
     Ok(architecture)
 }
-/// The step sizes a run takes (`latent::world::Rates`): `--rate` the reader's, `--head-rate` the
-/// rest of the network's, `--warmup` the steps both rise over, `--clip` the largest global gradient
-/// norm a step takes, where stated.
+/// The step sizes a run takes (`latent::world::Rates`): `--rate` the reader's, zero fixing the
+/// reader and its pooling for the run, `--head-rate` the rest of the network's, `--warmup` the steps
+/// both rise over, `--clip` the largest global gradient norm a step takes, where stated.
 fn parse_rates(fields: &mut BTreeMap<String, String>) -> Result<latent::world::Rates, String> {
     let mut number = |flag: &str, default: &str| -> String {
         match fields.remove(flag) {
@@ -296,7 +296,10 @@ fn parse_rates(fields: &mut BTreeMap<String, String>) -> Result<latent::world::R
         Some(clip) => Some(clip.parse::<f32>().map_err(|_| "invalid --clip")?),
         None => None,
     };
-    if [reader, heads].iter().any(|r| *r <= 0. || !r.is_finite())
+    if reader < 0.
+        || !reader.is_finite()
+        || heads <= 0.
+        || !heads.is_finite()
         || clip.is_some_and(|c| c <= 0. || !c.is_finite())
     {
         return Err("invalid optimizer settings".into());

@@ -1,5 +1,5 @@
 use super::{
-    network::{floats, World},
+    network::{floats, Coder, World},
     value, Estimate, History, Lineage, Measure, Native, Observation, Processor, Query, Target,
 };
 use crate::number::{float_of, float_of_usize, index_of};
@@ -30,6 +30,10 @@ pub struct Example {
 /// network's (fresh heads, maps and filters), the steps over which both rise in proportion from
 /// none to theirs, and, where stated, the largest global gradient norm a step takes before its
 /// gradient is scaled down to it.
+///
+/// A reader rate of zero fixes the reader and its pooling for the run: every step and every read
+/// takes its texts' readings from one coder of those weights, found kept or read once, so no window
+/// is read in a step and the readings a pass kept stay the network's own.
 #[derive(Clone, Copy, Debug)]
 pub struct Rates {
     pub reader: f64,
@@ -84,6 +88,9 @@ pub struct Trainer {
     cached: Mutex<CachedState>,
     /// Where readings are kept across runs (`readings`), where the run keeps them.
     readings: Option<std::path::PathBuf>,
+    /// Where the run fixed its reader and pooling (a reader rate of zero): the coder of those
+    /// weights its steps and reads take each text's reading from.
+    fixed: Option<Arc<Coder>>,
 }
 impl Trainer {
     pub fn new(
@@ -104,15 +111,33 @@ impl Trainer {
             device,
             cached: Mutex::new(None),
             readings: None,
+            fixed: None,
         })
     }
-    /// Keep every reading the history's coder makes under `root`, and find there every reading an
-    /// earlier run of the same weights kept (`readings`).
+    /// Keep every reading the history's coder makes under `root`, and the coder of a run that fixes
+    /// its reader, and find there every reading an earlier run of the same weights kept
+    /// (`readings`).
     pub fn keep_readings(&mut self, root: &std::path::Path) {
         self.readings = Some(root.to_path_buf());
     }
     pub fn lineage(&self) -> &Lineage {
         &self.lineage
+    }
+    /// Fix the reader and its pooling for the rest of the run, as a step at a reader rate of zero
+    /// does: from here every read takes its texts' readings from one coder of these weights.
+    pub fn fix_reader(&mut self) -> Result<(), String> {
+        if self.fixed.is_none() {
+            self.fixed = Some(Arc::new(self.net.valid().coder(self.readings.as_deref())?));
+        }
+        Ok(())
+    }
+    /// Where this run fixed its reader: the digest its readings are kept under, where they are
+    /// kept, and how many readings its coder read and how many it found kept.
+    pub fn fixed_readings(&self) -> Option<(Option<[u8; 32]>, u64, u64)> {
+        self.fixed.as_ref().map(|coder| {
+            let (read, found) = coder.counts();
+            (coder.kept_under(), read, found)
+        })
     }
     /// What a set of examples written with these weights states of them: `checkpoint` is the
     /// file they were resumed from, where they were.
@@ -162,6 +187,7 @@ impl Trainer {
         }
         let first = &queries.first().ok_or("empty reads")?.observation;
         let model = self.net.valid();
+        let fixed = self.fixed.as_deref();
         // Cache only an inference value for this exact immutable observation;
         // neither gradient propagation nor an optimizer step uses the cache.
         let prepared = if queries.iter().all(|q| Arc::ptr_eq(first, &q.observation)) {
@@ -171,13 +197,13 @@ impl Trainer {
             };
             let id = Arc::downgrade(first);
             if cache.as_ref().is_none_or(|(key, _)| !key.ptr_eq(&id)) {
-                *cache = Some((id, model.state(&[first])?));
+                *cache = Some((id, model.state_with(&[first], fixed)?));
             }
             cache.as_ref().map(|(_, z)| z.clone())
         } else {
             None
         };
-        model.predict(&queries.iter().collect::<Vec<_>>(), prepared)
+        model.predict(&queries.iter().collect::<Vec<_>>(), prepared, fixed)
     }
     pub fn distribution(&self, domain: &Native) -> Result<Vec<f32>, String> {
         self.validate_cut(domain.cut()?)?;
@@ -225,12 +251,22 @@ impl Trainer {
         rates: &Rates,
         semantics: Option<(&str, &supervision::Batch)>,
     ) -> Result<TrainingStats, String> {
-        if [rates.reader, rates.heads]
-            .iter()
-            .any(|rate| *rate <= 0. || !rate.is_finite())
+        if rates.reader < 0.
+            || !rates.reader.is_finite()
+            || rates.heads <= 0.
+            || !rates.heads.is_finite()
             || rates.clip.is_some_and(|c| c <= 0. || !c.is_finite())
         {
             return Err("invalid training step".into());
+        }
+        let fixing = rates.reader == 0.;
+        if fixing {
+            if semantics.is_some() || examples.iter().any(|e| matches!(e.target, Target::Reading(_))) {
+                return Err("a lesson teaches the reader, which this run fixes".into());
+            }
+            self.fix_reader()?;
+        } else if self.fixed.is_some() {
+            return Err("this run fixed its reader, so no step teaches it".into());
         }
         let (stats, mut gradients) = self.differentiate(through, examples, semantics)?;
         // The reader's gradients and the rest's, each scaled down together where the step's
@@ -246,6 +282,17 @@ impl Trainer {
         };
         self.net.reader.visit(&mut reader);
         let reader = reader.into;
+        if fixing {
+            let mut pooling = Moved {
+                from: &mut gradients,
+                into: GradientsParams::new(),
+                scale,
+            };
+            self.net.pool.visit(&mut pooling);
+            if !reader.is_empty() || !pooling.into.is_empty() {
+                return Err("a fixed reader took a gradient".into());
+            }
+        }
         let mut rest = Moved {
             from: &mut gradients,
             into: GradientsParams::new(),
@@ -269,7 +316,9 @@ impl Trainer {
                 poisoned.into_inner().take();
             }
         }
-        self.net = self.opt.step(rates.reader * ramp, self.net.clone(), reader);
+        if !fixing {
+            self.net = self.opt.step(rates.reader * ramp, self.net.clone(), reader);
+        }
         self.net = self.opt.step(rates.heads * ramp, self.net.clone(), rest);
         self.lineage.steps += 1;
         self.lineage.through = Some(through);
@@ -443,7 +492,7 @@ impl Trainer {
         let all_states = if unique.is_empty() {
             None
         } else {
-            Some(self.net.state(&unique)?)
+            Some(self.net.state_with(&unique, self.fixed.as_deref())?)
         };
         let gather = |indices: Vec<i64>| -> Result<Tensor<2>, String> {
             let states = all_states

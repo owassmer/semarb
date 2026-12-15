@@ -135,6 +135,10 @@ pub struct Report {
     pub timing: serde_json::Value,
     /// What recall cost and how near the exhaustive ranking it came (`latent::world::RecallCensus`).
     pub recall: serde_json::Value,
+    /// `fit`: the segments trained on and, where the held-out window chose them, the tape it left
+    /// after their cut; whether the reader was fixed or taught, and a fixed reader's readings read
+    /// and found.
+    pub fit: serde_json::Value,
     pub changes: u64,
     pub last_seq: Option<u64>,
     pub training_examples: u64,

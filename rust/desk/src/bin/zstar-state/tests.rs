@@ -565,7 +565,8 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
         checkpoint: root.join("fit.pack"),
         report: root.join("fit.json"),
         device: "flex".into(),
-        train_segments: segments,
+        train: super::fit::Split::Segments(segments),
+        readings: None,
         epochs: 1,
         batch: 2,
         rates: latent::world::Rates::flat(0.00001),
@@ -587,6 +588,45 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
     assert_eq!(fitted["trained_through"], end);
     assert_eq!(fitted["predictions"], 0);
     assert!(root.join("fit.pack").exists());
+    assert_eq!(fitted["fit"]["reader"], "taught");
+    // At a reader rate of zero the reader and its pooling are fixed: the step teaches neither and
+    // takes each text's reading from one coder of their weights, kept under `readings`, so the next
+    // fixed fit of the same weights reads no text and finds every reading the first read.
+    let readings = root.join("readings");
+    let fit_fixed = |name: &str| -> Result<Value, Box<dyn std::error::Error>> {
+        super::fit::run(super::fit::FitOptions {
+            rows: root.join("set"),
+            reader: reader.clone(),
+            checkpoint: root.join(format!("{name}.pack")),
+            report: root.join(format!("{name}.json")),
+            device: "flex".into(),
+            train: super::fit::Split::Segments(segments),
+            readings: Some(readings.clone()),
+            epochs: 1,
+            batch: 2,
+            rates: latent::world::Rates {
+                reader: 0.,
+                heads: 0.0003,
+                warmup: 0,
+                clip: Some(1.),
+            },
+            resume: None,
+            architecture,
+        })?;
+        Ok(serde_json::from_slice(&fs::read(root.join(format!("{name}.json")))?)?)
+    };
+    let first = fit_fixed("fixed")?;
+    assert_eq!(first["steps"], 1);
+    assert_eq!(first["trained_through"], end);
+    assert_eq!(first["reader_gradient_batches"], 0, "a fixed reader takes no gradient");
+    assert_eq!(first["fit"]["reader"], "fixed");
+    let read = first["fit"]["readings_read"].as_u64().ok_or("the readings read")?;
+    assert!(read > 0, "the first fixed fit reads each of its texts once");
+    assert_eq!(first["fit"]["readings_found"], 0);
+    let second = fit_fixed("fixed-again")?;
+    assert_eq!(second["fit"]["readings_read"], 0, "the next reads none");
+    assert_eq!(second["fit"]["readings_found"], read, "and finds every reading the first read");
+    assert_eq!(second["readings"], first["readings"], "under the same coder");
     // Training on more segments than the set holds is refused.
     assert!(super::fit::run(super::fit::FitOptions {
         rows: root.join("set"),
@@ -594,7 +634,8 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
         checkpoint: root.join("past.pack"),
         report: root.join("past.json"),
         device: "flex".into(),
-        train_segments: segments + 1,
+        train: super::fit::Split::Segments(segments + 1),
+        readings: None,
         epochs: 1,
         batch: 2,
         rates: latent::world::Rates::flat(0.00001),
@@ -980,5 +1021,43 @@ fn settlement_lessons_train_the_reader_in_the_one_step() -> Result<(), Box<dyn s
     let total: f32 = probabilities.iter().sum();
     assert!((total - 1.).abs() < 1e-4, "{total}");
     assert!(!trainer.version().is_empty());
+    Ok(())
+}
+
+/// A held-out window chooses the most training segments whose cut leaves it, by the segments'
+/// maturity stamps, and leaves at least one segment out; a set too short for it is refused, and so
+/// are stamps that fall. `fit` states exactly one of the two splits, and keeps readings only for a
+/// run whose reader is fixed.
+#[test]
+fn a_fit_holds_out_tape_by_time_and_keeps_readings_only_with_its_reader_fixed() -> Result<(), String> {
+    use super::fit::{split_at, FitOptions, Split};
+    let stamps = [10, 20, 30, 100];
+    assert_eq!(split_at(&stamps, 70)?, Some(3), "30 to 100 leaves 70");
+    assert_eq!(split_at(&stamps, 71)?, Some(2), "20 to 100 leaves 80");
+    assert_eq!(split_at(&stamps, 90)?, Some(1));
+    assert_eq!(split_at(&stamps, 91)?, None, "no cut leaves 91");
+    assert_eq!(split_at(&[5], 1)?, None, "one segment leaves none out");
+    assert!(split_at(&[10, 5], 1).is_err(), "stamps that fall");
+    assert!(split_at(&[], 1).is_err());
+    let parse = |extra: &[&str]| {
+        let mut args: Vec<String> = ["--rows", "set", "--reader", "r", "--checkpoint", "c", "--report", "j"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        args.extend(extra.iter().map(|s| (*s).to_owned()));
+        FitOptions::parse(args.into_iter())
+    };
+    assert!(parse(&[]).is_err(), "neither split");
+    assert!(parse(&["--train-segments", "2", "--held-out-ns", "60"]).is_err(), "both splits");
+    assert!(parse(&["--held-out-ns", "0"]).is_err());
+    assert!(parse(&["--held-out-ns", "60", "--readings", "kept"]).is_err(), "readings for a taught reader");
+    assert!(parse(&["--held-out-ns", "60", "--rate", "-1"]).is_err());
+    let fixed = parse(&["--held-out-ns", "60", "--rate", "0", "--readings", "kept"])?;
+    assert!(matches!(fixed.train, Split::HeldOut(60)));
+    assert_eq!(fixed.readings, Some(PathBuf::from("kept")));
+    assert!(fixed.rates.reader <= 0.);
+    let taught = parse(&["--train-segments", "2"])?;
+    assert!(matches!(taught.train, Split::Segments(2)));
+    assert!(taught.readings.is_none());
     Ok(())
 }

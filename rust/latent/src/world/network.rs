@@ -166,6 +166,13 @@ impl Block {
                 .forward(gelu(self.expand.forward(self.second.forward(y))))
     }
 }
+// classified(measured_machine): window tokens a training step reads with the reader's gradient
+/// The longest window a training step reads with the reader's gradient. Under the gradient's graph
+/// a window keeps its attention maps through the step, 12 heads by its length squared in each of
+/// 12 layers: by their shapes, about 0.45 GB at 512 tokens and 29 GB at the 4,096 a governing
+/// document's windows run to, past the L4's 23 GB. A fit on 2002Z's set ran out of device memory at
+/// the same step twice before this bound, with 6.2 GB of the card free.
+const GRADIENT_TOKENS: usize = 512;
 /// One pooled reader vector per group of texts `[groups, HIDDEN]`: each distinct text pooled by
 /// learned attention over its tokens, a group's texts averaged, an empty group zero.
 ///
@@ -176,7 +183,13 @@ impl Block {
 /// logit, so a document of many windows is pooled as attention over all its tokens without ever
 /// holding them at once. The groups' averages are one product with the matrix of which texts each
 /// group holds.
-fn pool_texts(reader: &Reader, pool: &Linear, groups: &[&[Text]], device: &Device) -> Result<Tensor<2>, String> {
+fn pool_texts(
+    reader: &Reader,
+    pool: &Linear,
+    groups: &[&[Text]],
+    device: &Device,
+    gradient: Option<usize>,
+) -> Result<Tensor<2>, String> {
     let mut index = BTreeMap::<[u8; 32], usize>::new();
     let mut unique_tokens = Vec::<&[u32]>::new();
     for group in groups {
@@ -205,21 +218,57 @@ fn pool_texts(reader: &Reader, pool: &Linear, groups: &[&[Text]], device: &Devic
     let mut place = vec![None; windows.len()];
     let (mut maxima, mut sums, mut weighted) = (Vec::new(), Vec::new(), Vec::new());
     let mut made = 0;
-    for batch in reader.states_padded(&windows)? {
+    // A batch's windows pooled by `pool`, on the device the batch was read on: `of` names each
+    // row's window among all of them. Each row's largest logit, its weights' sum and its weighted
+    // states.
+    let mut take = |pool: &Linear, batch: reading::governance::Padded, of: &[usize]| {
         let [rows, padded, _] = batch.states.dims();
         let mut unread = vec![0f32; rows * padded];
         for (row, (window, len)) in batch.rows.iter().enumerate() {
             unread[row * padded + len..(row + 1) * padded].fill(f32::NEG_INFINITY);
-            place[*window] = Some(made + row);
+            place[of[*window]] = Some(made + row);
         }
-        let unread = Tensor::<3>::from_data(TensorData::new(unread, [rows, padded, 1]), device);
+        made += rows;
+        let on = batch.states.device();
+        let unread = Tensor::<3>::from_data(TensorData::new(unread, [rows, padded, 1]), &on);
         let logits = pool.forward(batch.states.clone()) + unread;
         let largest = logits.clone().max_dim(1);
         let weights = (logits - largest.clone()).exp();
-        sums.push(weights.clone().sum_dim(1).reshape([rows, 1]));
-        weighted.push((weights * batch.states).sum_dim(1).reshape([rows, HIDDEN]));
-        maxima.push(largest.reshape([rows, 1]));
-        made += rows;
+        [
+            largest.reshape([rows, 1]),
+            weights.clone().sum_dim(1).reshape([rows, 1]),
+            (weights * batch.states).sum_dim(1).reshape([rows, HIDDEN]),
+        ]
+    };
+    // A training step takes the reader's gradient through every window of at most `gradient`
+    // tokens. A longer window (a governing document read whole) it reads with the reader's inner
+    // weights, which record no graph, one window at a time: its attention maps go a layer at a
+    // time, as an inference read's do, where under the gradient's graph every layer's would stay
+    // until the window was read (`GRADIENT_TOKENS`). Its figures join the step as constants. A read
+    // with no gradient (`None`) reads every window in padded batches.
+    let (taught, forward): (Vec<usize>, Vec<usize>) = (0..windows.len())
+        .partition(|&w| gradient.is_none_or(|limit| windows[w].len() <= limit));
+    let taught_windows: Vec<&[u32]> = taught.iter().map(|&w| windows[w]).collect();
+    for batch in reader.states_padded(&taught_windows)? {
+        let [largest, sum, sum_states] = take(pool, batch, &taught);
+        maxima.push(largest);
+        sums.push(sum);
+        weighted.push(sum_states);
+    }
+    if !forward.is_empty() {
+        let (inner, inner_pool) = (reader.valid(), pool.valid());
+        for &w in &forward {
+            for batch in inner.states_padded(&[windows[w]])? {
+                let rows = batch.states.dims()[0];
+                let constant = |t: Tensor<2>, width: usize| -> Result<Tensor<2>, String> {
+                    Ok(Tensor::from_data(TensorData::new(floats(t)?, [rows, width]), device))
+                };
+                let [largest, sum, sum_states] = take(&inner_pool, batch, &[w]);
+                maxima.push(constant(largest, 1)?);
+                sums.push(constant(sum, 1)?);
+                weighted.push(constant(sum_states, HIDDEN)?);
+            }
+        }
     }
     let (maxima, sums, weighted) = (
         Tensor::cat(maxima, 0),
@@ -315,8 +364,10 @@ impl Coder {
     pub fn kept_under(&self) -> Option<[u8; 32]> {
         self.kept.as_ref().map(|kept| *kept.coder())
     }
-    /// Each group's text code.
-    pub(super) fn codes(&self, groups: &[&[Text]]) -> Result<Vec<Code>, String> {
+    /// Each group's mean reading, `[groups, HIDDEN]` row-major: each distinct text's pooled reading
+    /// held, found kept or read now and kept, and a group's texts averaged as `pool_texts` averages
+    /// them, an empty group zero.
+    pub(super) fn means(&self, groups: &[&[Text]]) -> Result<Vec<f32>, String> {
         let mut held = match self.held.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -358,7 +409,7 @@ impl Coder {
         if !unread.is_empty() {
             let alone: Vec<[Text; 1]> = unread.iter().map(|u| [u.text.clone()]).collect();
             let alone: Vec<&[Text]> = alone.iter().map(|one| one.as_slice()).collect();
-            let vectors = floats(pool_texts(&self.reader, &self.pool, &alone, &self.device)?)?;
+            let vectors = floats(pool_texts(&self.reader, &self.pool, &alone, &self.device, None)?)?;
             let (whole, rest) = vectors.as_chunks::<HIDDEN>();
             if !rest.is_empty() || whole.len() != unread.len() {
                 return Err("readings of the wrong width".into());
@@ -387,6 +438,11 @@ impl Coder {
             }
         }
         drop(held);
+        Ok(means)
+    }
+    /// Each group's text code.
+    pub(super) fn codes(&self, groups: &[&[Text]]) -> Result<Vec<Code>, String> {
+        let means = self.means(groups)?;
         // The code map on the host, row by row in one order: a code is the same on every device and
         // in every run, and a coder whose readings are all found never touches the device.
         let (rows, rest) = means.as_chunks::<HIDDEN>();
@@ -455,7 +511,7 @@ impl Coder {
             let (call, after) = rest.split_at(take);
             let alone: Vec<[Text; 1]> = call.iter().map(|(_, text)| [(*text).clone()]).collect();
             let alone: Vec<&[Text]> = alone.iter().map(|one| one.as_slice()).collect();
-            let vectors = floats(pool_texts(&self.reader, &self.pool, &alone, &self.device)?)?;
+            let vectors = floats(pool_texts(&self.reader, &self.pool, &alone, &self.device, None)?)?;
             let (whole, left) = vectors.as_chunks::<HIDDEN>();
             if !left.is_empty() || whole.len() != call.len() {
                 return Err("readings of the wrong width".into());
@@ -561,7 +617,7 @@ pub(super) struct World {
     /// The reader's compositional heads: span, relation and composer, which score a listing's
     /// readings over its governing text. Trained in the same step as everything else.
     pub semantic: SemanticHeads,
-    pool: Linear,
+    pub(super) pool: Linear,
     text: Linear,
     /// Learned unconstrained parameters for continuous-time exponential filter decay
     /// rates (`lambda_k = softplus(log_rates[k]) + eps` in s^-1). Width is `Architecture::scales`.
@@ -920,6 +976,13 @@ impl World {
         })
     }
     pub fn state(&self, rows: &[&Observation]) -> Result<Tensor<2>, String> {
+        self.state_with(rows, None)
+    }
+    /// The rows' states, their texts read through the reader as it stands, or, where `fixed` is
+    /// given, a coder of this network's reader and pooling: then each text's reading is the coder's,
+    /// found kept or read once, and the step reads it as a constant, so neither the reader nor its
+    /// pooling takes a gradient and no window is read in the step.
+    pub fn state_with(&self, rows: &[&Observation], fixed: Option<&Coder>) -> Result<Tensor<2>, String> {
         if rows.is_empty() {
             return Err("empty state batch".into());
         }
@@ -962,7 +1025,13 @@ impl World {
         if keyed {
             groups.extend(rows.iter().map(|o| o.statements.as_slice()));
         }
-        let read = pool_texts(&self.reader, &self.pool, &groups, &device)?;
+        let read = match fixed {
+            Some(coder) => Tensor::<2>::from_data(
+                TensorData::new(coder.means(&groups)?, [groups.len(), HIDDEN]),
+                &device,
+            ),
+            None => pool_texts(&self.reader, &self.pool, &groups, &device, Some(GRADIENT_TOKENS))?,
+        };
         let statements = keyed.then(|| read.clone().narrow(0, n, n));
         tokens.push(self.text.forward(read.narrow(0, 0, n)));
         let width = self.text.weight.val().dims()[1];
@@ -1059,7 +1128,13 @@ impl World {
             1,
         ))
     }
-    pub fn forward(&self, qs: &[&Query], prepared: Option<Tensor<2>>) -> Result<Tensor<2>, String> {
+    /// The reads' outputs, their states' texts read as [`Self::state_with`] reads them.
+    pub fn forward(
+        &self,
+        qs: &[&Query],
+        prepared: Option<Tensor<2>>,
+        fixed: Option<&Coder>,
+    ) -> Result<Tensor<2>, String> {
         let d = self.device();
         let z = if let Some(z) = prepared {
             z.repeat_dim(0, qs.len())
@@ -1079,7 +1154,7 @@ impl World {
                     });
                 index.push(crate::number::index_of(*slot));
             }
-            let states = self.state(&unique)?;
+            let states = self.state_with(&unique, fixed)?;
             if unique.len() == qs.len() {
                 states
             } else {
@@ -1091,12 +1166,14 @@ impl World {
         };
         self.forward_raw(qs, z)
     }
+    /// The reads' estimates, their states' texts read as [`Self::state_with`] reads them.
     pub fn predict(
         &self,
         qs: &[&Query],
         prepared: Option<Tensor<2>>,
+        fixed: Option<&Coder>,
     ) -> Result<Vec<Estimate>, String> {
-        let raw = floats(self.forward(qs, prepared)?)?;
+        let raw = floats(self.forward(qs, prepared, fixed)?)?;
         qs.iter()
             .zip(raw.as_chunks::<9>().0)
             .map(|(q, x)| {
@@ -1387,6 +1464,103 @@ mod tests {
         Ok(())
     }
 
+    /// A training step reads a window longer than its gradient bound with the reader's inner weights:
+    /// what it pools is what a read with no bound pools, to rounding, and such a window records no
+    /// graph at all, while one within the bound carries the pooling's gradient.
+    #[test]
+    fn a_long_window_is_read_forward_only_in_a_step() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::path::PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+        let device = Device::flex().autodiff();
+        let reader = Reader::load(&path, device.clone())?;
+        let pool = linear(HIDDEN, 1, &device);
+        let (short, long) = (text(1, 3), text(2, 70));
+        let both: Vec<&[Text]> = vec![std::slice::from_ref(&short), std::slice::from_ref(&long)];
+        let free = floats(pool_texts(&reader, &pool, &both, &device, None)?)?;
+        let bounded = floats(pool_texts(&reader, &pool, &both, &device, Some(64))?)?;
+        let furthest = free
+            .iter()
+            .zip(&bounded)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(furthest < 1e-5, "a bounded read pools what an unbounded one does, to {furthest}");
+        let read = |text: &Text| -> Result<Tensor<2>, String> {
+            let group: Vec<&[Text]> = vec![std::slice::from_ref(text)];
+            pool_texts(&reader, &pool, &group, &device, Some(64))
+        };
+        assert!(!read(&long)?.is_tracked(), "a window past the bound records no graph");
+        let grads = read(&short)?.sum().backward();
+        assert!(pool.weight.val().grad(&grads).is_some(), "a window within it carries the gradient");
+        Ok(())
+    }
+
+    /// A row with these sources and nothing else, for a network of `scales` filters.
+    fn sourced(sources: Vec<Text>, scales: usize) -> Observation {
+        Observation {
+            cut: 1,
+            at: view::Stamp {
+                wall_ns: 1,
+                monotonic_ns: 1,
+            },
+            listing: (b"test".to_vec(), b"fixed".to_vec()),
+            origin: "test".into(),
+            book_seq: None,
+            sources,
+            missing_sources: 0,
+            one_in: 1,
+            bid: None,
+            ask: None,
+            last_print: None,
+            payout_limit: None,
+            settlement_scale: None,
+            reference_scale: None,
+            quotes: [None, None, None],
+            latest: Arc::new([0.; F]),
+            neighbors: Arc::new(Vec::new()),
+            statements: Vec::new(),
+            declaration: Arc::new([0.; F]),
+            variance: Arc::new([0.; F]),
+            filtered: Arc::new(vec![[0.; F]; scales]),
+            filtered_grad: Arc::new(vec![[0.; F]; scales]),
+            filter_rates: Arc::new(vec![1.; scales]),
+            own: Arc::new([0.; F]),
+            touch: [0.; TOUCH],
+        }
+    }
+
+    /// A network whose reader is fixed reads its rows' texts through a coder of its reader and
+    /// pooling: the states are those its own read of the texts gives, to rounding, and through them
+    /// no gradient reaches the reader or the pooling, while one reaches the text map above them.
+    #[test]
+    fn a_fixed_reader_reads_through_its_coder_what_it_reads_itself() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::path::PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+        let device = crate::world::device("flex")?;
+        let network = World::new(Reader::load(&path, device.clone())?, &device, Architecture::default());
+        let scales = network.log_rates.val().dims()[0];
+        let texts = [text(1, 3), text(2, 70), text(3, 200)];
+        let rows = [
+            sourced(vec![texts[0].clone(), texts[1].clone()], scales),
+            sourced(vec![texts[2].clone(), texts[0].clone(), texts[0].clone()], scales),
+            sourced(Vec::new(), scales),
+        ];
+        let rows: Vec<&Observation> = rows.iter().collect();
+        let coder = network.valid().coder(None)?;
+        let own = floats(network.valid().state(&rows)?)?;
+        let fixed = floats(network.valid().state_with(&rows, Some(&coder))?)?;
+        assert_eq!(own.len(), fixed.len());
+        let furthest = own.iter().zip(&fixed).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let largest = own.iter().map(|x| x.abs()).fold(0f32, f32::max);
+        assert!(furthest <= 1e-4 * largest.max(1.), "fixed states off by {furthest} of {largest}");
+        assert_eq!(coder.counts(), (3, 0), "each distinct text read once");
+        let grads = network.state_with(&rows, Some(&coder))?.sum().backward();
+        assert!(network.text.weight.val().grad(&grads).is_some(), "the text map learns");
+        assert!(network.pool.weight.val().grad(&grads).is_none(), "the pooling does not");
+        assert!(
+            burn::optim::GradientsParams::from_grads(grads, &network.reader).is_empty(),
+            "nor the reader"
+        );
+        Ok(())
+    }
+
     /// Texts pooled a padded batch at a time are the texts pooled one at a time: each group's
     /// vector is the average, over its texts, of the text's own tokens' states under the text's
     /// own attention, whatever lengths share a batch, however a text recurs, for a document longer
@@ -1429,7 +1603,7 @@ mod tests {
             expected.extend(mean);
         }
         let slices: Vec<&[Text]> = groups.iter().map(Vec::as_slice).collect();
-        let pooled = floats(pool_texts(&reader, &pool, &slices, &device)?)?;
+        let pooled = floats(pool_texts(&reader, &pool, &slices, &device, None)?)?;
         assert_eq!(pooled.len(), expected.len());
         let mut furthest = 0f32;
         let mut largest = 0f32;
