@@ -633,7 +633,10 @@ impl Public {
         if cat.book_meta.get(&key) == Some(&meta) {
             return;
         }
-        let origins = cat.origins_of_key.remove(&key).unwrap_or_default();
+        let Some(origins) = cat.origins_of_key.remove(&key) else {
+            cat.book_meta.insert(key, meta);
+            return;
+        };
         for origin in &origins {
             self.remove_book(&(origin.clone(), key.clone()));
         }
