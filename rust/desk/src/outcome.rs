@@ -119,6 +119,8 @@ enum Instrument {
 #[derive(Clone)]
 pub struct Leg {
     pub origin: String,
+    /// Set at book binding and retained on quantity changes and liquidation.
+    pub account: Option<String>,
     pub listing: Key,
     pub side: Side,
     pub mode: LimitMode,
@@ -224,6 +226,7 @@ impl Leg {
         }
         Ok(Self {
             origin: from_origin,
+            account: None,
             listing: rail_key,
             side: Side::Buy,
             mode: LimitMode::IOC,
@@ -248,6 +251,7 @@ impl Leg {
         }
         Ok(Self {
             origin: order.origin,
+            account: None,
             listing: order.listing,
             side: order.side,
             mode: order.mode,
@@ -264,7 +268,7 @@ impl Leg {
     /// multi-asset deliveries.
     pub fn close_leg(&self, quantity: &Q, limit: &Q, mode: LimitMode) -> Result<Self, String> {
         let rev_side = opposite(self.side);
-        match &self.instrument {
+        let mut close = match &self.instrument {
             Instrument::Claim(venue, settlement) => {
                 if self.closing {
                     return Err("a closing leg does not open a claim to close".into());
@@ -298,7 +302,14 @@ impl Leg {
             Instrument::Transfer { .. } => {
                 Err("a treasury transfer is reversed by an explicit return transfer".into())
             }
-        }
+        }?;
+        close.account.clone_from(&self.account);
+        Ok(close)
+    }
+
+    pub fn in_account(mut self, account: &str) -> Self {
+        self.account = Some(account.to_owned());
+        self
     }
 
     /// Clone this leg with a scaled order quantity (for on-grid portfolio sizing).

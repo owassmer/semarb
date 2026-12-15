@@ -14,7 +14,7 @@
 //!   (`insufficient_buying_power`).
 use std::collections::BTreeMap;
 
-use capture::orders::{admit, wire_request, Local};
+use capture::orders::{admit, admit_with_overlay, wire_request, Local, PendingIntent};
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::name::{Agreement, Quantity, Scoped};
 use exact::num::{PosMag, Sign, Q};
@@ -158,7 +158,16 @@ fn coinbase_cde_future_routes_through_recourse_subaccount_and_enforces_bounds() 
     // Positive: 1 contract of SHP-20DEC30-CDE (`contract_size = 10000`, notional $33.00 + fee)
     // routes to `<spot>:fcm` via declared Recourse, keeps Coinbase HTTP body clean, and admits
     // against `$104.99` `futures_buying_power`.
-    let req_ok = make_req("cde-buy-1", Some(fcm_account.clone()), OrderIntent::BuyLong, "1");
+    let listing = folded.view.listing(&cde_listing).expect("future terms");
+    let at = view::terms::utc_from_wall_ns(stamp.wall_ns);
+    let choose = |accounts| intake::clearing::clearing_account(
+        &folded.view, "coinbase", &listing, &at, accounts,
+    );
+    let selected = choose([spot_account.as_str(), fcm_account.as_str()]).expect("declared clearing route");
+    assert_eq!(selected, fcm_account);
+    assert_eq!(choose([fcm_account.as_str(), spot_account.as_str()]), Ok(selected));
+    assert!(choose([spot_account.as_str(), spot_account.as_str()]).is_err());
+    let req_ok = make_req("cde-buy-1", Some(selected.to_owned()), OrderIntent::BuyLong, "1");
     let wire_ok = wire_request(folded, &req_ok, &local).expect("wire_request builds CDE order");
     assert_eq!(wire_ok["account"].as_str(), Some(fcm_account.as_str()));
     assert!(
@@ -176,6 +185,27 @@ fn coinbase_cde_future_routes_through_recourse_subaccount_and_enforces_bounds() 
         "unexpected CDE debit: {}",
         admitted.worst_debit
     );
+
+    // A wallet order not yet reflected in the fold can consume FCM collateral.
+    // Its final rejection releases that exposure immediately.
+    let mut pending = PendingIntent {
+        seq: folded.view.cut_u64(),
+        origin: "coinbase".into(),
+        account: spot_account.clone(),
+        client_order_id: "wallet-buy".into(),
+        asset: exact::name::Asset::of(Scoped::of(b"asset", b"USDC")),
+        worst_debit: dec("100"),
+        listing_code: None,
+        liquidity: None,
+        released: false,
+        acted: false,
+    };
+    let Err(blocked) = admit_with_overlay(folded, std::slice::from_ref(&pending), &wire_ok, &local) else {
+        panic!("wallet and FCM spent the same collateral");
+    };
+    assert_eq!(blocked.reason, "pending_shared_collateral");
+    pending.released = true;
+    assert!(admit_with_overlay(folded, &[pending], &wire_ok, &local).is_ok());
 
     // Adversarial 1: 4 contracts ($132.52 > $104.99 futures_buying_power) -> insufficient_buying_power.
     let req_big = make_req("cde-buy-4", Some(fcm_account.clone()), OrderIntent::BuyLong, "4");

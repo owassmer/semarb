@@ -164,11 +164,15 @@ impl Alternative {
 
     pub fn id(&self) -> AlternativeId {
         let mut h = Sha256::new();
-        h.update(b"semarb:alternative:v2");
+        h.update(b"semarb:alternative:v3");
         h.update([self.kind.tag()]);
         h.update(self.legs.len().to_le_bytes());
         for (leg, lot) in self.legs.iter().zip(&self.lots) {
             field(&mut h, leg.origin.as_bytes());
+            h.update([u8::from(leg.account.is_some())]);
+            if let Some(account) = &leg.account {
+                field(&mut h, account.as_bytes());
+            }
             field(&mut h, &leg.listing.0);
             field(&mut h, &leg.listing.1);
             h.update([
@@ -286,12 +290,13 @@ impl Menu {
 /// A market the desk can act on at this cut: its displayed book, the terms it
 /// trades under and, for a claim, the settlement terms it pays under.
 struct LiveBook {
+    account: String,
     origin: String,
     agreement: Agreement,
     key: Key,
     listing: view::state::Listing,
-    bids: Vec<BookLevel>,
-    asks: Vec<BookLevel>,
+    bids: Arc<[BookLevel]>,
+    asks: Arc<[BookLevel]>,
     venue: Arc<Venue>,
     settlement: Option<Arc<Settlement>>,
     lot: PosQ,
@@ -300,15 +305,17 @@ struct LiveBook {
     admits_sell: bool,
 }
 
-/// One market's book as the desk can act on it, or why it cannot.
-fn live_book(
+/// One alternative per eligible clearing account. They share every
+/// displayed route, including when fee schedules differ.
+fn live_books(
     view: &View,
+    bankroll: &BankrollState,
     compiler: &mut Compiler,
     origin: &str,
     agreement: &Agreement,
-    bids: Vec<BookLevel>,
-    asks: Vec<BookLevel>,
-) -> Result<LiveBook, String> {
+    bids: Arc<[BookLevel]>,
+    asks: Arc<[BookLevel]>,
+) -> Result<Vec<Result<LiveBook, String>>, String> {
     if !listing_active(view, origin, agreement) {
         return Err("book: listing not open for trading".into());
     }
@@ -318,31 +325,39 @@ fn live_book(
     let listing = view
         .listing(agreement)
         .ok_or("book: no listing declaration")?;
-    let (venue, lot, tick, units, admits_sell) =
-        Fold::venue(view, origin, agreement).map_err(|e| format!("book: venue terms: {e}"))?;
-    let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
-    let settlement = match &venue {
-        Venue::Claim(_) => Some(Arc::new(
-            compiler
-                .compile(view, &listing)
-                .map_err(|e| format!("book: settlement terms: {e}"))?,
-        )),
-        Venue::Delivery(..) => None,
+    let at = view.current_utc().ok_or("book: no clock")?;
+    let eligible = bankroll.pools.iter().filter(|p| p.origin == origin).map(|p| p.account.as_str());
+    let accounts = intake::clearing::clearing_accounts(view, origin, &listing, &at, eligible)
+        .map_err(|reason| format!("book: {reason}"))?;
+    let for_account = |account: &str| {
+        let (venue, lot, tick, units, admits_sell) =
+            Fold::venue_for(view, origin, &listing, Some(account)).map_err(|e| format!("book: venue terms: {e}"))?;
+        let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
+        let settlement = match &venue {
+            Venue::Claim(_) => Some(Arc::new(
+                compiler
+                    .compile(view, &listing)
+                    .map_err(|e| format!("book: settlement terms: {e}"))?,
+            )),
+            Venue::Delivery(..) => None,
+        };
+        Ok(LiveBook {
+            account: account.to_owned(),
+            origin: origin.to_owned(),
+            agreement: agreement.clone(),
+            key: scoped_key(agreement.id()),
+            listing: listing.clone(),
+            bids: bids.clone(),
+            asks: asks.clone(),
+            venue: Arc::new(venue),
+            settlement,
+            lot,
+            tick,
+            units,
+            admits_sell,
+        })
     };
-    Ok(LiveBook {
-        origin: origin.to_owned(),
-        agreement: agreement.clone(),
-        key: scoped_key(agreement.id()),
-        listing,
-        bids,
-        asks,
-        venue: Arc::new(venue),
-        settlement,
-        lot,
-        tick,
-        units,
-        admits_sell,
-    })
+    Ok(accounts.into_iter().map(for_account).collect())
 }
 
 /// One order bound to a live book: the leg, its least fill, and the displayed levels it takes.
@@ -369,7 +384,7 @@ fn bind_leg(
     let leg = match &m.settlement {
         Some(s) => Leg::claim(order, m.venue.clone(), s.clone()),
         None => Leg::delivery(order, m.venue.clone()),
-    }?;
+    }?.in_account(&m.account);
     let mut uses = Vec::new();
     if mode.immediate() {
         let levels = if side == Side::Buy { &m.asks } else { &m.bids };
@@ -504,7 +519,7 @@ fn surplus_basket(
         }
         if let (Some(p_min), Some(p_max)) = (p_min, p_max) {
             let mut long_possible = false;
-            for l in &m.asks {
+            for l in m.asks.iter() {
                 let f = fee_floor(m, &l.price)?;
                 if l.price.add(&f).compare(&p_min) == Cmp::Less {
                     long_possible = true;
@@ -512,7 +527,7 @@ fn surplus_basket(
             }
             let mut short_possible = false;
             if m.admits_sell {
-                for l in &m.bids {
+                for l in m.bids.iter() {
                     let f = fee_floor(m, &l.price)?;
                     if l.price.sub(&f).compare(&p_max) == Cmp::Greater {
                         short_possible = true;
@@ -532,7 +547,7 @@ fn surplus_basket(
             .ok_or("bracket book's claim is not in its scope's worlds")?;
         columns.push(ci);
         let mut asks = Vec::with_capacity(m.asks.len());
-        for l in &m.asks {
+        for l in m.asks.iter() {
             asks.push(
                 BracketLevel::new(l.price.clone(), l.qty.clone(), fee_floor(m, &l.price)?)
                     .map_err(|e| e.to_string())?,
@@ -540,7 +555,7 @@ fn surplus_basket(
         }
         let mut bids = Vec::new();
         if m.admits_sell {
-            for l in &m.bids {
+            for l in m.bids.iter() {
                 bids.push(
                     BracketLevel::new(l.price.clone(), l.qty.clone(), fee_floor(m, &l.price)?)
                         .map_err(|e| e.to_string())?,
@@ -629,12 +644,12 @@ fn working_leg(
     compiler: &mut Compiler,
     order: &super::world::WorkingOrder,
 ) -> Result<(Leg, Option<Arc<Settlement>>), String> {
-    let (venue, ..) = Fold::venue(view, &order.origin, &order.listing)
-        .map_err(|e| format!("working order: venue terms: {e}"))?;
-    let venue = Arc::new(venue.map_err(|e| format!("working order: venue terms: {e}"))?);
     let listing = view
         .listing(&order.listing)
         .ok_or("working order: no listing declaration")?;
+    let (venue, ..) = Fold::venue_for(view, &order.origin, &listing, Some(&order.account))
+        .map_err(|e| format!("working order: venue terms: {e}"))?;
+    let venue = Arc::new(venue.map_err(|e| format!("working order: venue terms: {e}"))?);
     let o = Order {
         origin: order.origin.clone(),
         listing: scoped_key(order.listing.id()),
@@ -651,9 +666,9 @@ fn working_leg(
                     .compile(view, &listing)
                     .map_err(|e| format!("working order: settlement terms: {e}"))?,
             );
-            Ok((Leg::claim(o, venue.clone(), settlement.clone())?, Some(settlement)))
+            Ok((Leg::claim(o, venue.clone(), settlement.clone())?.in_account(&order.account), Some(settlement)))
         }
-        Venue::Delivery(..) => Ok((Leg::delivery(o, venue.clone())?, None)),
+        Venue::Delivery(..) => Ok((Leg::delivery(o, venue.clone())?.in_account(&order.account), None)),
     }
 }
 
@@ -847,7 +862,7 @@ impl Scoped {
         // book and the same listing's top quote are one market, full first.
         let mut markets: Vec<LiveBook> = Vec::new();
         let mut seen: BTreeSet<(String, Key)> = BTreeSet::new();
-        let mut take = |origin: &str, agreement: &Agreement, bids: Vec<BookLevel>, asks: Vec<BookLevel>| {
+        let mut take = |origin: &str, agreement: &Agreement, bids: Arc<[BookLevel]>, asks: Arc<[BookLevel]>| {
             if !acting.contains(origin) {
                 *refusals
                     .entry(format!("book: no funded pool at its origin ({origin})"))
@@ -857,9 +872,18 @@ impl Scoped {
             if !seen.insert((origin.to_owned(), scoped_key(agreement.id()))) {
                 return;
             }
-            match live_book(view, compiler, origin, agreement, bids, asks) {
-                Ok(m) => markets.push(m),
-                Err(reason) => *refusals.entry(reason).or_default() += 1,
+            let alternatives = match live_books(view, bankroll, compiler, origin, agreement, bids, asks) {
+                Ok(books) => books,
+                Err(reason) => {
+                    *refusals.entry(reason).or_default() += 1;
+                    return;
+                }
+            };
+            for book in alternatives {
+                match book {
+                    Ok(m) => markets.push(m),
+                    Err(reason) => *refusals.entry(reason).or_default() += 1,
+                }
             }
         };
         for cell in &cells {
@@ -876,13 +900,13 @@ impl Scoped {
         lap("books", &mut timing);
         // Claim nodes: books first, then held claims and working orders with no book.
         let mut nodes: Vec<Node> = (0..markets.len()).map(Node::Book).collect();
-        let mut book_index: BTreeMap<(String, Key), usize> = BTreeMap::new();
+        let mut book_index: BTreeMap<view::state::AccountKey, usize> = BTreeMap::new();
         for (i, m) in markets.iter().enumerate() {
-            book_index.insert((m.origin.clone(), m.key.clone()), i);
+            book_index.insert((m.origin.clone(), m.account.clone(), m.key.clone()), i);
         }
         let mut holding_node = Vec::with_capacity(bankroll.holdings.len());
         for (h, held) in bankroll.holdings.iter().enumerate() {
-            match book_index.get(&(held.origin.clone(), held.holding.listing.clone())) {
+            match book_index.get(&(held.origin.clone(), held.account.clone(), held.holding.listing.clone())) {
                 Some(&i) => holding_node.push(i),
                 None => {
                     nodes.push(Node::Held(h));
@@ -899,7 +923,7 @@ impl Scoped {
                     continue;
                 }
             };
-            let node = match book_index.get(&(leg.origin.clone(), leg.listing.clone())) {
+            let node = match book_index.get(&(leg.origin.clone(), order.account.clone(), leg.listing.clone())) {
                 Some(&i) => i,
                 None => {
                     nodes.push(Node::Working(o));
@@ -953,7 +977,11 @@ impl Scoped {
                     Node::Held(h) => bankroll.holdings[*h].holding.listing.clone(),
                     Node::Working(o) => scoped_key(bankroll.working_orders[*o].listing.id()),
                 };
-                claim_nodes.entry(key).or_default().push(i);
+                let equivalent = claim_nodes.entry(key).or_default();
+                if let Some(&other) = equivalent.first() {
+                    comps.union(i, other);
+                }
+                equivalent.push(i);
             }
         }
         for factor in lowered.factors.iter().chain(&lowered.credal_factors) {
@@ -1223,7 +1251,7 @@ impl Scoped {
             for held in holdings
                 .iter()
                 .map(|&h| &bankroll.holdings[h])
-                .filter(|h| h.origin == m.origin && h.holding.listing == m.key)
+                .filter(|h| h.origin == m.origin && h.account == m.account && h.holding.listing == m.key)
             {
                 let exit = opposite(held.holding.side);
                 if exit == Side::Sell && !m.admits_sell {
@@ -1240,7 +1268,7 @@ impl Scoped {
                     (&m.bids, Rounding::Down)
                 };
                 let mut available = Q::zero();
-                for level in levels {
+                for level in levels.iter() {
                     available = available.add(&level.qty);
                     let qty = held.holding.quantity.min(&available);
                     let limit = round.apply(&m.tick, &level.price);
@@ -1377,7 +1405,7 @@ impl Scoped {
                             pool_cash = bankroll
                                 .pools
                                 .iter()
-                                .find(|pool| pool.origin == p.origin && pool.asset == p.asset)
+                                .find(|pool| pool.origin == p.origin && pool.account == m.account && pool.asset == p.asset)
                                 .map(|pool| pool.available_cash.sub(&pool.maintenance_floor));
                         }
                     }
@@ -1474,11 +1502,12 @@ fn max_lots_posmag(q: &Q) -> Opt<PosMag> {
     }
 }
 
-fn vertex(vertices: &mut Vec<(String, Key)>, origin: &str, asset: Key) -> usize {
-    match vertices.iter().position(|(o, a)| o == origin && *a == asset) {
+fn vertex(vertices: &mut Vec<view::state::AccountKey>, book: &LiveBook, asset: Key) -> usize {
+    let key = (book.origin.clone(), book.account.clone(), asset);
+    match vertices.iter().position(|v| v == &key) {
         Some(idx) => idx,
         None => {
-            vertices.push((origin.to_owned(), asset));
+            vertices.push(key);
             vertices.len() - 1
         }
     }
@@ -1495,15 +1524,15 @@ fn circuits(
     refusals: &mut BTreeMap<String, u64>,
 ) -> Vec<Alternative> {
     let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
-    let mut vertices: Vec<(String, Key)> = Vec::new();
+    let mut vertices: Vec<view::state::AccountKey> = Vec::new();
     let mut arcs: Vec<ConvArc> = Vec::new();
     let mut arc_legs: Vec<(Leg, PosQ, Vec<RouteUse>)> = Vec::new();
     for (res_idx, m) in markets.iter().enumerate() {
         let Venue::Delivery(_, exch) = &*m.venue else {
             continue;
         };
-        let base_v = vertex(&mut vertices, &m.origin, scoped_key(exch.base.id()));
-        let quote_v = vertex(&mut vertices, &m.origin, scoped_key(exch.quote.id()));
+        let base_v = vertex(&mut vertices, m, scoped_key(exch.base.id()));
+        let quote_v = vertex(&mut vertices, m, scoped_key(exch.quote.id()));
         for (side, level, from, to) in [
             (Side::Buy, m.asks.first(), quote_v, base_v),
             (Side::Sell, m.bids.first(), base_v, quote_v),
@@ -1599,11 +1628,11 @@ fn circuits(
     let Some(&first) = envelope.circuit.first() else {
         return Vec::new();
     };
-    let (start_origin, start_asset) = &vertices[arcs[first].from];
+    let (start_origin, start_account, start_asset) = &vertices[arcs[first].from];
     let available = bankroll
         .pools
         .iter()
-        .find(|p| &p.origin == start_origin && &p.asset == start_asset)
+        .find(|p| &p.origin == start_origin && &p.account == start_account && &p.asset == start_asset)
         .map(|p| p.available_cash.clone());
     let sized = match size_circuit(&arcs, &envelope.circuit, available.as_ref()) {
         Ok(Some(sized)) => sized,

@@ -1866,6 +1866,61 @@ fn prepare_request_bytes(
     }
 }
 
+/// A not-yet-folded order must constrain the very same funding coordinates
+/// as an open order in the keeper. A different currency on the same account
+/// or a recourse-linked account can invalidate the available figure.
+fn check_pending_funding(
+    view: &View,
+    origin: &str,
+    account: &str,
+    asset: &Asset,
+    debit: &Q,
+    overlay: &[&PendingIntent],
+) -> Result<(), Refusal> {
+    let mut total = debit.clone();
+    let groups = std::cell::LazyCell::new(|| view.collateral_groups());
+    for pending in overlay {
+        if pending.released || !pending.worst_debit.is_positive() {
+            continue;
+        }
+        if pending.origin == origin && pending.account == account && pending.asset == *asset {
+            total = total.add(&pending.worst_debit);
+        } else if (pending.origin == origin && pending.account == account)
+            || groups.iter().any(|group| {
+                group.contains(&(origin, account))
+                    && group.contains(&(pending.origin.as_str(), pending.account.as_str()))
+            })
+        {
+            return Err(Refusal::recorded(account, "pending_shared_collateral"));
+        }
+    }
+    match view.check_funded(origin, account, asset, &total) {
+        Funded::Admits { .. } => Ok(()),
+        Funded::Short { .. } => Err(Refusal::recorded(account, "insufficient_buying_power")),
+        Funded::Invalid { .. } => Err(Refusal::recorded(account, "balance_unproven")),
+    }
+}
+
+fn check_clearing_account(
+    view: &View,
+    origin: &str,
+    account: &str,
+    wire: &DecodedOrderWire,
+    at: &UtcInstant,
+) -> Result<(), Refusal> {
+    let Some((_, law)) = view.capital_environment_term(origin, at) else {
+        return Err(Refusal::recorded(account, "missing_venue_terms"));
+    };
+    if law.account_routes.is_empty() {
+        return Ok(());
+    }
+    let listing = view.resolved_listing_by_code(origin, &wire.listing_code)
+        .ok_or_else(|| Refusal::recorded(account, "missing_listing"))?;
+    intake::clearing::clearing_account(view, origin, &listing, at, [account])
+        .map_err(|_| Refusal::recorded(account, "listing_account_mismatch"))?;
+    Ok(())
+}
+
 /// Direct-byte custody admission equivalent to [`admit_with_overlay_and_cell`] for live
 /// [`PreparedSubmission`] requests, avoiding intermediate `serde_json::Value` trees and redundant
 /// wire-body re-decoding while enforcing identical conservation, funding, shard, lifecycle,
@@ -2018,25 +2073,7 @@ fn admit_prepared_with_overlay_and_cell(
         ) {
             return Err(Refusal::recorded(account, "account_conservation_refused"));
         }
-        let pending_debit = active_overlay
-            .iter()
-            .filter(|pending| {
-                !pending.released
-                    && pending.origin == origin
-                    && pending.account == account
-                    && pending.asset == asset
-            })
-            .fold(Q::zero(), |sum, pending| sum.add(&pending.worst_debit));
-        let total_debit = effective_debit.add(&pending_debit);
-        match view.check_funded(origin, account, &asset, &total_debit) {
-            Funded::Admits { .. } => {}
-            Funded::Short { .. } => {
-                return Err(Refusal::recorded(account, "insufficient_buying_power"));
-            }
-            Funded::Invalid { .. } => {
-                return Err(Refusal::recorded(account, "balance_unproven"));
-            }
-        }
+        check_pending_funding(view, origin, account, &asset, &effective_debit, &active_overlay)?;
     }
 
     let mut listing_code = None;
@@ -2046,6 +2083,7 @@ fn admit_prepared_with_overlay_and_cell(
         let Some((ref wire, _, _)) = prep.decoded else {
             return Err(Refusal::recorded(account, "missing_order_body"));
         };
+        check_clearing_account(view, origin, account, wire, &now_utc)?;
         let our_shard = view.listing_param_scalar(origin, &wire.listing_code, b"exchange_index");
         let pending_shard_debit = match our_shard.as_ref() {
             Some(shard) => active_overlay
@@ -2553,31 +2591,14 @@ pub fn admit_with_overlay_and_cell(
             return Err(Refusal::recorded(account, "account_conservation_refused"));
         }
 
-        let pending_debit = active_overlay
-            .iter()
-            .filter(|pending| {
-                !pending.released
-                    && pending.origin == origin
-                    && pending.account == account
-                    && pending.asset == asset
-            })
-            .fold(Q::zero(), |sum, pending| sum.add(&pending.worst_debit));
-        let total_debit = effective_debit.add(&pending_debit);
-        match view.check_funded(origin, account, &asset, &total_debit) {
-            Funded::Admits { .. } => {}
-            Funded::Short { .. } => {
-                return Err(Refusal::recorded(account, "insufficient_buying_power"));
-            }
-            Funded::Invalid { .. } => {
-                return Err(Refusal::recorded(account, "balance_unproven"));
-            }
-        }
+        check_pending_funding(view, origin, account, &asset, &effective_debit, &active_overlay)?;
     }
 
     let mut listing_code = None;
     if let Some(raw_body) = req.get("body") {
         if !is_cancel {
             if let Ok(wire) = decode_order_wire(origin, raw_body, folded) {
+                check_clearing_account(view, origin, account, &wire, &now_utc)?;
                 let our_shard =
                     view.listing_param_scalar(origin, &wire.listing_code, b"exchange_index");
                 let pending_shard_debit = match our_shard.as_ref() {
@@ -4488,6 +4509,7 @@ mod tests {
             tape: None,
         };
         let law = view::CapitalEnvironmentSpec {
+            account_routes: Vec::new(),
             statement_entity: None,
             hosts: [("api.venue.example", "production"), ("demo.venue.example", "demo")]
                 .into_iter()

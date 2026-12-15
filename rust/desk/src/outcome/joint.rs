@@ -196,6 +196,7 @@ fn in_numeraire(
     bankroll: &BankrollState,
     world: &WorldPoint,
     origin: &str,
+    account: Option<&str>,
     asset: &Key,
     amount: &Q,
 ) -> Result<Q, String> {
@@ -205,7 +206,7 @@ fn in_numeraire(
     if let Some(mark) = world.asset_marks.iter().find(|m| &m.asset == asset) {
         return Ok(amount.mul(&mark.rate_in_numeraire));
     }
-    let k = bankroll.pool_index(origin, asset)?;
+    let k = bankroll.pool_index(origin, account, asset)?;
     Ok(amount.mul(&bankroll.pools[k].numeraire_rate))
 }
 
@@ -224,7 +225,7 @@ fn resolution_of(domain: &WorldDomain, world: &WorldPoint, leg: &Leg) -> Result<
 /// The time context of a scope's flows: now, each pool's rate, and the enclosure precision.
 struct Clock<'a> {
     now: &'a UtcInstant,
-    rates: &'a BTreeMap<(String, Key), Q>,
+    rates: &'a BTreeMap<view::state::AccountKey, Q>,
     precision: Q,
     zero: Q,
 }
@@ -276,8 +277,8 @@ fn leg_cash(
     let release = leg_release(clock, domain, w, leg)?;
     let mut cash = Q::zero();
     for p in &postings {
-        let value = in_numeraire(bankroll, world, &p.origin, &p.asset, &p.amount)?;
-        let rate = rate_of(clock.rates, &p.origin, &p.asset, &clock.zero);
+        let value = in_numeraire(bankroll, world, &p.origin, leg.account.as_deref(), &p.asset, &p.amount)?;
+        let rate = rate_of(clock.rates, &p.origin, leg.account.as_deref(), &p.asset, &clock.zero);
         let now = match p.due {
             Due::Execution | Due::Epoch => value,
             Due::Settlement(_) => discounted(&value, release.as_ref(), rate, &clock.precision)?,
@@ -292,8 +293,8 @@ fn leg_cash(
         };
         if let Some(award) = forgone {
             let asset = leg.asset()?;
-            let value = in_numeraire(bankroll, world, &leg.origin, &asset, &award)?;
-            let rate = rate_of(clock.rates, &leg.origin, &asset, &clock.zero);
+            let value = in_numeraire(bankroll, world, &leg.origin, leg.account.as_deref(), &asset, &award)?;
+            let rate = rate_of(clock.rates, &leg.origin, leg.account.as_deref(), &asset, &clock.zero);
             cash = cash.add(&discounted(&value.neg(), release.as_ref(), rate, &clock.precision)?);
         }
     }
@@ -328,9 +329,9 @@ fn held_wealth(
             }
         };
         let asset = view::scoped_key(held.settlement.asset.id());
-        let value = in_numeraire(bankroll, world, &held.origin, &asset, &paid)?;
+        let value = in_numeraire(bankroll, world, &held.origin, Some(&held.account), &asset, &paid)?;
         let release = release_seconds(clock.now, &menu.domain.claims[i], &world.basis_tags[i])?;
-        let rate = rate_of(clock.rates, &held.origin, &asset, &clock.zero);
+        let rate = rate_of(clock.rates, &held.origin, Some(&held.account), &asset, &clock.zero);
         wealth = wealth.add(&discounted(&value, release.as_ref(), rate, &clock.precision)?);
     }
     Ok(wealth.over(Sign::Pos, total))
@@ -482,8 +483,9 @@ fn discounted(amount: &Q, seconds: Option<&Q>, rate: &Q, precision: &Q) -> Resul
 
 /// The pool rate a flow into `origin`'s `asset` is discounted at: its measured rate, or zero
 /// where none has been measured.
-fn rate_of<'a>(rates: &'a BTreeMap<(String, Key), Q>, origin: &str, asset: &Key, zero: &'a Q) -> &'a Q {
-    match rates.get(&(origin.to_owned(), asset.clone())) {
+fn rate_of<'a>(rates: &'a BTreeMap<view::state::AccountKey, Q>, origin: &str, account: Option<&str>, asset: &Key, zero: &'a Q) -> &'a Q {
+    let Some(account) = account else { return zero };
+    match rates.get(&(origin.to_owned(), account.to_owned(), asset.clone())) {
         Some(rate) => rate,
         None => zero,
     }
@@ -495,7 +497,7 @@ fn reservation(bankroll: &BankrollState, unit: &[Leg]) -> Result<Vec<Q>, String>
     for leg in unit {
         for p in leg.reserve()? {
             if p.amount.is_negative() {
-                let k = bankroll.pool_index(&p.origin, &p.asset)?;
+                let k = bankroll.pool_index(&p.origin, leg.account.as_deref(), &p.asset)?;
                 reserved[k] = reserved[k].add(&p.amount.neg());
             }
         }
@@ -514,7 +516,7 @@ fn tick_value(bankroll: &BankrollState, total: &PosQ, leg: &Leg) -> Option<Q> {
     let rate = if asset == bankroll.numeraire {
         Q::one()
     } else {
-        let Ok(k) = bankroll.pool_index(&leg.origin, &asset) else {
+        let Ok(k) = bankroll.pool_index(&leg.origin, leg.account.as_deref(), &asset) else {
             return None;
         };
         bankroll.pools[k].numeraire_rate.clone()
@@ -665,7 +667,7 @@ pub fn assemble(
     scoped: &Scoped,
     bankroll: &BankrollState,
     credal: &CredalSet,
-    rates: &BTreeMap<(String, Key), Q>,
+    rates: &BTreeMap<view::state::AccountKey, Q>,
 ) -> Result<Joint, String> {
     let total = bankroll.total_liquid_numeraire()?;
     let mut refusals: BTreeMap<String, u64> = scoped.refusals.clone();
@@ -734,6 +736,17 @@ pub fn assemble(
         }
     }
 
+    // A leg carried from an account-free constructor may only be bound
+    // implicitly if its funding coordinate is unique.
+    for column in &mut columns {
+        for leg in &mut column.unit {
+            if leg.account.is_none() {
+                let k = bankroll.pool_index(&leg.origin, None, &leg.asset()?)?;
+                leg.account = Some(bankroll.pools[k].account.clone());
+            }
+        }
+    }
+
     // Portfolio rows: each column's units, each pool's budget, each route and resource.
     let mut rows = Rows {
         entries: BTreeMap::new(),
@@ -760,6 +773,32 @@ pub fn assemble(
         pool_rows[k] = Some(r);
         for (c, debits) in reserved.iter().enumerate() {
             rows.add(r, c, debits[k].clone());
+        }
+    }
+    // Margin buying power may be backed by several wallets. Each native
+    // budget still binds separately, and together they draw on the same
+    // owned funds. Keeping a working order consumes the same row.
+    for group in &bankroll.shared {
+        let mut owned = Q::zero();
+        let mut capacity = Q::zero();
+        let mut costs = vec![Q::zero(); columns.len()];
+        for &k in group {
+            let pool = &bankroll.pools[k];
+            let mut kept = Q::zero();
+            for (c, column) in columns.iter().enumerate() {
+                kept = kept.add(&reserved[c][k].mul(&column.hold));
+                costs[c] = costs[c].add(&reserved[c][k].mul(&pool.numeraire_rate));
+            }
+            owned = owned.add(&bankroll.owned_cash(pool, &kept).mul(&pool.numeraire_rate));
+            capacity = capacity.max(&pool.available_cash.add(&kept).mul(&pool.numeraire_rate));
+        }
+        if costs.iter().any(Q::is_positive) {
+            let row = rows.row(owned.max(&capacity));
+            for (c, cost) in costs.into_iter().enumerate() {
+                if cost.is_positive() {
+                    rows.add(row, c, cost);
+                }
+            }
         }
     }
     // Shared depth: one inventory for the cut, every column's uses per unit.
@@ -929,10 +968,10 @@ pub fn assemble(
                             continue;
                         };
                         let part = amount.mul(&leg.quantity).over(Sign::Pos, &whole);
-                        let rate = rate_of(clock.rates, &leg.origin, asset, &clock.zero);
+                        let rate = rate_of(clock.rates, &leg.origin, leg.account.as_deref(), asset, &clock.zero);
                         let mut cash = Vec::with_capacity(worlds);
                         for world in &menu.domain.worlds {
-                            let value = in_numeraire(bankroll, world, &leg.origin, asset, &part)?;
+                            let value = in_numeraire(bankroll, world, &leg.origin, leg.account.as_deref(), asset, &part)?;
                             cash.push(
                                 discounted(&value, release.as_ref(), rate, &clock.precision)?
                                     .over(Sign::Pos, &total),
@@ -1118,13 +1157,11 @@ pub fn assemble(
 
     // Free wealth: every pool's cash, held again where working orders already reserve it.
     let mut free = Q::zero();
-    for pool in &bankroll.pools {
-        free = free.add(&pool.available_cash.mul(&pool.numeraire_rate));
-    }
-    for (c, column) in columns.iter().enumerate() {
-        for (k, pool) in bankroll.pools.iter().enumerate() {
-            free = free.add(&reserved[c][k].mul(&column.hold).mul(&pool.numeraire_rate));
-        }
+    for (k, pool) in bankroll.pools.iter().enumerate() {
+        let kept = columns.iter().enumerate().fold(Q::zero(), |sum, (c, column)| {
+            sum.add(&reserved[c][k].mul(&column.hold))
+        });
+        free = free.add(&bankroll.owned_cash(pool, &kept).mul(&pool.numeraire_rate));
     }
     let native = columns.len();
     let n_rows = rows.bounds.len();
@@ -1400,7 +1437,7 @@ pub struct Priced {
     pub joint: Joint,
     pub decision: Decision,
     /// The rate, per second, each pool's flows were discounted at in `joint`.
-    pub rates: BTreeMap<(String, Key), Q>,
+    pub rates: BTreeMap<view::state::AccountKey, Q>,
     /// The searches made: one, where no pool's budget binds.
     pub searches: usize,
 }
@@ -1414,7 +1451,7 @@ fn binding_rates(
     joint: &Joint,
     decision: &Decision,
     bankroll: &BankrollState,
-) -> Result<BTreeMap<(String, Key), Q>, String> {
+) -> Result<BTreeMap<view::state::AccountKey, Q>, String> {
     let mut out = BTreeMap::new();
     for (k, pool) in bankroll.pools.iter().enumerate() {
         let Some(row) = joint.pool_rows[k] else {
@@ -1451,7 +1488,7 @@ fn binding_rates(
             .over(Sign::Pos, &per_numeraire)
             .mul(&drawn)
             .over(Sign::Pos, &time);
-        out.insert((pool.origin.clone(), pool.asset.clone()), rate);
+        out.insert(pool.key(), rate);
     }
     Ok(out)
 }
@@ -1473,7 +1510,7 @@ pub fn decide_priced(
     scoped: &Scoped,
     bankroll: &BankrollState,
     credal: &CredalSet,
-    base: &BTreeMap<(String, Key), Q>,
+    base: &BTreeMap<view::state::AccountKey, Q>,
 ) -> Result<Priced, String> {
     decide_priced_bounded(scoped, bankroll, credal, base, None, false)
 }
@@ -1486,7 +1523,7 @@ pub fn decide_priced_bounded(
     scoped: &Scoped,
     bankroll: &BankrollState,
     credal: &CredalSet,
-    base: &BTreeMap<(String, Key), Q>,
+    base: &BTreeMap<view::state::AccountKey, Q>,
     search_budget: Option<Duration>,
     force_budget_hit: bool,
 ) -> Result<Priced, String> {

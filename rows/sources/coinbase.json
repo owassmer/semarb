@@ -977,9 +977,16 @@
           "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml",
           "from": "- url: https://api.coinbase.com",
           "through": "- url: https://api.coinbase.com"
+        },
+        {
+          "doc_key": "coinbase_advanced_openapi",
+          "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2",
+          "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml",
+          "from": "coinbase.retail.rest.proxy.fcm.FCMBalanceSummary:",
+          "through": "held in your futures account are not available to trade spot"
         }
       ],
-      "why": "Coinbase Advanced Trade OpenAPI binds TLS-verified api.coinbase.com to the production Coinbase API.",
+      "why": "The authenticated API serves the primary spot account and reports CFM futures buying power separately in the futures balance summary. The aggregate USD figure includes both accounts.",
       "scope": {
         "role": null,
         "when": []
@@ -987,6 +994,21 @@
       "rule": {
         "kind": "capital_environment",
         "domain": "Coinbase Advanced Trade API (TLS-verified server host)",
+        "account_routes": [
+          {
+            "when": [{ "term": "product_type", "in": ["SPOT"] }],
+            "subaccount": null
+          },
+          {
+            "when": [{ "term": "product_type", "in": ["FUTURE"] }],
+            "subaccount": {
+              "registry": "fcm",
+              "code": "balance_summary",
+              "field": "fcm_account_status",
+              "value": "active"
+            }
+          }
+        ],
         "hosts": {
           "api.coinbase.com": "production"
         }

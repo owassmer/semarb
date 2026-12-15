@@ -455,7 +455,27 @@ pub struct PoolAccount {
     pub maintenance_floor: Q,
 }
 
-///Held claim position in the desk's live bankroll, paired with its compiled
+impl PoolAccount {
+    pub fn key(&self) -> view::state::AccountKey {
+        (self.origin.clone(), self.account.clone(), self.asset.clone())
+    }
+}
+
+/// Keep the pool indexes for each connected set of clearing accounts.
+fn shared_collateral(view: &view::View, pools: &[PoolAccount]) -> Vec<Vec<usize>> {
+    let mut rows = Vec::new();
+    for group in view.collateral_groups() {
+        let members: Vec<_> = pools.iter().enumerate().filter_map(|(k, p)| {
+            group.contains(&(p.origin.as_str(), p.account.as_str())).then_some(k)
+        }).collect();
+        if members.len() > 1 {
+            rows.push(members);
+        }
+    }
+    rows
+}
+
+/// Held claim position in the desk's live bankroll, paired with its compiled
 /// settlement terms and venue fee schedule so untouched inventory is always
 /// included in the log-wealth base and available for early-exit unwinding.
 #[derive(Clone)]
@@ -484,6 +504,10 @@ pub struct WorkingOrder {
 /// Complete multi-pool, multi-asset bankroll state of the desk at a cut.
 #[derive(Clone)]
 pub struct BankrollState {
+    /// Cash owned independently of the buying power the keeper extends.
+    cash_limits: BTreeMap<view::state::AccountKey, Q>,
+    /// Each row contains the pools drawing on a common collateral source.
+    pub(crate) shared: Vec<Vec<usize>>,
     pub numeraire: Key,
     pub pools: Vec<PoolAccount>,
     pub holdings: Vec<HeldClaim>,
@@ -503,7 +527,11 @@ impl BankrollState {
         holdings: Vec<HeldClaim>,
         working_orders: Vec<WorkingOrder>,
     ) -> Result<Self, String> {
+        let mut keys = BTreeSet::new();
         for p in &pools {
+            if !keys.insert((&p.origin, &p.account, &p.asset)) {
+                return Err("duplicate clearing coordinate".into());
+            }
             if p.available_cash.is_negative()
                 || !p.numeraire_rate.is_positive()
                 || p.maintenance_floor.is_negative()
@@ -514,6 +542,8 @@ impl BankrollState {
         }
         Ok(Self {
             numeraire,
+            cash_limits: BTreeMap::new(),
+            shared: Vec::new(),
             pools,
             holdings,
             working_orders,
@@ -554,6 +584,7 @@ impl BankrollState {
 
         let mut pools = Vec::new();
         let mut holdings = Vec::new();
+        let mut cash_limits = BTreeMap::new();
         let mut seen_pools = BTreeSet::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
@@ -594,7 +625,9 @@ impl BankrollState {
                 ledger.account.clone(),
                 asset_key.clone(),
             );
-            if seen_pools.insert(pool_id) {
+            let owned = ledger.attested_total_cash.as_ref().ok_or("funded pool without cash attestation")?;
+            if seen_pools.insert(pool_id.clone()) {
+                cash_limits.insert(pool_id, owned.clone());
                 pools.push(PoolAccount {
                     origin: ledger.origin.clone(),
                     account: ledger.account.clone(),
@@ -633,7 +666,7 @@ impl BankrollState {
                     // An asset delivered is a balance of its pool, not a claim.
                     continue;
                 }
-                let venue = match Fold::venue(view, &ledger.origin, instrument) {
+                let venue = match Fold::venue_for(view, &ledger.origin, &declared, Some(&ledger.account)) {
                     Ok((Ok(venue), ..)) => venue,
                     Ok((Err(reason), ..)) | Err(reason) => {
                         refuse(format!("position: venue terms: {reason}"));
@@ -702,6 +735,8 @@ impl BankrollState {
         }
 
         let mut state = Self::new(numeraire, pools, holdings, working_orders)?;
+        state.cash_limits = cash_limits;
+        state.shared = shared_collateral(view, &state.pools);
         state.refusals = refusals;
         Ok(state)
     }
@@ -710,7 +745,7 @@ impl BankrollState {
     pub fn total_liquid_numeraire(&self) -> Result<PosQ, String> {
         let mut sum = Q::zero();
         for p in &self.pools {
-            sum = sum.add(&p.available_cash.mul(&p.numeraire_rate));
+            sum = sum.add(&self.owned_cash(p, &Q::zero()).mul(&p.numeraire_rate));
         }
         match sum {
             Q::Of {
@@ -723,13 +758,25 @@ impl BankrollState {
         }
     }
 
-    /// Pool index for `(origin, asset)` (aggregating or selecting the active
-    /// production pool holding `asset` on `origin`).
-    pub fn pool_index(&self, origin: &str, asset: &Key) -> Result<usize, String> {
-        self.pools
-            .iter()
-            .position(|p| p.origin == origin && &p.asset == asset)
-            .ok_or_else(|| "no funded pool holds the asset at the origin".to_owned())
+    /// Restore a working reserve only within cash the keeper actually
+    /// attributes to this coordinate. Margin headroom can exceed it.
+    pub fn owned_cash(&self, pool: &PoolAccount, restored: &Q) -> Q {
+        let free = pool.available_cash.add(restored);
+        match self.cash_limits.get(&pool.key()) {
+            Some(limit) => free.min(limit),
+            None => free,
+        }
+    }
+
+    pub fn pool_index(&self, origin: &str, account: Option<&str>, asset: &Key) -> Result<usize, String> {
+        let mut matches = self.pools.iter().enumerate().filter(|(_, p)| {
+            p.origin == origin && account.is_none_or(|a| p.account == a) && &p.asset == asset
+        });
+        let (index, _) = matches.next().ok_or("no funded pool for the order account and asset")?;
+        if matches.next().is_some() {
+            return Err("ambiguous funding account".into());
+        }
+        Ok(index)
     }
 
     /// Project the pools into `#![no_std]` [`PolicyState`] at `information_class = 0`.
@@ -744,21 +791,12 @@ impl BankrollState {
                     pool_id: id,
                     // Each pool is its own accounting unit: no two pools net.
                     unit_id: id,
-                    opening_cash: p.available_cash.clone(),
+                    opening_cash: self.owned_cash(p, &Q::zero()),
                     numeraire_rate: p.numeraire_rate.clone(),
                 })
                 .collect(),
         }
     }
-
-    /// Unique `(origin, asset)` keys of `self.pools`, in pool order.
-    pub fn pool_keys(&self) -> Vec<(String, Key)> {
-        self.pools
-            .iter()
-            .map(|p| (p.origin.clone(), p.asset.clone()))
-            .collect()
-    }
-
 }
 
 /// A claim's resolutions by its own terms, where no certified factor determines it: nothing or

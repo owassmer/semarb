@@ -4,6 +4,34 @@ use super::*;
 use exact::conservation::{liability_closed, LiabilityEdge};
 
 impl View {
+    /// Accounts that may consume a common resource, including two
+    /// dependents of a single backer. No transfer rights follow from
+    /// membership. An unmarked intermediate account still joins a group.
+    pub fn collateral_groups(&self) -> Vec<BTreeSet<(&str, &str)>> {
+        let mut graph: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        for source in self.accounts().values() {
+            let parent = (source.origin.as_str(), source.account.as_str());
+            for (origin, account, _) in &source.recourse {
+                let child = (origin.as_str(), account.as_str());
+                graph.entry(parent).or_default().insert(child);
+                graph.entry(child).or_default().insert(parent);
+            }
+        }
+        let mut rows = Vec::new();
+        while let Some((&root, _)) = graph.first_key_value() {
+            let mut stack = vec![root];
+            let mut group = BTreeSet::new();
+            while let Some(key) = stack.pop() {
+                if let Some(next) = graph.remove(&key) {
+                    stack.extend(next);
+                    group.insert(key);
+                }
+            }
+            rows.push(group);
+        }
+        rows
+    }
+
     /// Follow directed clearing links and every unit of an undivided
     /// account. A currency match alone creates no edge.
     pub fn funding_component(

@@ -1149,11 +1149,28 @@ pub struct NtpServerSpec {
     pub host: String,
 }
 
+/// A listing selector and, for a subaccount, the exact keeper statement
+/// that must name its role. Primary accounts use the authenticated identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRoute {
+    pub listings: TermScope,
+    pub subaccount: Option<AccountRole>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRole {
+    pub registry: String,
+    pub code: String,
+    pub field: String,
+    pub value: String,
+}
+
 /// Either an authenticated remote host mapping, or the exact issuer entity
 /// code on the retained statement for a currently managed account.
 /// No account spelling, balance size or local port identifies a domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapitalEnvironmentSpec {
+    pub account_routes: Vec<AccountRoute>,
     pub statement_entity: Option<String>,
     pub hosts: BTreeMap<String, String>,
     pub domain: String,

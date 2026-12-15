@@ -119,6 +119,45 @@ fn parse_rate_source(origin: &str, v: &Value) -> Result<RateSource, DecodeError>
     }
 }
 
+fn account_routes(origin: &str, raw: Option<&Value>) -> Result<Vec<view::terms::AccountRoute>, DecodeError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let invalid = || DecodeError::new(origin, "venue/terms", "invalid clearing account route");
+    let routes = raw.as_array().filter(|r| !r.is_empty()).ok_or_else(invalid)?;
+    let mut out = Vec::new();
+    for row in routes {
+        let fields = row.as_object().ok_or_else(invalid)?;
+        if fields.keys().any(|key| !matches!(key.as_str(), "when" | "subaccount")) {
+            return Err(invalid());
+        }
+        let listings = parse_scope(origin, row)?;
+        if listings.when.is_empty() || listings.when.iter().any(|c| {
+            c.term.is_empty() || c.values.is_empty() || c.values.iter().any(String::is_empty)
+        }) {
+            return Err(invalid());
+        }
+        let subaccount = match row.get("subaccount") {
+            Some(Value::Null) => None,
+            Some(Value::Object(role)) if role.len() == 4 => {
+                let required = |key: &str| {
+                    role.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+                        .map(str::to_owned).ok_or_else(invalid)
+                };
+                Some(view::terms::AccountRole {
+                    registry: required("registry")?,
+                    code: required("code")?,
+                    field: required("field")?,
+                    value: required("value")?,
+                })
+            }
+            _ => return Err(invalid()),
+        };
+        out.push(view::terms::AccountRoute { listings, subaccount });
+    }
+    Ok(out)
+}
+
 fn parse_scope(origin: &str, v: &Value) -> Result<TermScope, DecodeError> {
     let obj = v
         .as_object()
@@ -1433,6 +1472,7 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
         }
         "feed_manifest" => parse_feed_manifest(origin, obj).map(VenueTermRule::FeedManifest),
         "capital_environment" => {
+            let account_routes = account_routes(origin, obj.get("account_routes"))?;
             let domain = obj
                 .get("domain")
                 .and_then(Value::as_str)
@@ -1449,7 +1489,7 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 let entity = value.as_str().filter(|s| !s.trim().is_empty() && !obj.contains_key("hosts"))
                     .ok_or_else(|| DecodeError::new(origin,"venue/terms","ambiguous clearing identity"))?;
                 return Ok(VenueTermRule::CapitalEnvironment(CapitalEnvironmentSpec {
-                    domain, statement_entity: Some(entity.to_owned()), hosts: std::collections::BTreeMap::new(),
+                    account_routes, domain, statement_entity: Some(entity.to_owned()), hosts: std::collections::BTreeMap::new(),
                 }));
             }
             let hosts_obj = obj
@@ -1480,6 +1520,7 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
             }
             Ok(VenueTermRule::CapitalEnvironment(CapitalEnvironmentSpec {
                 statement_entity: None,
+                account_routes,
                 hosts,
                 domain,
             }))

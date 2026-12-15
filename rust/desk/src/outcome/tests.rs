@@ -553,9 +553,8 @@ mod decision {
     #[test]
     fn capital_locked_to_the_latest_expiration_at_a_high_rate_holds_instead() {
         let (scoped, bankroll, leg) = one_take(10);
-        let numeraire = bankroll.numeraire.clone();
         // A dollar freed earns 1/100000 a second: a week's lock costs it about e^-6.
-        let rates = BTreeMap::from([(("kalshi".to_string(), numeraire), q(1, 100_000))]);
+        let rates = BTreeMap::from([(bankroll.pools[0].key(), q(1, 100_000))]);
         let joint = assemble(&scoped, &bankroll, &edge(&leg), &rates).unwrap();
         let decision = decide(&joint).unwrap();
         assert!(decision.tier.is_none());
@@ -635,4 +634,46 @@ mod decision {
         assert!(replayed.decision.timed_out);
         assert!(replayed.decision.units == replayed.joint.hold);
     }
+}
+
+#[test]
+fn the_actual_wallet_and_futures_pool_cannot_fund_the_same_trade_twice() {
+    let mut fold = intake::Fold::declared().expect("declarations");
+    fold.load_default_venue_terms().expect("governing evidence");
+    let tape = evidence::read("tape-20261214T0615Z-coinbase/records.bin");
+    let mut remaining = tape.as_slice();
+    while !remaining.is_empty() {
+        let (len, rest) = remaining.split_at(4);
+        let size = usize::try_from(u32::from_le_bytes(len.try_into().expect("length"))).expect("size");
+        let (body, next) = rest.split_at(size);
+        let envelope = tape::record::decode_body(body).expect("record");
+        let _ = fold.take(&envelope);
+        remaining = next;
+    }
+    let view = fold.view();
+    let usd = (b"asset".to_vec(), b"USD".to_vec());
+    let mut compiler = reading::outcome::Compiler::default();
+    let state = world::BankrollState::from_view(fold.folded(), &mut compiler, usd.clone())
+        .expect("reconciled trading state");
+    let listing = view.resolved_listing_by_code("coinbase", "SHP-20DEC30-CDE").expect("future");
+    let at = view.current_utc().expect("clock");
+    let accounts = state.pools.iter().filter(|p| p.origin == "coinbase").map(|p| p.account.as_str());
+    let fcm = match intake::clearing::clearing_account(view, "coinbase", &listing, &at, accounts) {
+        Ok(account) => account,
+        Err(reason) => panic!("{reason}, pool refusals {:?}", state.refusals),
+    };
+    let k = state.pool_index("coinbase", Some(fcm), &usd).expect("FCM coordinate");
+    let future = &state.pools[k];
+    assert!(future.available_cash == Q::from_u64_ratio(
+        exact::num::Sign::Pos, 10499, exact::num::PosMag::from_u64(100).expect("denominator")
+    ));
+    assert!(state.owned_cash(future, &Q::zero()).is_zero());
+    assert!(state.pool_index("coinbase", None, &usd).is_err());
+    assert!(state.shared.iter().any(|group| group.contains(&k)));
+    let counted = state.pools.iter().fold(Q::zero(), |total, p| {
+        let ledger = &view.accounts()[&p.key()];
+        let cash = ledger.attested_total_cash.as_ref().expect("cash").min(&p.available_cash);
+        total.add(&cash.mul(&p.numeraire_rate))
+    });
+    assert!(state.total_liquid_numeraire().expect("net owned cash").to_q() == counted);
 }

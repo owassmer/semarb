@@ -72,7 +72,7 @@ use crate::state::keeper::Report;
 use crate::state::keeper::Summary;
 use crate::state::keeper::Window;
 use crate::terms::BrokerageSessionSpec;
-use crate::terms::CapitalEnvironmentSpec;
+use crate::terms::{AccountRole, AccountRoute, CapitalEnvironmentSpec};
 use crate::terms::CashHistorySpec;
 use crate::terms::CellRange;
 use crate::terms::ContractDiscoveryQuery;
@@ -1680,7 +1680,9 @@ record!(RateQuotaSpec { permits_per_sec, burst, cancel_reserve });
 record!(SharedBookMirrorRule { canonical_suffix, mirror_suffix, full_payout });
 record!(CashHistorySpec { balance_stream, history_streams, unfiltered_paths, position_inventory_stream });
 record!(FeedManifestSpec { unauthenticated_ws_messages_per_sec, rest_host, public_rest_host, poll_interval_secs, rest_endpoints, ws_streams, brokerage_session, governing_roots, ntp_servers });
-record!(CapitalEnvironmentSpec { statement_entity, hosts, domain });
+record!(AccountRoute { listings, subaccount });
+record!(AccountRole { registry, code, field, value });
+record!(CapitalEnvironmentSpec { statement_entity, hosts, domain, account_routes });
 record!(Window { run_id, began, stream, roster, request, id, end });
 choice!(RateSource {
     0 => Const(f0),

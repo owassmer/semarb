@@ -133,33 +133,22 @@ struct Ledger {
 
 fn account_equity(view: &View, bankroll: &BankrollState) -> AccountEquity {
     let mut eq: BTreeMap<(String, String), Q> = BTreeMap::new();
-    let mut pool_rates: BTreeMap<(String, String, Key), Q> = BTreeMap::new();
+    let mut reserved: BTreeMap<view::state::AccountKey, Q> = BTreeMap::new();
+    for ((origin, account, _), reserve) in view.open_reserves() {
+        if reserve.worst_debit.is_positive() {
+            let key = (origin.clone(), account.clone(), scoped_key(reserve.asset.id()));
+            let held = reserved.entry(key).or_insert_with(Q::zero);
+            *held = held.add(&reserve.worst_debit);
+        }
+    }
     for pool in &bankroll.pools {
-        pool_rates.insert(
-            (pool.origin.clone(), pool.account.clone(), pool.asset.clone()),
-            pool.numeraire_rate.clone(),
-        );
-        let cash = pool.available_cash.mul(&pool.numeraire_rate);
+        let restored = reserved.entry(pool.key()).or_insert_with(Q::zero);
+        let cash = bankroll.owned_cash(pool, restored).mul(&pool.numeraire_rate);
         if cash.is_positive() {
             let entry = eq
                 .entry((pool.origin.clone(), pool.account.clone()))
                 .or_insert_with(Q::zero);
             *entry = entry.add(&cash);
-        }
-    }
-    for ((origin, account, _), reserve) in view.open_reserves() {
-        if !reserve.worst_debit.is_positive() {
-            continue;
-        }
-        let asset_key = scoped_key(reserve.asset.id());
-        if let Some(rate) = pool_rates.get(&(origin.clone(), account.clone(), asset_key)) {
-            let reserved = reserve.worst_debit.mul(rate);
-            if reserved.is_positive() {
-                let entry = eq
-                    .entry((origin.clone(), account.clone()))
-                    .or_insert_with(Q::zero);
-                *entry = entry.add(&reserved);
-            }
         }
     }
     for held in &bankroll.holdings {
@@ -545,7 +534,7 @@ fn decide_at(
     let rate = ledger.rate(&equity, &at_ns)?;
     let mut rates = BTreeMap::new();
     for pool in &bankroll.pools {
-        rates.insert((pool.origin.clone(), pool.asset.clone()), rate.clone());
+        rates.insert(pool.key(), rate.clone());
     }
     let t0 = Instant::now();
     let anchors = rewards.anchors(view);
@@ -637,10 +626,11 @@ fn decide_at(
     record["evidence"] = ev_obj;
     // The rate each pool's capital was priced at, where it is not the ledger's.
     let mut capital: BTreeMap<String, String> = BTreeMap::new();
-    for ((origin, asset), at) in &priced {
+    for ((origin, account, asset), at) in &priced {
         if at != &rate {
+            let pool = bankroll.pool_index(origin, Some(account), asset)?;
             capital.insert(
-                format!("{origin} {}:{}", String::from_utf8_lossy(&asset.0), String::from_utf8_lossy(&asset.1)),
+                format!("{origin} pool {pool} {}:{}", String::from_utf8_lossy(&asset.0), String::from_utf8_lossy(&asset.1)),
                 ratio(at),
             );
         }
@@ -844,13 +834,6 @@ fn requests(
     deadline_monotonic_ns: u64,
 ) -> Result<Vec<OrderRequest>, String> {
     let (send, cancel) = orders(joint, decision)?;
-    let account = |origin: &str, asset: &Key| {
-        bankroll
-            .pools
-            .iter()
-            .find(|p| p.origin == origin && &p.asset == asset)
-            .map(|p| p.account.clone())
-    };
     let id = |column: usize, leg: usize| {
         let mut h = Sha256::new();
         h.update(menu);
@@ -865,7 +848,9 @@ fn requests(
         out.push(OrderRequest {
             client_order_id: id(column, leg_index),
             origin: leg.origin.clone(),
-            account: account(&leg.origin, &leg.asset()?),
+            account: Some(bankroll.pools[bankroll.pool_index(
+                &leg.origin, leg.account.as_deref(), &leg.asset()?,
+            )?].account.clone()),
             act: Act::Enter {
                 listing: Agreement::of(Name::of(&leg.listing.0, &leg.listing.1)),
                 intent: intent(&leg),
@@ -3567,7 +3552,7 @@ mod tests {
             "25-lot unwind must get a fill law from k=5 despite 1-lot trials (refusals: {refusals:?})"
         );
         let mut rates = BTreeMap::new();
-        rates.insert(("polymarket-us".into(), usd), Q::zero());
+        rates.insert(bankroll.pools[0].key(), Q::zero());
         let priced =
             desk::outcome::joint::decide_priced(&scoped, &bankroll, &fill_laws, &rates)
                 .expect("decide_priced");

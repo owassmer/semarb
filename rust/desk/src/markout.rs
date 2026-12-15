@@ -1337,11 +1337,30 @@ impl Fold {
         agreement: &Agreement,
     ) -> Result<(Result<Venue, String>, PosQ, PosQ, Q, bool), String> {
         let listing = view.listing(agreement).ok_or("no declaration")?;
+        Self::venue_for(view, origin, &listing, None)
+    }
+
+    /// A funded action pays the charges of the account that clears it.
+    /// Public observations can be priced without choosing a private account
+    /// only where the applicable terms agree.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn venue_for(
+        view: &View,
+        origin: &str,
+        listing: &view::Listing,
+        account: Option<&str>,
+    ) -> Result<(Result<Venue, String>, PosQ, PosQ, Q, bool), String> {
         let now = view.current_utc().ok_or("no as-of clock")?;
-        let code =
-            std::str::from_utf8(listing.agreement.id().code()).map_err(|_| "listing encoding")?;
-        let terms = Self::terms(view, origin, code, &listing, &now);
-        if let Some(d) = intake::forecast::delivery(view, &listing)? {
+        let code = std::str::from_utf8(listing.agreement.id().code()).map_err(|_| "listing encoding")?;
+        let terms = match account {
+            Some(account) => {
+                let tags = [("order_entry".to_owned(), "api".to_owned())];
+                view.resolve_venue_terms(origin, account, code, Some(listing), &tags, &now)
+                    .map_err(str::to_owned)
+            }
+            None => Self::terms(view, origin, code, listing, &now),
+        };
+        if let Some(d) = intake::forecast::delivery(view, listing)? {
             if d.origin != origin {
                 return Err("foreign delivery".into());
             }
