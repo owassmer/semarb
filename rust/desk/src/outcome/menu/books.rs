@@ -227,6 +227,7 @@ struct ApplicableTerm {
 
 #[derive(Default)]
 pub struct MenuState {
+    pub(super) directory: super::directory::Directory,
     pub(super) worlds: super::super::world::WorldCache,
     pub(super) depth: view::liquidity::DepthIndex,
     pending: BTreeSet<usize>,
@@ -265,7 +266,10 @@ pub struct MenuDelta {
 impl MenuDelta {
     /// Current coordinates of revised claims. Removed claims have no coordinates.
     pub fn positions(&self, claim: &Name) -> &[(usize, usize)] {
-        self.positions.get(claim).map_or(&[], Vec::as_slice)
+        match self.positions.get(claim) {
+            Some(rows) => rows,
+            None => &[],
+        }
     }
 }
 
@@ -323,7 +327,7 @@ impl MenuState {
         now: &UtcInstant,
         bankroll: &super::BankrollState,
         by_listing: BTreeMap<Name, Vec<usize>>,
-        markets: &[super::LiveBook],
+        markets: &mut [Arc<super::LiveBook>],
     ) -> Arc<super::PortfolioInventory> {
         let exposed: BTreeSet<_> = bankroll
             .holdings
@@ -350,14 +354,14 @@ impl MenuState {
             }
             retained
         });
-        for (name, ids) in by_listing {
+        for (name, ids) in &by_listing {
             let active = ids.iter().map(|&i| &markets[i]).filter(|m| m.immediate);
             let Some(first) = active.clone().next() else {
                 continue;
             };
-            let held = exposed.contains(&name);
+            let held = exposed.contains(name);
             if !changed_funding
-                && self.roster.get(&name).is_some_and(|old| {
+                && self.roster.get(name).is_some_and(|old| {
                     old.exposed == held
                         && old.accounts.len() == active.clone().count()
                         && old
@@ -391,7 +395,7 @@ impl MenuState {
                 .collect();
             changes.push((name.0.clone(), first.agreement.clone(), reaches));
             self.roster.insert(
-                name,
+                name.clone(),
                 Roster {
                     agreement: first.agreement.clone(),
                     exposed: held,
@@ -404,6 +408,16 @@ impl MenuState {
         // A mirror, standing reservation or authority change can replace a
         // native route even if this listing received no price update.
         for name in self.depth.changed_books() {
+            if let Some(ids) = by_listing.get(name) {
+                for &i in ids {
+                    if markets[i].buy_routes.get().is_some() || markets[i].sell_routes.get().is_some() {
+                        let book = Arc::make_mut(&mut markets[i]);
+                        book.buy_routes.take();
+                        book.sell_routes.take();
+                    }
+                }
+            }
+            self.directory.clear_routes(name);
             if let Some(roster) = self.roster.get(name) {
                 for account in &roster.accounts {
                     account.plans.invalidate();
@@ -479,9 +493,19 @@ impl MenuState {
         Ok(())
     }
 
+    pub(super) fn changed_books(
+        &mut self,
+        view: &view::Folded,
+        index: &BookIndex,
+        at: view::Stamp,
+    ) -> BTreeSet<usize> {
+        self.directory.advance(view, index, &self.pending, at)
+    }
+
     pub(super) fn register(&mut self, market: &Market, slots: Vec<usize>) {
         for slot in slots {
             let Some(binding) = self.courses[slot].0.get() else {
+                self.directory.dirty.insert(slot);
                 continue;
             };
             if binding.accounts.iter().any(|(_, result)| result.is_err()) {
@@ -500,6 +524,7 @@ impl MenuState {
     }
 
     fn retire(&mut self, market: &Market, slot: usize) {
+        self.directory.dirty.insert(slot);
         let Some(binding) = self.courses[slot].0.take() else {
             return;
         };
@@ -563,6 +588,9 @@ impl MenuState {
         let mut invalid = std::mem::take(&mut self.retry);
         if let Some(changes) = view.menu_changes_since(self.cut) {
             self.pending_listings.extend(changes.listings.iter().cloned());
+            for key in &changes.lifecycle {
+                self.directory.invalidate(key);
+            }
             for key in changes
                 .listings
                 .iter()
@@ -607,12 +635,14 @@ impl MenuState {
                 self.retire(&view.market, slot);
             }
         } else {
+            self.directory = super::directory::Directory::default();
             self.lost_parent = true;
             self.courses.clear();
             self.readers.clear();
             self.by_origin.clear();
         }
         if self.funding.as_ref() != bankroll.pools.as_slice() {
+            self.directory = super::directory::Directory::default();
             self.funding = bankroll.pools.clone().into();
         }
         self.accounts = accounts;
@@ -717,10 +747,26 @@ mod tests {
         for stream in [0, 7] {
             let key = apply(&mut market, &full, stream, 4_000_000_000);
             let first = freeze(&mut market, 4_000_000_001);
+            let mut directory = super::super::directory::Directory::default();
+            let slot = first.books[&key].slot;
+            let mut advance = |market: &Market, index: &BookIndex, slots: BTreeSet<usize>, ns| {
+                let view = view::Folded { view: View::new(), market: market.clone() };
+                directory.advance(&view, index, &slots, Stamp { wall_ns: ns, monotonic_ns: ns })
+            };
+            assert!(advance(&market, &first, BTreeSet::new(), 4_000_000_001).contains(&slot));
+            assert!(advance(&market, &first, BTreeSet::new(), 5_000_000_000).is_empty());
+            assert!(advance(&market, &first, BTreeSet::new(), 6_000_000_000).contains(&slot));
             assert!(first.touch(&market, &key).unwrap().0.is_some());
-            apply(&mut market, &other, 7, 10_000_000_000);
+            assert_eq!(first.clocks.continuity(&key), (stream != 0).then_some((stream, 0)));
+            let sibling = apply(&mut market, &other, 7, 10_000_000_000);
             let next = freeze(&mut market, 10_000_000_001);
             assert_eq!(first.observed(&key), Some(4_000_000_000));
+            let sibling_slot = next.books[&sibling].slot;
+            let dirty = advance(&market, &next, BTreeSet::from([sibling_slot]), 10_000_000_001);
+            assert!(dirty.contains(&slot));
+            assert!(advance(&market, &next, BTreeSet::new(), 11_000_000_000).is_empty());
+            let expired = advance(&market, &next, BTreeSet::new(), 12_000_000_000);
+            assert_eq!(expired.contains(&slot), stream != 0);
             let observed = next.observed(&key).unwrap();
             assert_eq!(
                 super::super::current_at(observed, 10_500_000_000, true).is_ok(),
@@ -735,7 +781,11 @@ mod tests {
             };
             market.apply_op(12_000_000_000, stamp, &view::Op::RetireSessionBooks, state);
             let retired = freeze(&mut market, 12_000_000_001);
+            let retired_slots = BTreeSet::from([slot, sibling_slot]);
+            advance(&market, &retired, retired_slots, 12_000_000_001);
+            assert!(advance(&market, &retired, BTreeSet::new(), 18_000_000_000).is_empty());
             assert!(retired.observed(&key).is_none());
+            assert!(retired.clocks.continuity(&key).is_none());
             assert!(retired.touch(&market, &key).is_none());
         }
     }
