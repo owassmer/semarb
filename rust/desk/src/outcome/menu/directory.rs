@@ -92,11 +92,11 @@ impl Directory {
     pub fn clear_routes(&mut self, name: &Name) {
         if let Some(books) = self.admitted.get_mut(name) {
             for book in books {
-                if book.buy_routes.get().is_some() || book.sell_routes.get().is_some() {
-                    let book = Arc::make_mut(book);
-                    book.buy_routes.take();
-                    book.sell_routes.take();
-                }
+                // An added route can make a previously refused column
+                // executable even when neither ladder was populated.
+                let book = Arc::make_mut(book);
+                book.buy_routes.take();
+                book.sell_routes.take();
             }
         }
     }

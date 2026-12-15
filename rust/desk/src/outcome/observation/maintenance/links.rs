@@ -20,7 +20,7 @@ pub(super) struct Links {
     factors: BTreeMap<Key, Vec<Arc<JointFactor>>>,
     by_source: BTreeMap<Key, BTreeSet<Key>>,
     by_label: BTreeMap<Vec<u8>, BTreeSet<Key>>,
-    domains: BTreeMap<Name, WorldDomain>,
+    domains: BTreeMap<Name, Arc<WorldDomain>>,
     incident: BTreeMap<Name, BTreeSet<Name>>,
     projected: BTreeMap<Name, BTreeMap<Name, Vec<Name>>>,
 }
@@ -113,8 +113,8 @@ impl Links {
         }
         for id in &dirty {
             if let Some(old) = self.domains.remove(id) {
-                for claim in old.claims {
-                    unlink(&mut self.incident, &(claim.origin, claim.listing), id);
+                for claim in &old.claims {
+                    unlink(&mut self.incident, &(claim.origin.clone(), claim.listing.clone()), id);
                 }
             }
         }

@@ -237,7 +237,7 @@ pub struct MenuState {
     roster: BTreeMap<Name, Roster>,
     exposed: BTreeSet<Name>,
     depth_funding: Arc<[super::super::world::PoolAccount]>,
-    prior: Vec<Option<super::WorldDomain>>,
+    prior: Vec<Option<Arc<super::WorldDomain>>>,
     delta: MenuDelta,
     pub(super) courses: Vec<Courses>,
     readers: BTreeMap<Key, BTreeSet<usize>>,
@@ -280,7 +280,10 @@ impl MenuDelta {
     }
 }
 
-fn same_domain(old: &super::WorldDomain, current: &super::WorldDomain) -> bool {
+fn same_domain(old: &Arc<super::WorldDomain>, current: &Arc<super::WorldDomain>) -> bool {
+    if Arc::ptr_eq(old, current) {
+        return true;
+    }
     old.same_grid(current)
         && old.claims.len() == current.claims.len()
         && old.claims.iter().zip(&current.claims).all(|(a, b)| same_claim(a, b))
@@ -706,7 +709,7 @@ mod tests {
             menu.at = stamp;
             menu.now = view::terms::utc_from_wall_ns(stamp.wall_ns);
         }
-        menus[1].domain.claims[0].listing.1.push(1);
+        Arc::make_mut(&mut menus[1].domain).claims[0].listing.1.push(1);
         let target = &menus[1].domain.claims[0];
         let key = (target.origin.clone(), target.listing.clone());
         let mut state = MenuState { cut: menus[0].cut, ..MenuState::default() };
@@ -717,7 +720,7 @@ mod tests {
         menus.swap(0, 1);
         state.publish(menus, stamp).unwrap();
         assert!(state.delta().changed_claims.is_empty());
-        menus[0].domain.claims[0].admits_void_refund = false;
+        Arc::make_mut(&mut menus[0].domain).claims[0].admits_void_refund = false;
         state.publish(menus, stamp).unwrap();
         assert_eq!(state.delta().positions(&key), &[(0, 0)]);
         menus.remove(0);

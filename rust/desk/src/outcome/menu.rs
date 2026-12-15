@@ -37,6 +37,7 @@ mod admission;
 mod books;
 mod directory;
 mod plan;
+mod scope;
 pub use books::{BookChanges, BookIndex, MenuDelta, MenuState};
 
 pub const MENU_VERSION: u64 = 2;
@@ -307,7 +308,7 @@ pub struct Menu {
     pub at: Stamp,
     pub chain: [u8; 32],
     pub numeraire: Key,
-    pub domain: WorldDomain,
+    pub domain: Arc<WorldDomain>,
     pub inventory: Arc<PortfolioInventory>,
     pub reserved_uses: Arc<Vec<RouteUse>>,
     /// `alternatives[0]` is always [`Alternative::hold`].
@@ -378,7 +379,7 @@ impl Menu {
         now: exact::instant::UtcInstant,
         chain: [u8; 32],
         numeraire: Key,
-        domain: WorldDomain,
+        domain: impl Into<Arc<WorldDomain>>,
         inventory: Arc<PortfolioInventory>,
         reserved_uses: Arc<Vec<RouteUse>>,
         alternatives: impl Into<Alternatives>,
@@ -397,7 +398,7 @@ impl Menu {
             now,
             chain,
             numeraire,
-            domain,
+            domain: domain.into(),
             inventory,
             reserved_uses,
             alternatives,
@@ -450,6 +451,7 @@ struct LiveBook {
     immediate: bool,
     resting: bool,
     plans: Arc<plan::Plans>,
+    compiled_scope: scope::Slot,
     buy_routes: OnceLock<RouteLadder>,
     sell_routes: OnceLock<RouteLadder>,
 }
@@ -620,6 +622,7 @@ fn live_books(
             admits_buy,
             admits_sell,
             plans,
+            compiled_scope: Default::default(),
             buy_routes: OnceLock::new(),
             sell_routes: OnceLock::new(),
         })
@@ -1066,7 +1069,6 @@ fn scope_factors(
     lowered: &LoweredJointRelation,
     factors_by_claim: &BTreeMap<Key, Vec<usize>>,
     claims: &[ClaimEntry],
-    _refusals: &mut BTreeMap<String, u64>,
 ) -> Result<Vec<ScopeFactor>, String> {
     let mut candidate_factors: BTreeSet<usize> = BTreeSet::new();
     for c in claims {
@@ -1731,6 +1733,60 @@ impl Scoped {
         worlds: &super::world::WorldCache,
         funding: &Arc<[super::world::PoolAccount]>,
     ) -> Result<Menu, String> {
+        // A retained scope contains no cut, authorization, account balances
+        // or route inventory. Bind those from the current publication on every hit.
+        let retained = scope::Inputs::new(
+            markets, scope, bankroll, funding, reward_anchors,
+            holdings.is_empty() && working.is_empty(),
+        );
+        if let Some(inputs) = &retained {
+            if let Some(prior) = inputs.find(lowered, factors_by_claim)? {
+                for (reason, n) in &prior.refusals {
+                    *refusals.entry(reason.clone()).or_default() += *n;
+                }
+                return Menu::build(
+                    cut, *at, now.clone(), chain, bankroll.numeraire.clone(),
+                    prior.domain.clone(), inventory.clone(), reserved.clone(),
+                    prior.alternatives.clone(), holdings, Vec::new(),
+                );
+            }
+        }
+        let mut local = BTreeMap::new();
+        let result = Self::compile_scope(
+            view, bankroll, lowered, factors_by_claim, markets, scope, holdings, working,
+            now, cut, at, chain, inventory, reserved, &mut local, reward_anchors, worlds, funding,
+        );
+        for (reason, count) in &local {
+            *refusals.entry(reason.clone()).or_default() += *count;
+        }
+        let (menu, factors) = result?;
+        if let Some(inputs) = retained {
+            inputs.publish(&menu, factors, local)?;
+        }
+        Ok(menu)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_scope(
+        view: &View,
+        bankroll: &BankrollState,
+        lowered: &LoweredJointRelation,
+        factors_by_claim: &BTreeMap<Key, Vec<usize>>,
+        markets: &[Arc<LiveBook>],
+        scope: &[usize],
+        holdings: Vec<usize>,
+        working: Vec<BoundWorking>,
+        now: &exact::instant::UtcInstant,
+        cut: u64,
+        at: &Stamp,
+        chain: [u8; 32],
+        inventory: &Arc<PortfolioInventory>,
+        reserved: &Arc<Vec<RouteUse>>,
+        refusals: &mut BTreeMap<String, u64>,
+        reward_anchors: &Anchors,
+        worlds: &super::world::WorldCache,
+        funding: &Arc<[super::world::PoolAccount]>,
+    ) -> Result<(Menu, Vec<ScopeFactor>), String> {
         let books: Vec<&LiveBook> = scope.iter().map(|&i| markets[i].as_ref()).collect();
         let mut claims: Vec<ClaimEntry> = Vec::new();
         let add = |claims: &mut Vec<ClaimEntry>, entry: ClaimEntry| {
@@ -1758,7 +1814,7 @@ impl Scoped {
                 add(&mut claims, claim_entry(view, &w.leg.origin, &w.leg.listing, venue, s));
             }
         }
-        let factors = scope_factors(lowered, factors_by_claim, &claims, refusals)?;
+        let factors = scope_factors(lowered, factors_by_claim, &claims)?;
         let mut alternatives = Alternatives::from(vec![Alternative::hold()]);
         for m in &books {
             if !m.quotes.is_empty() {
@@ -2066,19 +2122,12 @@ impl Scoped {
             Ok(None) => {}
             Err(reason) => *refusals.entry(format!("surplus: {reason}")).or_default() += 1,
         }
-        Menu::build(
-            cut,
-            *at,
-            now.clone(),
-            chain,
-            bankroll.numeraire.clone(),
-            domain,
-            inventory.clone(),
-            reserved.clone(),
-            alternatives,
-            holdings,
+        let menu = Menu::build(
+            cut, *at, now.clone(), chain, bankroll.numeraire.clone(),
+            domain, inventory.clone(), reserved.clone(), alternatives, holdings,
             working.into_iter().map(|(w, _)| w).collect(),
-        )
+        )?;
+        Ok((menu, factors))
     }
 }
 
@@ -2342,8 +2391,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recorded_delivery_reach_stops_at_the_last_fundable_lot_on_each_side() {
+    fn recorded_delivery() -> (intake::Fold, LiveBook) {
         let (fold, _) = crate::markout::tests::coinbase_book();
         let origin = "coinbase";
         let agreement = fold.view().resolved_listing_by_code(origin, "BTC-USD").unwrap().agreement;
@@ -2369,9 +2417,74 @@ mod tests {
             immediate: true,
             resting: false,
             plans: Arc::default(),
+            compiled_scope: Default::default(),
             buy_routes: OnceLock::new(),
             sell_routes: OnceLock::new(),
         };
+        (fold, market)
+    }
+
+    #[test]
+    fn unchanged_scope_rebinds_cut_and_recompiles_on_depth_or_reward_changes() {
+        let (fold, book) = recorded_delivery();
+        let Venue::Delivery(_, exchange) = &*book.venue else { panic!("expected delivery") };
+        let asset = scoped_key(exchange.quote.id());
+        let funds = BankrollState::new(asset.clone(), vec![PoolAccount {
+            origin: book.origin.clone(),
+            account: book.account.clone(),
+            asset,
+            available_cash: book.asks[0].price.clone(),
+            maintenance_floor: Q::zero(),
+            numeraire_rate: Q::one(),
+        }], vec![], vec![]).unwrap();
+        let funding = funds.pools.clone().into();
+        let name = (book.origin.clone(), book.key.clone());
+        let now = fold.view().current_utc().unwrap();
+        let stamp = fold.view().last_stamp().unwrap();
+        let mut directory = directory::Directory::default();
+        directory.insert(name.clone(), directory::Entry {
+            books: vec![Arc::new(book)], refused: BTreeMap::new(),
+        });
+        let build = |directory: &directory::Directory, cut, rewards: &Anchors, funding: &Arc<[PoolAccount]>| {
+            let (markets, mut refused) = directory.materialize();
+            let inventory = Arc::new(view::liquidity::LiquidityInventory::for_orders(
+                fold.folded(), &now, [(name.0.clone(), markets[0].agreement.clone())],
+            ).into());
+            let menu = Scoped::scope_menu(
+                fold.view(), &funds, &LoweredJointRelation::default(), &BTreeMap::new(),
+                &markets, &[0], Vec::new(), Vec::new(), &now, cut, &stamp, [0; 32],
+                &inventory, &Arc::default(), &mut refused, rewards,
+                &super::super::world::WorldCache::default(), funding,
+            ).unwrap();
+            assert!(Arc::ptr_eq(&inventory, &menu.inventory));
+            (menu, refused)
+        };
+        let mut rewards = Anchors::default();
+        let (first, refused) = build(&directory, 1, &rewards, &funding);
+        assert!(first.alternatives.len() > 1);
+        let (next, repeated) = build(&directory, 2, &rewards, &funding);
+        assert_eq!(refused, repeated);
+        assert_ne!(first.id, next.id);
+        assert!(Arc::ptr_eq(&first.domain, &next.domain));
+        assert!(first.alternatives.identity().ptr_eq(&next.alternatives.identity()));
+        directory.clear_routes(&name);
+        let (rebound, _) = build(&directory, 2, &rewards, &funding);
+        assert!(!Arc::ptr_eq(&next.domain, &rebound.domain));
+        assert_eq!(next.id, rebound.id);
+        rewards.assets.insert(name.1.clone(), BTreeSet::from([funds.numeraire.clone()]));
+        let (changed, _) = build(&directory, 2, &rewards, &funding);
+        assert!(!Arc::ptr_eq(&rebound.domain, &changed.domain));
+        let other = funds.pools.clone().into();
+        let (fresh, _) = build(&directory, 2, &rewards, &other);
+        assert!(!Arc::ptr_eq(&fresh.domain, &changed.domain));
+        assert_eq!(fresh.id, changed.id);
+    }
+
+    #[test]
+    fn recorded_delivery_reach_stops_at_the_last_fundable_lot_on_each_side() {
+        let (_, market) = recorded_delivery();
+        let origin = market.origin.as_str();
+        let account = market.account.as_str();
         let Venue::Delivery(terms, exchange) = &*market.venue else { panic!("expected delivery") };
         let usd = scoped_key(exchange.quote.id());
         let qty = market.lot.to_q();

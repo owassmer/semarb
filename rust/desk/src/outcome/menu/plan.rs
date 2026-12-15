@@ -151,6 +151,7 @@ mod tests {
             immediate: true,
             resting: false,
             plans: Arc::default(),
+            compiled_scope: Default::default(),
             buy_routes: Default::default(),
             sell_routes: Default::default(),
         };
