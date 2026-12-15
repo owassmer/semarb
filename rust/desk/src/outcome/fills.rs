@@ -327,7 +327,7 @@ impl Fills {
         scoped: &Scoped,
         pricing: &CredalSet,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
-        self.laws_indexed(view, scoped, pricing, &BookIndex::at(&view.market), &mut FillIndex::default())
+        self.laws_indexed(view, scoped, pricing, &BookIndex::at(view), &mut FillIndex::default())
     }
 
     pub fn laws_indexed(

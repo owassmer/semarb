@@ -10,20 +10,22 @@ pub(super) struct IndexedBook {
     pub slot: usize,
     pub levels: OnceLock<Levels>,
     touch: OnceLock<(Option<Q>, Option<Q>)>,
-    stream: u64,
-    stamp: u64,
 }
 
 #[derive(Default)]
 pub struct BookIndex {
     pub(super) books: BTreeMap<Name, IndexedBook>,
-    // Include the slot so simultaneous stamps survive removal of one member.
-    streams: BTreeMap<String, BTreeMap<u64, BTreeSet<(u64, usize)>>>,
+    pub clocks: Arc<view::market::MarketClocks>,
 }
 
 impl BookIndex {
-    pub fn at(market: &Market) -> Self {
-        let mut index = Self::default();
+    pub fn at(view: &view::Folded) -> Self {
+        let clocks = Arc::new(view::market::MarketClocks::at(&view.market, view.cut_u64()));
+        Self::build(&view.market, clocks)
+    }
+
+    fn build(market: &Market, clocks: Arc<view::market::MarketClocks>) -> Self {
+        let mut index = Self { books: BTreeMap::new(), clocks };
         for (slot, cell) in market.cells().iter().enumerate() {
             index.update(slot, cell);
         }
@@ -32,52 +34,15 @@ impl BookIndex {
 
     fn update(&mut self, slot: usize, cell: &Cell) {
         let name = (cell.origin.clone(), scoped_key(cell.listing.id()));
-        if let Some(old) = self.books.remove(&name) {
-            if old.stream != 0 {
-                let streams = self.streams.get_mut(&cell.origin).expect("indexed origin");
-                let members = streams.get_mut(&old.stream).expect("indexed stream");
-                members.remove(&(old.stamp, old.slot));
-                if members.is_empty() {
-                    streams.remove(&old.stream);
-                }
-                if streams.is_empty() {
-                    self.streams.remove(&cell.origin);
-                }
-            }
+        if cell.book.is_none() && cell.top.is_none() {
+            self.books.remove(&name);
+            return;
         }
-        let (stream, stamp) = match (&cell.book, &cell.top) {
-            (Some(book), _) => (book.stream_id, book.updated_at.monotonic_ns),
-            (None, Some(top)) => (top.stream_id, top.updated_at.monotonic_ns),
-            (None, None) => return,
-        };
-        if stream != 0 {
-            self.streams
-                .entry(cell.origin.clone())
-                .or_default()
-                .entry(stream)
-                .or_default()
-                .insert((stamp, slot));
-        }
-        self.books.insert(
-            name,
-            IndexedBook {
-                slot,
-                stream,
-                stamp,
-                levels: OnceLock::new(),
-                touch: OnceLock::new(),
-            },
-        );
-    }
-
-    pub(super) fn arrival(&self, origin: &str, book: &IndexedBook) -> u64 {
-        if book.stream == 0 {
-            return book.stamp;
-        }
-        self.streams[origin][&book.stream]
-            .last()
-            .expect("live stream")
-            .0
+        self.books.insert(name, IndexedBook {
+            slot,
+            levels: OnceLock::new(),
+            touch: OnceLock::new(),
+        });
     }
 
     pub(in crate::outcome) fn touch(
@@ -101,7 +66,7 @@ impl BookIndex {
     }
 
     pub fn observed(&self, key: &Name) -> Option<u64> {
-        self.books.get(key).map(|book| self.arrival(&key.0, book))
+        self.clocks.observed(key)
     }
 }
 
@@ -113,13 +78,14 @@ pub struct BookChanges {
 }
 
 impl BookChanges {
-    pub fn freeze(&mut self, market: &Market, menus: &mut MenuState, slots: &BTreeSet<usize>) -> Arc<BookIndex> {
+    pub fn freeze(&mut self, market: &Market, menus: &mut MenuState, slots: &BTreeSet<usize>, clocks: Arc<view::market::MarketClocks>) -> Arc<BookIndex> {
         if let Some(index) = self.index.as_mut().and_then(Arc::get_mut) {
+            index.clocks = clocks;
             for &slot in slots {
                 index.update(slot, &market.cells()[slot]);
             }
-        } else if self.index.is_none() || !slots.is_empty() {
-            self.index = Some(Arc::new(BookIndex::at(market)));
+        } else {
+            self.index = Some(Arc::new(BookIndex::build(market, clocks)));
         }
         menus.pending.extend(slots);
         Arc::clone(self.index.as_ref().expect("frozen market"))

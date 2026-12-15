@@ -1146,7 +1146,7 @@ impl Scoped {
         Self::from_view_cached(
             view, compiler, lowered, chain, bankroll, reward_anchors, at,
             &mut MenuState::default(),
-            &BookIndex::at(&view.market),
+            &BookIndex::at(view),
         )
     }
 
@@ -1175,11 +1175,11 @@ impl Scoped {
         // A cell is unique by (origin, agreement). Preserve canonical ordering
         // and full-book precedence without decoding rejected or shadowed levels.
         state.advance(view, bankroll, &now)?;
-        let cells: Vec<_> = index.books.values().collect();
-        let build_books = |chunk: &[&books::IndexedBook], compiler: &mut Compiler| {
+        let cells: Vec<_> = index.books.iter().collect();
+        let build_books = |chunk: &[(&(String, Key), &books::IndexedBook)], compiler: &mut Compiler| {
             let mut markets = Vec::new();
             let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
-            for entry in chunk {
+            for &(name, entry) in chunk {
                 let cell = &view.market.cells()[entry.slot];
                 let (bids, asks) = match (&cell.book, &cell.top) {
                     (Some(book), _) => (&book.bids, &book.asks),
@@ -1196,7 +1196,7 @@ impl Scoped {
                         .or_default() += 1;
                     continue;
                 }
-                let observed_ns = index.arrival(origin, entry);
+                let observed_ns = index.observed(name).expect("selected book has a clock");
                 let mut eligible = |immediate| {
                     match current_at(observed_ns, at.monotonic_ns, immediate) {
                         Ok(()) => true,
