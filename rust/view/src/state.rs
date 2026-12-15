@@ -8852,6 +8852,39 @@ mod tests {
     }
 
     #[test]
+    fn a_prepared_tender_follows_economic_revisions_and_withdrawal() {
+        let mut state = crate::Folded::default();
+        let tender = |id: &str, action, size| Event::RfqSignal {
+            origin: "venue".into(),
+            listing: mkt("combo"),
+            rfq_id: id.into(),
+            action,
+            side: None,
+            qty: Some(Q::from_u64(size)),
+            price: None,
+            details: None,
+        };
+        let bind = |v: &View| v.bind_custody(
+            "venue", "account", &[mkt("combo"), mkt("component")], Some("offer"),
+        );
+        state.apply(1, stamp(1), &tender("offer", RfqAction::Created, 2));
+        let active = bind(&state.view);
+        state.apply(2, stamp(2), &tender("other", RfqAction::Created, 1));
+        state.apply(3, stamp(3), &tender("offer", RfqAction::Created, 2));
+        assert!(active.current());
+        let snapshot = state.clone();
+        state.apply(4, stamp(4), &tender("offer", RfqAction::Created, 3));
+        assert!(!active.current());
+        assert!(snapshot.view.open_rfqs().len() == 2);
+        let changed = bind(&state.view);
+        state.apply(5, stamp(5), &Event::SettlementFinalized { listing: mkt("component") });
+        assert!(!changed.current());
+        let latest = bind(&state.view);
+        state.apply(6, stamp(6), &tender("offer", RfqAction::Deleted, 3));
+        assert!(!latest.current());
+    }
+
+    #[test]
     fn quote_execution_requires_both_native_receipts_and_the_submitted_side_bound() {
         for (reply_first, side, size, valid) in [
             (true, Side::Buy, 2, true),

@@ -197,13 +197,10 @@ impl FundingIndex {
             | Event::TradePrint { .. }
             | Event::StreamTick { .. }
             | Event::ForecastIssued { .. } => return,
-            // A new unit or recourse edge changes the graph itself.
-            Event::AccountEvidence { .. }
-            | Event::BalanceAttested { .. }
-            | Event::CashPosting { .. }
-            | Event::OrderState { .. }
-            | Event::Fill { .. }
-            | Event::AccountSourceServed { .. }
+            // Invitation membership and its terms affect the prepared quote,
+            // but only a participant ticket can change an existing reserve.
+            Event::RfqSignal { action: RfqAction::Created | RfqAction::Deleted, .. } => return,
+            Event::AccountEvidence { fact: AccountFact::Recourse { .. }, .. }
             | Event::WordStated { .. }
             | Event::ClockReading { .. }
             | Event::Maintenance { .. }
@@ -219,9 +216,20 @@ impl FundingIndex {
             | Event::Determination { .. }
             | Event::SettlementFinalized { .. }
             | Event::OfficialRelease { .. } => return self.clear(),
-            Event::OrderSubmitted {
-                origin, account, ..
+            Event::AccountEvidence { origin, account, asset, .. }
+            | Event::BalanceAttested { origin, account, asset, .. }
+            | Event::CashPosting { origin, account, asset, .. }
+            | Event::OrderState { origin, account, asset, .. }
+            | Event::Fill { origin, account, asset, .. } => {
+                let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
+                if self.pools.get().is_some_and(|pools| !pools.contains_key(&key)) {
+                    // A new wallet changes the component's required coverage.
+                    return self.clear();
+                }
+                (origin, account)
             }
+            Event::AccountSourceServed { origin, account, .. }
+            | Event::OrderSubmitted { origin, account, .. }
             | Event::OrderDispatched {
                 origin, account, ..
             }
@@ -232,10 +240,12 @@ impl FundingIndex {
                 origin, account, ..
             } => (origin, account),
         };
+        self.account_changed(origin, account);
+    }
+
+    pub(super) fn account_changed(&mut self, origin: &str, account: &str) {
         if let Some(fills) = self.fills.get_mut() {
-            if let Some(cell) = fills.get_mut(&(origin.clone(), account.clone())) {
-                cell.take();
-            }
+            fills.entry((origin.to_owned(), account.to_owned())).or_default().take();
         }
         if let Some(pools) = self.pools.get_mut() {
             for cell in pools.values_mut() {
