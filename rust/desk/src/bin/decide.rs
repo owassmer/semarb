@@ -750,7 +750,7 @@ fn prepare_at(
     let menu = menu_digest(&scoped);
     let obs_law_count = obs_laws.laws.len();
     if let Some((snapshot, _)) = reaction {
-        snapshot.freeze(&scoped, menu);
+        snapshot.freeze(&scoped, menu, Arc::clone(&books.clocks))?;
     }
     // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
     let (credal, refused) = CredalSet::from_system_one(lowered, &source_risk(2), kinds)?;

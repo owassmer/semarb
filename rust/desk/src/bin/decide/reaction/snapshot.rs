@@ -3,13 +3,12 @@
 //! exercise of a grant, never the publications used to price it.
 use desk::{
     hot_path::market::{Dependency, Input, Publication, Source},
-    outcome::menu::{book_observed_ns, Scoped},
+    outcome::menu::Scoped,
 };
 use exact::name::{Agreement, Party, Quantity, Scoped as Name};
 use intake::markets::Markets;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{mpsc::Sender, Arc},
 };
@@ -31,8 +30,7 @@ pub(crate) struct Snapshot {
     pub(super) chain: Option<[u8; 32]>,
     pub(super) feed: PathBuf,
     pub(super) prepare: Sender<super::Registration>,
-    pub(crate) clocks: Arc<Clocks>,
-    stamps: BTreeMap<(String, u64), BTreeMap<u64, usize>>,
+    pub(crate) clocks: Arc<view::market::MarketClocks>,
     menu: Option<(u64, [u8; 32])>,
     prices: BTreeMap<Source, Result<Priced, &'static str>>,
 }
@@ -53,7 +51,6 @@ impl Snapshot {
                 .run(),
             prices: BTreeMap::new(),
             clocks: Arc::default(),
-            stamps: BTreeMap::new(),
             menu: None,
         })
     }
@@ -75,8 +72,6 @@ impl Snapshot {
             return Err("valuation and reaction use different writers".into());
         }
         if dirty.reset {
-            self.clocks = Arc::default();
-            self.stamps.clear();
             self.prices.clear();
             for cell in market.cells() {
                 self.book(market, source, &cell.origin, &cell.listing);
@@ -99,53 +94,17 @@ impl Snapshot {
                 quantity: Quantity::of(Name::of(&quantity.0, &quantity.1)),
             };
             let key = Source::Series(party.clone(), quantity.clone());
-            let tick = unique_tick(market, &party, &quantity);
-            let clocks = Arc::make_mut(&mut self.clocks);
-            match tick {
-                Ok(tick) => {
-                    clocks
-                        .streams
-                        .insert((party, quantity), tick.stamp.monotonic_ns);
-                }
-                Err(_) => {
-                    clocks.streams.remove(&(party, quantity));
-                }
-            }
             self.prices.insert(key, revision(market, source, &guard));
         }
         Ok(())
     }
 
     fn book(&mut self, market: &Market, source: &mut Markets, origin: &str, listing: &Agreement) {
-        let key = (origin.to_owned(), scoped_key(listing.id()));
-        let clocks = Arc::make_mut(&mut self.clocks);
-        if let Some((stream, ns)) = clocks.books.remove(&key) {
-            if stream != 0 {
-                let socket = (origin.to_owned(), stream);
-                let stamps = self.stamps.get_mut(&socket).expect("indexed stream");
-                let count = stamps.get_mut(&ns).expect("indexed book");
-                *count -= 1;
-                if *count == 0 {
-                    stamps.remove(&ns);
-                }
-                if let Some((&last, _)) = stamps.last_key_value() {
-                    clocks.liveness.insert(socket, last);
-                } else {
-                    clocks.liveness.remove(&socket);
-                    self.stamps.remove(&socket);
-                }
-            }
-        }
-        let name = Source::Book(key.0.clone(), key.1.clone());
-        let Some((stream, ns)) = market.cell_of(origin, listing).and_then(book_stamp) else {
+        let name = Source::Book(origin.to_owned(), scoped_key(listing.id()));
+        if market.book(origin, listing).is_none() {
             self.prices.remove(&name);
             return;
-        };
-        if stream != 0 {
-            let counts = self.stamps.entry((origin.to_owned(), stream)).or_default();
-            *counts.entry(ns).or_default() += 1;
         }
-        clocks.insert(key, stream, ns);
         let guard = GuardSource::Book {
             origin: origin.to_owned(),
             listing: listing.clone(),
@@ -153,9 +112,19 @@ impl Snapshot {
         self.prices.insert(name, revision(market, source, &guard));
     }
 
-    pub(crate) fn freeze(&mut self, scoped: &Scoped, menu: [u8; 32]) {
+    pub(crate) fn freeze(
+        &mut self,
+        scoped: &Scoped,
+        menu: [u8; 32],
+        clocks: Arc<view::market::MarketClocks>,
+    ) -> Result<(), String> {
+        if clocks.cut != scoped.cut {
+            return Err("market clock and menu cite different custody cuts".into());
+        }
+        self.clocks = clocks;
         self.chain = Some(scoped.chain);
         self.menu = Some((scoped.cut, menu));
+        Ok(())
     }
 
     pub(crate) fn priced(
@@ -281,8 +250,6 @@ fn revision(
     })
 }
 
-type BookKey = (String, Key);
-
 #[derive(Default)]
 pub(crate) struct Dirty {
     pub(crate) reset: bool,
@@ -300,93 +267,5 @@ impl Dirty {
                     .insert((scoped_key(party.id()), scoped_key(quantity.id())));
             }
         }
-    }
-}
-
-fn book_stamp(cell: &view::market::Cell) -> Option<(u64, u64)> {
-    cell.book
-        .as_ref()
-        .map(|b| (b.stream_id, b.updated_at.monotonic_ns))
-        .or_else(|| {
-            cell.top
-                .as_ref()
-                .map(|t| (t.stream_id, t.updated_at.monotonic_ns))
-        })
-}
-
-// A pricing worker can outlive its publication. Copy only pages it still
-// holds when the next cut arrives. The hash partitions storage only. Every
-// lookup and update still compares the complete origin and listing.
-type Page = BTreeMap<BookKey, (u64, u64)>;
-
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
-struct Books(BTreeMap<u8, Arc<Page>>);
-
-impl Books {
-    fn address(key: &BookKey) -> u8 {
-        let mut hash = DefaultHasher::new();
-        key.hash(&mut hash);
-        hash.finish().to_le_bytes()[0]
-    }
-
-    fn page(&self, key: &BookKey) -> Option<&Page> {
-        self.0.get(&Self::address(key)).map(Arc::as_ref)
-    }
-
-    fn remove(&mut self, key: &BookKey) -> Option<(u64, u64)> {
-        let address = Self::address(key);
-        let page = Arc::make_mut(self.0.get_mut(&address)?);
-        let old = page.remove(key);
-        if page.is_empty() {
-            self.0.remove(&address);
-        }
-        old
-    }
-
-    fn page_mut(&mut self, key: &BookKey) -> &mut Page {
-        Arc::make_mut(self.0.entry(Self::address(key)).or_default())
-    }
-}
-
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub(crate) struct Clocks {
-    books: Books,
-    pub(crate) liveness: BTreeMap<(String, u64), u64>,
-    pub(crate) streams: BTreeMap<(Key, Key), u64>,
-}
-
-impl Clocks {
-    fn insert(&mut self, key: BookKey, stream: u64, ns: u64) {
-        if stream != 0 {
-            let last = self.liveness.entry((key.0.clone(), stream)).or_default();
-            *last = (*last).max(ns);
-        }
-        self.books.page_mut(&key).insert(key, (stream, ns));
-    }
-
-    pub(crate) fn at(market: &Market) -> Self {
-        let mut clocks = Self::default();
-        for cell in market.cells() {
-            if let Some((stream, ns)) = book_stamp(cell) {
-                clocks.insert(
-                    (cell.origin.clone(), scoped_key(cell.listing.id())),
-                    stream,
-                    ns,
-                );
-            }
-        }
-        for (party, quantity, _) in market.stream_ticks().keys() {
-            if let Ok(tick) = unique_tick(market, party, quantity) {
-                clocks
-                    .streams
-                    .insert((party.clone(), quantity.clone()), tick.stamp.monotonic_ns);
-            }
-        }
-        clocks
-    }
-
-    pub(crate) fn observed(&self, key: &BookKey) -> Option<u64> {
-        let &(stream, ns) = self.books.page(key)?.get(key)?;
-        Some(book_observed_ns(&self.liveness, &key.0, stream, ns))
     }
 }
