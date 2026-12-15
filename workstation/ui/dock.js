@@ -133,6 +133,14 @@ function showDialog(tag, title, body) {
   d.scrollTop = 0;
 }
 
+let _keyboardNav = false;
+document.addEventListener("keydown", () => {
+  _keyboardNav = true;
+}, true);
+document.addEventListener("pointerdown", () => {
+  _keyboardNav = false;
+}, true);
+
 function commonAction(key) {
   const [action, arg] = key.split(":");
   switch (action) {
@@ -144,12 +152,13 @@ function commonAction(key) {
     case "color":
       if ($("#sheet").open) $("#sheet").close();
       return showColors();
-    case "theme":
+    case "theme": {
       layout.theme = arg;
       hideColors();
       save();
-      activeColorBtn()?.focus();
+      if (_keyboardNav) activeColorBtn()?.focus();
       return;
+    }
     case "reset":
       layout = { ...defaults, theme: layout.theme, compare: layout.compare };
       resize();

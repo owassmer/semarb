@@ -120,9 +120,11 @@ function chartCursor(
   { label, xs, initial, info, cross, pick, nearest },
 ) {
   const end = xs.length - 1;
+  const keepOpen =
+    tip.classList.contains("show") || document.activeElement === stage;
   let index =
-    document.activeElement === stage && stage.hasAttribute("aria-valuenow")
-      ? Math.min(end, Number(stage.getAttribute("aria-valuenow")) - 1)
+    keepOpen && stage.hasAttribute("aria-valuenow")
+      ? Math.min(end, Math.max(0, Number(stage.getAttribute("aria-valuenow")) - 1))
       : initial;
   let visible = false;
   const cursor = document.createElementNS(svg.namespaceURI, "g");
@@ -205,7 +207,7 @@ function chartCursor(
     e.stopPropagation();
   };
   hide();
-  reveal(index, document.activeElement === stage);
+  reveal(index, keepOpen);
 }
 
 function visualScale(values, minimum = 0) {

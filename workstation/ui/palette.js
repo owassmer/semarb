@@ -145,7 +145,8 @@ function hideColors() {
   applyTheme(layout.theme);
   for (const btn of $$("[data-act=color]"))
     btn.setAttribute("aria-expanded", "false");
-  if (restore) activeColorBtn()?.focus({ preventScroll: true });
+  if (restore && _keyboardNav)
+    activeColorBtn()?.focus({ preventScroll: true });
 }
 function showColors() {
   if ($("#colors")) return hideColors();
