@@ -786,7 +786,7 @@ fn prepare_at(
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
-    let fill_law_count = fill_laws.laws.len();
+    let fill_law_count = fill_laws.law_count();
 
     // Latent reads and incentives are contemporaneous. Only the settlement
     // and fill prefix can be conditioned on a future observation.
@@ -877,10 +877,10 @@ fn prepare_at(
                 ActKind::UnwindPosition | ActKind::Hold | ActKind::CancelOrder => Sleeve::SpreadMm,
             }
         };
-        let laws = desk::outcome::joint::LawBook::new(
+        let laws = desk::outcome::joint::LawBook::with_fills(
             credal.laws.iter()
-                .chain(forecast_delta.segments().values().flat_map(|rows| rows.iter()))
-                .chain(&fill_laws.laws),
+                .chain(forecast_delta.segments().values().flat_map(|rows| rows.iter())),
+            Some(&fill_laws),
             &active_only.laws,
         );
         conditional::publish(conditional::Pricing {

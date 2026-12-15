@@ -29,6 +29,7 @@
 mod adverse;
 mod laws;
 pub use laws::LawBook;
+pub(super) use laws::FillBlock;
 mod depth;
 mod exposure;
 use exposure::ExposureIndex;
@@ -2032,7 +2033,7 @@ fn assemble_until(
         let mut applicable = BTreeMap::new();
         for (l, (_, leg)) in orders.iter().enumerate() {
             let key = super::credal::OrderKey::of(leg);
-            for (i, law) in credal.orders(&key) {
+            for (i, law) in credal.orders(key) {
                 let (_, candidates) = applicable.entry(i).or_insert_with(|| (law, Vec::new()));
                 if candidates.last() != Some(&l) {
                     candidates.push(l);

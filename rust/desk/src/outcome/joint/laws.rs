@@ -2,14 +2,74 @@
 //! withdraws complete joint events and overlays settlement rows. It shares
 //! the order index with the active decision, including on residual solves.
 use super::{adverse, BuildError, Key, Law};
-use crate::outcome::{credal::OrderKey, observation::ConditionalLaw};
+use crate::outcome::{
+    credal::{OrderKey, OrderRef},
+    fills::FillLaws,
+    observation::ConditionalLaw,
+};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 type Claim<'a> = (&'a String, &'a Key);
 
+/// A native block keeps its incidence when unrelated claims move. Only
+/// materialize the order permutation when a retained column needs it.
+pub(in crate::outcome) struct FillBlock {
+    pub rows: Vec<Law>,
+    native: Option<adverse::Requirements>,
+    permutation: OnceLock<Vec<usize>>,
+}
+
+impl FillBlock {
+    pub fn new(rows: Vec<Law>) -> Self {
+        let mut requirements = BTreeMap::new();
+        for law in &rows {
+            adverse::record(law, &mut requirements);
+        }
+        let native = if requirements.len() == 1 && rows.iter().all(|row| Self::order(row).is_some())
+        {
+            requirements.into_values().next()
+        } else {
+            None
+        };
+        Self {
+            rows,
+            native,
+            permutation: OnceLock::new(),
+        }
+    }
+
+    fn order(row: &Law) -> Option<&OrderRef> {
+        match row {
+            Law::Event { parts, .. } if parts.len() == 1 => Some(&parts[0].order),
+            Law::ConditionalFill { order, .. } | Law::Contact { order, .. } => Some(order),
+            Law::Event { .. }
+            | Law::World { .. }
+            | Law::Rows { .. }
+            | Law::Combination { .. }
+            | Law::Accrual(_) => None,
+        }
+    }
+
+    fn key(&self, i: usize) -> OrderKey<'_> {
+        Self::order(&self.rows[i]).expect("native fill law").key()
+    }
+
+    fn matching(&self, key: &OrderKey<'_>) -> &[usize] {
+        let order = self.permutation.get_or_init(|| {
+            let mut ids: Vec<_> = (0..self.rows.len()).collect();
+            ids.sort_by(|&a, &b| self.key(a).cmp(&self.key(b)));
+            ids
+        });
+        let start = order.partition_point(|&i| self.key(i) < *key);
+        let end = order.partition_point(|&i| self.key(i) <= *key);
+        &order[start..end]
+    }
+}
+
 #[derive(Default)]
 struct Index<'a> {
+    fills: BTreeMap<&'a Key, Vec<(usize, &'a FillBlock)>>,
     orders: BTreeMap<OrderKey<'a>, Vec<(usize, &'a Law)>>,
     settlement: Vec<(usize, &'a Law)>,
     requirements: BTreeMap<&'a Key, adverse::Requirements>,
@@ -24,10 +84,43 @@ pub struct LawBook<'a> {
 
 impl<'a> LawBook<'a> {
     pub fn new(base: impl IntoIterator<Item = &'a Law>, active_only: &'a [Law]) -> Self {
+        Self::with_fills(base, None, active_only)
+    }
+
+    pub fn with_fills(
+        base: impl IntoIterator<Item = &'a Law>,
+        fills: Option<&'a FillLaws>,
+        active_only: &'a [Law],
+    ) -> Self {
         let mut index = Index::default();
         for law in base {
             index.insert(index.prefix, law);
             index.prefix += 1;
+        }
+        if let Some(fills) = fills {
+            for block in fills.blocks() {
+                if let Some(requirements) = block.native {
+                    let key = &FillBlock::order(&block.rows[0])
+                        .expect("native fill law")
+                        .listing;
+                    index
+                        .requirements
+                        .entry(key)
+                        .or_default()
+                        .include(requirements);
+                    index
+                        .fills
+                        .entry(key)
+                        .or_default()
+                        .push((index.prefix, block));
+                    index.prefix += block.rows.len();
+                } else {
+                    for law in &block.rows {
+                        index.insert(index.prefix, law);
+                        index.prefix += 1;
+                    }
+                }
+            }
         }
         for (offset, law) in active_only.iter().enumerate() {
             index.insert(index.prefix + offset, law);
@@ -119,13 +212,26 @@ impl<'a> LawBook<'a> {
         Ok(())
     }
 
-    pub(super) fn orders<'b>(&'b self, key: &OrderKey<'b>) -> impl Iterator<Item = (usize, &'b Law)> + 'b {
-        self.index
-            .orders
-            .get(key)
+    pub(super) fn orders<'b>(
+        &'b self,
+        key: OrderKey<'b>,
+    ) -> impl Iterator<Item = (usize, &'b Law)> + 'b {
+        let other = self.index.orders.get(&key);
+        let native = self
+            .index
+            .fills
+            .get(key.listing)
+            .into_iter()
+            .flatten()
+            .map(move |&(offset, block)| (offset, block, block.matching(&key)))
+            .flat_map(|(offset, block, ids)| {
+                ids.iter().map(move |&i| (offset + i, &block.rows[i]))
+            });
+        other
             .into_iter()
             .flatten()
             .copied()
+            .chain(native)
             .filter(|&(i, law)| {
                 if self.replacement.is_none() {
                     return true;
