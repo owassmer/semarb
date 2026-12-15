@@ -14,6 +14,16 @@ use std::{
 
 type Rows<K> = BTreeMap<K, BTreeSet<usize>>;
 
+fn select<T: Clone, K: Ord>(index: &Rows<K>, rows: &[T], keys: &BTreeSet<K>) -> Vec<T> {
+    let slots: BTreeSet<_> = keys
+        .iter()
+        .filter_map(|key| index.get(key))
+        .flatten()
+        .copied()
+        .collect();
+    slots.into_iter().map(|slot| rows[slot].clone()).collect()
+}
+
 fn remove<K: Ord, V: Ord>(map: &mut BTreeMap<K, BTreeSet<V>>, key: &K, value: &V) {
     if let Some(set) = map.get_mut(key) {
         set.remove(value);
@@ -172,6 +182,35 @@ impl Publication {
 
     pub fn snapshot(&self) -> &Arc<LoweredJointRelation> {
         &self.relation
+    }
+
+    /// Project a closed component directly from the publication. A joint row
+    /// can be indexed by several members and must be emitted exactly once.
+    pub fn project(&self, scope: &BTreeSet<ClauseId>) -> LoweredJointRelation {
+        let kept = self.snapshot();
+        let mut owners: BTreeSet<_> = scope.iter().cloned().map(Owner::Declaration).collect();
+        let claims = select(&self.claims, &kept.claims, &owners);
+        owners.extend(claims.iter().map(|claim| Owner::Claim(claim.claim.clone())));
+        let layers: BTreeSet<_> = scope.iter().map(|clause| clause.layer.clone()).collect();
+        let roots: BTreeSet<_> = layers
+            .iter()
+            .filter_map(|layer| self.classes.get(layer))
+            .flatten()
+            .collect();
+        let coordinate_classes = roots
+            .into_iter()
+            .map(|root| (root.clone(), kept.coordinate_classes[root].clone()))
+            .collect();
+        LoweredJointRelation {
+            coordinate_classes,
+            claims,
+            factors: select(&self.factors, &kept.factors, &owners),
+            credal_factors: select(&self.credal_factors, &kept.credal_factors, &owners),
+            walls: select(&self.walls, &kept.walls, scope),
+            credal_walls: select(&self.credal_walls, &kept.credal_walls, scope),
+            normative_programs: select(&self.programs, &kept.normative_programs, scope),
+            unlowered: select(&self.unlowered, &kept.unlowered, &layers),
+        }
     }
 
     pub fn update(&mut self, one: &mut SystemOne) -> Result<BTreeSet<ClauseId>, String> {

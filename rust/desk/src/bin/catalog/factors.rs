@@ -155,7 +155,8 @@ impl Book {
                 let relation = if claims.is_empty() {
                     wire::relation_bytes(self.kept.snapshot())
                 } else {
-                    wire::relation_bytes(&self.one.factors(claims)?)
+                    let scope = self.one.factor_scope(claims)?;
+                    wire::relation_bytes(&self.kept.project(&scope))
                 };
                 Ok(CatalogReply::Lowered {
                     cut,
@@ -175,7 +176,7 @@ impl Book {
                     .flat_map(|(_, clauses)| clauses.iter().cloned())
                     .collect();
                 self.one.expand_scope(&mut scope);
-                let changed = self.one.lower_changed(&scope)?;
+                let changed = self.kept.project(&scope);
                 Ok(CatalogReply::Changes {
                     from: *from,
                     to: cut,
