@@ -5243,6 +5243,10 @@ mod order_fast_path_drills {
             admit_with_overlay_and_cell(&folded, &[], &legacy_val, &local, None)
                 .expect("legacy admit");
         let prep = prepare_request_bytes(&folded, &req, &local).expect("direct-byte prepare");
+        let mut attempt = prep.clone();
+        attempt.deadline_monotonic_ns -= 1;
+        assert!(std::sync::Arc::ptr_eq(&attempt.prepared, &prep.prepared));
+        assert_eq!(prep.deadline_monotonic_ns, req.deadline_monotonic_ns);
         let fast_admitted =
             admit_prepared_with_overlay_and_cell(&folded, &[], &prep, &local, None)
                 .expect("direct-byte admit");

@@ -1513,6 +1513,20 @@ const WAL_OVERHEAD_BYTES: usize = 384;
 /// socket alongside the single independent decode verified against `#![no_std]` `exact::funding`.
 #[derive(Clone)]
 struct PreparedSubmission {
+    prepared: Arc<PreparedWire>,
+    deadline_monotonic_ns: u64,
+    authorized: Option<Arc<view::Exercise>>,
+}
+
+impl std::ops::Deref for PreparedSubmission {
+    type Target = NativeWire;
+
+    fn deref(&self) -> &Self::Target {
+        &self.prepared.wire
+    }
+}
+
+struct NativeWire {
     client_order_id: String,
     origin: String,
     account: Option<String>,
@@ -1521,17 +1535,69 @@ struct PreparedSubmission {
     asset: String,
     worst_debit: String,
     worst_loss: String,
-    deadline_monotonic_ns: u64,
     body_bytes: Vec<u8>,
     decoded: Option<(DecodedOrderWire, Q, Q)>,
     cancel_client_order_id: Option<String>,
     cancel_order_ids: Vec<String>,
-    authorized: Option<Arc<view::Exercise>>,
     decision: Option<view::DecisionRef>,
 }
 
+struct PreparedWire {
+    wire: NativeWire,
+    wal: Vec<u8>,
+    liquidity_at: usize,
+    debit: Q,
+    loss: Q,
+}
+
+impl NativeWire {
+    fn prepare(self, deadline_monotonic_ns: u64, account: &str) -> Result<PreparedSubmission, Refusal> {
+        let debit = read_decimal(self.worst_debit.as_bytes(), Exponents::None)
+            .ok_or_else(|| Refusal::recorded(account, "invalid_worst_debit"))?;
+        let loss = read_decimal(self.worst_loss.as_bytes(), Exponents::None)
+            .ok_or_else(|| Refusal::recorded(account, "invalid_worst_loss"))?;
+        let mut out = Vec::with_capacity(self.body_bytes.len() + self.target.len());
+        out.extend_from_slice(b"{\"method\":");
+        write_json_str(&mut out, &self.method);
+        out.extend_from_slice(b",\"target\":");
+        write_json_str(&mut out, &self.target);
+        out.extend_from_slice(b",\"body\":");
+        if self.body_bytes.is_empty() {
+            out.extend_from_slice(b"null");
+        } else {
+            out.extend_from_slice(&self.body_bytes);
+        }
+        let liquidity_at = out.len();
+        if self.decoded.is_none() {
+            if let Some(client) = self.cancel_client_order_id.as_deref() {
+                out.extend_from_slice(b",\"cancel_client_order_id\":");
+                write_json_str(&mut out, client);
+            }
+            if !self.cancel_order_ids.is_empty() {
+                out.extend_from_slice(b",\"cancel_order_ids\":[");
+                for (idx, id) in self.cancel_order_ids.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(b',');
+                    }
+                    write_json_str(&mut out, id);
+                }
+                out.push(b']');
+            }
+        }
+        if let Some(decision) = &self.decision {
+            out.extend_from_slice(b",\"decision\":");
+            write_decision_json_bytes(&mut out, decision);
+        }
+        Ok(PreparedSubmission {
+            prepared: Arc::new(PreparedWire { wire: self, wal: out, liquidity_at, debit, loss }),
+            deadline_monotonic_ns,
+            authorized: None,
+        })
+    }
+}
+
 enum HandledSubmission {
-    Prepared(Box<PreparedSubmission>),
+    Prepared(PreparedSubmission),
     #[cfg(test)]
     Wire(Value),
 }
@@ -1580,7 +1646,13 @@ fn write_byte_array_json(out: &mut Vec<u8>, bytes: &[u8]) {
         if idx > 0 {
             out.push(b',');
         }
-        out.extend_from_slice(b.to_string().as_bytes());
+        if *b >= 100 {
+            out.push(b'0' + b / 100);
+        }
+        if *b >= 10 {
+            out.push(b'0' + (b / 10) % 10);
+        }
+        out.push(b'0' + b % 10);
     }
     out.push(b']');
 }
@@ -1609,17 +1681,11 @@ fn write_prepared_wal_bytes(
     broker_client: Option<u32>,
     cell_witness: Option<intake::liquidity::CellWitness>,
 ) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(prep.body_bytes.len() + WAL_OVERHEAD_BYTES);
-    out.extend_from_slice(b"{\"method\":");
-    write_json_str(&mut out, &prep.method);
-    out.extend_from_slice(b",\"target\":");
-    write_json_str(&mut out, &prep.target);
-    out.extend_from_slice(b",\"body\":");
-    if prep.body_bytes.is_empty() {
-        out.extend_from_slice(b"null");
-    } else {
-        out.extend_from_slice(&prep.body_bytes);
+    if is_cancel != prep.decoded.is_none() {
+        return Err("prepared_endpoint_changed".into());
     }
+    let mut out = Vec::with_capacity(prep.prepared.wal.len() + WAL_OVERHEAD_BYTES);
+    out.extend_from_slice(&prep.prepared.wal[..prep.prepared.liquidity_at]);
     if let Some(admission) = liquidity {
         out.extend_from_slice(b",\"liquidity\":");
         if admission.reservation.uses.is_empty() && admission.reservation.solicitation.is_none() {
@@ -1631,26 +1697,7 @@ fn write_prepared_wal_bytes(
             serde_json::to_writer(&mut out, &reservation).map_err(|err| err.to_string())?;
         }
     }
-    if is_cancel {
-        if let Some(client) = prep.cancel_client_order_id.as_deref() {
-            out.extend_from_slice(b",\"cancel_client_order_id\":");
-            write_json_str(&mut out, client);
-        }
-        if !prep.cancel_order_ids.is_empty() {
-            out.extend_from_slice(b",\"cancel_order_ids\":[");
-            for (idx, id) in prep.cancel_order_ids.iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
-                }
-                write_json_str(&mut out, id);
-            }
-            out.push(b']');
-        }
-    }
-    if let Some(decision) = &prep.decision {
-        out.extend_from_slice(b",\"decision\":");
-        write_decision_json_bytes(&mut out, decision);
-    }
+    out.extend_from_slice(&prep.prepared.wal[prep.prepared.liquidity_at..]);
     if let Some(request) = &prep.authorized {
         use view::encoding::Encoded;
         let mut bytes = Vec::new();
@@ -1750,7 +1797,7 @@ fn prepare_request_bytes(
             format_wire_decimal(&debit, &balance_grid, 2).map_err(refused)?;
         let worst_loss =
             format_wire_decimal(&loss, &balance_grid, 2).map_err(refused)?;
-        Ok(PreparedSubmission {
+        NativeWire {
             client_order_id: request.client_order_id.clone(),
             origin: origin.to_owned(),
             account: explicit_account.clone(),
@@ -1759,14 +1806,12 @@ fn prepare_request_bytes(
             asset: asset_code,
             worst_debit,
             worst_loss,
-            deadline_monotonic_ns: request.deadline_monotonic_ns,
             body_bytes,
             decoded: Some((wire, debit, loss)),
             cancel_client_order_id: None,
             cancel_order_ids: Vec::new(),
-            authorized: None,
             decision: request.decision.clone(),
-        })
+        }.prepare(request.deadline_monotonic_ns, &account)
     };
     match &request.act {
         Act::Enter {
@@ -1894,7 +1939,7 @@ fn prepare_request_bytes(
             let asset = std::str::from_utf8(reserve.asset.id().code())
                 .map_err(|err| refused(err.to_string()))?
                 .to_owned();
-            Ok(PreparedSubmission {
+            NativeWire {
                 client_order_id: request.client_order_id.clone(),
                 origin: origin.to_owned(),
                 account: explicit_account,
@@ -1903,14 +1948,12 @@ fn prepare_request_bytes(
                 asset,
                 worst_debit: "0".to_owned(),
                 worst_loss: "0".to_owned(),
-                deadline_monotonic_ns: request.deadline_monotonic_ns,
                 body_bytes,
                 decoded: None,
                 cancel_client_order_id: Some(original_client_id.to_owned()),
                 cancel_order_ids: vec![order_id],
-                authorized: None,
                 decision: request.decision.clone(),
-            })
+            }.prepare(request.deadline_monotonic_ns, &account)
         }
     }
 }
@@ -2085,12 +2128,8 @@ fn admit_prepared_with_overlay_and_cell(
     if rem_ns == 0 {
         return Err(Refusal::recorded(account, "deadline_expired"));
     }
-    let Some(worst_debit) = read_decimal(prep.worst_debit.as_bytes(), Exponents::None) else {
-        return Err(Refusal::recorded(account, "invalid_worst_debit"));
-    };
-    let Some(worst_loss) = read_decimal(prep.worst_loss.as_bytes(), Exponents::None) else {
-        return Err(Refusal::recorded(account, "invalid_worst_loss"));
-    };
+    let worst_debit = &prep.prepared.debit;
+    let worst_loss = &prep.prepared.loss;
     let is_cancel = matches!(ep_decision, EndpointDecision::AllowedCancel);
     if is_cancel {
         if worst_debit.is_negative() || worst_loss.is_negative() {
@@ -2987,7 +3026,7 @@ fn handle_order(
                     if bound.as_ref().is_some_and(|slot| slot.account != admitted.account) {
                         return Err(Refusal::reply("prepared_account_changed"));
                     }
-                    Ok((HandledSubmission::Prepared(Box::new(prep)), admitted))
+                    Ok((HandledSubmission::Prepared(prep), admitted))
                 }
                 #[cfg(test)]
                 Asked::Wire(wire) => {
