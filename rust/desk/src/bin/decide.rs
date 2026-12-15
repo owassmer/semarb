@@ -857,8 +857,9 @@ fn prepare_at(
     let funding = state.funding.clone();
     let concurrent = search_budget.is_some() && !conditional.is_empty();
     Ok(Some(conditional::valuation(concurrent, move |ready| {
+        let covered = desk::outcome::credal::OrderRef::coverage(&predicted_orders);
         let sleeve_of = |col: &Column| -> Sleeve {
-            if col.unit.iter().any(|leg| predicted_orders.iter().any(|order| order.covers(leg))) {
+            if col.unit.iter().any(&covered) {
                 return Sleeve::ZStarLatent;
             }
             match col.kind {
@@ -3198,13 +3199,15 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             if let Some(repriced) = recorded["evidence"].get("repriced_branches") {
                 priced_evidence.repriced_branches =
                     serde_json::from_value(repriced.clone()).map_err(|e| e.to_string())?;
-                if priced_evidence.repriced_branches.values().any(|n| *n == 0) {
-                    return Err("invalid completed contingent searches".into());
-                }
             }
             if let Some(interrupted) = recorded["evidence"].get("interrupted_branches") {
                 priced_evidence.interrupted_branches =
                     serde_json::from_value(interrupted.clone()).map_err(|e| e.to_string())?;
+                if priced_evidence.interrupted_branches.iter().any(|index| {
+                    priced_evidence.repriced_branches.contains_key(index)
+                }) {
+                    return Err("conflicting contingent interruption evidence".into());
+                }
             }
             priced_evidence.market = market.clone().map(serde_json::from_value)
                 .transpose().map_err(|e| format!("market evidence at {cut}: {e}"))?;
@@ -4437,7 +4440,7 @@ mod tests {
         assert_eq!(listings.len(), 1);
         let funding = desk::outcome::joint::FundingState::default();
         let admissions = conditional::Selections::default();
-        let price = |interrupted_branches: Vec<usize>, force_budget_hit: bool,
+        let price_with_replay = |interrupted_branches: Vec<usize>, repriced: BTreeMap<usize, usize>, force_budget_hit: bool,
                      times: &InputTimes,
                      scoped: &Scoped,
                      prior: &CredalSet,
@@ -4453,7 +4456,7 @@ mod tests {
                 contingent,
                 selection_limit: None,
                 interrupted_branches: interrupted_branches.clone(),
-                repriced_branches: BTreeMap::new(),
+                repriced_branches: repriced.clone(),
                 sleeves: &SleeveLedger::new(),
                 sleeve_of: &|_| Sleeve::CertifiedSurplus,
                 search_budget: None,
@@ -4472,7 +4475,12 @@ mod tests {
             assert!(warm.requests == cold.requests);
             assert_eq!(warm.branches, cold.branches);
             assert_eq!(warm.acts, cold.acts);
+            assert_eq!(warm.repriced, cold.repriced);
             warm
+        };
+        let price = |missing, timed_out, times: &InputTimes, scoped: &Scoped, prior: &CredalSet,
+                     contingent: &[desk::outcome::observation::ConditionalLaw]| {
+            price_with_replay(missing, BTreeMap::new(), timed_out, times, scoped, prior, contingent)
         };
         let armed = price(vec![], false, &times, &scoped, &prior, &contingent);
         assert_eq!(armed.active, 0);
@@ -4499,6 +4507,13 @@ mod tests {
         assert_eq!(fresh.requests.len(), 1);
         assert!(renewed.iter().any(|law| fresh.requests[0].guards == law.guards));
         let survivor = price(vec![0], false, &times, &scoped, &prior, &contingent);
+        let stopped = price_with_replay(
+            vec![], BTreeMap::from([(0, 0)]), false, &times, &scoped, &prior, &contingent,
+        );
+        assert_eq!(stopped.repriced, BTreeMap::from([(0, 0)]));
+        assert!(stopped.interrupted.is_empty());
+        assert_eq!(stopped.branches[0]["search_budget_hit"], true);
+        assert!(stopped.requests == survivor.requests);
         assert_eq!(survivor.requests.len(), 1);
         assert!(survivor.requests[0].guards == contingent[1].guards);
         let timeout = price(vec![], true, &times, &scoped, &prior, &contingent);

@@ -252,6 +252,14 @@ fn a_claim_pays_its_award_at_settlement_and_closing_it_returns_its_collateral() 
     let close_no = short.close_leg(&quantity, &ask, LimitMode::IOC).unwrap();
     let sale = close.clone().in_account("owner");
     let sale_read = credal::OrderRef::of(&sale);
+    let doubled = sale.with_quantity(quantity.add(&quantity)).unwrap();
+    let larger = credal::OrderRef::of(&doubled);
+    for reads in [[sale_read.clone(), larger.clone()], [larger, sale_read.clone()]] {
+        let covers = credal::OrderRef::coverage(&reads);
+        for leg in [&sale, &doubled, &short, &close, &sale.with_quantity(doubled.quantity.add(&quantity)).unwrap()] {
+            assert_eq!(covers(leg), reads.iter().any(|read| read.covers(leg)));
+        }
+    }
     assert!(sale_read.covers(&sale));
     assert!(!sale_read.covers(&short.clone().in_account("owner")));
     assert!(!sale_read.covers(&close.clone().in_account("other")));
@@ -611,6 +619,48 @@ pub(super) mod decision {
         assert!(bound.rates.is_empty());
         let row = bound.joint.pool_rows[0].unwrap();
         assert!(bound.decision.prices[row].is_positive());
+
+        use crate::outcome::{
+            joint::{LawBook, PricingCut, SearchBudget},
+            sleeve::SleeveLedger,
+        };
+        use proposer::factored::envelope::Goal;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let evidence = edge(&leg);
+        let laws = LawBook::new(&evidence.laws, &[]);
+        let cut = PricingCut::for_family(&scoped, &short, &laws, &[]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut reports = Vec::new();
+        let live = cut.price_reporting(
+            &laws, &BTreeMap::new(), Goal::CloseGap, &SleeveLedger::new(), None,
+            SearchBudget { interrupt: Some(stop.clone()), ..Default::default() },
+            |answer| {
+                assert!(!answer.decision.timed_out);
+                assert!(answer.decision.tier == Some(Tier::CredalGrowth));
+                reports.push((answer.searches, answer.decision.units.clone()));
+                stop.store(true, Ordering::Release);
+            },
+        ).unwrap();
+        assert!(reports == [(1, bound.decision.units.clone())]);
+        assert_eq!(live.decision.interrupted_after, Some(1));
+        assert!(live.decision.units == reports[0].1);
+        for count in [0, 1] {
+            let replay = cut.price_reporting(
+                &laws, &BTreeMap::new(), Goal::CloseGap, &SleeveLedger::new(), None,
+                SearchBudget { replay_after: Some(count), ..Default::default() },
+                |answer| assert_eq!(answer.searches, count),
+            ).unwrap();
+            assert_eq!(replay.searches, count);
+            assert_eq!(replay.decision.timed_out, count == 0);
+            if count == 0 {
+                assert!(replay.joint.columns.is_empty());
+            } else {
+                assert!(replay.decision.units == live.decision.units);
+                assert!(replay.rates == live.rates);
+                assert_eq!(replay.decision.interrupted_after, live.decision.interrupted_after);
+            }
+        }
     }
 
     #[test]
@@ -714,6 +764,27 @@ pub(super) mod decision {
         assert!(Arc::ptr_eq(&first.prices, &second.prices));
         let original = price(&scoped, &bankroll, &rates);
         let scarce = BTreeMap::from([(bankroll.pools[0].key(), Q::one())]);
+        {
+            use crate::outcome::sleeve::Sleeve;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let calls = AtomicUsize::new(0);
+            let classify = |_: &crate::outcome::joint::Column| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Sleeve::CryptoUpstream
+            };
+            let cut = PricingCut::for_family(&scoped, &bankroll, &laws, &[])
+                .maintain(&state).with_classifier(&classify);
+            let active = cut.assemble_bounded(&laws, &rates, None).unwrap().unwrap();
+            let next = cut.assemble_bounded(&laws, &scarce, None).unwrap().unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), active.columns.len());
+            assert!(Arc::ptr_eq(&active.classifications(), &next.classifications()));
+            let revised = PricingCut::for_family(&scoped, &bankroll, &laws, &[])
+                .maintain(&state).with_classifier(&|_| Sleeve::ZStarLatent)
+                .assemble_bounded(&laws, &rates, None).unwrap().unwrap();
+            assert!(active.shares_exposure(&revised));
+            assert!(active.classifications()[0] == Sleeve::CryptoUpstream);
+            assert!(revised.classifications()[0] == Sleeve::ZStarLatent);
+        }
         let repriced = price(&scoped, &bankroll, &scarce);
         let displaced = solve(&scarce);
         assert!(displaced.tier.is_none());
