@@ -288,3 +288,33 @@ def test_tape_switch_retires_timer_and_its_running_job_before_changing_environme
     namespace["former_tape"] = None
     exec(block, namespace)
     assert len(calls) == 1
+
+
+def test_catalog_follows_capture_and_retires_only_removed_timer_jobs(tmp_path):
+    systemd = ROOT / "deploy/systemd"
+    catalog = (systemd / "semarb-catalog.service").read_text()
+    assert "--ring ${SEMARB_RING} --capture /opt/semarb/current/capture" in catalog
+    assert "--carry-every" not in catalog
+    current = tmp_path / "old"
+    prior = current / "systemd"
+    prior.mkdir(parents=True)
+    units = tmp_path / "installed"
+    units.mkdir()
+    removed = "semarb-catalog-checkpoint"
+    for name in (removed, "semarb-checkpoint", "unrelated"):
+        for ext in ("timer", "service"):
+            filename = f"{name}.{ext}"
+            (units / filename).touch()
+            if name != "unrelated":
+                (prior / filename).touch()
+    calls = []
+    namespace = dict(Path=Path, desk={"current": current}, units=units, release=systemd.parent,
+                     sh=lambda *args: calls.append(args))
+    for script in (release.START, release.UPGRADE):
+        assert script.index(release.RETIRE_TIMERS) < script.index("os.replace(staged, current)")
+        exec(release.RETIRE_TIMERS, namespace)
+    assert calls == [("systemctl", "disable", "--now", removed + ".timer"),
+                     ("systemctl", "stop", removed + ".service")]
+    assert {item.name for item in units.iterdir()} == {
+        f"{name}.{ext}" for name in ("semarb-checkpoint", "unrelated") for ext in ("timer", "service")
+    }

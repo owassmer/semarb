@@ -1465,9 +1465,9 @@ pub struct Applied {
 }
 
 /// What a follower found at its place in the ring.
-pub enum Followed {
+pub enum Followed<T = Box<Applied>> {
     /// The next step, applied to the replica.
-    Step(Box<Applied>),
+    Step(T),
     /// The follower holds everything published so far.
     Level,
     /// The publisher overwrote steps before this follower took them: the steps from `from` up
@@ -1572,6 +1572,34 @@ impl Follower {
         self.full_observations
     }
 
+    /// The exclusive receipt frontier proved for this replica. Coverage past
+    /// the last step is usable only at the matching, uninterrupted ring cursor.
+    pub fn covered(&self) -> u64 {
+        if self.gap.is_none() && self.replica.next() == self.ring.cut() {
+            self.ring.covered()
+        } else {
+            self.replica.next()
+        }
+    }
+
+    /// Digest of the applied prefix, including across a sparse tail.
+    pub fn chain(&self) -> Option<[u8; 32]> {
+        self.replica.chain()
+    }
+
+    /// A gap detected at the first retained record has already read that
+    /// record. Check its digest before making the recovered state visible.
+    pub fn resume_verified(&mut self, replica: Replica) -> Result<(), Stopped> {
+        let next = self.ring.cut();
+        if replica.next() != next || replica.chain().is_none()
+            || self.chain.is_some_and(|chain| replica.chain() != Some(chain))
+        {
+            return Err(Stopped::Joined { cut: next });
+        }
+        self.resume(replica);
+        Ok(())
+    }
+
     /// The run of the publisher this follower is attached to.
     pub fn writer(&self) -> u64 {
         self.ring.writer()
@@ -1608,15 +1636,33 @@ impl Follower {
 
     /// Take the next step if one is published.
     pub fn poll(&mut self) -> Result<Followed, Stopped> {
-        self.step(false)
+        self.step(false, Self::outcome)
     }
 
     /// Take the next step, sleeping until one is published.
     pub fn wait(&mut self) -> Result<Followed, Stopped> {
-        self.step(true)
+        self.step(true, Self::outcome)
     }
 
-    fn step(&mut self, wait: bool) -> Result<Followed, Stopped> {
+    fn outcome(replica: &mut Replica, step: Step, chain: [u8; 32]) -> Result<Box<Applied>, Diverged> {
+        let outcome = replica.apply(&step)?;
+        Ok(Box::new(Applied { receipt: step.receipt, outcome, chain }))
+    }
+
+    /// Follow the same verified chain for readers that only need the ledger changes.
+    /// Move the transition out of the decoded step without cloning its events or bodies.
+    pub fn poll_transition(&mut self) -> Result<Followed<(Transition, [u8; 32])>, Stopped> {
+        self.step(false, |replica, step, chain| {
+            replica.advance(&step)?;
+            Ok((step.transition, chain))
+        })
+    }
+
+    fn step<T>(
+        &mut self,
+        wait: bool,
+        apply: impl FnOnce(&mut Replica, Step, [u8; 32]) -> Result<T, Diverged>,
+    ) -> Result<Followed<T>, Stopped> {
         loop {
             if let Some((from, to)) = self.gap {
                 if self.reported {
@@ -1684,17 +1730,11 @@ impl Follower {
                         cut: seq,
                         malformed,
                     })?;
-                    let Step { receipt, .. } = &step;
-                    let receipt = receipt.clone();
-                    let outcome = self.replica.apply(&step).map_err(Stopped::Diverged)?;
+                    let applied = apply(&mut self.replica, step, chain).map_err(Stopped::Diverged)?;
                     if held.is_some() {
                         self.replica.linked(chain);
                     }
-                    return Ok(Followed::Step(Box::new(Applied {
-                        receipt,
-                        outcome,
-                        chain,
-                    })));
+                    return Ok(Followed::Step(applied));
                 }
             }
         }
