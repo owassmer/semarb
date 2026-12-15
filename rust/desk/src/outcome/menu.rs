@@ -39,6 +39,7 @@ mod directory;
 mod plan;
 pub use books::{BookChanges, BookIndex, MenuDelta, MenuState};
 
+// classified(wire_fact): replay version for the ordered alternative batch commitment
 pub const MENU_VERSION: u64 = 2;
 pub type MenuId = [u8; 32];
 pub type AlternativeId = [u8; 32];
