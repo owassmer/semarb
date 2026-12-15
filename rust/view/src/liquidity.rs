@@ -412,13 +412,23 @@ impl Folded {
 
 /// Maximum total native quantity that can take each side of a book.
 /// The boundary level is always retained at its full displayed size.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OrderReach {
     pub buy: Q,
     pub sell: Q,
 }
 
 type Scope = BTreeMap<String, BTreeMap<Key, (Agreement, Option<OrderReach>)>>;
+
+mod index;
+pub use index::{DepthIndex, PortfolioInventory};
+
+fn mirror_origins(view: &View) -> BTreeSet<&str> {
+    view.all_structural_venue_terms()
+        .filter(|term| matches!(term.rule, VenueTermRule::SharedBookMirror(_)))
+        .map(|term| term.origin.as_str())
+        .collect()
+}
 
 impl LiquidityInventory {
     pub fn at(folded: &Folded, at: &UtcInstant) -> Self {
@@ -458,6 +468,14 @@ impl LiquidityInventory {
         at: &UtcInstant,
         orders: impl IntoIterator<Item = (String, Agreement, Option<OrderReach>)>,
     ) -> Self {
+        let scope = Self::order_scope(view, orders);
+        Self::build(view, market, at, Some(&scope))
+    }
+
+    fn order_scope(
+        view: &View,
+        orders: impl IntoIterator<Item = (String, Agreement, Option<OrderReach>)>,
+    ) -> Scope {
         let mut scope = Scope::new();
         let reserved = view.liquidity_reservations().values().flat_map(|r| {
             r.uses.iter().map(|u| (u.native.origin.clone(), u.native.listing.clone(), None))
@@ -480,7 +498,7 @@ impl LiquidityInventory {
                 *reach = None;
             }
         }
-        Self::build(view, market, at, Some(&scope))
+        scope
     }
 
     /// Public discovery has no account, reservation, word or funding inputs.
@@ -500,14 +518,15 @@ impl LiquidityInventory {
     }
 
     fn build(view: &View, market: &Market, at: &UtcInstant, scope: Option<&Scope>) -> Self {
+        let mirrors = mirror_origins(view);
+        Self::compile(view, market, at, scope, &mirrors)
+    }
+
+    fn compile(
+        view: &View, market: &Market, at: &UtcInstant, scope: Option<&Scope>,
+        mirror_origins: &BTreeSet<&str>,
+    ) -> Self {
         let mut inventory = Self::default();
-        // A mirror can create a route even when no native book was received. Without a
-        // declared mirror rule every possible route must have its own full book.
-        let mirror_origins: BTreeSet<&str> = view
-            .all_structural_venue_terms()
-            .filter(|term| matches!(term.rule, VenueTermRule::SharedBookMirror(_)))
-            .map(|term| term.origin.as_str())
-            .collect();
         let origins: BTreeSet<String> = match scope {
             Some(orders) => orders.keys().cloned().collect(),
             None => market
@@ -913,8 +932,30 @@ impl Folded {
     }
 }
 
+trait InventoryRead {
+    fn lookup(&self, key: &NativeRouteKey) -> Option<(u64, &RouteBinding)>;
+    fn has_resource(&self, key: &SharedResourceKey) -> bool;
+    fn capacity(&self, id: u64) -> Option<RouteCapacity>;
+    fn shared_capacity(&self, id: u64) -> Option<ResourceCapacity>;
+}
+
+impl InventoryRead for LiquidityInventory {
+    fn lookup(&self, key: &NativeRouteKey) -> Option<(u64, &RouteBinding)> {
+        self.route(key).map(|route| (route.id, route))
+    }
+    fn has_resource(&self, key: &SharedResourceKey) -> bool {
+        self.resource(key).is_some()
+    }
+    fn capacity(&self, id: u64) -> Option<RouteCapacity> {
+        self.route_capacity(id).cloned()
+    }
+    fn shared_capacity(&self, id: u64) -> Option<ResourceCapacity> {
+        self.resource_capacity(id).cloned()
+    }
+}
+
 fn cap_use(
-    inventory: &LiquidityInventory,
+    inventory: &impl InventoryRead,
     route_rem: &mut BTreeMap<u64, Q>,
     resource_rem: &mut BTreeMap<u64, Q>,
     route_id: u64,
@@ -923,8 +964,8 @@ fn cap_use(
     if !wanted.is_positive() {
         return None;
     }
-    let route = inventory.route_capacity(route_id)?;
-    let resource = inventory.resource_capacity(route.resource_id)?;
+    let route = inventory.capacity(route_id)?;
+    let resource = inventory.shared_capacity(route.resource_id)?;
     let Q::Of {
         sign: Sign::Pos,
         size: units,
@@ -954,7 +995,7 @@ fn cap_use(
 fn bind_reservation_uses_into(
     key: &ReserveKey,
     reservation: &RecordedLiquidityReservation,
-    inventory: &LiquidityInventory,
+    inventory: &impl InventoryRead,
     route_rem: &mut BTreeMap<u64, Q>,
     resource_rem: &mut BTreeMap<u64, Q>,
     uses: &mut Vec<RouteUse>,
@@ -974,14 +1015,14 @@ fn bind_reservation_uses_into(
         {
             return Err(fail(ReservationBindingReason::ResourceChanged));
         }
-        let Some(route) = inventory.route(&usage.native) else {
+        let Some((id, route)) = inventory.lookup(&usage.native) else {
             // If the underlying shared resource is still displayed in `inventory` under another
             // route (for example, a mirrored alias halted or its mirror law vanished while the
             // canonical book still quotes that level), fail closed so the shared depth cannot be
             // double-spent. Otherwise neither this route nor any mirror displays depth on that
             // level (the level was swept/cancelled, or its market retired), so zero displayed
             // liquidity remains to exclude and unrelated levels/venues stay admissible.
-            if inventory.resource(&usage.resource).is_some() {
+            if inventory.has_resource(&usage.resource) {
                 return Err(fail(ReservationBindingReason::MissingNativeRoute));
             }
             continue;
@@ -999,7 +1040,7 @@ fn bind_reservation_uses_into(
         // route and shared-resource capacity: saturating to displayed capacity leaves zero
         // available depth on that level/resource (blocking any new take there) without making
         // unrelated levels, listings, or venues infeasible when displayed depth shrinks.
-        if let Some(capped) = cap_use(inventory, route_rem, resource_rem, route.id, &usage.quantity)
+        if let Some(capped) = cap_use(inventory, route_rem, resource_rem, id, &usage.quantity)
         {
             uses.push(capped);
         }
@@ -1045,6 +1086,14 @@ pub fn reserved_uses_with_extra(
     inventory: &LiquidityInventory,
     extra: &[(ReserveKey, &RecordedLiquidityReservation)],
 ) -> Result<Vec<RouteUse>, ReservationBindingError> {
+    rebind(view, inventory, extra)
+}
+
+fn rebind(
+    view: &View,
+    inventory: &impl InventoryRead,
+    extra: &[(ReserveKey, &RecordedLiquidityReservation)],
+) -> Result<Vec<RouteUse>, ReservationBindingError> {
     if let Some(key) = view.liquidity_reservation_conflicts().iter().next() {
         return Err(ReservationBindingError {
             reservation: key.clone(),
@@ -1078,8 +1127,8 @@ pub fn reserved_uses_with_extra(
                 if release.cash.trades.is_empty()
                     || reservation.uses.iter().all(|u| {
                         inventory
-                            .route(&u.native)
-                            .is_none_or(|route| route.authoritative.cut > release.at)
+                            .lookup(&u.native)
+                            .is_none_or(|(_, route)| route.authoritative.cut > release.at)
                     })
                 {
                     continue;
@@ -1127,14 +1176,14 @@ pub fn reserved_uses_with_extra(
             side: flip(resting.side),
             price: resting.price,
         };
-        let Some(route) = inventory.route(&native) else {
+        let Some((id, _)) = inventory.lookup(&native) else {
             continue;
         };
         if let Some(capped) = cap_use(
             inventory,
             &mut route_rem,
             &mut resource_rem,
-            route.id,
+            id,
             &resting.quantity,
         ) {
             uses.push(capped);
@@ -1647,6 +1696,77 @@ mod tests {
         )
         .expect("record immutable use");
         key
+    }
+
+    #[test]
+    fn freeze_drains_each_changed_slot_once_and_bootstraps_after_restart() {
+        use crate::encoding::{decode_all, Encoded};
+        let mut f = setup(false);
+        let yes = f.market.slot("venue", &agreement("X_YES")).unwrap();
+        let no = f.market.slot("venue", &agreement("X_NO")).unwrap();
+        let both = BTreeSet::from([yes, no]);
+        assert_eq!(f.market.take_changed_slots(), both);
+        assert!(f.market.take_changed_slots().is_empty());
+        book(&mut f, "X_YES", 21, ("0.6", "4"), ("0.7", "8"));
+        book(&mut f, "X_YES", 22, ("0.6", "5"), ("0.7", "8"));
+        assert_eq!(f.market.take_changed_slots(), BTreeSet::from([yes]));
+        let mut bytes = Vec::new();
+        f.market.encode(&mut bytes);
+        let mut restored: Market = decode_all(&bytes).unwrap();
+        assert_eq!(restored.take_changed_slots(), both);
+        restored.retire_subscription("venue", 7, &agreement("X_NO"), BookExtent::Full, 0);
+        assert_eq!(restored.take_changed_slots(), BTreeSet::from([no]));
+        f.market.retire_stream_books("venue", 7, 0);
+        assert_eq!(f.market.take_changed_slots(), both);
+        assert!(f.market.take_changed_slots().is_empty());
+    }
+
+    #[test]
+    fn compiled_depth_shares_unchanged_books_and_rebinds_reserved_aliases() {
+        let mut f = setup(true);
+        let before = inventory(&f);
+        reserve(&mut f, &before);
+        declare(&mut f, "A", 31);
+        book(&mut f, "A", 32, ("0.1", "10"), ("0.2", "10"));
+        let mut index = DepthIndex::default();
+        let mut freeze = |f: &Folded| {
+            let at = crate::terms::utc_from_wall_ns(stamp(100).wall_ns);
+            let orders = ["A", "X_YES"].map(|code| ("venue".into(), agreement(code), None));
+            let snapshot = index.snapshot(&f.view, &f.market, &at, orders.clone());
+            let dense = LiquidityInventory::for_order_prefixes(&f.view, &f.market, &at, orders);
+            for route in &dense.route_bindings {
+                let (id, binding) = snapshot.lookup(&route.key).unwrap();
+                assert!(binding.authoritative == route.authoritative);
+                assert!(binding.resource_key == route.resource_key);
+                let actual = snapshot.route_capacity(id).unwrap();
+                assert!(actual.capacity == dense.route_capacity(route.id).unwrap().capacity);
+                let resource = snapshot.resource_capacity(actual.resource_id).unwrap();
+                assert_eq!(actual.source, resource.source);
+                assert_eq!(actual.observation, resource.observation);
+            }
+            snapshot
+        };
+        let a = key("A", Side::Buy, "0.2");
+        let yes = key("X_YES", Side::Sell, "0.6");
+        let no = key("X_NO", Side::Buy, "0.4");
+        let first = freeze(&f);
+        let same = freeze(&f);
+        assert!(first.shares_book(&same, &a) && first.shares_book(&same, &yes));
+        book(&mut f, "X_YES", 33, ("0.6", "1"), ("0.7", "8"));
+        let next = freeze(&f);
+        assert!(first.shares_book(&next, &a));
+        assert!(!first.shares_book(&next, &no));
+        let route = |s: &PortfolioInventory, k| s.route_capacity(s.route_id(k).unwrap()).unwrap();
+        assert!(route(&first, &no).capacity == q("3"));
+        assert!(route(&next, &no).capacity == q("1"));
+        assert_eq!(route(&next, &no).resource_id, route(&next, &yes).resource_id);
+        let held = next.reserved_uses(&f.view).unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(held[0].quantity == q("1") && held[0].route_id == route(&next, &no).id);
+        f.market.retire_subscription("venue", 7, &agreement("X_YES"), BookExtent::Full, 0);
+        let retired = freeze(&f);
+        assert!(retired.route_id(&no).is_none() && retired.route_id(&yes).is_none());
+        assert!(retired.route_id(&a).is_some());
     }
 
     #[test]
