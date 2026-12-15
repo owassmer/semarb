@@ -1636,16 +1636,19 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         key.clone(),
         evaluate_claim_regions(&range_claim).unwrap().unwrap(),
         0.0,
-    );
+    ).unwrap();
     let other = (key.0.clone(), b"threshold".to_vec());
+    // The sibling observes the same raw sample without the range's rounding.
+    let mut sibling = calibrated.clone();
+    sibling.law.program.places = None;
     joint.add(
         brti(),
-        calibrated.clone(),
+        sibling,
         std::slice::from_ref(&origin),
         other.clone(),
         evaluate_claim_regions(&bin_claim).unwrap().unwrap(),
         0.0,
-    );
+    ).unwrap();
     let issued = view::Stamp {
         wall_ns: u64::try_from(at_ms).unwrap() * 1_000_000,
         monotonic_ns: 1234,
@@ -1732,7 +1735,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
                 key.clone(),
                 regions.clone(),
                 error,
-            );
+            ).unwrap();
         }
         joint
     };
@@ -1774,7 +1777,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         binary,
         evaluate_claim_regions(&bin_claim).unwrap().unwrap(),
         0.0,
-    );
+    ).unwrap();
     separate.add(
         brti(),
         other,
@@ -1782,7 +1785,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         range,
         evaluate_claim_regions(&range_claim).unwrap().unwrap(),
         0.0,
-    );
+    ).unwrap();
     let mut laws = Vec::new();
     separate.extend(&mut laws, |reason| panic!("{reason}"));
     assert!(laws.is_empty());

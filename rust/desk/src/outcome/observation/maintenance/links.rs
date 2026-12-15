@@ -98,7 +98,12 @@ impl Links {
         self.factors.entry(target.clone()).or_default().push(factor);
     }
 
-    fn refresh_domains(&mut self, cut: &Cut<'_>, reset: bool) -> BTreeSet<Name> {
+    fn refresh_domains(
+        &mut self,
+        cut: &Cut<'_>,
+        reset: bool,
+        changed: &mut BTreeSet<Name>,
+    ) -> BTreeSet<Name> {
         let mut dirty = BTreeSet::new();
         let names = cut.changes.map(|c| c.names);
         if !reset && names.is_none_or(BTreeSet::is_empty) {
@@ -114,7 +119,12 @@ impl Links {
         for id in &dirty {
             if let Some(old) = self.domains.remove(id) {
                 for claim in &old.claims {
-                    unlink(&mut self.incident, &(claim.origin.clone(), claim.listing.clone()), id);
+                    changed.insert((claim.origin.clone(), claim.listing.clone()));
+                    unlink(
+                        &mut self.incident,
+                        &(claim.origin.clone(), claim.listing.clone()),
+                        id,
+                    );
                 }
             }
         }
@@ -166,11 +176,24 @@ impl Links {
         let (market_keys, labels) = inputs;
         let (prior, updates) = publication;
         let mut targets = self.refresh_factors(cut, reset, snapshot.listings.clone());
+        let mut changed = BTreeSet::new();
         let mut dirty = if snapshot.menu_changed {
-            self.refresh_domains(cut, reset)
+            self.refresh_domains(cut, reset, &mut changed)
         } else {
             BTreeSet::new()
         };
+        // A structural revision can alter a conditional projection even
+        // when the current marginal happens to be unchanged.
+        for id in &dirty {
+            if let Some(domain) = self.domains.get(id) {
+                changed.extend(
+                    domain
+                        .claims
+                        .iter()
+                        .map(|c| (c.origin.clone(), c.listing.clone())),
+                );
+            }
+        }
         for name in &snapshot.touched {
             if self.factors.contains_key(&name.1) {
                 targets.insert(name.1.clone());
@@ -213,7 +236,6 @@ impl Links {
                 dirty.extend(ids.iter().cloned());
             }
         }
-        let mut changed = BTreeSet::new();
         for id in dirty {
             let output_id = SegmentId::Projection(id.clone());
             let old = self.projected.remove(&id);
@@ -270,11 +292,13 @@ impl Links {
         changed
     }
 
-    pub(super) fn cover(&self, branch: &mut ConditionalLaw) {
+    pub(super) fn cover(&self, branch: &mut ConditionalLaw, output: &mut Block) {
+        let mut domains = BTreeSet::new();
         let mut covered = BTreeSet::new();
         for claim in &branch.claims {
             covered.insert(claim.clone());
             for domain in self.incident.get(claim).into_iter().flatten() {
+                domains.insert(domain);
                 if let Some(targets) = self
                     .projected
                     .get(domain)
@@ -284,6 +308,22 @@ impl Links {
                 }
             }
         }
+        // Only the replacement draw is valid under this publication guard.
+        // Reproject it across every incident certified domain, including a
+        // consequence that had no informative bound at the original cut.
+        let mut projected = Vec::new();
+        for id in domains {
+            let (rows, links) = cross::project(
+                &self.domains[id],
+                branch.credal.laws.iter(),
+                &BTreeMap::new(),
+                &mut BTreeMap::new(),
+                |why| output.refuse(why),
+            );
+            covered.extend(links.into_values().flatten());
+            projected.extend(rows);
+        }
+        branch.credal.laws.extend(projected);
         branch.claims = covered.into_iter().collect();
     }
 }

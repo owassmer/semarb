@@ -276,9 +276,9 @@ impl State {
                 if let Some(stream) = self.streams.get_mut(&old.series) {
                     stream.members.remove(name);
                     if let Some(prior) = &old.calibrated {
-                        let program = &prior.law.program;
+                        let program = prior.law.program.measurement();
                         stream.changed.insert(program.clone());
-                        unlink(&mut stream.programs, program, name);
+                        unlink(&mut stream.programs, &program, name);
                     }
                 }
                 for kind in &old.plan.kinds {
@@ -405,16 +405,16 @@ impl State {
                     .get_mut(&price.series)
                     .expect("retained stream");
                 if let Some(old) = &previous {
-                    let program = &old.law.program;
+                    let program = old.law.program.measurement();
                     stream.changed.insert(program.clone());
-                    unlink(&mut stream.programs, program, name);
+                    unlink(&mut stream.programs, &program, name);
                 }
                 if let Some(new) = &price.calibrated {
-                    let program = &new.law.program;
+                    let program = new.law.program.measurement();
                     stream.changed.insert(program.clone());
                     stream
                         .programs
-                        .entry(program.clone())
+                        .entry(program)
                         .or_default()
                         .insert(name.clone());
                 }
@@ -477,7 +477,7 @@ impl State {
                     };
                     stream.expires = Some(t);
                     let mut branch = template.issue(t);
-                    self.links.cover(&mut branch);
+                    self.links.cover(&mut branch, &mut output);
                     output.branches.push(branch);
                 }
             } else {
@@ -673,7 +673,7 @@ impl State {
                     name.1.clone(),
                     price.plan.regions.clone(),
                     price.plan.error,
-                );
+                )?;
             }
         }
         stream.joint.replace(series, &programs, edits);
