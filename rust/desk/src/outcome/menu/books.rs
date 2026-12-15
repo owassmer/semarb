@@ -598,3 +598,108 @@ impl MenuState {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::{
+        name::{Agreement, Scoped},
+        schema::BookExtent,
+    };
+    use view::{market::MarketClockIndex, Event, OriginState, Stamp};
+
+    #[test]
+    fn recorded_books_keep_socket_continuity_only_until_retirement() {
+        let full: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
+        ))
+        .unwrap();
+        let other: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot.json"
+        ))
+        .unwrap();
+        let origin = full["origin"].as_str().unwrap();
+        let mut market = Market::default();
+        let mut changes = BookChanges::default();
+        let mut clocks = MarketClockIndex::default();
+        let mut menus = MenuState::default();
+        let mut freeze = |market: &mut Market, cut| {
+            let changed = market.take_changed_slots();
+            let clock = clocks.freeze(market, cut, &changed, &BTreeSet::new());
+            let frozen = changes.freeze(market, &mut menus, &changed, clock);
+            let cold = view::market::MarketClocks::at(market, cut);
+            for key in frozen.books.keys() {
+                assert_eq!(frozen.observed(key), cold.observed(key));
+            }
+            frozen
+        };
+        let state = |_: &str| OriginState {
+            epoch: 0,
+            in_maintenance: false,
+        };
+        let apply = |market: &mut Market, frame: &serde_json::Value, stream_id, ns| {
+            let msg = &frame["payload"]["msg"];
+            let listing = Agreement::of(Scoped::of(
+                origin.as_bytes(),
+                msg["market_ticker"].as_str().unwrap().as_bytes(),
+            ));
+            let levels = |name: &str| {
+                msg[name]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|pair| BookLevel {
+                        price: intake::forecast::number(pair[0].as_str().unwrap()).unwrap(),
+                        qty: intake::forecast::number(pair[1].as_str().unwrap()).unwrap(),
+                    })
+                    .collect()
+            };
+            let key = (origin.to_owned(), scoped_key(listing.id()));
+            let event = Event::BookSnapshot {
+                origin: origin.into(),
+                listing,
+                stream_id,
+                extent: BookExtent::Full,
+                bids: levels("yes_dollars_fp"),
+                asks: levels("no_dollars_fp"),
+                sequence: None,
+            };
+            market.apply_delivery(
+                ns,
+                Stamp {
+                    wall_ns: ns,
+                    monotonic_ns: ns,
+                },
+                &event,
+                false,
+                None,
+                state,
+            );
+            key
+        };
+        for stream in [0, 7] {
+            let key = apply(&mut market, &full, stream, 4_000_000_000);
+            let first = freeze(&mut market, 4_000_000_001);
+            assert!(first.touch(&market, &key).unwrap().0.is_some());
+            apply(&mut market, &other, 7, 10_000_000_000);
+            let next = freeze(&mut market, 10_000_000_001);
+            assert_eq!(first.observed(&key), Some(4_000_000_000));
+            let observed = next.observed(&key).unwrap();
+            assert_eq!(
+                super::super::current_at(observed, 10_500_000_000, true).is_ok(),
+                stream != 0
+            );
+            assert!(super::super::current_at(observed, 12_000_000_000, true).is_err());
+            assert!(next.observed(&("another".into(), key.1.clone())).is_none());
+            drop(next);
+            let stamp = Stamp {
+                wall_ns: 12_000_000_000,
+                monotonic_ns: 12_000_000_000,
+            };
+            market.apply_op(12_000_000_000, stamp, &view::Op::RetireSessionBooks, state);
+            let retired = freeze(&mut market, 12_000_000_001);
+            assert!(retired.observed(&key).is_none());
+            assert!(retired.touch(&market, &key).is_none());
+        }
+    }
+}
