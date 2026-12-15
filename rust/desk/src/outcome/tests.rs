@@ -697,6 +697,8 @@ pub(super) mod decision {
         let second = solve(&rates);
         assert!(first.tier == Some(Tier::CredalGrowth));
         assert!(Arc::ptr_eq(first.chosen.as_ref().unwrap(), second.chosen.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&first.units, &second.units));
+        assert!(Arc::ptr_eq(&first.prices, &second.prices));
         let original = price(&scoped, &bankroll, &rates);
         let scarce = BTreeMap::from([(bankroll.pools[0].key(), Q::one())]);
         let repriced = price(&scoped, &bankroll, &scarce);
@@ -704,6 +706,7 @@ pub(super) mod decision {
         assert!(displaced.tier.is_none());
         assert!(!Arc::ptr_eq(first.chosen.as_ref().unwrap(), displaced.chosen.as_ref().unwrap()));
         assert!(original.shares_exposure(&repriced));
+        assert!(Arc::ptr_eq(&original.hold, &repriced.hold));
         let cold = assemble(&scoped, &bankroll, &evidence, &scarce).unwrap();
         assert!(repriced.problem.domain == cold.problem.domain);
         assert!(repriced.problem.portfolio_a == cold.problem.portfolio_a);

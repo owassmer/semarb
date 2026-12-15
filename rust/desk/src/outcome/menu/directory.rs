@@ -37,6 +37,7 @@ pub(super) struct Directory {
     lifecycle: BTreeSet<(u64, usize)>,
     scheduled: BTreeMap<usize, u64>,
     by_key: BTreeMap<Key, BTreeSet<usize>>,
+    pub by_origin: BTreeMap<String, BTreeSet<usize>>,
     pub dirty: BTreeSet<usize>,
     admitted: BTreeMap<Name, Vec<Arc<LiveBook>>>,
     refusals: BTreeMap<Name, Refusals>,
@@ -205,6 +206,12 @@ impl Directory {
             }
             if !index.books.contains_key(&key) {
                 self.remove(&key);
+                if let Some(slots) = self.by_origin.get_mut(&key.0) {
+                    slots.remove(&slot);
+                    if slots.is_empty() {
+                        self.by_origin.remove(&key.0);
+                    }
+                }
                 if let Some(slots) = self.by_key.get_mut(&key.1) {
                     slots.remove(&slot);
                     if slots.is_empty() {
@@ -214,6 +221,7 @@ impl Directory {
                 continue;
             }
             self.by_key.entry(key.1.clone()).or_default().insert(slot);
+            self.by_origin.entry(key.0.clone()).or_default().insert(slot);
             let clock = match index.clocks.continuity(&key) {
                 Some((stream, epoch)) => Clock::Stream(key.0.clone(), stream, epoch),
                 None => Clock::Receipt(slot),

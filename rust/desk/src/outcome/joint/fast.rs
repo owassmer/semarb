@@ -35,7 +35,7 @@ fn unchanged(joint: &Joint) -> Decision {
         generated: 0,
         rounds: 0,
         refusals: joint.refusals.clone(),
-        prices: Vec::new(),
+        prices: Default::default(),
         timed_out: false,
         interrupted_after: None,
     }
@@ -79,8 +79,8 @@ fn funded(
             let improves = best.as_ref().is_none_or(|(_, prev)| {
                 solution.gain.compare(&prev.gain) == Cmp::Greater
                     || (solution.gain == prev.gain
-                        && prev.units == joint.hold
-                        && solution.units != joint.hold)
+                        && prev.units == *joint.hold
+                        && solution.units != *joint.hold)
             });
             if improves {
                 best = Some((held, solution));
@@ -180,7 +180,7 @@ pub(super) fn decide_exact(
     let acts = tier.is_some();
     let mut changed = Vec::new();
     if acts {
-        for (index, (take, hold)) in solution.units.iter().zip(&joint.hold).enumerate() {
+        for (index, (take, hold)) in solution.units.iter().zip(joint.hold.iter()).enumerate() {
             if take != hold {
                 changed.push(index);
             }
@@ -191,7 +191,7 @@ pub(super) fn decide_exact(
         tier,
         changed,
         units: if acts {
-            solution.units
+            std::sync::Arc::new(solution.units)
         } else {
             joint.hold.clone()
         },
@@ -206,7 +206,7 @@ pub(super) fn decide_exact(
         generated: solution.generated,
         rounds: solution.rounds,
         refusals: joint.refusals.clone(),
-        prices: solution.prices,
+        prices: std::sync::Arc::new(solution.prices),
         timed_out: false,
         interrupted_after: None,
     })
