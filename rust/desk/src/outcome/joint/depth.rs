@@ -72,6 +72,27 @@ impl Depth {
         })
     }
 
+    /// Every native prefix and each outstanding reservation must still
+    /// belong to the identical immutable route and resource segment.
+    pub(super) fn current(&self, scoped: &Scoped) -> bool {
+        let Some(menu) = scoped.menus.first() else {
+            return self.ladder.is_empty() && self.reserved.is_empty();
+        };
+        if self.reserved != menu.reserved_uses {
+            return false;
+        }
+        if Arc::ptr_eq(&self.inventory, &menu.inventory) {
+            return true;
+        }
+        let shared = |id| self.inventory.shares_route(&menu.inventory, id);
+        let mut checked = BTreeSet::new();
+        self.reserved.iter().all(|usage| shared(usage.route_id))
+            && self.ladder.iter().all(|walk| {
+                !checked.insert(walk.routes.0.as_ptr())
+                    || walk.routes.0.iter().all(|(id, _)| shared(*id))
+            })
+    }
+
     /// min(per_unit*x, touch) is concave. Its endpoint chord is a
     /// necessary condition on a feasible order. Deeper slices start at
     /// zero and must not charge a partial ticket before the touch is gone.
@@ -85,6 +106,11 @@ impl Depth {
     /// levels below the touch. They cannot participate in a residual split.
     pub(super) fn with_armed(&self, units: &BTreeMap<usize, Q>) -> Result<Vec<RouteUse>, String> {
         let mut reserved = self.reserved.as_ref().clone();
+        self.extend_prefixes(units, &mut reserved)?;
+        Ok(reserved)
+    }
+
+    fn extend_prefixes(&self, units: &BTreeMap<usize, Q>, reserved: &mut Vec<RouteUse>) -> Result<(), String> {
         for (walk, amount) in self.selected_walks(units) {
             let quantity = walk.per_unit.mul(amount);
             let mut covered = Q::zero();
@@ -96,7 +122,33 @@ impl Depth {
                 return Err("armed quantity exceeds native ladder".into());
             }
         }
-        Ok(reserved)
+        Ok(())
+    }
+
+    /// An IOC prefix depends only on its own size. Charge both the native
+    /// route and its underlying resource, including mirrored routes.
+    pub(super) fn charges(
+        &self,
+        units: &BTreeMap<usize, Q>,
+        include_standing: bool,
+        mut charge: impl FnMut(super::exposure::Limit, &Q, &Q),
+    ) -> Result<(), String> {
+        use super::exposure::Limit;
+        let mut uses = Vec::new();
+        self.extend_prefixes(units, &mut uses)?;
+        let standing = if include_standing { self.reserved.as_slice() } else { &[] };
+        for usage in uses.iter().chain(standing) {
+            let route = self.inventory.route_capacity(usage.route_id)
+                .ok_or("missing armed route")?;
+            let resource = self.inventory.resource_capacity(route.resource_id)
+                .ok_or("missing armed resource")?;
+            let amount = exact::liquidity::resource_quantity(
+                std::slice::from_ref(&route), &[], std::slice::from_ref(usage), resource.id,
+            );
+            charge(Limit::Route(route.id), &route.capacity, &usage.quantity);
+            charge(Limit::Resource(resource.id), &resource.capacity, &amount);
+        }
+        Ok(())
     }
 
     pub(super) fn conflict(&self, x: &[Q]) -> Result<BTreeMap<usize, Q>, ProposerError> {
@@ -271,9 +323,19 @@ mod tests {
         let split = depth.conflict(&[Q::one(), Q::from_u64(2)]).unwrap();
         assert!(split[&0] == Q::zero() && split[&1] == Q::one());
         let both = BTreeMap::from([(0, Q::one()), (1, Q::one())]);
-        assert!(!depth.conflict_sparse(&both).unwrap());
+        let conflicts = |depth: &Depth, entries: &BTreeMap<usize, Q>| {
+            let mut slack = BTreeMap::new();
+            depth.charges(entries, true, |key, bound, amount| {
+                let remaining = slack.entry(key).or_insert_with(|| bound.clone());
+                *remaining = remaining.sub(amount);
+            }).unwrap();
+            let conflict = slack.values().any(Q::is_negative);
+            assert_eq!(conflict, depth.conflict_sparse(entries).unwrap());
+            conflict
+        };
+        assert!(!conflicts(&depth, &both));
         let excess = BTreeMap::from([(0, Q::one()), (1, Q::from_u64(2))]);
-        assert!(depth.conflict_sparse(&excess).unwrap());
+        assert!(conflicts(&depth, &excess));
         let armed = depth.with_armed(&BTreeMap::from([(0, Q::one())])).unwrap();
         let residual = depth.conflict_against(&[Q::zero(), Q::from_u64(2)], &armed).unwrap();
         assert!(residual.len() == 1 && residual[&1] == Q::one());
@@ -282,7 +344,8 @@ mod tests {
             route_id,
             quantity: half,
         }]);
-        assert!(depth.conflict_sparse(&both).unwrap());
+        assert!(conflicts(&depth, &both));
+        assert!(!conflicts(&depth, &BTreeMap::from([(0, Q::one())])));
         assert!(!depth.conflict(&[Q::one(), Q::one()]).unwrap().is_empty());
         assert!(depth.conflict(&[Q::one(), Q::zero()]).unwrap().is_empty());
     }

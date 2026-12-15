@@ -215,6 +215,9 @@ struct Read {
     terms: Vec<(String, String)>,
     /// The agreements it is declared under, sorted.
     parents: Vec<Parent>,
+    // Receiving an agreement may discharge the last obligation without
+    // changing any field used by the text reader.
+    references_closed: bool,
     /// Its governing text: its declared texts in parameter order, as one layer.
     text: String,
     /// Its declared texts, each under its parameter's name, in parameter order.
@@ -557,6 +560,7 @@ fn read(
         pool: format!("{source_registry} {source_code}"),
         terms,
         parents,
+        references_closed: listing.obligations.is_empty(),
         layer: digest(text.as_bytes()),
         text,
         texts: texts
@@ -1341,6 +1345,7 @@ pub struct SystemOne {
     scope_index: BTreeMap<String, ScopeIndex>,
     listings: BTreeMap<ClaimKey, Listed>,
     unread: BTreeMap<ClaimKey, Unread>,
+    inherited_without_text: BTreeMap<ClaimKey, BTreeSet<Parent>>,
     constructions: BTreeMap<String, Construction>,
     decision: DecisionCensus,
     recount: BTreeSet<String>,
@@ -1591,6 +1596,7 @@ impl SystemOne {
             graph: CredalEGraph::default(),
             listings: BTreeMap::new(),
             unread: BTreeMap::new(),
+            inherited_without_text: BTreeMap::new(),
             constructions: BTreeMap::new(),
             decision: DecisionCensus::default(),
             recount: BTreeSet::new(),
@@ -2318,12 +2324,22 @@ impl SystemOne {
         if let Some(listing) = &held {
             self.scope_index.entry(claim.registry.clone()).or_default().record(&claim, listing);
         }
+        let mut inherited = BTreeSet::new();
         let fresh = match &held {
             Some(listing) => match read(view, listing, &mut |name, value| {
                 intern(&mut self.names, &mut self.values, name, value)
             }) {
                 Ok(r) => Some(r),
                 Err(why) => {
+                    // A parent can supply the first governing text. Its edge
+                    // exists as soon as the listing names that agreement.
+                    for param in &listing.params {
+                        if let ParamValue::Agreement { agreement } = &param.value {
+                            if let Ok(parent) = scoped(agreement.id()) {
+                                inherited.insert(parent);
+                            }
+                        }
+                    }
                     set_reason(&mut self.unread, &mut self.decision.unread, &claim, Some(why));
                     None
                 }
@@ -2339,6 +2355,16 @@ impl SystemOne {
                 None
             }
         };
+        if let Some(old) = self.inherited_without_text.remove(&claim) {
+            for parent in old {
+                if let Some(children) = self.under.get_mut(&parent) {
+                    children.remove(&claim);
+                    if children.is_empty() {
+                        self.under.remove(&parent);
+                    }
+                }
+            }
+        }
         if let Some(previous) = self.listings.get(&claim) {
             if Some(&previous.read) == fresh.as_ref() {
                 if publication_changed {
@@ -2386,6 +2412,12 @@ impl SystemOne {
             .map(|l| (l.read.clone(), l.written.clone()));
         if old != fresh {
             self.restate_listing(view, agreement, &claim, fresh, held)?;
+        }
+        if !inherited.is_empty() {
+            for parent in &inherited {
+                self.under.entry(parent.clone()).or_default().insert(claim.clone());
+            }
+            self.inherited_without_text.insert(claim.clone(), inherited);
         }
         // Every other listing of a family whose constructions name other coordinates now: its
         // written numbers again, from what it was read with. Nothing it declares is counted

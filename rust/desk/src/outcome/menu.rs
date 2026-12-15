@@ -34,6 +34,7 @@ use view::{
 };
 
 mod books;
+mod directory;
 mod plan;
 pub use books::{BookChanges, BookIndex, MenuDelta, MenuState};
 
@@ -215,6 +216,10 @@ impl Alternative {
         *self.0.id.get_or_init(|| self.compute_id())
     }
 
+    pub(super) fn identity(&self) -> std::sync::Weak<Orders> {
+        Arc::downgrade(&self.0)
+    }
+
     pub(super) fn compiled(&self) -> Option<&super::joint::CompiledOrder> {
         self.0.compiled.as_ref()
     }
@@ -368,6 +373,7 @@ pub fn validity_ns(immediate: bool) -> u64 {
 
 /// A market the desk can act on at this cut: its displayed book, the terms it
 /// trades under and, for a claim, the settlement terms it pays under.
+#[derive(Clone)]
 struct LiveBook {
     account: String,
     origin: String,
@@ -568,7 +574,7 @@ fn live_books(
 /// One immutable ladder per side and cut. The endpoint is cumulative
 /// quantity, so any executable prefix needs just the leg's own quantity.
 #[derive(Clone)]
-pub struct RouteLadder(Arc<[(u64, Q)]>);
+pub struct RouteLadder(pub(super) Arc<[(u64, Q)]>);
 
 impl RouteLadder {
     fn build(
@@ -1071,13 +1077,39 @@ fn scope_factors(
 impl Scoped {
     /// Remove whole new actions when any required leg lacks authority.
     /// A stale book never removes its settlement worlds or existing exposure.
-    pub fn require_inputs(&mut self, mut check: impl FnMut(&Leg) -> Result<(), String>) {
+    /// Record each evidence slot once, only after an entire bundle passes.
+    pub fn require_inputs(
+        &mut self,
+        mut check: impl FnMut(&Leg) -> Result<usize, String>,
+        mut admit: impl FnMut(&Leg),
+    ) {
+        let mut admitted = Vec::new();
+        let mut pending = Vec::new();
         for menu in &mut self.menus {
             let before = menu.alternatives.len();
             menu.alternatives.retain(|alternative| {
-                if let Err(why) = alternative.legs.iter().try_for_each(&mut check) {
-                    *self.refusals.entry(why).or_default() += 1;
-                    return false;
+                pending.clear();
+                for (index, leg) in alternative.legs.iter().enumerate() {
+                    match check(leg) {
+                        Ok(slot) => {
+                            if admitted.len() <= slot {
+                                admitted.resize(slot + 1, false);
+                            }
+                            if !admitted[slot] {
+                                pending.push((slot, index));
+                            }
+                        }
+                        Err(why) => {
+                            *self.refusals.entry(why).or_default() += 1;
+                            return false;
+                        }
+                    }
+                }
+                for &(slot, index) in &pending {
+                    if !admitted[slot] {
+                        admit(&alternative.legs[index]);
+                        admitted[slot] = true;
+                    }
                 }
                 true
             });
@@ -1135,69 +1167,79 @@ impl Scoped {
         // A cell is unique by (origin, agreement). Preserve canonical ordering
         // and full-book precedence without decoding rejected or shadowed levels.
         state.advance(view, bankroll, &now)?;
-        let cells: Vec<_> = index.books.iter().collect();
+        let dirty = state.changed_books(view, index, at);
+        let cells: Vec<_> = dirty.iter().filter_map(|&slot| {
+            let cell = &view.market.cells()[slot];
+            index.books.get_key_value(&(cell.origin.clone(), scoped_key(cell.listing.id())))
+        }).collect();
         let build_books = |chunk: &[(&(String, Key), &books::IndexedBook)], compiler: &mut Compiler| {
-            let mut markets = Vec::new();
-            let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
+            let mut updates = Vec::with_capacity(chunk.len());
             let mut fresh = Vec::new();
             for &(name, entry) in chunk {
-                let cell = &view.market.cells()[entry.slot];
-                let (bids, asks) = match (&cell.book, &cell.top) {
-                    (Some(book), _) => (&book.bids, &book.asks),
-                    (None, Some(top)) => (&top.bids, &top.asks),
-                    (None, None) => unreachable!("indexed book retired without a change"),
-                };
-                if bids.is_empty() && asks.is_empty() {
-                    continue;
-                }
-                let origin = cell.origin.as_str();
-                if !acting.contains(origin) {
-                    *refusals
-                        .entry(format!("book: no funded pool at its origin ({origin})"))
-                        .or_default() += 1;
-                    continue;
-                }
-                let observed_ns = index.observed(name).expect("selected book has a clock");
-                let mut eligible = |immediate| {
-                    match current_at(observed_ns, at.monotonic_ns, immediate) {
-                        Ok(()) => true,
+                let mut output = directory::Entry::default();
+                let markets = &mut output.books;
+                let refusals = &mut output.refused;
+                let compiled = state.courses[entry.slot].compiled();
+                let mut bind = || {
+                    let cell = &view.market.cells()[entry.slot];
+                    let (bids, asks) = match (&cell.book, &cell.top) {
+                        (Some(book), _) => (&book.bids, &book.asks),
+                        (None, Some(top)) => (&top.bids, &top.asks),
+                        (None, None) => unreachable!("indexed book retired without a change"),
+                    };
+                    if bids.is_empty() && asks.is_empty() {
+                        return;
+                    }
+                    let origin = cell.origin.as_str();
+                    if !acting.contains(origin) {
+                        *refusals
+                            .entry(format!("book: no funded pool at its origin ({origin})"))
+                            .or_default() += 1;
+                        return;
+                    }
+                    let observed_ns = index.observed(name).expect("selected book has a clock");
+                    let mut eligible = |immediate| {
+                        match current_at(observed_ns, at.monotonic_ns, immediate) {
+                            Ok(()) => true,
+                            Err(reason) => {
+                                let mode = if immediate { "immediate" } else { "resting" };
+                                *refusals.entry(format!("book {mode}: {reason}")).or_default() += 1;
+                                false
+                            }
+                        }
+                    };
+                    let modes = (eligible(true), eligible(false));
+
+                    let alternatives = match live_books(
+                        view, bankroll, compiler, (&cell.origin, &cell.listing),
+                        &state.courses[entry.slot], (bids, asks, &entry.levels), modes, &now,
+                    ) {
+                        Ok(books) => books,
                         Err(reason) => {
-                            let mode = if immediate { "immediate" } else { "resting" };
-                            *refusals.entry(format!("book {mode}: {reason}")).or_default() += 1;
-                            false
+                            *refusals.entry(reason).or_default() += 1;
+                            return;
+                        }
+                    };
+                    for book in alternatives {
+                        match book {
+                            Ok(m) => markets.push(Arc::new(m)),
+                            Err(reason) => *refusals.entry(reason).or_default() += 1,
                         }
                     }
                 };
-                let modes = (eligible(true), eligible(false));
-                if !state.courses[entry.slot].compiled() {
+                bind();
+                if !compiled {
                     fresh.push(entry.slot);
                 }
-                let alternatives = match live_books(
-                    view, bankroll, compiler, (&cell.origin, &cell.listing),
-                    &state.courses[entry.slot], (bids, asks, &entry.levels), modes, &now,
-                ) {
-                    Ok(books) => books,
-                    Err(reason) => {
-                        *refusals.entry(reason).or_default() += 1;
-                        continue;
-                    }
-                };
-                for book in alternatives {
-                    match book {
-                        Ok(m) => markets.push(m),
-                        Err(reason) => *refusals.entry(reason).or_default() += 1,
-                    }
-                }
+                updates.push((name.clone(), output));
             }
-            (markets, refusals, fresh)
+            (updates, fresh)
         };
         let threads = match std::thread::available_parallelism() {
             Ok(count) => count.get(),
             Err(_) => 1,
         };
-        // Workers see one immutable cut. Merge in listing order before binding
-        // RFQs or assigning route and scope indices.
-        let (mut markets, mut refusals, fresh) = if threads == 1 || cells.len() < threads {
+        let (updates, fresh) = if threads == 1 || cells.len() < threads {
             build_books(&cells, compiler)
         } else {
             std::thread::scope(|scope| {
@@ -1206,26 +1248,26 @@ impl Scoped {
                     let mut local = compiler.fork();
                     let build = &build_books;
                     workers.push(scope.spawn(move || {
-                        let (books, rejected, fresh) = build(chunk, &mut local);
-                        (local, books, rejected, fresh)
+                        let (batch, fresh) = build(chunk, &mut local);
+                        (local, batch, fresh)
                     }));
                 }
-                let mut books = Vec::with_capacity(cells.len());
-                let mut rejected = BTreeMap::new();
+                let mut updates = Vec::with_capacity(cells.len());
                 let mut fresh = Vec::new();
                 for worker in workers {
-                    let (local, batch, counts, slots) = worker.join().expect("book compiler panicked");
-                    fresh.extend(slots);
+                    let (local, batch, slots) = worker.join().expect("book compiler panicked");
                     compiler.merge(local);
-                    books.extend(batch);
-                    for (reason, count) in counts {
-                        *rejected.entry(reason).or_default() += count;
-                    }
+                    updates.extend(batch);
+                    fresh.extend(slots);
                 }
-                (books, rejected, fresh)
+                (updates, fresh)
             })
         };
         state.register(&view.market, fresh);
+        for (name, entry) in updates {
+            state.directory.insert(name, entry);
+        }
+        let (mut markets, mut refusals) = state.directory.materialize();
         // A bilateral solicitation has its own liquidity. Bind its listing
         // even when no public book exists, once per clearing account.
         let mut by_listing = BTreeMap::<_, Vec<usize>>::new();
@@ -1247,14 +1289,14 @@ impl Scoped {
                         match book {
                             Ok(book) => {
                                 indices.push(markets.len());
-                                markets.push(book);
+                                markets.push(Arc::new(book));
                             }
                             Err(reason) => *refusals.entry(reason).or_default() += 1,
                         }
                     }
                 }
                 for &i in indices.iter() {
-                    let book = &mut markets[i];
+                    let book = Arc::make_mut(&mut markets[i]);
                     let settlement = book.settlement.as_ref().ok_or("missing combo settlement")?;
                     match super::rfq::bind(rfq, &book.account, &book.venue, settlement, form, plan.clone()) {
                         Ok(quote) => book.quotes.push(quote),
@@ -1269,7 +1311,7 @@ impl Scoped {
         }
         lap("books", &mut timing);
 
-        let inventory = state.inventory(view, &now, bankroll, by_listing, &markets);
+        let inventory = state.inventory(view, &now, bankroll, by_listing, &mut markets);
         let reserved = Arc::new(inventory.reserved_uses(view).map_err(|e| format!("{e:?}"))?);
         lap("inventory", &mut timing);
         // Claim nodes: books first, then held claims and working orders with no book.
@@ -1529,7 +1571,7 @@ impl Scoped {
                 }
             }
         }
-        state.publish(&menus)?;
+        state.publish(&menus, at)?;
         state.worlds.retain_live()?;
         lap("scopes", &mut timing);
         Ok(Self {
@@ -1608,7 +1650,7 @@ impl Scoped {
         bankroll: &BankrollState,
         lowered: &LoweredJointRelation,
         factors_by_claim: &BTreeMap<Key, Vec<usize>>,
-        markets: &[LiveBook],
+        markets: &[Arc<LiveBook>],
         scope: &[usize],
         holdings: Vec<usize>,
         working: Vec<BoundWorking>,
@@ -1623,7 +1665,7 @@ impl Scoped {
         worlds: &super::world::WorldCache,
         funding: &Arc<[super::world::PoolAccount]>,
     ) -> Result<Menu, String> {
-        let books: Vec<&LiveBook> = scope.iter().map(|&i| &markets[i]).collect();
+        let books: Vec<&LiveBook> = scope.iter().map(|&i| markets[i].as_ref()).collect();
         let mut claims: Vec<ClaimEntry> = Vec::new();
         let add = |claims: &mut Vec<ClaimEntry>, entry: ClaimEntry| {
             if !claims.iter().any(|c| c.origin == entry.origin && c.listing == entry.listing) {

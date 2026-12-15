@@ -1267,6 +1267,12 @@ fn fixing_boundaries_select_different_wings_and_share_the_interpolated_expiry() 
     let (engines, guards) = market.condition(&brti(), &mut forecast, &knots).unwrap();
     assert!(engines.contains("options surface"));
     assert_eq!(forecast.market.len(), 6);
+    assert!(!forecast.time_weighted);
+    let mut mixed = forecast.clone();
+    mixed.market.clear();
+    mixed.law.realized_variance = true;
+    market.condition(&brti(), &mut mixed, &knots).unwrap();
+    assert!(mixed.time_weighted);
     assert_eq!(guards.len(), 8);
     let law = &forecast.law;
     for (k, left, right) in [
@@ -1556,6 +1562,18 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         .expect("piecewise constant");
     assert_eq!(range_regions.knots.len(), 2);
     let at_ms = end - 12_000;
+    let mut tape_view = view::Folded::default();
+    let stamp = view::Stamp {wall_ns: u64::try_from(at_ms).unwrap()*1_000_000, monotonic_ns: 1_000_000};
+    let sample = rows.iter().find(|row| row.ms == at_ms).unwrap();
+    tape_view.apply(1, stamp, &spot(at_ms, &sample.value));
+    tape_view.apply(2, stamp, &Event::ClockReading {
+        authority: Party::of(Scoped::of(b"publisher", b"cf benchmarks")),
+        server_utc: instant(at_ms), offset_ns: Some(0), uncertainty_ns: Some(123),
+    });
+    maintenance::check_replay(&head, &tape_view, stamp, fixing(end), [
+        (claim_key(&range_claim.claim), range_regions.clone()),
+        (claim_key(&bin_claim.claim), evaluate_claim_regions(&bin_claim).unwrap().unwrap()),
+    ]);
     let path = &head.paths[&brti()];
     let branches = regions::compile(
         path,
@@ -1706,14 +1724,13 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         }
         joint
     };
-    let retained = super::super::upstream::Partitions::default();
     let original = build(0.0);
-    original.prepare(&retained).unwrap();
+    original.prepare(&Joint::default());
     let joint = build(0.0);
-    joint.prepare(&retained).unwrap();
+    joint.prepare(&original);
     assert!(original.shares_partition(&joint));
     let revised = build(0.01);
-    revised.prepare(&retained).unwrap();
+    revised.prepare(&original);
     assert!(!original.shares_partition(&revised));
     let mut laws = Vec::new();
     joint.extend(&mut laws, |reason| panic!("{reason}"));
@@ -1860,12 +1877,19 @@ fn check_declared_strike(claim: &mut LoweredClaim) {
     let name = (origin.clone(), key.clone());
     let names = std::collections::BTreeSet::from([name.clone()]);
     let empty = std::collections::BTreeSet::new();
+    let slots = Default::default();
+    let streams = Default::default();
+    let declarations = Default::default();
+    let menu_delta = Default::default();
+    let mut semantic = reading::semantic::publication::Delta::default();
+    semantic.changed_claims.insert(claim.claim.clone());
     let change = |menu, semantics, changed| plans::Changes {
+        menu: &menu_delta, semantic: &semantic,
+        slots: &slots, streams: &streams, declarations: &declarations,
         current: plans::Revision { cut: 7, menu, semantics },
         parent_cut: Some(7),
         parent_semantics: semantics.checked_sub(1),
         names: if changed { &names } else { &empty },
-        listings: std::collections::BTreeSet::from([key.clone()]),
     };
     let input = |award| Some(Ok(plans::Input { exchange: false, origin: &origin, listing: &key, award: Some(award) }));
     let original = cache.update(7, &view.market, std::slice::from_ref(claim), input(&award), Some(&change(1, 1, true))).unwrap();
@@ -2526,49 +2550,54 @@ fn decision_snapshots_share_only_causally_equal_law_nodes() {
 
 /// Replay the actual BRTI branch rows through successive publications.
 fn check_output_deltas(branches: &[ConditionalLaw], fixings: &Fixings) {
-    let publisher = delta::Publisher::default();
-    let names = std::collections::BTreeSet::new();
-    let change = |menu| plans::Changes {
-        current: plans::Revision { cut: 10, menu, semantics: 1 },
-        parent_cut: Some(10),
-        parent_semantics: None,
-        names: &names,
-        listings: Default::default(),
+    let mut publisher = delta::Publisher::default();
+    let mut publish = |reset, rows:&[CredalLaw], branches:&[ConditionalLaw], guards:&BTreeMap<_,_>, cells:&Fixings| {
+        let mut updates = BTreeMap::new();
+        updates.insert(SegmentId::Marginal(branches.first().map(|b| b.claims[0].clone()).or_else(|| cells.keys().next().cloned()).unwrap()),
+            Some(delta::Block { laws: rows.to_vec(), guards:guards.clone(),regions:cells.clone(),..Default::default() }));
+        updates.insert(SegmentId::Triggers(brti()), Some(delta::Block {branches:branches.to_vec(),..Default::default()}));
+        if reset { publisher.reset(); }
+        let forecast = publisher.publish(updates,reset,BTreeMap::new()).unwrap();
+        assert_eq!(forecast.conditional.len(),branches.len());
+        assert_eq!(forecast.delta.law_count(), rows.len());
+        let ordered = forecast.delta.segments().values().flat_map(|segment| segment.iter());
+        assert!(ordered.zip(rows).all(|(left,right)| delta::same_world(left,right)));
+        forecast.delta
     };
     let mut laws = branches[0].credal.laws.clone();
     let claim = branches[0].claims[0].clone();
     let sibling = branches[0].claims[1].clone();
     let guards = BTreeMap::from([(claim.clone(), branches[0].guards.clone())]);
-    let first = publisher.publish(Some(&change(1)), &laws, branches, &guards, fixings).unwrap();
+    let first = publish(true, &laws, branches, &guards, fixings);
     assert!(first.parent.is_none() && &first.changed == first.incidence());
-    let same = publisher.publish(Some(&change(2)), &laws, branches, &guards, fixings).unwrap();
+    let same = publish(false, &laws, branches, &guards, fixings);
     assert_eq!(same.parent, Some(first.revision));
     assert!(same.changed.is_empty() && same.withdrawn.is_empty());
     let mut different = branches.to_vec();
     different[0].valid_until_ns -= 1;
-    let renewed = publisher.publish(Some(&change(3)), &laws, &different, &guards, fixings).unwrap();
+    let renewed = publish(false, &laws, &different, &guards, fixings);
     assert_eq!(renewed.changed.len(), 2);
     let empty = BTreeMap::new();
-    let cleared = publisher.publish(Some(&change(4)), &laws, &different, &empty, fixings).unwrap();
+    let cleared = publish(false, &laws, &different, &empty, fixings);
     assert_eq!(cleared.changed.len(), 1);
     assert!(cleared.changed[&claim].dependencies_changed);
     assert!(!cleared.changed[&claim].regions_changed);
     let joint = laws.iter().find(|law| matches!(law, CredalLaw::World {at, ..} if at.len() == 2)).unwrap().clone();
     laws.insert(0, joint);
-    let shifted = publisher.publish(Some(&change(5)), &laws, &different, &empty, fixings).unwrap();
-    assert!(shifted.changed[&claim].laws.contains(&0));
-    assert!(shifted.changed[&sibling].laws.contains(&0));
+    let shifted = publish(false, &laws, &different, &empty, fixings);
+    assert!(shifted.changed[&claim].laws[&SegmentId::Marginal(claim.clone())].contains(&0));
+    assert!(shifted.changed[&sibling].laws[&SegmentId::Marginal(claim.clone())].contains(&0));
     let CredalLaw::World { lower, upper, .. } = &mut laws[0] else { panic!() };
     *lower = Q::zero();
     *upper = Q::one();
-    let repriced = publisher.publish(Some(&change(6)), &laws, &different, &empty, fixings).unwrap();
+    let repriced = publish(false, &laws, &different, &empty, fixings);
     assert_eq!(repriced.changed.len(), 2);
-    let reduced = publisher.publish(Some(&change(7)), &[], &[], &empty, fixings).unwrap();
+    let reduced = publish(false, &[], &[], &empty, fixings);
     assert!(reduced.withdrawn.contains(&sibling));
     assert!(reduced.changed[&claim].laws.is_empty());
     assert!(reduced.changed[&claim].conditional.is_empty());
-    let missed = publisher.publish(Some(&change(9)), &laws, branches, &guards, fixings).unwrap();
+    let missed = publish(true, &laws, branches, &guards, fixings);
     assert!(missed.parent.is_none() && &missed.changed == missed.incidence());
-    let replay = publisher.publish(None, &laws, branches, &guards, fixings).unwrap();
+    let replay = publish(true, &laws, branches, &guards, fixings);
     assert!(replay.parent.is_none() && replay.incidence() == missed.incidence());
 }

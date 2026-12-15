@@ -1,7 +1,7 @@
 //! Push forward ONE distribution on a published fixing through every claim reading it.
 //! The joint atoms are the refinement of their payout partitions, never the Cartesian
 //! product of independently priced claims. All statements here belong to K, not Γ.
-mod conditional;
+pub(in crate::outcome) mod conditional;
 pub(super) mod cross;
 mod lognormal;
 pub use lognormal::Lognormal;
@@ -12,8 +12,8 @@ use super::{
     Resolution,
 };
 use exact::num::{Cmp, Q};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
 use view::{encoding::Encoded, Key};
 
 /// One boundary of a CDF box. Entry i is the CDF immediately before elementary cell i.
@@ -143,15 +143,7 @@ struct Group {
 
 type GroupKey = (Series, Program);
 
-type Layouts = BTreeMap<GroupKey, Arc<Partition>>;
-
-/// A branch's payout geometry is independent of prices, clock, guards
-/// and calibration. Exact structural equality authorizes reuse across cuts.
-#[derive(Clone, Default)]
-pub(super) struct Partitions(Arc<Mutex<Layouts>>);
-
 struct Partition {
-    readings: Vec<Reading>,
     knots: Vec<Q>,
     atoms: Vec<Atom>,
 }
@@ -202,35 +194,50 @@ impl Joint {
         })
     }
 
-    pub(super) fn prepare(&self, retained: &Partitions) -> Result<(), Refusal> {
-        let mut next = BTreeMap::new();
+    /// Compile only new or structurally changed payout partitions. The
+    /// current joint holds the surviving groups, including unedited windows.
+    pub(super) fn prepare(&self, previous: &Self) {
         for (key, group) in &self.0 {
-            // classified(wire_fact): a joint partition requires at least two readings.
             if group.readings.len() < 2 {
                 continue;
             }
-            let existing = retained
-                .0
-                .lock()
-                .map_err(|_| "joint partition interrupted")?
-                .get(key)
-                .filter(|p| p.readings == group.readings)
-                .cloned();
-            let partition = group
-                .partition
-                .get_or_init(|| match existing {
-                    Some(partition) => partition,
+            group.partition.get_or_init(|| {
+                match previous
+                    .0
+                    .get(key)
+                    .filter(|prior| prior.readings == group.readings)
+                    .and_then(|prior| prior.partition.get())
+                {
+                    Some(shared) => shared.clone(),
                     None => group.compile(),
-                });
-            next.insert(key.clone(), partition.clone());
+                }
+            });
         }
-        *retained
-            .0
-            .lock()
-            .map_err(|_| "joint partition interrupted")? = next;
+    }
+
+    pub(super) fn replace(&mut self, series: &Series, programs: &BTreeSet<Program>, changes: Self) {
+        changes.prepare(self);
+        for program in programs {
+            self.0.remove(&(series.clone(), program.clone()));
+        }
+        self.0.extend(changes.0);
+    }
+
+    pub(super) fn group_laws(
+        &self,
+        program: &Program,
+        series: &Series,
+        laws: &mut Vec<Law>,
+    ) -> Result<(), Refusal> {
+        if let Some(group) = self.0.get(&(series.clone(), program.clone())) {
+            if group.readings.len() > 1 {
+                group.push_forward(&group.calibrated, laws)?;
+            }
+        }
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn extend(self, laws: &mut Vec<Law>, mut refuse: impl FnMut(&str)) {
         for group in self.0.into_values() {
             if group.readings.len() > 1 {
@@ -325,7 +332,6 @@ impl Group {
             }
         }
         Arc::new(Partition {
-            readings: self.readings.clone(),
             knots,
             atoms: atoms.into_values().collect(),
         })

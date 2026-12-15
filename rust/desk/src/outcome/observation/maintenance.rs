@@ -1,0 +1,856 @@
+//! Incremental pricing on immutable decision cuts. Only the decision worker
+//! touches this state. Intake records source revisions without acquiring it.
+use super::{
+    delta::{Block, Publisher, SegmentId},
+    drivers::{Market, Surfaces},
+    plans::{Changes, Plan, Revision, Snapshot},
+    region_resolution_bounds, regions, Calibrated, CredalLaw, Fixings, Forecast, Head, Joint, Key,
+    LoweredJointRelation, Program, Refusal, Scoped, Series, PUBLISHER,
+};
+use crate::outcome::upstream::conditional::{deadline, Template};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+use view::{scoped_key, Folded, Stamp};
+
+mod links;
+type Name = (String, Key);
+type Pair = (String, String);
+type Updates = BTreeMap<SegmentId, Option<Block>>;
+
+#[derive(Clone)]
+pub(super) struct Signals<T = Series> {
+    revision: u64,
+    latest: BTreeMap<T, u64>,
+    order: BTreeMap<u64, T>,
+}
+
+impl<T> Default for Signals<T> {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            latest: BTreeMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T: Clone + Ord> Signals<T> {
+    pub fn record(&mut self, series: &T) {
+        self.revision += 1;
+        if let Some(old) = self.latest.insert(series.clone(), self.revision) {
+            self.order.remove(&old);
+        }
+        self.order.insert(self.revision, series.clone());
+    }
+}
+
+pub(super) struct Cut<'a> {
+    pub lowered: &'a LoweredJointRelation,
+    pub scoped: &'a Scoped,
+    pub issued: Stamp,
+    pub view: &'a Folded,
+    pub changes: Option<&'a Changes<'a>>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Engine(Arc<Mutex<State>>);
+
+#[derive(Default)]
+struct State {
+    #[cfg(test)]
+    evaluated: usize,
+    previous: Option<Revision>,
+    wall_ms: Option<i64>,
+    signals: u64,
+    discontinuity: u64,
+    aliases: BTreeMap<Vec<u8>, BTreeSet<Series>>,
+    alias_revision: u64,
+    lead_revision: u64,
+    prices: BTreeMap<Name, Price>,
+    streams: BTreeMap<Series, Stream>,
+    books: BTreeMap<Name, BTreeSet<Series>>,
+    pairs: BTreeMap<Pair, BTreeSet<Series>>,
+    timers: BTreeSet<(i64, Name)>,
+    surfaces: Arc<Surfaces>,
+    links: links::Links,
+    publisher: Publisher,
+    kinds: BTreeMap<String, usize>,
+    scheduled: BTreeSet<Series>,
+    expirations: BTreeSet<(u64, Series)>,
+    offset: Option<i128>,
+}
+
+#[derive(Default)]
+struct Stream {
+    members: BTreeSet<Name>,
+    books: BTreeSet<Name>,
+    pair: Option<Pair>,
+    joint: Joint,
+    programs: BTreeMap<Program, BTreeSet<Name>>,
+    changed: BTreeSet<Program>,
+    templates: Vec<Template>,
+    expires: Option<u64>,
+    refusals: BTreeMap<String, u64>,
+}
+
+struct Price {
+    plan: Arc<Plan>,
+    series: Series,
+    calibrated: Option<Calibrated>,
+    next: Option<i64>,
+}
+
+fn unlink<K: Ord, V: Ord>(map: &mut BTreeMap<K, BTreeSet<V>>, key: &K, value: &V) {
+    if let Some(set) = map.get_mut(key) {
+        set.remove(value);
+        if set.is_empty() {
+            map.remove(key);
+        }
+    }
+}
+
+fn block<'a>(prior: &'a Publisher, updates: &'a Updates, id: &SegmentId) -> Option<&'a Block> {
+    match updates.get(id) {
+        Some(next) => next.as_ref(),
+        None => prior.block(id),
+    }
+}
+
+fn laws<'a>(prior: &'a Publisher, updates: &'a Updates, id: &SegmentId) -> &'a [CredalLaw] {
+    match updates.get(id) {
+        Some(Some(next)) => &next.laws,
+        Some(None) => &[],
+        None => prior.laws(id),
+    }
+}
+
+impl Engine {
+    pub fn issue(
+        &self,
+        head: &Head,
+        cut: Cut<'_>,
+        kinds: &mut BTreeMap<String, u64>,
+    ) -> Result<Forecast, String> {
+        let mut state = self.0.lock().map_err(|_| "forecast graph interrupted")?;
+        let at_ms =
+            i64::try_from(cut.issued.wall_ns / 1_000_000).map_err(|_| "decision clock overflow")?;
+        // Taking the parent before mutation makes an interrupted transaction
+        // force reconstruction on the next issue, including its plan index.
+        let previous = state.previous.take();
+        let reset = !matches!((cut.changes,previous),(Some(change),Some(old)) if change.follows(old))
+            || state.wall_ms.is_some_and(|last| at_ms < last)
+            || head.signals.revision < state.signals
+            || head.public.aliases.revision < state.alias_revision
+            || head.public.leads.revision < state.lead_revision;
+        if reset {
+            state.publisher.reset();
+            let publisher = std::mem::take(&mut state.publisher);
+            *state = State {
+                publisher,
+                ..State::default()
+            };
+        }
+        let snapshot = head.plans.resolve(
+            cut.lowered,
+            cut.scoped,
+            &cut.view.market,
+            cut.changes,
+            reset,
+        )?;
+        let forecast = state.update(head, &cut, snapshot, at_ms, reset, kinds)?;
+        state.previous = cut.changes.map(|c| c.current);
+        state.wall_ms = Some(at_ms);
+        Ok(forecast)
+    }
+}
+
+impl State {
+    fn update(
+        &mut self,
+        head: &Head,
+        cut: &Cut<'_>,
+        snapshot: Snapshot,
+        at_ms: i64,
+        reset: bool,
+        kinds: &mut BTreeMap<String, u64>,
+    ) -> Result<Forecast, String> {
+        let mut affected = BTreeSet::new();
+        let mut dirty = BTreeSet::new();
+        let mut updates = Updates::new();
+        let mut market_keys = BTreeSet::new();
+        let mut sources = BTreeSet::new();
+        let mut declarations = BTreeSet::new();
+        if reset {
+            sources.extend(
+                cut.view
+                    .market
+                    .stream_ticks()
+                    .keys()
+                    .map(|(p, q, _)| (p.clone(), q.clone())),
+            );
+        } else if let Some(change) = cut.changes.filter(|_| snapshot.menu_changed) {
+            sources.clone_from(change.streams);
+            declarations.clone_from(change.declarations);
+            market_keys.extend(declarations.iter().cloned());
+            for slot in change.slots {
+                let cell = cut
+                    .view
+                    .market
+                    .cell(*slot)
+                    .ok_or("changed slot outside frozen market")?;
+                let key = scoped_key(cell.listing.id());
+                if let Some(users) = self.books.get(&(cell.origin.clone(), key.clone())) {
+                    affected.extend(users.iter().cloned());
+                }
+                market_keys.insert(key);
+            }
+            for (party, q) in &sources {
+                if party.0 == PUBLISHER {
+                    affected.insert(Series {
+                        publisher: party.clone(),
+                        id: q.1.clone(),
+                    });
+                }
+            }
+        }
+        let (pairs, labels) = if sources.is_empty() && declarations.is_empty() {
+            (BTreeSet::new(), BTreeSet::new())
+        } else {
+            Arc::get_mut(&mut self.surfaces)
+                .ok_or("snapshot still holds prior surface")?
+                .update(cut.view, &sources, &declarations)
+        };
+        for pair in pairs {
+            if let Some(users) = self.pairs.get(&pair) {
+                affected.extend(users.iter().cloned());
+            }
+        }
+        let market = head
+            .public
+            .indexed_market(cut.view, &head.units, self.surfaces.clone());
+        if self.discontinuity != head.public.discontinuity {
+            affected.extend(self.streams.keys().cloned());
+            self.discontinuity = head.public.discontinuity;
+        }
+        for (_, alias) in head.public.aliases.order.range((self.alias_revision + 1)..) {
+            if let Some(users) = self.aliases.get(alias) {
+                affected.extend(users.iter().cloned());
+            }
+        }
+        self.alias_revision = head.public.aliases.revision;
+        affected.extend(
+            head.public
+                .leads
+                .order
+                .range((self.lead_revision + 1)..)
+                .map(|(_, s)| s.clone()),
+        );
+        self.lead_revision = head.public.leads.revision;
+        if self.signals < head.signals.revision {
+            affected.extend(
+                head.signals
+                    .order
+                    .range((self.signals + 1)..)
+                    .map(|(_, s)| s.clone()),
+            );
+        }
+        self.signals = head.signals.revision;
+        let mut groups = BTreeSet::new();
+        for name in &snapshot.touched {
+            if let Some(old) = self.prices.get(name) {
+                if snapshot
+                    .active
+                    .get(name)
+                    .is_some_and(|new| old.plan == *new)
+                {
+                    continue;
+                }
+                let old = self.prices.remove(name).expect("indexed claim");
+                if let Some(next) = old.next {
+                    self.timers.remove(&(next, name.clone()));
+                }
+                if let Some(stream) = self.streams.get_mut(&old.series) {
+                    stream.members.remove(name);
+                    if let Some(prior) = &old.calibrated {
+                        let program = &prior.law.program;
+                        stream.changed.insert(program.clone());
+                        unlink(&mut stream.programs, program, name);
+                    }
+                }
+                for kind in &old.plan.kinds {
+                    if let Some(n) = self.kinds.get_mut(kind) {
+                        *n -= 1;
+                        if *n == 0 {
+                            self.kinds.remove(kind);
+                        }
+                    }
+                }
+                groups.insert(old.series);
+                updates.insert(SegmentId::Marginal(name.clone()), None);
+            }
+            if let Some(plan) = snapshot.active.get(name) {
+                let series = Series::of_fixing(&plan.fixing);
+                self.streams
+                    .entry(series.clone())
+                    .or_default()
+                    .members
+                    .insert(name.clone());
+                for kind in &plan.kinds {
+                    *self.kinds.entry(kind.clone()).or_default() += 1;
+                }
+                self.prices.insert(
+                    name.clone(),
+                    Price {
+                        plan: plan.clone(),
+                        series: series.clone(),
+                        calibrated: None,
+                        next: None,
+                    },
+                );
+                dirty.insert(name.clone());
+                groups.insert(series);
+            }
+        }
+        for kind in self.kinds.keys() {
+            let next = u64::try_from(kinds.len()).map_err(|_| "kinds")?;
+            kinds.entry(kind.clone()).or_insert(next);
+        }
+        while self.timers.first().is_some_and(|(t, _)| *t <= at_ms) {
+            let (_, name) = self.timers.pop_first().expect("due forecast timer");
+            dirty.insert(name);
+        }
+        for series in affected {
+            if let Some(stream) = self.streams.get(&series) {
+                dirty.extend(stream.members.iter().cloned());
+            }
+        }
+        let mut triggers = groups.clone();
+        let mut strata = BTreeMap::new();
+        let at = view::terms::utc_from_wall_ns(cut.issued.wall_ns);
+        #[cfg(test)]
+        {
+            self.evaluated = dirty.len();
+        }
+        for name in &dirty {
+            let price = self.prices.get_mut(name).ok_or("orphan forecast timer")?;
+            let mut output = Block::default();
+            if let Some(t) = price.next.take() {
+                self.timers.remove(&(t, name.clone()));
+            }
+            let result = Head::law_inner(
+                &head.paths,
+                &head.agreement,
+                &head.incompatible,
+                head.risk,
+                &mut strata,
+                &price.plan.fixing,
+                &at,
+            );
+            let previous = price.calibrated.take();
+            price.calibrated = match result {
+                Ok(mut calibrated) => {
+                    let result =
+                        price.price(name, &market, &mut calibrated, head, at_ms, &mut output);
+                    price.next = next_time(head, price, &calibrated, at_ms);
+                    match result {
+                        Ok(()) => Some(calibrated),
+                        Err(why) => {
+                            output.refuse(why);
+                            None
+                        }
+                    }
+                }
+                Err(why) => {
+                    output.refuse(why);
+                    price.next = upcoming(head, &price.series, at_ms);
+                    None
+                }
+            };
+            if let Some(t) = price.next {
+                self.timers.insert((t, name.clone()));
+            }
+            let id = SegmentId::Marginal(name.clone());
+            // A conditional exercise replaces the entire live smile. A book
+            // update alone cannot change its law or its precomputed bounds.
+            let same_fixing = match (&previous, &price.calibrated) {
+                (Some(old), Some(new)) => {
+                    Arc::ptr_eq(&old.node, &new.node)
+                        && old.agreement.trials == new.agreement.trials
+                        && old.agreement.misses == new.agreement.misses
+                        && old.risk.to_bits() == new.risk.to_bits()
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_fixing
+                || self
+                    .publisher
+                    .block(&id)
+                    .is_none_or(|old| old.regions != output.regions)
+            {
+                triggers.insert(price.series.clone());
+            }
+            let same_market = match (&previous, &price.calibrated) {
+                (Some(old), Some(new)) => old.market == new.market,
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_fixing || !same_market {
+                let stream = self
+                    .streams
+                    .get_mut(&price.series)
+                    .expect("retained stream");
+                if let Some(old) = &previous {
+                    let program = &old.law.program;
+                    stream.changed.insert(program.clone());
+                    unlink(&mut stream.programs, program, name);
+                }
+                if let Some(new) = &price.calibrated {
+                    let program = &new.law.program;
+                    stream.changed.insert(program.clone());
+                    stream
+                        .programs
+                        .entry(program.clone())
+                        .or_default()
+                        .insert(name.clone());
+                }
+            }
+            groups.insert(price.series.clone());
+            updates.insert(id, Some(output));
+        }
+        for series in groups {
+            self.rebuild(&series, &market, &mut updates, triggers.contains(&series))?;
+        }
+        let projections = self.links.advance(
+            cut,
+            &snapshot,
+            &market,
+            (&market_keys, &labels),
+            reset,
+            (&self.publisher, &mut updates),
+        );
+        for name in projections {
+            if let Some(price) = self.prices.get(&name) {
+                triggers.insert(price.series.clone());
+            }
+        }
+        let bound = cut.view.clock_bound_ns();
+        let offset = bound.map(|b| {
+            i128::from(cut.issued.monotonic_ns) - i128::from(cut.issued.wall_ns) - i128::from(b)
+        });
+        if self.offset != offset {
+            triggers.extend(self.scheduled.iter().cloned());
+            self.offset = offset;
+        }
+        while self
+            .expirations
+            .first()
+            .is_some_and(|(t, _)| *t <= cut.issued.monotonic_ns)
+        {
+            let (_, series) = self.expirations.pop_first().expect("due branch deadline");
+            triggers.insert(series);
+        }
+        for series in triggers {
+            let id = SegmentId::Triggers(series.clone());
+            let Some(stream) = self
+                .streams
+                .get_mut(&series)
+                .filter(|s| !s.templates.is_empty() || !s.refusals.is_empty())
+            else {
+                updates.insert(id, None);
+                continue;
+            };
+            let mut output = Block::default();
+            output.refusals.clone_from(&stream.refusals);
+            if let Some(t) = stream.expires.take() {
+                self.expirations.remove(&(t, series.clone()));
+            }
+            if let Some(bound) = bound {
+                for template in &stream.templates {
+                    let Some(t) = deadline(template.next, cut.issued, bound) else {
+                        output.refuse("conditional fixing overlaps the next sample");
+                        break;
+                    };
+                    stream.expires = Some(t);
+                    let mut branch = template.issue(t);
+                    self.links.cover(&mut branch);
+                    output.branches.push(branch);
+                }
+            } else {
+                output.refuse("conditional fixing lacks a measured clock bound");
+            }
+            if let Some(t) = stream.expires {
+                self.expirations.insert((t, series));
+            }
+            updates.insert(id, Some(output));
+        }
+        Ok(self.publisher.publish(updates, reset, snapshot.refusals)?)
+    }
+}
+
+impl Price {
+    fn price(
+        &self,
+        name: &Name,
+        market: &Market<'_>,
+        calibrated: &mut Calibrated,
+        head: &Head,
+        at_ms: i64,
+        out: &mut Block,
+    ) -> Result<(), Refusal> {
+        let regions = &self.plan.regions;
+        let (engines, mut guards) = market.condition(&self.series, calibrated, &regions.knots)?;
+        let bounds = region_resolution_bounds(regions, calibrated, self.plan.error)?;
+        if !bounds
+            .iter()
+            .any(|(_, (lo, hi))| lo.is_positive() || *hi != exact::num::Q::one())
+        {
+            return Ok(());
+        }
+        let law = &calibrated.law;
+        if law.n_observed < law.n_window {
+            let path = &head.paths[&self.series];
+            let guard = regions::publication(&market.view.market, &self.series, path, law)?;
+            let cells = if calibrated.statistic.arithmetic() {
+                match regions::compile(path, &self.series, law, regions, at_ms) {
+                    Ok(cells) => cells,
+                    Err(why) => {
+                        out.refuse(why);
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            if cells.is_empty() {
+                guards.push(guard);
+            } else {
+                out.regions.insert(name.clone(), cells);
+            }
+        }
+        let engine = String::from_utf8_lossy(&self.series.publisher.1).into_owned();
+        *out.engines.entry(engine).or_default() += 1;
+        for engine in engines {
+            *out.engines.entry(engine).or_default() += 1;
+        }
+        if !guards.is_empty() {
+            out.guards.insert(name.clone(), guards);
+        }
+        for (resolution, (lower, upper)) in bounds {
+            if lower.is_positive() || upper != exact::num::Q::one() {
+                out.laws.push(CredalLaw::World {
+                    at: vec![(name.0.clone(), name.1.clone(), resolution)],
+                    lower,
+                    upper,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn upcoming(head: &Head, series: &Series, at: i64) -> Option<i64> {
+    let path = head.paths.get(series)?;
+    let after = at.checked_add(1)?;
+    path.values
+        .range(after..)
+        .next()
+        .map(|(&t, _)| t)
+        .into_iter()
+        .chain(path.intermediate.range(after..).next().map(|(&t, _)| t))
+        .min()
+}
+
+// An IV/realized-variance mixture has continuously changing weights.
+// Other forecasts only change when a sample enters, a return leaves an
+// octave's left edge, or a previously received publication becomes valid.
+fn next_time(head: &Head, price: &Price, c: &Calibrated, at: i64) -> Option<i64> {
+    let law = &c.law;
+    if law.n_observed == law.n_window {
+        return None;
+    }
+    // This input changes even when the preceding probability envelope
+    // was vacuous and emitted no laws or engine counts.
+    if c.time_weighted {
+        return at.checked_add(1);
+    }
+    let path = &head.paths[&price.series];
+    let mut next = upcoming(head, &price.series, at);
+    let mut schedule = |t: i64| {
+        if t > at && next.is_none_or(|current| t < current) {
+            next = Some(t);
+        }
+    };
+    let first = law.program.window_bounds().0;
+    if let Ok(n) = i64::try_from(law.n_observed) {
+        schedule(first + n * 1000);
+    }
+    if let Some(first) = path.first_ms() {
+        let mut span = (law.program.seconds * 1000).max(60_000);
+        loop {
+            // variance_band excludes t < at-span+1000. The first
+            // retained sample ceases to count at t+span-1000+1.
+            let start = at - span + 1000;
+            if let Some((&t, _)) = path.values.range(start..).next() {
+                schedule(t + span - 1000 + 1);
+            }
+            if at - span <= first {
+                schedule(first + span + 1);
+                break;
+            }
+            let Some(longer) = span.checked_mul(2) else {
+                break;
+            };
+            span = longer;
+        }
+    }
+    next
+}
+
+impl State {
+    fn rebuild(
+        &mut self,
+        series: &Series,
+        market: &Market<'_>,
+        updates: &mut Updates,
+        refresh_templates: bool,
+    ) -> Result<(), Refusal> {
+        let Some(stream) = self.streams.get_mut(series) else {
+            return Ok(());
+        };
+        for book in &stream.books {
+            unlink(&mut self.books, book, series);
+        }
+        if let Some(pair) = &stream.pair {
+            unlink(&mut self.pairs, pair, series);
+        }
+        if refresh_templates {
+            self.scheduled.remove(series);
+            if let Some(t) = stream.expires.take() {
+                self.expirations.remove(&(t, series.clone()));
+            }
+        }
+        let programs = std::mem::take(&mut stream.changed);
+        if stream.members.is_empty() {
+            for program in programs {
+                updates.insert(SegmentId::Joint(series.clone(), program), None);
+            }
+            unlink(&mut self.aliases, &series.id.to_ascii_lowercase(), series);
+            self.streams.remove(series);
+            return Ok(());
+        }
+        self.aliases
+            .entry(series.id.to_ascii_lowercase())
+            .or_default()
+            .insert(series.clone());
+        stream.books = market.lead_inputs(series);
+        for book in &stream.books {
+            self.books
+                .entry(book.clone())
+                .or_default()
+                .insert(series.clone());
+        }
+        stream.pair = market.resolve_surface_pair(series);
+        if let Some(pair) = &stream.pair {
+            self.pairs
+                .entry(pair.clone())
+                .or_default()
+                .insert(series.clone());
+        }
+        let mut edits = Joint::default();
+        for program in &programs {
+            for name in stream.programs.get(program).into_iter().flatten() {
+                let price = &self.prices[name];
+                let calibrated = price.calibrated.as_ref().ok_or("missing joint marginal")?;
+                edits.add(
+                    series.clone(),
+                    calibrated.clone(),
+                    std::slice::from_ref(&name.0),
+                    name.1.clone(),
+                    price.plan.regions.clone(),
+                    price.plan.error,
+                );
+            }
+        }
+        stream.joint.replace(series, &programs, edits);
+        for program in programs {
+            let id = SegmentId::Joint(series.clone(), program.clone());
+            if !stream.programs.contains_key(&program) {
+                updates.insert(id, None);
+                continue;
+            }
+            let mut output = Block::default();
+            if let Err(why) = stream.joint.group_laws(&program, series, &mut output.laws) {
+                output.refuse(why);
+            }
+            updates.insert(id, Some(output));
+        }
+        if !refresh_templates {
+            return Ok(());
+        }
+        let mut fixings = Fixings::new();
+        for name in &stream.members {
+            if let Some(output) =
+                block(&self.publisher, updates, &SegmentId::Marginal(name.clone()))
+            {
+                fixings.extend(output.regions.clone());
+            }
+        }
+        stream.refusals.clear();
+        stream.templates = stream.joint.templates(&fixings, |why| {
+            *stream.refusals.entry(why.to_owned()).or_default() += 1;
+        });
+        if !stream.templates.is_empty() {
+            self.scheduled.insert(series.clone());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn check_replay(
+    head: &Head,
+    view: &Folded,
+    issued: Stamp,
+    fixing: view::terms::Fixing,
+    claims: [(Key, super::ClaimRegions); 2],
+) {
+    let lowered = LoweredJointRelation::default();
+    let scoped = Scoped {
+        cut: view.cut_u64(),
+        chain: [0; 32],
+        menus: Vec::new(),
+        refusals: BTreeMap::new(),
+        timing: BTreeMap::new(),
+    };
+    let plans: BTreeMap<_, _> = claims
+        .into_iter()
+        .map(|(key, regions)| {
+            (
+                (String::from("recorded"), key),
+                Arc::new(Plan {
+                    fixing: fixing.clone(),
+                    regions,
+                    kinds: Vec::new(),
+                    error: 0.0,
+                }),
+            )
+        })
+        .collect();
+    let mut retained = State::default();
+    let mut prior = None;
+    let mut last_size: usize = 0;
+    for (step, (elapsed, size)) in [
+        (0, 2),
+        (0, 2),
+        (1_000_000, 2),
+        (2_000_000, 2),
+        (2_000_000, 1),
+        (2_000_000, 2),
+        (999_999_876, 2),
+        (1_000_000_000, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stamp = Stamp {
+            wall_ns: issued.wall_ns + elapsed,
+            monotonic_ns: issued.monotonic_ns + elapsed,
+        };
+        let cut = Cut {
+            lowered: &lowered,
+            scoped: &scoped,
+            view,
+            issued: stamp,
+            changes: None,
+        };
+        let at = i64::try_from(stamp.wall_ns / 1_000_000).unwrap();
+        let issue = |state: &mut State, reset: bool| {
+            let active: BTreeMap<_, _> = plans
+                .iter()
+                .take(size)
+                .map(|(n, p)| (n.clone(), p.clone()))
+                .collect();
+            let touched = if reset {
+                active.keys().cloned().collect()
+            } else {
+                plans
+                    .keys()
+                    .skip(last_size.min(size))
+                    .take(last_size.abs_diff(size))
+                    .cloned()
+                    .collect()
+            };
+            state
+                .update(
+                    head,
+                    &cut,
+                    Snapshot {
+                        menu_changed: reset,
+                        listings: Default::default(),
+                        active: Arc::new(active),
+                        touched,
+                        projection: Default::default(),
+                        refusals: BTreeMap::new(),
+                    },
+                    at,
+                    reset,
+                    &mut BTreeMap::new(),
+                )
+                .unwrap()
+        };
+        let live = issue(&mut retained, step == 0);
+        let cold = issue(&mut State::default(), true);
+        assert_eq!(live.delta.parent, prior);
+        assert_eq!(live.delta.law_count(), cold.delta.law_count());
+        assert!(live.delta.incidence() == cold.delta.incidence());
+        assert!(live.regions == cold.regions && live.dependencies == cold.dependencies);
+        assert_eq!(live.refusals, cold.refusals);
+        assert_eq!(live.by_engine, cold.by_engine);
+        assert!(live
+            .delta
+            .segments()
+            .keys()
+            .eq(cold.delta.segments().keys()));
+        for (key, rows) in live.delta.segments() {
+            let other = &cold.delta.segments()[key];
+            assert_eq!(rows.len(), other.len());
+            assert!(rows
+                .iter()
+                .zip(other.iter())
+                .all(|(a, b)| super::delta::same_world(a, b)));
+        }
+        assert_eq!(live.conditional.len(), cold.conditional.len());
+        assert!(live
+            .conditional
+            .iter()
+            .zip(&cold.conditional)
+            .all(|(a, b)| super::delta::same_branch(a, b)));
+        if step == 0 {
+            assert!(
+                live.delta.law_count() > 0 && !live.conditional.is_empty(),
+                "{:?}",
+                live.refusals
+            );
+        }
+        if matches!(step, 1 | 3 | 4 | 6) {
+            assert_eq!(retained.evaluated, 0);
+        }
+        if matches!(step, 1 | 3) {
+            assert!(live.delta.changed.is_empty());
+        }
+        if step == 4 {
+            assert_eq!(live.delta.withdrawn.len(), 1);
+        }
+        if step == 5 {
+            assert_eq!(retained.evaluated, 1);
+        }
+        if step == 6 {
+            assert!(live.conditional.is_empty());
+        }
+        prior = Some(live.delta.revision);
+        last_size = size;
+    }
+}

@@ -8,10 +8,15 @@ use super::{
     BankrollState, Budget, BuildError, Column, Debits, Key, Law, LawBook, Menu, Scoped, Q,
 };
 use crate::outcome::{credal::OrderRef, menu::least_role_course, observation::ConditionalLaw, Due};
+use crate::outcome::{
+    menu::Orders,
+    world::{PoolAccount, WorldGrid},
+};
 use exact::schema::Side;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Weak};
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Requirements {
     coupled: bool,
     buy: bool,
@@ -98,6 +103,7 @@ impl Family<'_> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Witness {
     pub world: usize,
     pub columns: usize,
@@ -116,6 +122,94 @@ pub(super) fn record<'a>(law: &'a Law, rows: &mut BTreeMap<&'a Key, Requirements
     });
 }
 
+/// The same native orders and structural grid give the same fee-inclusive
+/// witness for every nonnegative price of capital. Weak references exclude
+/// reused addresses without retaining retired market data.
+pub(super) struct Cached {
+    orders: Vec<Weak<Orders>>,
+    grid: Weak<WorldGrid>,
+    pools: Arc<[PoolAccount]>,
+    numeraire: Key,
+    requirements: Requirements,
+    scale: super::PosQ,
+    tick: Option<Q>,
+    proof: Witness,
+}
+
+fn requirements(menu: &Menu, rules: &BTreeMap<&Key, Requirements>) -> Option<Requirements> {
+    let [claim] = menu.domain.claims.as_slice() else {
+        return None;
+    };
+    if !menu.holdings.is_empty() || !menu.working.is_empty() || !menu.reserved_uses.is_empty() {
+        return None;
+    }
+    let row = match rules.get(&claim.listing) {
+        Some(row) => *row,
+        None => Requirements::default(),
+    };
+    (!row.coupled).then_some(row)
+}
+
+pub(super) fn reuse(
+    menu: &Menu,
+    rules: &BTreeMap<&Key, Requirements>,
+    bankroll: &BankrollState,
+    scale: &super::PosQ,
+) -> Option<(Witness, Option<Q>)> {
+    let first = menu.alternatives.get(1)?;
+    let cached = first.compiled()?.projection.get()?;
+    let required = requirements(menu, rules)?;
+    let claim = &menu.domain.claims[0];
+    let leg = first.legs.first()?;
+    if required != cached.requirements
+        || claim.origin != leg.origin
+        || claim.listing != leg.listing
+        || cached.numeraire != bankroll.numeraire
+        || !cached.grid.ptr_eq(&menu.domain.grid_identity())
+        || &cached.scale != scale
+        || cached.pools.as_ref() != bankroll.pools.as_slice()
+        || cached.orders.len() + 1 != menu.alternatives.len()
+        || menu.alternatives[0].kind != super::ActKind::Hold
+        || !cached
+            .orders
+            .iter()
+            .zip(&menu.alternatives[1..])
+            .all(|(old, alt)| old.ptr_eq(&alt.identity()))
+    {
+        return None;
+    }
+    Some((cached.proof.clone(), cached.tick.clone()))
+}
+
+pub(super) fn remember(
+    menu: &Menu,
+    rules: &BTreeMap<&Key, Requirements>,
+    pools: &Arc<[PoolAccount]>,
+    numeraire: &Key,
+    scale: &super::PosQ,
+    proof: &Witness,
+    tick: &Option<Q>,
+) {
+    let Some(order) = menu.alternatives[1].compiled() else {
+        return;
+    };
+    order.projection.get_or_init(|| {
+        Box::new(Cached {
+            orders: menu.alternatives[1..]
+                .iter()
+                .map(|alt| alt.identity())
+                .collect(),
+            grid: menu.domain.grid_identity(),
+            pools: pools.clone(),
+            numeraire: numeraire.clone(),
+            requirements: requirements(menu, rules).expect("projected independent scope"),
+            scale: scale.clone(),
+            tick: tick.clone(),
+            proof: proof.clone(),
+        })
+    });
+}
+
 pub(super) fn witness(
     menu: &Menu,
     columns: &[(usize, Column, Debits)],
@@ -123,24 +217,13 @@ pub(super) fn witness(
     rules: &BTreeMap<&Key, Requirements>,
     budget: &Budget<'_>,
 ) -> Result<Option<Witness>, BuildError> {
-    let [claim] = menu.domain.claims.as_slice() else {
+    let Some(fills) = requirements(menu, rules) else {
         return Ok(None);
     };
-    if !menu.holdings.is_empty()
-        || !menu.working.is_empty()
-        || columns.is_empty()
-        || !menu.reserved_uses.is_empty()
-        || columns.len() + 1 != menu.alternatives.len()
-    {
+    if columns.is_empty() || columns.len() + 1 != menu.alternatives.len() {
         return Ok(None);
     }
-    let fills = match rules.get(&claim.listing) {
-        Some(row) => *row,
-        None => Requirements::default(),
-    };
-    if fills.coupled {
-        return Ok(None);
-    }
+    let claim = &menu.domain.claims[0];
     let mut possible = vec![true; menu.domain.worlds.len()];
     for (_, column, debits) in columns {
         budget.check()?;
@@ -206,4 +289,48 @@ pub(super) fn witness(
         world,
         columns: columns.len(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outcome::{
+        joint::{LawBook, PricingCut},
+        menu::Alternative,
+        tests::decision::one_take,
+    };
+
+    #[test]
+    fn recorded_projection_rechecks_orders_evidence_and_capital() {
+        let (mut scoped, mut funds, leg) = one_take(10);
+        let alt = &mut scoped.menus[0].alternatives[1];
+        let bound = leg.clone().in_account(&funds.pools[0].account);
+        *alt = Alternative::orders(alt.kind, vec![bound], alt.lots.clone(), Vec::new()).unwrap();
+        let base = LawBook::new(&[], &[]);
+        let cut = PricingCut::for_family(&scoped, &funds, &base, &[]);
+        let joint = cut
+            .assemble_bounded(&base, &BTreeMap::new(), None)
+            .unwrap()
+            .unwrap();
+        let rules = BTreeMap::new();
+        let scale = &joint.wealth_scale;
+        let menu = &scoped.menus[0];
+        let (proof, tick) = reuse(menu, &rules, &funds, scale).unwrap();
+        assert_eq!(Some(proof.world), joint.adverse_world(&leg.listing));
+        assert!(tick == Some(joint.precision.clone()));
+        let coupled = BTreeMap::from([(
+            &leg.listing,
+            Requirements {
+                coupled: true,
+                ..Default::default()
+            },
+        )]);
+        assert!(reuse(menu, &coupled, &funds, scale).is_none());
+        let prior = funds.pools[0].available_cash.clone();
+        funds.pools[0].available_cash = Q::zero();
+        assert!(reuse(menu, &rules, &funds, scale).is_none());
+        funds.pools[0].available_cash = prior;
+        scoped.menus[0].alternatives[1].legs[0].limit = Q::zero();
+        assert!(reuse(&scoped.menus[0], &rules, &funds, scale).is_none());
+    }
 }

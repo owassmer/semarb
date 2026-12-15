@@ -10,6 +10,7 @@ use view::{terms::Fixing, Key};
 type Name = (String, Key);
 type Active = Arc<BTreeMap<Name, Arc<Plan>>>;
 
+#[derive(PartialEq)]
 pub(super) struct Plan {
     pub(super) fixing: Fixing,
     pub(super) regions: ClaimRegions,
@@ -53,6 +54,7 @@ struct State {
     revision: Option<Revision>,
     projection: Projection,
     active: Active,
+    awards: BTreeMap<Name, Option<view::terms::MeasuredAward>>,
     rejected: BTreeMap<Name, Refusal>,
     counts: BTreeMap<String, u64>,
 }
@@ -65,11 +67,15 @@ pub(super) struct Revision {
 }
 
 pub(super) struct Changes<'a> {
+    pub menu: &'a crate::outcome::menu::MenuDelta,
+    pub semantic: &'a reading::semantic::publication::Delta,
     pub(super) current: Revision,
     pub(super) parent_cut: Option<u64>,
     pub(super) parent_semantics: Option<u64>,
     pub(super) names: &'a BTreeSet<Name>,
-    pub(super) listings: BTreeSet<Key>,
+    pub(super) slots: &'a BTreeSet<usize>,
+    pub(super) streams: &'a BTreeSet<(Key, Key)>,
+    pub(super) declarations: &'a BTreeSet<Key>,
 }
 
 impl Changes<'_> {
@@ -113,20 +119,15 @@ impl Projection {
 }
 
 pub(super) struct Snapshot {
+    pub(super) listings: BTreeSet<Key>,
+    pub(super) menu_changed: bool,
+    pub(super) touched: BTreeSet<Name>,
     pub(super) projection: Projection,
     pub(super) active: Active,
     pub(super) refusals: BTreeMap<String, u64>,
 }
 
 impl State {
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            projection: self.projection.clone(),
-            active: self.active.clone(),
-            refusals: self.counts.clone(),
-        }
-    }
-
     fn remove(&mut self, key: &Name) {
         let members = Arc::make_mut(&mut self.projection.members);
         if let Some(origins) = members.get_mut(&key.1) {
@@ -135,6 +136,7 @@ impl State {
                 members.remove(&key.1);
             }
         }
+        self.awards.remove(key);
         Arc::make_mut(&mut self.active).remove(key);
         if let Some(why) = self.rejected.remove(key) {
             if let Some(count) = self.counts.get_mut(why) {
@@ -161,26 +163,57 @@ impl Plans {
         scoped: &Scoped,
         market: &view::Market,
         changes: Option<&Changes<'_>>,
+        reset: bool,
     ) -> Result<Snapshot, String> {
+        if reset {
+            self.0
+                .lock()
+                .map_err(|_| "observation plans interrupted")?
+                .revision = None;
+        }
+        fn input(
+            claim: &crate::outcome::world::ClaimEntry,
+            cut: u64,
+        ) -> Result<Input<'_>, Refusal> {
+            let settlement = &claim.settlement;
+            if settlement.origin != claim.origin
+                || settlement.listing != claim.listing
+                || settlement.cut > cut
+            {
+                return Err("observation: foreign or future settlement");
+            }
+            Ok(Input {
+                exchange: matches!(settlement.law, reading::outcome::Law::Exchange(_)),
+                origin: &claim.origin,
+                listing: &claim.listing,
+                award: settlement.measurement(),
+            })
+        }
+        if let Some(change) = changes.filter(|_| !reset) {
+            let inputs = change.names.iter().flat_map(|name| {
+                change
+                    .menu
+                    .positions(name)
+                    .iter()
+                    .map(move |&(scope, row)| {
+                        let claim = scoped
+                            .menus
+                            .get(scope)
+                            .and_then(|m| m.domain.claims.get(row))
+                            .ok_or("observation: claim position outside menu")?;
+                        if claim.origin != name.0 || claim.listing != name.1 {
+                            return Err("observation: misindexed menu claim");
+                        }
+                        input(claim, scoped.cut)
+                    })
+            });
+            return self.update(scoped.cut, market, &lowered.claims, inputs, changes);
+        }
         let inputs = scoped
             .menus
             .iter()
             .flat_map(|m| &m.domain.claims)
-            .map(|claim| {
-                let settlement = &claim.settlement;
-                if settlement.origin != claim.origin
-                    || settlement.listing != claim.listing
-                    || settlement.cut > scoped.cut
-                {
-                    return Err("observation: foreign or future settlement");
-                }
-                Ok(Input {
-                    exchange: matches!(settlement.law, reading::outcome::Law::Exchange(_)),
-                    origin: &claim.origin,
-                    listing: &claim.listing,
-                    award: settlement.measurement(),
-                })
-            });
+            .map(|claim| input(claim, scoped.cut));
         self.update(scoped.cut, market, &lowered.claims, inputs, changes)
     }
 
@@ -206,7 +239,7 @@ impl Plans {
                     dirty.extend(delta.names.iter().cloned());
                 }
                 if old.semantics != delta.current.semantics {
-                    listings.clone_from(&delta.listings);
+                    listings.extend(delta.semantic.changed_claims.iter().map(claim_key));
                 }
                 for name in &dirty {
                     state.remove(name);
@@ -218,16 +251,10 @@ impl Plans {
                 false
             }
         };
-        if !incremental || !dirty.is_empty() || !listings.is_empty() {
-            let mut readings = BTreeMap::<Key, Vec<_>>::new();
+        // Menu edits replace retained settlement inputs. A semantic-only
+        // edit reuses them, including claims whose last binding failed.
+        if !incremental || !dirty.is_empty() {
             let mut seen = BTreeSet::new();
-            listings.extend(dirty.iter().map(|(_, key)| key.clone()));
-            for claim in lowered {
-                let key = claim_key(&claim.claim);
-                if !incremental || listings.contains(&key) {
-                    readings.entry(key).or_default().push(claim);
-                }
-            }
             for input in inputs {
                 let Input {
                     origin,
@@ -235,38 +262,79 @@ impl Plans {
                     award,
                     exchange,
                 } = input?;
-                if incremental && !listings.contains(listing) {
-                    continue;
-                }
                 let name = (origin.clone(), listing.clone());
                 if !seen.insert(name.clone()) {
                     continue;
                 }
-                state.remove(&name);
+                dirty.insert(name.clone());
                 Arc::make_mut(&mut state.projection.members)
                     .entry(listing.clone())
                     .or_default()
                     .insert(origin.clone());
-                if exchange {
-                    continue;
+                if !exchange {
+                    state.awards.insert(name, award.cloned());
                 }
-                let candidates = match readings.get(listing) {
+            }
+        }
+        for listing in &listings {
+            if let Some(origins) = state.projection.members.get(listing) {
+                dirty.extend(origins.iter().map(|o| (o.clone(), listing.clone())));
+            }
+        }
+        let mut readings = BTreeMap::<Key, Vec<_>>::new();
+        if !incremental {
+            for claim in lowered {
+                readings
+                    .entry(claim_key(&claim.claim))
+                    .or_default()
+                    .push(claim);
+            }
+        }
+        for name in &dirty {
+            let Some(award) = state.awards.get(name) else {
+                continue;
+            };
+            let listing = &name.1;
+            let candidates = if incremental {
+                let change = changes.ok_or("missing semantic revision")?;
+                readings
+                    .entry(listing.clone())
+                    .or_insert_with(|| change.semantic.readings(listing).collect())
+                    .as_slice()
+            } else {
+                match readings.get(listing) {
                     Some(rows) => rows.as_slice(),
                     None => &[],
-                };
-                match pricing::bind(listing, award, candidates).and_then(Plan::compile) {
-                    Ok(plan) => {
-                        Arc::make_mut(&mut state.active).insert(name, Arc::new(plan));
-                    }
-                    Err(why) => {
-                        state.rejected.insert(name, why);
-                        *state.counts.entry(why.to_owned()).or_default() += 1;
-                    }
+                }
+            };
+            let next = pricing::bind(listing, award.as_ref(), candidates).and_then(Plan::compile);
+            if let Some(why) = state.rejected.remove(name) {
+                let count = state.counts.get_mut(why).expect("retained refusal");
+                *count -= 1;
+                if *count == 0 {
+                    state.counts.remove(why);
+                }
+            }
+            match next {
+                Ok(plan) => {
+                    Arc::make_mut(&mut state.active).insert(name.clone(), Arc::new(plan));
+                }
+                Err(why) => {
+                    Arc::make_mut(&mut state.active).remove(name);
+                    state.rejected.insert(name.clone(), why);
+                    *state.counts.entry(why.to_owned()).or_default() += 1;
                 }
             }
         }
         state.projection.append(market);
         state.revision = current;
-        Ok(state.snapshot())
+        Ok(Snapshot {
+            listings,
+            menu_changed: !incremental || previous.map(|r| r.menu) != current.map(|r| r.menu),
+            touched: dirty,
+            projection: state.projection.clone(),
+            active: state.active.clone(),
+            refusals: state.counts.clone(),
+        })
     }
 }
