@@ -2,13 +2,13 @@
 //! Replay restores only the physical cell address from the WAL. The price,
 //! epoch, source, clock and dependency order come from the replayed market.
 use super::{
-    reaction, requests_with_sleeves, validity_ns, BankrollState, Column, CredalSet, Fixings,
+    reaction, requests_with_sleeves, validity_ns, BankrollState, Column, Fixings,
     InputTimes, Key, Made, Priced, QuoteGuard, Scoped, Sleeve, SleeveLedger, SleeveOrderRecord, Q,
 };
 use desk::hot_path::market::{Bindings, Dependency, Input, Publication, Source};
 use desk::outcome::{
     credal::Law,
-    joint::{Joint, PricingCut, SearchBudget},
+    joint::{Joint, LawBook, PricingCut, SearchBudget},
     observation::ConditionalLaw,
 };
 use exact::{certificate::Verdict, sparse::check_sparse_primal};
@@ -26,9 +26,8 @@ use view::{Act, DecisionRef, GuardSource, Market, OrderRequest};
 pub(super) struct Pricing<'a> {
     pub scoped: &'a Scoped,
     pub bankroll: &'a BankrollState,
-    pub credal: &'a CredalSet,
+    pub credal: &'a LawBook<'a>,
     pub contingent: &'a [ConditionalLaw],
-    pub branch_base: &'a [Law],
     pub rates: &'a BTreeMap<view::state::AccountKey, Q>,
     pub sleeves: &'a SleeveLedger,
     pub sleeve_of: &'a (dyn Fn(&Column) -> Sleeve + Sync),
@@ -72,7 +71,7 @@ struct Auction<'a> {
 impl Pricing<'_> {
     fn solve(
         &self,
-        credal: &CredalSet,
+        credal: &LawBook<'_>,
         index: Option<usize>,
         start: Instant,
         auction: &Auction<'_>,
@@ -205,47 +204,9 @@ impl Pricing<'_> {
     }
 }
 
-// A crossing replaces the old observation, even if the new bound is vacuous.
-// A joint event mentioning any replaced claim cannot be kept in part.
-fn replace(base: &[Law], branch: &ConditionalLaw) -> Result<CredalSet, String> {
-    let affected: BTreeSet<_> = branch.claims.iter().map(|(o, k)| (o, k)).collect();
-    let mut priced = BTreeSet::new();
-    for replacement in &branch.credal.laws {
-        let Law::World { at, .. } = replacement else {
-            return Err("conditional observation must price settlement events".into());
-        };
-        if at.is_empty() {
-            return Err("conditional settlement event has no claims".into());
-        }
-        for (origin, listing, _) in at {
-            if !affected.contains(&(origin, listing)) {
-                return Err("conditional law prices a claim outside its coverage".into());
-            }
-            priced.insert((origin, listing));
-        }
-    }
-    let retained = base.iter().filter(|law| match law {
-        Law::World { at, .. } => !at.iter().any(|(o, k, _)| affected.contains(&(o, k))),
-        Law::ConditionalFill { order, .. } => {
-            let claim = (&order.origin, &order.listing);
-            !affected.contains(&claim) || priced.contains(&claim)
-        }
-        // Settlement identities and measured marginal contacts remain
-        // binding when an observation changes.
-        Law::Rows { .. }
-        | Law::Combination { .. }
-        | Law::Contact { .. }
-        | Law::Event { .. }
-        | Law::Accrual(_) => true,
-    });
-    Ok(CredalSet {
-        laws: retained.chain(&branch.credal.laws).cloned().collect(),
-    })
-}
-
 // A repriced leg can move every combination above it, including nested
 // combinations. Walk the settlement graph even when the leg has no book.
-fn dependents(laws: &[Law]) -> BTreeMap<&Key, Vec<&Key>> {
+fn dependents<'a>(laws: impl Iterator<Item = &'a Law>) -> BTreeMap<&'a Key, Vec<&'a Key>> {
     let mut outputs = BTreeMap::<_, Vec<_>>::new();
     for law in laws {
         if let Law::Combination { output, legs, .. } = law {
@@ -563,7 +524,7 @@ impl Pricing<'_> {
             return Ok(Answer::Future(index, Proposal::Interrupted, None));
         }
         let law = &self.contingent[index];
-        let credal = replace(self.branch_base, law)?;
+        let credal = self.credal.replace(law)?;
         let priced = self.solve(&credal, Some(index), start, auction)?;
         let reference = &auction.funded;
         let proposal = self.classify(&priced, index, affected)?;
@@ -726,7 +687,7 @@ pub(super) fn publish(
                 .or_default()
                 .insert(&leg.origin);
         }
-        dependents(input.branch_base)
+        dependents(input.credal.base_settlement())
     };
     let mut branches = Vec::new();
     let mut work = Vec::new();
@@ -924,7 +885,7 @@ pub(super) fn publish(
                         let input = &input;
                         let reserved = &reserved;
                         handles.push(scope.spawn(move || {
-                            let credal = replace(input.branch_base, law)?;
+                            let credal = input.credal.replace(law)?;
                             let Some(mut residual) =
                                 auction.cut.assemble_bounded(&credal, rates, cutoff)?
                             else {
@@ -1284,11 +1245,12 @@ mod tests {
             claims: vec![("observed".into(), listing.clone())],
             guards: Vec::new(),
             valid_until_ns: 1,
-            credal: CredalSet::vacuous(),
+            credal: desk::outcome::credal::CredalSet::vacuous(),
         };
-        let revised = replace(&prior, &branch).unwrap();
-        assert!(matches!(&revised.laws[..], [Law::World { at, .. }] if at == &[event("other")]));
+        let book = LawBook::new(&prior, &[]);
+        let revised = book.replace(&branch).unwrap();
+        assert!(matches!(revised.settlement().collect::<Vec<_>>().as_slice(), [Law::World { at, .. }] if at == &[event("other")]));
         branch.credal.laws.push(bound(vec![event("other")]));
-        assert!(replace(&prior, &branch).is_err());
+        assert!(book.replace(&branch).is_err());
     }
 }

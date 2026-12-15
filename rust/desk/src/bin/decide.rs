@@ -762,16 +762,16 @@ fn prepare_at(
         *scoped.refusals.entry(reason).or_default() += n;
     }
     // Pricing and arrival share the same contingent settlement coordinates.
-    let mut credal = credal.with(obs_laws);
+    let mut active_only = CredalSet::vacuous();
     let (fill_laws, refused) = fills.laws_indexed(view, &scoped, &forecast_delta, &books, &mut state.fills)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let fill_law_count = fill_laws.laws.len();
-    credal = credal.with(fill_laws);
+
     // Latent reads and incentives are contemporaneous. Only the settlement
     // and fill prefix can be conditioned on a future observation.
-    let branch_laws = credal.laws.len();
+    let branch_laws = credal.laws.len() + obs_law_count + fill_law_count;
     // Optional live Z* `JointRead`s (strictly opt-in via `--zstar-reads`, zero auto-discover).
     let mut zstar_law_count = 0usize;
     let mut predicted_orders = Vec::new();
@@ -779,7 +779,7 @@ fn prepare_at(
         let z_laws = CredalSet::from_reads(evidence.zstar_reads, cut)?;
         zstar_law_count = z_laws.laws.len();
         predicted_orders.extend(evidence.zstar_reads.iter().flat_map(|read| read.orders.iter().cloned()));
-        credal = credal.with(z_laws);
+        active_only = active_only.with(z_laws);
     }
     // Retained reward and adverse fills refer to the same exposure horizon.
     let (reward_laws, refused) = rewards.laws(view, &scoped, fills, &at_ns)?;
@@ -797,7 +797,7 @@ fn prepare_at(
             None
         }
     }).collect();
-    credal = credal.with(reward_laws);
+    active_only = active_only.with(reward_laws);
 
     let selection_limit = evidence.selection_limit;
     let interrupted_branches = evidence.interrupted_branches;
@@ -816,7 +816,7 @@ fn prepare_at(
     let semantic_revision = evidence.semantic_delta.revision;
     let semantic_revision_claims = evidence.semantic_delta.changed_claims.len();
     let semantic_lowered_claims = evidence.semantic_delta.lowered_claims;
-    let system_one = lowered_summary(&evidence.census, &evidence.totals, lowered, &credal);
+    let system_one = lowered_summary(&evidence.census, &evidence.totals, lowered, branch_laws + active_only.laws.len());
     let sleeves = evidence.sleeves.clone();
     let realized_cash = sleeves.realized_cash(&view.view);
     let series = evidence.obs.paths.len();
@@ -856,12 +856,15 @@ fn prepare_at(
                 ActKind::UnwindPosition | ActKind::Hold | ActKind::CancelOrder => Sleeve::SpreadMm,
             }
         };
+        let laws = desk::outcome::joint::LawBook::new(
+            credal.laws.iter().chain(&obs_laws.laws).chain(&fill_laws.laws),
+            &active_only.laws,
+        );
         conditional::publish(conditional::Pricing {
                 scoped: &scoped,
                 bankroll: &bankroll,
-                credal: &credal,
+                credal: &laws,
                 contingent: &conditional,
-                branch_base: &credal.laws[..branch_laws],
                 selection_limit,
                 interrupted_branches,
                 repriced_branches,
@@ -1478,13 +1481,13 @@ fn decision_acts(joint: &Joint, decision: &Decision, scoped: &Scoped) -> Vec<Val
 /// What System One stated at the cut, as the decision used it: its claims and readings, its
 /// factors in `Γ` and `K`, the laws `K` took from them, its walls, and every observation it
 /// lowered to no factor, by why.
-fn lowered_summary(census: &Value, totals: &Totals, lowered: &LoweredJointRelation, credal: &CredalSet) -> Value {
+fn lowered_summary(census: &Value, totals: &Totals, lowered: &LoweredJointRelation, law_count: usize) -> Value {
     json!({
         "claims": lowered.claims.len(),
         "competing_readings": totals.competing,
         "factors": lowered.factors.len(),
         "credal_factors": lowered.credal_factors.len(),
-        "credal_laws": credal.laws.len(),
+        "credal_laws": law_count,
         "walls": lowered.walls.len(),
         "credal_walls": lowered.credal_walls.len(),
         "unlowered": totals.unlowered,
@@ -4286,10 +4289,9 @@ mod tests {
                      contingent: &[desk::outcome::observation::ConditionalLaw]| conditional::price(conditional::Pricing {
             scoped,
             bankroll: &bankroll,
-            credal: prior,
+            credal: &desk::outcome::joint::LawBook::new(&prior.laws, &[]),
             rates: &rates,
             contingent,
-            branch_base: &prior.laws,
             selection_limit: None,
             interrupted_branches,
             repriced_branches: BTreeMap::new(),
