@@ -24222,7 +24222,7 @@ def funding.spot.spot_exchange
   else ok opt.Opt.None
 
 /-- [exact::funding::le_q]:
-    Source: 'exact/src/funding.rs', lines 213:0-218:1 -/
+    Source: 'exact/src/funding.rs', lines 272:0-277:1 -/
 def funding.le_q (a : num.Q) (b : num.Q) : Result Bool := do
   let c ← num.Q.compare a b
   match c with
@@ -24655,7 +24655,7 @@ def funding.spot.composite_sell_slope
   funding.spot.composite_sell_slope_loop parts total_slope 0#usize
 
 /-- [exact::funding::component_spot_fee]:
-    Source: 'exact/src/funding.rs', lines 537:0-634:1 -/
+    Source: 'exact/src/funding.rs', lines 596:0-693:1 -/
 def funding.component_spot_fee
   (part : fees.FeeComponent) (qty : num.Q) (fee_price : num.Q) :
   Result (opt.Opt num.Q)
@@ -24918,7 +24918,7 @@ def funding.spot.composite_atomic_charge
                   ok (opt.Opt.Some rounded)
 
 /-- [exact::funding::spot_schedule_fee]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 760:12-775:1 -/
+    Source: 'exact/src/funding.rs', lines 819:12-834:1 -/
 @[rust_loop_body]
 def funding.spot_schedule_fee_loop0.body
   (parts : alloc.vec.Vec fees.FeeComponent)
@@ -24947,7 +24947,7 @@ def funding.spot_schedule_fee_loop0.body
       ok (done (opt.Opt.Some q))
 
 /-- [exact::funding::spot_schedule_fee]: loop 0:
-    Source: 'exact/src/funding.rs', lines 760:12-775:1 -/
+    Source: 'exact/src/funding.rs', lines 819:12-834:1 -/
 @[rust_loop]
 def funding.spot_schedule_fee_loop0
   (parts : alloc.vec.Vec fees.FeeComponent)
@@ -24961,7 +24961,7 @@ def funding.spot_schedule_fee_loop0
     (total, i)
 
 /-- [exact::funding::spot_schedule_fee]: loop body 1:
-    Source: 'exact/src/funding.rs', lines 760:12-775:1 -/
+    Source: 'exact/src/funding.rs', lines 819:12-834:1 -/
 @[rust_loop_body]
 def funding.spot_schedule_fee_loop1.body
   (parts : alloc.vec.Vec fees.FeeComponent)
@@ -24990,7 +24990,7 @@ def funding.spot_schedule_fee_loop1.body
       ok (done (opt.Opt.Some q))
 
 /-- [exact::funding::spot_schedule_fee]: loop 1:
-    Source: 'exact/src/funding.rs', lines 760:12-775:1 -/
+    Source: 'exact/src/funding.rs', lines 819:12-834:1 -/
 @[rust_loop]
 def funding.spot_schedule_fee_loop1
   (parts : alloc.vec.Vec fees.FeeComponent)
@@ -25004,7 +25004,7 @@ def funding.spot_schedule_fee_loop1
     (total, i)
 
 /-- [exact::funding::spot_schedule_fee]:
-    Source: 'exact/src/funding.rs', lines 638:0-775:1 -/
+    Source: 'exact/src/funding.rs', lines 697:0-834:1 -/
 def funding.spot_schedule_fee
   (schedule : fees.FeeSchedule) (side : schema.Side) (qty : num.Q)
   (limit : num.Q) (max_fill_price : opt.Opt num.Q) :
@@ -25607,7 +25607,7 @@ def funding.spot.atomic
           ok (opt.Opt.Some debit)
 
 /-- [exact::funding::merge_debit]:
-    Source: 'exact/src/funding.rs', lines 321:0-337:1 -/
+    Source: 'exact/src/funding.rs', lines 380:0-396:1 -/
 def funding.merge_debit
   (acc : opt.Opt num.Q) (next : opt.Opt num.Q) (first : Bool) :
   Result (opt.Opt num.Q)
@@ -25624,14 +25624,14 @@ def funding.merge_debit
                             ok (opt.Opt.Some q)
 
 /-- [exact::funding::both]:
-    Source: 'exact/src/funding.rs', lines 205:0-211:1 -/
+    Source: 'exact/src/funding.rs', lines 264:0-270:1 -/
 def funding.both (left : Bool) (right : Bool) : Result Bool := do
   if left
   then ok right
   else ok false
 
 /-- [exact::funding::whole_count]:
-    Source: 'exact/src/funding.rs', lines 236:0-242:1 -/
+    Source: 'exact/src/funding.rs', lines 295:0-301:1 -/
 def funding.whole_count
   (whole : Bool) (negative : Bool) (count : num.Q) :
   Result (opt.Opt num.Q)
@@ -25642,7 +25642,7 @@ def funding.whole_count
   else ok opt.Opt.None
 
 /-- [exact::funding::on_whole]:
-    Source: 'exact/src/funding.rs', lines 221:0-226:1 -/
+    Source: 'exact/src/funding.rs', lines 280:0-285:1 -/
 def funding.on_whole (part : num.Part) : Result Bool := do
   match part with
   | num.Part.Whole => ok true
@@ -25651,7 +25651,7 @@ def funding.on_whole (part : num.Part) : Result Bool := do
   | num.Part.OverHalf => ok false
 
 /-- [exact::funding::least_fills]:
-    Source: 'exact/src/funding.rs', lines 245:0-250:1
+    Source: 'exact/src/funding.rs', lines 304:0-309:1
     Visibility: public -/
 def funding.least_fills
   (qty : num.Q) (least_fill : num.PosQ) : Result (opt.Opt num.Q) := do
@@ -25969,7 +25969,7 @@ def funding.spot.spot_loss
                ok (opt.Opt.Some q)
 
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::LotRange}::clone]:
-    Source: 'exact/src/funding.rs', lines 120:9-120:14
+    Source: 'exact/src/funding.rs', lines 179:9-179:14
     Visibility: public -/
 def funding.LotRange.Insts.CoreCloneClone.clone
   (self : funding.LotRange) : Result funding.LotRange := do
@@ -25998,7 +25998,7 @@ def funding.transfer.Conversion.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::LotRange> for exact::funding::LotRange}::eq]:
-    Source: 'exact/src/funding.rs', lines 120:16-120:25
+    Source: 'exact/src/funding.rs', lines 179:16-179:25
     Visibility: public -/
 def funding.LotRange.Insts.CoreCmpPartialEqLotRange.eq
   (self : funding.LotRange) (other : funding.LotRange) : Result Bool := do
@@ -26165,7 +26165,7 @@ def funding.transfer.Conversion.charged
       | num.Sign.Neg => ok opt.Opt.None
 
 /-- [exact::funding::{exact::funding::LotRange}::contains]:
-    Source: 'exact/src/funding.rs', lines 131:4-133:5
+    Source: 'exact/src/funding.rs', lines 190:4-192:5
     Visibility: public -/
 def funding.LotRange.contains
   (self : funding.LotRange) (lots : num.Q) : Result Bool := do
@@ -26429,7 +26429,7 @@ def funding.AwardFunding.position
       ok (certificate.Verdict.Rejected certificate.RejectReason.InvalidBasis)
 
 /-- [exact::funding::binary_unit_outlay]:
-    Source: 'exact/src/funding.rs', lines 282:0-291:1
+    Source: 'exact/src/funding.rs', lines 341:0-350:1
     Visibility: public -/
 def funding.binary_unit_outlay
   (side : schema.Side) (limit : num.Q) (full_payout : num.Q) :
@@ -26482,7 +26482,7 @@ def funding.AwardFunding.outlay
     else ok opt.Opt.None
 
 /-- [exact::funding::flat_ticket_order_slack]:
-    Source: 'exact/src/funding.rs', lines 951:0-957:1 -/
+    Source: 'exact/src/funding.rs', lines 1010:0-1016:1 -/
 def funding.flat_ticket_order_slack
   (all_on_grid : Bool) (n_fills : num.Q) (grid : num.PosQ) : Result num.Q := do
   if all_on_grid
@@ -26491,7 +26491,7 @@ def funding.flat_ticket_order_slack
        num.Q.mul n_fills q
 
 /-- [exact::funding::accumulator_slack]:
-    Source: 'exact/src/funding.rs', lines 936:0-949:1 -/
+    Source: 'exact/src/funding.rs', lines 995:0-1008:1 -/
 def funding.accumulator_slack
   (step_and_payout_on_prec : Bool) (n_fills : num.Q) (trade_quantum : num.PosQ)
   (balance_precision : num.PosQ) :
@@ -26510,7 +26510,7 @@ def funding.accumulator_slack
     num.Q.mul n_fills q2
 
 /-- [exact::funding::half_quantum]:
-    Source: 'exact/src/funding.rs', lines 905:0-911:1 -/
+    Source: 'exact/src/funding.rs', lines 964:0-970:1 -/
 def funding.half_quantum (quantum : num.PosQ) : Result num.Q := do
   let two ← num.Q.from_u64 2#u64
   match two with
@@ -26520,7 +26520,7 @@ def funding.half_quantum (quantum : num.PosQ) : Result num.Q := do
     num.Q.over q num.Sign.Pos size
 
 /-- [exact::funding::cumulative_rounding_slack]:
-    Source: 'exact/src/funding.rs', lines 913:0-919:1 -/
+    Source: 'exact/src/funding.rs', lines 972:0-978:1 -/
 def funding.cumulative_rounding_slack
   (rounding : amount.Rounding) (quantum : num.PosQ) : Result num.Q := do
   match rounding with
@@ -26530,7 +26530,7 @@ def funding.cumulative_rounding_slack
   | amount.Rounding.HalfEven => funding.half_quantum quantum
 
 /-- [exact::funding::cumulative_order_slack]:
-    Source: 'exact/src/funding.rs', lines 921:0-934:1 -/
+    Source: 'exact/src/funding.rs', lines 980:0-993:1 -/
 def funding.cumulative_order_slack
   (all_on_grid : Bool) (n_fills : num.Q) (rounding : amount.Rounding)
   (quantum : num.PosQ) (grid : num.PosQ) :
@@ -26545,7 +26545,7 @@ def funding.cumulative_order_slack
     num.Q.add base q1
 
 /-- [exact::funding::on_fee_grid]:
-    Source: 'exact/src/funding.rs', lines 296:0-301:1 -/
+    Source: 'exact/src/funding.rs', lines 355:0-360:1 -/
 def funding.on_fee_grid
   (limit : num.Q) (least_fill : num.PosQ) (price_tick : num.PosQ)
   (fee_quantum : num.PosQ) :
@@ -26563,7 +26563,7 @@ def funding.on_fee_grid
   funding.both limit_on_tick b
 
 /-- [exact::funding::lipschitz_charge]:
-    Source: 'exact/src/funding.rs', lines 307:0-319:1 -/
+    Source: 'exact/src/funding.rs', lines 366:0-378:1 -/
 def funding.lipschitz_charge
   (limit : num.Q) (raw : num.Q) (least_fill : num.PosQ) (price_tick : num.PosQ)
   (quantum : num.PosQ) :
@@ -26576,7 +26576,7 @@ def funding.lipschitz_charge
        num.Q.add raw q
 
 /-- [exact::funding::least_fill_debit]:
-    Source: 'exact/src/funding.rs', lines 275:0-277:1
+    Source: 'exact/src/funding.rs', lines 334:0-336:1
     Visibility: public -/
 def funding.least_fill_debit
   (drawn : num.Q) (charge : num.Q) (grid : num.PosQ) : Result num.Q := do
@@ -26584,7 +26584,7 @@ def funding.least_fill_debit
   amount.Rounding.apply amount.Rounding.Up grid q
 
 /-- [exact::funding::is_round_up]:
-    Source: 'exact/src/funding.rs', lines 228:0-233:1 -/
+    Source: 'exact/src/funding.rs', lines 287:0-292:1 -/
 def funding.is_round_up (rounding : amount.Rounding) : Result Bool := do
   match rounding with
   | amount.Rounding.Down => ok false
@@ -26593,7 +26593,7 @@ def funding.is_round_up (rounding : amount.Rounding) : Result Bool := do
   | amount.Rounding.HalfEven => ok false
 
 /-- [exact::funding::schedule_atomic_debit]:
-    Source: 'exact/src/funding.rs', lines 342:0-535:1 -/
+    Source: 'exact/src/funding.rs', lines 401:0-594:1 -/
 def funding.schedule_atomic_debit
   (schedule : fees.FeeSchedule) (order : funding.OrderSpec)
   (unit_outlay : num.Q) (full_payout : num.Q) (grid : num.PosQ) :
@@ -26777,7 +26777,7 @@ def funding.schedule_atomic_debit
   | fees.FeeSchedule.Composite _ _ => ok opt.Opt.None
 
 /-- [exact::funding::worst_debit]:
-    Source: 'exact/src/funding.rs', lines 261:0-271:1
+    Source: 'exact/src/funding.rs', lines 320:0-330:1
     Visibility: public -/
 def funding.worst_debit
   (qty : num.Q) (least_fill : num.PosQ) (least_fill_debit : num.Q) :
@@ -26795,7 +26795,7 @@ def funding.worst_debit
       ok (opt.Opt.Some q)
 
 /-- [exact::funding::schedule_order_debit]:
-    Source: 'exact/src/funding.rs', lines 966:0-1071:1 -/
+    Source: 'exact/src/funding.rs', lines 1025:0-1130:1 -/
 def funding.schedule_order_debit
   (schedule : fees.FeeSchedule) (order : funding.OrderSpec) (n_fills : num.Q)
   (unit_outlay : num.Q) (full_payout : num.Q) (grid : num.PosQ) :
@@ -26956,7 +26956,7 @@ def funding.schedule_order_debit
   | fees.FeeSchedule.Composite _ _ => ok opt.Opt.None
 
 /-- [exact::funding::fill_debit]:
-    Source: 'exact/src/funding.rs', lines 254:0-256:1
+    Source: 'exact/src/funding.rs', lines 313:0-315:1
     Visibility: public -/
 def funding.fill_debit
   (qty : num.Q) (outlay : num.Q) (charge : num.Q) (grid : num.PosQ) :
@@ -26967,7 +26967,7 @@ def funding.fill_debit
   amount.Rounding.apply amount.Rounding.Up grid q1
 
 /-- [exact::funding::ticket_tail]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 1141:4-1159:1 -/
+    Source: 'exact/src/funding.rs', lines 1200:4-1218:1 -/
 @[rust_loop_body]
 def funding.ticket_tail_loop.body
   (full_payout : num.Q) (schedules : Slice fees.FeeSchedule) (grid : num.PosQ)
@@ -27029,7 +27029,7 @@ def funding.ticket_tail_loop.body
     ok (done (opt.Opt.Some q2))
 
 /-- [exact::funding::ticket_tail]: loop 0:
-    Source: 'exact/src/funding.rs', lines 1141:4-1159:1 -/
+    Source: 'exact/src/funding.rs', lines 1200:4-1218:1 -/
 @[rust_loop]
 def funding.ticket_tail_loop
   (full_payout : num.Q) (schedules : Slice fees.FeeSchedule) (grid : num.PosQ)
@@ -27044,7 +27044,7 @@ def funding.ticket_tail_loop
     («repeat», i)
 
 /-- [exact::funding::ticket_tail]:
-    Source: 'exact/src/funding.rs', lines 1114:0-1159:1 -/
+    Source: 'exact/src/funding.rs', lines 1173:0-1218:1 -/
 def funding.ticket_tail
   (order : funding.OrderSpec) (full_payout : num.Q)
   (schedules : Slice fees.FeeSchedule) (grid : num.PosQ) (ticket : num.Q)
@@ -27071,7 +27071,7 @@ def funding.ticket_tail
         first order.side q q1 pq pq1 «repeat» 0#usize
 
 /-- [exact::funding::role_debit]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 1094:4-1105:5 -/
+    Source: 'exact/src/funding.rs', lines 1153:4-1164:5 -/
 @[rust_loop_body]
 def funding.role_debit_loop.body
   (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
@@ -27099,7 +27099,7 @@ def funding.role_debit_loop.body
   else ok (done worst_total)
 
 /-- [exact::funding::role_debit]: loop 0:
-    Source: 'exact/src/funding.rs', lines 1094:4-1105:5 -/
+    Source: 'exact/src/funding.rs', lines 1153:4-1164:5 -/
 @[rust_loop]
 def funding.role_debit_loop
   (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
@@ -27114,7 +27114,7 @@ def funding.role_debit_loop
     (worst_total, i)
 
 /-- [exact::funding::role_debit]:
-    Source: 'exact/src/funding.rs', lines 1075:0-1107:1 -/
+    Source: 'exact/src/funding.rs', lines 1134:0-1166:1 -/
 def funding.role_debit
   (order : funding.OrderSpec) (full_payout : num.Q)
   (schedules : Slice fees.FeeSchedule) (grid : num.PosQ) :
@@ -27138,7 +27138,7 @@ def funding.role_debit
           value1 (opt.Opt.Some q) 0#usize
 
 /-- [exact::funding::binary_order_debit]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 1176:8-1181:9
+    Source: 'exact/src/funding.rs', lines 1235:8-1240:9
     Visibility: public -/
 @[rust_loop_body]
 def funding.binary_order_debit_loop.body
@@ -27168,7 +27168,7 @@ def funding.binary_order_debit_loop.body
   else ok (done ticket)
 
 /-- [exact::funding::binary_order_debit]: loop 0:
-    Source: 'exact/src/funding.rs', lines 1176:8-1181:9
+    Source: 'exact/src/funding.rs', lines 1235:8-1240:9
     Visibility: public -/
 @[rust_loop]
 def funding.binary_order_debit_loop
@@ -27181,7 +27181,7 @@ def funding.binary_order_debit_loop
     (ticket, i)
 
 /-- [exact::funding::binary_order_debit]:
-    Source: 'exact/src/funding.rs', lines 1163:0-1187:1
+    Source: 'exact/src/funding.rs', lines 1222:0-1246:1
     Visibility: public -/
 def funding.binary_order_debit
   (order : funding.OrderSpec) (full_payout : num.Q)
@@ -27314,8 +27314,209 @@ def funding.OrderSpec.Insts.CoreCmpEq : core.cmp.Eq funding.OrderSpec := {
     funding.OrderSpec.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
+/-- [exact::funding::{impl core::clone::Clone for exact::funding::QuoteSize}::clone]:
+    Source: 'exact/src/funding.rs', lines 112:9-112:14
+    Visibility: public -/
+def funding.QuoteSize.Insts.CoreCloneClone.clone
+  (self : funding.QuoteSize) : Result funding.QuoteSize := do
+  match self with
+  | funding.QuoteSize.Contracts __self_0 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    ok (funding.QuoteSize.Contracts q)
+  | funding.QuoteSize.SpendCap __self_0 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    ok (funding.QuoteSize.SpendCap q)
+  | funding.QuoteSize.LimitNotional __self_0 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    ok (funding.QuoteSize.LimitNotional q)
+
+/-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::QuoteSize}]
+    Source: 'exact/src/funding.rs', lines 112:9-112:14 -/
+@[reducible]
+def funding.QuoteSize.Insts.CoreCloneClone : core.clone.Clone funding.QuoteSize
+  := {
+  clone := funding.QuoteSize.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::QuoteSize> for exact::funding::QuoteSize}::eq]:
+    Source: 'exact/src/funding.rs', lines 112:16-112:25
+    Visibility: public -/
+def funding.QuoteSize.Insts.CoreCmpPartialEqQuoteSize.eq
+  (self : funding.QuoteSize) (other : funding.QuoteSize) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | funding.QuoteSize.Contracts __self_0 =>
+      match other with
+      | funding.QuoteSize.Contracts __arg1_0 =>
+        num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+      | funding.QuoteSize.SpendCap _ => fail panic
+      | funding.QuoteSize.LimitNotional _ => fail panic
+    | funding.QuoteSize.SpendCap __self_0 =>
+      match other with
+      | funding.QuoteSize.Contracts _ => fail panic
+      | funding.QuoteSize.SpendCap __arg1_0 =>
+        num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+      | funding.QuoteSize.LimitNotional _ => fail panic
+    | funding.QuoteSize.LimitNotional __self_0 =>
+      match other with
+      | funding.QuoteSize.Contracts _ => fail panic
+      | funding.QuoteSize.SpendCap _ => fail panic
+      | funding.QuoteSize.LimitNotional __arg1_0 =>
+        num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+  else ok false
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::QuoteSize> for exact::funding::QuoteSize}]
+    Source: 'exact/src/funding.rs', lines 112:16-112:25 -/
+@[reducible]
+def funding.QuoteSize.Insts.CoreCmpPartialEqQuoteSize : core.cmp.PartialEq
+  funding.QuoteSize funding.QuoteSize := {
+  eq := funding.QuoteSize.Insts.CoreCmpPartialEqQuoteSize.eq
+}
+
+/-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::QuoteSize}]
+    Source: 'exact/src/funding.rs', lines 112:16-112:25 -/
+@[reducible]
+def funding.QuoteSize.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq funding.QuoteSize := {
+}
+
+/-- [exact::funding::{impl core::cmp::Eq for exact::funding::QuoteSize}::assert_fields_are_eq]:
+    Source: 'exact/src/funding.rs', lines 112:27-112:29
+    Visibility: public -/
+def funding.QuoteSize.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : funding.QuoteSize) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::QuoteSize}]
+    Source: 'exact/src/funding.rs', lines 112:27-112:29 -/
+@[reducible]
+def funding.QuoteSize.Insts.CoreCmpEq : core.cmp.Eq funding.QuoteSize := {
+  partialEqInst := funding.QuoteSize.Insts.CoreCmpPartialEqQuoteSize
+  assert_fields_are_eq :=
+    funding.QuoteSize.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::funding::quote_order]:
+    Source: 'exact/src/funding.rs', lines 123:0-166:1
+    Visibility: public -/
+def funding.quote_order
+  (side : schema.Side) (bid : num.Q) (stated : funding.QuoteSize)
+  (payout : num.Q) (least_fill : num.PosQ) (price_tick : num.PosQ) :
+  Result (opt.Opt funding.OrderSpec)
+  := do
+  let b ← num.Q.is_positive bid
+  if b
+  then
+    let complement ← num.Q.sub payout bid
+    match complement with
+    | num.Q.Zero => ok opt.Opt.None
+    | num.Q.Of s size =>
+      match s with
+      | num.Sign.Pos =>
+        let limit ←
+          match side with
+          | schema.Side.Buy => num.Q.Insts.CoreCloneClone.clone bid
+          | schema.Side.Sell => num.Q.Insts.CoreCloneClone.clone complement
+        match stated with
+        | funding.QuoteSize.Contracts quantity =>
+          let contracts ← num.Q.Insts.CoreCloneClone.clone quantity
+          let b1 ← num.Q.is_positive contracts
+          if b1
+          then
+            let q ←
+              amount.Rounding.apply amount.Rounding.Up least_fill contracts
+            let c ← num.Q.compare q contracts
+            let b2 ←
+              match c with
+              | num.Cmp.Less => ok false
+              | num.Cmp.Equal => ok true
+              | num.Cmp.Greater => ok false
+            if b2
+            then
+              let pq ← num.PosQ.Insts.CoreCloneClone.clone least_fill
+              let pq1 ← num.PosQ.Insts.CoreCloneClone.clone price_tick
+              ok (opt.Opt.Some
+                {
+                  side,
+                  quantity := contracts,
+                  limit,
+                  least_fill := pq,
+                  price_tick := pq1
+                })
+            else ok opt.Opt.None
+          else ok opt.Opt.None
+        | funding.QuoteSize.SpendCap cash =>
+          let q ← num.Q.over cash num.Sign.Pos size
+          let contracts ←
+            amount.Rounding.apply amount.Rounding.Up least_fill q
+          let b1 ← num.Q.is_positive contracts
+          if b1
+          then
+            let q1 ←
+              amount.Rounding.apply amount.Rounding.Up least_fill contracts
+            let c ← num.Q.compare q1 contracts
+            let b2 ←
+              match c with
+              | num.Cmp.Less => ok false
+              | num.Cmp.Equal => ok true
+              | num.Cmp.Greater => ok false
+            if b2
+            then
+              let pq ← num.PosQ.Insts.CoreCloneClone.clone least_fill
+              let pq1 ← num.PosQ.Insts.CoreCloneClone.clone price_tick
+              ok (opt.Opt.Some
+                {
+                  side,
+                  quantity := contracts,
+                  limit,
+                  least_fill := pq,
+                  price_tick := pq1
+                })
+            else ok opt.Opt.None
+          else ok opt.Opt.None
+        | funding.QuoteSize.LimitNotional cash =>
+          match limit with
+          | num.Q.Zero => ok opt.Opt.None
+          | num.Q.Of s1 price =>
+            match s1 with
+            | num.Sign.Pos =>
+              let q ← num.Q.over cash num.Sign.Pos price
+              let contracts ←
+                amount.Rounding.apply amount.Rounding.Down least_fill q
+              let b1 ← num.Q.is_positive contracts
+              if b1
+              then
+                let q1 ←
+                  amount.Rounding.apply amount.Rounding.Up least_fill contracts
+                let c ← num.Q.compare q1 contracts
+                let b2 ←
+                  match c with
+                  | num.Cmp.Less => ok false
+                  | num.Cmp.Equal => ok true
+                  | num.Cmp.Greater => ok false
+                if b2
+                then
+                  let pq ← num.PosQ.Insts.CoreCloneClone.clone least_fill
+                  let pq1 ← num.PosQ.Insts.CoreCloneClone.clone price_tick
+                  ok (opt.Opt.Some
+                    {
+                      side,
+                      quantity := contracts,
+                      limit,
+                      least_fill := pq,
+                      price_tick := pq1
+                    })
+                else ok opt.Opt.None
+              else ok opt.Opt.None
+            | num.Sign.Neg => ok opt.Opt.None
+      | num.Sign.Neg => ok opt.Opt.None
+  else ok opt.Opt.None
+
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::SizeLimits}::clone]:
-    Source: 'exact/src/funding.rs', lines 111:9-111:14
+    Source: 'exact/src/funding.rs', lines 170:9-170:14
     Visibility: public -/
 def funding.SizeLimits.Insts.CoreCloneClone.clone
   (self : funding.SizeLimits) : Result funding.SizeLimits := do
@@ -27336,7 +27537,7 @@ def funding.SizeLimits.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::SizeLimits}]
-    Source: 'exact/src/funding.rs', lines 111:9-111:14 -/
+    Source: 'exact/src/funding.rs', lines 170:9-170:14 -/
 @[reducible]
 def funding.SizeLimits.Insts.CoreCloneClone : core.clone.Clone
   funding.SizeLimits := {
@@ -27344,7 +27545,7 @@ def funding.SizeLimits.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::SizeLimits> for exact::funding::SizeLimits}::eq]:
-    Source: 'exact/src/funding.rs', lines 111:16-111:25
+    Source: 'exact/src/funding.rs', lines 170:16-170:25
     Visibility: public -/
 def funding.SizeLimits.Insts.CoreCmpPartialEqSizeLimits.eq
   (self : funding.SizeLimits) (other : funding.SizeLimits) : Result Bool := do
@@ -27368,7 +27569,7 @@ def funding.SizeLimits.Insts.CoreCmpPartialEqSizeLimits.eq
   else ok false
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::SizeLimits> for exact::funding::SizeLimits}]
-    Source: 'exact/src/funding.rs', lines 111:16-111:25 -/
+    Source: 'exact/src/funding.rs', lines 170:16-170:25 -/
 @[reducible]
 def funding.SizeLimits.Insts.CoreCmpPartialEqSizeLimits : core.cmp.PartialEq
   funding.SizeLimits funding.SizeLimits := {
@@ -27376,21 +27577,21 @@ def funding.SizeLimits.Insts.CoreCmpPartialEqSizeLimits : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::SizeLimits}]
-    Source: 'exact/src/funding.rs', lines 111:16-111:25 -/
+    Source: 'exact/src/funding.rs', lines 170:16-170:25 -/
 @[reducible]
 def funding.SizeLimits.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.SizeLimits := {
 }
 
 /-- [exact::funding::{impl core::cmp::Eq for exact::funding::SizeLimits}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 111:27-111:29
+    Source: 'exact/src/funding.rs', lines 170:27-170:29
     Visibility: public -/
 def funding.SizeLimits.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.SizeLimits) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::SizeLimits}]
-    Source: 'exact/src/funding.rs', lines 111:27-111:29 -/
+    Source: 'exact/src/funding.rs', lines 170:27-170:29 -/
 @[reducible]
 def funding.SizeLimits.Insts.CoreCmpEq : core.cmp.Eq funding.SizeLimits := {
   partialEqInst := funding.SizeLimits.Insts.CoreCmpPartialEqSizeLimits
@@ -27399,7 +27600,7 @@ def funding.SizeLimits.Insts.CoreCmpEq : core.cmp.Eq funding.SizeLimits := {
 }
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::LotRange}]
-    Source: 'exact/src/funding.rs', lines 120:9-120:14 -/
+    Source: 'exact/src/funding.rs', lines 179:9-179:14 -/
 @[reducible]
 def funding.LotRange.Insts.CoreCloneClone : core.clone.Clone funding.LotRange
   := {
@@ -27407,7 +27608,7 @@ def funding.LotRange.Insts.CoreCloneClone : core.clone.Clone funding.LotRange
 }
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::LotRange> for exact::funding::LotRange}]
-    Source: 'exact/src/funding.rs', lines 120:16-120:25 -/
+    Source: 'exact/src/funding.rs', lines 179:16-179:25 -/
 @[reducible]
 def funding.LotRange.Insts.CoreCmpPartialEqLotRange : core.cmp.PartialEq
   funding.LotRange funding.LotRange := {
@@ -27415,21 +27616,21 @@ def funding.LotRange.Insts.CoreCmpPartialEqLotRange : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::LotRange}]
-    Source: 'exact/src/funding.rs', lines 120:16-120:25 -/
+    Source: 'exact/src/funding.rs', lines 179:16-179:25 -/
 @[reducible]
 def funding.LotRange.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.LotRange := {
 }
 
 /-- [exact::funding::{impl core::cmp::Eq for exact::funding::LotRange}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 120:27-120:29
+    Source: 'exact/src/funding.rs', lines 179:27-179:29
     Visibility: public -/
 def funding.LotRange.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.LotRange) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::LotRange}]
-    Source: 'exact/src/funding.rs', lines 120:27-120:29 -/
+    Source: 'exact/src/funding.rs', lines 179:27-179:29 -/
 @[reducible]
 def funding.LotRange.Insts.CoreCmpEq : core.cmp.Eq funding.LotRange := {
   partialEqInst := funding.LotRange.Insts.CoreCmpPartialEqLotRange
@@ -27437,7 +27638,7 @@ def funding.LotRange.Insts.CoreCmpEq : core.cmp.Eq funding.LotRange := {
 }
 
 /-- [exact::funding::{exact::funding::LotRange}::count]:
-    Source: 'exact/src/funding.rs', lines 127:4-129:5
+    Source: 'exact/src/funding.rs', lines 186:4-188:5
     Visibility: public -/
 def funding.LotRange.count (self : funding.LotRange) : Result num.Q := do
   let q ← num.Q.sub self.last self.first
@@ -27447,7 +27648,7 @@ def funding.LotRange.count (self : funding.LotRange) : Result num.Q := do
   num.Q.max q2 q3
 
 /-- [exact::funding::{exact::funding::SizeLimits}::quote_allowed]:
-    Source: 'exact/src/funding.rs', lines 137:4-143:5
+    Source: 'exact/src/funding.rs', lines 196:4-202:5
     Visibility: public -/
 def funding.SizeLimits.quote_allowed
   (self : funding.SizeLimits) (quote : num.Q) : Result Bool := do
@@ -27463,7 +27664,7 @@ def funding.SizeLimits.quote_allowed
   else ok false
 
 /-- [exact::funding::cap_lots]:
-    Source: 'exact/src/funding.rs', lines 146:0-151:1 -/
+    Source: 'exact/src/funding.rs', lines 205:0-210:1 -/
 def funding.cap_lots
   (lots : num.Q) (max : opt.Opt num.Q) (unit : num.PosQ) : Result num.Q := do
   match max with
@@ -27473,7 +27674,7 @@ def funding.cap_lots
     num.Q.min lots q
 
 /-- [exact::funding::order_lots]:
-    Source: 'exact/src/funding.rs', lines 155:0-173:1
+    Source: 'exact/src/funding.rs', lines 214:0-232:1
     Visibility: public -/
 def funding.order_lots
   (sizes : funding.SizeLimits) (lot : num.PosQ) (units : num.PosQ)
@@ -27496,7 +27697,7 @@ def funding.order_lots
   ok { first := q4, last := q5 }
 
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::OrderBounds}::clone]:
-    Source: 'exact/src/funding.rs', lines 176:9-176:14
+    Source: 'exact/src/funding.rs', lines 235:9-235:14
     Visibility: public -/
 def funding.OrderBounds.Insts.CoreCloneClone.clone
   (self : funding.OrderBounds) : Result funding.OrderBounds := do
@@ -27505,7 +27706,7 @@ def funding.OrderBounds.Insts.CoreCloneClone.clone
   ok { worst_debit := q, worst_loss := q1 }
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::OrderBounds}]
-    Source: 'exact/src/funding.rs', lines 176:9-176:14 -/
+    Source: 'exact/src/funding.rs', lines 235:9-235:14 -/
 @[reducible]
 def funding.OrderBounds.Insts.CoreCloneClone : core.clone.Clone
   funding.OrderBounds := {
@@ -27513,7 +27714,7 @@ def funding.OrderBounds.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::OrderBounds> for exact::funding::OrderBounds}::eq]:
-    Source: 'exact/src/funding.rs', lines 176:16-176:25
+    Source: 'exact/src/funding.rs', lines 235:16-235:25
     Visibility: public -/
 def funding.OrderBounds.Insts.CoreCmpPartialEqOrderBounds.eq
   (self : funding.OrderBounds) (other : funding.OrderBounds) :
@@ -27525,7 +27726,7 @@ def funding.OrderBounds.Insts.CoreCmpPartialEqOrderBounds.eq
   else ok false
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::OrderBounds> for exact::funding::OrderBounds}]
-    Source: 'exact/src/funding.rs', lines 176:16-176:25 -/
+    Source: 'exact/src/funding.rs', lines 235:16-235:25 -/
 @[reducible]
 def funding.OrderBounds.Insts.CoreCmpPartialEqOrderBounds : core.cmp.PartialEq
   funding.OrderBounds funding.OrderBounds := {
@@ -27533,21 +27734,21 @@ def funding.OrderBounds.Insts.CoreCmpPartialEqOrderBounds : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::OrderBounds}]
-    Source: 'exact/src/funding.rs', lines 176:16-176:25 -/
+    Source: 'exact/src/funding.rs', lines 235:16-235:25 -/
 @[reducible]
 def funding.OrderBounds.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.OrderBounds := {
 }
 
 /-- [exact::funding::{impl core::cmp::Eq for exact::funding::OrderBounds}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 176:27-176:29
+    Source: 'exact/src/funding.rs', lines 235:27-235:29
     Visibility: public -/
 def funding.OrderBounds.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.OrderBounds) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::OrderBounds}]
-    Source: 'exact/src/funding.rs', lines 176:27-176:29 -/
+    Source: 'exact/src/funding.rs', lines 235:27-235:29 -/
 @[reducible]
 def funding.OrderBounds.Insts.CoreCmpEq : core.cmp.Eq funding.OrderBounds := {
   partialEqInst := funding.OrderBounds.Insts.CoreCmpPartialEqOrderBounds
@@ -27556,14 +27757,14 @@ def funding.OrderBounds.Insts.CoreCmpEq : core.cmp.Eq funding.OrderBounds := {
 }
 
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::FundingInvalid}::clone]:
-    Source: 'exact/src/funding.rs', lines 183:9-183:14
+    Source: 'exact/src/funding.rs', lines 242:9-242:14
     Visibility: public -/
 def funding.FundingInvalid.Insts.CoreCloneClone.clone
   (self : funding.FundingInvalid) : Result funding.FundingInvalid := do
   ok self
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::FundingInvalid}]
-    Source: 'exact/src/funding.rs', lines 183:9-183:14 -/
+    Source: 'exact/src/funding.rs', lines 242:9-242:14 -/
 @[reducible]
 def funding.FundingInvalid.Insts.CoreCloneClone : core.clone.Clone
   funding.FundingInvalid := {
@@ -27571,7 +27772,7 @@ def funding.FundingInvalid.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::Copy for exact::funding::FundingInvalid}]
-    Source: 'exact/src/funding.rs', lines 183:16-183:20 -/
+    Source: 'exact/src/funding.rs', lines 242:16-242:20 -/
 @[reducible]
 def funding.FundingInvalid.Insts.CoreMarkerCopy : core.marker.Copy
   funding.FundingInvalid := {
@@ -27579,7 +27780,7 @@ def funding.FundingInvalid.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::FundingInvalid> for exact::funding::FundingInvalid}::eq]:
-    Source: 'exact/src/funding.rs', lines 183:22-183:31
+    Source: 'exact/src/funding.rs', lines 242:22-242:31
     Visibility: public -/
 def funding.FundingInvalid.Insts.CoreCmpPartialEqFundingInvalid.eq
   (self : funding.FundingInvalid) (other : funding.FundingInvalid) :
@@ -27590,7 +27791,7 @@ def funding.FundingInvalid.Insts.CoreCmpPartialEqFundingInvalid.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::FundingInvalid> for exact::funding::FundingInvalid}]
-    Source: 'exact/src/funding.rs', lines 183:22-183:31 -/
+    Source: 'exact/src/funding.rs', lines 242:22-242:31 -/
 @[reducible]
 def funding.FundingInvalid.Insts.CoreCmpPartialEqFundingInvalid :
   core.cmp.PartialEq funding.FundingInvalid funding.FundingInvalid := {
@@ -27598,14 +27799,14 @@ def funding.FundingInvalid.Insts.CoreCmpPartialEqFundingInvalid :
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::FundingInvalid}]
-    Source: 'exact/src/funding.rs', lines 183:22-183:31 -/
+    Source: 'exact/src/funding.rs', lines 242:22-242:31 -/
 @[reducible]
 def funding.FundingInvalid.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.FundingInvalid := {
 }
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::FundingInvalid}]
-    Source: 'exact/src/funding.rs', lines 183:33-183:35 -/
+    Source: 'exact/src/funding.rs', lines 242:33-242:35 -/
 @[reducible]
 impl_def funding.FundingInvalid.Insts.CoreCmpEq : core.cmp.Eq
   funding.FundingInvalid := {
@@ -27615,7 +27816,7 @@ impl_def funding.FundingInvalid.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::Funded}::clone]:
-    Source: 'exact/src/funding.rs', lines 195:9-195:14
+    Source: 'exact/src/funding.rs', lines 254:9-254:14
     Visibility: public -/
 def funding.Funded.Insts.CoreCloneClone.clone
   (self : funding.Funded) : Result funding.Funded := do
@@ -27631,14 +27832,14 @@ def funding.Funded.Insts.CoreCloneClone.clone
     ok (funding.Funded.Invalid fi)
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::Funded}]
-    Source: 'exact/src/funding.rs', lines 195:9-195:14 -/
+    Source: 'exact/src/funding.rs', lines 254:9-254:14 -/
 @[reducible]
 def funding.Funded.Insts.CoreCloneClone : core.clone.Clone funding.Funded := {
   clone := funding.Funded.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::Funded> for exact::funding::Funded}::eq]:
-    Source: 'exact/src/funding.rs', lines 195:16-195:25
+    Source: 'exact/src/funding.rs', lines 254:16-254:25
     Visibility: public -/
 def funding.Funded.Insts.CoreCmpPartialEqFunded.eq
   (self : funding.Funded) (other : funding.Funded) : Result Bool := do
@@ -27669,7 +27870,7 @@ def funding.Funded.Insts.CoreCmpPartialEqFunded.eq
   else ok false
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::Funded> for exact::funding::Funded}]
-    Source: 'exact/src/funding.rs', lines 195:16-195:25 -/
+    Source: 'exact/src/funding.rs', lines 254:16-254:25 -/
 @[reducible]
 def funding.Funded.Insts.CoreCmpPartialEqFunded : core.cmp.PartialEq
   funding.Funded funding.Funded := {
@@ -27677,21 +27878,21 @@ def funding.Funded.Insts.CoreCmpPartialEqFunded : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::Funded}]
-    Source: 'exact/src/funding.rs', lines 195:16-195:25 -/
+    Source: 'exact/src/funding.rs', lines 254:16-254:25 -/
 @[reducible]
 def funding.Funded.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.Funded := {
 }
 
 /-- [exact::funding::{impl core::cmp::Eq for exact::funding::Funded}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 195:27-195:29
+    Source: 'exact/src/funding.rs', lines 254:27-254:29
     Visibility: public -/
 def funding.Funded.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.Funded) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::Funded}]
-    Source: 'exact/src/funding.rs', lines 195:27-195:29 -/
+    Source: 'exact/src/funding.rs', lines 254:27-254:29 -/
 @[reducible]
 def funding.Funded.Insts.CoreCmpEq : core.cmp.Eq funding.Funded := {
   partialEqInst := funding.Funded.Insts.CoreCmpPartialEqFunded
@@ -27699,7 +27900,7 @@ def funding.Funded.Insts.CoreCmpEq : core.cmp.Eq funding.Funded := {
 }
 
 /-- [exact::funding::linear_order_bounds]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 811:4-815:5
+    Source: 'exact/src/funding.rs', lines 870:4-874:5
     Visibility: public -/
 @[rust_loop_body]
 def funding.linear_order_bounds_loop.body
@@ -27719,7 +27920,7 @@ def funding.linear_order_bounds_loop.body
   else ok (done worst_fee_one)
 
 /-- [exact::funding::linear_order_bounds]: loop 0:
-    Source: 'exact/src/funding.rs', lines 811:4-815:5
+    Source: 'exact/src/funding.rs', lines 870:4-874:5
     Visibility: public -/
 @[rust_loop]
 def funding.linear_order_bounds_loop
@@ -27734,7 +27935,7 @@ def funding.linear_order_bounds_loop
     (worst_fee_one, i)
 
 /-- [exact::funding::linear_order_bounds]:
-    Source: 'exact/src/funding.rs', lines 790:0-862:1
+    Source: 'exact/src/funding.rs', lines 849:0-921:1
     Visibility: public -/
 def funding.linear_order_bounds
   (side : schema.Side) (qty : num.Q) (least_fill : num.PosQ) (limit : num.Q)
@@ -27798,7 +27999,7 @@ def funding.linear_order_bounds
   else ok opt.Opt.None
 
 /-- [exact::funding::quote_buy_order_bounds]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 886:4-890:5
+    Source: 'exact/src/funding.rs', lines 945:4-949:5
     Visibility: public -/
 @[rust_loop_body]
 def funding.quote_buy_order_bounds_loop.body
@@ -27820,7 +28021,7 @@ def funding.quote_buy_order_bounds_loop.body
   else ok (done worst_fee_one)
 
 /-- [exact::funding::quote_buy_order_bounds]: loop 0:
-    Source: 'exact/src/funding.rs', lines 886:4-890:5
+    Source: 'exact/src/funding.rs', lines 945:4-949:5
     Visibility: public -/
 @[rust_loop]
 def funding.quote_buy_order_bounds_loop
@@ -27834,7 +28035,7 @@ def funding.quote_buy_order_bounds_loop
     (worst_fee_one, i)
 
 /-- [exact::funding::quote_buy_order_bounds]:
-    Source: 'exact/src/funding.rs', lines 867:0-903:1
+    Source: 'exact/src/funding.rs', lines 926:0-962:1
     Visibility: public -/
 def funding.quote_buy_order_bounds
   (quote_size : num.Q) (least_quote_fill : num.PosQ)
@@ -27869,7 +28070,7 @@ def funding.quote_buy_order_bounds
   else ok opt.Opt.None
 
 /-- [exact::funding::scalable_debit]:
-    Source: 'exact/src/funding.rs', lines 1195:0-1201:1
+    Source: 'exact/src/funding.rs', lines 1254:0-1260:1
     Visibility: public -/
 def funding.scalable_debit
   (count : num.Q) (single : num.Q) (principal : num.Q) (reserve : num.Q)
@@ -27886,7 +28087,7 @@ def funding.scalable_debit
     num.Q.max principal q2
 
 /-- [exact::funding::with_reserve]:
-    Source: 'exact/src/funding.rs', lines 1209:0-1239:1 -/
+    Source: 'exact/src/funding.rs', lines 1268:0-1298:1 -/
 def funding.with_reserve
   (so_far : funding.Summed) (reserve : opt.Opt num.Q) :
   Result funding.Summed
@@ -27917,7 +28118,7 @@ def funding.with_reserve
   | opt.Opt.Some _ => ok so_far
 
 /-- [exact::funding::summed]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 1247:4-1250:5 -/
+    Source: 'exact/src/funding.rs', lines 1306:4-1309:5 -/
 @[rust_loop_body]
 def funding.summed_loop.body
   (reserves : Slice (opt.Opt num.Q)) (so_far : funding.Summed) (i : Std.Usize)
@@ -27934,7 +28135,7 @@ def funding.summed_loop.body
   else ok (done so_far)
 
 /-- [exact::funding::summed]: loop 0:
-    Source: 'exact/src/funding.rs', lines 1247:4-1250:5 -/
+    Source: 'exact/src/funding.rs', lines 1306:4-1309:5 -/
 @[rust_loop]
 def funding.summed_loop
   (reserves : Slice (opt.Opt num.Q)) (so_far : funding.Summed) (i : Std.Usize)
@@ -27946,14 +28147,14 @@ def funding.summed_loop
     (so_far, i)
 
 /-- [exact::funding::summed]:
-    Source: 'exact/src/funding.rs', lines 1241:0-1252:1 -/
+    Source: 'exact/src/funding.rs', lines 1300:0-1311:1 -/
 def funding.summed
   (reserves : Slice (opt.Opt num.Q)) : Result funding.Summed := do
   let q ← num.Q.zero
   funding.summed_loop reserves { total := q, invalid := opt.Opt.None } 0#usize
 
 /-- [exact::funding::left_over]:
-    Source: 'exact/src/funding.rs', lines 1255:0-1263:1 -/
+    Source: 'exact/src/funding.rs', lines 1314:0-1322:1 -/
 def funding.left_over
   (balance : num.Q) (covered : num.Q) : Result funding.Funded := do
   let left ← num.Q.sub balance covered
@@ -27964,7 +28165,7 @@ def funding.left_over
   else ok (funding.Funded.Admits left)
 
 /-- [exact::funding::established_or_lower]:
-    Source: 'exact/src/funding.rs', lines 1270:0-1280:1
+    Source: 'exact/src/funding.rs', lines 1329:0-1339:1
     Visibility: public -/
 def funding.established_or_lower
   (established : opt.Opt num.Q) (latest : opt.Opt num.Q) :
@@ -27980,7 +28181,7 @@ def funding.established_or_lower
       ok (opt.Opt.Some q)
 
 /-- [exact::funding::sum_debits]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 1286:4-1291:5 -/
+    Source: 'exact/src/funding.rs', lines 1345:4-1350:5 -/
 @[rust_loop_body]
 def funding.sum_debits_loop.body
   (postings : Slice num.Q) (debits : num.Q) (i : Std.Usize) :
@@ -27999,7 +28200,7 @@ def funding.sum_debits_loop.body
   else ok (done debits)
 
 /-- [exact::funding::sum_debits]: loop 0:
-    Source: 'exact/src/funding.rs', lines 1286:4-1291:5 -/
+    Source: 'exact/src/funding.rs', lines 1345:4-1350:5 -/
 @[rust_loop]
 def funding.sum_debits_loop
   (postings : Slice num.Q) (debits : num.Q) (i : Std.Usize) :
@@ -28010,13 +28211,13 @@ def funding.sum_debits_loop
     (debits, i)
 
 /-- [exact::funding::sum_debits]:
-    Source: 'exact/src/funding.rs', lines 1283:0-1293:1 -/
+    Source: 'exact/src/funding.rs', lines 1342:0-1352:1 -/
 def funding.sum_debits (postings : Slice num.Q) : Result num.Q := do
   let debits ← num.Q.zero
   funding.sum_debits_loop postings debits 0#usize
 
 /-- [exact::funding::less_debits]:
-    Source: 'exact/src/funding.rs', lines 1298:0-1305:1
+    Source: 'exact/src/funding.rs', lines 1357:0-1364:1
     Visibility: public -/
 def funding.less_debits
   (balance : opt.Opt num.Q) (postings : Slice num.Q) :
@@ -28030,7 +28231,7 @@ def funding.less_debits
     ok (opt.Opt.Some q1)
 
 /-- [exact::funding::funded]:
-    Source: 'exact/src/funding.rs', lines 1309:0-1333:1
+    Source: 'exact/src/funding.rs', lines 1368:0-1392:1
     Visibility: public -/
 def funding.funded
   (attested : opt.Opt num.Q) (reserves : Slice (opt.Opt num.Q))

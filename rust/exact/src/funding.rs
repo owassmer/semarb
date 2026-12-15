@@ -106,6 +106,65 @@ pub struct OrderSpec {
     pub price_tick: PosQ,
 }
 
+/// Native principal used to size a bilateral maker order. The issuer may
+/// state a fixed quantity, a cap on the counterparty's spend, or a cash
+/// notional divided by the price on the listing's own axis.
+#[derive(Clone, PartialEq, Eq)]
+pub enum QuoteSize {
+    Contracts { quantity: Q },
+    SpendCap { cash: Q },
+    LimitNotional { cash: Q },
+}
+
+/// A bid pays for one polarity of a binary claim. The counterparty pays
+/// the complement. A target stated inclusive of nonnegative counterparty
+/// fees cannot buy more than the principal-only target. Round up once on
+/// the execution grid for the reservation, never for a realized fill.
+pub fn quote_order(
+    side: Side,
+    bid: &Q,
+    stated: &QuoteSize,
+    payout: &Q,
+    least_fill: &PosQ,
+    price_tick: &PosQ,
+) -> Opt<OrderSpec> {
+    if !bid.is_positive() {
+        return Opt::None;
+    }
+    let complement = payout.sub(bid);
+    let Q::Of { sign: Sign::Pos, size } = &complement else {
+        return Opt::None;
+    };
+    let limit = match side {
+        Side::Buy => bid.clone(),
+        Side::Sell => complement.clone(),
+    };
+    let contracts = match stated {
+        QuoteSize::Contracts { quantity } => quantity.clone(),
+        QuoteSize::SpendCap { cash } => Rounding::Up.apply(least_fill, &cash.over(Sign::Pos, size)),
+        QuoteSize::LimitNotional { cash } => {
+            let Q::Of { sign: Sign::Pos, size: price } = &limit else {
+                return Opt::None;
+            };
+            Rounding::Down.apply(least_fill, &cash.over(Sign::Pos, price))
+        }
+    };
+    if !contracts.is_positive()
+        || !matches!(Rounding::Up.apply(least_fill, &contracts).compare(&contracts), Cmp::Equal)
+    {
+        return Opt::None;
+    }
+    Opt::Some {
+        value: OrderSpec {
+            side,
+            quantity: contracts,
+            limit,
+            least_fill: least_fill.clone(),
+            price_tick: price_tick.clone(),
+        },
+    }
+}
+
 /// Bounds on a submitted order. A legal order may trade in smaller
 /// partial fills, so these cannot be folded into the execution lot.
 #[derive(Clone, PartialEq, Eq)]
@@ -1382,6 +1441,36 @@ mod tests {
         assert!(constrained.first == Q::from_u64(2));
         assert!(constrained.last == Q::from_u64(4_999));
         assert!(range(&limits, 1).count().is_zero());
+    }
+
+    #[test]
+    fn opposite_quote_bids_share_a_price_axis_and_size_against_the_other_side() {
+        use super::{quote_order, QuoteSize};
+        let grid = quantum(100);
+        let target = QuoteSize::SpendCap { cash: Q::from_u64(10) };
+        let integer = quantum(1);
+        let no = quote_order(Side::Sell, &ratio(9, 10), &target, &Q::one(), &integer, &grid);
+        let Opt::Some { value: sale } = no else { panic!("NO quote") };
+        assert!(sale.limit == ratio(1, 10));
+        assert!(sale.quantity == Q::from_u64(100));
+        let debit = binary_order_debit(&sale, &Q::one(), &[FeeSchedule::Zero], &grid);
+        assert!(debit == Opt::Some { value: Q::from_u64(90) });
+        let yes = quote_order(Side::Buy, &ratio(55, 100), &target, &Q::one(), &grid, &grid);
+        let Opt::Some { value: buy } = yes else { panic!("YES quote") };
+        assert!(buy.limit == ratio(55, 100));
+        assert!(buy.quantity == ratio(2_223, 100));
+        let cash = QuoteSize::LimitNotional { cash: Q::from_u64(10) };
+        let price = ratio(55, 100);
+        let buy = quote_order(Side::Buy, &price, &cash, &Q::one(), &grid, &grid);
+        let sell = quote_order(Side::Sell, &price, &cash, &Q::one(), &grid, &grid);
+        let Opt::Some { value: long } = buy else { panic!("cash YES") };
+        let Opt::Some { value: short } = sell else { panic!("cash NO") };
+        assert!(long.quantity == ratio(1818, 100));
+        assert!(short.quantity == ratio(2222, 100));
+        assert!(matches!(
+            quote_order(Side::Sell, &Q::one(), &target, &Q::one(), &grid, &grid),
+            Opt::None
+        ));
     }
 
     #[test]

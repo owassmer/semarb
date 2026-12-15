@@ -9,7 +9,7 @@ use exact::amount::Rounding;
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::funding::{binary_order_debit, quote_buy_order_bounds, OrderSpec};
 use exact::instant::UtcInstant;
-use exact::num::{Int, Mag, Part, PosMag, PosQ, Sign, Q};
+use exact::num::{Int, Mag, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
 use exact::schema::{ParamValue, Side};
 use serde::Deserialize;
@@ -336,6 +336,19 @@ pub struct PreparedOrderMeta {
     pub balance_grid: PosQ,
 }
 
+pub fn settlement_currency(listing: &view::Listing) -> Result<String, String> {
+    let asset = listing.params.iter().find_map(|p| {
+        if p.quantity.id().code() == b"quote_currency" {
+            if let ParamValue::Asset { asset } = &p.value {
+                return Some(asset);
+            }
+        }
+        None
+    }).ok_or("missing native settlement currency")?;
+    std::str::from_utf8(asset.id().code()).map(str::to_owned)
+        .map_err(|_| "invalid settlement currency".to_owned())
+}
+
 /// Write the exact outbound venue wire JSON body for `intent` directly into `body_out` with zero
 /// intermediate `serde_json::Value` tree allocations, validating endpoint, venue terms, tick/lot
 /// grids, and order limits against `view` at `at`.
@@ -373,20 +386,9 @@ pub fn write_order_body_bytes(
         return Err("sell_prohibited_by_contract_terms".to_owned());
     }
 
-    let listing = view.resolved_listing_by_code(&intent.origin, &intent.listing_code);
-    let asset_code: String = match listing.as_ref().and_then(|l| {
-        l.params.iter().find_map(|p| {
-            if p.quantity.id().code() == b"quote_currency" {
-                if let ParamValue::Asset { asset } = &p.value {
-                    return Some(String::from_utf8_lossy(asset.id().code()).into_owned());
-                }
-            }
-            None
-        })
-    }) {
-        Some(a) => a,
-        None => return Err("missing native settlement currency".into()),
-    };
+    let listing = view.resolved_listing_by_code(&intent.origin, &intent.listing_code)
+        .ok_or("missing_order_contract")?;
+    let asset_code = settlement_currency(&listing)?;
 
     // The limit is held to the step of the price band it lies in.
     let price_tick = terms
@@ -537,7 +539,7 @@ pub fn write_order_body_bytes(
             };
             body_out.extend_from_slice(b"{\"contract\":");
             write_broker_contract_bytes(
-                listing.as_ref().ok_or("missing_order_contract")?,
+                &listing,
                 body_out,
             )?;
             body_out.extend_from_slice(b",\"action\":");
@@ -721,12 +723,58 @@ pub struct CancelTemplate {
     body: Option<CancelBodyTemplate>,
 }
 
+fn path_segment(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~'))
+}
+
 impl CancelTemplate {
     /// Compile the single declared cancel rule of `cfg` into a reusable direct-byte template.
     pub fn compile(cfg: &view::OrderEndpointConfig) -> Result<Self, String> {
         let (rule, template) = Self::compile_with_rule(cfg)?;
         let _ = rule;
         Ok(template)
+    }
+
+    /// Bind the solicitation before send. Only its ticket remains variable
+    /// when the reply arrives, including when a guard has already fired.
+    pub fn quote(cfg: &view::OrderEndpointConfig, rfq: &str) -> Result<Self, String> {
+        if !path_segment(rfq) || cfg.transport != view::OrderTransport::Http1Tls {
+            return Err("invalid RFQ cancel address".into());
+        }
+        let mut rules = cfg.endpoints.iter().filter(|rule| {
+            rule.is_cancel && rule.path.split('/').any(|part| part == "{quote_id}")
+        });
+        let rule = rules.next().ok_or("missing ticket cancellation")?;
+        if rules.next().is_some() || rule.cancel.is_some()
+            || rule.path.split('/').filter(|p| *p == "{rfq_id}").count() != 1
+            || rule.path.split('/').filter(|p| *p == "{quote_id}").count() != 1
+        {
+            return Err("ambiguous ticket cancellation".into());
+        }
+        let mut path_parts = vec![String::new()];
+        let mut segments = rule.path.split('/');
+        if segments.next() != Some("") {
+            return Err("relative ticket path".into());
+        }
+        for segment in segments {
+            let part = path_parts.last_mut().expect("path prefix");
+            part.push('/');
+            match segment {
+                "{rfq_id}" => part.push_str(rfq),
+                "{quote_id}" => path_parts.push(String::new()),
+                name if path_segment(name) => part.push_str(name),
+                _ => return Err("unbound ticket cancellation".into()),
+            }
+        }
+        Ok(Self {
+            method: rule.method.clone(),
+            transport: cfg.transport,
+            path_has_id_segment: true,
+            path_parts,
+            query: Vec::new(),
+            body: None,
+        })
     }
 
     fn compile_with_rule(
@@ -793,12 +841,7 @@ impl CancelTemplate {
         // `/`, and the cancel goes by the address the session gave the order (an IBKR identity is
         // `perm:<id>` or `api:<client>:<id>`).
         let addressable = match self.transport {
-            view::OrderTransport::Http1Tls => {
-                !matches!(order_id, "." | "..")
-                    && order_id
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~'))
-            }
+            view::OrderTransport::Http1Tls => path_segment(order_id),
             view::OrderTransport::TwsProto => !order_id.bytes().any(|c| c == b'/'),
         };
         if self.path_has_id_segment && !addressable {
@@ -903,9 +946,11 @@ pub enum OrderQtyWire {
     },
     /// Quote-denominated buy order (`quote_size` in quote currency).
     QuoteBuy { quote_size: Q },
-    /// Two-sided Kalshi RFQ quote (`CreateQuoteRequest`) bound to a live open RFQ carrying either
+    /// Two-sided maker quote bound to a live open RFQ carrying either
     /// explicit contract quantity (`qty`) or taker spend budget (`target_cost`), plus maker bids.
     RfqQuote {
+        rfq_id: String,
+        subaccount: Option<u32>,
         qty: Option<Q>,
         target_cost: Option<Q>,
         yes_bid: Q,
@@ -943,84 +988,191 @@ impl DecodedOrderWire {
                 terms.conditions.check_limit(&terms.least_fill, limit_price, qty)
             }
             OrderQtyWire::QuoteBuy { quote_size } => terms.conditions.quote_buy(quote_size),
-            OrderQtyWire::RfqQuote { .. } => terms.conditions.limit_mode(false, false),
+            OrderQtyWire::RfqQuote { .. } => terms.conditions.limit_mode(self.post_only, self.immediate),
         }
     }
 }
 
-/// Encode a Kalshi `CreateQuoteRequest` (`POST /trade-api/v2/communications/quotes`) directly
-/// from typed quote parameters, enforcing Kalshi's `yes_bid`/`no_bid` and `allowed_leg_misses`
-/// contract laws.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_kalshi_rfq_quote(
+/// A ticket belongs to its solicitation. It is not an order ID.
+pub fn quote_form<'a>(
+    cfg: &'a view::OrderEndpointConfig,
+    method: &str,
+    target: &str,
+) -> Option<&'a view::QuoteForm> {
+    cfg.endpoints.iter().find(|rule| rule.method == method && rule.path == target)?
+        .quote.as_deref()
+}
+
+pub fn quote_id(field: &str, bytes: &[u8]) -> Result<String, &'static str> {
+    let reply: Value = serde_json::from_slice(bytes).map_err(|_| "invalid quotation acknowledgement")?;
+    if reply.get("error").is_some_and(|error| !error.is_null()) || reply.get("executions").is_some() {
+        return Err("inconsistent quotation acknowledgement");
+    }
+    reply[field].as_str()
+        .filter(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
+        .map(str::to_owned)
+        .ok_or("missing native quotation id")
+}
+
+/// Invert the identity used by the balance and order readers. The
+/// wire allows omission only for the primary account.
+pub fn quote_subaccount(account: &str) -> Result<u32, &'static str> {
+    let Some((root, value)) = account.rsplit_once(":sub:") else {
+        return Ok(0);
+    };
+    let number = value.parse::<u32>().map_err(|_| "invalid_quote_subaccount")?;
+    let expected = crate::kalshi::subaccount_identity("quote", root, Some(i64::from(number)))
+        .map_err(|_| "invalid_quote_subaccount")?;
+    // classified(wire_fact): CreateQuoteRequest.subaccount names 0..63.
+    if root.is_empty() || expected != account || number > 63 {
+        return Err("invalid_quote_subaccount");
+    }
+    Ok(number)
+}
+
+/// A zero premium disables a side, so it stays zero when the wire
+/// spells a short bid as the counterparty's long purchase price.
+fn short_axis(form: &view::QuoteForm, price: &Q) -> Q {
+    if form.short_as_ask && !price.is_zero() {
+        Q::one().sub(price)
+    } else {
+        price.clone()
+    }
+}
+
+fn quote_prices(long: &Q, short: &Q) -> Result<(), &'static str> {
+    if long.is_zero() && short.is_zero() {
+        return Err("quote_bids_both_zero");
+    }
+    for price in [long, short] {
+        if price.is_negative() || !matches!(price.compare(&Q::one()), exact::num::Cmp::Less) {
+            return Err("invalid_quote_bid_price");
+        }
+    }
+    Ok(())
+}
+
+pub fn encode_rfq_quote(
+    cfg: &view::OrderEndpointConfig,
     rfq_id: &str,
-    yes_bid: &Q,
-    no_bid: &Q,
+    (yes_bid, no_bid): (&Q, &Q),
     rest_remainder: bool,
     post_only: bool,
     subaccount: Option<u32>,
     allowed_leg_misses: Option<u8>,
 ) -> Result<(String, String, Value), String> {
+    let (rule, form) = cfg.endpoints.iter()
+        .find_map(|rule| Some((rule, rule.quote.as_deref()?)))
+        .ok_or("no declared quotation endpoint")?;
     if rfq_id.is_empty() {
         return Err("missing_rfq_id".to_owned());
     }
-    let one = Q::one();
-    if yes_bid.is_negative()
-        || no_bid.is_negative()
-        || !matches!(yes_bid.compare(&one), exact::num::Cmp::Less)
-        || !matches!(no_bid.compare(&one), exact::num::Cmp::Less)
-    {
-        return Err("invalid_quote_bid_price".to_owned());
-    }
-    if yes_bid.is_zero() && no_bid.is_zero() {
-        return Err("quote_bids_both_zero".to_owned());
-    }
-    let scale_4 = Q::from_u64(10_000);
-    if !matches!(yes_bid.mul(&scale_4).floored().part, Part::Whole)
-        || !matches!(no_bid.mul(&scale_4).floored().part, Part::Whole)
-    {
-        return Err("quote_bid_off_decimal_grid".to_owned());
-    }
+    quote_prices(yes_bid, no_bid)?;
+    let quoted = |price: &Q| -> Result<String, String> {
+        let decimals = match (form.decimals, price) {
+            (Some(n), _) => n,
+            (None, Q::Zero) => 0,
+            (None, Q::Of { size, .. }) => decimal_places_for_step(size).ok_or("quote_bid_off_decimal_grid")?,
+        };
+        let value = format_q_decimal_ceil(price, decimals)?;
+        if read_decimal(value.as_bytes(), Exponents::None).as_ref() != Some(price) {
+            return Err("quote_bid_off_decimal_grid".to_owned());
+        }
+        Ok(value)
+    };
     let mut obj = serde_json::Map::new();
-    obj.insert("rfq_id".to_owned(), json!(rfq_id));
-    obj.insert(
-        "yes_bid".to_owned(),
-        json!(format_q_decimal_ceil(yes_bid, 4)?),
-    );
-    obj.insert(
-        "no_bid".to_owned(),
-        json!(format_q_decimal_ceil(no_bid, 4)?),
-    );
-    obj.insert("rest_remainder".to_owned(), json!(rest_remainder));
+    obj.insert(form.solicitation.clone(), json!(rfq_id));
+    obj.insert(form.long_bid.clone(), json!(quoted(yes_bid)?));
+    obj.insert(form.short_bid.clone(), json!(quoted(&short_axis(form, no_bid))?));
+    obj.insert(form.rest.clone(), json!(rest_remainder));
     if post_only {
-        obj.insert("post_only".to_owned(), json!(true));
+        obj.insert(form.post_only.clone(), json!(true));
     }
-    if let Some(sub) = subaccount {
-        obj.insert("subaccount".to_owned(), json!(sub));
+    if let (Some(key), Some(value)) = (&form.subaccount, subaccount) {
+        obj.insert(key.clone(), json!(value));
     }
     if let Some(misses) = allowed_leg_misses {
-        obj.insert("allowed_leg_misses".to_owned(), json!(misses));
+        if let Some(key) = &form.leg_misses {
+            obj.insert(key.clone(), json!(misses));
+        } else if misses != 0 {
+            return Err("unrepresentable_leg_misses".to_owned());
+        }
     }
-    Ok((
-        "POST".to_owned(),
-        "/trade-api/v2/communications/quotes".to_owned(),
-        Value::Object(obj),
-    ))
+    Ok((rule.method.clone(), rule.path.clone(), Value::Object(obj)))
 }
 
-/// Encode a non-deprecated Kalshi RFQ quote cancellation
-/// (`DELETE /trade-api/v2/communications/rfqs/{rfq_id}/quotes/{quote_id}`).
-pub fn encode_kalshi_rfq_quote_cancel(
-    rfq_id: &str,
-    quote_id: &str,
-) -> Result<(String, String), String> {
-    if rfq_id.is_empty() || quote_id.is_empty() {
-        return Err("missing_rfq_or_quote_id".to_owned());
+fn decode_quote(origin: &str, raw: &[u8], view: &View) -> Result<DecodedOrderWire, &'static str> {
+    let at = view.current_utc().ok_or("missing_quote_clock")?;
+    let cfg = view.order_endpoint_config(origin, &at).ok_or("missing_quote_terms")?;
+    let form = cfg.endpoints.iter().find_map(|rule| rule.quote.as_deref()).ok_or("missing_quote_terms")?;
+    let body: Value = serde_json::from_slice(raw).map_err(|_| "invalid_quote_body")?;
+    let rfq_id = body[&form.solicitation].as_str().filter(|s| !s.is_empty()).ok_or("missing_rfq_id")?;
+    let rfq = view.open_rfqs().get(&(origin.to_owned(), rfq_id.to_owned())).ok_or("unknown_rfq_id")?;
+    if rfq.action != view::RfqAction::Created {
+        return Err("rfq_no_longer_quotable");
     }
-    Ok((
-        "DELETE".to_owned(),
-        format!("/trade-api/v2/communications/rfqs/{rfq_id}/quotes/{quote_id}"),
-    ))
+    let premium = |name: &str| {
+        body[name].as_str().and_then(|s| read_decimal(s.as_bytes(), Exponents::None))
+            .ok_or("invalid_quote_bid_price")
+    };
+    let yes_bid = premium(&form.long_bid)?;
+    let raw_short = premium(&form.short_bid)?;
+    quote_prices(&yes_bid, &raw_short)?;
+    if let Some(tick) = &rfq.details.tick_size {
+        let Q::Of { sign: exact::num::Sign::Pos, size } = tick else {
+            return Err("invalid_rfq_tick");
+        };
+        for price in [&yes_bid, &raw_short] {
+            if exact::amount::Rounding::Up.apply(size, price) != *price {
+                return Err("off_grid_quote_bid");
+            }
+        }
+    }
+    let no_bid = short_axis(form, &raw_short);
+    let rest = body[&form.rest].as_bool().ok_or("missing_rest_remainder")?;
+    let post_only = match body.get(&form.post_only) {
+        Some(v) => v.as_bool().ok_or("invalid_quote_post_only")?,
+        None => false,
+    };
+    let unsigned = |key: &Option<String>| -> Result<Option<u64>, &'static str> {
+        key.as_ref().and_then(|k| body.get(k)).map(|v| v.as_u64().ok_or("invalid_quote_integer")).transpose()
+    };
+    let subaccount = unsigned(&form.subaccount)?
+        .map(|x| u32::try_from(x).map_err(|_| "invalid_quote_subaccount")).transpose()?;
+    let misses = unsigned(&form.leg_misses)?
+        .map(|x| u8::try_from(x).map_err(|_| "invalid_quote_leg_misses")).transpose()?;
+    if form.leg_misses.is_some() && rfq.details.allowed_leg_misses.is_none() && !rfq.details.legs.is_empty() {
+        return Err("unknown_combo_leg_misses");
+    }
+    match (misses, rfq.details.allowed_leg_misses) {
+        (Some(a), Some(b)) if a == b => {}
+        (None | Some(0), None | Some(0)) => {}
+        _ => return Err("allowed_leg_misses_mismatch"),
+    }
+    let (_, _, canonical) = encode_rfq_quote(cfg, rfq_id, (&yes_bid, &no_bid), rest, post_only, subaccount, misses)
+        .map_err(|_| "unrepresentable_quote")?;
+    if canonical != body {
+        return Err("noncanonical_quote_body");
+    }
+    let listing_code = std::str::from_utf8(rfq.listing.id().code()).map_err(|_| "invalid_rfq_listing")?;
+    if listing_code.is_empty() {
+        return Err("missing_rfq_listing");
+    }
+    let qty = rfq.qty.clone().filter(Q::is_positive);
+    let target_cost = rfq.details.target_cost.clone().filter(Q::is_positive);
+    if qty.is_some() == target_cost.is_some() {
+        return Err("unbounded_rfq_exposure");
+    }
+    Ok(DecodedOrderWire {
+        listing_code: listing_code.to_owned(),
+        post_only,
+        immediate: false,
+        side: Side::Buy,
+        intent: OrderIntent::BuyLong,
+        reduce_only: false,
+        qty: OrderQtyWire::RfqQuote { rfq_id: rfq_id.to_owned(), subaccount, qty, target_cost, yes_bid, no_bid },
+        tags: vec![("order_entry".to_owned(), "api".to_owned())],
+    })
 }
 
 /// Decode an outbound wire order JSON body for `origin` into a venue-agnostic [`DecodedOrderWire`].
@@ -1169,14 +1321,6 @@ struct KalshiWireBody<'a> {
     #[serde(borrow)]
     rfq_id: Option<&'a RawValue>,
     #[serde(borrow)]
-    yes_bid: Option<&'a RawValue>,
-    #[serde(borrow)]
-    no_bid: Option<&'a RawValue>,
-    #[serde(borrow)]
-    rest_remainder: Option<&'a RawValue>,
-    #[serde(borrow)]
-    allowed_leg_misses: Option<&'a RawValue>,
-    #[serde(borrow)]
     ticker: Option<&'a RawValue>,
     #[serde(borrow)]
     side: Option<&'a RawValue>,
@@ -1198,6 +1342,8 @@ struct KalshiWireBody<'a> {
 
 #[derive(Deserialize)]
 struct PmusWireBody<'a> {
+    #[serde(borrow, rename = "rfqId")]
+    rfq_id: Option<&'a RawValue>,
     #[serde(borrow, rename = "type")]
     order_type: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -1341,89 +1487,8 @@ pub fn decode_order_wire_bytes(
         "kalshi" => {
             let body: KalshiWireBody<'_> =
                 serde_json::from_slice(body_bytes).map_err(|_| "missing_order_body")?;
-            if let Some(rfq_id_val) = body.rfq_id {
-                let rfq_id = read_raw_str(rfq_id_val)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("missing_rfq_id")?;
-                let yes_bid = body
-                    .yes_bid
-                    .and_then(read_raw_q)
-                    .ok_or("invalid_quote_bid_price")?;
-                let no_bid = body
-                    .no_bid
-                    .and_then(read_raw_q)
-                    .ok_or("invalid_quote_bid_price")?;
-                let one = Q::one();
-                if yes_bid.is_negative()
-                    || no_bid.is_negative()
-                    || !matches!(yes_bid.compare(&one), exact::num::Cmp::Less)
-                    || !matches!(no_bid.compare(&one), exact::num::Cmp::Less)
-                {
-                    return Err("invalid_quote_bid_price");
-                }
-                if yes_bid.is_zero() && no_bid.is_zero() {
-                    return Err("quote_bids_both_zero");
-                }
-                if body.rest_remainder.and_then(read_raw_bool).is_none() {
-                    return Err("missing_rest_remainder");
-                }
-                let Some(rfq) = folded
-                    .view
-                    .open_rfqs()
-                    .get(&("kalshi".to_owned(), rfq_id.into_owned()))
-                else {
-                    return Err("unknown_rfq_id");
-                };
-                match rfq.details.allowed_leg_misses {
-                    Some(req_misses) if req_misses > 0 => {
-                        let stated = body.allowed_leg_misses.and_then(read_raw_u64);
-                        if stated != Some(u64::from(req_misses)) {
-                            return Err("allowed_leg_misses_mismatch");
-                        }
-                    }
-                    Some(_) => {
-                        if let Some(stated) = body.allowed_leg_misses.and_then(read_raw_u64) {
-                            if stated != 0 {
-                                return Err("allowed_leg_misses_mismatch");
-                            }
-                        }
-                    }
-                    None => {
-                        if !rfq.details.legs.is_empty() {
-                            return Err("unknown_combo_leg_misses");
-                        }
-                    }
-                }
-                let listing_code = std::str::from_utf8(rfq.listing.id().code())
-                    .map_err(|_| "invalid_rfq_listing")?
-                    .to_owned();
-                if listing_code.is_empty() {
-                    return Err("missing_rfq_listing");
-                }
-                let has_pos_qty = rfq.qty.as_ref().is_some_and(Q::is_positive);
-                let has_pos_tc = rfq.details.target_cost.as_ref().is_some_and(Q::is_positive);
-                if !has_pos_qty && !has_pos_tc {
-                    return Err("unbounded_rfq_exposure");
-                }
-                return Ok(DecodedOrderWire {
-                    reduce_only: false,
-                    listing_code,
-                    post_only: false,
-                    immediate: false,
-                    side: Side::Buy,
-                    intent: OrderIntent::BuyLong,
-                    qty: OrderQtyWire::RfqQuote {
-                        qty: if has_pos_qty { rfq.qty.clone() } else { None },
-                        target_cost: if has_pos_tc {
-                            rfq.details.target_cost.clone()
-                        } else {
-                            None
-                        },
-                        yes_bid,
-                        no_bid,
-                    },
-                    tags: api_tags,
-                });
+            if body.rfq_id.is_some() {
+                return decode_quote(origin, body_bytes, view);
             }
             let ticker = body
                 .ticker
@@ -1493,6 +1558,9 @@ pub fn decode_order_wire_bytes(
         "polymarket-us" => {
             let body: PmusWireBody<'_> =
                 serde_json::from_slice(body_bytes).map_err(|_| "missing_order_body")?;
+            if body.rfq_id.is_some() {
+                return decode_quote(origin, body_bytes, view);
+            }
             if matches!(
                 body.order_type.and_then(read_raw_str).as_deref(),
                 Some("market" | "MARKET" | "ORDER_TYPE_MARKET")
@@ -1892,7 +1960,7 @@ pub fn recompute_wire_order_bounds_for_decoded(
             return Err("missing_venue_terms");
         }
     }
-    price_decoded_order_wire(v, origin, account, wire, at)
+    price_decoded_order_wire(v, origin, account, target, wire, at)
 }
 
 /// Independently recompute the exact worst-case cash debit and worst-case loss directly from the
@@ -1933,16 +2001,65 @@ pub fn recompute_wire_order_bounds_at(
         return Err("missing_order_body");
     };
     let wire = decode_order_wire(origin, raw_body, f)?;
-    price_decoded_order_wire(v, origin, account, &wire, at)
+    price_decoded_order_wire(v, origin, account, target, &wire, at)
+}
+
+/// The sides the venue can exercise, in listing coordinates. Both the
+/// admission and the durable reservation derive them from the same bytes.
+pub fn quote_specs(
+    wire: &DecodedOrderWire,
+    terms: &view::ResolvedVenueTerms,
+    form: &view::QuoteForm,
+) -> Result<Vec<exact::funding::OrderSpec>, &'static str> {
+    let OrderQtyWire::RfqQuote { qty, target_cost, yes_bid, no_bid, .. } = &wire.qty else {
+        return Err("not_a_quote");
+    };
+    use exact::funding::QuoteSize;
+    let stated = match (qty, target_cost) {
+        (Some(q), None) => QuoteSize::Contracts { quantity: q.clone() },
+        (None, Some(cash)) if form.cash_at_limit => QuoteSize::LimitNotional { cash: cash.clone() },
+        (None, Some(cash)) => QuoteSize::SpendCap { cash: cash.clone() },
+        _ => return Err("unbounded_rfq_exposure"),
+    };
+    let full = terms.binary_unit()?;
+    let mut specs = Vec::new();
+    for (side, bid) in [(Side::Buy, yes_bid), (Side::Sell, no_bid)] {
+        if bid.is_zero() {
+            continue;
+        }
+        let Opt::Some { value: spec } = exact::funding::quote_order(
+            side, bid, &stated, full,
+            &terms.least_fill, &terms.finest_tick(),
+        ) else {
+            return Err("unbounded_rfq_exposure");
+        };
+        let on_grid = terms.tick_at(&spec.limit).is_some_and(|tick| {
+            exact::amount::Rounding::Up.apply(&tick, &spec.limit) == spec.limit
+        });
+        if !on_grid {
+            return Err("off_grid_quote_bid");
+        }
+        terms.conditions.check_limit(&spec.least_fill, &spec.limit, &spec.quantity)?;
+        specs.push(spec);
+    }
+    if specs.is_empty() { return Err("quote_bids_both_zero"); }
+    Ok(specs)
 }
 
 fn price_decoded_order_wire(
     v: &View,
     origin: &str,
     account: &str,
+    target: &str,
     wire: &DecodedOrderWire,
     at: &UtcInstant,
 ) -> Result<(Q, Q), &'static str> {
+    let form = v.order_endpoint_config(origin, at)
+        .and_then(|cfg| cfg.endpoints.iter().find(|rule| rule.path == target))
+        .and_then(|rule| rule.quote.as_deref());
+    if matches!(wire.qty, OrderQtyWire::RfqQuote { .. }) != form.is_some() {
+        return Err("quote_endpoint_mismatch");
+    }
     let terms = v.resolve_venue_terms(origin, account, &wire.listing_code, None, &wire.tags, at)?;
     wire.check_conditions(&terms)?;
     if !terms.admits_sell && matches!(wire.side, Side::Sell) {
@@ -1965,71 +2082,33 @@ fn price_decoded_order_wire(
                 Opt::None => Err("invalid_order_body_bounds"),
             }
         }
-        OrderQtyWire::RfqQuote {
-            qty,
-            target_cost,
-            yes_bid,
-            no_bid,
-        } => {
-            if !terms.is_binary {
+        OrderQtyWire::RfqQuote { subaccount, no_bid, .. } => {
+            if !terms.is_binary || (!terms.admits_sell && no_bid.is_positive()) {
                 return Err("invalid_order_body_bounds");
             }
-            let full = terms.binary_unit()?.clone();
-            let mut worst: Option<Q> = None;
-            for bid in [yes_bid, no_bid] {
-                if !bid.is_positive() {
-                    continue;
+            let form = form.ok_or("quote_endpoint_mismatch")?;
+            if form.subaccount.is_some() {
+                let expected = quote_subaccount(account)?;
+                match subaccount {
+                    Some(id) if *id == expected => {}
+                    None if expected == 0 => {}
+                    Some(_) | None => return Err("quote_account_mismatch"),
                 }
-                let taker_px = full.sub(bid);
-                let Q::Of {
-                    sign: Sign::Pos,
-                    size: taker_pos,
-                } = taker_px
-                else {
-                    return Err("invalid_quote_bid_price");
-                };
-                // Conservative contract quantity on the listing's exact `least_fill` grid:
-                // contract-count RFQ uses `qty`; target-cost RFQ computes `ceil_grid(tc / (F - bid))`
-                // so maker leverage (e.g. `$10` at `$0.90` NO bid => `100` contracts = `$90+` outlay)
-                // and non-integer quotients (e.g. `$10 / $0.45 => 23` contracts on 1-lot grid) are
-                // always strictly upper-bounded and accepted by `#![no_std]` `binary_order_debit`.
-                let contracts = if let Some(ref q) = qty {
-                    q.clone()
-                } else if let Some(ref tc) = target_cost {
-                    let raw = tc.over(Sign::Pos, &taker_pos);
-                    exact::amount::Rounding::Up.apply(&terms.least_fill, &raw)
-                } else {
-                    return Err("unbounded_rfq_exposure");
-                };
-                // A bid lies on the step of the price band it is in; its fills can land on the
-                // finest step of any band, which the worst-case debit rounds over.
-                let on_grid = terms
-                    .tick_at(bid)
-                    .is_some_and(|tick| exact::amount::Rounding::Up.apply(&tick, bid) == *bid);
-                if !on_grid {
-                    return Err("off_grid_quote_bid");
-                }
-                let spec = OrderSpec {
-                    side: Side::Buy,
-                    quantity: contracts,
-                    limit: bid.clone(),
-                    least_fill: terms.least_fill.clone(),
-                    price_tick: terms.finest_tick(),
-                };
+            }
+            let full = terms.binary_unit()?;
+            let mut worst = Q::zero();
+            for spec in quote_specs(wire, &terms, form)? {
                 let Opt::Some { value } =
-                    binary_order_debit(&spec, &full, &schedules, &terms.balance_grid)
+                    binary_order_debit(&spec, full, &schedules, &terms.balance_grid)
                 else {
                     return Err("invalid_order_body_bounds");
                 };
-                worst = Some(match worst {
-                    None => value,
-                    Some(cur) => cur.max(&value),
-                });
+                worst = worst.max(&value);
             }
-            match worst {
-                Some(w) => Ok((w.clone(), w)),
-                None => Err("quote_bids_both_zero"),
+            if !worst.is_positive() {
+                return Err("quote_bids_both_zero");
             }
+            Ok((worst.clone(), worst))
         }
         OrderQtyWire::ContractsAtLimit {
             qty,
@@ -2111,6 +2190,7 @@ mod tests {
             path: path.to_owned(),
             is_cancel,
             allowed_query_keys: Vec::new(),
+            quote: None,
             cancel,
         };
         view::OrderEndpointConfig {
@@ -2269,6 +2349,7 @@ mod tests {
             path: "/v1/orders/{id}".to_owned(),
             is_cancel: true,
             allowed_query_keys: Vec::new(),
+            quote: None,
             cancel: form(&[], None),
         });
         assert!(cancel_endpoint(&two, "EAFX0JTG16TP", Some("cpc-btc-updown-1d-2026-12-13-2200z")).is_err());
@@ -2747,6 +2828,11 @@ mod tests {
             wall_ns: 1_797_060_000_000_000_000,
             monotonic_ns: 1,
         };
+        for ev in crate::terms::declared_terms().expect("terms") {
+            view.apply(0, st, ev);
+        }
+        let at = view::terms::utc_from_wall_ns(st.wall_ns);
+        let cfg = view.view.order_endpoint_config("kalshi", &at).expect("quote protocol").clone();
         let combo_leg = view::RfqLegSelection {
             event_id: Some("EV-1".to_owned()),
             market_id: "MK-1".to_owned(),
@@ -2775,10 +2861,10 @@ mod tests {
                 })),
             },
         );
-        let (method, path, quote_body) = encode_kalshi_rfq_quote(
+        let (method, path, quote_body) = encode_rfq_quote(
+            &cfg,
             "rfq-tc-1",
-            &parse_q("0.08"),
-            &parse_q("0.90"),
+            (&parse_q("0.08"), &parse_q("0.90")),
             false,
             true,
             Some(0),
@@ -2794,10 +2880,13 @@ mod tests {
             target_cost,
             yes_bid,
             no_bid,
+            rfq_id,
+            ..
         } = dec.qty
         else {
             panic!("expected RfqQuote");
         };
+        assert_eq!(rfq_id, "rfq-tc-1");
         assert!(qty.is_none());
         assert!(target_cost == Some(parse_q("10")));
         assert!(yes_bid == parse_q("0.08"));
@@ -2806,10 +2895,10 @@ mod tests {
         // Adversarial control: off-4dp quote bid MUST be refused rather than silently rounded up!
         let off_grid = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(3).expect("3"));
         assert_eq!(
-            encode_kalshi_rfq_quote(
+            encode_rfq_quote(
+            &cfg,
                 "rfq-tc-1",
-                &off_grid,
-                &Q::zero(),
+                (&off_grid, &Q::zero()),
                 false,
                 false,
                 None,
@@ -2819,10 +2908,10 @@ mod tests {
         );
 
         // Adversarial control: omitting or mismatching `allowed_leg_misses` MUST be refused!
-        let (_, _, wrong_misses) = encode_kalshi_rfq_quote(
+        let (_, _, wrong_misses) = encode_rfq_quote(
+            &cfg,
             "rfq-tc-1",
-            &parse_q("0.08"),
-            &parse_q("0.90"),
+            (&parse_q("0.08"), &parse_q("0.90")),
             false,
             false,
             None,
@@ -2853,10 +2942,10 @@ mod tests {
                 })),
             },
         );
-        let (_, _, unk_body) = encode_kalshi_rfq_quote(
+        let (_, _, unk_body) = encode_rfq_quote(
+            &cfg,
             "rfq-unk",
-            &parse_q("0.40"),
-            &parse_q("0.50"),
+            (&parse_q("0.40"), &parse_q("0.50")),
             false,
             false,
             None,
@@ -2869,10 +2958,10 @@ mod tests {
         ));
 
         // Adversarial control: unknown RFQ ID and both-zero bids MUST be refused!
-        let (_, _, missing_rfq) = encode_kalshi_rfq_quote(
+        let (_, _, missing_rfq) = encode_rfq_quote(
+            &cfg,
             "rfq-nonexistent",
-            &parse_q("0.40"),
-            &parse_q("0"),
+            (&parse_q("0.40"), &parse_q("0")),
             false,
             false,
             None,
@@ -2884,10 +2973,10 @@ mod tests {
             Err("unknown_rfq_id")
         ));
         assert_eq!(
-            encode_kalshi_rfq_quote(
+            encode_rfq_quote(
+            &cfg,
                 "rfq-tc-1",
-                &Q::zero(),
-                &Q::zero(),
+                (&Q::zero(), &Q::zero()),
                 false,
                 false,
                 None,
@@ -2897,7 +2986,15 @@ mod tests {
         );
 
         // Verify non-deprecated RFQ quote cancel path format.
-        let (cm, cp) = encode_kalshi_rfq_quote_cancel("rfq-tc-1", "quote-99").expect("cancel");
+        let template = CancelTemplate::quote(&cfg, "rfq-tc-1").expect("ticket template");
+        let mut cp = String::new();
+        let mut body = vec![1];
+        for bad in ["", "..", "a/b", "a?b", "%2f"] {
+            assert!(CancelTemplate::quote(&cfg, bad).is_err());
+            assert!(template.render_into(bad, None, &mut cp, &mut body).is_err());
+        }
+        let cm = template.render_into("quote-99", None, &mut cp, &mut body).expect("cancel");
+        assert!(body.is_empty());
         assert_eq!(cm, "DELETE");
         assert_eq!(
             cp,

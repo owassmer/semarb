@@ -2132,6 +2132,7 @@ fn wrapped_reply_refuses_the_dispatch_origin_before_the_fold_and_on_replay() {
         deadline_monotonic_ns: u64::MAX, payload: b"{}".to_vec(),
     }).expect("intent").seq.0;
     let dispatch = Dispatch {
+        quote_receipt: None,
         pending: None, client_order_id: client.into(), origin: origin.into(), account: account.into(),
         host: "localhost".into(), port: 443, ack_channel: Some(intake::entry::CHANNEL.into()),
         reply_order_id_path: vec!["id".into()], cancel_native_id: None, run_id, intent_seq,

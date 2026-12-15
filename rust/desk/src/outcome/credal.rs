@@ -55,6 +55,7 @@ pub type At = (String, Key, Resolution);
 /// smaller quantity fills whole at least as often.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OrderRef {
+    pub solicitation: Option<String>,
     pub origin: String,
     pub account: Option<String>,
     pub closing: bool,
@@ -66,20 +67,21 @@ pub struct OrderRef {
     pub quantity: Q,
 }
 
-pub(super) type OrderKey = (String, Option<String>, Key, bool, bool, bool, bool, String);
+pub(super) type OrderKey = (String, Option<String>, Option<String>, Key, bool, bool, bool, bool, String);
 
 impl OrderRef {
     /// A size study can cover a smaller executable size only at the same
     /// account, exposure change, limit and mode.
     pub(super) fn key(&self) -> OrderKey {
         (
-            self.origin.clone(), self.account.clone(), self.listing.clone(),
+            self.origin.clone(), self.account.clone(), self.solicitation.clone(), self.listing.clone(),
             self.buy, self.closing, self.immediate, self.post_only, self.limit.clone(),
         )
     }
 
     pub fn of(leg: &Leg) -> Self {
         Self {
+            solicitation: leg.quote.as_ref().map(|p| p.rfq_id.clone()),
             origin: leg.origin.clone(),
             account: leg.account.clone(),
             closing: leg.closing,
@@ -96,6 +98,7 @@ impl OrderRef {
     pub fn covers(&self, leg: &Leg) -> bool {
         leg.origin == self.origin
             && leg.account == self.account
+            && leg.quote.as_ref().map(|p| &p.rfq_id) == self.solicitation.as_ref()
             && leg.closing == self.closing
             && leg.listing == self.listing
             && (leg.side == Side::Buy) == self.buy

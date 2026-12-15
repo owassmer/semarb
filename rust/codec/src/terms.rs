@@ -863,6 +863,36 @@ fn parse_fee_formula(
     }
 }
 
+fn quote_form(origin: &str, v: &Value) -> Result<Box<view::QuoteForm>, DecodeError> {
+    let invalid = || DecodeError::new(origin, "venue/terms", "invalid quote field mapping");
+    let field = |key: &str| v[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned).ok_or_else(invalid);
+    let optional = |key: &str| v.get(key).map(|_| field(key)).transpose();
+    let form = view::QuoteForm {
+        solicitation: field("solicitation")?,
+        receipt: field("receipt")?,
+        long_bid: field("long_bid")?,
+        short_bid: field("short_bid")?,
+        rest: field("rest")?,
+        post_only: field("post_only")?,
+        subaccount: optional("subaccount")?,
+        leg_misses: optional("leg_misses")?,
+        short_as_ask: v["short_as_ask"].as_bool().ok_or_else(invalid)?,
+        cash_at_limit: v["cash_at_limit"].as_bool().ok_or_else(invalid)?,
+        decimals: v.get("decimals").map(|digits| {
+            u32::try_from(digits.as_u64().ok_or_else(invalid)?).map_err(|_| invalid())
+        }).transpose()?,
+    };
+    let mut keys = std::collections::BTreeSet::new();
+    for key in [&form.solicitation, &form.long_bid, &form.short_bid, &form.rest, &form.post_only]
+        .into_iter().chain(&form.subaccount).chain(&form.leg_misses)
+    {
+        if !keys.insert(key) {
+            return Err(invalid());
+        }
+    }
+    Ok(Box::new(form))
+}
+
 fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
     let obj = v
         .as_object()
@@ -1300,12 +1330,17 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                         ))
                     }
                 };
+                let quote = ep.get("quote").map(|v| quote_form(origin, v)).transpose()?;
+                if quote.is_some() && (is_cancel || out.iter().any(|e: &OrderEndpointRule| e.quote.is_some())) {
+                    return Err(DecodeError::new(origin, "venue/terms", "ambiguous quote endpoint"));
+                }
                 out.push(OrderEndpointRule {
                     method: method.to_owned(),
                     path: path.to_owned(),
                     is_cancel,
                     allowed_query_keys,
                     cancel,
+                    quote,
                 });
             }
             Ok(VenueTermRule::OrderEndpoints(OrderEndpointConfig {

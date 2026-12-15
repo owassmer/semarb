@@ -1,4 +1,5 @@
 import SemArb.Realization.FundingSpec
+import SemArb.Realization.QuoteOrder
 import SemArb.Realization.OrderDebit
 import SemArb.Realization.CumulativeFees
 

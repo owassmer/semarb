@@ -72,7 +72,7 @@ impl Address {
 fn entries(made: &Made) -> impl Iterator<Item = &OrderRequest> {
     made.requests
         .iter()
-        .filter(|r| matches!(r.act, Act::Enter { .. }))
+        .filter(|r| matches!(r.act, Act::Enter { .. } | Act::RfqQuote { .. }))
 }
 
 fn dependencies(
@@ -83,7 +83,7 @@ fn dependencies(
     let observed = made.record["evidence"]["market"]["monotonic_ns"].as_u64();
     for request in entries(made) {
         let decision = request.decision.as_ref().ok_or("entry missing decision")?;
-        let age = validity_ns(matches!(request.act, Act::Enter { immediate: true, .. }));
+        let age = validity_ns(!matches!(request.act, Act::Enter { immediate: false, .. }));
         let mut require = |source: &GuardSource| -> Result<(), String> {
             if let Some(d) = inputs.iter_mut().find(|d| d.source == *source) {
                 d.max_age_ns = d.max_age_ns.min(age);
@@ -124,7 +124,7 @@ fn commit(made: &mut Made, inputs: &[Dependency], grants: &[Value]) -> Result<()
         .ok_or("missing grants")?;
     let mut replacement = grants.iter();
     for (request, grant) in made.requests.iter().zip(authorizations) {
-        if matches!(request.act, Act::Enter { .. }) {
+        if matches!(request.act, Act::Enter { .. } | Act::RfqQuote { .. }) {
             *grant = replacement
                 .next()
                 .ok_or("missing conditional grant")?
@@ -156,7 +156,7 @@ pub(super) fn prepare(
     let plan = reaction::Plan::prepare(snapshot, orders, &inputs, market)?;
     commit(made, &inputs, plan.authorizations())?;
     made.requests
-        .retain(|r| !matches!(r.act, Act::Enter { .. }));
+        .retain(|r| !matches!(r.act, Act::Enter { .. } | Act::RfqQuote { .. }));
     made.plan = Some(plan);
     Ok(())
 }

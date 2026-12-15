@@ -46,6 +46,7 @@ pub enum ActKind {
     UnwindPosition,
     CoupledBasket,
     ConversionCircuit,
+    RfqQuote,
 }
 
 impl ActKind {
@@ -63,6 +64,8 @@ impl ActKind {
             Self::CoupledBasket => 5,
             // classified(wire_fact): stable enum tag 6 for ConversionCircuit
             Self::ConversionCircuit => 6,
+            // classified(wire_fact): distinct tag for indivisible quotation rights.
+            Self::RfqQuote => 7,
         }
     }
 }
@@ -168,6 +171,11 @@ impl Alternative {
         h.update([self.kind.tag()]);
         h.update(self.legs.len().to_le_bytes());
         for (leg, lot) in self.legs.iter().zip(&self.lots) {
+            if let Some(plan) = &leg.quote {
+                field(&mut h, plan.rfq_id.as_bytes());
+                h.update(plan.rfq_cut.to_le_bytes());
+                h.update(plan.observed.monotonic_ns.to_le_bytes());
+            }
             field(&mut h, leg.origin.as_bytes());
             h.update([u8::from(leg.account.is_some())]);
             if let Some(account) = &leg.account {
@@ -321,6 +329,7 @@ struct LiveBook {
     units: Q,
     admits_buy: bool,
     admits_sell: bool,
+    quotes: Vec<Alternative>,
     immediate: bool,
     resting: bool,
     buy_routes: OnceLock<RouteLadder>,
@@ -409,18 +418,13 @@ fn live_books(
     view: &View,
     bankroll: &BankrollState,
     compiler: &mut Compiler,
-    cell: &view::market::Cell,
+    (origin, agreement): (&str, &Agreement),
     (bids, asks): (&view::market::Ladder, &view::market::Ladder),
     (immediate, resting): (bool, bool),
     at: &exact::instant::UtcInstant,
 ) -> Result<Vec<Result<LiveBook, String>>, String> {
-    let origin = cell.origin.as_str();
-    let agreement = &cell.listing;
     if !listing_active(view, origin, agreement, at) {
         return Err("book: listing not open for trading".into());
-    }
-    if bids.is_empty() && asks.is_empty() {
-        return Err("book: nothing displayed".into());
     }
     let listing = view
         .listing(agreement)
@@ -464,6 +468,7 @@ fn live_books(
         Ok(LiveBook {
             immediate,
             resting,
+            quotes: Vec::new(),
             account: account.to_owned(),
             origin: origin.to_owned(),
             agreement: agreement.clone(),
@@ -1042,6 +1047,9 @@ impl Scoped {
                 (None, Some(top)) => (&top.bids, &top.asks, top.updated_at),
                 (None, None) => continue,
             };
+            if bids.is_empty() && asks.is_empty() {
+                continue;
+            }
             let origin = cell.origin.as_str();
             if !acting.contains(origin) {
                 *refusals
@@ -1061,7 +1069,7 @@ impl Scoped {
             };
             let modes = (eligible(true), eligible(false));
             let alternatives = match live_books(
-                view, bankroll, compiler, cell, (bids, asks), modes, &now,
+                view, bankroll, compiler, (&cell.origin, &cell.listing), (bids, asks), modes, &now,
             ) {
                 Ok(books) => books,
                 Err(reason) => {
@@ -1074,6 +1082,47 @@ impl Scoped {
                     Ok(m) => markets.push(m),
                     Err(reason) => *refusals.entry(reason).or_default() += 1,
                 }
+            }
+        }
+        // A bilateral solicitation has its own liquidity. Bind its listing
+        // even when no public book exists, once per clearing account.
+        let mut by_listing = BTreeMap::<_, Vec<usize>>::new();
+        for (i, market) in markets.iter().enumerate() {
+            by_listing.entry((market.origin.clone(), market.key.clone())).or_default().push(i);
+        }
+        let empty = view::market::Ladder::default();
+        for rfq in view.open_rfqs().values() {
+            if !acting.contains(rfq.origin.as_str()) { continue; }
+            let mut offer = || -> Result<(), String> {
+                let key = (rfq.origin.clone(), scoped_key(rfq.listing.id()));
+                let form = view.order_endpoint_config(&rfq.origin, &now)
+                    .and_then(|cfg| cfg.endpoints.iter().find_map(|rule| rule.quote.as_deref()))
+                    .ok_or("undeclared quote endpoint")?;
+                let plan = super::rfq::price(view, rfq, form)?;
+                let indices = by_listing.entry(key).or_default();
+                if indices.is_empty() {
+                    for book in live_books(view, bankroll, compiler, (&rfq.origin, &rfq.listing), (&empty, &empty), (false, false), &now)? {
+                        match book {
+                            Ok(book) => {
+                                indices.push(markets.len());
+                                markets.push(book);
+                            }
+                            Err(reason) => *refusals.entry(reason).or_default() += 1,
+                        }
+                    }
+                }
+                for &i in indices.iter() {
+                    let book = &mut markets[i];
+                    let settlement = book.settlement.as_ref().ok_or("missing combo settlement")?;
+                    match super::rfq::bind(rfq, &book.account, &book.venue, settlement, form, plan.clone()) {
+                        Ok(quote) => book.quotes.push(quote),
+                        Err(reason) => *refusals.entry(format!("rfq: {reason}")).or_default() += 1,
+                    }
+                }
+                Ok(())
+            };
+            if let Err(reason) = offer() {
+                *refusals.entry(format!("rfq: {reason}")).or_default() += 1;
             }
         }
         lap("books", &mut timing);
@@ -1453,6 +1502,7 @@ impl Scoped {
 
         let mut alternatives = vec![Alternative::hold()];
         for m in &books {
+            alternatives.extend_from_slice(&m.quotes);
             if !m.immediate && !m.resting {
                 continue;
             }
@@ -1970,6 +2020,7 @@ mod tests {
         let (venue, lot, tick, units, admits_sell) = Fold::venue(fold.view(), origin, &agreement).unwrap();
         let account = "wallet";
         let market = LiveBook {
+            quotes: Vec::new(),
             account: account.into(),
             origin: origin.into(),
             key: scoped_key(agreement.id()),

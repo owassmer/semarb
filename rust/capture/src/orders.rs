@@ -1612,7 +1612,7 @@ fn write_prepared_wal_bytes(
     }
     if let Some(admission) = liquidity {
         out.extend_from_slice(b",\"liquidity\":");
-        if admission.reservation.uses.is_empty() {
+        if admission.reservation.uses.is_empty() && admission.reservation.solicitation.is_none() {
             out.extend_from_slice(b"{\"schema\":1,\"cut\":");
             out.extend_from_slice(admission.reservation.cut.to_string().as_bytes());
             out.extend_from_slice(b",\"uses\":[]}");
@@ -1722,6 +1722,42 @@ fn prepare_request_bytes(
     let refused = |reason: String| Refusal::recorded(&account, reason);
     let explicit_account = (!account.is_empty() && account != local.credential_account)
         .then(|| account.clone());
+    let prepare = |method: String, target: String, asset_code: String,
+                   balance_grid: exact::num::PosQ, body_bytes: Vec<u8>| {
+        let wire = decode_order_wire_bytes(origin, &body_bytes, folded)
+            .map_err(|reason| refused(reason.to_owned()))?;
+        let (debit, loss) = recompute_wire_order_bounds_for_decoded(
+            folded,
+            origin,
+            &account,
+            &method,
+            &target,
+            &wire,
+            &at,
+        )
+        .map_err(|reason| refused(reason.to_owned()))?;
+        let worst_debit =
+            format_wire_decimal(&debit, &balance_grid, 2).map_err(refused)?;
+        let worst_loss =
+            format_wire_decimal(&loss, &balance_grid, 2).map_err(refused)?;
+        Ok(PreparedSubmission {
+            client_order_id: request.client_order_id.clone(),
+            origin: origin.to_owned(),
+            account: explicit_account.clone(),
+            method,
+            target,
+            asset: asset_code,
+            worst_debit,
+            worst_loss,
+            deadline_monotonic_ns: request.deadline_monotonic_ns,
+            body_bytes,
+            decoded: Some((wire, debit, loss)),
+            cancel_client_order_id: None,
+            cancel_order_ids: Vec::new(),
+            authorized: None,
+            decision: request.decision.clone(),
+        })
+    };
     match &request.act {
         Act::Enter {
             listing,
@@ -1760,39 +1796,37 @@ fn prepare_request_bytes(
             };
             let mut body_bytes = Vec::new();
             let meta = write_order_body_bytes(view, &order, &at, &mut body_bytes).map_err(refused)?;
-            let wire = decode_order_wire_bytes(origin, &body_bytes, folded)
-                .map_err(|reason| refused(reason.to_owned()))?;
-            let (debit, loss) = recompute_wire_order_bounds_for_decoded(
-                folded,
-                origin,
-                &account,
-                &meta.method,
-                &meta.target,
-                &wire,
-                &at,
-            )
-            .map_err(|reason| refused(reason.to_owned()))?;
-            let worst_debit =
-                format_wire_decimal(&debit, &meta.balance_grid, 2).map_err(refused)?;
-            let worst_loss =
-                format_wire_decimal(&loss, &meta.balance_grid, 2).map_err(refused)?;
-            Ok(PreparedSubmission {
-                client_order_id: request.client_order_id.clone(),
-                origin: origin.to_owned(),
-                account: explicit_account,
-                method: meta.method,
-                target: meta.target,
-                asset: meta.asset_code,
-                worst_debit,
-                worst_loss,
-                deadline_monotonic_ns: request.deadline_monotonic_ns,
-                body_bytes,
-                decoded: Some((wire, debit, loss)),
-                cancel_client_order_id: None,
-                cancel_order_ids: Vec::new(),
-                authorized: None,
-                decision: request.decision.clone(),
-            })
+            prepare(meta.method, meta.target, meta.asset_code, meta.balance_grid, body_bytes)
+        }
+        Act::RfqQuote { rfq_id, rfq_cut, observed, listing, yes_bid, no_bid, rest_remainder } => {
+            let rfq = view.open_rfqs().get(&(origin.to_owned(), rfq_id.clone()))
+                .ok_or_else(|| refused("unknown_rfq_id".into()))?;
+            if rfq.cut != *rfq_cut || rfq.stamp != *observed {
+                return Err(refused("rfq_evidence_changed".into()));
+            }
+            if &rfq.listing != listing {
+                return Err(refused("rfq_listing_mismatch".into()));
+            }
+            let code = std::str::from_utf8(listing.id().code()).map_err(|e| refused(e.to_string()))?;
+            let declared = view.resolved_listing_by_code(origin, code)
+                .filter(|declared| declared.agreement == *listing)
+                .ok_or_else(|| refused("rfq_listing_mismatch".into()))?;
+            let cfg = view.order_endpoint_config(origin, &at)
+                .ok_or_else(|| refused("missing_quote_protocol".into()))?;
+            let subaccount = cfg.endpoints.iter()
+                .find_map(|rule| rule.quote.as_ref()?.subaccount.as_ref())
+                .map(|_| codec::order_wire::quote_subaccount(&account))
+                .transpose().map_err(|reason| refused(reason.to_owned()))?;
+            let (method, target, body) = codec::order_wire::encode_rfq_quote(
+                cfg, rfq_id, (yes_bid, no_bid), *rest_remainder, false, subaccount,
+                rfq.details.allowed_leg_misses,
+            ).map_err(refused)?;
+            let asset = codec::order_wire::settlement_currency(&declared).map_err(refused)?;
+            let tags = [("order_entry".to_owned(), "api".to_owned())];
+            let terms = view.resolve_venue_terms(origin, &account, code, None, &tags, &at)
+                .map_err(|e| refused(e.to_owned()))?;
+            let bytes = serde_json::to_vec(&body).map_err(|e| refused(e.to_string()))?;
+            prepare(method, target, asset, terms.balance_grid, bytes)
         }
         Act::Cancel {
             client_order_id: entered,
@@ -2291,6 +2325,17 @@ pub fn wire_request(folded: &view::Folded, request: &OrderRequest, local: &Local
             order.worst_debit = debit;
             order.worst_loss = loss;
             written(&order)?
+        }
+        Act::RfqQuote { .. } => {
+            let prep = prepare_request_bytes(folded, request, local)?;
+            let body: Value = serde_json::from_slice(&prep.body_bytes)
+                .map_err(|e| refused(e.to_string()))?;
+            json!({
+                "origin": prep.origin, "client_order_id": prep.client_order_id,
+                "asset": prep.asset, "method": prep.method, "target": prep.target,
+                "worst_debit": prep.worst_debit, "worst_loss": prep.worst_loss,
+                "deadline_monotonic_ns": prep.deadline_monotonic_ns, "body": body,
+            })
         }
         Act::Cancel {
             client_order_id: entered,
@@ -2844,6 +2889,7 @@ fn handle_order(
             Act::Enter {
                 listing, post_only, ..
             } => Some((listing.clone(), *post_only)),
+            Act::RfqQuote { listing, .. } => Some((listing.clone(), true)),
             Act::Cancel { .. } => None,
         },
         // A wire order names its listing as the typed one does once read against the state: a
@@ -3287,6 +3333,24 @@ fn handle_order(
     } else {
         None
     };
+    let quote_receipt = codec::order_wire::quote_form(&ep_cfg, method, target).map(|form| form.receipt.clone());
+    let ticket_cancel = if quote_receipt.is_some() {
+        let compiled = liquidity.as_ref().and_then(|checked| checked.reservation.solicitation.as_deref())
+            .ok_or_else(|| "missing RFQ reservation".to_owned())
+            .and_then(|rfq| CancelTemplate::quote(&ep_cfg, rfq));
+        match compiled {
+            Ok(template) => Some(template),
+            Err(reason) => {
+                refuse_pre_send(
+                    pending, writer, stop, client_order_id, origin, account, &reason,
+                    &mut inbox.pending_intents,
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let intent_meta = match &handled {
         HandledSubmission::Prepared(prep) => match write_prepared_wal_bytes(
             prep,
@@ -3528,8 +3592,8 @@ fn handle_order(
             });
             match send {
                 Ok(Ok(socket)) => {
-                    if !is_cancel && !ep_cfg.reply_order_id_path.is_empty() {
-                        let cancel_template = match CancelTemplate::compile(&ep_cfg) {
+                    if !is_cancel && (ticket_cancel.is_some() || !ep_cfg.reply_order_id_path.is_empty()) {
+                        let cancel_template = ticket_cancel.or_else(|| match CancelTemplate::compile(&ep_cfg) {
                             Ok(tpl) => Some(tpl),
                             Err(err) => {
                                 eprintln!(
@@ -3537,7 +3601,7 @@ fn handle_order(
                                 );
                                 None
                             }
-                        };
+                        });
                         inbox.live_cancels.insert(
                             (origin.to_owned(), account.to_owned(), client_order_id.to_owned()),
                             CachedLiveOrder {
@@ -3572,6 +3636,7 @@ fn handle_order(
                         account: account.into(),
                         host: connect_host.into(),
                         port: connect_port,
+                        quote_receipt,
                         ack_channel: ep_cfg.ack_channel.clone(),
                         reply_order_id_path: ep_cfg.reply_order_id_path.clone(),
                         cancel_native_id,
@@ -3724,6 +3789,7 @@ fn handle_order(
                         account: account.into(),
                         host: resolved_host.clone(),
                         port: 0,
+                        quote_receipt,
                         ack_channel: ep_cfg.ack_channel.clone(),
                         reply_order_id_path: ep_cfg.reply_order_id_path.clone(),
                         cancel_native_id,
@@ -3801,6 +3867,7 @@ fn handle_order(
         account: account.into(),
         host: resolved_host,
         port: 0,
+        quote_receipt,
         ack_channel: ep_cfg.ack_channel.clone(),
         reply_order_id_path: ep_cfg.reply_order_id_path.clone(),
         cancel_native_id,
@@ -4062,6 +4129,7 @@ fn fire_guard_cancel(
                         account: entry.account,
                         host: connect_host.into(),
                         port: connect_port,
+                        quote_receipt: None,
                         ack_channel: entry.endpoint.ack_channel,
                         reply_order_id_path: entry.endpoint.reply_order_id_path.clone(),
                         cancel_native_id: Some(venue_order_id),
@@ -4131,6 +4199,7 @@ fn fire_guard_cancel(
                         account: entry.account,
                         host: entry.host,
                         port: 0,
+                        quote_receipt: None,
                         ack_channel: entry.endpoint.ack_channel,
                         reply_order_id_path: entry.endpoint.reply_order_id_path.clone(),
                         cancel_native_id: Some(venue_order_id),
@@ -4169,6 +4238,7 @@ fn fire_guard_cancel(
         account: entry.account,
         host: entry.host,
         port: 0,
+        quote_receipt: None,
         ack_channel: entry.endpoint.ack_channel,
         reply_order_id_path: entry.endpoint.reply_order_id_path.clone(),
         cancel_native_id: Some(venue_order_id),
@@ -4215,6 +4285,11 @@ impl Dispatch {
     /// Use the run's bindings, not a second grammar for the live path. A wrapped
     /// entry has no venue frame reader: the same parser also checks it on replay.
     fn http_identity(&self, codecs: &codec::Codecs, body: &[u8]) -> Result<Option<String>, String> {
+        if let Some(receipt) = &self.quote_receipt {
+            // The cache bound the RFQ cancellation path before the WAL.
+            // Custody independently reads this same reply as a ticket.
+            return codec::order_wire::quote_id(receipt, body).map(Some).map_err(str::to_owned);
+        }
         let channel = self.ack_channel.as_deref();
         if channel == Some(intake::entry::CHANNEL) {
             if self.is_cancel {
@@ -4282,7 +4357,7 @@ fn http_dispatch(
     match resp.status {
         200..=299 => {
             let checked = dispatch.http_identity(codecs, &resp.body);
-            let frames = if checked.is_err() || dispatch.ack_channel.is_some() {
+            let frames = if checked.is_err() || dispatch.ack_channel.is_some() || dispatch.quote_receipt.is_some() {
                 vec![(resp.status, resp.body)]
             } else {
                 Vec::new()
@@ -4348,6 +4423,7 @@ struct Dispatch {
     account: String,
     host: String,
     port: u16,
+    quote_receipt: Option<String>,
     ack_channel: Option<String>,
     reply_order_id_path: Vec<String>,
     cancel_native_id: Option<String>,
@@ -4402,7 +4478,9 @@ impl Dispatch {
         // An untrusted reply must not enter the ordinary account reader as a
         // statement about some *other* order. Keep its bytes bound to this WAL;
         // intake::entry never admits a WireUncertain outcome as an entry proof.
-        let response_channel = if status == DispatchStatus::WireUncertain && !ack_frames.is_empty() {
+        let response_channel = if self.quote_receipt.is_some()
+            || status == DispatchStatus::WireUncertain && !ack_frames.is_empty()
+        {
             Some(intake::entry::CHANNEL)
         } else {
             ack_channel.as_deref()
@@ -4534,7 +4612,7 @@ mod tests {
     }
 
     use super::*;
-    use codec::order_wire::encode_kalshi_rfq_quote;
+    use codec::order_wire::encode_rfq_quote;
     use exact::name::{Agreement, Scoped, Source};
     use exact::schema::{Param, ParamValue, Side};
     use view::{Event, RfqAction, RfqDetails, RfqLegSelection, Stamp};
@@ -4767,6 +4845,10 @@ mod tests {
                 constituting_source: source,
                 params: vec![
                     Param {
+                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"base_max_size")),
+                        value: ParamValue::Scalar { value: Q::from_u64(100) },
+                    },
+                    Param {
                         quantity: exact::name::Quantity::of(Scoped::of(b"term", b"price_tick")),
                         value: ParamValue::Scalar {
                             value: parse_q("0.01"),
@@ -4808,7 +4890,7 @@ mod tests {
             st,
             &Event::RfqSignal {
                 origin: "kalshi".to_owned(),
-                listing,
+                listing: listing.clone(),
                 rfq_id: "rfq-tc-bound".to_owned(),
                 action: RfqAction::Created,
                 side: None,
@@ -4831,12 +4913,12 @@ mod tests {
         let at = utc_from_wall_ns(st.wall_ns);
 
         // 1. Exact integer target-cost leverage: $10 @ no_bid=$0.90 => 100 contracts => $90+ outlay.
-        let (method, path, body_90) = encode_kalshi_rfq_quote(
+        let (method, path, body_90) = encode_rfq_quote(
+            view.view.order_endpoint_config("kalshi", &at).expect("declared quote endpoint"),
             "rfq-tc-bound",
-            &parse_q("0.08"),
-            &parse_q("0.90"),
+            (&parse_q("0.08"), &parse_q("0.90")),
             false,
-            true,
+            false,
             Some(0),
             Some(1),
         )
@@ -4856,15 +4938,91 @@ mod tests {
             "100 contracts @ $0.90 + fee must strictly exceed $90"
         );
         assert!(debit_90 == loss_90);
+        // Only the NO branch exceeds the 100-contract limit at 91 cents.
+        let (_, _, too_large) = encode_rfq_quote(
+            view.view.order_endpoint_config("kalshi", &at).expect("quote endpoint"),
+            "rfq-tc-bound", (&parse_q("0.08"), &parse_q("0.91")),
+            false, false, Some(0), Some(1),
+        ).expect("quote bytes");
+        assert!(matches!(
+            recompute_wire_order_bounds_at(
+                Some(&view), "kalshi", "primary", &method, &path, Some(&too_large), &at,
+            ),
+            Err("outside_order_size")
+        ));
+        // A post-only quote is restricted to the zero maker schedule on
+        // this quadratic series. Omitting the restriction permits taking.
+        let mut passive = body_90.clone();
+        passive["post_only"] = json!(true);
+        let (maker_debit, maker_loss) = recompute_wire_order_bounds_at(
+            Some(&view), "kalshi", "primary", &method, &path, Some(&passive), &at,
+        ).expect("post-only schedule");
+        assert!(maker_debit == parse_q("90") && maker_loss == maker_debit);
+
+        let request = OrderRequest {
+            client_order_id: "desk-quote".into(),
+            origin: "kalshi".into(),
+            account: Some("primary".into()),
+            act: Act::RfqQuote {
+                rfq_id: "rfq-tc-bound".into(),
+                rfq_cut: 3,
+                observed: st,
+                listing,
+                yes_bid: parse_q("0.08"),
+                no_bid: parse_q("0.90"),
+                rest_remainder: false,
+            },
+            deadline_monotonic_ns: 10,
+            decision: None,
+            guards: Vec::new(),
+        };
+        let local = Local {
+            wall_ns: st.wall_ns,
+            monotonic_ns: st.monotonic_ns,
+            host: None,
+            credential_account: "primary".to_owned(),
+            credentialed: true,
+            sessions: BTreeMap::new(),
+        };
+        let written = wire_request(&view, &request, &local)
+            .expect("typed quote to native wire");
+        assert_eq!(written["target"], path);
+        let body = &written["body"];
+        assert_eq!(body["allowed_leg_misses"], 1);
+        assert_eq!(body["subaccount"], 0);
+        assert!(parse_q(written["worst_debit"].as_str().expect("debit")) == debit_90);
+        assert!(matches!(
+            recompute_wire_order_bounds_at(
+                Some(&view), "kalshi", "primary:sub:1", &method, &path, Some(body), &at,
+            ),
+            Err("quote_account_mismatch")
+        ));
+        use intake::liquidity::admit_wire_liquidity_with_overlay;
+        let quote = admit_wire_liquidity_with_overlay(&view, "kalshi", body, &at, &[])
+            .expect("one open invitation without a public book");
+        assert_eq!(quote.reservation.solicitation.as_deref(), Some("rfq-tc-bound"));
+        assert!(quote.reservation.uses.is_empty());
+        assert_eq!(quote.evidence_seqs, vec![tape::record::Seq(3)]);
+        let key = ("kalshi".into(), "primary".into(), request.client_order_id);
+        let overlay = [(key.clone(), &quote.reservation)];
+        assert!(matches!(
+            admit_wire_liquidity_with_overlay(&view, "kalshi", body, &at, &overlay),
+            Err(reason) if reason == "rfq_already_committed"
+        ));
+        view.view.record_liquidity_reservation(key, quote.reservation).expect("durable quote");
+        assert!(matches!(
+            admit_wire_liquidity_with_overlay(&view, "kalshi", body, &at, &[]),
+            Err(reason) if reason == "rfq_already_committed"
+        ));
 
         // 2. Non-integer quotient: $10 / (1 - $0.55) = 22.222... => ceil_grid(1) = 23 contracts
         //    => >= 23 * $0.55 = $12.65 + fee, accepted cleanly by `#![no_std]` binary_order_debit!
-        let (method2, path2, body_55) = encode_kalshi_rfq_quote(
+        let (method2, path2, body_55) = encode_rfq_quote(
+            view.view.order_endpoint_config("kalshi", &at).expect("declared quote endpoint"),
             "rfq-tc-bound",
-            &parse_q("0.40"),
-            &parse_q("0.55"),
+            (&parse_q("0.40"), &parse_q("0.55")),
             false,
-            true,
+            false,
             None,
             Some(1),
         )
@@ -4885,11 +5043,13 @@ mod tests {
         );
 
         // 3. Non-deprecated RFQ quote cancel path is allowlisted with (0, 0) debit/loss.
-        let (cm, cp) =
-            codec::order_wire::encode_kalshi_rfq_quote_cancel("rfq-tc-bound", "quote-42")
-                .expect("encode cancel");
+        let template = CancelTemplate::quote(
+            view.view.order_endpoint_config("kalshi", &at).unwrap(), "rfq-tc-bound",
+        ).unwrap();
+        let mut cp = String::new();
+        let cm = template.render_into("quote-42", None, &mut cp, &mut Vec::new()).unwrap();
         let (cd, cl) =
-            recompute_wire_order_bounds_at(Some(&view), "kalshi", "primary", &cm, &cp, None, &at)
+            recompute_wire_order_bounds_at(Some(&view), "kalshi", "primary", cm, &cp, None, &at)
                 .expect("RFQ quote cancel must be allowlisted");
         assert!(cd.is_zero() && cl.is_zero());
 

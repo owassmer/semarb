@@ -21,6 +21,58 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use view::{scoped_key, Event, Folded, Key, View};
 
+/// A quote is selected by one requester. Displayed queue arrivals cannot
+/// label it. Pool across completed invitations on the same response side,
+/// then update the price and size stratum with its own observations once.
+#[derive(Clone, Copy, Default)]
+struct Contacts {
+    whole: Trials,
+    any: Trials,
+}
+
+impl Contacts {
+    fn observe(&mut self, size: &Q, filled: Option<&Q>) {
+        self.whole.include(Trials::counts(1, u64::from(filled == Some(size))));
+        self.any.include(Trials::counts(1, u64::from(filled.is_some_and(Q::is_positive))));
+    }
+}
+
+// Condition both marginals on the same offered menu. Each local sample
+// and its complement then share a denominator across mutually exclusive fills.
+type Offered = Vec<(bool, String, String)>;
+
+#[derive(Default)]
+struct QuoteContacts {
+    cohort: Contacts,
+    local: BTreeMap<Offered, Contacts>,
+}
+
+impl QuoteContacts {
+    fn laws(&self, key: &Offered, order: OrderRef, laws: &mut Vec<Law>) {
+        // classified(estimated_band): exchangeable launch over no selection,
+        // maker YES and maker NO. Use the same prior for each side so
+        // enabling another side cannot manufacture extra contact.
+        let launch = 1.0 / 3.0;
+        let sample = match self.local.get(key) {
+            Some(observed) => *observed,
+            None => Contacts::default(),
+        };
+        let floor = sample.whole.band(self.cohort.whole.siblings(sample.whole, launch)).0;
+        let ceiling = sample.any.band(self.cohort.any.siblings(sample.any, launch)).1;
+        laws.push(Law::Contact {
+            order: Box::new(order.clone()),
+            upper: super::observation::up(ceiling),
+        });
+        if floor > 0.0 {
+            laws.push(Law::Event {
+                parts: vec![Part { order, filled: Some(true), paid: None }],
+                lower: down(floor),
+                upper: Q::one(),
+            });
+        }
+    }
+}
+
 /// A kind of order: a fill law's coordinate.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Kind {
@@ -275,6 +327,19 @@ impl Fills {
         scoped: &Scoped,
         pricing: &CredalSet,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
+        let mut bilateral = BTreeMap::<_, QuoteContacts>::new();
+        for ticket in view.quote_contacts() {
+            let mut offered: Offered = ticket.exercises.iter().map(|s| {
+                (s.side == Side::Buy, format_ratio(&s.limit), format_ratio(&s.quantity))
+            }).collect();
+            offered.sort();
+            for side in ticket.exercises {
+                let filled = ticket.fill.filter(|(selected, _)| *selected == side.side).map(|(_, q)| q);
+                let cohort = bilateral.entry((ticket.origin, offered.len(), side.side == Side::Buy)).or_default();
+                cohort.cohort.observe(&side.quantity, filled);
+                cohort.local.entry(offered.clone()).or_default().observe(&side.quantity, filled);
+            }
+        }
         let touches = touches(view);
         let mut laws = Vec::new();
         let mut seen = BTreeSet::new();
@@ -317,10 +382,19 @@ impl Fills {
                 });
         }
         for menu in &scoped.menus {
-            for leg in menu.alternatives.iter().flat_map(|alt| &alt.legs) {
+            for (alt, leg) in menu.alternatives.iter().flat_map(|alt| alt.legs.iter().map(move |leg| (alt, leg))) {
                 let order = OrderRef::of(leg);
                 let identity = (order.key(), format_ratio(&leg.quantity));
                 if !seen.insert(identity) {
+                    continue;
+                }
+                if order.solicitation.is_some() {
+                    let mut offered: Offered = alt.legs.iter().map(|s| {
+                        (s.side == Side::Buy, format_ratio(&s.limit), format_ratio(&s.quantity))
+                    }).collect();
+                    offered.sort();
+                    bilateral.entry((&leg.origin, offered.len(), order.buy)).or_default()
+                        .laws(&offered, order, &mut laws);
                     continue;
                 }
                 let touch = touches.get(&(leg.origin.clone(), leg.listing.clone()));

@@ -1595,6 +1595,13 @@
           {
             "method": "POST",
             "path": "/trade-api/v2/communications/quotes",
+            "quote": {
+              "solicitation": "rfq_id", "receipt": "id",
+              "long_bid": "yes_bid", "short_bid": "no_bid",
+              "short_as_ask": false, "cash_at_limit": false,
+              "rest": "rest_remainder", "post_only": "post_only",
+              "subaccount": "subaccount", "leg_misses": "allowed_leg_misses", "decimals": 4
+            },
             "is_cancel": false,
             "allowed_query_keys": []
           },

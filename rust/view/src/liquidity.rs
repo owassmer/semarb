@@ -204,6 +204,23 @@ pub struct RecordedRouteUse {
 pub struct RecordedLiquidityReservation {
     pub cut: u64,
     pub uses: Vec<RecordedRouteUse>,
+    /// An exclusive native solicitation consumes bilateral capacity.
+    pub solicitation: Option<String>,
+}
+
+impl RecordedLiquidityReservation {
+    /// A refusal can return a resource only if this submission has no
+    /// conflicting acceptance, uncertain dispatch, or live liability.
+    pub fn definitively_refused(&self, view: &View, key: &ReserveKey) -> bool {
+        let Some(dispatches) = view.liquidity_dispatches().get(key) else {
+            return false;
+        };
+        !view.open_reserves().contains_key(key)
+            && dispatches.iter().any(|(cut, _)| *cut >= self.cut)
+            && dispatches.iter().all(|(_, outcome)| matches!(
+                outcome, DispatchOutcome::PreSendRefused | DispatchOutcome::VenueRejected
+            ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1055,23 +1072,6 @@ pub fn reserved_uses_with_extra(
     let mut resource_rem = BTreeMap::new();
     for (key, reservation) in view.liquidity_reservations() {
         if !view.open_reserves().contains_key(key) {
-            let dispatches = match view.liquidity_dispatches().get(key) {
-                Some(dispatches) => dispatches.as_slice(),
-                None => &[],
-            };
-            let acted = dispatches.iter().any(|(_, outcome)| {
-                matches!(
-                    outcome,
-                    DispatchOutcome::Accepted | DispatchOutcome::WireUncertain
-                )
-            });
-            let refused = dispatches.iter().any(|(cut, outcome)| {
-                *cut >= reservation.cut
-                    && matches!(
-                        outcome,
-                        DispatchOutcome::PreSendRefused | DispatchOutcome::VenueRejected
-                    )
-            });
             // A discharged order cannot execute again. A previously consumed
             // quote cannot be spent again until superseded by the authority.
             if let Some(release) = view.capital_release(key) {
@@ -1085,7 +1085,7 @@ pub fn reserved_uses_with_extra(
                     continue;
                 }
             }
-            if !acted && refused {
+            if reservation.definitively_refused(view, key) {
                 continue;
             }
             return Err(ReservationBindingError {
@@ -1634,6 +1634,7 @@ mod tests {
         view.record_liquidity_reservation(
             key.clone(),
             RecordedLiquidityReservation {
+                solicitation: None,
                 cut: 30,
                 uses: vec![RecordedRouteUse {
                     native,
@@ -1704,6 +1705,7 @@ mod tests {
         view.record_liquidity_reservation(
             key.clone(),
             RecordedLiquidityReservation {
+                solicitation: None,
                 cut,
                 uses: Vec::new(),
             },
@@ -1898,6 +1900,7 @@ mod tests {
         view.record_liquidity_reservation(
             key.clone(),
             RecordedLiquidityReservation {
+                solicitation: None,
                 cut: 30,
                 uses: vec![RecordedRouteUse {
                     native,

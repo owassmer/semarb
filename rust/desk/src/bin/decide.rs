@@ -506,7 +506,7 @@ fn install_measurements(tally: &mut Tally, seed: &SeedEvidence) -> Result<[u8; 3
             return Err("inconsistent measured fill counts".into());
         }
     }
-    if seed.sleeves.pending_orders.values().any(|order| {
+    if seed.sleeves.pending_sides().any(|order| {
         order.is_short_leg
             && order
                 .complement_scale
@@ -780,6 +780,7 @@ fn prepare_at(
                 return Sleeve::ZStarLatent;
             }
             match col.kind {
+                ActKind::RfqQuote => Sleeve::MveRfq,
                 ActKind::ConversionCircuit | ActKind::CoupledBasket => Sleeve::CrossVenueIntl,
                 ActKind::PassiveQuote => {
                     if let Some(leg) = col.unit.first() {
@@ -993,6 +994,7 @@ fn parse_zstar_joint_read(val: &Value, max_cut: u64) -> Option<JointRead> {
             return None;
         };
         orders.push(desk::outcome::credal::OrderRef {
+            solicitation: ov.get("rfq_id").and_then(|s| s.as_str()).map(str::to_owned),
             origin,
             account: Some(ov.get("account")?.as_str()?.to_owned()),
             closing: ov.get("closing")?.as_bool()?,
@@ -1042,7 +1044,9 @@ fn order_guards(
     mut deadline: u64,
 ) -> Result<(Vec<QuoteGuard>, u64), String> {
     let mut guards = Vec::new();
-    if !leg.mode.immediate() {
+    if let Some(quote) = &leg.quote {
+        guards.extend_from_slice(&quote.guards);
+    } else if !leg.mode.immediate() {
         let listing = Agreement::of(Name::of(&leg.listing.0, &leg.listing.1));
         let touch = times.makers.get(&(leg.origin.clone(), leg.listing.clone()))
             .ok_or("maker lacks priced book")?;
@@ -1128,12 +1132,7 @@ fn requests_with_sleeves(
     let mut out = Vec::new();
     let mut sleeve_orders = Vec::new();
     for (column, leg_index, leg) in send {
-        let client_order_id = id(column, leg_index);
-        let (mut guards, deadline_monotonic_ns) =
-            order_guards(&leg, times, fixings, issued, deadline_monotonic_ns)?;
-        if let Some(inputs) = dependencies.get(&(leg.origin.clone(), leg.listing.clone())) {
-            guards.extend_from_slice(inputs);
-        }
+        let client_order_id = id(column, if leg.quote.is_some() { 0 } else { leg_index });
         let intent = leg.order_intent()?;
         let pool = bankroll.pool_index(&leg.origin, leg.account.as_deref(), &leg.asset()?)?;
         let funding_account = bankroll.pools[pool].account.clone();
@@ -1156,18 +1155,41 @@ fn requests_with_sleeves(
             limit: q_f64(&leg.limit),
             predicted_return: pred_return,
         });
-        out.push(OrderRequest {
-            client_order_id,
-            origin: leg.origin.clone(),
-            account: Some(funding_account),
-            act: Act::Enter {
-                listing: Agreement::of(Name::of(&leg.listing.0, &leg.listing.1)),
+        // Keep attribution for either exercise under the single native client ID.
+        if leg.quote.is_some() && leg_index != 0 {
+            continue;
+        }
+        let (mut guards, mut deadline_monotonic_ns) =
+            order_guards(&leg, times, fixings, issued, deadline_monotonic_ns)?;
+        if let Some(inputs) = dependencies.get(&(leg.origin.clone(), leg.listing.clone())) {
+            guards.extend_from_slice(inputs);
+        }
+        let listing = Agreement::of(Name::of(&leg.listing.0, &leg.listing.1));
+        let act = match &leg.quote {
+            Some(quote) => {
+                let act = quote.action(listing);
+                let ceiling = quote.oldest_input_ns.checked_add(validity_ns(true))
+                    .ok_or("quote deadline overflow")?;
+                deadline_monotonic_ns = match deadline_monotonic_ns {
+                    0 => ceiling,
+                    existing => existing.min(ceiling),
+                };
+                act
+            }
+            None => Act::Enter {
+                listing,
                 intent,
                 quantity: leg.quantity.clone(),
                 limit: leg.limit.clone(),
                 immediate: leg.mode.immediate(),
                 post_only: leg.mode.post_only,
             },
+        };
+        out.push(OrderRequest {
+            client_order_id,
+            origin: leg.origin.clone(),
+            account: Some(funding_account),
+            act,
             deadline_monotonic_ns,
             decision: Some(DecisionRef {
                 menu,
@@ -1213,7 +1235,7 @@ fn economics(
 ) -> Result<Value, String> {
     let mut activity = BTreeMap::<&str,usize>::new();
     for request in requests {
-        if matches!(request.act, Act::Enter { .. }) {
+        if matches!(request.act, Act::Enter { .. } | Act::RfqQuote { .. }) {
             *activity.entry(&request.origin).or_default() += 1;
         }
     }
@@ -2197,6 +2219,7 @@ impl InputTimes {
     fn observed(&self, req: &OrderRequest, at: u64) -> Result<u64, String> {
         let first = match &req.act {
             Act::Enter { listing, .. } => self.book(&req.origin, listing)?,
+            Act::RfqQuote { observed, .. } => observed.monotonic_ns,
             Act::Cancel { .. } => at,
         };
         self.oldest(first, &req.guards, at)
@@ -2212,11 +2235,14 @@ impl InputTimes {
     ) -> Result<(), String> {
         let key = (leg.origin.clone(), leg.listing.clone());
         let at = issued.monotonic_ns;
-        let mut first = *self.books.get(&key).ok_or("order lacks a book")?;
+        let mut first = match &leg.quote {
+            Some(quote) => self.oldest(quote.oldest_input_ns, &quote.guards, at)?,
+            None => *self.books.get(&key).ok_or("order lacks a book")?,
+        };
         if let Some(inputs) = dependencies.get(&key) {
             first = self.oldest(first, inputs, at)?;
         }
-        if !leg.mode.immediate() {
+        if leg.quote.is_none() && !leg.mode.immediate() {
             use std::collections::btree_map::Entry;
             let touch = match self.makers.entry(key.clone()) {
                 Entry::Occupied(slot) => slot.into_mut(),
@@ -2234,7 +2260,7 @@ impl InputTimes {
                 return Err("fixing expired at decision cut".into());
             }
         }
-        current_at(first, at, leg.mode.immediate())
+        current_at(first, at, leg.quote.is_some() || leg.mode.immediate())
     }
 }
 

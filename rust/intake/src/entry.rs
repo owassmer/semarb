@@ -111,7 +111,8 @@ pub(crate) fn accept(
     let endpoint = folded.view
         .order_endpoint_config(&x.origin, &at)
         .ok_or("missing order endpoint")?;
-    if endpoint.ack_channel.as_deref() != Some(CHANNEL) {
+    let quote = codec::order_wire::quote_form(endpoint, method, target);
+    if quote.is_none() && endpoint.ack_channel.as_deref() != Some(CHANNEL) {
         return Err("unbound response channel");
     }
     let doc = RetainedSourceDocument::from_bytes(
@@ -121,28 +122,44 @@ pub(crate) fn accept(
     // Cancellations share a transport, never the creation proof.
     if folded.view.check_order_endpoint(&x.origin, method, target, &at) == EndpointDecision::AllowedSubmit
     {
-        let mut clients = endpoint
-            .idempotency_body_keys
-            .iter()
-            .filter_map(|k| sent["body"].get(k.as_str()))
-            .peekable();
-        if clients.peek().is_none() || clients.any(|value| value != &x.client) {
-            return Err("order body changes client identity");
-        }
-        let wire = codec::order_wire::decode_order_wire(&x.origin, &sent["body"], folded)?;
-        if reserve.order_intent != Some(wire.intent)
-            || reserve
-                .listing
-                .as_ref()
-                .is_none_or(|l| l.id().code() != wire.listing_code.as_bytes())
-            || !wire
-                .tags
+        let solicitation = folded.view.liquidity_reservations().get(&key)
+            .and_then(|held| held.solicitation.as_deref());
+        let id = if let Some(receipt) = quote {
+            // The invitation can close before the reply. Check the actual
+            // request held under the WAL, independent of the open set now.
+            if solicitation.is_none() || sent["body"][&receipt.solicitation].as_str() != solicitation
+                || reserve.order_intent.is_some()
+            {
+                return Err("unbound quotation acknowledgement");
+            }
+            codec::order_wire::quote_id(&receipt.receipt, &x.body)?
+        } else {
+            if solicitation.is_some() {
+                return Err("quotation acknowledged as an order");
+            }
+            let mut clients = endpoint
+                .idempotency_body_keys
                 .iter()
-                .any(|(k, v)| k == "order_entry" && v == "api")
-        {
-            return Err("unbound order entry wire");
-        }
-        let id = submitted_id(&x.body)?;
+                .filter_map(|k| sent["body"].get(k.as_str()))
+                .peekable();
+            if clients.peek().is_none() || clients.any(|value| value != &x.client) {
+                return Err("order body changes client identity");
+            }
+            let wire = codec::order_wire::decode_order_wire(&x.origin, &sent["body"], folded)?;
+            if reserve.order_intent != Some(wire.intent)
+                || reserve
+                    .listing
+                    .as_ref()
+                    .is_none_or(|l| l.id().code() != wire.listing_code.as_bytes())
+                || !wire
+                    .tags
+                    .iter()
+                    .any(|(k, v)| k == "order_entry" && v == "api")
+            {
+                return Err("unbound order entry wire");
+            }
+            submitted_id(&x.body)?
+        };
         let bound = folded.view.bind_entry(
             key.clone(),
             &id,
@@ -157,6 +174,8 @@ pub(crate) fn accept(
             reply: doc.version().clone(),
         });
         bound?;
+    } else if quote.is_some() {
+        return Err("quotation endpoint was withdrawn");
     }
     Ok(doc.into_account_event(x.origin, account))
 }

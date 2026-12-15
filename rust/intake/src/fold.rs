@@ -1159,7 +1159,7 @@ fn close_absent(
                 .open_rfqs()
                 .values()
                 .filter(|open| {
-                    open.origin == origin && open.cut < start && !listed.contains(open.rfq_id.as_str())
+                    open.origin == origin && open.last_seen_cut < start && !listed.contains(open.rfq_id.as_str())
                 })
                 .map(|open| Event::RfqSignal {
                     origin: open.origin.clone(),
@@ -2210,6 +2210,8 @@ impl Fold {
                         let body_bytes = u64::try_from(payload.len()).expect("len fits u64");
                         let mut order_intent = None;
                         let mut limit_shape = None;
+                        let mut exercises = Vec::new();
+                        let mut solicitation = None;
                         let mut listing = None;
                         let mut decision = None;
                         let mut governing_term_sources = Vec::new();
@@ -2232,7 +2234,36 @@ impl Fold {
                             if let Ok(wire) =
                                 codec::order_wire::decode_order_wire(origin, body_val, &self.folded)
                             {
-                                order_intent = Some(wire.intent);
+                                // A quotation binds alternative fills. Neither side is an
+                                // order before the venue identifies the exercised side.
+                                if let codec::order_wire::OrderQtyWire::RfqQuote { rfq_id, yes_bid, no_bid, .. } = &wire.qty {
+                                    let at = utc_from_wall_ns(stamp.wall_ns);
+                                    let view = &self.folded.view;
+                                    let terms = view.resolve_venue_terms(origin, account, &wire.listing_code, None, &wire.tags, &at);
+                                    let form = view.order_endpoint_config(origin, &at)
+                                        .and_then(|cfg| cfg.endpoints.iter().find_map(|rule| rule.quote.as_deref()));
+                                    let sizes = terms.and_then(|terms| codec::order_wire::quote_specs(
+                                        &wire, &terms, form.ok_or("missing quote protocol")?,
+                                    ));
+                                    match sizes {
+                                        Ok(specs) => {
+                                            exercises = specs.into_iter().map(|spec| view::state::QuoteExercise {
+                                                bid: match spec.side {
+                                                    exact::schema::Side::Buy => yes_bid.clone(),
+                                                    exact::schema::Side::Sell => no_bid.clone(),
+                                                },
+                                                side: spec.side,
+                                                quantity: spec.quantity,
+                                                limit: spec.limit,
+                                                lot: spec.least_fill,
+                                            }).collect();
+                                        }
+                                        Err(reason) => decode_error = Some(DecodeError::new(origin, "order_intent", reason)),
+                                    }
+                                    solicitation = Some(rfq_id.clone());
+                                } else {
+                                    order_intent = Some(wire.intent);
+                                }
                                 if let codec::order_wire::OrderQtyWire::ContractsAtLimit {
                                     qty,
                                     limit_price,
@@ -2268,7 +2299,13 @@ impl Fold {
                             }
                         }
                         let reservation_res =
-                            codec::liquidity::reservation_from_intent(payload, &self.folded.view, cut);
+                            codec::liquidity::reservation_from_intent(payload, &self.folded.view, cut)
+                                .and_then(|reserved| {
+                                    if reserved.as_ref().and_then(|r| r.solicitation.as_ref()) != solicitation.as_ref() {
+                                        return Err("quote differs from its durable solicitation".into());
+                                    }
+                                    Ok(reserved)
+                                });
                         if let Ok(Some(ref reservation)) = reservation_res {
                             for used in &reservation.uses {
                                 if let Some(ref mterm) = used.mirror_term {
@@ -2327,7 +2364,8 @@ impl Fold {
                             advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                         }
                         events.push(ev);
-                        if self
+                        if matches!(&reservation_res, Ok(Some(r)) if r.solicitation.is_some())
+                            || self
                             .folded.view
                             .current_utc()
                             .and_then(|at| self.folded.view.order_endpoint_config(origin, &at))
@@ -2347,14 +2385,10 @@ impl Fold {
                                     (origin.clone(), account.clone(), client_order_id.clone());
                                 let reserved = self
                                     .folded.view
-                                    .record_liquidity_reservation(key.clone(), reservation.clone());
-                                self.ops.push(Op::LiquidityReservation { key, reservation });
-                                if reserved.is_err() {
-                                    decode_error = Some(DecodeError::new(
-                                        origin,
-                                        "order_intent",
-                                        "conflicting durable liquidity reservation",
-                                    ));
+                                    .record_submission_rights(key.clone(), reservation.clone(), exercises.clone());
+                                self.ops.push(Op::LiquidityReservation { key, reservation, exercises });
+                                if let Err(reason) = reserved {
+                                    decode_error = Some(DecodeError::new(origin, "order_intent", reason));
                                 }
                             }
                             Ok(None) => {}

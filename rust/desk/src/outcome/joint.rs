@@ -182,6 +182,12 @@ fn gcd(a: &PosMag, b: &PosMag) -> PosMag {
 /// An alternative's legs at one unit — each order's quantity divided by the greatest common
 /// count of least fills across its orders — and how many units the alternative is.
 fn unit_of(legs: &[Leg], lots: &[PosQ]) -> Result<(Vec<Leg>, Q), String> {
+    if let Some(plan) = legs.iter().find_map(|leg| leg.quote.as_ref()) {
+        if legs.iter().any(|leg| !leg.quote.as_ref().is_some_and(|other| std::sync::Arc::ptr_eq(plan, other))) {
+            return Err("inconsistent quotation exercise rights".into());
+        }
+        return Ok((legs.to_vec(), Q::one()));
+    }
     let mut counts = Vec::with_capacity(legs.len());
     for (leg, lot) in legs.iter().zip(lots) {
         let Opt::Some { value } = least_fills(&leg.quantity, lot) else {
@@ -606,11 +612,22 @@ fn funded_unit(
 pub(super) fn reservation(bankroll: &BankrollState, unit: &[Leg]) -> Result<Vec<Q>, String> {
     let mut reserved = vec![Q::zero(); bankroll.pools.len()];
     for leg in unit {
+        // All debits of one exercise occur together. Opposite exercises
+        // exclude one another only after summing each one's pool postings.
+        let mut exercise = BTreeMap::<usize, Q>::new();
         for p in leg.reserve()? {
             if p.amount.is_negative() {
                 let k = bankroll.pool_index(&p.origin, leg.account.as_deref(), &p.asset)?;
-                reserved[k] = reserved[k].add(&p.amount.neg());
+                if leg.quote.is_some() {
+                    let total = exercise.entry(k).or_insert_with(Q::zero);
+                    *total = total.sub(&p.amount);
+                } else {
+                    reserved[k] = reserved[k].sub(&p.amount);
+                }
             }
+        }
+        for (k, total) in exercise {
+            reserved[k] = reserved[k].max(&total);
         }
     }
     Ok(reserved)
@@ -991,9 +1008,17 @@ pub fn assemble(
         entries: BTreeMap::new(),
         bounds: Vec::new(),
     };
+    let mut solicitations = BTreeMap::new();
     for (c, column) in columns.iter().enumerate() {
         let r = rows.row(column.units.clone());
         rows.add(r, c, Q::one());
+        if let Some(leg) = column.unit.first() {
+            if let Some(plan) = &leg.quote {
+                let key = (&leg.origin, &plan.rfq_id);
+                let row = solicitations.entry(key).or_insert_with(|| rows.row(Q::one()));
+                rows.add(*row, c, Q::one());
+            }
+        }
     }
     constrain_exits(&mut rows, bankroll, &columns)?;
     let mut pool_rows: Vec<Option<usize>> = vec![None; bankroll.pools.len()];
@@ -1196,6 +1221,17 @@ pub fn assemble(
                 };
                 lot_sizes.push(&leg.quantity);
                 orders.push((c, issued));
+            }
+            if columns[c].kind == ActKind::RfqQuote && columns[c].unit.len() == 2 {
+                // -E[exercise_yes * exercise_no] >= 0. No exercise and
+                // either partial side remain reachable on every world.
+                let row = credal_rows.row(Q::zero());
+                let end = legs.len();
+                for world in 0..worlds {
+                    credal_rows.terms[s].push(FactoredTerm {
+                        row, world, legs: vec![end - 2, end - 1], coefficient: Q::one().neg(),
+                    });
+                }
             }
             release[c] = latest;
         }

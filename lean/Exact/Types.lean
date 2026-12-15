@@ -1201,7 +1201,7 @@ structure funding.OrderSpec where
   price_tick : num.PosQ
 
 /-- [exact::funding::LotRange]
-    Source: 'exact/src/funding.rs', lines 121:0-124:1
+    Source: 'exact/src/funding.rs', lines 180:0-183:1
     Visibility: public -/
 structure funding.LotRange where
   first : num.Q
@@ -1231,8 +1231,17 @@ inductive funding.AwardFunding where
 | Complement : num.Q → funding.AwardFunding
 | Premium : num.Q → funding.AwardFunding
 
+/-- [exact::funding::QuoteSize]
+    Source: 'exact/src/funding.rs', lines 113:0-117:1
+    Visibility: public -/
+@[discriminant isize]
+inductive funding.QuoteSize where
+| Contracts : num.Q → funding.QuoteSize
+| SpendCap : num.Q → funding.QuoteSize
+| LimitNotional : num.Q → funding.QuoteSize
+
 /-- [exact::funding::SizeLimits]
-    Source: 'exact/src/funding.rs', lines 112:0-117:1
+    Source: 'exact/src/funding.rs', lines 171:0-176:1
     Visibility: public -/
 structure funding.SizeLimits where
   base_minimum : num.Q
@@ -1241,14 +1250,14 @@ structure funding.SizeLimits where
   quote_maximum : opt.Opt num.Q
 
 /-- [exact::funding::OrderBounds]
-    Source: 'exact/src/funding.rs', lines 177:0-180:1
+    Source: 'exact/src/funding.rs', lines 236:0-239:1
     Visibility: public -/
 structure funding.OrderBounds where
   worst_debit : num.Q
   worst_loss : num.Q
 
 /-- [exact::funding::FundingInvalid]
-    Source: 'exact/src/funding.rs', lines 184:0-192:1
+    Source: 'exact/src/funding.rs', lines 243:0-251:1
     Visibility: public -/
 @[discriminant isize]
 inductive funding.FundingInvalid where
@@ -1260,7 +1269,7 @@ inductive funding.FundingInvalid where
 | DebitNegative : funding.FundingInvalid
 
 /-- [exact::funding::Funded]
-    Source: 'exact/src/funding.rs', lines 196:0-203:1
+    Source: 'exact/src/funding.rs', lines 255:0-262:1
     Visibility: public -/
 @[discriminant isize]
 inductive funding.Funded where
@@ -1269,7 +1278,7 @@ inductive funding.Funded where
 | Invalid : funding.FundingInvalid → funding.Funded
 
 /-- [exact::funding::Summed]
-    Source: 'exact/src/funding.rs', lines 1204:0-1207:1 -/
+    Source: 'exact/src/funding.rs', lines 1263:0-1266:1 -/
 structure funding.Summed where
   total : num.Q
   invalid : opt.Opt funding.FundingInvalid

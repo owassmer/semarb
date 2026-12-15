@@ -19,7 +19,7 @@ pub use pool::{PoolCause, Unexplained};
 mod recovery;
 mod retire;
 mod stored;
-pub use recovery::{held_order_client_key, CapitalRelease, ClaimCash, Resting};
+pub use recovery::{QuoteContact, QuoteExercise, held_order_client_key, CapitalRelease, ClaimCash, Resting};
 use recovery::Held;
 
 use exact::certificate::{check_cancel_relief, RejectReason, Verdict};
@@ -172,8 +172,75 @@ pub struct RfqRecord {
     pub qty: Option<Q>,
     pub price: Option<Q>,
     pub details: RfqDetails,
+    /// Membership in a complete walk is independent of when the terms changed.
+    pub last_seen_cut: u64,
     pub cut: u64,
     pub stamp: Stamp,
+}
+
+impl RfqRecord {
+    fn incompatible_exercise(&self, other: &Self) -> bool {
+        fn disagree<T: Eq>(a: &Option<T>, b: &Option<T>) -> bool {
+            matches!((a, b), (Some(x), Some(y)) if x != y)
+        }
+        let a = &self.details;
+        let b = &other.details;
+        self.listing != other.listing
+            || disagree(&self.side, &other.side)
+            || disagree(&a.order_id, &b.order_id)
+            || disagree(&a.requester_order_id, &b.requester_order_id)
+            || disagree(&a.yes_bid, &b.yes_bid)
+            || disagree(&a.no_bid, &b.no_bid)
+            || disagree(&a.yes_qty, &b.yes_qty)
+            || disagree(&a.no_qty, &b.no_qty)
+    }
+
+    fn inherit_terms(&mut self, old: &Self) {
+        if self.listing != old.listing {
+            return;
+        }
+        if self.qty.is_none() && self.details.target_cost.is_none() {
+            self.qty.clone_from(&old.qty);
+            self.details.target_cost.clone_from(&old.details.target_cost);
+        }
+        let details = &mut self.details;
+        let previous = &old.details;
+        if details.legs.is_empty() {
+            details.legs.clone_from(&previous.legs);
+        }
+        details.allowed_leg_misses = details.allowed_leg_misses.or(previous.allowed_leg_misses);
+        details.batch_child_index = details.batch_child_index.or(previous.batch_child_index);
+        details.target_cost_excludes_fees = details.target_cost_excludes_fees.or(previous.target_cost_excludes_fees);
+        details.batch_id = details.batch_id.take().or_else(|| previous.batch_id.clone());
+        details.collection_id = details.collection_id.take().or_else(|| previous.collection_id.clone());
+        details.tick_size = details.tick_size.take().or_else(|| previous.tick_size.clone());
+        details.yes_bid = details.yes_bid.take().or_else(|| previous.yes_bid.clone());
+        details.no_bid = details.no_bid.take().or_else(|| previous.no_bid.clone());
+        details.yes_qty = details.yes_qty.take().or_else(|| previous.yes_qty.clone());
+        details.no_qty = details.no_qty.take().or_else(|| previous.no_qty.clone());
+        details.subaccount = details.subaccount.or(previous.subaccount);
+        details.confirmation_deadline = details.confirmation_deadline.take()
+            .or_else(|| previous.confirmation_deadline.clone());
+        details.execution_deadline = details.execution_deadline.take()
+            .or_else(|| previous.execution_deadline.clone());
+        details.order_id = details.order_id.take().or_else(|| previous.order_id.clone());
+        details.requester_order_id = details.requester_order_id.take()
+            .or_else(|| previous.requester_order_id.clone());
+        self.side = self.side.or(old.side);
+        self.price = self.price.take().or_else(|| old.price.clone());
+    }
+
+    // A page or stream retransmission cannot restart an exercise window.
+    fn same_terms(&self, other: &Self) -> bool {
+        if self.action != other.action || self.listing != other.listing || self.side != other.side
+            || self.qty != other.qty || self.price != other.price
+        {
+            return false;
+        }
+        let mut details = self.details.clone();
+        details.sending_ts.clone_from(&other.details.sending_ts);
+        details == other.details
+    }
 }
 
 /// Ordered key uniquely identifying one concrete acquisition obligation.
@@ -1547,6 +1614,7 @@ pub struct View {
     structural_venue_terms: BTreeMap<String, BTreeSet<(String, String)>>,
     venue_term_records: BTreeMap<(String, String), Vec<Mag>>,
     rfqs: BTreeMap<(String, String), RfqRecord>,
+    quotes: BTreeMap<(String, String, String), RfqRecord>,
     liquidity_reservations: BTreeMap<ReserveKey, crate::liquidity::RecordedLiquidityReservation>,
     liquidity_reservation_conflicts: BTreeSet<ReserveKey>,
     liquidity_dispatches: BTreeMap<ReserveKey, Vec<(u64, DispatchOutcome)>>,
@@ -6507,8 +6575,12 @@ impl View {
         &self.rfqs
     }
 
-    /// One RFQ signal: a created or quoted RFQ is open with its details merged over what it
-    /// stated before; a deleted or executed one is closed.
+    /// The participant's quote survives closure of the public invitation.
+    /// Its execution enters the ordinary order ledger under a separate ID.
+    pub fn quote(&self, origin: &str, rfq: &str, quote: &str) -> Option<&RfqRecord> {
+        self.quotes.get(&(origin.to_owned(), rfq.to_owned(), quote.to_owned()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn rfq(
         &mut self,
@@ -6523,59 +6595,83 @@ impl View {
         cut: u64,
         stamp: Stamp,
     ) {
-        if self.is_retired(listing) {
-            return;
-        }
         let key = (origin.to_owned(), rfq_id.to_owned());
+        let mut row = RfqRecord {
+            origin: origin.to_owned(),
+            listing: listing.clone(),
+            rfq_id: rfq_id.to_owned(),
+            action,
+            side,
+            qty: qty.cloned(),
+            price: price.cloned(),
+            details: match details {
+                Some(stated) => stated.clone(),
+                None => RfqDetails::default(),
+            },
+            last_seen_cut: cut,
+            cut,
+            stamp,
+        };
         match action {
-            RfqAction::Deleted | RfqAction::QuoteExecuted => {
-                self.rfqs.remove(&key);
-            }
-            RfqAction::Created | RfqAction::QuoteCreated | RfqAction::QuoteAccepted => {
-                let mut merged = match details {
-                    Some(details) => details.clone(),
-                    None => RfqDetails::default(),
-                };
-                let previous = self.rfqs.get(&key).filter(|old| old.listing == *listing);
-                if let Some(prev) = previous {
-                    if merged.target_cost_excludes_fees.is_none() {
-                        merged.target_cost_excludes_fees = prev.details.target_cost_excludes_fees;
+            RfqAction::Created => {
+                if !self.is_retired(listing) {
+                    if let Some(old) = self.rfqs.get_mut(&key).filter(|r| r.listing == *listing) {
+                        row.inherit_terms(old);
+                        if row.same_terms(old) {
+                            old.last_seen_cut = cut;
+                            return;
+                        }
                     }
-                    if merged.legs.is_empty() && !prev.details.legs.is_empty() {
-                        merged.legs = prev.details.legs.clone();
-                    }
-                    if merged.collection_id.is_none() {
-                        merged.collection_id = prev.details.collection_id.clone();
-                    }
-                    if merged.allowed_leg_misses.is_none() {
-                        merged.allowed_leg_misses = prev.details.allowed_leg_misses;
-                    }
-                    if merged.batch_id.is_none() {
-                        merged.batch_id = prev.details.batch_id.clone();
-                    }
-                    if merged.batch_child_index.is_none() {
-                        merged.batch_child_index = prev.details.batch_child_index;
-                    }
-                    if merged.target_cost.is_none() {
-                        merged.target_cost = prev.details.target_cost.clone();
-                    }
+                    self.rfqs.insert(key, row);
                 }
-                self.rfqs.insert(
-                    key,
-                    RfqRecord {
-                        origin: origin.to_owned(),
-                        listing: listing.clone(),
-                        rfq_id: rfq_id.to_owned(),
-                        action,
-                        side,
-                        qty: qty.cloned().or_else(|| previous.and_then(|old| old.qty.clone())),
-                        price: price.cloned(),
-                        details: merged,
-                        cut,
-                        stamp,
-                    },
-                );
+                return;
             }
+            RfqAction::Deleted => {
+                self.rfqs.remove(&key);
+                return;
+            }
+            RfqAction::QuoteAccepted | RfqAction::QuoteConfirmed | RfqAction::QuoteExecuted => {
+                if let Some(invitation) = self.rfqs.remove(&key) {
+                    row.inherit_terms(&invitation);
+                }
+            }
+            RfqAction::QuoteCreated | RfqAction::QuoteDeleted => {}
+        }
+        let Some(id) = &row.details.quote_id else {
+            // An aggregate RFQ status is not a participant's ticket.
+            return;
+        };
+        let quote_key = (key.0, key.1, id.clone());
+        if let Some(old) = self.quotes.get_mut(&quote_key) {
+            if old.action == RfqAction::QuoteDeleted && action == RfqAction::QuoteExecuted
+                || action != RfqAction::QuoteDeleted && row.incompatible_exercise(old)
+            {
+                self.dispute_ticket(quote_key, cut);
+                return;
+            }
+            if old.action == RfqAction::QuoteExecuted {
+                // A late acceptance can supply the missing side and quantities.
+                // Preserve the execution timestamp and the maker's native order.
+                let mut completed = old.clone();
+                completed.inherit_terms(&row);
+                completed.last_seen_cut = cut;
+                row = completed;
+            } else if old.action == RfqAction::QuoteDeleted
+                || old.action == RfqAction::QuoteConfirmed && action == RfqAction::QuoteAccepted
+                || old.action != RfqAction::QuoteCreated && action == RfqAction::QuoteCreated
+            {
+                return;
+            }
+            row.inherit_terms(old);
+            if row.same_terms(old) {
+                old.last_seen_cut = cut;
+                return;
+            }
+        }
+        let terminal = matches!(row.action, RfqAction::QuoteExecuted | RfqAction::QuoteDeleted);
+        self.quotes.insert(quote_key.clone(), row);
+        if terminal {
+            self.apply_exercise(&quote_key, cut);
         }
     }
 
@@ -8632,6 +8728,112 @@ mod tests {
     }
 
     #[test]
+    fn quote_execution_requires_both_native_receipts_and_the_submitted_side_bound() {
+        for (reply_first, side, size, valid) in [
+            (true, Side::Buy, 2, true),
+            (false, Side::Sell, 3, true),
+            (true, Side::Sell, 4, false),
+            (false, Side::Buy, 3, false),
+        ] {
+            let mut fold = crate::Folded::default();
+            let key = ("kalshi".to_owned(), "account".to_owned(), "ours".to_owned());
+            let stamp = Stamp { wall_ns: 4, monotonic_ns: 4 };
+            let source = |bytes: &[u8]| SourceVersion {
+                source: Source::of(Scoped::of(b"receipt", bytes)),
+                digest: crate::source::sha256_digest(bytes),
+            };
+            let request = source(b"quote");
+            fold.apply(1, stamp, &Event::OrderSubmitted {
+                origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+                asset: usd(), worst_debit: Q::from_u64(3), worst_loss: Q::from_u64(3),
+                listing: Some(mkt("combo")), order_intent: None, body_bytes: 5,
+                body_sha256: Some(request.digest.clone()), governing_term_sources: Vec::new(),
+            });
+            let right = |side, size, bid, limit| QuoteExercise {
+                bid,
+                side, quantity: Q::from_u64(size), limit, lot: exact::num::PosQ::one(),
+            };
+            fold.view.record_submission_rights(key.clone(), crate::liquidity::RecordedLiquidityReservation {
+                cut: 1, uses: Vec::new(), solicitation: Some("invitation".into()),
+            }, vec![right(Side::Buy, 2, ratio(3, 10), ratio(3, 10)), right(Side::Sell, 3, ratio(4, 10), ratio(6, 10))]).unwrap();
+            fold.apply(2, stamp, &Event::OrderDispatched {
+                origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+                outcome: DispatchOutcome::Accepted,
+            });
+            let bind = |v: &mut View, cut| v.bind_entry(
+                key.clone(), "ticket", request.clone(), source(b"ack"), cut,
+            ).unwrap();
+            if reply_first { bind(&mut fold.view, 3); }
+            let mut deleted = fold.view.clone();
+            deleted.rfq(&key.0, &mkt("combo"), "invitation", RfqAction::QuoteDeleted,
+                None, None, None, Some(&RfqDetails {
+                    quote_id: Some("ticket".into()),
+                    ..RfqDetails::default()
+                }), 4, stamp);
+            if !reply_first { bind(&mut deleted, 5); }
+            let contact = deleted.quote_contacts().next().unwrap();
+            assert_eq!(contact.exercises.len(), 2);
+            assert!(contact.fill.is_none());
+            // The deletion closes the opportunity but cannot invent a keeper balance.
+            assert!(deleted.capital_release(&key).is_none());
+            assert!(deleted.open_reserves().contains_key(&key));
+            deleted.rfq(&key.0, &mkt("combo"), "invitation", RfqAction::QuoteExecuted,
+                Some(side), None, None, Some(&RfqDetails {
+                    quote_id: Some("ticket".into()), order_id: Some("late".into()),
+                    ..RfqDetails::default()
+                }), 6, stamp);
+            assert!(deleted.quote_contacts().next().is_none());
+            assert!(deleted.open_reserves().contains_key(&key));
+            fold.apply(4, stamp, &Event::RfqSignal {
+                origin: key.0.clone(), listing: mkt("combo"), rfq_id: "invitation".into(),
+                action: RfqAction::QuoteExecuted, side: reply_first.then_some(side), price: None, qty: None,
+                details: Some(Box::new(RfqDetails {
+                    quote_id: Some("ticket".into()), order_id: Some("maker".into()),
+                    requester_order_id: Some("requester".into()),
+                    yes_bid: Some(ratio(3, 10)), no_bid: Some(ratio(4, 10)),
+                    yes_qty: Some(Q::from_u64(size)), no_qty: Some(Q::from_u64(size)),
+                    ..RfqDetails::default()
+                })),
+            });
+            if !reply_first {
+                assert!(fold.view.client_order_id_for(&key.0, &key.1, "maker").is_none());
+                bind(&mut fold.view, 5);
+                assert!(fold.view.client_order_id_for(&key.0, &key.1, "maker").is_none());
+                fold.apply(6, stamp, &Event::RfqSignal {
+                    origin: key.0.clone(), listing: mkt("combo"), rfq_id: "invitation".into(),
+                    action: RfqAction::QuoteAccepted, side: Some(side), price: None, qty: None,
+                    details: Some(Box::new(RfqDetails {
+                        quote_id: Some("ticket".into()),
+                        ..RfqDetails::default()
+                    })),
+                });
+                let ticket = fold.view.quote(&key.0, "invitation", "ticket").unwrap();
+                assert_eq!(ticket.action, RfqAction::QuoteExecuted);
+                assert_eq!(ticket.cut, 4);
+            }
+            let client = |id| fold.view.client_order_id_for(&key.0, &key.1, id);
+            assert!(client("requester").is_none() && client("ticket").is_none());
+            assert_eq!(client("maker"), valid.then_some("ours"));
+            let live = &fold.view.open_reserves()[&key];
+            assert!(live.worst_debit == Q::from_u64(3));
+            assert!(live.order_intent.map(OrderIntent::yes_side) == valid.then_some(side));
+            if valid {
+                assert_eq!(fold.view.quote_client(&key.0, &key.1, "invitation", "ticket"), Some("ours"));
+                fold.apply(7, stamp, &Event::RfqSignal {
+                    origin: key.0.clone(), listing: mkt("combo"), rfq_id: "invitation".into(),
+                    action: RfqAction::QuoteExecuted, side: Some(side), price: None, qty: None,
+                    details: Some(Box::new(RfqDetails {
+                        quote_id: Some("ticket".into()), order_id: Some("another".into()),
+                        ..RfqDetails::default()
+                    })),
+                });
+                assert!(fold.view.quote_client(&key.0, &key.1, "invitation", "ticket").is_none());
+                assert!(fold.view.client_order_id_for(&key.0, &key.1, "another").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn count_only_acknowledgement_does_not_overwrite_submitted_terms_or_cover_a_larger_order() {
         let mut state = crate::Folded::default();
         let stamp = Stamp { wall_ns: 1, monotonic_ns: 1 };
@@ -10422,7 +10624,7 @@ mod tests {
 // made of. Each statement is checked against its type: a field or variant added and not
 // stated here stops the build at the statement that lacks it.
 crate::encoding::record!(PositionRecord { origin, account, asset, listing, qty, basis, realized_pnl, unrealized_pnl, cut, stamp });
-crate::encoding::record!(RfqRecord { origin, listing, rfq_id, action, side, qty, price, details, cut, stamp });
+crate::encoding::record!(RfqRecord { origin, listing, rfq_id, action, side, qty, price, details, last_seen_cut, cut, stamp });
 crate::encoding::record!(AgreementEntry { params, records });
 crate::encoding::record!(PayoutFix { listing, value, unit, basis, label, preliminary, disputed, stated_underlying, record, stamp });
 crate::encoding::record!(StreamTickState { party, quantity, stream_label, value, unit, valid_at, stamp, cut });
@@ -10450,5 +10652,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only });
 crate::encoding::record!(OpenSet { members, completed, closed });

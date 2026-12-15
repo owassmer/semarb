@@ -475,6 +475,46 @@ mod decision {
         (scoped, bankroll, leg)
     }
 
+    #[test]
+    fn a_bilateral_quote_is_one_indivisible_column_with_exclusive_exercises() {
+        let (mut scoped, bankroll, mut yes) = one_quote(10);
+        let menu = &mut scoped.menus[0];
+        let book_read = OrderRef::of(&yes);
+        let plan = Arc::new(crate::outcome::rfq::QuotePlan {
+            rfq_id: "request".into(),
+            rfq_cut: menu.cut,
+            observed: menu.at,
+            oldest_input_ns: menu.at.monotonic_ns,
+            guards: Vec::new(),
+            yes_bid: yes.limit.clone(),
+            no_bid: q(1, 4),
+        });
+        yes.quote = Some(plan.clone());
+        let mut no = yes.clone();
+        no.side = Side::Sell;
+        no.limit = Q::one().sub(&plan.no_bid);
+        assert!(!book_read.covers(&yes));
+        let lot = menu.alternatives[1].lots[0].clone();
+        let one = |leg: &Leg| leg.reserve().unwrap().iter()
+            .filter(|p| p.amount.is_negative())
+            .fold(Q::zero(), |total, p| total.add(&p.amount.neg()));
+        let cap = one(&yes).max(&one(&no));
+        menu.alternatives[1] = Alternative::orders(
+            ActKind::RfqQuote, vec![yes, no], vec![lot.clone(), lot], Vec::new(),
+        ).unwrap();
+        let joint = assemble(&scoped, &bankroll, &CredalSet { laws: Vec::new() }, &BTreeMap::new()).unwrap();
+        assert_eq!(joint.columns.len(), 1);
+        assert!(joint.columns[0].units == Q::one());
+        assert!(joint.reserved[0][0] == cap);
+        let scope = &joint.problem.domain.scopes[0];
+        assert_eq!(scope.legs.len(), 2);
+        for world in 0..scope.worlds {
+            assert!(scope.terms.iter().any(|term| term.world == world && term.legs == [0, 1]
+                && term.coefficient == Q::one().neg() && joint.problem.domain.bounds[term.row].is_zero()));
+        }
+        assert!(decide(&joint).unwrap().tier.is_none());
+    }
+
     /// The laws of a resting quote: it fills while it rests at most `fill_most` of the time,
     /// and rests unfilled with `amount` dollars accrued at least `accrued` of the time.
     fn rested(leg: &Leg, fill_most: Q, amount: Q, accrued: Q, numeraire: &Key) -> CredalSet {

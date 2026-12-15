@@ -126,6 +126,9 @@ pub struct RfqLegSelection {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct RfqDetails {
     pub quote_id: Option<String>,
+    pub tick_size: Option<Q>,
+    pub confirmation_deadline: Option<UtcInstant>,
+    pub execution_deadline: Option<UtcInstant>,
     pub batch_id: Option<String>,
     pub batch_child_index: Option<u32>,
     pub collection_id: Option<String>,
@@ -140,7 +143,9 @@ pub struct RfqDetails {
     pub yes_qty: Option<Q>,
     pub no_bid: Option<Q>,
     pub no_qty: Option<Q>,
+    /// The quote creator's order. The requester has a distinct order.
     pub order_id: Option<String>,
+    pub requester_order_id: Option<String>,
     pub client_order_id: Option<String>,
     pub native_ts: Option<UtcInstant>,
     pub sending_ts: Option<UtcInstant>,
@@ -155,6 +160,8 @@ pub enum RfqAction {
     QuoteCreated,
     QuoteAccepted,
     QuoteExecuted,
+    QuoteConfirmed,
+    QuoteDeleted,
 }
 
 /// Positive MECE dispatch outcome for an [`Event::OrderDispatched`].
@@ -1017,7 +1024,7 @@ impl Event {
                 false
             }
             Event::RfqSignal { action, .. } => {
-                matches!(action, RfqAction::QuoteAccepted | RfqAction::QuoteExecuted)
+                matches!(action, RfqAction::QuoteAccepted | RfqAction::QuoteConfirmed | RfqAction::QuoteExecuted)
             }
             Event::ListingDeclared { .. }
             | Event::AgreementTerms { .. }

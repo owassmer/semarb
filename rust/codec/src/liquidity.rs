@@ -177,7 +177,14 @@ pub fn encode_reservation(reservation: &RecordedLiquidityReservation) -> Result<
         uses.push(json!({"native":native_key(&used.native),"resource":resource_key(&used.resource),
             "observation":observation(&used.observation),"quantity":exact_number(&used.quantity),"mirror_term":mirror}));
     }
-    Ok(json!({"schema":1,"cut":reservation.cut,"uses":uses}))
+    let mut value = json!({"schema":1,"cut":reservation.cut,"uses":uses});
+    if let Some(id) = &reservation.solicitation {
+        if id.is_empty() || !uses.is_empty() {
+            return Err("invalid_bilateral_reservation".into());
+        }
+        value["solicitation"] = json!(id);
+    }
+    Ok(value)
 }
 
 /// Decode the persisted reservation against the declarations present at the WAL cut. A changed
@@ -237,7 +244,10 @@ pub fn decode_reservation(
             mirror_term,
         });
     }
-    let reservation = RecordedLiquidityReservation { cut, uses };
+    let solicitation = value.get("solicitation")
+        .map(|id| id.as_str().map(str::to_owned).ok_or("invalid_rfq_identity"))
+        .transpose()?;
+    let reservation = RecordedLiquidityReservation { cut, uses, solicitation };
     if encode_reservation(&reservation)? != *value {
         return Err("noncanonical_liquidity_reservation".to_owned());
     }
@@ -289,6 +299,7 @@ mod tests {
     fn full_source_identity_survives_wal_and_future_source_is_refused() {
         let listing = Agreement::of(Scoped::of(b"contracts", b"native"));
         let reservation = RecordedLiquidityReservation {
+            solicitation: None,
             cut: 8,
             uses: vec![RecordedRouteUse {
                 native: NativeRouteKey {

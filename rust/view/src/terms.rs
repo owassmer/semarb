@@ -558,6 +558,25 @@ pub struct OrderEndpointRule {
     /// endpoint the desk cancels a single order with; an endpoint without it is never written as
     /// a cancel, whatever else the venue classes as one (an amend, a group or quote command).
     pub cancel: Option<CancelForm>,
+    pub quote: Option<Box<QuoteForm>>,
+}
+
+/// One bilateral contract stated by the endpoint. Both sides are maker
+/// premiums internally. Some protocols express the short premium as the
+/// ask on the long contract and size cash orders on that price axis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteForm {
+    pub solicitation: String,
+    pub receipt: String,
+    pub long_bid: String,
+    pub short_bid: String,
+    pub rest: String,
+    pub post_only: String,
+    pub subaccount: Option<String>,
+    pub leg_misses: Option<String>,
+    pub short_as_ask: bool,
+    pub cash_at_limit: bool,
+    pub decimals: Option<u32>,
 }
 
 /// A single-order cancel as its venue documents it: the query pairs and the JSON body that go

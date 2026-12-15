@@ -133,7 +133,9 @@ impl OrderRequest {
     /// Preparing its evidence neither reserves cash nor consumes the grant.
     pub fn pin_target(&self) -> Option<(String, crate::Key)> {
         match &self.act {
-            Act::Enter { listing, .. } => Some((self.origin.clone(), crate::scoped_key(listing.id()))),
+            Act::Enter { listing, .. } | Act::RfqQuote { listing, .. } => {
+                Some((self.origin.clone(), crate::scoped_key(listing.id())))
+            }
             Act::Cancel { .. } => None,
         }
     }
@@ -155,6 +157,17 @@ pub enum Act {
     },
     /// Cancel an order this desk entered, named by the id it was entered under.
     Cancel { client_order_id: String },
+    /// Respond to the cited request. Native size, spending limit, fee
+    /// treatment and leg selection come from its recorded invitation.
+    RfqQuote {
+        rfq_id: String,
+        rfq_cut: u64,
+        observed: Stamp,
+        listing: Agreement,
+        yes_bid: Q,
+        no_bid: Q,
+        rest_remainder: bool,
+    },
 }
 
 /// One call the fold made into [`View`] while taking a receipt.
@@ -208,6 +221,7 @@ pub enum Op {
     LiquidityReservation {
         key: ReserveKey,
         reservation: RecordedLiquidityReservation,
+        exercises: Vec<crate::state::QuoteExercise>,
     },
     /// `View::bind_entry` at this receipt's cut.
     BindEntry {
@@ -350,8 +364,8 @@ impl View {
                 }
                 let _ = self.record_order_limit(key.clone(), cut, quantity.clone(), limit.clone());
             }
-            Op::LiquidityReservation { key, reservation } => {
-                let _ = self.record_liquidity_reservation(key.clone(), reservation.clone());
+            Op::LiquidityReservation { key, reservation, exercises } => {
+                let _ = self.record_submission_rights(key.clone(), reservation.clone(), exercises.clone());
             }
             Op::BindEntry {
                 key,

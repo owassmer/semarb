@@ -88,6 +88,8 @@ impl Subject {
                 listing,
                 action:
                     view::RfqAction::QuoteCreated
+                    | view::RfqAction::QuoteConfirmed
+                    | view::RfqAction::QuoteDeleted
                     | view::RfqAction::QuoteAccepted
                     | view::RfqAction::QuoteExecuted,
                 ..

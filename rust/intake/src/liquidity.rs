@@ -142,6 +142,45 @@ pub fn admit_wire_liquidity_from_cell(
     admit_wire_liquidity_from_cell_decoded(folded, origin, &wire, at, slot, cell, extra)
 }
 
+/// One solicitation can be accepted once. Check it before reading a
+/// book, including the WAL entries that have yet to reach the fold.
+fn bilateral(
+    view: &view::View,
+    origin: &str,
+    wire: &DecodedOrderWire,
+    extra: &[(view::ReserveKey, &RecordedLiquidityReservation)],
+) -> Result<Option<CheckedLiquidity>, String> {
+    let OrderQtyWire::RfqQuote { rfq_id, .. } = &wire.qty else {
+        return Ok(None);
+    };
+    let record = view.open_rfqs().get(&(origin.to_owned(), rfq_id.clone()))
+        .ok_or("unknown_rfq_id")?;
+    if record.action != view::RfqAction::Created
+        || record.listing.id().code() != wire.listing_code.as_bytes()
+        || view.origin_state(origin).in_maintenance
+    {
+        return Err("inactive_rfq".into());
+    }
+    let claimed = |key: &view::ReserveKey, held: &RecordedLiquidityReservation| {
+        key.0 == origin && held.solicitation.as_ref() == Some(rfq_id)
+    };
+    if extra.iter().any(|(key, held)| claimed(key, held))
+        || view.liquidity_reservations().iter().any(|(key, held)| {
+            claimed(key, held) && !held.definitively_refused(view, key)
+        })
+    {
+        return Err("rfq_already_committed".into());
+    }
+    Ok(Some(CheckedLiquidity {
+        reservation: RecordedLiquidityReservation {
+            solicitation: Some(rfq_id.clone()),
+            cut: view.cut_u64(),
+            uses: Vec::new(),
+        },
+        evidence_seqs: vec![Seq(record.cut)],
+    }))
+}
+
 /// Like [`admit_wire_liquidity_from_cell`], accepting an already-decoded [`DecodedOrderWire`] to
 /// avoid re-parsing the outbound wire body.
 pub fn admit_wire_liquidity_from_cell_decoded(
@@ -157,10 +196,14 @@ pub fn admit_wire_liquidity_from_cell_decoded(
     let listing = view
         .resolved_listing_by_code(origin, &wire.listing_code)
         .ok_or("liquidity_listing_unestablished")?;
+    if let Some(quote) = bilateral(view, origin, wire, extra)? {
+        return Ok((quote, None));
+    }
     if wire.post_only {
         return Ok((
             CheckedLiquidity {
                 reservation: RecordedLiquidityReservation {
+                    solicitation: None,
                     cut: view.cut_u64(),
                     uses: Vec::new(),
                 },
@@ -257,11 +300,15 @@ pub fn admit_wire_liquidity_with_overlay_decoded(
     let listing = view
         .resolved_listing_by_code(origin, &wire.listing_code)
         .ok_or("liquidity_listing_unestablished")?;
+    if let Some(quote) = bilateral(view, origin, wire, extra)? {
+        return Ok(quote);
+    }
     if wire.post_only {
         // A post-only order may only rest passively (the venue refuses it if it would cross the
         // spread), so it consumes no displayed liquidity and requires no market book read.
         return Ok(CheckedLiquidity {
             reservation: RecordedLiquidityReservation {
+                solicitation: None,
                 cut: view.cut_u64(),
                 uses: Vec::new(),
             },
@@ -315,6 +362,7 @@ fn project_decoded(
             Vec::new(),
             CheckedLiquidity {
                 reservation: RecordedLiquidityReservation {
+                    solicitation: None,
                     cut: view.cut_u64(),
                     uses: Vec::new(),
                 },
@@ -353,20 +401,7 @@ fn project_decoded(
             qty, limit_price, ..
         } => (Some(qty.clone()), None, Some(limit_price)),
         OrderQtyWire::QuoteBuy { quote_size } => (None, Some(quote_size.clone()), None),
-        OrderQtyWire::RfqQuote { .. } => {
-            // Bilateral RFQ quotes respond to an open RFQ rather than consuming displayed CLOB
-            // book depth; custody liquidity consumption is verified separately against RFQ capacity.
-            return Ok((
-                Vec::new(),
-                CheckedLiquidity {
-                    reservation: RecordedLiquidityReservation {
-                        cut: view.cut_u64(),
-                        uses: Vec::new(),
-                    },
-                    evidence_seqs: Vec::new(),
-                },
-            ));
-        }
+        OrderQtyWire::RfqQuote { .. } => return Err("bilateral_quote_on_book".into()),
     };
     let mut proposed = Vec::new();
     let mut recorded = Vec::new();
@@ -452,7 +487,11 @@ fn project_decoded(
     Ok((
         proposed,
         CheckedLiquidity {
-            reservation: RecordedLiquidityReservation { cut, uses: recorded },
+            reservation: RecordedLiquidityReservation {
+                solicitation: None,
+                cut,
+                uses: recorded,
+            },
             evidence_seqs: evidence,
         },
     ))

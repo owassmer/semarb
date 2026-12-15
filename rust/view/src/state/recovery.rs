@@ -3,6 +3,26 @@
 use super::*;
 use exact::conservation::{closed_shortfall, remaining_commitment};
 
+/// One completed solicitation gives one observation for every offered side.
+pub struct QuoteContact<'a> {
+    pub origin: &'a str,
+    pub exercises: &'a [QuoteExercise],
+    pub fill: Option<(Side, &'a Q)>,
+}
+
+/// One maker exercise permitted by an authenticated quote. Quantity is
+/// an upper bound because the requester can pay fees inside a spend cap.
+#[derive(Clone, PartialEq, Eq)]
+pub struct QuoteExercise {
+    pub bid: Q,
+    pub side: Side,
+    pub quantity: Q,
+    pub limit: Q,
+    pub lot: exact::num::PosQ,
+}
+
+crate::encoding::record!(QuoteExercise { bid, side, quantity, limit, lot });
+
 /// An open order of the desk's as it rests on a book ([`View::resting_orders`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Resting {
@@ -257,6 +277,11 @@ pub struct CapitalRelease {
     reserves: Vec<(ReserveKey, Reserve)>,
 }
 
+enum Disposition<'a> {
+    Orders(&'a BTreeSet<String>),
+    DeletedTicket(&'a ReserveKey),
+}
+
 #[derive(Default, Clone)]
 pub(super) struct Recoveries {
     // An index by client, not a copy of the payment per client.
@@ -265,6 +290,10 @@ pub(super) struct Recoveries {
     history: Vec<CapitalRelease>,
     submitted: BTreeMap<ReserveKey, (u64, Reserve)>,
     entries: BTreeMap<ReserveKey, (ReserveKey, [SourceVersion; 2])>,
+    deleted_tickets: BTreeMap<ReserveKey, u64>,
+    disputed_tickets: BTreeSet<ReserveKey>,
+    quote_entries: BTreeMap<ReserveKey, (ReserveKey, [SourceVersion; 2])>,
+    exercises: BTreeMap<ReserveKey, Vec<QuoteExercise>>,
     limits: BTreeMap<ReserveKey, (Q, Q)>,
     // Once-only identity and sticky transport evidence survive disposition.
     contradicted: BTreeSet<ReserveKey>,
@@ -823,6 +852,68 @@ impl View {
     pub fn entry_intent(&self, key: &ReserveKey) -> Option<(u64, &Reserve)> {
         self.recoveries.submitted.get(key).map(|(seq, r)| (*seq, r))
     }
+    pub fn record_submission_rights(
+        &mut self,
+        key: ReserveKey,
+        reservation: crate::liquidity::RecordedLiquidityReservation,
+        exercises: Vec<QuoteExercise>,
+    ) -> Result<(), &'static str> {
+        let quote = reservation.solicitation.is_some();
+        self.record_liquidity_reservation(key.clone(), reservation)
+            .map_err(|_| "conflicting durable liquidity reservation")?;
+        if quote == exercises.is_empty() || self.recoveries.exercises.get(&key)
+            .is_some_and(|prior| prior != &exercises)
+        {
+            self.recoveries.contradicted.insert(key);
+            return Err("conflicting quotation exercise");
+        }
+        if quote { self.recoveries.exercises.insert(key, exercises); }
+        Ok(())
+    }
+
+    /// Closed exercise opportunities, once per acknowledged ticket and
+    /// offered side. An accepted ticket or a paired submission alone says
+    /// nothing about how much actually filled.
+    pub fn quote_contacts(&self) -> impl Iterator<Item = QuoteContact<'_>> {
+        self.recoveries.quote_entries.iter().filter_map(|(ticket, (key, _))| {
+            if self.recoveries.contradicted.contains(key) {
+                return None;
+            }
+            let row = self.quotes.get(ticket)?;
+            let fill = match row.action {
+                RfqAction::QuoteDeleted => None,
+                RfqAction::QuoteExecuted => {
+                    let (_, submitted) = self.entry_intent(key)?;
+                    let ledger = self.account(&key.0, &key.1, &submitted.asset)?;
+                    let order = ledger.orders.get(row.details.order_id.as_ref()?)?;
+                    if !order.terminal || !self.reserve_matches_ticket(key, order)
+                        || !self.final_quantity(ledger, order)
+                    {
+                        return None;
+                    }
+                    Some((row.side?, order.filled.as_ref()?))
+                }
+                RfqAction::Created | RfqAction::Deleted | RfqAction::QuoteCreated
+                | RfqAction::QuoteAccepted | RfqAction::QuoteConfirmed => return None,
+            };
+            Some(QuoteContact {
+                origin: &key.0,
+                exercises: self.recoveries.exercises.get(key)?,
+                fill,
+            })
+        })
+    }
+
+    /// A participant ticket is distinct from an executed native order. Only
+    /// the custodian's own response can authorize changes to that ticket.
+    pub fn quote_client(&self, origin: &str, account: &str, rfq: &str, quote: &str) -> Option<&str> {
+        let native = (origin.to_owned(), rfq.to_owned(), quote.to_owned());
+        let (key, _) = self.recoveries.quote_entries.get(&native)?;
+        let held = self.liquidity_reservations.get(key)?;
+        (key.1 == account && held.solicitation.as_deref() == Some(rfq) && !self.recoveries.contradicted.contains(key))
+            .then_some(key.2.as_str())
+    }
+
     /// A native acknowledgement names a ticket, not an execution. Bind
     /// each id in both directions once, even across terminal releases.
     pub fn bind_entry(
@@ -833,32 +924,43 @@ impl View {
         reply: SourceVersion,
         cut: u64,
     ) -> Result<(), &'static str> {
-        let native = (key.0.clone(), key.1.clone(), id.to_owned());
         let (_, intent) = self.entry_intent(&key).ok_or("entry without submission")?;
-        if let Some((existing, sources)) = self.recoveries.entries.get(&native) {
+        let solicitation = self.liquidity_reservations.get(&key).and_then(|r| r.solicitation.as_ref());
+        let quote = solicitation.is_some();
+        let namespace = match solicitation { Some(rfq) => rfq, None => &key.1 };
+        let native = (key.0.clone(), namespace.clone(), id.to_owned());
+        let entries = if quote { &self.recoveries.quote_entries } else { &self.recoveries.entries };
+        if let Some((existing, sources)) = entries.get(&native) {
             if existing == &key && sources[0] == request && sources[1].digest == reply.digest {
                 return Ok(());
             }
         }
+        let collision = if quote {
+            self.recoveries.disputed_tickets.contains(&native)
+                || intent.order_intent.is_some() || entries.values().any(|(old, _)| *old == key)
+        } else {
+            self.order_id_to_client.get(&native).is_some_and(|c| c != &key.2)
+                || self.order_id_to_client.iter().any(|((o, a, n), c)| {
+                    o == &key.0 && a == &key.1 && c == &key.2 && n != id
+                })
+        };
         if id.is_empty()
             || intent.dispatch_status != Some(DispatchOutcome::Accepted)
             || intent.body_sha256.as_ref() != Some(&request.digest)
-            || self.recoveries.entries.contains_key(&native)
-            || self
-                .order_id_to_client
-                .get(&native)
-                .is_some_and(|c| c != &key.2)
-            || self
-                .order_id_to_client
-                .iter()
-                .any(|((o, a, n), c)| o == &key.0 && a == &key.1 && c == &key.2 && n != id)
+            || entries.contains_key(&native)
+            || collision
         {
             self.recoveries.contradicted.insert(key.clone());
-            if let Some((old, _)) = self.recoveries.entries.get(&native) {
+            if let Some((old, _)) = entries.get(&native) {
                 self.recoveries.contradicted.insert(old.clone());
             }
             self.refresh_recovery(&key.0, &key.1, cut);
             return Err("conflicting native order association");
+        }
+        if quote {
+            self.recoveries.quote_entries.insert(native.clone(), (key, [request, reply]));
+            self.apply_exercise(&native, cut);
+            return Ok(());
         }
         self.order_id_to_client
             .insert(native.clone(), key.2.clone());
@@ -867,6 +969,89 @@ impl View {
             .insert(native, (key, [request, reply]));
         Ok(())
     }
+    pub(super) fn dispute_ticket(&mut self, ticket: ReserveKey, cut: u64) {
+        if let Some((key, _)) = self.recoveries.quote_entries.get(&ticket).cloned() {
+            self.recoveries.contradicted.insert(key.clone());
+            self.refresh_recovery(&key.0, &key.1, cut);
+        }
+        self.recoveries.disputed_tickets.insert(ticket);
+    }
+
+    /// Either the private ticket or the HTTP acknowledgement may arrive
+    /// first. Only an executed ticket grants an order ID. The two account
+    /// statements still have to establish fills and posting closure.
+    pub(super) fn apply_exercise(&mut self, ticket: &ReserveKey, cut: u64) {
+        let Some((key, sources)) = self.recoveries.quote_entries.get(ticket).cloned() else { return };
+        let Some(row) = self.quotes.get(ticket) else { return };
+        if self.recoveries.contradicted.contains(&key) {
+            return;
+        }
+        if row.action == RfqAction::QuoteDeleted {
+            if row.details.order_id.is_some() || self.recoveries.limits.contains_key(&key)
+                || !self.open_reserves.get(&key).is_some_and(|reserve| {
+                    reserve.listing.as_ref() == Some(&row.listing)
+                        && reserve.dispatch_status == Some(DispatchOutcome::Accepted)
+                })
+            {
+                self.dispute_ticket(ticket.clone(), cut);
+                return;
+            }
+            self.recoveries.deleted_tickets.insert(key.clone(), cut);
+            self.refresh_recovery(&key.0, &key.1, cut);
+            return;
+        }
+        if row.action != RfqAction::QuoteExecuted {
+            return;
+        }
+        let (Some(order), Some(side)) = (&row.details.order_id, row.side) else { return };
+        let (price, quantity, intent) = match side {
+            Side::Buy => (&row.details.yes_bid, &row.details.yes_qty, OrderIntent::BuyLong),
+            Side::Sell => (&row.details.no_bid, &row.details.no_qty, OrderIntent::BuyShort),
+        };
+        let (Some(bid), Some(quantity)) = (price, quantity) else { return };
+        let native = (key.0.clone(), key.1.clone(), order.clone());
+        let permitted = self.recoveries.exercises.get(&key).and_then(|sides| {
+            sides.iter().find(|s| s.side == side && s.bid == *bid
+                && !quantity.sub(&s.quantity).is_positive()
+                && matches!(exact::funding::least_fills(quantity, &s.lot), Opt::Some { .. }))
+        });
+        if let (Some(right), Some((size, limit))) = (permitted, self.recoveries.limits.get(&key)) {
+            if quantity == size && *limit == right.limit
+                && self.recoveries.entries.get(&native).is_some_and(|(bound, _)| bound == &key)
+            {
+                return;
+            }
+        }
+        let named = self.entry_intent(&key).is_some_and(|(_, r)| {
+            r.listing.as_ref() == Some(&row.listing) && r.dispatch_status == Some(DispatchOutcome::Accepted)
+        });
+        let Some(right) = permitted.filter(|_| named && !order.is_empty() && quantity.is_positive())
+        else {
+            self.recoveries.contradicted.insert(key.clone());
+            self.refresh_recovery(&key.0, &key.1, cut);
+            return;
+        };
+        let limit = right.limit.clone();
+        if row.details.requester_order_id.as_ref() == Some(order)
+            || self.order_id_to_client.get(&native).is_some_and(|c| c != &key.2)
+            || self.recoveries.entries.get(&native).is_some_and(|(other, _)| other != &key)
+            || self.recoveries.limits.contains_key(&key)
+        {
+            self.recoveries.contradicted.insert(key.clone());
+            self.refresh_recovery(&key.0, &key.1, cut);
+            return;
+        }
+        let Some(live) = self.open_reserves.get_mut(&key) else { return };
+        live.order_intent = Some(intent);
+        if let Some((_, submitted)) = self.recoveries.submitted.get_mut(&key) {
+            submitted.order_intent = Some(intent);
+        }
+        self.recoveries.limits.insert(key.clone(), (quantity.clone(), limit));
+        self.order_id_to_client.insert(native.clone(), key.2.clone());
+        self.recoveries.entries.insert(native, (key.clone(), sources));
+        self.refresh_recovery(&key.0, &key.1, cut);
+    }
+
     pub(crate) fn api_entry(
         &self,
         origin: &str,
@@ -937,6 +1122,12 @@ impl View {
             .next()
             .is_some_and(|((o, a, _), _)| o == origin && a == account)
     }
+    fn names_any_order(&self, key: &ReserveKey) -> bool {
+        self.order_id_to_client.iter().any(|((origin, account, _), client)| {
+            origin == &key.0 && account == &key.1 && client == &key.2
+        })
+    }
+
     /// A cash-only closure can be stated independently by the keeper. Native
     /// order identity is resolved in its own namespace, never by comparing the
     /// literal spelling of the client tag with an exchange order number.
@@ -1109,7 +1300,7 @@ impl View {
         listing: &Key,
         cash: ClaimCash,
         cut: u64,
-        order_ids: &BTreeSet<String>,
+        disposition: Disposition<'_>,
         coverage: &KeeperCoverage,
     ) -> Option<CapitalRelease> {
         if !cash.without_principal.is_empty() || !cash.without_matching_commission.is_empty() {
@@ -1139,13 +1330,28 @@ impl View {
         let mut latest = 0;
         let mut clients = BTreeSet::new();
         let mut reserves = Vec::new();
-        for order_id in order_ids {
-            let (key, reserve, through) = self.terminal_order(ledger, &cash, order_id)?;
-            if !clients.insert(key.clone()) {
-                return None;
+        match disposition {
+            Disposition::Orders(order_ids) => {
+                for order_id in order_ids {
+                    let (key, reserve, through) = self.terminal_order(ledger, &cash, order_id)?;
+                    if !clients.insert(key.clone()) {
+                        return None;
+                    }
+                    latest = latest.max(through);
+                    reserves.push((key, reserve.clone()));
+                }
             }
-            latest = latest.max(through);
-            reserves.push((key, reserve.clone()));
+            Disposition::DeletedTicket(key) => {
+                let reserve = self.open_reserves.get(key)?;
+                latest = *self.recoveries.deleted_tickets.get(key)?;
+                if self.recoveries.contradicted.contains(key) || self.names_any_order(key)
+                    || total < latest || reserve.asset != ledger.asset
+                {
+                    return None;
+                }
+                clients.insert(key.clone());
+                reserves.push((key.clone(), reserve.clone()));
+            }
         }
         if !cash.trades.is_empty() {
             // Require a complete disposition of both rights. Closing sales
@@ -1258,6 +1464,9 @@ impl View {
                                     )
                                 })))
                     || r.clients.iter().any(|k| {
+                        if self.recoveries.deleted_tickets.contains_key(k) {
+                            return self.names_any_order(k);
+                        }
                         self.posting_order(k).is_none_or(|o| {
                             !self.matches_limit(k, ledger, o)
                                 || self
@@ -1279,6 +1488,18 @@ impl View {
             // An order closes a reserve only while the desk holds one for it (`closed_group`),
             // so the orders read are those of the account's outstanding reserves, not every
             // order the venue ever stated in it.
+            for (key, reserve) in &self.open_reserves {
+                if key.0 != origin || key.1 != account || !self.recoveries.deleted_tickets.contains_key(key) {
+                    continue;
+                }
+                let Some(listing) = &reserve.listing else { continue };
+                if let Some(r) = self.closed_group(
+                    ledger, &scoped_key(listing.id()), ClaimCash::default(), cut,
+                    Disposition::DeletedTicket(key), &coverage,
+                ) {
+                    new.push(r);
+                }
+            }
             let mut unfilled: Vec<&OrderRecord> = self
                 .open_reserves
                 .keys()
@@ -1301,7 +1522,7 @@ impl View {
                     &scoped_key(order.listing.id()),
                     ClaimCash::default(),
                     cut,
-                    &BTreeSet::from([order.order_id.clone()]),
+                    Disposition::Orders(&BTreeSet::from([order.order_id.clone()])),
                     &coverage,
                 ) {
                     new.push(r);
@@ -1336,7 +1557,7 @@ impl View {
                     }
                     let ids = cash.orders.keys().cloned().collect();
                     if let Some(r) =
-                        self.closed_group(ledger, &listing, cash.clone(), cut, &ids, &coverage)
+                        self.closed_group(ledger, &listing, cash.clone(), cut, Disposition::Orders(&ids), &coverage)
                     {
                         new.push(r);
                     }
@@ -1388,4 +1609,4 @@ impl View {
 // stated here stops the build at the statement that lacks it.
 crate::encoding::record!(ClaimCash { orders, trades, without_principal, without_matching_commission, discharges, postings });
 crate::encoding::record!(CapitalRelease { at, inventory, available, clients, cash, retracted_at, pool, listing, reserves });
-crate::encoding::record!(Recoveries { active, last_change, history, submitted, entries, limits, contradicted, held, held_filled });
+crate::encoding::record!(Recoveries { active, last_change, history, submitted, entries, deleted_tickets, disputed_tickets, quote_entries, exercises, limits, contradicted, held, held_filled });

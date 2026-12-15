@@ -529,6 +529,7 @@ fn run() -> Result<(), String> {
     let mut resting_orders = 0usize;
     let mut resting_with_guards = 0usize;
     let mut ioc_orders = 0usize;
+    let mut quotes = 0usize;
     let mut book_guards = 0usize;
     let mut stream_guards = 0usize;
     for req in &orders {
@@ -549,6 +550,7 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
+            Act::RfqQuote { .. } => quotes += 1,
             Act::Cancel { .. } => {}
         }
     }
@@ -568,7 +570,7 @@ fn run() -> Result<(), String> {
     println!("total_acts_chosen   : {total_acts}");
     println!("orders_in_decisions : {decision_orders}");
     println!(
-        "orders_on_wire      : {} (resting={resting_orders}, resting_guarded={resting_with_guards}, ioc={ioc_orders}, book_guards={book_guards}, stream_guards={stream_guards})",
+        "orders_on_wire      : {} (resting={resting_orders}, resting_guarded={resting_with_guards}, ioc={ioc_orders}, rfq={quotes}, book_guards={book_guards}, stream_guards={stream_guards})",
         orders.len()
     );
     println!("order_decode_errors : {}", decode_errs.len());

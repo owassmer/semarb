@@ -17,6 +17,7 @@ pub mod joint;
 pub mod menu;
 pub mod observation;
 pub mod reward;
+pub mod rfq;
 pub mod sleeve;
 pub mod upstream;
 pub mod world;
@@ -130,6 +131,7 @@ pub struct Leg {
     pub quantity: Q,
     /// The order disposes of a position the opposite order opened.
     pub closing: bool,
+    pub quote: Option<Arc<rfq::QuotePlan>>,
     instrument: Instrument,
 }
 
@@ -235,6 +237,7 @@ impl Leg {
             limit: Q::one(),
             quantity,
             closing: false,
+            quote: None,
             instrument: Instrument::Transfer {
                 to_origin,
                 asset,
@@ -260,6 +263,7 @@ impl Leg {
             limit: order.limit,
             quantity: order.quantity,
             closing: order.closing,
+            quote: None,
             instrument,
         })
     }

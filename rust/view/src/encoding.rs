@@ -89,7 +89,7 @@ use crate::terms::KeyRows;
 use crate::terms::LifecycleQuery;
 use crate::terms::{Bound, DeclaredOperator, MeasurementRule, ObservationTerm, PublishedSeries};
 use crate::terms::OrderEndpointConfig;
-use crate::terms::{CancelForm, CancelQuery, CancelValue, OrderEndpointRule, PeriodEnd, PeriodStart, RestingRewardSpec, ConversionEndpointSpec, TransferEndpointSpec};
+use crate::terms::{CancelForm, CancelQuery, CancelValue, OrderEndpointRule, QuoteForm, PeriodEnd, PeriodStart, RestingRewardSpec, ConversionEndpointSpec, TransferEndpointSpec};
 use crate::terms::OrderFeeFoldSpec;
 use crate::terms::OrderTransport;
 use crate::terms::PaginationSpec;
@@ -1426,6 +1426,7 @@ record!(OrderRequest { client_order_id, origin, account, act, deadline_monotonic
 choice!(Act {
     0 => Enter { listing, intent, quantity, limit, immediate, post_only },
     1 => Cancel { client_order_id },
+    2 => RfqQuote { rfq_id, rfq_cut, observed, listing, yes_bid, no_bid, rest_remainder },
 });
 choice!(Op {
     0 => Advance,
@@ -1437,7 +1438,7 @@ choice!(Op {
     6 => Observation(f0),
     7 => DecisionReceipt { valuation },
     8 => OrderEntered { key, listing, side, intent, immediate, post_only, limit, quantity, decision },
-    9 => LiquidityReservation { key, reservation },
+    9 => LiquidityReservation { key, reservation, exercises },
     10 => BindEntry { key, id, request, reply },
     11 => RetireKeeperStream { origin, stream },
     12 => KeeperDelivery(f0),
@@ -1486,7 +1487,7 @@ choice!(Q {
     0 => Zero,
     1 => Of { sign, size },
 });
-record!(RecordedLiquidityReservation { cut, uses });
+record!(RecordedLiquidityReservation { cut, uses, solicitation });
 record!(SourceVersion { source, digest });
 record!(Delivery { origin, account, report });
 record!(Param { quantity, value });
@@ -1517,8 +1518,10 @@ choice!(RfqAction {
     2 => QuoteCreated,
     3 => QuoteAccepted,
     4 => QuoteExecuted,
+    5 => QuoteConfirmed,
+    6 => QuoteDeleted,
 });
-record!(RfqDetails { quote_id, batch_id, batch_child_index, collection_id, allowed_leg_misses, legs, target_cost, target_cost_excludes_fees, yes_bid, yes_qty, no_bid, no_qty, order_id, client_order_id, native_ts, sending_ts, subaccount });
+record!(RfqDetails { quote_id, tick_size, confirmation_deadline, execution_deadline, batch_id, batch_child_index, collection_id, allowed_leg_misses, legs, target_cost, target_cost_excludes_fees, yes_bid, yes_qty, no_bid, no_qty, order_id, requester_order_id, client_order_id, native_ts, sending_ts, subaccount });
 record!(Determination { listing, least, most, sum });
 choice!(FixBasis {
     0 => Nominal,
@@ -1717,7 +1720,8 @@ choice!(OrderTransport {
     0 => Http1Tls,
     1 => TwsProto,
 });
-record!(OrderEndpointRule { method, path, is_cancel, allowed_query_keys, cancel });
+record!(QuoteForm { solicitation, receipt, long_bid, short_bid, rest, post_only, subaccount, leg_misses, short_as_ask, cash_at_limit, decimals });
+record!(OrderEndpointRule { method, path, is_cancel, allowed_query_keys, cancel, quote });
 record!(CancelForm { query, body });
 record!(RestingRewardSpec { program_registry, applies, market, asset, reward, start, end, period_kind, period_ends, period_starts, event_start, target_size, discount_factor, max_spread, max_reward_per_account, snapshot_seconds, anchor_share_of_target, both_sides, side_share, minimum_payout, credited_within_business_days });
 choice!(PeriodEnd {

@@ -1270,7 +1270,10 @@ fn decode_ws_private(
             ("rfqCanceled", RfqAction::Deleted),
             ("quoteCreated", RfqAction::QuoteCreated),
             ("rfqQuoteCreated", RfqAction::QuoteCreated),
+            ("quoteDeleted", RfqAction::QuoteDeleted),
             ("quoteAccepted", RfqAction::QuoteAccepted),
+            ("quoteConfirmed", RfqAction::QuoteConfirmed),
+            ("quoteExecuted", RfqAction::QuoteExecuted),
             ("rfqExecuted", RfqAction::QuoteExecuted),
         ] {
             if let Some(obj) = rfq_ev.get(key) {
@@ -1305,23 +1308,47 @@ fn rfq_signal(channel: &str, obj: &Value, action: RfqAction) -> Result<Event, De
         Some(v) => v,
         None => obj,
     };
-    let rfq_id = match inner
-        .get("rfqId")
-        .or_else(|| inner.get("id"))
-        .or_else(|| obj.get("rfqId"))
-        .and_then(Value::as_str)
-    {
-        Some(s) => s.to_owned(),
-        None => String::new(),
+    let text = |field: &str| {
+        inner.get(field).or_else(|| obj.get(field))
+            .and_then(Value::as_str).filter(|s| !s.is_empty())
     };
-    let mut slug = "";
-    if let Some(s) = inner
-        .get("symbol")
-        .or_else(|| inner.get("marketSlug"))
-        .and_then(Value::as_str)
-    {
-        slug = s;
+    let is_ticket = obj.get("quote").is_some_and(Value::is_object);
+    let rfq_id = text("rfqId")
+        .or_else(|| if is_ticket { None } else { text("id") })
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing RFQ identity"))?.to_owned();
+    let slug = text("symbol").or_else(|| text("marketSlug"))
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing RFQ symbol"))?;
+    let quote_id = text("quoteId")
+        .or_else(|| if is_ticket { text("id") } else { None })
+        .map(str::to_owned);
+    if is_ticket && quote_id.is_none() {
+        return Err(DecodeError::new(ORIGIN, channel, "missing quote identity"));
     }
+    let scalar = |field: &str| {
+        inner.get(field).filter(|s| !s.is_null())
+            .map(|v| parse_q_value(ORIGIN, channel, field, v)).transpose()
+    };
+    let time = |field: &str| {
+        text(field).map(|s| parse_rfc3339(ORIGIN, s)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("invalid {field}"))))
+            .transpose()
+    };
+    let tick_size = scalar("tickSize")?;
+    if tick_size.as_ref().is_some_and(|q| !q.is_positive()) {
+        return Err(DecodeError::new(ORIGIN, channel, "invalid RFQ price increment"));
+    }
+    // Prices are for the requester. A requester selling YES exercises
+    // the maker's YES bid. A requester buying YES exercises its NO bid.
+    let side = match text("acceptedSide") {
+        Some("SIDE_BUY") => Some(Side::Sell),
+        Some("SIDE_SELL") => Some(Side::Buy),
+        Some("SIDE_UNSPECIFIED") | None => None,
+        Some(other) => return Err(DecodeError::new(ORIGIN, channel, format!("unknown accepted side {other}"))),
+    };
+    let yes_bid = scalar("sellPrice")?;
+    let no_bid = scalar("buyPrice")?.map(|price| {
+        if price.is_zero() { Q::zero() } else { Q::one().sub(&price) }
+    });
     let qty = match inner
         .get("qtyDecimal")
         .or_else(|| inner.get("quantity"))
@@ -1342,13 +1369,15 @@ fn rfq_signal(channel: &str, obj: &Value, action: RfqAction) -> Result<Event, De
     let target_cost = match inner
         .get("cashOrderQty")
         .or_else(|| inner.get("cashOrderQtyDecimal"))
+        .or_else(|| inner.get("rfqCashOrderQty"))
         .filter(|v| !v.is_null())
     {
         Some(v) => Some(parse_q_value(ORIGIN, channel, "rfq.cashOrderQty", v)?),
         None => None,
     };
     let mut legs = Vec::new();
-    if let Some(arr) = inner.get("comboLegs").and_then(Value::as_array) {
+    if let Some(values) = inner.get("comboLegs").filter(|v| !v.is_null()) {
+        let arr = values.as_array().ok_or_else(|| DecodeError::new(ORIGIN, channel, "invalid combo legs"))?;
         for leg in arr {
             let Some(sym) = leg
                 .get("symbol")
@@ -1356,7 +1385,7 @@ fn rfq_signal(channel: &str, obj: &Value, action: RfqAction) -> Result<Event, De
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             else {
-                continue;
+                return Err(DecodeError::new(ORIGIN, channel, "combo leg missing its symbol"));
             };
             let leg_side = match leg.get("side").and_then(Value::as_str) {
                 Some("SIDE_BUY" | "ORDER_SIDE_BUY" | "BUY") => Some(Side::Buy),
@@ -1370,47 +1399,44 @@ fn rfq_signal(channel: &str, obj: &Value, action: RfqAction) -> Result<Event, De
                     ))
                 }
             };
+            let yes_settlement_value = leg.get("settlementPrice").filter(|v| !v.is_null())
+                .map(|v| parse_q_value(ORIGIN, channel, "settlementPrice", v)).transpose()?;
+            if yes_settlement_value.as_ref().is_some_and(|v| v.is_negative() || v.sub(&Q::one()).is_positive()) {
+                return Err(DecodeError::new(ORIGIN, channel, "combo settlement outside unit interval"));
+            }
             legs.push(RfqLegSelection {
                 event_id: None,
                 market_id: sym.to_owned(),
                 listing: Some(listing(sym)),
                 side: leg_side,
-                yes_settlement_value: None,
+                yes_settlement_value,
             });
         }
     }
-    let native_ts = inner
-        .get("updatedTime")
-        .or_else(|| inner.get("createdTime"))
-        .and_then(Value::as_str)
-        .and_then(|s| parse_rfc3339(ORIGIN, s));
-    let quote_id = inner
-        .get("quoteId")
-        .or_else(|| obj.get("quoteId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let has_details = quote_id.is_some()
-        || target_cost.is_some()
-        || !legs.is_empty()
-        || native_ts.is_some();
-    let details = if has_details {
-        Some(Box::new(RfqDetails {
-            quote_id,
-            legs,
-            target_cost,
-            native_ts,
-            ..RfqDetails::default()
-        }))
-    } else {
-        None
+    let native_ts = time("updatedTime")?.or(time("createdTime")?);
+    let details = RfqDetails {
+        quote_id,
+        tick_size,
+        native_ts,
+        legs,
+        target_cost,
+        yes_bid,
+        no_bid,
+        yes_qty: scalar("sellQtyDecimal")?,
+        no_qty: scalar("buyQtyDecimal")?,
+        confirmation_deadline: time("confirmationDeadline")?,
+        execution_deadline: time("executionDeadline")?,
+        order_id: text("creatorOrderId").map(str::to_owned),
+        requester_order_id: text("rfqCreatorOrderId").map(str::to_owned),
+        ..RfqDetails::default()
     };
+    let details = (details != RfqDetails::default()).then(|| Box::new(details));
     Ok(Event::RfqSignal {
         origin: ORIGIN.to_owned(),
         listing: listing(slug),
         rfq_id,
         action,
-        side: None,
+        side,
         qty,
         price,
         details,
@@ -1453,7 +1479,7 @@ mod tests {
         let page = br#"{"rfqs":[
             {"id":"rfq_1","symbol":"caoc-combo-1","qtyDecimal":"10","status":"RFQ_STATUS_OPEN",
              "createdTime":"2026-12-14T03:00:00Z","restRemainder":false,
-             "comboLegs":[{"symbol":"nfl-a","side":"SIDE_BUY"},{"symbol":"nfl-b","side":"SIDE_SELL"}]},
+             "comboLegs":[{"symbol":"nfl-a","side":"SIDE_BUY"},{"symbol":"nfl-b","side":"SIDE_SELL","settlementPrice":"0"}]},
             {"id":"rfq_2","symbol":"nfl-c","cashOrderQty":"25","status":"RFQ_STATUS_CLOSED"}
         ],"cursor":""}"#;
         let events = read(Reader::Rfqs, "rest/rfqs", "acct", 1, page).expect("page");
@@ -1466,6 +1492,8 @@ mod tests {
         assert!(matches!(action, RfqAction::Created));
         assert!(qty.as_ref() == Some(&Q::from_u64(10)));
         assert_eq!(details.legs.len(), 2);
+        assert!(details.legs[0].yes_settlement_value.is_none());
+        assert!(details.legs[1].yes_settlement_value == Some(Q::zero()));
         assert!(matches!(details.legs[0].side, Some(Side::Buy)) && matches!(details.legs[1].side, Some(Side::Sell)));
         assert_eq!(closed, "rfq_2");
         assert!(matches!(closed_action, RfqAction::Deleted));

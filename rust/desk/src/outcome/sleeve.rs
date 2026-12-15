@@ -160,6 +160,10 @@ pub struct SleeveLedger {
     pub sleeves: BTreeMap<Sleeve, SleeveStats>,
     /// Keep orders across restarts and late fills. Only keeper evidence retires them.
     pub pending_orders: BTreeMap<String, SleeveOrderRecord>,
+    /// Only bilateral quotes have a second contingent outcome. Both
+    /// outcomes retire on refusal or on selection of the opposite side.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    alternate_orders: BTreeMap<String, SleeveOrderRecord>,
     #[serde(with = "map_as_pairs")]
     pub order_id_map: BTreeMap<KeeperId, String>,
     #[serde(default, with = "map_as_pairs")]
@@ -189,10 +193,23 @@ impl SleeveLedger {
         Self::default()
     }
 
+    pub fn pending_sides(&self) -> impl Iterator<Item = &SleeveOrderRecord> {
+        self.pending_orders.values().chain(self.alternate_orders.values())
+    }
+
+    fn retire_order(&mut self, client: &str) {
+        self.pending_orders.remove(client);
+        self.alternate_orders.remove(client);
+    }
+
     /// Register an emitted `Act::Enter` order so subsequent fills, unwinds, settlements, and
     /// venue reward postings automatically feed `observe_episode`.
     pub fn register_order(&mut self, order: SleeveOrderRecord) {
-        if self.pending_orders.contains_key(&order.client_order_id) {
+        if let Some(entry) = self.pending_orders.get(&order.client_order_id) {
+            if entry.is_short_leg != order.is_short_leg && entry.origin == order.origin
+                && entry.account == order.account && entry.listing == order.listing {
+                self.alternate_orders.entry(order.client_order_id.clone()).or_insert(order);
+            }
             return;
         }
         if order.sleeve == Sleeve::LipQuoting && order.remaining_qty > MIN_LOT_QTY {
@@ -246,7 +263,7 @@ impl SleeveLedger {
                         && !client_order_id.is_empty()
                         && matches!(filled, Some(q) if q.is_zero())
                     {
-                        self.pending_orders.remove(client_order_id);
+                        self.retire_order(client_order_id);
                     }
                 }
                 Event::OrderDispatched {
@@ -259,7 +276,7 @@ impl SleeveLedger {
                         view::DispatchOutcome::PreSendRefused
                             | view::DispatchOutcome::VenueRejected
                     ) {
-                        self.pending_orders.remove(client_order_id);
+                        self.retire_order(client_order_id);
                     }
                 }
                 Event::Fill {
@@ -274,6 +291,11 @@ impl SleeveLedger {
                     fee,
                     ..
                 } => {
+                    if let Some(client) = view.client_order_id_for(origin, account, order_id) {
+                        self.order_id_map.insert(
+                            (origin.clone(), account.clone(), order_id.clone()), client.to_owned(),
+                        );
+                    }
                     self.observe_fill(
                         origin, account, listing, order_id, trade_id, *intent, price, qty, fee,
                     );
@@ -380,32 +402,28 @@ impl SleeveLedger {
             Some(id) => id.as_str(),
             None => order_id,
         };
-        let matched_cid = self
-            .pending_orders
-            .get(cid)
-            .filter(|o| {
+        let matched_meta = self.pending_orders.get_mut(cid).and_then(|entry| {
+            let matches = |o: &SleeveOrderRecord| {
                 o.origin == origin
                     && o.account == account
                     && o.listing == listing_key
                     && o.is_short_leg == is_short_leg
                     && o.is_buy == is_buy
-            })
-            .map(|o| o.client_order_id.clone());
-
-        let matched_meta = matched_cid.as_deref().and_then(|cid| {
-            let mut remove = false;
-            let meta = self.pending_orders.get_mut(cid).map(|ord| {
-                ord.remaining_qty = (ord.remaining_qty - qty_f).max(0.0);
-                if ord.remaining_qty <= MIN_LOT_QTY {
-                    remove = true;
-                }
-                (ord.sleeve, ord.predicted_return, ord.complement_scale)
-            });
-            if remove {
-                self.pending_orders.remove(cid);
+            };
+            if !matches(entry) {
+                self.alternate_orders.get(cid).filter(|other| matches(other))?;
+                *entry = self.alternate_orders.remove(cid)?;
+            } else {
+                self.alternate_orders.remove(cid);
             }
-            meta
+            entry.remaining_qty = (entry.remaining_qty - qty_f).max(0.0);
+            Some((entry.sleeve, entry.predicted_return, entry.complement_scale))
         });
+        if matched_meta.is_some() && self.pending_orders.get(cid)
+            .is_some_and(|entry| entry.remaining_qty <= MIN_LOT_QTY)
+        {
+            self.pending_orders.remove(cid);
+        }
 
         let lot_key: LotKey = (
             origin.to_owned(),
@@ -806,6 +824,41 @@ mod tests {
         assert!(!ledger.is_active(Sleeve::CryptoUpstream));
         assert!(ledger.is_active(Sleeve::LipQuoting));
         assert!(ledger.open_lots.is_empty());
+    }
+
+    #[test]
+    fn either_quote_side_survives_restart_until_first_fill() {
+        let listing = Agreement::of(Name::of(b"claim", b"combo"));
+        let mut ledger = SleeveLedger::new();
+        for is_short_leg in [false, true] {
+            ledger.register_order(SleeveOrderRecord {
+                client_order_id: "quote".into(),
+                origin: "test".into(),
+                account: "account".into(),
+                listing: scoped_key(listing.id()),
+                sleeve: Sleeve::MveRfq,
+                is_short_leg,
+                is_buy: true,
+                remaining_qty: 2.0,
+                limit: 1.0,
+                predicted_return: if is_short_leg { 0.5 } else { 0.25 },
+                complement_scale: Some(2.0),
+            });
+        }
+        let encoded = serde_json::to_vec(&ledger).unwrap();
+        for intent in [OrderIntent::BuyLong, OrderIntent::BuyShort] {
+            let mut restored: SleeveLedger = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(restored.digest(), ledger.digest());
+            restored.observe_fill("test", "account", &listing, "quote", "fill",
+                intent, &Q::one(), &Q::one(), &Q::zero());
+            let pending = &restored.pending_orders["quote"];
+            assert_eq!(restored.pending_sides().count(), 1);
+            assert_eq!(pending.is_short_leg, intent.is_short_leg());
+            assert_eq!(pending.remaining_qty, 1.0);
+            let lot = &restored.open_lots.values().next().unwrap()[0];
+            assert_eq!(lot.sleeve, Sleeve::MveRfq);
+            assert_eq!(lot.predicted_return, pending.predicted_return);
+        }
     }
 
     #[test]
