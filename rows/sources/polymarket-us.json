@@ -36,7 +36,7 @@
       "rest/orders": "custody",
       "rest/order": "custody",
       "rest/positions": "custody",
-      "rest/rfqs": "market",
+      "rest/rfqs": ["custody", "market"],
       "rest/incentives": "catalog",
       "rest/incentive_earnings": "custody"
     },
@@ -48,7 +48,7 @@
       ],
       "ws/private": [
         {"place": "custody", "bodies": ["accountBalancesSnapshot", "accountBalancesUpdate", "orderSubscriptionSnapshot", "orderSubscriptionUpdate", "positionSubscription"]},
-        {"place": "market", "bodies": ["rfqEvent"]},
+        {"place": ["custody", "market"], "bodies": ["rfqEvent"]},
         {"place": ["custody", "market", "catalog"], "bodies": ["error", "heartbeat", "subscription"]}
       ]
     }

@@ -801,9 +801,10 @@ mod tests {
             "kalshi", "ws/v2", 1, k_pyth
         ));
 
-        // PMUS: private WS (rfqCreated rolling vs orderSubscriptionUpdate & positionSubscription permanent)
+        // PMUS: custody binds a quote of ours to the RFQ it answers, so an RFQ event is kept, as are
+        // the account's own orders and positions.
         let p_rfq = br#"{"rfqEvent":{"rfqCreated":{"rfq":{"id":"r1","symbol":"slug-1","qtyDecimal":"10"}}}}"#;
-        assert!(frame_is_rolling_market_data(
+        assert!(!frame_is_rolling_market_data(
             &declared().expect("checked-in declarations"),
             "polymarket-us",
             "ws/private",

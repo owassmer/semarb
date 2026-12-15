@@ -460,8 +460,8 @@ pub enum Event {
         sending_ts: Option<UtcInstant>,
     },
     /// Request-for-quote (RFQ) or quote lifecycle signal on a listing (Kalshi `communications`,
-    /// PMUS `ws/private` `rfqEvent`, or REST RFQ polls). Public creations/deletions are rolling;
-    /// accepted/executed quotes are permanent.
+    /// PMUS `ws/private` `rfqEvent`, or REST RFQ polls). Every RFQ frame reaches custody, which
+    /// binds a quote of ours to the RFQ it answers, so it is kept like every custody record.
     RfqSignal {
         origin: String,
         listing: Agreement,
