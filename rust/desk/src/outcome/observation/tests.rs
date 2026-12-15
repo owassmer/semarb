@@ -434,6 +434,25 @@ fn first_publication_prices_and_leads_are_conditional_on_the_recorded_book() {
 }
 
 #[test]
+fn four_publications_before_the_first_whole_second_price_without_settling() {
+    // 0343Z, receipts 18956, 23213, 27084, 31978, decision 35903, then 37496.
+    let start=1_797_306_200_000_i64;
+    let mut head=Head::new(&risk());
+    let program=fixing(start+60_000);
+    for (millis,raw) in [(200,"45156.03"),(400,"45156.42"),(600,"45157.03"),(800,"45157.71")] {
+        head.observe(&spot(start+millis,&intake::forecast::number(raw).unwrap())).unwrap();
+        assert!(head.law(&program,&instant(start+199)).is_err());
+        let law=head.law(&program,&instant(start+millis)).unwrap().law;
+        assert_eq!(law.reference_ms,start+millis);
+        assert_eq!(law.n_observed,0);
+        assert!(law.exact_mean().is_none());
+    }
+    head.observe(&spot(start+1000,&intake::forecast::number("45152.78").unwrap())).unwrap();
+    let cut=head.law(&program,&instant(start+1009)).unwrap().law;
+    assert_eq!((cut.reference_ms,cut.n_observed),(start+1000,1));
+}
+
+#[test]
 fn recorded_range_terms_use_trimmed_terminal_values_and_the_native_scale() {
     let fixture:serde_json::Value=serde_json::from_slice(include_bytes!(
         "../../../../../rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json"
@@ -449,11 +468,21 @@ fn recorded_range_terms_use_trimmed_terminal_values_and_the_native_scale() {
     let scale=Q::from_u64(10);
     let markets=fixture["payload"]["events"][0]["markets"].as_array().unwrap();
     assert_eq!(folded.resolved_listings().len(),markets.len());
+    let mut joint=Joint::default();
     for listing in folded.resolved_listings() {
         let prediction=drivers::hypothesis::read(&listing,&head.paths,Some(&scale)).unwrap();
         assert_eq!(prediction.tail,12);
-        assert!(prediction.regions.is_some());
+        let at=file[100].ms;
+        let mut forecast=head.law(&prediction.fixing,&instant(at)).unwrap();
+        forecast.statistic=statistic::Statistic::at(&head.paths[&brti()],&forecast.law,at,prediction.tail,None).unwrap();
+        let listing_key=view::scoped_key(listing.agreement.id());
+        forecast.inferred_schedule=Some(("polymarket-us".into(),listing_key.0.clone()));
+        joint.add(brti(),forecast,&["polymarket-us".into()],listing_key,prediction.regions.unwrap(),0.0);
     }
+    let mut joint_laws=Vec::new();
+    joint.extend(&mut joint_laws,|reason|panic!("joint bucket refusal {reason}"));
+    assert!(!joint_laws.is_empty());
+    assert!(joint_laws.iter().all(|law| matches!(law,CredalLaw::World{at,..} if at.len()==markets.len())));
     let native=exact::name::Agreement::of(Scoped::of(b"polymarket-us market",
         markets[0]["slug"].as_str().unwrap().as_bytes()));
     let listing=folded.listing(&native).unwrap();

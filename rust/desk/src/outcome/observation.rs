@@ -649,8 +649,14 @@ impl Law {
         } else {
             u64::try_from((last_ms - first_ms) / sec_ms + 1).map_err(|_| "window length out of range")?
         };
-        let (last_sample, ref_point) = path
-            .point_at_or_before(at_ms)
+        // A publisher can start between settlement samples. Its most recent
+        // observation supplies the forecast anchor even before the first sample
+        // that is eligible to enter the fixing sum.
+        let (reference_ms, reference) = path
+            .point_at_or_before(at_ms).map(|(ms,point)|(ms,point.f))
+            .into_iter()
+            .chain(path.intermediate.range(..=at_ms).next_back().map(|(&ms,q)|(ms,q_f64(q))))
+            .max_by_key(|(ms,_)|*ms)
             .ok_or("no value of the series by the cut")?;
         let obs_hi = last_ms.min(at_ms);
         let n_observed = path.count_in(first_ms, obs_hi);
@@ -677,17 +683,13 @@ impl Law {
                 n_observed,
                 observed_sum: Some(q_sum),
                 observed_sum_f64: f_sum,
-                reference_ms: last_sample,
-                reference: ref_point.f,
+                reference_ms,
+                reference,
                 s2_lo: 0.0,
                 s2_hi: 0.0,
                 exposure_seconds: 0.0,
             });
         }
-        let (reference_ms, reference) = match path.intermediate.range(..=at_ms).next_back() {
-            Some((&ms, price)) if ms > last_sample => (ms, q_f64(price)),
-            Some(_) | None => (last_sample, ref_point.f),
-        };
         if !reference.is_finite() || reference <= 0.0 {
             return Err("log returns require a finite positive reference");
         }
@@ -1342,6 +1344,7 @@ impl Head {
             agreement,
             market: None,
             statistic: statistic::Statistic::default(),
+            inferred_schedule:None,
             risk: self.risk,
         })
     }
@@ -1461,7 +1464,7 @@ impl Head {
                         continue;
                     }
                 }};
-            let mut auth_err = if predicted.is_some() {drivers::CONTAMINATION} else {0.0};
+            let mut auth_err = 0.0;
             let mut measured = true;
             for authority in authorities {
                 if authority.validate().is_err() {
@@ -1497,6 +1500,7 @@ impl Head {
             let path = self.paths.get(&series).ok_or("observation: priced series missing")?;
             if let Some(p)=predicted.as_ref() {
                 calibrated.statistic=statistic::Statistic::at(path,&calibrated.law,at_ms,p.tail,p.running_maximum)?;
+                calibrated.inferred_schedule=Some((claim.origin.clone(),listing_key.0.clone()));
             }
             let price = drivers.price(&series, &calibrated.law);
             calibrated.market = price.model;
@@ -1751,6 +1755,9 @@ fn agrees(mean: &Q, stated: &Q, places: u32) -> bool {
 pub struct Calibrated {
     market: Option<super::upstream::Lognormal>,
     statistic: statistic::Statistic,
+    // All strikes determined by one publisher, sample program and collection
+    // procedure at this issuer share a single possible misreading of that rule.
+    inferred_schedule:Option<(String,Vec<u8>)>,
     pub law: Law,
     pub stratum: Stratum,
     pub agreement: Agreement,
@@ -1758,6 +1765,9 @@ pub struct Calibrated {
 }
 
 impl Calibrated {
+    pub(super) fn schedule_risk(&self) -> Option<(&(String,Vec<u8>),Q)> {
+        self.inferred_schedule.as_ref().map(|key|(key,up(drivers::CONTAMINATION)))
+    }
     pub(super) fn statistic_key(&self) -> (u64,Option<bool>) {
         self.statistic.key()
     }

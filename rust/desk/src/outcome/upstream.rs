@@ -80,7 +80,10 @@ pub(super) fn marginal(
     }
     // On measurement failure the entire fixing can move. Its probability bounds
     // lost mass once for any event, including both tails of a range.
-    let error = up(error).add(&up(calibrated.measurement()));
+    let mut error = up(error).add(&up(calibrated.measurement()));
+    if let Some((_,risk))=calibrated.schedule_risk(){
+        error=error.add(&risk);
+    }
     Ok(distinct
         .into_iter()
         .map(|outcome| {
@@ -114,6 +117,7 @@ struct Reading {
 struct Group {
     calibrated: Calibrated,
     readings: Vec<Reading>,
+    schedules:BTreeMap<(String,Vec<u8>),Q>,
 }
 
 type GroupKey = (Series, Program, (u64,Option<bool>));
@@ -131,13 +135,18 @@ impl Joint {
         regions: ClaimRegions,
         error: f64,
     ) {
+        let schedule=calibrated.schedule_risk().map(|(k,p)|(k.clone(),p));
         let group = self
             .0
             .entry((series, calibrated.law.program.clone(),calibrated.statistic_key()))
             .or_insert_with(|| Group {
                 calibrated,
                 readings: Vec::new(),
+                schedules:BTreeMap::new(),
             });
+        if let Some((key,risk))=schedule {
+            group.schedules.insert(key,risk);
+        }
         group.readings.push(Reading {
             claims: origins.iter().map(|o| (o.clone(), key.clone())).collect(),
             regions,
@@ -166,7 +175,8 @@ fn order(a: &Q, b: &Q) -> std::cmp::Ordering {
 
 impl Group {
     fn push_forward(self, laws: &mut Vec<Law>) -> Result<(), Refusal> {
-        let error = self.readings.iter().fold(up(self.calibrated.measurement()), |e, r| e.add(&r.error));
+        let common=self.schedules.values().fold(up(self.calibrated.measurement()), |e,risk|e.add(risk));
+        let error = self.readings.iter().fold(common, |e, r| e.add(&r.error));
         if error.compare(&Q::one()) != Cmp::Less {
             return Err("joint fixing measurement and authority errors cover the unit interval");
         }
