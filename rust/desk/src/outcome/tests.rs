@@ -1367,6 +1367,366 @@ mod decision {
             elapsed.as_millis()
         );
     }
+
+    #[test]
+    fn overlapping_fifteen_leg_combos_factor_without_cartesian_blowup_and_reject_incompatible_laws() {
+        use reading::formula::{Clock, Flow, FlowKey, Graph, Program, Requirement, ValueExpr as E};
+        use reading::semantic::egraph::{Allowed, ClaimKey, JointFactor, LoweredJointRelation, WallAuthority};
+
+        let (f, _, venue, base_settlement, lot, _, _) = eth_market();
+        let numeraire = scoped_key(base_settlement.asset.id());
+        let stamp = f.view().last_stamp().expect("stamp");
+        let now = f.view().current_utc().expect("now");
+        let empty_inv = Arc::new(LiquidityInventory::at(f.folded(), &now));
+        let bankroll = BankrollState::new(
+            numeraire.clone(),
+            vec![PoolAccount {
+                origin: "kalshi".into(),
+                account: "control".into(),
+                asset: numeraire.clone(),
+                available_cash: Q::from_u64(100),
+                numeraire_rate: Q::one(),
+                maintenance_floor: Q::zero(),
+            }],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("bankroll");
+        let make_key = |code: &str| {
+            let agr = exact::name::Agreement::of(exact::name::Scoped::of(b"kalshi market", code.as_bytes()));
+            scoped_key(agr.id())
+        };
+        let make_claim_key = |code: &str| ClaimKey {
+            registry: "kalshi market".into(),
+            code: code.into(),
+        };
+        let make_menu = |code: &str, sell_price: Option<Q>| -> Menu {
+            let key = make_key(code);
+            let mut settlement = (*base_settlement).clone();
+            settlement.listing = key.clone();
+            let settlement = Arc::new(settlement);
+            let domain = WorldDomain::compile(
+                vec![ClaimEntry {
+                    origin: "kalshi".into(),
+                    listing: key.clone(),
+                    venue: venue.clone(),
+                    settlement: settlement.clone(),
+                    admits_void_refund: false,
+                    close: None,
+                }],
+                &[],
+                &[],
+            )
+            .expect("single-claim 2-world domain");
+            let mut alternatives = vec![Alternative::hold()];
+            if let Some(limit) = sell_price {
+                let qty = lot.to_q().mul(&Q::from_u64(100));
+                let leg = Leg::claim(
+                    Order {
+                        origin: "kalshi".into(),
+                        listing: key.clone(),
+                        side: Side::Sell,
+                        mode: LimitMode::IOC,
+                        limit,
+                        quantity: qty,
+                        closing: false,
+                    },
+                    venue.clone(),
+                    settlement,
+                )
+                .expect("leg")
+                .in_account("control");
+                alternatives.push(
+                    Alternative::orders(ActKind::Take, vec![leg], vec![lot.clone()], Vec::new())
+                        .expect("alt"),
+                );
+            }
+            Menu::build(
+                1,
+                stamp,
+                now.clone(),
+                [0u8; 32],
+                numeraire.clone(),
+                domain,
+                empty_inv.clone(),
+                Arc::new(Vec::new()),
+                alternatives,
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("menu")
+        };
+        // Two overlapping 15-leg combos sharing L0 (32 claims total -> 3^30 Cartesian if merged!).
+        let mut menus = Vec::new();
+        for i in 0..30 {
+            menus.push(make_menu(&format!("LEG-{i}"), None));
+        }
+        let price_25c = Q::from_u64_ratio(Sign::Pos, 25, PosMag::from_u64(100).unwrap());
+        menus.push(make_menu("COMBO-A", Some(price_25c.clone())));
+        menus.push(make_menu("COMBO-B", Some(price_25c)));
+
+        let build_combo_graph = |n: usize| -> Program {
+            let mut expr = E::Input { name: "leg0".into() };
+            for i in 1..n {
+                expr = E::Mul {
+                    a: Box::new(expr),
+                    b: Box::new(E::Input {
+                        name: format!("leg{i}"),
+                    }),
+                };
+            }
+            let fk = FlowKey {
+                obligation: "pay".into(),
+                asset: (b"asset".to_vec(), b"USD".to_vec()),
+                observation: Clock::Event("settlement".into()),
+                due: Clock::Event("settlement".into()),
+            };
+            Program::new(Graph {
+                requirements: vec![Requirement {
+                    obligation: fk.obligation.clone(),
+                    when: E::Const { value: Q::one() },
+                    evidence: Vec::new(),
+                }],
+                flows: vec![Flow {
+                    key: fk,
+                    when: E::Const { value: Q::one() },
+                    amount: expr,
+                    evidence: Vec::new(),
+                }],
+            })
+        };
+        let mut claims_a: Vec<ClaimKey> = (0..15).map(|i| make_claim_key(&format!("LEG-{i}"))).collect();
+        claims_a.push(make_claim_key("COMBO-A"));
+        let mut claims_b: Vec<ClaimKey> = std::iter::once(0)
+            .chain(16..30)
+            .map(|i| make_claim_key(&format!("LEG-{i}")))
+            .collect();
+        claims_b.push(make_claim_key("COMBO-B"));
+        let lowered = LoweredJointRelation {
+            coordinate_classes: BTreeMap::new(),
+            claims: Vec::new(),
+            factors: vec![
+                JointFactor {
+                    claims: claims_a,
+                    allowed: Allowed::Function {
+                        program: build_combo_graph(15),
+                    },
+                    authorities: vec![WallAuthority::VenueEnforced {
+                        source: "kalshi declared legs".into(),
+                    }],
+                    declared_by: None,
+                    observation: None,
+                },
+                JointFactor {
+                    claims: claims_b,
+                    allowed: Allowed::Function {
+                        program: build_combo_graph(15),
+                    },
+                    authorities: vec![WallAuthority::VenueEnforced {
+                        source: "kalshi declared legs".into(),
+                    }],
+                    declared_by: None,
+                    observation: None,
+                },
+            ],
+            credal_factors: Vec::new(),
+            walls: Vec::new(),
+            credal_walls: Vec::new(),
+            normative_programs: Vec::new(),
+            unlowered: Vec::new(),
+        };
+        let mut kinds = BTreeMap::new();
+        let (mut credal, _) =
+            CredalSet::from_system_one(&lowered, &super::super::credal::source_risk(2), &mut kinds)
+                .expect("extract two 15-leg combination laws");
+        assert_eq!(credal.laws.len(), 2);
+        // Shared leg L0 has P(L0 = Yes) <= 0.10, forcing P(COMBO-A = Yes) <= 0.10 and P(COMBO-B = Yes) <= 0.10.
+        let ten_pct = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(10).unwrap());
+        credal.laws.push(Law::World {
+            at: vec![(
+                "kalshi".into(),
+                make_key("LEG-0"),
+                Resolution::Determined(Q::one()),
+            )],
+            lower: Q::zero(),
+            upper: ten_pct,
+        });
+        // Add full fill probability on both combo sell legs.
+        for menu in menus.iter().skip(30) {
+            let leg = &menu.alternatives[1].legs[0];
+            credal.laws.push(Law::Event {
+                parts: vec![Part {
+                    order: OrderRef::of(leg),
+                    filled: Some(true),
+                    paid: None,
+                }],
+                lower: Q::one(),
+                upper: Q::one(),
+            });
+        }
+        let scoped = Scoped {
+            cut: 1,
+            chain: [0u8; 32],
+            menus,
+            refusals: BTreeMap::new(),
+            timing: BTreeMap::new(),
+        };
+        let started = std::time::Instant::now();
+        let joint = assemble(&scoped, &bankroll, &credal, &BTreeMap::new()).expect("assemble");
+        let decision = decide(&joint).expect("decide overlapping combos");
+        assert!(started.elapsed().as_millis() < 2_000, "took {:?}", started.elapsed());
+        assert_eq!(decision.tier, Some(Tier::CredalGrowth));
+        assert!(decision.units[0].is_positive(), "COMBO-A sell should act");
+        assert!(decision.units[1].is_positive(), "COMBO-B sell should act");
+
+        // Adversarial: asserting P(COMBO-A = Yes) >= 0.25 while P(LEG-0 = Yes) <= 0.10 MUST be refused as infeasible.
+        let mut incompatible = credal.clone();
+        incompatible.laws.push(Law::World {
+            at: vec![(
+                "kalshi".into(),
+                make_key("COMBO-A"),
+                Resolution::Determined(Q::one()),
+            )],
+            lower: Q::from_u64_ratio(Sign::Pos, 25, PosMag::from_u64(100).unwrap()),
+            upper: Q::one(),
+        });
+        let bad_joint = assemble(&scoped, &bankroll, &incompatible, &BTreeMap::new()).expect("assemble bad");
+        assert!(
+            decide(&bad_joint).is_err(),
+            "incompatible combo vs shared-leg probability bounds must be rejected as infeasible"
+        );
+    }
+
+    #[test]
+    fn multi_scope_credal_rows_enforce_joint_law_without_cartesian_merge() {
+        let (f, _, venue, base_settlement, lot, _, _) = eth_market();
+        let numeraire = scoped_key(base_settlement.asset.id());
+        let stamp = f.view().last_stamp().expect("stamp");
+        let now = f.view().current_utc().expect("now");
+        let empty_inv = Arc::new(LiquidityInventory::at(f.folded(), &now));
+        let bankroll = BankrollState::new(
+            numeraire.clone(),
+            vec![PoolAccount {
+                origin: "kalshi".into(),
+                account: "control".into(),
+                asset: numeraire.clone(),
+                available_cash: Q::from_u64(100),
+                numeraire_rate: Q::one(),
+                maintenance_floor: Q::zero(),
+            }],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("bankroll");
+        let make_key = |code: &str| {
+            let agr = exact::name::Agreement::of(exact::name::Scoped::of(b"kalshi market", code.as_bytes()));
+            scoped_key(agr.id())
+        };
+        let sell_60c = Q::from_u64_ratio(Sign::Pos, 60, PosMag::from_u64(100).unwrap());
+        let make_menu = |code: &str| -> Menu {
+            let key = make_key(code);
+            let mut settlement = (*base_settlement).clone();
+            settlement.listing = key.clone();
+            let settlement = Arc::new(settlement);
+            let domain = WorldDomain::compile(
+                vec![ClaimEntry {
+                    origin: "kalshi".into(),
+                    listing: key.clone(),
+                    venue: venue.clone(),
+                    settlement: settlement.clone(),
+                    admits_void_refund: false,
+                    close: None,
+                }],
+                &[],
+                &[],
+            )
+            .expect("2-world domain");
+            let qty = lot.to_q().mul(&Q::from_u64(100));
+            let leg = Leg::claim(
+                Order {
+                    origin: "kalshi".into(),
+                    listing: key.clone(),
+                    side: Side::Sell,
+                    mode: LimitMode::IOC,
+                    limit: sell_60c.clone(),
+                    quantity: qty,
+                    closing: false,
+                },
+                venue.clone(),
+                settlement,
+            )
+            .expect("leg")
+            .in_account("control");
+            Menu::build(
+                1,
+                stamp,
+                now.clone(),
+                [0u8; 32],
+                numeraire.clone(),
+                domain,
+                empty_inv.clone(),
+                Arc::new(Vec::new()),
+                vec![
+                    Alternative::hold(),
+                    Alternative::orders(ActKind::Take, vec![leg], vec![lot.clone()], Vec::new())
+                        .expect("alt"),
+                ],
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("menu")
+        };
+        let menus = vec![make_menu("EXCL-A"), make_menu("EXCL-B")];
+        let mut credal = CredalSet::default();
+        // Multi-scope Law::Rows: P(at most one of EXCL-A, EXCL-B resolves Yes) >= 9/10.
+        let yes = Some(Resolution::Determined(Q::one()));
+        let no = Some(Resolution::Determined(Q::zero()));
+        credal.laws.push(Law::Rows {
+            claims: vec![make_key("EXCL-A"), make_key("EXCL-B")],
+            rows: vec![
+                vec![yes.clone(), no.clone()],
+                vec![no.clone(), yes.clone()],
+                vec![no.clone(), no],
+            ],
+            lower: Q::from_u64_ratio(Sign::Pos, 9, PosMag::from_u64(10).unwrap()),
+        });
+        for menu in &menus {
+            credal.laws.push(Law::Event {
+                parts: vec![Part {
+                    order: OrderRef::of(&menu.alternatives[1].legs[0]),
+                    filled: Some(true),
+                    paid: None,
+                }],
+                lower: Q::one(),
+                upper: Q::one(),
+            });
+        }
+        let scoped = Scoped {
+            cut: 1,
+            chain: [0u8; 32],
+            menus,
+            refusals: BTreeMap::new(),
+            timing: BTreeMap::new(),
+        };
+        let joint = assemble(&scoped, &bankroll, &credal, &BTreeMap::new()).expect("assemble");
+        assert_eq!(joint.problem.domain.atoms.len(), 3, "3 disjoint cross-scope JointAtoms");
+        let decision = decide(&joint).expect("decide cross-scope credal exclusivity");
+        assert_eq!(decision.tier, Some(Tier::CredalGrowth));
+        assert!(decision.units[0].is_positive() && decision.units[1].is_positive());
+
+        // Adversarial: forcing P(EXCL-A=Yes & EXCL-B=Yes) >= 1/4 contradicts P(not both Yes) >= 9/10.
+        let mut bad = credal.clone();
+        bad.laws.push(Law::World {
+            at: vec![
+                ("kalshi".into(), make_key("EXCL-A"), Resolution::Determined(Q::one())),
+                ("kalshi".into(), make_key("EXCL-B"), Resolution::Determined(Q::one())),
+            ],
+            lower: Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(4).unwrap()),
+            upper: Q::one(),
+        });
+        let bad_joint = assemble(&scoped, &bankroll, &bad, &BTreeMap::new()).expect("assemble bad");
+        assert!(decide(&bad_joint).is_err(), "contradictory multi-scope Law::Rows must be infeasible");
+    }
 }
 
 #[test]

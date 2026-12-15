@@ -289,31 +289,44 @@ impl WorldDomain {
         // The join: a claim two factors cover resolves alike in both.
         let mut assignments: Vec<Vec<Option<(Resolution, RuleBasisTag)>>> =
             vec![vec![None; n_claims]];
+        let mut assigned_cols = vec![false; n_claims];
         for (indices, rows) in &tables {
             // A combination's own terms resolve it only where its legs leave it open.
             if indices.len() == 1 && outputs.contains(&indices[0]) {
                 continue;
             }
-            let mut next = Vec::with_capacity(assignments.len() * rows.len());
+            let overlaps = indices.iter().any(|&c| assigned_cols[c]);
+            let mut next = Vec::new();
             let mut seen = BTreeSet::new();
             for prefix in &assignments {
                 for row in rows {
-                    let mut candidate = prefix.clone();
-                    let mut agrees = true;
-                    for (&claim_idx, val) in indices.iter().zip(row) {
-                        match &candidate[claim_idx] {
-                            Some((held, _)) if *held != val.0 => {
-                                agrees = false;
-                                break;
+                    if overlaps {
+                        let mut agrees = true;
+                        for (&claim_idx, val) in indices.iter().zip(row) {
+                            if let Some((held, _)) = &prefix[claim_idx] {
+                                if *held != val.0 {
+                                    agrees = false;
+                                    break;
+                                }
                             }
-                            Some(_) => {}
-                            None => candidate[claim_idx] = Some(val.clone()),
+                        }
+                        if !agrees {
+                            continue;
                         }
                     }
-                    if agrees && seen.insert(OrderedAssignment(candidate.clone())) {
+                    let mut candidate = prefix.clone();
+                    for (&claim_idx, val) in indices.iter().zip(row) {
+                        if candidate[claim_idx].is_none() {
+                            candidate[claim_idx] = Some(val.clone());
+                        }
+                    }
+                    if !overlaps || seen.insert(OrderedAssignment(candidate.clone())) {
                         next.push(candidate);
                     }
                 }
+            }
+            for &c in indices {
+                assigned_cols[c] = true;
             }
             assignments = next;
         }

@@ -163,8 +163,8 @@ impl Plan {
         });
         let remaining = dispatches.len();
         let (tx, rx) = sync_channel(remaining);
-        // A socket belongs to the next crossing, irrespective of which
-        // region triggers. The worker opens one at a time in crossing order.
+        // Each crossing takes the next socket, regardless of region order.
+        // A single tick can activate every funded entry before any reply.
         let (connections, ready) = (0..remaining).map(|_| sync_channel(1)).unzip();
         let work = Work {
             grant: grant.clone(),
@@ -179,13 +179,10 @@ impl Plan {
                 failed: false,
             },
         };
-        let batch = Batch {
-            packets: rx,
-            connections,
-        };
+        let batch = Batch { packets: rx };
         snapshot
             .prepare
-            .send(Some((work, batch)))
+            .send(Some((work, batch, connections)))
             .map_err(|_| "reaction reader stopped")?;
         Ok(Self { grant, grants })
     }
@@ -292,9 +289,15 @@ impl Work {
     }
 }
 
-type Registration = Option<(Work, Batch)>;
+type Connections = Vec<SyncSender<PreparedSubmission>>;
+type Registration = Option<(Work, Batch, Connections)>;
 
-fn consume(plans: Receiver<Registration>, current: Arc<AtomicU64>, dispatch: Sender<Batch>) {
+fn consume(
+    plans: Receiver<Registration>,
+    current: Arc<AtomicU64>,
+    dispatch: Sender<Batch>,
+    warm: Sender<Connections>,
+) {
     // The caller serializes WAL commits. Its active and pending policies
     // share this thread, each on its own cursor of the same mapped feed.
     let mut policies: Vec<Work> = Vec::with_capacity(2);
@@ -308,11 +311,9 @@ fn consume(plans: Receiver<Registration>, current: Arc<AtomicU64>, dispatch: Sen
             plans.try_recv()
         };
         match next {
-            Ok(Some((work, batch))) => {
-                // Open the single socket only after the reader is running.
-                // A failed WAL record cannot release any of these orders.
+            Ok(Some((work, batch, connections))) => {
                 policies.push(work);
-                if dispatch.send(batch).is_err() {
+                if warm.send(connections).is_err() || dispatch.send(batch).is_err() {
                     eprintln!("decide reaction submitter stopped");
                     return;
                 }
@@ -334,7 +335,6 @@ fn consume(plans: Receiver<Registration>, current: Arc<AtomicU64>, dispatch: Sen
 /// frame but never starts a second frame for an order the reader attempted.
 struct Batch {
     packets: Receiver<(Dispatch, Attempt)>,
-    connections: Vec<SyncSender<PreparedSubmission>>,
 }
 
 impl Batch {
@@ -344,18 +344,7 @@ impl Batch {
         current: &AtomicU64,
         replies: &Sender<(String, Timing, PendingReply)>,
     ) -> Result<(), &'static str> {
-        for ready in self.connections.into_iter().rev() {
-            match orders.prepare() {
-                Ok(socket) => {
-                    if ready.try_send(socket).is_err() {
-                        break;
-                    }
-                }
-                Err(reason) => eprintln!("decide reaction IPC preparation: {reason}"),
-            }
-            let Ok((packet, attempt)) = self.packets.recv() else {
-                break;
-            };
+        for (packet, attempt) in self.packets {
             let request = packet.exercise.request;
             let mut timing = packet.timing;
             let valid = || authorized(&request, current);
@@ -363,7 +352,9 @@ impl Batch {
                 Some(result) => result,
                 None => {
                     timing.ipc_begin_ns = clock::now().monotonic_ns;
-                    let socket = match attempt.connection.try_recv() {
+                    // Setup may have raced this tick. Only the worker can
+                    // wait for the slot, so no second connection overtakes it.
+                    let socket = match attempt.connection.recv() {
                         Ok(socket) if !socket.expired() => Ok(socket),
                         _ => orders.prepare(),
                     };
@@ -413,6 +404,26 @@ impl Handle {
         // mask. The reader acknowledges its own mask before the first plan.
         #[cfg(target_os = "linux")]
         let reader = placement::reserve_reader()?;
+        // Waiting for a crossing on the active policy must never delay
+        // connection setup for a replacement pending WAL acknowledgement.
+        let (warm, pending_connections) = channel::<Connections>();
+        let connector = Submitter::new(tape);
+        let warmer = thread::Builder::new()
+            .name("reaction-connect".into())
+            .spawn(move || {
+                for connections in pending_connections {
+                    for ready in connections.into_iter().rev() {
+                        match connector.prepare() {
+                            Ok(socket) => {
+                                // The reader may already have handed off a cold write.
+                                drop(ready.try_send(socket));
+                            }
+                            Err(reason) => eprintln!("decide reaction IPC preparation: {reason}"),
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
         let orders = Submitter::new(tape);
         let current = Arc::new(AtomicU64::new(0));
         let (prepare, plans) = channel();
@@ -449,7 +460,7 @@ impl Handle {
                     return;
                 }
                 if started.send(Ok(())).is_ok() {
-                    consume(plans, generation, dispatch);
+                    consume(plans, generation, dispatch, warm);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -458,7 +469,7 @@ impl Handle {
             current,
             feed,
             prepare,
-            threads: vec![consumer, submitter, feedback],
+            threads: vec![consumer, warmer, submitter, feedback],
         })
     }
 

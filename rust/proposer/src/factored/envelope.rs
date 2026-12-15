@@ -8,7 +8,8 @@
 //! mask, product of scopes, or coordinate-wise choice of a hostile law.
 
 use super::{
-    check_deadline, evaluate, hold_point, invalid, poorest, seed, FactoredProblem, WorstCase,
+    check_deadline, current_deadline, evaluate, hold_point, invalid, poorest, seed, with_deadline,
+    worker_threads, FactoredProblem, WorstCase,
 };
 use crate::qmath::{q_div, q_dot, q_lt, verdict_to_result, ProposerError};
 use crate::sparse_portfolio::{GrowingMaster, SparseSolution};
@@ -721,35 +722,66 @@ impl Search<'_> {
 }
 
 /// The continuous primal suggests an executable point. Only the
-/// checked LP objective bounds the face.
+/// checked LP objective bounds the face. Columns with nonpositive gradient
+/// and strictly nonnegative portfolio coefficients are identically zero at
+/// optimum (with nonnegative slack duals); projecting them out preserves the
+/// exact primal, dual prices, and objective while collapsing wide books.
 fn maximize(p: &FactoredProblem, gradient: &[Q], upper: &[Q]) -> Result<(Vec<Q>, Vec<Q>, Q)> {
     let d = &p.domain;
-    let mut matrix = p.portfolio_a.clone();
-    let mut b = p.portfolio_b.clone();
-    for (column, limit) in upper.iter().enumerate() {
-        let row = b.len();
-        b.push(limit.clone());
-        matrix.coefficients.push(SparseCoefficient {
-            row,
-            column,
-            value: Q::one(),
-        });
-        matrix.coefficients.push(SparseCoefficient {
-            row,
-            column: d.columns + row,
-            value: Q::one(),
-        });
+    let mut keep_col = vec![false; d.columns];
+    for (j, g) in gradient.iter().enumerate() {
+        if g.is_positive() {
+            keep_col[j] = true;
+        }
     }
-    matrix.rows = b.len();
-    matrix.columns = d.columns + matrix.rows;
-    let mut cost: Vec<Q> = gradient.iter().map(Q::neg).collect();
-    cost.resize(matrix.columns, Q::zero());
-    let lp = GrowingMaster::default().solve(&matrix, &b, &cost, d.columns)?;
-    let proposal = lp.primal[..d.columns]
-        .iter()
-        .map(|q| q.floored().floor.to_q())
-        .collect();
-    let prices = lp.dual[..p.portfolio_b.len()].iter().map(Q::neg).collect();
+    for e in &p.portfolio_a.coefficients {
+        if e.column < d.columns && e.value.is_negative() {
+            keep_col[e.column] = true;
+        }
+    }
+    let cols = eliminate::Index::keep(&keep_col);
+    let k = cols.old.len();
+    if k == 0 && p.portfolio_b.iter().all(|b| !b.is_negative()) {
+        return Ok((
+            vec![Q::zero(); d.columns],
+            vec![Q::zero(); p.portfolio_b.len()],
+            Q::zero(),
+        ));
+    }
+    let mut keep_row: Vec<bool> = p.portfolio_b.iter().map(Q::is_negative).collect();
+    for e in &p.portfolio_a.coefficients {
+        if e.column < d.columns && keep_col[e.column] {
+            keep_row[e.row] = true;
+        }
+    }
+    let rows = eliminate::Index::keep(&keep_row);
+    let mut reduced = Rows {
+        rhs: rows.select(&p.portfolio_b),
+        ..Rows::default()
+    };
+    for e in &p.portfolio_a.coefficients {
+        if e.column < d.columns && keep_col[e.column] {
+            reduced.add(rows.new[e.row], cols.new[e.column], e.value.clone());
+        }
+    }
+    for (i, &orig) in cols.old.iter().enumerate() {
+        let row = reduced.push(upper[orig].clone());
+        reduced.add(row, i, Q::one());
+    }
+    let cost: Vec<Q> = cols.old.iter().map(|&orig| gradient[orig].neg()).collect();
+    let (matrix, b, cost) = reduced.standard(cost);
+    let lp = match crate::sparse_portfolio::numerical::checked_face(&matrix, &b, &cost, k, false)? {
+        Some(face) => face,
+        None => GrowingMaster::default().solve(&matrix, &b, &cost, k)?,
+    };
+    let mut proposal = vec![Q::zero(); d.columns];
+    for (i, &orig) in cols.old.iter().enumerate() {
+        proposal[orig] = lp.primal[i].floored().floor.to_q();
+    }
+    let mut prices = vec![Q::zero(); p.portfolio_b.len()];
+    for (i, &orig) in rows.old.iter().enumerate() {
+        prices[orig] = lp.dual[i].neg();
+    }
     Ok((proposal, prices, lp.objective.neg()))
 }
 

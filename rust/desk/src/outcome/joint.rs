@@ -84,7 +84,11 @@ pub struct Joint {
     pub hold: Vec<Q>,
     /// The bankroll, in the numeraire, that wealth is counted in units of.
     pub bankroll: PosQ,
-    /// The precision of the comparison with holding, in bankroll units.
+    /// Exact power-of-two numeraire unit dividing every cash flow inside `problem.domain`.
+    /// Preserves log(W(x)/W(hold)) and solvency identically while eliminating multi-limb
+    /// dust denominators from bankroll sums across crypto/fiat pools.
+    pub wealth_scale: PosQ,
+    /// The precision of the comparison with holding, in wealth-scale units.
     pub precision: Q,
     /// Alternatives, orders and laws not in the problem, by reason.
     pub refusals: BTreeMap<String, u64>,
@@ -95,6 +99,45 @@ pub struct Joint {
     /// Latest stated release across all filled outcomes of each column.
     /// Unknown if a reachable release has no stated date.
     pub release: Vec<Option<Q>>,
+}
+
+impl Joint {
+    /// Exact native-depth conflict check against the assembled cut's inventory.
+    pub fn shared_depth_available(&self, units: &[Q]) -> Result<bool, String> {
+        if units.len() != self.columns.len() {
+            return Err("wrong portfolio dimension".into());
+        }
+        self.depth
+            .conflict(units)
+            .map(|c| c.is_empty())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Largest power of two at most `total` (or `2^-k <= total` when `total < 1`), so
+/// `total / scale` lies in `[1, 2)` while keeping a 1-limb denominator across all cash flows.
+fn power_of_two_scale(total: &PosQ) -> Result<PosQ, String> {
+    let target = total.to_q();
+    if target.compare(&Q::one()) != Cmp::Less {
+        let mut k = 0u32;
+        loop {
+            let next_k = k.checked_add(1).ok_or("wealth scale overflow")?;
+            let next = PosQ::whole(two_to(next_k)).to_q();
+            if next.compare(&target) == Cmp::Greater {
+                return Ok(PosQ::whole(two_to(k)));
+            }
+            k = next_k;
+        }
+    } else {
+        let mut k = 1u32;
+        loop {
+            let unit = PosQ::of(PosMag::one(), two_to(k));
+            if unit.to_q().compare(&target) != Cmp::Greater {
+                return Ok(unit);
+            }
+            k = k.checked_add(1).ok_or("wealth scale underflow")?;
+        }
+    }
 }
 
 /// Which certificate a decision to act rests on.
@@ -827,89 +870,373 @@ impl Credal {
     }
 }
 
-/// Bind the whole conjunction once. Even a claim with no executable
-/// orders can couple two traded claims through their common fixing.
+/// Bind `Law::World`, `Law::Rows` (single- or multi-scope), and certified `Law::Combination`
+/// Fréchet constraints once across scopes without materializing Cartesian world tables.
 fn world_events(
     scoped: &Scoped,
     laws: &[Law],
+    on_scope: &[Vec<usize>],
     rows: &mut Credal,
 ) -> Result<(Vec<JointAtom>, Vec<bool>), String> {
     let mut locations = BTreeMap::new();
+    let mut by_listing: BTreeMap<&Key, Vec<(usize, usize)>> = BTreeMap::new();
     for (s, menu) in scoped.menus.iter().enumerate() {
         for (i, claim) in menu.domain.claims.iter().enumerate() {
             locations
                 .entry((&claim.origin, &claim.listing))
                 .or_insert_with(Vec::new)
                 .push((s, i));
+            by_listing
+                .entry(&claim.listing)
+                .or_default()
+                .push((s, i));
         }
     }
     let mut needed = vec![false; scoped.menus.len()];
     let mut atoms = Vec::new();
     for law in laws {
-        let Law::World { at, lower, upper } = law else {
+        match law {
+            Law::World { at, lower, upper } => {
+                if lower.is_negative()
+                    || upper.compare(&Q::one()) == Cmp::Greater
+                    || lower.compare(upper) == Cmp::Greater
+                    || at.is_empty()
+                {
+                    return Err("invalid probability interval or empty settlement event".into());
+                }
+                if lower.is_zero() && *upper == Q::one() {
+                    continue;
+                }
+                let mut predicates = BTreeMap::new();
+                for (origin, listing, resolution) in at {
+                    let claims = locations
+                        .get(&(origin, listing))
+                        .ok_or_else(|| format!("unbound settlement event at {origin} {listing:?}"))?;
+                    for &(s, i) in claims {
+                        needed[s] = true;
+                        predicates
+                            .entry(s)
+                            .or_insert_with(Vec::new)
+                            .push((i, resolution));
+                    }
+                }
+                let tests: Vec<_> = predicates
+                    .into_iter()
+                    .map(|(scope, matches)| {
+                        let worlds = scoped.menus[scope]
+                            .domain
+                            .worlds
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, w)| matches.iter().all(|&(i, r)| w.resolutions[i] == *r))
+                            .map(|(i, _)| i)
+                            .collect();
+                        WorldTest { scope, worlds }
+                    })
+                    .collect();
+                let mut bind = |bound, coefficient: Q| {
+                    let row = rows.row(bound);
+                    if let [test] = tests.as_slice() {
+                        for &world in &test.worlds {
+                            rows.terms[test.scope].push(FactoredTerm {
+                                row,
+                                world,
+                                legs: Vec::new(),
+                                coefficient: coefficient.clone(),
+                            });
+                        }
+                    } else {
+                        atoms.push(JointAtom {
+                            row,
+                            coefficient,
+                            tests: tests.clone(),
+                        });
+                    }
+                };
+                if lower.is_positive() {
+                    bind(lower.clone(), Q::one());
+                }
+                if *upper != Q::one() {
+                    bind(upper.neg(), Q::one().neg());
+                }
+            }
+            Law::Rows {
+                claims,
+                rows: allowed_rows,
+                lower,
+            } => {
+                if !lower.is_positive() || allowed_rows.is_empty() {
+                    continue;
+                }
+                let mut by_scope: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+                for (k, key) in claims.iter().enumerate() {
+                    if let Some(locs) = by_listing.get(key) {
+                        for &(s, i) in locs {
+                            by_scope.entry(s).or_default().push((k, i));
+                        }
+                    }
+                }
+                if by_scope.is_empty() {
+                    continue;
+                }
+                if by_scope.len() == 1 {
+                    let (&s, held) = by_scope.iter().next().expect("single scope");
+                    let menu = &scoped.menus[s];
+                    let inside: Vec<usize> = (0..menu.domain.worlds.len())
+                        .filter(|&w| {
+                            let at = &menu.domain.worlds[w].resolutions;
+                            allowed_rows.iter().any(|row| {
+                                held.iter().all(|&(k, i)| match (&row[k], &at[i]) {
+                                    (Some(r), held_r) => r == held_r,
+                                    (None, Resolution::Determined(_)) => true,
+                                    (None, Resolution::VoidRefund | Resolution::Pending) => false,
+                                })
+                            })
+                        })
+                        .collect();
+                    needed[s] = true;
+                    let row = rows.row(lower.clone());
+                    for &w in &inside {
+                        rows.terms[s].push(FactoredTerm {
+                            row,
+                            world: w,
+                            legs: Vec::new(),
+                            coefficient: Q::one(),
+                        });
+                    }
+                } else {
+                    let scopes_list: Vec<(usize, Vec<(usize, usize)>)> =
+                        by_scope.into_iter().collect();
+                    let mut projected: Vec<Vec<WorldTest>> = Vec::new();
+                    for allowed in allowed_rows {
+                        let mut tests = Vec::with_capacity(scopes_list.len());
+                        let mut empty = false;
+                        for (s, held) in &scopes_list {
+                            let menu = &scoped.menus[*s];
+                            let worlds: Vec<usize> = (0..menu.domain.worlds.len())
+                                .filter(|&w| {
+                                    let at = &menu.domain.worlds[w].resolutions;
+                                    held.iter().all(|&(k, i)| match (&allowed[k], &at[i]) {
+                                        (Some(r), held_r) => r == held_r,
+                                        (None, Resolution::Determined(_)) => true,
+                                        (None, Resolution::VoidRefund | Resolution::Pending) => {
+                                            false
+                                        }
+                                    })
+                                })
+                                .collect();
+                            if worlds.is_empty() {
+                                empty = true;
+                                break;
+                            }
+                            tests.push(WorldTest { scope: *s, worlds });
+                        }
+                        if !empty && !projected.contains(&tests) {
+                            projected.push(tests);
+                        }
+                    }
+                    // Disjoint cross-scope rectangles sum without double-counting probability mass.
+                    let disjoint = (0..projected.len()).all(|a| {
+                        (a + 1..projected.len()).all(|b| {
+                            projected[a].iter().zip(&projected[b]).any(|(ta, tb)| {
+                                ta.worlds
+                                    .iter()
+                                    .all(|w| tb.worlds.binary_search(w).is_err())
+                            })
+                        })
+                    });
+                    if disjoint && !projected.is_empty() {
+                        for (s, _) in &scopes_list {
+                            needed[*s] = true;
+                        }
+                        let row = rows.row(lower.clone());
+                        for tests in projected {
+                            atoms.push(JointAtom {
+                                row,
+                                tests,
+                                coefficient: Q::one(),
+                            });
+                        }
+                    }
+                }
+            }
+            Law::Combination { .. }
+            | Law::Event { .. }
+            | Law::Accrual(_)
+            | Law::ConditionalFill { .. }
+            | Law::Contact { .. } => {}
+        }
+    }
+    // Second pass: certified combination laws `output = at_least(n - k, legs)` bound
+    // whenever `output` is active (has a column, holding, or upstream law).
+    for law in laws {
+        let Law::Combination {
+            output,
+            legs,
+            allowed_misses,
+        } = law
+        else {
             continue;
         };
-        if lower.is_negative()
-            || upper.compare(&Q::one()) == Cmp::Greater
-            || lower.compare(upper) == Cmp::Greater
-            || at.is_empty()
-        {
-            return Err("invalid probability interval or empty settlement event".into());
-        }
-        if lower.is_zero() && *upper == Q::one() {
+        let n = u64::try_from(legs.len()).map_err(|_| "combination leg count")?;
+        if n == 0 || *allowed_misses >= n {
             continue;
         }
-        let mut predicates = BTreeMap::new();
-        for (origin, listing, resolution) in at {
-            let claims = locations
-                .get(&(origin, listing))
-                .ok_or_else(|| format!("unbound settlement event at {origin} {listing:?}"))?;
-            for &(s, i) in claims {
-                needed[s] = true;
-                predicates
-                    .entry(s)
-                    .or_insert_with(Vec::new)
-                    .push((i, resolution));
-            }
+        let Some(out_locs) = by_listing.get(output) else {
+            continue;
+        };
+        let mut leg_locs = Vec::with_capacity(legs.len());
+        let mut all_present = true;
+        for (leg_key, target_yes) in legs {
+            let Some(locs) = by_listing.get(leg_key) else {
+                all_present = false;
+                break;
+            };
+            leg_locs.push((locs[0], *target_yes));
         }
-        let tests: Vec<_> = predicates
-            .into_iter()
-            .map(|(scope, matches)| {
-                let worlds = scoped.menus[scope]
-                    .domain
-                    .worlds
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, w)| matches.iter().all(|&(i, r)| w.resolutions[i] == *r))
-                    .map(|(i, _)| i)
-                    .collect();
-                WorldTest { scope, worlds }
-            })
-            .collect();
-        let mut bind = |bound, coefficient: Q| {
-            let row = rows.row(bound);
-            if let [test] = tests.as_slice() {
-                for &world in &test.worlds {
-                    rows.terms[test.scope].push(FactoredTerm {
-                        row,
-                        world,
-                        legs: Vec::new(),
-                        coefficient: coefficient.clone(),
-                    });
+        if !all_present {
+            continue;
+        }
+        for &(s_out, i_out) in out_locs {
+            let active_out = !on_scope[s_out].is_empty()
+                || !scoped.menus[s_out].holdings.is_empty()
+                || needed[s_out];
+            if !active_out {
+                continue;
+            }
+            needed[s_out] = true;
+            for &((s_leg, _), _) in &leg_locs {
+                needed[s_leg] = true;
+            }
+            let out_worlds = &scoped.menus[s_out].domain.worlds;
+            let mut out_yes = Vec::new();
+            let mut out_void = Vec::new();
+            for (w, pt) in out_worlds.iter().enumerate() {
+                match &pt.resolutions[i_out] {
+                    Resolution::Determined(v) if v.is_positive() => out_yes.push(w),
+                    Resolution::Determined(_) => {}
+                    Resolution::VoidRefund | Resolution::Pending => out_void.push(w),
                 }
-            } else {
-                atoms.push(JointAtom {
-                    row,
-                    coefficient,
-                    tests: tests.clone(),
+            }
+            let mut leg_sets = Vec::with_capacity(leg_locs.len());
+            for &((s_leg, i_leg), target_yes) in &leg_locs {
+                let mut hit = Vec::new();
+                let mut miss = Vec::new();
+                let mut undet = Vec::new();
+                for (w, pt) in scoped.menus[s_leg].domain.worlds.iter().enumerate() {
+                    match &pt.resolutions[i_leg] {
+                        Resolution::Determined(v) => {
+                            if v.is_positive() == target_yes {
+                                hit.push(w);
+                            } else {
+                                miss.push(w);
+                            }
+                        }
+                        Resolution::VoidRefund | Resolution::Pending => undet.push(w),
+                    }
+                }
+                leg_sets.push((s_leg, hit, miss, undet));
+            }
+            // Exact Fréchet lower bound (pointwise >= 1 in every admissible world,
+            // including partial voids/pending):
+            //   1[out=Yes|Void] + sum_i (1/(k+1) * 1[leg_i=miss] + 1[leg_i=undet]) >= 1
+            let miss_weight = Q::one().over(
+                Sign::Pos,
+                &PosQ::whole(PosMag::from_u64(*allowed_misses + 1).ok_or("positive")?),
+            );
+            let lower_row = rows.row(Q::one());
+            for &w in out_yes.iter().chain(&out_void) {
+                rows.terms[s_out].push(FactoredTerm {
+                    row: lower_row,
+                    world: w,
+                    legs: Vec::new(),
+                    coefficient: Q::one(),
                 });
             }
-        };
-        if lower.is_positive() {
-            bind(lower.clone(), Q::one());
-        }
-        if *upper != Q::one() {
-            bind(upper.neg(), Q::one().neg());
+            for (s_leg, _, miss, undet) in &leg_sets {
+                for &w in miss {
+                    rows.terms[*s_leg].push(FactoredTerm {
+                        row: lower_row,
+                        world: w,
+                        legs: Vec::new(),
+                        coefficient: miss_weight.clone(),
+                    });
+                }
+                for &w in undet {
+                    rows.terms[*s_leg].push(FactoredTerm {
+                        row: lower_row,
+                        world: w,
+                        legs: Vec::new(),
+                        coefficient: Q::one(),
+                    });
+                }
+            }
+            // Exact Fréchet upper bound(s) (pointwise >= 0 in every admissible world):
+            if *allowed_misses == 0 {
+                // For each leg i: 1[leg_i=hit] + sum_j 1[leg_j=undet] - 1[out=Yes] >= 0
+                for (s_leg, hit, _, _) in &leg_sets {
+                    let upper_row = rows.row(Q::zero());
+                    for &w in &out_yes {
+                        rows.terms[s_out].push(FactoredTerm {
+                            row: upper_row,
+                            world: w,
+                            legs: Vec::new(),
+                            coefficient: Q::one().neg(),
+                        });
+                    }
+                    for &w in hit {
+                        rows.terms[*s_leg].push(FactoredTerm {
+                            row: upper_row,
+                            world: w,
+                            legs: Vec::new(),
+                            coefficient: Q::one(),
+                        });
+                    }
+                    for (s_other, _, _, undet) in &leg_sets {
+                        for &w in undet {
+                            rows.terms[*s_other].push(FactoredTerm {
+                                row: upper_row,
+                                world: w,
+                                legs: Vec::new(),
+                                coefficient: Q::one(),
+                            });
+                        }
+                    }
+                }
+            } else {
+                // sum_i (1/(n-k) * 1[leg_i=hit] + 1[leg_i=undet]) - 1[out=Yes] >= 0
+                let hit_weight = Q::one().over(
+                    Sign::Pos,
+                    &PosQ::whole(PosMag::from_u64(n - *allowed_misses).ok_or("positive")?),
+                );
+                let upper_row = rows.row(Q::zero());
+                for &w in &out_yes {
+                    rows.terms[s_out].push(FactoredTerm {
+                        row: upper_row,
+                        world: w,
+                        legs: Vec::new(),
+                        coefficient: Q::one().neg(),
+                    });
+                }
+                for (s_leg, hit, _, undet) in &leg_sets {
+                    for &w in hit {
+                        rows.terms[*s_leg].push(FactoredTerm {
+                            row: upper_row,
+                            world: w,
+                            legs: Vec::new(),
+                            coefficient: hit_weight.clone(),
+                        });
+                    }
+                    for &w in undet {
+                        rows.terms[*s_leg].push(FactoredTerm {
+                            row: upper_row,
+                            world: w,
+                            legs: Vec::new(),
+                            coefficient: Q::one(),
+                        });
+                    }
+                }
+            }
         }
     }
     Ok((atoms, needed))
@@ -926,6 +1253,7 @@ pub fn assemble(
     rates: &BTreeMap<view::state::AccountKey, Q>,
 ) -> Result<Joint, String> {
     let total = bankroll.total_liquid_numeraire()?;
+    let scale = power_of_two_scale(&total)?;
     let mut refusals: BTreeMap<String, u64> = scoped.refusals.clone();
     let refuse = |r: &mut BTreeMap<String, u64>, reason: String| {
         *r.entry(reason).or_default() += 1;
@@ -935,7 +1263,6 @@ pub fn assemble(
     // Conditioning admission on a marginal would erase hedges and trades
     // whose surplus follows directly from the contract.
     let mut by_order = BTreeMap::new();
-    let mut common = Vec::new();
     for (i, law) in credal.laws.iter().enumerate() {
         let mut index = |order: &super::credal::OrderRef| {
             let key = order.key();
@@ -949,8 +1276,7 @@ pub fn assemble(
             }
             Law::Accrual(accrual) => index(&accrual.order),
             Law::ConditionalFill { order, .. } | Law::Contact { order, .. } => index(order),
-            Law::Rows { .. } => common.push(i),
-            Law::World { .. } => {} // Bound by world_events over all scopes.
+            Law::Rows { .. } | Law::World { .. } | Law::Combination { .. } => {} // Bound once by world_events.
         }
     }
     let matching = |leg: &Leg| {
@@ -1157,7 +1483,7 @@ pub fn assemble(
     let mut precision: Option<Q> = None;
     for column in &columns {
         for leg in &column.unit {
-            if let Some(v) = tick_value(bankroll, &total, leg) {
+            if let Some(v) = tick_value(bankroll, &scale, leg) {
                 precision = Some(match precision {
                     None => v,
                     Some(p) => p.min(&v),
@@ -1178,7 +1504,7 @@ pub fn assemble(
         bounds: Vec::new(),
         terms: vec![Vec::new(); scoped.menus.len()],
     };
-    let (mut atoms, needed) = world_events(scoped, &credal.laws, &mut credal_rows)?;
+    let (mut atoms, needed) = world_events(scoped, &credal.laws, &on_scope, &mut credal_rows)?;
     let mut scopes = Vec::with_capacity(scoped.menus.len());
     let mut kept: Vec<usize> = Vec::new();
     let mut release: Vec<Option<Q>> = vec![None; columns.len()];
@@ -1197,7 +1523,7 @@ pub fn assemble(
         let worlds = menu.domain.worlds.len();
         let mut base = Vec::with_capacity(worlds);
         for w in 0..worlds {
-            base.push(held_wealth(bankroll, &total, &clock, menu, w)?);
+            base.push(held_wealth(bankroll, &scale, &clock, menu, w)?);
         }
         let mut legs: Vec<FactoredLeg> = Vec::new();
         // Per leg of the scope: its column and the order.
@@ -1208,7 +1534,7 @@ pub fn assemble(
         for &c in &on_scope[s] {
             let mut latest: Option<Q> = Some(Q::zero());
             for (i,leg) in columns[c].unit.iter().enumerate() {
-                let (cash, last) = leg_profile(bankroll, &total, &clock, &menu.domain, leg)?;
+                let (cash, last) = leg_profile(bankroll, &scale, &clock, &menu.domain, leg)?;
                 latest = latest.zip(last).map(|(a, b)| a.max(&b));
                 legs.push(FactoredLeg { column: c, cash });
                 // Match a forecast against the order it was issued for,
@@ -1241,9 +1567,6 @@ pub fn assemble(
         // Preserve law and leg order. The key narrows the join while covers
         // still checks the issued size. A multipart law may index a leg twice.
         let mut applicable: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for &i in &common {
-            applicable.entry(i).or_default();
-        }
         for (l, (_, leg)) in orders.iter().enumerate() {
             for i in matching(leg) {
                 let candidates = applicable.entry(i).or_default();
@@ -1329,56 +1652,13 @@ pub fn assemble(
                             let value = in_numeraire(bankroll, world, &leg.origin, leg.account.as_deref(), asset, &part)?;
                             cash.push(
                                 discounted(&value, release.as_ref(), rate, &clock.precision)?
-                                    .over(Sign::Pos, &total),
+                                    .over(Sign::Pos, &scale),
                             );
                         }
                         accruals.push((l, FactoredLeg { column: *c, cash }, lower.clone()));
                     }
                 }
-                Law::World { .. } => {} // Already bound once by world_events.
-                Law::Rows {
-                    claims,
-                    rows,
-                    lower,
-                } => {
-                    // The law projected onto the claims this scope holds: the mass on the worlds
-                    // whose held claims resolve as some row has them is at least the factor's.
-                    let held: Vec<(usize, usize)> = claims
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(k, key)| {
-                            menu.domain
-                                .claims
-                                .iter()
-                                .position(|c| &c.listing == key)
-                                .map(|i| (k, i))
-                        })
-                        .collect();
-                    if held.is_empty() || !lower.is_positive() {
-                        continue;
-                    }
-                    let inside: Vec<usize> = (0..worlds)
-                        .filter(|&w| {
-                            let at = &menu.domain.worlds[w].resolutions;
-                            rows.iter().any(|row| {
-                                held.iter().all(|&(k, i)| match (&row[k], &at[i]) {
-                                    (Some(r), held_r) => r == held_r,
-                                    (None, Resolution::Determined(_)) => true,
-                                    (None, Resolution::VoidRefund | Resolution::Pending) => false,
-                                })
-                            })
-                        })
-                        .collect();
-                    let row = credal_rows.row(lower.clone());
-                    for &w in &inside {
-                        credal_rows.terms[s].push(FactoredTerm {
-                            row,
-                            world: w,
-                            legs: Vec::new(),
-                            coefficient: Q::one(),
-                        });
-                    }
-                }
+                Law::World { .. } | Law::Rows { .. } | Law::Combination { .. } => {} // Already bound once by world_events.
                 Law::Event {
                     parts,
                     lower,
@@ -1478,7 +1758,16 @@ pub fn assemble(
     }
     for (scope, &s) in scopes.iter_mut().zip(&kept) {
         let mut terms = std::mem::take(&mut credal_rows.terms[s]);
-        terms.sort_by_key(|t| (t.world, t.row));
+        terms.sort_by(|a, b| (a.world, a.row, &a.legs).cmp(&(b.world, b.row, &b.legs)));
+        terms.dedup_by(|next, prior| {
+            if next.world == prior.world && next.row == prior.row && next.legs == prior.legs {
+                prior.coefficient = prior.coefficient.add(&next.coefficient);
+                true
+            } else {
+                false
+            }
+        });
+        terms.retain(|t| !t.coefficient.is_zero());
         scope.terms = terms;
     }
 
@@ -1510,7 +1799,7 @@ pub fn assemble(
         problem: FactoredProblem {
             domain: FactoredDomain {
                 atoms,
-                free_wealth: free.over(Sign::Pos, &total),
+                free_wealth: free.over(Sign::Pos, &scale),
                 scopes,
                 bounds: credal_rows.bounds,
                 columns: native,
@@ -1525,6 +1814,7 @@ pub fn assemble(
         columns,
         hold,
         bankroll: total,
+        wealth_scale: scale,
         precision,
         refusals,
         pool_rows,

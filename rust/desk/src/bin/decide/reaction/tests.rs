@@ -53,20 +53,25 @@ fn receive(mut incoming: Incoming) -> PendingSubmission {
 
 #[test]
 fn recorded_crossing_reaches_the_order_socket_with_the_priced_guard_and_ioc_depth() {
-    exercise_crossing(false, false);
+    exercise_crossing(false, false, false);
 }
 
 #[test]
 fn a_take_across_two_levels_fires_on_the_publication_restoring_the_second_level() {
-    exercise_crossing(true, false);
+    exercise_crossing(true, false, false);
 }
 
 #[test]
 fn a_passive_price_enters_on_the_recorded_signal_with_its_book_guard() {
-    exercise_crossing(false, true);
+    exercise_crossing(false, true, false);
 }
 
-fn exercise_crossing(sweep: bool, passive: bool) {
+#[test]
+fn one_publication_can_use_two_prepared_sockets_before_the_first_reply() {
+    exercise_crossing(false, false, true);
+}
+
+fn exercise_crossing(sweep: bool, passive: bool, burst: bool) {
     let csv =
         include_str!("../../../../../../rows/evidence/fixtures/kalshi/cfbenchmarks_brti_0436Z.csv");
     let ticks: Vec<_> = csv
@@ -401,12 +406,19 @@ fn exercise_crossing(sweep: bool, passive: bool) {
     let mut wrong = order.clone();
     wrong.decision.as_mut().unwrap().menu[0] ^= 1;
     assert!(Plan::prepare(&mut snapshot, vec![wrong], &inputs, &mut source).is_err());
+    let mut orders = vec![order.clone()];
+    if burst {
+        let mut peer = order.clone();
+        peer.client_order_id.push_str("-second");
+        peer.decision.as_mut().unwrap().alternative = 1;
+        orders.push(peer);
+    }
     let mut made = crate::Made {
         plan: None,
-        requests: vec![order.clone()],
+        requests: orders.clone(),
         record: json!({
             "evidence": {"market": {"monotonic_ns": clock::now().monotonic_ns}},
-            "authorizations": [null]
+            "authorizations": vec![Value::Null; orders.len()]
         }),
         equity: Default::default(),
         at_ns: Q::zero(),
@@ -415,8 +427,8 @@ fn exercise_crossing(sweep: bool, passive: bool) {
     crate::conditional::prepare(&mut made, &mut source, &mut snapshot).unwrap();
     let plan = made.plan.take().unwrap();
     let live_record = made.record.clone();
-    made.requests.push(order.clone());
-    made.record["authorizations"] = json!([null]);
+    made.requests.clone_from(&orders);
+    made.record["authorizations"] = json!(vec![Value::Null; orders.len()]);
     crate::conditional::replay(&mut made, &priced_market, &live_record["market_cells"]).unwrap();
     assert_eq!(made.record, live_record);
     made.record["evidence"]["market"]["monotonic_ns"] = json!(start - 1);
@@ -431,6 +443,7 @@ fn exercise_crossing(sweep: bool, passive: bool) {
     handle.publish(2, Some(plan)).unwrap();
     assert!(handle.publish(2, None).is_err());
     let incoming = prewarmed(&socket);
+    let second = burst.then(|| prewarmed(&socket));
     publish(2);
     if sweep {
         publish_depth(6, asks.len());
@@ -456,6 +469,13 @@ fn exercise_crossing(sweep: bool, passive: bool) {
         grant["market_sha256"],
         json!(MarketRead::commitment(&exercise.reads))
     );
+    if let Some(second) = second {
+        let next = receive(second);
+        let other = view::encoding::decode_all::<Exercise>(&next.payload).unwrap();
+        assert!(other.request == orders[1]);
+        assert!(other.reads == exercise.reads);
+        next.reply(false, "second recorded control").unwrap();
+    }
     packet.reply(false, "recorded control").unwrap();
     handle.publish(4, None).unwrap();
     drop(handle);

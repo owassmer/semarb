@@ -68,6 +68,19 @@ pub(crate) fn check_deadline() -> Result<(), ProposerError> {
     Ok(())
 }
 
+/// Read the current thread's search deadline so scoped worker threads inherit the exact budget.
+pub(crate) fn current_deadline() -> Option<Instant> {
+    SEARCH_DEADLINE.with(Cell::get)
+}
+
+/// Available worker threads for deterministic parallel component and block solves.
+pub(crate) fn worker_threads() -> usize {
+    match std::thread::available_parallelism() {
+        Ok(n) => n.get(),
+        Err(_) => 1,
+    }
+}
+
 fn invalid(message: &str) -> ProposerError {
     ProposerError::InvalidInput(message.to_owned())
 }

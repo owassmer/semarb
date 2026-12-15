@@ -444,11 +444,47 @@ fn delivery_reach(
     Ok(lot_mul(&book.lot, &Rounding::Down.apply(&PosQ::one(), &count)))
 }
 
+/// No displayed claim take beyond this quantity can execute when no
+/// existing holding or working order releases collateral on the listing.
+/// Deeper levels carry strictly higher unit principal and nonnegative fees.
+fn claim_reach(
+    book: &LiveBook,
+    bankroll: &BankrollState,
+    side: Side,
+    touch: &Q,
+) -> Result<Q, String> {
+    let Venue::Claim(terms) = &*book.venue else {
+        return Err("claim reach requires a claim market".into());
+    };
+    let unit_principal = match terms.award_funding()? {
+        exact::funding::AwardFunding::Complement { full } => match side {
+            Side::Buy => touch.clone(),
+            Side::Sell => full.sub(touch),
+        },
+        exact::funding::AwardFunding::Premium { .. } => touch.clone(),
+    };
+    if !unit_principal.is_positive() {
+        return Err("nonpositive claim principal at touch".into());
+    }
+    let debit = unit_principal.mul(&book.lot.to_q());
+    let settlement = book.settlement.as_ref().ok_or("missing claim settlement")?;
+    let k = bankroll.pool_index(&book.origin, Some(&book.account), &scoped_key(settlement.asset.id()))?;
+    let pool = &bankroll.pools[k];
+    let headroom = pool.available_cash.sub(&pool.maintenance_floor);
+    if !headroom.is_positive() {
+        return Ok(Q::zero());
+    }
+    let count = proposer::qmath::q_div(&headroom, &debit).map_err(|e| e.to_string())?;
+    Ok(lot_mul(&book.lot, &Rounding::Down.apply(&PosQ::one(), &count)))
+}
+
 /// The conversion search also reads the touch even when a lot cannot
 /// be funded. Keep it, and let the same reservation rows reject the lot.
 fn order_reach(book: &LiveBook, bankroll: &BankrollState) -> Option<OrderReach> {
-    if !matches!(&*book.venue, Venue::Delivery(..)) || bankroll.working_orders.iter().any(|w| {
+    if bankroll.working_orders.iter().any(|w| {
         w.origin == book.origin && w.listing == book.agreement
+    }) || bankroll.holdings.iter().any(|h| {
+        h.origin == book.origin && h.holding.listing == book.key
     }) {
         return None;
     }
@@ -459,7 +495,11 @@ fn order_reach(book: &LiveBook, bankroll: &BankrollState) -> Option<OrderReach> 
         let touch = round.apply(&book.tick, &first.price);
         // Without a principal bound retain every level for the normal
         // order validation, which reports the binding error.
-        match delivery_reach(book, bankroll, side, &touch) {
+        let bound = match &*book.venue {
+            Venue::Delivery(..) => delivery_reach(book, bankroll, side, &touch),
+            Venue::Claim(..) => claim_reach(book, bankroll, side, &touch),
+        };
+        match bound {
             Ok(q) => Some(q.max(&first.qty)),
             Err(_) => None,
         }
@@ -994,7 +1034,7 @@ fn scope_factors(
     lowered: &LoweredJointRelation,
     factors_by_claim: &BTreeMap<Key, Vec<usize>>,
     claims: &[ClaimEntry],
-    refusals: &mut BTreeMap<String, u64>,
+    _refusals: &mut BTreeMap<String, u64>,
 ) -> Result<Vec<ScopeFactor>, String> {
     let mut candidate_factors: BTreeSet<usize> = BTreeSet::new();
     for c in claims {
@@ -1043,10 +1083,10 @@ fn scope_factors(
                 });
             }
             Allowed::Function { program } => {
+                // Multi-leg combinations are lowered across separate factored scopes via
+                // linear Fréchet constraints in `joint::assemble`; only emit a local
+                // `ScopeFactor::Function` when all claims already cohabit one scope.
                 if held.len() != factor.claims.len() {
-                    *refusals
-                        .entry("system one: a combination whose legs the scope does not all hold".into())
-                        .or_default() += 1;
                     continue;
                 }
                 out.push(ScopeFactor::Function {
@@ -1291,7 +1331,14 @@ impl Scoped {
                 equivalent.push(i);
             }
         }
-        for factor in lowered.factors.iter().chain(&lowered.credal_factors) {
+        // Only certified row-relations (`Allowed::Rows`) merge claims into a shared
+        // `WorldDomain`. Multi-leg combinations (`Allowed::Function`) and credal
+        // factors (`credal_factors`) stay factored across separate scopes and bind
+        // via linear Fréchet / `JointAtom` rows in `joint::assemble` (zero 3^N blowup).
+        for factor in &lowered.factors {
+            if !matches!(factor.allowed, Allowed::Rows(_)) {
+                continue;
+            }
             let mut first: Option<usize> = None;
             for claim in &factor.claims {
                 for &i in claim_nodes.get(&claim_key(claim)).into_iter().flatten() {
@@ -1647,6 +1694,18 @@ impl Scoped {
                         (Venue::Delivery(..), Some(level)) => {
                             let touch = round.apply(&m.tick, &level.price);
                             match delivery_reach(m, bankroll, side, &touch) {
+                                Ok(cap) => Some(cap),
+                                Err(reason) => {
+                                    refuse(format!("take: no principal bound at touch: {reason}"));
+                                    None
+                                }
+                            }
+                        }
+                        (Venue::Claim(..), Some(level))
+                            if holdings.is_empty() && working.is_empty() =>
+                        {
+                            let touch = round.apply(&m.tick, &level.price);
+                            match claim_reach(m, bankroll, side, &touch) {
                                 Ok(cap) => Some(cap),
                                 Err(reason) => {
                                     refuse(format!("take: no principal bound at touch: {reason}"));

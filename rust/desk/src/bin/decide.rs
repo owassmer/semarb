@@ -1283,7 +1283,7 @@ fn economics(
                 &joint.hold,
                 chosen,
             ).map_err(|error| error.to_string())?;
-            Some(lower.mul(&joint.bankroll.to_q()))
+            Some(lower.mul(&joint.wealth_scale.to_q()))
         }
         _ => None,
     };
