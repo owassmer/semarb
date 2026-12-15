@@ -359,6 +359,7 @@ struct Started {
 /// The world state the fold holds, for a reader on another thread of this process.
 #[derive(Clone)]
 pub struct Ledger {
+    pub(crate) demand: Arc<OnceLock<mpsc::Sender<crate::feeds::Demand>>>,
     reads: mpsc::Sender<Read>,
     nudge: Nudge,
     writer: Arc<TapeWriter>,
@@ -871,6 +872,7 @@ fn launch(
         Applier::Custody => ("custody-applier", exact.and_then(|ledger| ledger.cells.clone())),
     };
     let ledger = Ledger {
+        demand: Arc::new(OnceLock::new()),
         reads,
         nudge: tap.nudger(),
         writer: Arc::clone(&writer),
@@ -946,7 +948,7 @@ fn apply(
     let outcome = match plane {
         Applier::Exact { separate_custody, cells, .. } => follow(
             &mut publisher, writer, tap, &asked, lag, &ledger.undecoded, steps, marks,
-            ledger.guards, cells, !separate_custody, stop,
+            ledger.guards, cells, !separate_custody, &ledger.demand, stop,
         ),
         Applier::Custody => follow_custody(
             &mut publisher, writer, tap, &asked, lag, &ledger.undecoded, steps, marks,
@@ -1234,6 +1236,7 @@ fn follow(
     guards: Arc<GuardBook>,
     cells: Arc<Cells>,
     origins: bool,
+    demand: &OnceLock<mpsc::Sender<crate::feeds::Demand>>,
     stop: &StopSignal,
 ) -> Result<(), String> {
     let note = |env: &Envelope, refused: Option<&codec::DecodeError>| {
@@ -1352,6 +1355,13 @@ fn follow(
                     };
                     if live {
                         lag.record(&env);
+                        if let Some(tx) = demand.get() {
+                            if let Err(reason) = crate::feeds::Demand::publish(tx, publisher.view(), &outcome.transition) {
+                                if !stop.is_stopped() {
+                                    break Err(reason.to_owned());
+                                }
+                            }
+                        }
                     }
                     note(&env, outcome.decode_error.as_ref());
                     for line in pools.after(publisher.view(), &outcome.transition, live) {
