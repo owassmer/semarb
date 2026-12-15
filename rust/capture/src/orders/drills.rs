@@ -4197,6 +4197,25 @@ mod plane1_custody_drills {
             "submission refused: decision_market_changed");
         bytes.clear();
         view::encoding::GrantTrigger::write(&mut bytes, seq.0, 0, order.deadline_monotonic_ns, &exercise.reads);
+        // A deferred HTTP or quota retry must reuse the original allocation,
+        // even when an earlier admission still holds the exercise.
+        {
+            use view::encoding::GrantTrigger;
+            let slot = publication.grants.lock().unwrap().slot(seq.0, 0).unwrap().clone();
+            let trigger = GrantTrigger::decode(&bytes).unwrap().unwrap();
+            let bound = slot.exercise(&trigger).unwrap();
+            assert!(*bound == exercise);
+            let mut other = Vec::new();
+            let mut changed = exercise.reads.clone();
+            changed[0].cut ^= 1;
+            GrantTrigger::write(&mut other, seq.0, 0, order.deadline_monotonic_ns, &changed);
+            let changed = GrantTrigger::decode(&other).unwrap().unwrap();
+            assert!(matches!(slot.exercise(&changed), Err("grant_witness_changed")));
+            GrantTrigger::write(&mut other, seq.0, 0, order.deadline_monotonic_ns - 1, &exercise.reads);
+            let shortened = GrantTrigger::decode(&other).unwrap().unwrap();
+            assert!(matches!(slot.exercise(&shortened), Err("grant_witness_changed")));
+            assert!(std::sync::Arc::ptr_eq(&bound, &slot.exercise(&trigger).unwrap()));
+        }
         let take_ack = submitter
             .send(&bytes)
             .expect("taking order on unpinned KXKA must pin via catalog and admit via SHM cell");
