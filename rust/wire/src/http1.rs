@@ -58,6 +58,7 @@ pub struct HttpConnection {
     tls: StreamOwned<ClientConnection, Stamped>,
     host: String,
     buf: Vec<u8>,
+    req_buf: Vec<u8>,
     closed: bool,
 }
 
@@ -89,6 +90,8 @@ impl HttpConnection {
             tls,
             host: host.to_owned(),
             buf: Vec::with_capacity(16 * 1024),
+            // classified(measured_machine): initial capacity for reusable HTTP/1.1 order request buffer
+            req_buf: Vec::with_capacity(512),
             closed: false,
         })
     }
@@ -234,6 +237,7 @@ impl HttpConnection {
         probe: &mut WriteProbe,
     ) -> io::Result<PendingResponse> {
         self.tls.sock.socket().set_nonblocking(true)?;
+        crate::tcp::arm_quickack(&self.tls.sock);
         let (_, sent) = self.send_request(method, target, headers, body, stop, Some(probe));
         sent?;
         Ok(PendingResponse {
@@ -274,23 +278,23 @@ impl HttpConnection {
         let has_connection_hdr = headers
             .iter()
             .any(|h| h.name.eq_ignore_ascii_case("connection"));
-        let mut req = Vec::with_capacity(512);
+        self.req_buf.clear();
         if let Err(err) = (|| -> io::Result<()> {
-            write!(req, "{method} {target} HTTP/1.1\r\n")?;
-            write!(req, "Host: {}\r\n", self.host)?;
-            write!(req, "Accept: application/json\r\n")?;
+            write!(self.req_buf, "{method} {target} HTTP/1.1\r\n")?;
+            write!(self.req_buf, "Host: {}\r\n", self.host)?;
+            write!(self.req_buf, "Accept: application/json\r\n")?;
             if !has_connection_hdr {
-                write!(req, "Connection: keep-alive\r\n")?;
+                self.req_buf.extend_from_slice(b"Connection: keep-alive\r\n");
             }
             for h in headers {
-                write!(req, "{}: {}\r\n", h.name, h.value)?;
+                write!(self.req_buf, "{}: {}\r\n", h.name, h.value)?;
             }
             if let Some(payload) = body {
-                write!(req, "Content-Length: {}\r\n", payload.len())?;
+                write!(self.req_buf, "Content-Length: {}\r\n", payload.len())?;
             }
-            req.extend_from_slice(b"\r\n");
+            self.req_buf.extend_from_slice(b"\r\n");
             if let Some(payload) = body {
-                req.extend_from_slice(payload);
+                self.req_buf.extend_from_slice(payload);
             }
             Ok(())
         })() {
@@ -326,12 +330,14 @@ impl HttpConnection {
 
         let (attempted, write) = match probe {
             Some(p) => {
-                let result = p.send(&mut self.tls, &req, stop);
+                let result = p.send(&mut self.tls, &self.req_buf, stop);
                 (p.attempt().is_some(), result)
             }
             None => (
                 true,
-                self.tls.write_all(&req).and_then(|()| self.tls.flush()),
+                self.tls
+                    .write_all(&self.req_buf)
+                    .and_then(|()| self.tls.flush()),
             ),
         };
         if let Err(err) = write {
@@ -363,6 +369,7 @@ impl HttpConnection {
         let n = self.tls.read(&mut tmp)?;
         // Never discard already-received bytes when `n > 0`.
         if n > 0 {
+            crate::tcp::arm_quickack(&self.tls.sock);
             self.buf.extend_from_slice(&tmp[..n]);
         }
         Ok(n)

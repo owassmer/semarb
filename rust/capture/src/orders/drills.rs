@@ -4420,3 +4420,288 @@ mod plane1_custody_drills {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod order_fast_path_drills {
+    use super::*;
+    use crate::orders::{
+        admit_prepared_with_overlay_and_cell, admit_with_overlay_and_cell, audit,
+        prepare_request_bytes, wire_request, write_guard_cancel_wal_bytes,
+        write_prepared_wal_bytes, Local,
+    };
+    use codec::order_wire::CancelTemplate;
+    use exact::name::{Agreement, Scoped};
+    use exact::num::{PosMag, Sign, Q};
+    use tape::clock;
+    use tape::record::Direction;
+    use tape::retention::StorageClass;
+    use view::{Act, OrderIntent, OrderRequest};
+
+    fn ratio(numer: u64, denom: u64) -> Q {
+        Q::from_u64_ratio(Sign::Pos, numer, PosMag::from_u64(denom).expect("nonzero"))
+    }
+
+    #[test]
+    fn direct_byte_order_and_cancel_fast_path_matches_value_path_and_measures_latency() {
+        let dir = scratch("order-fast-path");
+        let _ = fs::remove_dir_all(&dir);
+        let (cfg, _listener, _server_cfg) = seed(&dir);
+        let run_id = clock::now().wall_ns;
+        let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
+        writer
+            .append_durable(Record::Began {
+                run_id,
+                monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            })
+            .expect("began");
+        let bundle =
+            codec::provenance::load_scoped_bundle(&loopback_sources(), |origin| origin == "kalshi")
+                .expect("loopback bundle");
+        for source in bundle.frames {
+            writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 99,
+                        origin: source.origin,
+                        channel: source.channel,
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload: source.payload,
+                    },
+                    StorageClass::Permanent,
+                )
+                .expect("bundle frame");
+        }
+        writer
+            .append_durable(Record::Word {
+                said: "Review 4 fast-path parity & latency drill".to_owned(),
+                at: "2026-12-15T00:50:00Z".to_owned(),
+                given_in: "order-fast-path-drill".to_owned(),
+                acting: vec!["kalshi".to_owned()],
+                withdrawn_bound: None,
+            })
+            .expect("word");
+        writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 1,
+                    origin: "kalshi".to_owned(),
+                    channel: "rest/series".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: json!({
+                        "series": {
+                            "ticker": "SERFAST1",
+                            "fee_type": "quadratic",
+                            "fee_multiplier": 1
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                },
+                StorageClass::Permanent,
+            )
+            .expect("series frame");
+        writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 1,
+                    origin: "kalshi".to_owned(),
+                    channel: "rest/events".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: json!({
+                        "events": [{
+                            "event_ticker": "EVFAST1",
+                            "series_ticker": "SERFAST1",
+                            "markets": [{
+                                "ticker": "KXFAST1",
+                                "event_ticker": "EVFAST1",
+                                "notional_value_dollars": "1.0000",
+                                "fractional_trading_enabled": true,
+                                "price_ranges": [{
+                                    "start": "0.0000",
+                                    "end": "1.0000",
+                                    "step": "0.0100"
+                                }]
+                            }]
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                },
+                StorageClass::Permanent,
+            )
+            .expect("events frame");
+        let _ = writer.close("seed-fast-path");
+
+        let mut fold = intake::Fold::with_blob_store(tape::blob::BlobStore::for_tape_dir(&dir));
+        let mut reader = tape::store::TapeReader::open(&dir).expect("reader");
+        while let Some(env) = reader.read_next().expect("read") {
+            let _ = fold.take(&env);
+        }
+        let folded = fold.folded().clone();
+        let kx = Agreement::of(Scoped::of(b"kalshi market", b"KXFAST1"));
+        let now = clock::now();
+        let acct = cfg.credentials.account_id("kalshi").to_owned();
+        let host = cfg
+            .host_overrides
+            .get("kalshi")
+            .cloned()
+            .expect("kalshi host override");
+        let local = Local {
+            wall_ns: now.wall_ns,
+            monotonic_ns: now.monotonic_ns,
+            host: Some(host.clone()),
+            credential_account: acct,
+            credentialed: true,
+            sessions: std::collections::BTreeMap::new(),
+        };
+        let req = OrderRequest {
+            client_order_id: "fast-enter-1".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: None,
+            act: Act::Enter {
+                listing: kx,
+                intent: OrderIntent::BuyLong,
+                quantity: Q::from_u64(2),
+                limit: ratio(45, 100),
+                immediate: false,
+                post_only: true,
+            },
+            deadline_monotonic_ns: now.monotonic_ns + 5_000_000_000,
+            decision: None,
+            guards: Vec::new(),
+        };
+
+        // 1. Exact parity between direct-byte fast path and legacy `serde_json::Value` path.
+        let legacy_val = wire_request(&folded, &req, &local).expect("legacy wire_request");
+        let legacy_admitted =
+            admit_with_overlay_and_cell(&folded, &[], &legacy_val, &local, None)
+                .expect("legacy admit");
+        let prep = prepare_request_bytes(&folded, &req, &local).expect("direct-byte prepare");
+        let fast_admitted =
+            admit_prepared_with_overlay_and_cell(&folded, &[], &prep, &local, None)
+                .expect("direct-byte admit");
+
+        assert_eq!(fast_admitted.method, legacy_admitted.method);
+        assert_eq!(fast_admitted.target, legacy_admitted.target);
+        assert_eq!(fast_admitted.asset, legacy_admitted.asset);
+        assert_eq!(fast_admitted.worst_debit, legacy_admitted.worst_debit);
+        assert_eq!(fast_admitted.worst_loss, legacy_admitted.worst_loss);
+        assert!(fast_admitted.effective_debit == legacy_admitted.effective_debit);
+        let parsed_fast_body: serde_json::Value =
+            serde_json::from_slice(&prep.body_bytes).expect("valid JSON wire body");
+        assert_eq!(parsed_fast_body, legacy_val["body"]);
+
+        // Direct-byte WAL payload parses into the exact `audit::Reading` struct with zero drift.
+        let wal_bytes = write_prepared_wal_bytes(
+            &prep,
+            false,
+            fast_admitted.liquidity.as_ref(),
+            fast_admitted.cut,
+            local.wall_ns,
+            local.monotonic_ns,
+            &host,
+            None,
+            None,
+        )
+        .expect("wal bytes");
+        let wal_val: serde_json::Value =
+            serde_json::from_slice(&wal_bytes).expect("valid WAL JSON");
+        assert_eq!(wal_val["method"], legacy_admitted.method);
+        assert_eq!(wal_val["target"], legacy_admitted.target);
+        assert_eq!(wal_val["body"], legacy_val["body"]);
+        assert_eq!(
+            wal_val["liquidity"],
+            fast_admitted
+                .liquidity
+                .as_ref()
+                .expect("liquidity")
+                .encoded()
+                .expect("encode reservation")
+        );
+        let reading: audit::Reading =
+            serde_json::from_value(wal_val["admitted"].clone()).expect("audit::Reading parses");
+        assert_eq!(reading.cut, fast_admitted.cut);
+
+        // 2. Latency measurement: 200 iterations of direct-byte enter vs legacy path + guard cancel.
+        let mut legacy_enter_ns = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let t0 = Instant::now();
+            let v = wire_request(&folded, &req, &local).expect("legacy prep");
+            let _adm =
+                admit_with_overlay_and_cell(&folded, &[], &v, &local, None).expect("legacy admit");
+            let body_bytes = v["body"].to_string().into_bytes();
+            std::hint::black_box(&body_bytes);
+            legacy_enter_ns.push(t0.elapsed().as_nanos());
+        }
+        legacy_enter_ns.sort_unstable();
+
+        let mut fast_enter_ns = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let t0 = Instant::now();
+            let p = prepare_request_bytes(&folded, &req, &local).expect("prep");
+            let adm = admit_prepared_with_overlay_and_cell(&folded, &[], &p, &local, None)
+                .expect("admit");
+            let wal = write_prepared_wal_bytes(
+                &p,
+                false,
+                adm.liquidity.as_ref(),
+                adm.cut,
+                local.wall_ns,
+                local.monotonic_ns,
+                &host,
+                None,
+                None,
+            )
+            .expect("wal");
+            std::hint::black_box(&wal);
+            fast_enter_ns.push(t0.elapsed().as_nanos());
+        }
+        fast_enter_ns.sort_unstable();
+
+        let tpl = CancelTemplate::compile(&fast_admitted.endpoint).expect("compile cancel tpl");
+        let mut target_buf = String::with_capacity(128);
+        let mut body_buf = Vec::with_capacity(128);
+        let mut cancel_ns = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let t0 = Instant::now();
+            let m = tpl
+                .render_into("ord-12345", Some("KXFAST1"), &mut target_buf, &mut body_buf)
+                .expect("render");
+            let wal = write_guard_cancel_wal_bytes(
+                m,
+                &target_buf,
+                &body_buf,
+                "fast-enter-1",
+                "ord-12345",
+                fast_admitted.cut + 1,
+                local.wall_ns,
+                local.monotonic_ns,
+                &host,
+                None,
+            );
+            std::hint::black_box(&wal);
+            cancel_ns.push(t0.elapsed().as_nanos());
+        }
+        cancel_ns.sort_unstable();
+        eprintln!(
+            "order_fast_path (N=200): legacy_enter p50={} us p99={} us | fast_enter+wal p50={} us p99={} us max={} us | cancel_tpl+wal p50={} ns p99={} ns max={} ns",
+            legacy_enter_ns[100] / 1_000,
+            legacy_enter_ns[198] / 1_000,
+            fast_enter_ns[100] / 1_000,
+            fast_enter_ns[198] / 1_000,
+            fast_enter_ns[199] / 1_000,
+            cancel_ns[100],
+            cancel_ns[198],
+            cancel_ns[199],
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

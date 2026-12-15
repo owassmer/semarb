@@ -35,6 +35,9 @@ pub(super) enum Purpose {
 /// The purposes an origin keeps a connection ready for.
 const PURPOSES: [Purpose; 2] = [Purpose::Order, Purpose::Cancel];
 
+// classified(measured_machine): 50 us SO_BUSY_POLL spin budget on dedicated order-boundary core
+pub(super) const ORDER_BUSY_POLL_US: u32 = 50;
+
 struct Connector {
     host: String,
     port: u16,
@@ -75,6 +78,7 @@ impl Connector {
                         Some(super::http::RESPONSE_LIMIT),
                         stop.flag(),
                         |socket| {
+                            let _ = wire::tcp::tune_order_socket(socket, ORDER_BUSY_POLL_US)?;
                             guard = Some(stop.register(ShutdownHandle::of(socket)?));
                             Ok(())
                         },

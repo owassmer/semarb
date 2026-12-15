@@ -20,11 +20,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use codec::ibkr::{place_order_from_wire_json, Request as TwsRequest, TwsMessage};
+#[cfg(test)]
+use codec::ibkr::place_order_from_wire_json;
+use codec::ibkr::{Request as TwsRequest, TwsMessage};
 pub use codec::order_wire::recompute_wire_order_bounds_at;
 use codec::order_wire::{
-    cancel_endpoint, decode_order_wire, encode_order_cancellation, encode_order_submission,
-    OutboundCancel, OutboundOrderIntent, TimeInForce,
+    check_body_idempotency_bytes, decode_order_wire, decode_order_wire_bytes,
+    encode_order_cancellation, encode_order_submission, format_wire_decimal,
+    place_order_from_wire_bytes, recompute_wire_order_bounds_for_decoded, write_json_str,
+    write_order_body_bytes, CancelTemplate, DecodedOrderWire, OutboundCancel, OutboundOrderIntent,
+    TimeInForce,
 };
 use exact::certificate::Verdict;
 use exact::decimal::{read as read_decimal, Exponents};
@@ -317,6 +322,7 @@ impl TwsOrderSession {
             },
         )
         .map_err(|err| format!("tws_connect_failed: {err}"))?;
+        let _ = conn.tune_order_socket(connections::ORDER_BUSY_POLL_US);
         let guard = guard_slot.ok_or_else(|| "tws_shutdown_guard_missing".to_owned())?;
 
         let mut account = String::new();
@@ -468,8 +474,20 @@ fn verify_cancel(
     if targets.is_empty() {
         return Err("cancel_post_encumbrance_unproven");
     }
+    verify_cancel_targets(view, origin, account, asset, &targets, specified, declared)
+}
+
+fn verify_cancel_targets(
+    view: &View,
+    origin: &str,
+    account: &str,
+    asset: &Asset,
+    targets: &[&str],
+    specified: Option<&str>,
+    declared: Option<&Q>,
+) -> Result<(), &'static str> {
     let mut seen = std::collections::BTreeSet::new();
-    for id in targets {
+    for &id in targets {
         if !seen.insert(id) {
             return Err("duplicate_cancel_target");
         }
@@ -622,6 +640,9 @@ struct CachedLiveOrder {
     listing_code: Option<String>,
     host: String,
     endpoint: OrderEndpointConfig,
+    /// Precompiled direct-byte cancel template built once at enter time so guard cancels never
+    /// parse venue cancel JSON templates on the hot path.
+    cancel_template: Option<CancelTemplate>,
     enter_intent_seq: u64,
     broker_client: Option<u32>,
     state: CachedOrderState,
@@ -697,6 +718,10 @@ struct OrderInbox {
     last_unpinned_scan_cut: u64,
     /// Listings whose catalog pin was refused at a given cut, preventing hot retry loops.
     pin_refused_at_cut: BTreeMap<(String, view::Key), u64>,
+    /// Reusable target URL buffer for zero-allocation hot guard-cancel rendering.
+    cancel_target_buf: String,
+    /// Reusable wire JSON body buffer for zero-allocation hot guard-cancel rendering.
+    cancel_body_buf: Vec<u8>,
 }
 
 /// One incremental listener implementation for both independent lanes.
@@ -1466,6 +1491,660 @@ fn destination(
     Ok((endpoint, host, account))
 }
 
+// classified(estimated_band): initial byte headroom for WAL OrderIntent metadata JSON fields
+const WAL_OVERHEAD_BYTES: usize = 384;
+
+/// Zero-`serde_json::Value` outbound order/cancel submission prepared directly from an
+/// [`OrderRequest`] and live `View`. Holds the exact wire JSON bytes to be written to the venue
+/// socket alongside the single independent decode verified against `#![no_std]` `exact::funding`.
+struct PreparedSubmission {
+    client_order_id: String,
+    origin: String,
+    account: Option<String>,
+    method: String,
+    target: String,
+    asset: String,
+    worst_debit: String,
+    worst_loss: String,
+    deadline_monotonic_ns: u64,
+    body_bytes: Vec<u8>,
+    decoded: Option<(DecodedOrderWire, Q, Q)>,
+    cancel_client_order_id: Option<String>,
+    cancel_order_ids: Vec<String>,
+    decision: Option<view::DecisionRef>,
+}
+
+enum HandledSubmission {
+    Prepared(Box<PreparedSubmission>),
+    #[cfg(test)]
+    Wire(Value),
+}
+
+fn write_reading_json_bytes(
+    out: &mut Vec<u8>,
+    cut: u64,
+    wall_ns: u64,
+    monotonic_ns: u64,
+    host: &str,
+    broker_client: Option<u32>,
+    cell_witness: Option<intake::liquidity::CellWitness>,
+) {
+    out.extend_from_slice(b"{\"cut\":");
+    out.extend_from_slice(cut.to_string().as_bytes());
+    out.extend_from_slice(b",\"wall_ns\":");
+    out.extend_from_slice(wall_ns.to_string().as_bytes());
+    out.extend_from_slice(b",\"monotonic_ns\":");
+    out.extend_from_slice(monotonic_ns.to_string().as_bytes());
+    out.extend_from_slice(b",\"host\":");
+    write_json_str(out, host);
+    out.extend_from_slice(b",\"broker_client\":");
+    match broker_client {
+        Some(c) => out.extend_from_slice(c.to_string().as_bytes()),
+        None => out.extend_from_slice(b"null"),
+    }
+    if let Some(w) = cell_witness {
+        out.extend_from_slice(b",\"cell_witness\":{\"slot\":");
+        out.extend_from_slice(w.slot.to_string().as_bytes());
+        out.extend_from_slice(b",\"book_seq\":");
+        out.extend_from_slice(w.book_seq.to_string().as_bytes());
+        out.extend_from_slice(b",\"receipt_seq\":");
+        out.extend_from_slice(w.receipt_seq.to_string().as_bytes());
+        out.extend_from_slice(b",\"epoch\":");
+        out.extend_from_slice(w.epoch.to_string().as_bytes());
+        out.extend_from_slice(b",\"flags\":");
+        out.extend_from_slice(w.flags.to_string().as_bytes());
+        out.push(b'}');
+    }
+    out.push(b'}');
+}
+
+fn write_byte_array_json(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.push(b'[');
+    for (idx, b) in bytes.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b.to_string().as_bytes());
+    }
+    out.push(b']');
+}
+
+fn write_decision_json_bytes(out: &mut Vec<u8>, d: &view::DecisionRef) {
+    out.extend_from_slice(b"{\"menu\":");
+    write_byte_array_json(out, &d.menu);
+    out.extend_from_slice(b",\"alternative\":");
+    out.extend_from_slice(d.alternative.to_string().as_bytes());
+    out.extend_from_slice(b",\"chain\":");
+    write_byte_array_json(out, &d.chain);
+    out.extend_from_slice(b",\"cut\":");
+    out.extend_from_slice(d.cut.to_string().as_bytes());
+    out.push(b'}');
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_prepared_wal_bytes(
+    prep: &PreparedSubmission,
+    is_cancel: bool,
+    liquidity: Option<&intake::liquidity::CheckedLiquidity>,
+    admitted_cut: u64,
+    wall_ns: u64,
+    monotonic_ns: u64,
+    host: &str,
+    broker_client: Option<u32>,
+    cell_witness: Option<intake::liquidity::CellWitness>,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(prep.body_bytes.len() + WAL_OVERHEAD_BYTES);
+    out.extend_from_slice(b"{\"method\":");
+    write_json_str(&mut out, &prep.method);
+    out.extend_from_slice(b",\"target\":");
+    write_json_str(&mut out, &prep.target);
+    out.extend_from_slice(b",\"body\":");
+    if prep.body_bytes.is_empty() {
+        out.extend_from_slice(b"null");
+    } else {
+        out.extend_from_slice(&prep.body_bytes);
+    }
+    if let Some(admission) = liquidity {
+        out.extend_from_slice(b",\"liquidity\":");
+        if admission.reservation.uses.is_empty() {
+            out.extend_from_slice(b"{\"schema\":1,\"cut\":");
+            out.extend_from_slice(admission.reservation.cut.to_string().as_bytes());
+            out.extend_from_slice(b",\"uses\":[]}");
+        } else {
+            let reservation = admission.encoded()?;
+            serde_json::to_writer(&mut out, &reservation).map_err(|err| err.to_string())?;
+        }
+    }
+    if is_cancel {
+        if let Some(client) = prep.cancel_client_order_id.as_deref() {
+            out.extend_from_slice(b",\"cancel_client_order_id\":");
+            write_json_str(&mut out, client);
+        }
+        if !prep.cancel_order_ids.is_empty() {
+            out.extend_from_slice(b",\"cancel_order_ids\":[");
+            for (idx, id) in prep.cancel_order_ids.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_json_str(&mut out, id);
+            }
+            out.push(b']');
+        }
+    }
+    if let Some(decision) = &prep.decision {
+        out.extend_from_slice(b",\"decision\":");
+        write_decision_json_bytes(&mut out, decision);
+    }
+    out.extend_from_slice(b",\"admitted\":");
+    write_reading_json_bytes(
+        &mut out,
+        admitted_cut,
+        wall_ns,
+        monotonic_ns,
+        host,
+        broker_client,
+        cell_witness,
+    );
+    out.push(b'}');
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_guard_cancel_wal_bytes(
+    method: &str,
+    target: &str,
+    body_bytes: &[u8],
+    original_client_id: &str,
+    venue_order_id: &str,
+    reading_cut: u64,
+    wall_ns: u64,
+    monotonic_ns: u64,
+    host: &str,
+    broker_client: Option<u32>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body_bytes.len() + WAL_OVERHEAD_BYTES);
+    out.extend_from_slice(b"{\"method\":");
+    write_json_str(&mut out, method);
+    out.extend_from_slice(b",\"target\":");
+    write_json_str(&mut out, target);
+    out.extend_from_slice(b",\"body\":");
+    if body_bytes.is_empty() {
+        out.extend_from_slice(b"null");
+    } else {
+        out.extend_from_slice(body_bytes);
+    }
+    out.extend_from_slice(b",\"cancel_client_order_id\":");
+    write_json_str(&mut out, original_client_id);
+    out.extend_from_slice(b",\"cancel_order_ids\":[");
+    write_json_str(&mut out, venue_order_id);
+    out.extend_from_slice(b"],\"guard_cancel\":true,\"admitted\":");
+    write_reading_json_bytes(
+        &mut out,
+        reading_cut,
+        wall_ns,
+        monotonic_ns,
+        host,
+        broker_client,
+        None,
+    );
+    out.push(b'}');
+    out
+}
+
+/// Build an outbound wire submission directly as UTF-8 JSON bytes from `request` and `folded`
+/// without constructing intermediate `serde_json::Value` trees. Independently decodes the exact
+/// serialized wire bytes once and prices them through `#![no_std]` `exact::funding`.
+fn prepare_request_bytes(
+    folded: &view::Folded,
+    request: &OrderRequest,
+    local: &Local,
+) -> Result<PreparedSubmission, Refusal> {
+    let view = &folded.view;
+    let at = utc_from_wall_ns(local.wall_ns);
+    let origin = request.origin.as_str();
+    let (_, _, account) = destination(view, origin, request.account.as_deref(), local, &at)?;
+    if request.account.as_ref().is_some_and(|named| *named != account) {
+        return Err(Refusal::reply("account_mismatch"));
+    }
+    let refused = |reason: String| Refusal::recorded(&account, reason);
+    let explicit_account = (!account.is_empty() && account != local.credential_account)
+        .then(|| account.clone());
+    match &request.act {
+        Act::Enter {
+            listing,
+            intent,
+            quantity,
+            limit,
+            immediate,
+            post_only,
+        } => {
+            let Ok(code) = std::str::from_utf8(listing.id().code()) else {
+                return Err(refused("listing_code_is_not_text".to_owned()));
+            };
+            if !view
+                .resolved_listing_by_code(origin, code)
+                .is_some_and(|declared| declared.agreement == *listing)
+            {
+                return Err(refused("listing_not_declared".to_owned()));
+            }
+            let order = OutboundOrderIntent {
+                origin: origin.to_owned(),
+                account: account.clone(),
+                client_order_id: request.client_order_id.clone(),
+                listing_code: code.to_owned(),
+                intent: *intent,
+                qty: quantity.clone(),
+                limit_price: limit.clone(),
+                worst_debit: Q::zero(),
+                worst_loss: Q::zero(),
+                time_in_force: if *immediate {
+                    TimeInForce::ImmediateOrCancel
+                } else {
+                    TimeInForce::GoodTillCanceled
+                },
+                post_only: *post_only,
+                deadline_monotonic_ns: request.deadline_monotonic_ns,
+            };
+            let mut body_bytes = Vec::new();
+            let meta = write_order_body_bytes(view, &order, &at, &mut body_bytes).map_err(refused)?;
+            let wire = decode_order_wire_bytes(origin, &body_bytes, folded)
+                .map_err(|reason| refused(reason.to_owned()))?;
+            let (debit, loss) = recompute_wire_order_bounds_for_decoded(
+                folded,
+                origin,
+                &account,
+                &meta.method,
+                &meta.target,
+                &wire,
+                &at,
+            )
+            .map_err(|reason| refused(reason.to_owned()))?;
+            let worst_debit =
+                format_wire_decimal(&debit, &meta.balance_grid, 2).map_err(refused)?;
+            let worst_loss =
+                format_wire_decimal(&loss, &meta.balance_grid, 2).map_err(refused)?;
+            Ok(PreparedSubmission {
+                client_order_id: request.client_order_id.clone(),
+                origin: origin.to_owned(),
+                account: explicit_account,
+                method: meta.method,
+                target: meta.target,
+                asset: meta.asset_code,
+                worst_debit,
+                worst_loss,
+                deadline_monotonic_ns: request.deadline_monotonic_ns,
+                body_bytes,
+                decoded: Some((wire, debit, loss)),
+                cancel_client_order_id: None,
+                cancel_order_ids: Vec::new(),
+                decision: request.decision.clone(),
+            })
+        }
+        Act::Cancel {
+            client_order_id: entered,
+        } => {
+            let direct_key = (origin.to_owned(), account.clone(), entered.clone());
+            let (original_client_id, reserve) = match view.open_reserves().get(&direct_key) {
+                Some(reserve) => (entered.as_str(), reserve),
+                None => {
+                    let Some(mapped) = view.client_order_id_for(origin, &account, entered) else {
+                        return Err(refused("cancel_names_no_open_order".to_owned()));
+                    };
+                    let mapped_key = (origin.to_owned(), account.clone(), mapped.to_owned());
+                    let Some(reserve) = view.open_reserves().get(&mapped_key) else {
+                        return Err(refused("cancel_names_no_open_order".to_owned()));
+                    };
+                    (mapped, reserve)
+                }
+            };
+            let Some(order_id) = view.exchange_order_id_for(origin, &account, original_client_id)
+            else {
+                return Err(refused("cancel_order_has_no_venue_id".to_owned()));
+            };
+            if origin.is_empty()
+                || request.client_order_id.is_empty()
+                || original_client_id.is_empty()
+                || request.client_order_id == original_client_id
+                || request.deadline_monotonic_ns == 0
+            {
+                return Err(refused("unscoped or reused cancellation ID".to_owned()));
+            }
+            let cfg = view
+                .order_endpoint_config(origin, &at)
+                .ok_or_else(|| refused("no active order protocol".to_owned()))?;
+            let listing = reserve
+                .listing
+                .as_ref()
+                .map(|agreement| std::str::from_utf8(agreement.id().code()))
+                .transpose()
+                .map_err(|err| refused(err.to_string()))?;
+            let template = CancelTemplate::compile(cfg).map_err(refused)?;
+            let mut target = String::new();
+            let mut body_bytes = Vec::new();
+            let method = template
+                .render_into(&order_id, listing, &mut target, &mut body_bytes)
+                .map_err(refused)?
+                .to_owned();
+            if view.check_order_endpoint(origin, &method, &target, &at)
+                != EndpointDecision::AllowedCancel
+            {
+                return Err(refused("cancel endpoint is inactive".to_owned()));
+            }
+            let asset = std::str::from_utf8(reserve.asset.id().code())
+                .map_err(|err| refused(err.to_string()))?
+                .to_owned();
+            Ok(PreparedSubmission {
+                client_order_id: request.client_order_id.clone(),
+                origin: origin.to_owned(),
+                account: explicit_account,
+                method,
+                target,
+                asset,
+                worst_debit: "0".to_owned(),
+                worst_loss: "0".to_owned(),
+                deadline_monotonic_ns: request.deadline_monotonic_ns,
+                body_bytes,
+                decoded: None,
+                cancel_client_order_id: Some(original_client_id.to_owned()),
+                cancel_order_ids: vec![order_id],
+                decision: request.decision.clone(),
+            })
+        }
+    }
+}
+
+/// Direct-byte custody admission equivalent to [`admit_with_overlay_and_cell`] for live
+/// [`PreparedSubmission`] requests, avoiding intermediate `serde_json::Value` trees and redundant
+/// wire-body re-decoding while enforcing identical conservation, funding, shard, lifecycle,
+/// displayed-liquidity, and destination invariants.
+fn admit_prepared_with_overlay_and_cell(
+    folded: &view::Folded,
+    overlay: &[PendingIntent],
+    prep: &PreparedSubmission,
+    local: &Local,
+    cell: Option<(u32, &tape::shm::cells::CellRead)>,
+) -> Result<Admitted, Refusal> {
+    let view = &folded.view;
+    let active_overlay: Vec<&PendingIntent> = overlay
+        .iter()
+        .filter(|intent| intent.seq >= view.cut_u64())
+        .collect();
+    if prep.client_order_id.is_empty() {
+        return Err(Refusal::reply("missing_client_order_id"));
+    }
+    if prep.origin.is_empty() {
+        return Err(Refusal::reply("missing_origin"));
+    }
+    let client_order_id = prep.client_order_id.as_str();
+    let origin = prep.origin.as_str();
+    let now_utc = utc_from_wall_ns(local.wall_ns);
+    let named = prep.account.as_deref().filter(|s| !s.is_empty());
+    let (ep_cfg_opt, resolved_host, account_owned) =
+        destination(view, origin, named, local, &now_utc)?;
+    let account = account_owned.as_str();
+    let identity = (
+        origin.to_owned(),
+        account.to_owned(),
+        client_order_id.to_owned(),
+    );
+    if view.has_client_order_id(origin, account, client_order_id)
+        || view.submission_cut(&identity).is_some()
+        || view.liquidity_dispatches().contains_key(&identity)
+        || active_overlay.iter().any(|pending| {
+            pending.origin == origin
+                && pending.account == account
+                && pending.client_order_id == client_order_id
+        })
+    {
+        return Err(Refusal::reply("duplicate_client_order_id"));
+    }
+    let method = prep.method.as_str();
+    let target = prep.target.as_str();
+    let ep_decision = view.check_order_endpoint(origin, method, target, &now_utc);
+    if matches!(ep_decision, EndpointDecision::Denied) {
+        return Err(Refusal::recorded(account, "endpoint_not_allowlisted"));
+    }
+    let Some(ep_cfg) = ep_cfg_opt else {
+        return Err(Refusal::recorded(account, "missing_venue_terms"));
+    };
+    if !check_body_idempotency_bytes(
+        &prep.body_bytes,
+        &ep_cfg.idempotency_body_keys,
+        client_order_id,
+    ) {
+        return Err(Refusal::recorded(account, "client_order_id_body_mismatch"));
+    }
+    let deadline_mono = prep.deadline_monotonic_ns;
+    let Some(rem_ns) = deadline_mono.checked_sub(local.monotonic_ns) else {
+        return Err(Refusal::recorded(account, "deadline_expired"));
+    };
+    if rem_ns == 0 {
+        return Err(Refusal::recorded(account, "deadline_expired"));
+    }
+    let Some(worst_debit) = read_decimal(prep.worst_debit.as_bytes(), Exponents::None) else {
+        return Err(Refusal::recorded(account, "invalid_worst_debit"));
+    };
+    let Some(worst_loss) = read_decimal(prep.worst_loss.as_bytes(), Exponents::None) else {
+        return Err(Refusal::recorded(account, "invalid_worst_loss"));
+    };
+    let is_cancel = matches!(ep_decision, EndpointDecision::AllowedCancel);
+    if is_cancel {
+        if worst_debit.is_negative() || worst_loss.is_negative() {
+            return Err(Refusal::recorded(account, "negative_cancel_debit_or_loss"));
+        }
+    } else if !worst_debit.is_positive() || !worst_loss.is_positive() {
+        return Err(Refusal::recorded(account, "non_positive_debit_or_loss"));
+    }
+
+    let (body_debit, body_loss) = if is_cancel {
+        (Q::zero(), Q::zero())
+    } else {
+        let Some((_, ref debit, ref loss)) = prep.decoded else {
+            return Err(Refusal::recorded(account, "missing_order_body"));
+        };
+        (debit.clone(), loss.clone())
+    };
+    if matches!(worst_debit.compare(&body_debit), Cmp::Less)
+        || matches!(worst_loss.compare(&body_loss), Cmp::Less)
+    {
+        return Err(Refusal::recorded(account, "declared_bound_below_wire_body"));
+    }
+    let effective_debit = worst_debit.max(&body_debit);
+    let effective_loss = worst_loss.max(&body_loss);
+    let asset = Asset::of(Scoped::of(b"asset", prep.asset.as_bytes()));
+
+    if is_cancel && (!effective_debit.is_zero() || !effective_loss.is_zero()) {
+        return Err(Refusal::recorded(
+            account,
+            "charged_cancel_requires_admitted_program",
+        ));
+    }
+    if is_cancel {
+        let word_ok = view
+            .word()
+            .is_some_and(|w| w.acting.iter().any(|o| o == origin));
+        if !word_ok {
+            return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
+        }
+        let mut targets: Vec<&str> = prep.cancel_order_ids.iter().map(String::as_str).collect();
+        if targets.is_empty() && ep_cfg.transport == OrderTransport::TwsProto {
+            if let Some(spec) = prep.cancel_client_order_id.as_deref() {
+                targets.push(spec);
+            }
+        }
+        if targets.is_empty() {
+            return Err(Refusal::recorded(
+                account,
+                "cancel_post_encumbrance_unproven",
+            ));
+        }
+        if let Err(reason) = verify_cancel_targets(
+            view,
+            origin,
+            account,
+            &asset,
+            &targets,
+            prep.cancel_client_order_id.as_deref(),
+            None,
+        ) {
+            return Err(Refusal::recorded(account, reason));
+        }
+    } else {
+        if !view
+            .word()
+            .is_some_and(|w| w.acting.iter().any(|o| o == origin))
+        {
+            return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
+        }
+        if view.check_account_fills(origin, account).is_err() {
+            return Err(Refusal::recorded(account, "fill_contradicts_own_order"));
+        }
+        if !matches!(
+            view.check_pool_conservation(origin, account, &asset),
+            Verdict::Established { .. }
+        ) {
+            return Err(Refusal::recorded(account, "account_conservation_refused"));
+        }
+        let pending_debit = active_overlay
+            .iter()
+            .filter(|pending| {
+                !pending.released
+                    && pending.origin == origin
+                    && pending.account == account
+                    && pending.asset == asset
+            })
+            .fold(Q::zero(), |sum, pending| sum.add(&pending.worst_debit));
+        let total_debit = effective_debit.add(&pending_debit);
+        match view.check_funded(origin, account, &asset, &total_debit) {
+            Funded::Admits { .. } => {}
+            Funded::Short { .. } => {
+                return Err(Refusal::recorded(account, "insufficient_buying_power"));
+            }
+            Funded::Invalid { .. } => {
+                return Err(Refusal::recorded(account, "balance_unproven"));
+            }
+        }
+    }
+
+    let mut listing_code = None;
+    let (liquidity, cell_witness) = if is_cancel {
+        (None, None)
+    } else {
+        let Some((ref wire, _, _)) = prep.decoded else {
+            return Err(Refusal::recorded(account, "missing_order_body"));
+        };
+        let our_shard = view.listing_param_scalar(origin, &wire.listing_code, b"exchange_index");
+        let pending_shard_debit = match our_shard.as_ref() {
+            Some(shard) => active_overlay
+                .iter()
+                .filter(|pending| {
+                    !pending.released
+                        && pending.origin == origin
+                        && pending.account == account
+                        && pending.asset == asset
+                        && pending.listing_code.as_deref().is_some_and(|code| {
+                            view.listing_param_scalar(origin, code, b"exchange_index")
+                                .as_ref()
+                                == Some(shard)
+                        })
+                })
+                .fold(Q::zero(), |sum, pending| sum.add(&pending.worst_debit)),
+            None => Q::zero(),
+        };
+        let total_shard_debit = effective_debit.add(&pending_shard_debit);
+        if !view.check_shard_funded(origin, account, &wire.listing_code, &total_shard_debit) {
+            return Err(Refusal::recorded(account, "insufficient_shard_balance"));
+        }
+        listing_code = Some(wire.listing_code.clone());
+        let listing = view
+            .resolved_listing_by_code(origin, &wire.listing_code)
+            .ok_or_else(|| Refusal::recorded(account, "listing_not_declared"))?;
+        listing_trades(view, origin, &listing.agreement)
+            .map_err(|reason| Refusal::recorded(account, reason))?;
+
+        let extra_liq: Vec<(view::ReserveKey, &view::liquidity::RecordedLiquidityReservation)> =
+            active_overlay
+                .iter()
+                .filter(|pending| !pending.released)
+                .filter_map(|pending| {
+                    let reservation = pending.liquidity.as_ref()?;
+                    Some((
+                        (
+                            pending.origin.clone(),
+                            pending.account.clone(),
+                            pending.client_order_id.clone(),
+                        ),
+                        reservation,
+                    ))
+                })
+                .collect();
+        if let Some((slot, cell_read)) = cell {
+            match intake::liquidity::admit_wire_liquidity_from_cell_decoded(
+                folded, origin, wire, &now_utc, slot, cell_read, &extra_liq,
+            ) {
+                Ok((admission, witness)) => (Some(admission), witness),
+                Err(reason) => return Err(Refusal::recorded(account, &reason)),
+            }
+        } else {
+            match intake::liquidity::admit_wire_liquidity_with_overlay_decoded(
+                folded, origin, wire, &now_utc, &extra_liq,
+            ) {
+                Ok(admission) => (Some(admission), None),
+                Err(reason) => return Err(Refusal::recorded(account, &reason)),
+            }
+        }
+    };
+
+    if let Some(cited) = &prep.decision {
+        if cited.cut > view.cut_u64() {
+            return Err(Refusal::recorded(account, "decision_cites_a_later_cut"));
+        }
+    }
+    if resolved_host.is_empty() {
+        return Err(Refusal::recorded(account, "missing_order_host"));
+    }
+    if matches!(ep_cfg.transport, OrderTransport::Http1Tls) && !local.credentialed {
+        return Err(Refusal::recorded(account, "no_credentials_for_origin"));
+    }
+    if matches!(ep_cfg.transport, OrderTransport::Http1Tls) {
+        // classified(wire_fact): RFC 2818 default HTTPS port
+        let (host, _) = split_host_port(&resolved_host, 443);
+        if !production_destination(view, origin, host) {
+            return Err(Refusal::reply("unverified_order_destination"));
+        }
+    }
+    let broker_cancel = if matches!(ep_cfg.transport, OrderTransport::TwsProto) && is_cancel {
+        local.sessions.get(&resolved_host).map(|(_, client)| {
+            prep.cancel_client_order_id
+                .as_deref()
+                .or_else(|| extract_endpoint_id_param(&ep_cfg, method, target))
+                .and_then(|id| view.cancellation_address(origin, account, &client.to_string(), id))
+                .map(str::to_owned)
+        })
+    } else {
+        None
+    };
+    Ok(Admitted {
+        cut: view.cut_u64(),
+        remaining_ns: rem_ns,
+        method: prep.method.clone(),
+        target: prep.target.clone(),
+        worst_debit: prep.worst_debit.clone(),
+        worst_loss: prep.worst_loss.clone(),
+        asset: prep.asset.clone(),
+        deadline_monotonic_ns: deadline_mono,
+        account: account_owned,
+        endpoint: ep_cfg,
+        host: resolved_host,
+        cancel: is_cancel,
+        effective_debit,
+        listing_code,
+        liquidity,
+        cell_witness,
+        broker_cancel,
+    })
+}
+
 /// The venue wire for an order request, in the form [`admit`] reads: the venue's declared
 /// submit or cancel endpoint, the body its order terms write for this listing, and as the
 /// declared worst debit and loss exactly what those terms price the body at. Nothing in it is
@@ -2005,6 +2684,7 @@ pub fn admit_with_overlay_and_cell(
     }
     // An HTTP order goes only to a host the venue's own term declares as production.
     if matches!(ep_cfg.transport, OrderTransport::Http1Tls) {
+        // classified(wire_fact): RFC 2818 default HTTPS port
         let (host, _) = split_host_port(&resolved_host, 443);
         if !production_destination(view, origin, host) {
             return Err(Refusal::reply("unverified_order_destination"));
@@ -2233,21 +2913,35 @@ fn handle_order(
             } else {
                 None
             };
-            let result = (|| {
-                let wire = match asked {
-                    Asked::Request(request) => wire_request(eval_folded, &request, &local)?,
-                    #[cfg(test)]
-                    Asked::Wire(wire) => wire,
-                };
-                let admitted =
-                    admit_with_overlay_and_cell(eval_folded, &overlay, &wire, &local, cell_ref)?;
-                Ok((wire, admitted))
+            let result = (|| match asked {
+                Asked::Request(request) => {
+                    let prep = prepare_request_bytes(eval_folded, &request, &local)?;
+                    let admitted = admit_prepared_with_overlay_and_cell(
+                        eval_folded,
+                        &overlay,
+                        &prep,
+                        &local,
+                        cell_ref,
+                    )?;
+                    Ok((HandledSubmission::Prepared(Box::new(prep)), admitted))
+                }
+                #[cfg(test)]
+                Asked::Wire(wire) => {
+                    let admitted = admit_with_overlay_and_cell(
+                        eval_folded,
+                        &overlay,
+                        &wire,
+                        &local,
+                        cell_ref,
+                    )?;
+                    Ok((HandledSubmission::Wire(wire), admitted))
+                }
             })();
             (cut, closed, result)
         };
         ledger.as_custody(read)
     };
-    let (request, admitted) = match admission {
+    let (handled, admitted) = match admission {
         Ok((cut, closed, result)) => {
             inbox.pending_intents.retain(|intent| intent.seq >= cut);
             inbox.pending_pins.retain(|pin| pin.seq >= cut);
@@ -2296,7 +2990,6 @@ fn handle_order(
         let _ = pending.reply(false, "invalid_deadline");
         return;
     };
-    let req: &Value = &request;
     let Admitted {
         cut: admitted_cut,
         remaining_ns: _,
@@ -2483,26 +3176,20 @@ fn handle_order(
 
     // Collect explicit evidence dependencies cited by the caller (if any) so rolling retention
     // preserves the exact frames supporting this order decision verbatim.
+    #[cfg(not(test))]
+    let evidence_seqs: Vec<Seq> = match &liquidity {
+        Some(admission) => admission.evidence_seqs.clone(),
+        None => Vec::new(), // A cancel consumes no new displayed liquidity.
+    };
+    #[cfg(test)]
     let mut evidence_seqs: Vec<Seq> = match &liquidity {
         Some(admission) => admission.evidence_seqs.clone(),
         None => Vec::new(), // A cancel consumes no new displayed liquidity.
     };
-    if let Some(raw_deps) = req.get("evidence_seqs") {
-        let Some(arr) = raw_deps.as_array() else {
-            refuse_pre_send(
-                pending,
-                writer,
-                stop,
-                client_order_id,
-                origin,
-                account,
-                "invalid_evidence_seqs",
-                &mut inbox.pending_intents,
-            );
-            return;
-        };
-        for item in arr {
-            let Some(n) = item.as_u64() else {
+    #[cfg(test)]
+    if let HandledSubmission::Wire(req) = &handled {
+        if let Some(raw_deps) = req.get("evidence_seqs") {
+            let Some(arr) = raw_deps.as_array() else {
                 refuse_pre_send(
                     pending,
                     writer,
@@ -2515,22 +3202,55 @@ fn handle_order(
                 );
                 return;
             };
-            let s = Seq(n);
-            if !evidence_seqs.contains(&s) {
-                evidence_seqs.push(s);
+            for item in arr {
+                let Some(n) = item.as_u64() else {
+                    refuse_pre_send(
+                        pending,
+                        writer,
+                        stop,
+                        client_order_id,
+                        origin,
+                        account,
+                        "invalid_evidence_seqs",
+                        &mut inbox.pending_intents,
+                    );
+                    return;
+                };
+                let s = Seq(n);
+                if !evidence_seqs.contains(&s) {
+                    evidence_seqs.push(s);
+                }
             }
         }
     }
 
     // 1. Write-ahead F_FULLFSYNC durable typed intent (plus evidence pins) BEFORE touching wire!
-    let mut intent_meta = json!({
-        "method": method,
-        "target": target,
-        "body": req.get("body"),
-    });
-    if let Some(admission) = &liquidity {
-        match admission.encoded() {
-            Ok(reservation) => intent_meta["liquidity"] = reservation,
+    let broker_client = local.sessions.get(&resolved_host).map(|(_, client)| *client);
+    let cancel_target_client = if is_cancel {
+        match &handled {
+            HandledSubmission::Prepared(prep) => prep.cancel_client_order_id.clone(),
+            #[cfg(test)]
+            HandledSubmission::Wire(req) => req
+                .get("cancel_client_order_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        }
+    } else {
+        None
+    };
+    let intent_meta = match &handled {
+        HandledSubmission::Prepared(prep) => match write_prepared_wal_bytes(
+            prep,
+            is_cancel,
+            liquidity.as_ref(),
+            admitted_cut,
+            local.wall_ns,
+            local.monotonic_ns,
+            &resolved_host,
+            broker_client,
+            cell_witness,
+        ) {
+            Ok(bytes) => bytes,
             Err(reason) => {
                 refuse_pre_send(
                     pending,
@@ -2544,55 +3264,68 @@ fn handle_order(
                 );
                 return;
             }
+        },
+        #[cfg(test)]
+        HandledSubmission::Wire(req) => {
+            let mut intent_meta = json!({
+                "method": method,
+                "target": target,
+                "body": req.get("body"),
+            });
+            if let Some(admission) = &liquidity {
+                match admission.encoded() {
+                    Ok(reservation) => intent_meta["liquidity"] = reservation,
+                    Err(reason) => {
+                        refuse_pre_send(
+                            pending,
+                            writer,
+                            stop,
+                            client_order_id,
+                            origin,
+                            account,
+                            &reason,
+                            &mut inbox.pending_intents,
+                        );
+                        return;
+                    }
+                }
+            }
+            if is_cancel {
+                if let Some(client) = req.get("cancel_client_order_id").and_then(Value::as_str) {
+                    intent_meta["cancel_client_order_id"] = json!(client);
+                }
+                let mut targets = Vec::new();
+                if let Some(target_id) = extract_endpoint_id_param(&ep_cfg, method, target) {
+                    targets.push(target_id);
+                }
+                if let Some(ids) = req
+                    .get("body")
+                    .and_then(|b| b.get("order_ids"))
+                    .and_then(Value::as_array)
+                {
+                    targets.extend(ids.iter().filter_map(Value::as_str));
+                }
+                if !targets.is_empty() {
+                    intent_meta["cancel_order_ids"] = json!(targets);
+                }
+            }
+            if let Some(decision) = req.get("decision") {
+                intent_meta["decision"] = decision.clone();
+            }
+            if let Some(declared) = req.get("post_cancel_encumbrance").filter(|v| !v.is_null()) {
+                intent_meta["post_cancel_encumbrance"] = declared.clone();
+            }
+            intent_meta["admitted"] = json!(audit::Reading {
+                cut: admitted_cut,
+                wall_ns: local.wall_ns,
+                monotonic_ns: local.monotonic_ns,
+                host: resolved_host.clone(),
+                broker_client,
+                cell_witness,
+            });
+            intent_meta.to_string().into_bytes()
         }
-    }
-    if is_cancel {
-        if let Some(client) = req.get("cancel_client_order_id").and_then(Value::as_str) {
-            intent_meta["cancel_client_order_id"] = json!(client);
-        }
-        // The addressed venue order and the cancellation's own client ID
-        // occupy distinct namespaces. Retain all batch members, never just #0.
-        let mut targets = Vec::new();
-        if let Some(target_id) = extract_endpoint_id_param(&ep_cfg, method, target) {
-            targets.push(target_id);
-        }
-        if let Some(ids) = req
-            .get("body")
-            .and_then(|b| b.get("order_ids"))
-            .and_then(Value::as_array)
-        {
-            targets.extend(ids.iter().filter_map(Value::as_str));
-        }
-        if !targets.is_empty() {
-            intent_meta["cancel_order_ids"] = json!(targets);
-        }
-    }
-    if let Some(decision) = req.get("decision") {
-        intent_meta["decision"] = decision.clone();
-    }
-    if let Some(declared) = req.get("post_cancel_encumbrance").filter(|v| !v.is_null()) {
-        intent_meta["post_cancel_encumbrance"] = declared.clone();
-    }
-    let cancel_target_client = if is_cancel {
-        req.get("cancel_client_order_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    } else {
-        None
     };
-    let broker_client = local.sessions.get(&resolved_host).map(|(_, client)| *client);
-    // The reading this order was admitted on: the world state's cut, and what this thread held
-    // when it asked. Whoever replays the tape to that cut runs `admit` on the same inputs
-    // (`audit`).
-    intent_meta["admitted"] = json!(audit::Reading {
-        cut: admitted_cut,
-        wall_ns: local.wall_ns,
-        monotonic_ns: local.monotonic_ns,
-        host: resolved_host.clone(),
-        broker_client,
-        cell_witness,
-    });
-    let intent_meta = intent_meta.to_string().into_bytes();
     let intent = Record::OrderIntent {
         client_order_id: client_order_id.to_owned(),
         origin: origin.to_owned(),
@@ -2671,9 +3404,28 @@ fn handle_order(
     ) = match ep_cfg.transport {
         OrderTransport::Http1Tls => {
             let signer = creds.get(origin).expect("verified pre-WAL");
-            let body_bytes = match req.get("body") {
-                Some(b) if !b.is_null() => b.to_string().into_bytes(),
-                _ => Vec::new(),
+            #[cfg(test)]
+            let wire_body_owned;
+            let body_opt: Option<&[u8]> = match &handled {
+                HandledSubmission::Prepared(prep) => {
+                    if prep.body_bytes.is_empty() {
+                        None
+                    } else {
+                        Some(prep.body_bytes.as_slice())
+                    }
+                }
+                #[cfg(test)]
+                HandledSubmission::Wire(req) => {
+                    wire_body_owned = match req.get("body") {
+                        Some(b) if !b.is_null() => b.to_string().into_bytes(),
+                        _ => Vec::new(),
+                    };
+                    if wire_body_owned.is_empty() {
+                        None
+                    } else {
+                        Some(wire_body_owned.as_slice())
+                    }
+                }
             };
             let (connect_host, connect_port) = split_host_port(&resolved_host, 443);
             let Ok(mut headers) = signer.sign_request(method, connect_host, target) else {
@@ -2692,17 +3444,21 @@ fn handle_order(
             headers.push(Header::plain("Content-Type", "application/json"));
 
             let (conn, handle_guard) = http_connection.expect("HTTP transport prepared before WAL");
-            let body_opt = if body_bytes.is_empty() {
-                None
-            } else {
-                Some(body_bytes.as_slice())
-            };
             let send = governor.write_order(origin, priority, deadline_instant, stop, || {
                 conn.start_order(method, target, &headers, body_opt, stop.flag(), &mut probe)
             });
             match send {
                 Ok(Ok(socket)) => {
                     if !is_cancel && !ep_cfg.reply_order_id_path.is_empty() {
+                        let cancel_template = match CancelTemplate::compile(&ep_cfg) {
+                            Ok(tpl) => Some(tpl),
+                            Err(err) => {
+                                eprintln!(
+                                    "capture: cancel template precompile skipped for {origin}: {err}"
+                                );
+                                None
+                            }
+                        };
                         inbox.live_cancels.insert(
                             (origin.to_owned(), account.to_owned(), client_order_id.to_owned()),
                             CachedLiveOrder {
@@ -2713,6 +3469,7 @@ fn handle_order(
                                 listing_code,
                                 host: resolved_host.clone(),
                                 endpoint: ep_cfg.clone(),
+                                cancel_template,
                                 enter_intent_seq: intent_seq,
                                 broker_client,
                                 state: CachedOrderState::PendingAck {
@@ -2792,21 +3549,29 @@ fn handle_order(
                     TwsRequest::CancelOrder { order_id: oid }.to_v228_payload(),
                 )
             } else {
-                let Some(raw_body) = req.get("body") else {
-                    refuse_pre_send(
-                        pending,
-                        writer,
-                        stop,
-                        client_order_id,
-                        origin,
-                        account,
-                        "missing_order_body",
-                        &mut inbox.pending_intents,
-                    );
-                    return;
-                };
                 let oid = sess.alloc_order_id();
-                match place_order_from_wire_json(oid, account, client_order_id, raw_body) {
+                let built = match &handled {
+                    HandledSubmission::Prepared(prep) => {
+                        if prep.body_bytes.is_empty() {
+                            Err("missing_order_body")
+                        } else {
+                            place_order_from_wire_bytes(
+                                oid,
+                                account,
+                                client_order_id,
+                                &prep.body_bytes,
+                            )
+                        }
+                    }
+                    #[cfg(test)]
+                    HandledSubmission::Wire(req) => match req.get("body") {
+                        Some(raw_body) => {
+                            place_order_from_wire_json(oid, account, client_order_id, raw_body)
+                        }
+                        None => Err("missing_order_body"),
+                    },
+                };
+                match built {
                     Ok(tws_req) => (oid, tws_req.to_v228_payload()),
                     Err(reason) => {
                         refuse_pre_send(
@@ -2891,6 +3656,15 @@ fn handle_order(
                         (Instant::now() + Duration::from_secs(5), dispatch),
                     );
                     if !is_cancel {
+                        let cancel_template = match CancelTemplate::compile(&ep_cfg) {
+                            Ok(tpl) => Some(tpl),
+                            Err(err) => {
+                                eprintln!(
+                                    "capture: cancel template precompile skipped for {origin}: {err}"
+                                );
+                                None
+                            }
+                        };
                         inbox.live_cancels.insert(
                             (origin.to_owned(), account.to_owned(), client_order_id.to_owned()),
                             CachedLiveOrder {
@@ -2901,6 +3675,7 @@ fn handle_order(
                                 listing_code,
                                 host: resolved_host,
                                 endpoint: ep_cfg.clone(),
+                                cancel_template,
                                 enter_intent_seq: intent_seq,
                                 broker_client,
                                 state: CachedOrderState::Ready {
@@ -3030,10 +3805,22 @@ fn fire_guard_cancel(
         } => (venue_order_id.clone(), *ack_seq, *tws_order_id),
         CachedOrderState::PendingAck { .. } => return None,
     };
-    let Ok((method, target, body)) = cancel_endpoint(
-        &entry.endpoint,
+    let fallback_tpl;
+    let template = match &entry.cancel_template {
+        Some(tpl) => tpl,
+        None => {
+            let Ok(tpl) = CancelTemplate::compile(&entry.endpoint) else {
+                return None;
+            };
+            fallback_tpl = tpl;
+            &fallback_tpl
+        }
+    };
+    let Ok(method) = template.render_into(
         &venue_order_id,
         entry.listing_code.as_deref(),
+        &mut inbox.cancel_target_buf,
+        &mut inbox.cancel_body_buf,
     ) else {
         return None;
     };
@@ -3082,22 +3869,18 @@ fn fire_guard_cancel(
         .max(inbox.last_reading_cut);
     inbox.last_reading_cut = inbox.last_reading_cut.max(reading_cut);
 
-    let intent_meta = json!({
-        "method": method,
-        "target": target,
-        "body": body,
-        "cancel_client_order_id": entry.client_order_id,
-        "cancel_order_ids": [venue_order_id],
-        "guard_cancel": true,
-        "admitted": audit::Reading {
-            cut: reading_cut,
-            wall_ns: now.wall_ns,
-            monotonic_ns: now.monotonic_ns,
-            host: entry.host.clone(),
-            broker_client: entry.broker_client,
-            cell_witness: None,
-        },
-    });
+    let intent_meta = write_guard_cancel_wal_bytes(
+        method,
+        &inbox.cancel_target_buf,
+        &inbox.cancel_body_buf,
+        &entry.client_order_id,
+        &venue_order_id,
+        reading_cut,
+        now.wall_ns,
+        now.monotonic_ns,
+        &entry.host,
+        entry.broker_client,
+    );
     let intent = Record::OrderIntent {
         client_order_id: cancel_client_id.clone(),
         origin: entry.origin.clone(),
@@ -3106,7 +3889,7 @@ fn fire_guard_cancel(
         worst_debit: "0".to_owned(),
         worst_loss: "0".to_owned(),
         deadline_monotonic_ns: deadline_mono,
-        payload: intent_meta.to_string().into_bytes(),
+        payload: intent_meta,
     };
     let intent_seq = match writer.append_durable_with_deps(intent, &[]) {
         Ok(env) => env.seq.0,
@@ -3149,14 +3932,11 @@ fn fire_guard_cancel(
                 );
                 return None;
             };
-            let body_bytes = if body.is_null() {
-                Vec::new()
-            } else {
-                body.to_string().into_bytes()
-            };
             // classified(wire_fact): RFC 2818 default HTTPS port
             let (connect_host, connect_port) = split_host_port(&entry.host, 443);
-            let Ok(mut headers) = signer.sign_request(method, connect_host, &target) else {
+            let Ok(mut headers) =
+                signer.sign_request(method, connect_host, &inbox.cancel_target_buf)
+            else {
                 record_outcome(
                     writer,
                     stop,
@@ -3171,13 +3951,20 @@ fn fire_guard_cancel(
             };
             headers.push(Header::plain("Content-Type", "application/json"));
             let (conn, handle_guard) = http_connection.expect("HTTP cancel socket prepared");
-            let body_opt = if body_bytes.is_empty() {
+            let body_opt = if inbox.cancel_body_buf.is_empty() {
                 None
             } else {
-                Some(body_bytes.as_slice())
+                Some(inbox.cancel_body_buf.as_slice())
             };
             let send = governor.write_order(&entry.origin, priority, deadline_instant, stop, || {
-                conn.start_order(method, &target, &headers, body_opt, stop.flag(), &mut probe)
+                conn.start_order(
+                    method,
+                    &inbox.cancel_target_buf,
+                    &headers,
+                    body_opt,
+                    stop.flag(),
+                    &mut probe,
+                )
             });
             match send {
                 Ok(Ok(socket)) => {

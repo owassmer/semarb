@@ -69,6 +69,190 @@ pub fn round_trip(socket: &impl std::os::fd::AsFd) -> std::io::Result<RoundTrip>
     })
 }
 
+/// Low-latency TCP tuning applied to an order socket ([`tune_order_socket`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrderSocketTuning {
+    pub nodelay: bool,
+    pub quickack: bool,
+    /// `SO_BUSY_POLL` spin budget accepted by the kernel in microseconds, or `None` when the
+    /// process lacks privilege / sysctl support (`EPERM` / `EACCES` / `ENOPROTOOPT`).
+    pub busy_poll_us: Option<u32>,
+}
+
+/// Tune an order socket for minimum round-trip latency: enables `TCP_NODELAY`, enables
+/// `TCP_QUICKACK` on Linux, and requests `SO_BUSY_POLL` (`busy_poll_us` microseconds) on Linux
+/// (falling back cleanly to `busy_poll_us: None` only when unprivileged / unsupported while
+/// failing closed on genuine socket errors).
+#[cfg(target_os = "linux")]
+pub fn tune_order_socket(
+    socket: &impl std::os::fd::AsFd,
+    busy_poll_us: u32,
+) -> std::io::Result<OrderSocketTuning> {
+    use std::io;
+    use std::os::fd::AsRawFd;
+
+    let fd = socket.as_fd().as_raw_fd();
+    let int_len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .expect("c_int fits socklen_t");
+    let on: libc::c_int = 1;
+    // SAFETY: `on` is a valid readable `c_int` of length `int_len`.
+    if unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            std::ptr::from_ref(&on).cast(),
+            int_len,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `on` is a valid readable `c_int` of length `int_len`.
+    if unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            std::ptr::from_ref(&on).cast(),
+            int_len,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let applied_busy_poll = if busy_poll_us > 0 {
+        let val = libc::c_int::try_from(busy_poll_us).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "busy_poll_us exceeds c_int")
+        })?;
+        // SAFETY: `val` is a valid readable `c_int` of length `int_len`.
+        let status = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_BUSY_POLL,
+                std::ptr::from_ref(&val).cast(),
+                int_len,
+            )
+        };
+        if status == 0 {
+            Some(busy_poll_us)
+        } else {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(code)
+                    if code == libc::EPERM
+                        || code == libc::EACCES
+                        || code == libc::ENOPROTOOPT =>
+                {
+                    None
+                }
+                _ => return Err(err),
+            }
+        }
+    } else {
+        None
+    };
+    Ok(OrderSocketTuning {
+        nodelay: true,
+        quickack: true,
+        busy_poll_us: applied_busy_poll,
+    })
+}
+
+/// Non-Linux fallback: enables `TCP_NODELAY` (`TCP_QUICKACK` and `SO_BUSY_POLL` are Linux-only).
+#[cfg(not(target_os = "linux"))]
+pub fn tune_order_socket(
+    socket: &impl std::os::fd::AsFd,
+    _busy_poll_us: u32,
+) -> std::io::Result<OrderSocketTuning> {
+    use std::io;
+    use std::os::fd::AsRawFd;
+
+    let fd = socket.as_fd().as_raw_fd();
+    let int_len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .expect("c_int fits socklen_t");
+    let on: libc::c_int = 1;
+    // SAFETY: `on` is a valid readable `c_int` of length `int_len`.
+    if unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            std::ptr::from_ref(&on).cast(),
+            int_len,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(OrderSocketTuning {
+        nodelay: true,
+        quickack: false,
+        busy_poll_us: None,
+    })
+}
+
+/// Re-arm `TCP_QUICKACK` on Linux (the kernel resets quickack after TCP reads/writes, so calling
+/// this around hot order writes and response reads prevents 40 ms delayed-ACK stalls).
+#[cfg(target_os = "linux")]
+pub fn arm_quickack(socket: &impl std::os::fd::AsFd) {
+    use std::os::fd::AsRawFd;
+
+    let on: libc::c_int = 1;
+    let int_len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .expect("c_int fits socklen_t");
+    // SAFETY: `on` is a valid readable `c_int` of length `int_len`.
+    let _ = unsafe {
+        libc::setsockopt(
+            socket.as_fd().as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            std::ptr::from_ref(&on).cast(),
+            int_len,
+        )
+    };
+}
+
+/// No-op on non-Linux hosts where `TCP_QUICKACK` does not exist.
+#[cfg(not(target_os = "linux"))]
+pub fn arm_quickack(_socket: &impl std::os::fd::AsFd) {}
+
+/// Read back the kernel's current `TCP_NODELAY`, `TCP_QUICKACK`, and `SO_BUSY_POLL` state.
+#[cfg(target_os = "linux")]
+pub fn read_order_socket_tuning(
+    socket: &impl std::os::fd::AsFd,
+) -> std::io::Result<OrderSocketTuning> {
+    use std::io;
+    use std::os::fd::AsRawFd;
+
+    let fd = socket.as_fd().as_raw_fd();
+    let get_opt = |level: libc::c_int, opt: libc::c_int| -> io::Result<libc::c_int> {
+        let mut val: libc::c_int = 0;
+        let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+            .expect("c_int fits socklen_t");
+        // SAFETY: `val` is writable for `len` bytes.
+        let status = unsafe {
+            libc::getsockopt(fd, level, opt, std::ptr::from_mut(&mut val).cast(), &mut len)
+        };
+        if status != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(val)
+    };
+    let nodelay = get_opt(libc::IPPROTO_TCP, libc::TCP_NODELAY)? != 0;
+    let quickack = get_opt(libc::IPPROTO_TCP, libc::TCP_QUICKACK)? != 0;
+    let busy_poll_us = match get_opt(libc::SOL_SOCKET, libc::SO_BUSY_POLL) {
+        Ok(v) if v > 0 => Some(v.unsigned_abs()),
+        Ok(_) | Err(_) => None,
+    };
+    Ok(OrderSocketTuning {
+        nodelay,
+        quickack,
+        busy_poll_us,
+    })
+}
+
 /// Whether a [`Stamped`] stream on this host carries the kernel's receive times.
 pub const KERNEL_STAMPS: bool = cfg!(target_os = "linux");
 
@@ -260,5 +444,27 @@ mod tests {
         let mut more = [0u8; 6];
         near.read_exact(&mut more).expect("read");
         assert!(near.arrived_wall_ns().is_some_and(|later| later > arrived));
+    }
+
+    #[test]
+    fn order_socket_tuning_enables_nodelay_and_quickack_and_rejects_non_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (_server, _) = listener.accept().expect("accept");
+
+        let applied = tune_order_socket(&client, 50).expect("tune TCP order socket");
+        assert!(applied.nodelay && applied.quickack);
+        arm_quickack(&client);
+
+        let kernel = read_order_socket_tuning(&client).expect("read back kernel tuning");
+        assert!(kernel.nodelay, "TCP_NODELAY must be active in kernel");
+        assert!(kernel.quickack, "TCP_QUICKACK must be active in kernel");
+        if let Some(us) = applied.busy_poll_us {
+            assert_eq!(kernel.busy_poll_us, Some(us));
+        }
+
+        // Adversarial: tuning a non-TCP UDP socket must fail closed.
+        let udp = UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+        assert!(tune_order_socket(&udp, 50).is_err());
     }
 }

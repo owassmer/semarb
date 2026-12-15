@@ -4,7 +4,7 @@
 //! current canonical view supplies the source inventory and all outstanding durable uses.
 //! Unfilled remainder of a resting limit order is not represented as already observed depth.
 
-use codec::order_wire::{decode_order_wire, OrderQtyWire};
+use codec::order_wire::{decode_order_wire, DecodedOrderWire, OrderQtyWire};
 use exact::certificate::Verdict;
 use exact::instant::UtcInstant;
 use exact::liquidity::RouteUse;
@@ -161,8 +161,22 @@ pub fn admit_wire_liquidity_from_cell(
     cell: &CellRead,
     extra: &[(view::ReserveKey, &RecordedLiquidityReservation)],
 ) -> Result<(CheckedLiquidity, Option<CellWitness>), String> {
-    let view = &folded.view;
     let wire = decode_order_wire(origin, body, folded).map_err(str::to_owned)?;
+    admit_wire_liquidity_from_cell_decoded(folded, origin, &wire, at, slot, cell, extra)
+}
+
+/// Like [`admit_wire_liquidity_from_cell`], accepting an already-decoded [`DecodedOrderWire`] to
+/// avoid re-parsing the outbound wire body.
+pub fn admit_wire_liquidity_from_cell_decoded(
+    folded: &view::Folded,
+    origin: &str,
+    wire: &DecodedOrderWire,
+    at: &UtcInstant,
+    slot: u32,
+    cell: &CellRead,
+    extra: &[(view::ReserveKey, &RecordedLiquidityReservation)],
+) -> Result<(CheckedLiquidity, Option<CellWitness>), String> {
+    let view = &folded.view;
     let listing = view
         .resolved_listing_by_code(origin, &wire.listing_code)
         .ok_or("liquidity_listing_unestablished")?;
@@ -200,7 +214,7 @@ pub fn admit_wire_liquidity_from_cell(
     );
     let held = reserved_uses_with_extra(view, &inventory, extra)
         .map_err(|e| format!("liquidity_reservation_binding:{e:?}"))?;
-    let (proposed, mut result) = project(folded, &inventory, origin, body)?;
+    let (proposed, mut result) = project_decoded(folded, &inventory, origin, wire)?;
     match check_inventory_uses(&inventory.resources, &inventory.routes, &held, &proposed) {
         Verdict::Established { .. } => {}
         Verdict::Refuted { .. } => return Err("liquidity_capacity_exceeded".to_owned()),
@@ -249,8 +263,20 @@ pub fn admit_wire_liquidity_with_overlay(
     at: &UtcInstant,
     extra: &[(view::ReserveKey, &RecordedLiquidityReservation)],
 ) -> Result<CheckedLiquidity, String> {
-    let view = &folded.view;
     let wire = decode_order_wire(origin, body, folded).map_err(str::to_owned)?;
+    admit_wire_liquidity_with_overlay_decoded(folded, origin, &wire, at, extra)
+}
+
+/// Like [`admit_wire_liquidity_with_overlay`], accepting an already-decoded [`DecodedOrderWire`]
+/// to avoid re-parsing the outbound wire body.
+pub fn admit_wire_liquidity_with_overlay_decoded(
+    folded: &view::Folded,
+    origin: &str,
+    wire: &DecodedOrderWire,
+    at: &UtcInstant,
+    extra: &[(view::ReserveKey, &RecordedLiquidityReservation)],
+) -> Result<CheckedLiquidity, String> {
+    let view = &folded.view;
     let listing = view
         .resolved_listing_by_code(origin, &wire.listing_code)
         .ok_or("liquidity_listing_unestablished")?;
@@ -278,7 +304,7 @@ pub fn admit_wire_liquidity_with_overlay(
     );
     let held = reserved_uses_with_extra(view, &inventory, extra)
         .map_err(|e| format!("liquidity_reservation_binding:{e:?}"))?;
-    let (proposed, result) = project(folded, &inventory, origin, body)?;
+    let (proposed, result) = project_decoded(folded, &inventory, origin, wire)?;
     match check_inventory_uses(&inventory.resources, &inventory.routes, &held, &proposed) {
         Verdict::Established { .. } => {}
         Verdict::Refuted { .. } => return Err("liquidity_capacity_exceeded".to_owned()),
@@ -295,14 +321,13 @@ impl CheckedLiquidity {
 
 /// Bind the native wire to the exact depth that would be consumed. The
 /// callers independently verify it as proposed or already reserved, never both.
-pub(crate) fn project(
+fn project_decoded(
     folded: &view::Folded,
     inventory: &view::liquidity::LiquidityInventory,
     origin: &str,
-    body: &Value,
+    wire: &DecodedOrderWire,
 ) -> Result<(Vec<RouteUse>, CheckedLiquidity), String> {
     let view = &folded.view;
-    let wire = decode_order_wire(origin, body, folded).map_err(str::to_owned)?;
     let listing = view
         .resolved_listing_by_code(origin, &wire.listing_code)
         .ok_or("liquidity_listing_unestablished")?;
