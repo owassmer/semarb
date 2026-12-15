@@ -601,6 +601,38 @@ pub(super) mod decision {
     }
 
     #[test]
+    fn nested_combination_reaches_untraded_legs_in_either_order() {
+        let (mut scoped, funds, leg) = one_take(10);
+        // Keep the recorded settlement grid and separate the identities
+        // to exercise a chain plus an unrelated, inactive claim.
+        let mut keys = vec![leg.listing.clone()];
+        for suffix in [1, 2, 3] {
+            let (mut input, _, _) = one_take(10);
+            let mut menu = input.menus.remove(0);
+            menu.alternatives.truncate(1);
+            let key = &mut menu.domain.claims[0].listing;
+            key.1.push(suffix);
+            keys.push(key.clone());
+            scoped.menus.push(menu);
+        }
+        let relation = |i: usize| Law::Combination {
+            output: keys[i].clone(),
+            legs: vec![(keys[i + 1].clone(), true)],
+            allowed_misses: 0,
+        };
+        let mut evidence = CredalSet { laws: vec![relation(1), relation(0)] };
+        let reverse = assemble(&scoped, &funds, &evidence, &BTreeMap::new()).unwrap();
+        evidence.laws.reverse();
+        let forward = assemble(&scoped, &funds, &evidence, &BTreeMap::new()).unwrap();
+        assert_eq!(reverse.problem.domain.scopes.len(), 3);
+        assert_eq!(forward.problem.domain.scopes.len(), 3);
+        assert_eq!(reverse.problem.domain.bounds.len(), forward.problem.domain.bounds.len());
+        evidence.laws.remove(0);
+        let disconnected = assemble(&scoped, &funds, &evidence, &BTreeMap::new()).unwrap();
+        assert_eq!(disconnected.problem.domain.scopes.len(), 1);
+    }
+
+    #[test]
     fn retained_matrix_survives_repricing_but_rotates_on_capital_or_order_changes() {
         use super::super::joint::{FundingState, LawBook, PricingCut};
         let (mut scoped, mut bankroll, leg) = one_take(10);
@@ -613,9 +645,24 @@ pub(super) mod decision {
                 .assemble_bounded(&laws, rates, None).unwrap().unwrap()
         };
         let rates = BTreeMap::new();
+        let solve = |rates: &BTreeMap<_, _>| {
+            PricingCut::for_family(&scoped, &bankroll, &laws, &[])
+                .maintain(&state)
+                .price_until(
+                    &laws, rates, proposer::factored::envelope::Goal::Publish,
+                    &crate::outcome::sleeve::SleeveLedger::new(), None, Default::default(),
+                ).unwrap().decision
+        };
+        let first = solve(&rates);
+        let second = solve(&rates);
+        assert!(first.tier == Some(Tier::CredalGrowth));
+        assert!(Arc::ptr_eq(first.chosen.as_ref().unwrap(), second.chosen.as_ref().unwrap()));
         let original = price(&scoped, &bankroll, &rates);
         let scarce = BTreeMap::from([(bankroll.pools[0].key(), Q::one())]);
         let repriced = price(&scoped, &bankroll, &scarce);
+        let displaced = solve(&scarce);
+        assert!(displaced.tier.is_none());
+        assert!(!Arc::ptr_eq(first.chosen.as_ref().unwrap(), displaced.chosen.as_ref().unwrap()));
         assert!(original.shares_exposure(&repriced));
         let cold = assemble(&scoped, &bankroll, &evidence, &scarce).unwrap();
         assert!(repriced.problem.domain == cold.problem.domain);

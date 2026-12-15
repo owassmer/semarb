@@ -1814,18 +1814,21 @@ fn prepare_request_bytes(
                 .ok_or_else(|| refused("rfq_listing_mismatch".into()))?;
             let cfg = view.order_endpoint_config(origin, &at)
                 .ok_or_else(|| refused("missing_quote_protocol".into()))?;
-            let subaccount = cfg.endpoints.iter()
-                .find_map(|rule| rule.quote.as_ref()?.subaccount.as_ref())
-                .map(|_| codec::order_wire::quote_subaccount(&account))
-                .transpose().map_err(|reason| refused(reason.to_owned()))?;
-            let (method, target, body) = codec::order_wire::encode_rfq_quote(
-                cfg, rfq_id, (yes_bid, no_bid), *rest_remainder, false, subaccount,
-                rfq.details.allowed_leg_misses,
-            ).map_err(refused)?;
-            let asset = codec::order_wire::settlement_currency(&declared).map_err(refused)?;
             let tags = [("order_entry".to_owned(), "api".to_owned())];
             let terms = view.resolve_venue_terms(origin, &account, code, None, &tags, &at)
                 .map_err(|e| refused(e.to_owned()))?;
+            let form = cfg.endpoints.iter().find_map(|rule| rule.quote.as_deref())
+                .ok_or_else(|| refused("missing_quote_protocol".into()))?;
+            let post_only = terms.conditions.quote_post_only(form)
+                .map_err(|e| refused(e.to_owned()))?;
+            let subaccount = form.subaccount.as_ref()
+                .map(|_| codec::order_wire::quote_subaccount(&account))
+                .transpose().map_err(|reason| refused(reason.to_owned()))?;
+            let (method, target, body) = codec::order_wire::encode_rfq_quote(
+                cfg, rfq_id, (yes_bid, no_bid), *rest_remainder, post_only, subaccount,
+                rfq.details.allowed_leg_misses,
+            ).map_err(refused)?;
+            let asset = codec::order_wire::settlement_currency(&declared).map_err(refused)?;
             let bytes = serde_json::to_vec(&body).map_err(|e| refused(e.to_string()))?;
             prepare(method, target, asset, terms.balance_grid, bytes)
         }
@@ -1914,10 +1917,20 @@ fn check_pending_funding(
     debit: &Q,
     overlay: &[&PendingIntent],
 ) -> Result<(), Refusal> {
+    if view.check_account_fills(origin, account).is_err() {
+        return Err(Refusal::recorded(account, "fill_contradicts_own_order"));
+    }
     let pending = overlay.iter().filter(|p| !p.released).map(|p| {
         (p.origin.as_str(), p.account.as_str(), &p.asset, &p.worst_debit)
     });
     match view.check_funded_with_pending(origin, account, asset, debit, pending) {
+        // The funding component already requires conservation of every
+        // included pool. Only a refusal needs to distinguish the root cause.
+        Funded::Invalid { reason: exact::funding::FundingInvalid::ConservationRefused }
+            if !matches!(view.check_pool_conservation(origin, account, asset), Verdict::Established { .. }) =>
+        {
+            Err(Refusal::recorded(account, "account_conservation_refused"))
+        }
         Funded::Invalid { reason: exact::funding::FundingInvalid::ReserveMissing } => {
             Err(Refusal::recorded(account, "pending_shared_collateral"))
         }
@@ -2109,15 +2122,6 @@ fn admit_prepared_with_overlay_and_cell(
             .is_some_and(|w| w.acting.iter().any(|o| o == origin))
         {
             return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
-        }
-        if view.check_account_fills(origin, account).is_err() {
-            return Err(Refusal::recorded(account, "fill_contradicts_own_order"));
-        }
-        if !matches!(
-            view.check_pool_conservation(origin, account, &asset),
-            Verdict::Established { .. }
-        ) {
-            return Err(Refusal::recorded(account, "account_conservation_refused"));
         }
         check_pending_funding(view, origin, account, &asset, &effective_debit, &active_overlay)?;
     }
@@ -2642,16 +2646,6 @@ pub fn admit_with_overlay_and_cell(
         {
             return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
         }
-        if view.check_account_fills(origin, account).is_err() {
-            return Err(Refusal::recorded(account, "fill_contradicts_own_order"));
-        }
-        if !matches!(
-            view.check_pool_conservation(origin, account, &asset),
-            Verdict::Established { .. }
-        ) {
-            return Err(Refusal::recorded(account, "account_conservation_refused"));
-        }
-
         check_pending_funding(view, origin, account, &asset, &effective_debit, &active_overlay)?;
     }
 
@@ -4815,91 +4809,103 @@ mod tests {
 
     #[test]
     fn kalshi_rfq_quote_bounds_handle_target_cost_leverage_and_non_integer_lots() {
-        let mut view = view::Folded::default();
         let st = Stamp {
             wall_ns: 1_797_060_000_000_000_000,
             monotonic_ns: 1,
         };
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let sources_dir = manifest_dir.join("../../rows/sources");
-        for ev in codec::terms::load_venue_terms_dir(&sources_dir).expect("load rows/sources") {
-            view.apply(1, st, &ev);
-        }
         let listing = Agreement::of(Scoped::of(b"kalshi market", b"KXMVECROSS-TC-1"));
         let source = Source::of(Scoped::of(b"kalshi", b"KXMVECROSS-TC-1"));
-        view.apply(
-            2,
-            st,
-            &Event::ListingDeclared {
-                listing: listing.clone(),
-                constituting_source: source,
-                params: vec![
-                    Param {
-                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"base_max_size")),
-                        value: ParamValue::Scalar { value: Q::from_u64(100) },
+        let declaration = Event::ListingDeclared {
+            listing: listing.clone(),
+            constituting_source: source,
+            params: vec![
+                Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"base_max_size")),
+                    value: ParamValue::Scalar { value: Q::from_u64(100) },
+                },
+                Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"price_tick")),
+                    value: ParamValue::Scalar {
+                        value: parse_q("0.01"),
                     },
-                    Param {
-                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"price_tick")),
-                        value: ParamValue::Scalar {
-                            value: parse_q("0.01"),
-                        },
+                },
+                Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"least_fill")),
+                    value: ParamValue::Scalar { value: Q::one() },
+                },
+                Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"fee_type")),
+                    value: ParamValue::Quantity {
+                        quantity: exact::name::Quantity::of(Scoped::of(
+                            b"fee_type",
+                            b"quadratic",
+                        )),
                     },
-                    Param {
-                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"least_fill")),
-                        value: ParamValue::Scalar { value: Q::one() },
+                },
+                Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"full_payout")),
+                    value: ParamValue::Scalar { value: Q::one() },
+                },
+                Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"fee_multiplier")),
+                    value: ParamValue::Scalar { value: Q::one() },
+                },
+                Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", b"quote_currency")),
+                    value: ParamValue::Asset {
+                        asset: exact::name::Asset::of(Scoped::of(b"asset", b"USD")),
                     },
-                    Param {
-                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"fee_type")),
-                        value: ParamValue::Quantity {
-                            quantity: exact::name::Quantity::of(Scoped::of(
-                                b"fee_type",
-                                b"quadratic",
-                            )),
-                        },
-                    },
-                    Param {
-                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"full_payout")),
-                        value: ParamValue::Scalar { value: Q::one() },
-                    },
-                    Param {
-                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"fee_multiplier")),
-                        value: ParamValue::Scalar { value: Q::one() },
-                    },
-                    Param {
-                        quantity: exact::name::Quantity::of(Scoped::of(b"term", b"quote_currency")),
-                        value: ParamValue::Asset {
-                            asset: exact::name::Asset::of(Scoped::of(b"asset", b"USD")),
-                        },
-                    },
-                ],
-                legs: Vec::new(),
-            },
-        );
-        view.apply(
-            3,
-            st,
-            &Event::RfqSignal {
-                origin: "kalshi".to_owned(),
-                listing: listing.clone(),
-                rfq_id: "rfq-tc-bound".to_owned(),
-                action: RfqAction::Created,
-                side: None,
-                qty: None,
-                price: None,
-                details: Some(Box::new(RfqDetails {
-                    allowed_leg_misses: Some(1),
-                    legs: vec![RfqLegSelection {
-                        event_id: Some("EV-1".to_owned()),
-                        market_id: "MK-1".to_owned(),
-                        listing: Some(Agreement::of(Scoped::of(b"kalshi market", b"MK-1"))),
-                        side: Some(Side::Buy),
-                        yes_settlement_value: None,
-                    }],
-                    target_cost: Some(parse_q("10")),
-                    ..RfqDetails::default()
-                })),
-            },
-        );
+                },
+            ],
+            legs: Vec::new(),
+        };
+        let solicitation = Event::RfqSignal {
+            origin: "kalshi".to_owned(),
+            listing: listing.clone(),
+            rfq_id: "rfq-tc-bound".to_owned(),
+            action: RfqAction::Created,
+            side: None,
+            qty: None,
+            price: None,
+            details: Some(Box::new(RfqDetails {
+                allowed_leg_misses: Some(1),
+                legs: vec![RfqLegSelection {
+                    event_id: Some("EV-1".to_owned()),
+                    market_id: "MK-1".to_owned(),
+                    listing: Some(Agreement::of(Scoped::of(b"kalshi market", b"MK-1"))),
+                    side: Some(Side::Buy),
+                    yes_settlement_value: None,
+                }],
+                target_cost: Some(parse_q("10")),
+                ..RfqDetails::default()
+            })),
+        };
+        let fixture = |mandatory: bool, flags: &[&[u8]]| {
+            let mut folded = view::Folded::default();
+            for mut ev in codec::terms::load_venue_terms_dir(&sources_dir).expect("load rows/sources") {
+                if let Event::VenueTermDeclared(term) = &mut ev {
+                    if let view::VenueTermRule::OrderEndpoints(cfg) = &mut term.rule {
+                        for form in cfg.endpoints.iter_mut().filter_map(|rule| rule.quote.as_mut()) {
+                            form.requires_post_only = mandatory;
+                        }
+                    }
+                }
+                folded.apply(1, st, &ev);
+            }
+            let mut event = declaration.clone();
+            if let Event::ListingDeclared { params, .. } = &mut event {
+                params.extend(flags.iter().map(|name| Param {
+                    quantity: exact::name::Quantity::of(Scoped::of(b"term", name)),
+                    value: ParamValue::Flag { value: true },
+                }));
+            }
+            folded.apply(2, st, &event);
+            folded.apply(3, st, &solicitation);
+            folded
+        };
+        let mut view = fixture(false, &[]);
         let at = utc_from_wall_ns(st.wall_ns);
 
         // 1. Exact integer target-cost leverage: $10 @ no_bid=$0.90 => 100 contracts => $90+ outlay.
@@ -4976,6 +4982,15 @@ mod tests {
         };
         let written = wire_request(&view, &request, &local)
             .expect("typed quote to native wire");
+        for constrained in [fixture(true, &[]), fixture(false, &[b"post_only"])] {
+            let quote = wire_request(&constrained, &request, &local).expect("mandatory post-only");
+            assert_eq!(quote["body"], passive);
+            assert!(parse_q(quote["worst_debit"].as_str().unwrap()) == maker_debit);
+            assert!(recompute_wire_order_bounds_at(
+                Some(&constrained), "kalshi", "primary", &method, &path, Some(&body_90), &at,
+            ).is_err());
+        }
+        assert!(wire_request(&fixture(true, &[b"auction_mode"]), &request, &local).is_err());
         assert_eq!(written["target"], path);
         let body = &written["body"];
         assert_eq!(body["allowed_leg_misses"], 1);

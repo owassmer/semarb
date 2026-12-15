@@ -1179,7 +1179,7 @@ impl Scoped {
                 let mut output = directory::Entry::default();
                 let markets = &mut output.books;
                 let refusals = &mut output.refused;
-                let compiled = state.courses[entry.slot].compiled();
+                let mut attempted = false;
                 let mut bind = || {
                     let cell = &view.market.cells()[entry.slot];
                     let (bids, asks) = match (&cell.book, &cell.top) {
@@ -1210,12 +1210,18 @@ impl Scoped {
                     };
                     let modes = (eligible(true), eligible(false));
 
+                    // Empty ladders, absent pools and inactive listings have
+                    // explicit book, funding and lifecycle wakeups. Only an
+                    // attempted compilation can require an external body retry.
+                    attempted = !state.courses[entry.slot].compiled();
                     let alternatives = match live_books(
                         view, bankroll, compiler, (&cell.origin, &cell.listing),
                         &state.courses[entry.slot], (bids, asks, &entry.levels), modes, &now,
                     ) {
                         Ok(books) => books,
                         Err(reason) => {
+                            attempted = attempted && view.holds_listing(&cell.listing)
+                                && listing_active(view, origin, &cell.listing, &now);
                             *refusals.entry(reason).or_default() += 1;
                             return;
                         }
@@ -1228,7 +1234,7 @@ impl Scoped {
                     }
                 };
                 bind();
-                if !compiled {
+                if attempted {
                     fresh.push(entry.slot);
                 }
                 updates.push((name.clone(), output));

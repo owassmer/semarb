@@ -313,12 +313,19 @@ fn upper_tangent(
     }
     // The price denominator depends only on held cash flows. The
     // original evidence rows are checked by absolute() for both laws.
-    let mut held = d.clone();
-    held.atoms.clear();
-    held.bounds.clear();
-    for scope in &mut held.scopes {
-        scope.terms.clear();
-    }
+    let held = FactoredDomain {
+        columns: d.columns,
+        free_wealth: d.free_wealth.clone(),
+        atoms: Vec::new(),
+        bounds: Vec::new(),
+        scopes: d.scopes.iter().map(|scope| exact::factored::FactoredScope {
+            worlds: scope.worlds,
+            base: scope.base.clone(),
+            continuation: scope.continuation.clone(),
+            legs: scope.legs.clone(),
+            terms: Vec::new(),
+        }).collect(),
+    };
     let mut prefix = vec![Q::zero()];
     for (i, (point, mass)) in law.points.iter().zip(&law.masses).enumerate() {
         check_deadline()?;

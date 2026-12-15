@@ -114,6 +114,13 @@ impl OrderConditions {
         Ok(())
     }
 
+    /// Select the same execution mode for RFQ pricing and native submission.
+    pub fn quote_post_only(&self, form: &crate::QuoteForm) -> Result<bool, &'static str> {
+        let post_only = self.post_only || form.requires_post_only;
+        self.limit_mode(post_only, false)?;
+        Ok(post_only)
+    }
+
     pub fn limit_mode(&self, post_only: bool, immediate: bool) -> Result<(), &'static str> {
         if self.disabled || (self.post_only && !post_only) {
             return Err("order_entry_prohibited");
