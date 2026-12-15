@@ -8,6 +8,13 @@ impl View {
     /// dependents of a single backer. No transfer rights follow from
     /// membership. An unmarked intermediate account still joins a group.
     pub fn collateral_groups(&self) -> Vec<BTreeSet<(&str, &str)>> {
+        self.funding_pools().groups.iter()
+            .filter(|graph| graph.has_recourse)
+            .map(|graph| graph.owners.iter().map(|(o, a)| (o.as_str(), a.as_str())).collect())
+            .collect()
+    }
+
+    fn connected_owners(&self) -> Vec<BTreeSet<(&str, &str)>> {
         let mut graph: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         for source in self.accounts().values() {
             let parent = (source.origin.as_str(), source.account.as_str());
@@ -64,66 +71,26 @@ impl View {
         account: &str,
         asset: &Asset,
     ) -> Result<Vec<&AccountLedger>, &'static str> {
-        let pools = self.accounts.values().collect::<Vec<_>>();
-        let mut accounts = BTreeMap::<_, Vec<usize>>::new();
-        let mut coordinates = BTreeMap::new();
-        for (i, key) in self.accounts.keys().enumerate() {
-            accounts.entry((&key.0, &key.1)).or_default().push(i);
-            coordinates.insert(key, i);
-        }
-        let mut edges = Vec::new();
-        // A star in both directions connects every pair of units in
-        // the account, without constructing a quadratic set of edges.
-        for units in accounts.values() {
-            for &i in &units[1..] {
-                edges.push(LiabilityEdge {
-                    pool: units[0],
-                    liable: i,
-                });
-                edges.push(LiabilityEdge {
-                    pool: i,
-                    liable: units[0],
-                });
-            }
-        }
-        let mut missing = vec![false; pools.len()];
-        let mut adjacent = vec![Vec::new(); pools.len()];
-        for (pool, ledger) in pools.iter().enumerate() {
-            for target in &ledger.recourse {
-                if let Some(&liable) = coordinates.get(target) {
-                    edges.push(LiabilityEdge { pool, liable });
-                } else {
-                    missing[pool] = true;
-                }
-            }
-        }
-        for edge in &edges {
-            adjacent[edge.pool].push(edge.liable);
-        }
+        let graph = self.funding_graph(origin, account)?;
+        let pools = graph.keys.iter().map(|key| &self.accounts[key]);
+        let root = graph.index(origin, account, asset)?;
         let mut included = vec![false; pools.len()];
-        let root = *coordinates
-            .get(&(
-                origin.to_owned(),
-                account.to_owned(),
-                scoped_key(asset.id()),
-            ))
-            .ok_or("missing funding coordinate")?;
         let mut stack = vec![root];
         while let Some(i) = stack.pop() {
             if !included[i] {
                 included[i] = true;
-                stack.extend_from_slice(&adjacent[i]);
+                stack.extend_from_slice(&graph.adjacent[i]);
             }
         }
         let mut component = Vec::new();
         let mut covered = vec![false; pools.len()];
-        for (i, ledger) in pools.into_iter().enumerate() {
+        for (i, ledger) in pools.enumerate() {
             if !included[i] {
                 continue;
             }
             component.push(ledger);
             let coverage = self.keeper_coverage(&ledger.origin, &ledger.account, &ledger.asset);
-            covered[i] = !missing[i]
+            covered[i] = !graph.missing[i]
                 && coverage.total.is_some()
                 && coverage.available.is_some()
                 && coverage.inventory.is_some()
@@ -147,7 +114,7 @@ impl View {
                     &ledger.asset,
                 ));
         }
-        if !liability_closed(&included, &covered, &edges) {
+        if !liability_closed(&included, &covered, &graph.edges) {
             return Err("uncovered clearing obligation");
         }
         Ok(component)
@@ -161,7 +128,7 @@ impl View {
 pub(super) struct FundingIndex {
     exposure: std::sync::OnceLock<Exposure>,
     shards: std::sync::OnceLock<Shards>,
-    pools: std::sync::OnceLock<BTreeMap<AccountKey, BasisCell>>,
+    pools: std::sync::OnceLock<FundingPools>,
     fills: std::sync::OnceLock<BTreeMap<(String, String), FillCell>>,
 }
 
@@ -183,9 +150,124 @@ impl FundingBasis {
     }
 }
 
+// Partition by undirected collateral dependence for invalidation only.
+// The directed liability proof below still decides which units must cover
+// a candidate. A backer never grants a transfer to its dependents.
+#[derive(Default, Clone)]
+struct FundingPools {
+    owners: BTreeMap<Owner, usize>,
+    groups: Vec<FundingGraph>,
+}
+
+#[derive(Default, Clone)]
+struct FundingGraph {
+    has_recourse: bool,
+    owners: BTreeSet<Owner>,
+    keys: Vec<AccountKey>,
+    edges: Vec<LiabilityEdge>,
+    adjacent: Vec<Vec<usize>>,
+    missing: Vec<bool>,
+    cells: Vec<BasisCell>,
+}
+
+impl FundingPools {
+    fn compile(view: &View) -> Self {
+        let mut result = Self::default();
+        for group in view.connected_owners() {
+            let mut graph = FundingGraph { has_recourse: true, ..FundingGraph::default() };
+            for (venue, account) in group {
+                let owner = (venue.to_owned(), account.to_owned());
+                result.owners.insert(owner.clone(), result.groups.len());
+                graph.owners.insert(owner);
+            }
+            result.groups.push(graph);
+        }
+        for key in view.accounts.keys() {
+            let owner = (key.0.clone(), key.1.clone());
+            let index = result.owners.entry(owner.clone()).or_insert_with(|| {
+                let id = result.groups.len();
+                result.groups.push(FundingGraph {
+                    owners: BTreeSet::from([owner]),
+                    ..FundingGraph::default()
+                });
+                id
+            });
+            result.groups[*index].keys.push(key.clone());
+        }
+        for graph in &mut result.groups {
+            graph.compile(view);
+        }
+        result
+    }
+
+    fn group(&self, origin: &str, account: &str) -> Option<usize> {
+        self.owners.get(&(origin.to_owned(), account.to_owned())).copied()
+    }
+}
+
+impl FundingGraph {
+    fn index(&self, origin: &str, account: &str, asset: &Asset) -> Result<usize, &'static str> {
+        let key = (origin.to_owned(), account.to_owned(), scoped_key(asset.id()));
+        self.keys.binary_search(&key).map_err(|_| "missing funding coordinate")
+    }
+
+    fn invalidate(&mut self) {
+        for cell in &mut self.cells {
+            cell.take();
+        }
+    }
+
+    fn compile(&mut self, view: &View) {
+        let mut accounts = BTreeMap::<_, Vec<usize>>::new();
+        let mut coordinates = BTreeMap::new();
+        for (i, key) in self.keys.iter().enumerate() {
+            accounts.entry((&key.0, &key.1)).or_default().push(i);
+            coordinates.insert(key, i);
+        }
+        let mut edges = Vec::new();
+        // A star in both directions connects every pair of units in
+        // the account, without constructing a quadratic set of edges.
+        for units in accounts.values() {
+            for &i in &units[1..] {
+                edges.push(LiabilityEdge {
+                    pool: units[0],
+                    liable: i,
+                });
+                edges.push(LiabilityEdge {
+                    pool: i,
+                    liable: units[0],
+                });
+            }
+        }
+        let mut missing = vec![false; self.keys.len()];
+        let mut adjacent = vec![Vec::new(); self.keys.len()];
+        for (pool, key) in self.keys.iter().enumerate() {
+            let ledger = &view.accounts[key];
+            for target in &ledger.recourse {
+                if let Some(&liable) = coordinates.get(target) {
+                    edges.push(LiabilityEdge { pool, liable });
+                } else {
+                    missing[pool] = true;
+                }
+            }
+        }
+        for edge in &edges {
+            adjacent[edge.pool].push(edge.liable);
+        }
+        self.edges = edges;
+        self.adjacent = adjacent;
+        self.missing = missing;
+        self.cells.resize_with(self.keys.len(), BasisCell::default);
+    }
+}
+
 impl FundingIndex {
     pub(super) fn clear(&mut self) {
-        self.pools.take();
+        if let Some(pools) = self.pools.get_mut() {
+            for graph in &mut pools.groups {
+                graph.invalidate();
+            }
+        }
         self.fills.take();
     }
 
@@ -211,8 +293,12 @@ impl FundingIndex {
             // Invitation membership and its terms affect the prepared quote,
             // but only a participant ticket can change an existing reserve.
             Event::RfqSignal { action: RfqAction::Created | RfqAction::Deleted, .. } => return,
-            Event::AccountEvidence { fact: AccountFact::Recourse { .. }, .. }
-            | Event::WordStated { .. }
+            Event::AccountEvidence { fact: AccountFact::Recourse { .. }, .. } => {
+                self.pools.take();
+                self.fills.take();
+                return;
+            }
+            Event::WordStated { .. }
             | Event::ClockReading { .. }
             | Event::Maintenance { .. }
             | Event::SourceServed { .. }
@@ -233,9 +319,13 @@ impl FundingIndex {
             | Event::OrderState { origin, account, asset, .. }
             | Event::Fill { origin, account, asset, .. } => {
                 let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
-                if self.pools.get().is_some_and(|pools| !pools.contains_key(&key)) {
+                if self.pools.get().is_some_and(|pools| {
+                    pools.group(origin, account).is_none_or(|i| pools.groups[i].keys.binary_search(&key).is_err())
+                }) {
                     // A new wallet changes the component's required coverage.
-                    return self.clear();
+                    self.pools.take();
+                    self.fills.take();
+                    return;
                 }
                 (origin, account)
             }
@@ -259,13 +349,8 @@ impl FundingIndex {
             fills.entry((origin.to_owned(), account.to_owned())).or_default().take();
         }
         if let Some(pools) = self.pools.get_mut() {
-            for cell in pools.values_mut() {
-                if cell.get().is_some_and(|result| match result {
-                    Ok(basis) => basis.shares(origin, account),
-                    Err(_) => true,
-                }) {
-                    cell.take();
-                }
+            if let Some(index) = pools.group(origin, account) {
+                pools.groups[index].invalidate();
             }
         }
     }
@@ -287,25 +372,25 @@ impl View {
         }
     }
 
+    fn funding_pools(&self) -> &FundingPools {
+        self.funding_index.pools.get_or_init(|| FundingPools::compile(self))
+    }
+
+    fn funding_graph(&self, origin: &str, account: &str) -> Result<&FundingGraph, &'static str> {
+        let pools = self.funding_pools();
+        let index = pools.group(origin, account).ok_or("missing funding coordinate")?;
+        Ok(&pools.groups[index])
+    }
+
     pub(super) fn funding_basis(
         &self,
         origin: &str,
         account: &str,
         asset: &Asset,
     ) -> Result<&FundingBasis, FundingInvalid> {
-        let pools = self.funding_index.pools.get_or_init(|| {
-            self.accounts
-                .keys()
-                .map(|key| (key.clone(), BasisCell::default()))
-                .collect()
-        });
-        let key = (
-            origin.to_owned(),
-            account.to_owned(),
-            scoped_key(asset.id()),
-        );
-        let cell = pools.get(&key).ok_or(FundingInvalid::ConservationRefused)?;
-        cell.get_or_init(|| self.derive_basis(origin, account, asset))
+        let graph = self.funding_graph(origin, account).map_err(|_| FundingInvalid::ConservationRefused)?;
+        let index = graph.index(origin, account, asset).map_err(|_| FundingInvalid::ConservationRefused)?;
+        graph.cells[index].get_or_init(|| self.derive_basis(origin, account, asset, graph))
             .as_ref()
             .map_err(|reason| *reason)
     }
@@ -315,6 +400,7 @@ impl View {
         origin: &str,
         account: &str,
         asset: &Asset,
+        graph: &FundingGraph,
     ) -> Result<FundingBasis, FundingInvalid> {
         let Ok(component) = self.funding_component(origin, account, asset) else {
             return Err(FundingInvalid::ConservationRefused);
@@ -330,9 +416,8 @@ impl View {
             account.to_owned(),
             scoped_key(asset.id()),
         );
-        let backers: BTreeSet<(&str, &str)> = self
-            .accounts
-            .values()
+        let units = || graph.keys.iter().map(|key| &self.accounts[key]);
+        let backers: BTreeSet<(&str, &str)> = units()
             .filter(|unit| unit.recourse.contains(&root))
             .map(|unit| (unit.origin.as_str(), unit.account.as_str()))
             .collect();
@@ -343,9 +428,7 @@ impl View {
             let none_since =
                 |unit: &AccountLedger| self.unreflected(unit, reporting, cut).is_empty();
             component.iter().all(|unit| own(unit) || none_since(unit))
-                && self
-                    .accounts
-                    .values()
+                && units()
                     .filter(|unit| backers.contains(&(unit.origin.as_str(), unit.account.as_str())))
                     .all(|unit| {
                         none_since(unit) && unit.live_orders.is_empty()
@@ -380,15 +463,9 @@ impl View {
             },
             Some(_) | None => Opt::None,
         };
-        let mut accounts = BTreeSet::from([(origin.to_owned(), account.to_owned())]);
-        for group in self.collateral_groups() {
-            if group.contains(&(origin, account)) {
-                accounts.extend(group.into_iter().map(|(o, a)| (o.to_owned(), a.to_owned())));
-            }
-        }
         let mut basis = FundingBasis {
             attested,
-            accounts,
+            accounts: graph.owners.clone(),
             reserves: Vec::new(),
         };
         let exposure = self.funding_index.exposure.get_or_init(|| {
