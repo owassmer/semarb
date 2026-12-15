@@ -33,6 +33,7 @@ use view::{
     scoped_key, Folded, Key, LifecycleKind, TermRole, View,
 };
 
+mod admission;
 mod books;
 mod directory;
 mod plan;
@@ -262,6 +263,7 @@ pub struct Alternatives(Arc<Vec<Alternative>>, Arc<BatchMemo>);
 #[derive(Default)]
 struct BatchMemo {
     digest: OnceLock<[u8; 32]>,
+    inputs: OnceLock<admission::InputGroups>,
 }
 
 pub(super) type BatchId = std::sync::Weak<Vec<Alternative>>;
@@ -283,6 +285,7 @@ impl std::ops::DerefMut for Alternatives {
     fn deref_mut(&mut self) -> &mut Self::Target {
         if let Some(memo) = Arc::get_mut(&mut self.1) {
             memo.digest.take();
+            memo.inputs.take();
         } else {
             self.1 = Arc::default();
         }
@@ -293,16 +296,6 @@ impl std::ops::DerefMut for Alternatives {
 impl Alternatives {
     pub(super) fn identity(&self) -> BatchId {
         Arc::downgrade(&self.0)
-    }
-
-    fn admit(&mut self, mut allowed: impl FnMut(&Alternative) -> bool) {
-        let Some(first) = self.iter().position(|alt| !allowed(alt)) else { return };
-        let mut position = 0;
-        self.retain(|alt| {
-            let keep = position < first || (position > first && allowed(alt));
-            position += 1;
-            keep
-        });
     }
 }
 
@@ -1142,6 +1135,8 @@ impl Scoped {
     /// Remove whole new actions when any required leg lacks authority.
     /// A stale book never removes its settlement worlds or existing exposure.
     /// Record each evidence slot once, only after an entire bundle passes.
+    /// Native freshness depends on listing, immediacy and maker side.
+    /// Price and size guards bind the selected orders after funding.
     pub fn require_inputs(
         &mut self,
         mut check: impl FnMut(&Leg) -> Result<usize, String>,
@@ -1151,7 +1146,7 @@ impl Scoped {
         let mut pending = Vec::new();
         for menu in &mut self.menus {
             let before = menu.alternatives.len();
-            menu.alternatives.admit(|alternative| {
+            menu.alternatives.admit(|alternative, count| {
                 pending.clear();
                 for (index, leg) in alternative.legs.iter().enumerate() {
                     match check(leg) {
@@ -1164,7 +1159,7 @@ impl Scoped {
                             }
                         }
                         Err(why) => {
-                            *self.refusals.entry(why).or_default() += 1;
+                            *self.refusals.entry(why).or_default() += count;
                             return false;
                         }
                     }
