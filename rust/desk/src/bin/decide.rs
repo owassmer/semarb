@@ -1729,6 +1729,9 @@ impl Tally {
     }
 
     fn refresh_lowered(&mut self) -> Result<(), String> {
+        if let Some(receipt) = self.s1_queue.front() {
+            return Err(format!("semantic receipt {} still pending at valuation cut {}", receipt.seq, self.cut));
+        }
         match &mut self.kept {
             Some(kept) => {
                 if !kept.update(&mut self.one)?.is_empty() {
@@ -2331,8 +2334,17 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     loop {
         // An open-ended drain starves every decision if receipts arrive as fast as they
         // can be applied. Freeze the frontier now; new arrivals belong to the next turn.
-        let frontier = follower.published();
-        if until.is_some_and(|end| frontier > end) {
+        // Keep servicing the market feed and submitter between semantic slices.
+        // Once ready to value, finish this finite prefix before taking another.
+        let published = follower.published();
+        let frontier = if moved && portfolio.searching.is_none() && tally.has_s1_backlog()
+            && tally.checkpoint.is_none()
+        {
+            tally.cut
+        } else {
+            published
+        };
+        if until.is_some_and(|end| published > end) {
             return Err("publisher passed its terminal cut".into());
         }
         // A gap can span millions of receipts. Deliver on the same paired
@@ -2414,7 +2426,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         if tally.cut > portfolio.last_decided_cut && tally.has_s1_backlog() {
             tally.drain_s1_budget(follower.view(), s1_slice)?;
-            if terminal && tally.has_s1_backlog() {
+            if tally.has_s1_backlog() {
                 continue;
             }
         }
@@ -3295,7 +3307,12 @@ mod tests {
                 }
             }
             if deferred_s1 {
-                tally.drain_s1_budget(f.view(), Duration::from_secs(5))?;
+                if tally.has_s1_backlog() {
+                    assert!(tally.borrow_evidence(&[]).is_err());
+                }
+                while tally.has_s1_backlog() {
+                    tally.drain_s1_budget(f.view(), Duration::from_millis(1))?;
+                }
             }
         } else {
             let mut f = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
@@ -3311,7 +3328,12 @@ mod tests {
                 }
             }
             if deferred_s1 {
-                tally.drain_s1_budget(f.view(), Duration::from_secs(5))?;
+                if tally.has_s1_backlog() {
+                    assert!(tally.borrow_evidence(&[]).is_err());
+                }
+                while tally.has_s1_backlog() {
+                    tally.drain_s1_budget(f.view(), Duration::from_millis(1))?;
+                }
             }
         }
 
