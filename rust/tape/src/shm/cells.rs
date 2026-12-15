@@ -719,6 +719,55 @@ impl PreparedBook {
         made: super::changes::Made,
         evaluate: impl FnOnce(Levels<'_>, Levels<'_>) -> T,
     ) -> Result<T, SweepError> {
+        self.inspect(sequence, |desc, bids, asks| {
+            let word = |offset| desc.atomic_u64(self.at + offset).load(Ordering::Relaxed);
+            if word(D_RECEIPT) != made.receipt || word(D_STREAM) != made.stream_id
+                || word(D_MONOTONIC) != made.monotonic_ns || word(D_WALL) != made.wall_ns
+                || word(D_SCALES).to_le_bytes()[4] & !NO_SEQUENCE != 0
+            {
+                return Err(SweepError::Retired);
+            }
+            Ok(evaluate(bids, asks))
+        })
+    }
+
+    /// Return an owned ladder only after the complete copy survives the
+    /// sequence and lifetime checks. The caller lends preallocated storage.
+    pub fn copy_at(&self, sequence: u64, image: CellRead) -> Result<CellRead, SweepError> {
+        self.copy_levels(sequence, image, usize::MAX)
+    }
+
+    /// Top-of-book predicates depend on the first level of each side only.
+    pub fn touch_at(&self, sequence: u64, image: CellRead) -> Result<CellRead, SweepError> {
+        self.copy_levels(sequence, image, 1)
+    }
+
+    fn copy_levels(&self, sequence: u64, mut image: CellRead, levels: usize) -> Result<CellRead, SweepError> {
+        self.inspect(sequence, |desc, bids, asks| {
+            let word = |offset| desc.atomic_u64(self.at + offset).load(Ordering::Relaxed);
+            image.seq = sequence;
+            image.book_sequence = word(D_BOOK_SEQUENCE);
+            image.receipt = word(D_RECEIPT);
+            image.epoch = self.epoch;
+            image.wall_ns = word(D_WALL);
+            image.monotonic_ns = word(D_MONOTONIC);
+            image.stream_id = word(D_STREAM);
+            image.bid_scales = bids.scales;
+            image.ask_scales = asks.scales;
+            image.flags = word(D_SCALES).to_le_bytes()[4];
+            image.bids.clear();
+            image.asks.clear();
+            image.bids.extend(bids.take(levels));
+            image.asks.extend(asks.take(levels));
+            Ok(image)
+        })
+    }
+
+    fn inspect<T>(
+        &self,
+        sequence: u64,
+        evaluate: impl FnOnce(&Map, Levels<'_>, Levels<'_>) -> Result<T, SweepError>,
+    ) -> Result<T, SweepError> {
         let desc = &self.descriptor.0;
         let seq = desc.atomic_u64(self.at + D_SEQ);
         if sequence == 0 || sequence & 1 != 0 || seq.load(Ordering::Acquire) != sequence {
@@ -727,16 +776,14 @@ impl PreparedBook {
         let word = |offset| desc.atomic_u64(self.at + offset).load(Ordering::Relaxed);
         let scales = word(D_SCALES).to_le_bytes();
         let region = word(D_REGION);
-        let result = if word(D_EPOCH) != self.epoch || word(D_RECEIPT) != made.receipt
-            || word(D_STREAM) != made.stream_id || word(D_MONOTONIC) != made.monotonic_ns
-            || word(D_WALL) != made.wall_ns || scales[4] & !NO_SEQUENCE != 0 {
+        let result = if word(D_EPOCH) != self.epoch || scales[4] & !(NO_SEQUENCE | NO_STREAM) != 0 {
             Err(SweepError::Retired)
         } else if region >> 32 != self.segment {
             Err(SweepError::Moved)
         } else {
             let depth = usize::try_from(region & 0xffff_ffff).expect("u32 fits usize");
             sides(&self.levels.0, depth, word(D_OFFSET), word(D_COUNTS), scales)
-                .map(|(bids, asks)| evaluate(bids, asks)).ok_or(SweepError::Moved)
+                .ok_or(SweepError::Moved).and_then(|(bids, asks)| evaluate(desc, bids, asks))
         };
         fence(Ordering::Acquire);
         if seq.load(Ordering::Relaxed) != sequence {
@@ -746,6 +793,46 @@ impl PreparedBook {
             return Err(SweepError::Retired);
         }
         result
+    }
+}
+
+/// One immutable series descriptor pinned to its writer's header.
+pub struct PreparedSeries {
+    header: Arc<Shared>,
+    descriptor: Arc<Shared>,
+    at: usize,
+}
+
+fn copy_series(desc: &Map, at: usize, out: &mut SeriesValue) {
+    let word = |offset: usize| desc.atomic_u64(at + offset).load(Ordering::Relaxed);
+    let scale = word(S_SCALE).to_le_bytes();
+    out.value = word(S_VALUE).cast_signed();
+    out.scale = scale[0];
+    out.flags = scale[1];
+    out.valid_ns = word(S_VALID);
+    out.receipt = word(D_RECEIPT);
+    out.wall_ns = word(D_WALL);
+    out.monotonic_ns = word(D_MONOTONIC);
+    out.stream_id = word(D_STREAM);
+}
+
+impl PreparedSeries {
+    pub fn read_at(&self, sequence: u64) -> Result<SeriesValue, SweepError> {
+        let desc = &self.descriptor.0;
+        let seq = desc.atomic_u64(self.at + D_SEQ);
+        if sequence == 0 || sequence & 1 != 0 || seq.load(Ordering::Acquire) != sequence {
+            return Err(SweepError::Replaced);
+        }
+        let mut value = SeriesValue { seq: sequence, ..SeriesValue::default() };
+        copy_series(desc, self.at, &mut value);
+        fence(Ordering::Acquire);
+        if seq.load(Ordering::Relaxed) != sequence {
+            return Err(SweepError::Replaced);
+        }
+        if self.header.0.atomic_u64(0).load(Ordering::Acquire) != BOOKS_MAGIC {
+            return Err(SweepError::Retired);
+        }
+        Ok(value)
     }
 }
 
@@ -987,16 +1074,7 @@ impl CellsReader {
                 std::hint::spin_loop();
                 continue;
             }
-            let word = |offset: usize| desc.atomic_u64(at + offset).load(Ordering::Relaxed);
-            let scale = word(S_SCALE).to_le_bytes();
-            out.value = word(S_VALUE).cast_signed();
-            out.scale = scale[0];
-            out.flags = scale[1];
-            out.valid_ns = word(S_VALID);
-            out.receipt = word(D_RECEIPT);
-            out.wall_ns = word(D_WALL);
-            out.monotonic_ns = word(D_MONOTONIC);
-            out.stream_id = word(D_STREAM);
+            copy_series(desc, at, out);
             // Every word above was read before the sequence is read again.
             fence(Ordering::Acquire);
             if desc.atomic_u64(at + D_SEQ).load(Ordering::Relaxed) == before {
@@ -1004,6 +1082,20 @@ impl CellsReader {
                 return self.current();
             }
         }
+    }
+
+    /// Resolve a named series once on the preparation thread.
+    pub fn prepare_series(&mut self, slot: u32) -> Option<PreparedSeries> {
+        let index = usize::try_from(slot).expect("u32 fits usize");
+        if !self.current() || self.by_slot.get(index)?.first() != Some(&SERIES_NAME) {
+            return None;
+        }
+        let (_, descriptor) = self.slots.get(index / SLOTS_PER_SEGMENT)?.as_ref()?;
+        Some(PreparedSeries {
+            header: Arc::clone(&self.header),
+            descriptor: descriptor.clone(),
+            at: (index % SLOTS_PER_SEGMENT) * DESC,
+        })
     }
 
     /// Resolve and pin the descriptor, origin and ladder mappings on the
@@ -1217,6 +1309,10 @@ mod tests {
         assert!(reader.prepare_book(slot, origin, image.epoch + 1, sequence).is_none());
         let bound = reader.prepare_book(slot, origin, image.epoch, sequence).unwrap();
         drop(reader);
+        assert_eq!(bound.copy_at(sequence, CellRead::default()), Ok(full.clone()));
+        let touch = bound.touch_at(sequence, CellRead::default()).unwrap();
+        assert_eq!(touch.bids, full.bids[..1]);
+        assert_eq!(touch.asks, full.asks[..1]);
         let result = bound.sweep(sequence, made, |bids, asks| {
             assert_eq!(bids.scales, full.bid_scales);
             assert_eq!(asks.scales, full.ask_scales);
@@ -1227,11 +1323,46 @@ mod tests {
         assert_eq!(bound.sweep(sequence, incorrect, |_, _| ()), Err(SweepError::Retired));
         let result = bound.sweep(sequence, made, |_, _| cells.write(slot, &image).unwrap());
         assert_eq!(result, Err(SweepError::Replaced));
+        assert_eq!(bound.copy_at(sequence, full), Err(SweepError::Replaced));
         let new_seq = cells.write(slot, &image).unwrap();
-        cells.origin("kalshi", 4, true).unwrap();
+        std::thread::scope(|scope| {
+            let result = bound.inspect(new_seq, |_, _, _| {
+                scope.spawn(|| cells.origin("kalshi", 4, true).unwrap()).join().unwrap();
+                Ok(())
+            });
+            assert_eq!(result, Err(SweepError::Retired));
+        });
         assert_eq!(bound.sweep(new_seq, made, |_, _| ()), Err(SweepError::Retired));
+        assert_eq!(bound.copy_at(new_seq, CellRead::default()), Err(SweepError::Retired));
         cells.origin("kalshi", 5, false).unwrap();
         assert!(!bound.active());
+    }
+
+    #[test]
+    fn a_prepared_copy_never_follows_a_moving_ladder() {
+        let files = Files::new("pin-move");
+        let cells = Cells::create(&files.0, 77).unwrap();
+        let (origin, _) = cells.origin("venue", 3, false).unwrap();
+        let slot = cells.slot("venue", b"market", b"contract").unwrap();
+        let seq = cells.write(slot, &book(&[(2, 1)], &[(3, 2)], 1)).unwrap();
+        let mut reader = CellsReader::open(&files.0).unwrap();
+        let mut image = CellRead::default();
+        assert!(reader.read(slot, &mut image));
+        let pinned = reader.prepare_book(slot, origin, 3, seq).unwrap();
+        // Force the next allocation into a different segment without
+        // publishing a quarter gigabyte of unrelated levels.
+        cells.lock().levels.offset = LEVEL_SEGMENT;
+        let next = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let bids = vec![(2, 1); FIRST_DEPTH + 1];
+                cells.write(slot, &book(&bids, &[(3, 2)], 2)).unwrap()
+            });
+            let copy = pinned.copy_at(seq, CellRead::default());
+            assert!(copy == Ok(image.clone()) || copy == Err(SweepError::Replaced));
+            writer.join().unwrap()
+        });
+        assert_eq!(pinned.copy_at(next, image), Err(SweepError::Moved));
+        assert!(pinned.active());
     }
 
     #[test]
@@ -1288,6 +1419,7 @@ mod tests {
         second.write(reused, &book(&[(7, 1)], &[(8, 1)], 2)).expect("write");
         assert!(!old.current());
         assert!(!bound.active());
+        assert_eq!(bound.copy_at(seq, CellRead::default()), Err(SweepError::Retired));
         assert!(!old.read(slot, &mut read));
         let mut new = CellsReader::open(&files.0).expect("new reader");
         assert!(new.read(reused, &mut read));
@@ -1455,6 +1587,10 @@ mod series_tests {
         cells.write_series(brti, &value);
         assert!(reader.read_series(slot, &mut out));
         assert_eq!(out, SeriesValue { seq: 2, ..value });
+        let prepared = reader.prepare_series(slot).unwrap();
+        assert_eq!(prepared.read_at(2), Ok(out.clone()));
+        assert!(reader.prepare_series(book).is_none());
+        let bid_pin = reader.prepare_series(bid).unwrap();
         let (bid_read, ask_read) = (
             reader.series((b"party", b"deribit"), (b"quantity", b"implied volatility"), b"BTC-20DEC26-100000-C bid").expect("named"),
             reader.series((b"party", b"deribit"), (b"quantity", b"implied volatility"), b"BTC-20DEC26-100000-C ask").expect("named"),
@@ -1465,6 +1601,14 @@ mod series_tests {
         assert!(reader.read_series(bid_read, &mut got) && got.value == 5_737, "the bid's value");
         assert!(reader.read_series(ask_read, &mut got) && got.value == 5_912, "the ask's value, not the bid's");
         assert!(reader.series((b"party", b"cf benchmarks"), (b"quantity", b"BRTI"), b"").is_none(), "a series with another label");
+        let prior = bid_pin.read_at(2).unwrap();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| cells.write_series(bid, &value));
+            let crossing = bid_pin.read_at(2);
+            assert!(crossing == Ok(prior) || crossing == Err(SweepError::Replaced));
+            writer.join().unwrap();
+        });
+        assert_eq!(bid_pin.read_at(2), Err(SweepError::Replaced));
         // Each series' unit reads back as its writer stated it, a book has none, and a named series
         // is not named again with another unit.
         assert_eq!(reader.series_unit(slot), Some(&b"USD"[..]));
