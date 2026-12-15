@@ -1721,7 +1721,7 @@ choice!(OrderTransport {
     0 => Http1Tls,
     1 => TwsProto,
 });
-record!(QuoteForm { solicitation, receipt, long_bid, short_bid, rest, post_only, subaccount, leg_misses, short_as_ask, cash_at_limit, decimals });
+record!(QuoteForm { solicitation, receipt, long_bid, short_bid, rest, post_only, requires_post_only, subaccount, leg_misses, short_as_ask, cash_at_limit, decimals });
 record!(OrderEndpointRule { method, path, is_cancel, allowed_query_keys, cancel, quote });
 record!(CancelForm { query, body });
 record!(RestingRewardSpec { program_registry, applies, market, asset, reward, start, end, period_kind, period_ends, period_starts, event_start, target_size, discount_factor, max_spread, max_reward_per_account, snapshot_seconds, anchor_share_of_target, both_sides, side_share, minimum_payout, credited_within_business_days });
