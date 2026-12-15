@@ -28,8 +28,8 @@ fn required(event: &Event) -> &'static [Plane] {
         | Event::BookUpdates { .. }
         | Event::TradePrint { .. }
         | Event::StreamTick { .. } => &[Market],
-        // Another trader's request for quotes is the market's; a quote of ours on one is custody's.
-        Event::RfqSignal { .. } => &[Market, Custody],
+        // Custody must be able to reconstruct the request as well as our reply.
+        Event::RfqSignal { .. } => &[Custody],
         Event::ListingDeclared { .. }
         | Event::AgreementTerms { .. }
         | Event::VenueTermDeclared(_)
@@ -178,6 +178,21 @@ fn a_recorded_frame_goes_to_the_plane_whose_facts_it_states() {
     assert!(has("polymarket-us", "ws/markets", Plane::Market));
     assert!(has("kalshi", "rest/fills", Plane::Custody));
     assert!(has("kalshi", "rest/markets", Plane::Catalog));
+}
+
+#[test]
+fn pmus_requests_reach_market_and_custody() {
+    let codecs = declared().expect("checked-in declarations");
+    let both = Place::of(&[Plane::Custody, Plane::Market]);
+    for name in ["rfq_created", "rfq_closed", "rfq_trade"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../rows/evidence/fixtures/polymarket-us")
+            .join(format!("{name}.json"));
+        let frame: Value = serde_json::from_slice(&std::fs::read(path).expect("fixture")).expect("json");
+        let body = serde_json::to_vec(&frame["payload"]).expect("payload");
+        assert!(matches!(codecs.plane("polymarket-us", "ws/private", &body), Ok(place) if place == both), "{name}");
+    }
+    assert!(matches!(codecs.plane("polymarket-us", "rest/rfqs", b"{}"), Ok(place) if place == both));
 }
 
 #[test]
