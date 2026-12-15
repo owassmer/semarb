@@ -2536,9 +2536,12 @@ fn check_output_deltas(branches: &[ConditionalLaw], fixings: &Fixings) {
         updates.insert(SegmentId::Marginal(branches.first().map(|b| b.claims[0].clone()).or_else(|| cells.keys().next().cloned()).unwrap()),
             Some(delta::Block { laws: rows.to_vec(), guards:guards.clone(),regions:cells.clone(),..Default::default() }));
         updates.insert(SegmentId::Triggers(brti()), Some(delta::Block {branches:branches.to_vec(),..Default::default()}));
+        if reset { publisher.reset(); }
         let forecast = publisher.publish(updates,reset,BTreeMap::new()).unwrap();
         assert_eq!(forecast.conditional.len(),branches.len());
-        assert_eq!(forecast.credal.laws.len(),rows.len());
+        assert_eq!(forecast.delta.law_count(), rows.len());
+        let ordered = forecast.delta.segments().values().flat_map(|segment| segment.iter());
+        assert!(ordered.zip(rows).all(|(left,right)| delta::same_world(left,right)));
         forecast.delta
     };
     let mut laws = branches[0].credal.laws.clone();

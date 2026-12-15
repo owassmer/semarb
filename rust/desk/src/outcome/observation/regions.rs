@@ -18,7 +18,6 @@ pub struct ConditionalLaw {
 
 pub struct Forecast {
     pub delta: super::ForecastDelta,
-    pub credal: CredalSet,
     pub conditional: Vec<ConditionalLaw>,
     pub refusals: BTreeMap<String, u64>,
     pub regions: std::sync::Arc<Fixings>,
