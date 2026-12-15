@@ -2638,6 +2638,15 @@ fn inverse_signal_scores_only_later_publications_and_withdraws() {
     check_response(true);
 }
 
+fn samples(end_ms: i64, seconds: u64) -> Fixing {
+    let mut target = fixing(end_ms);
+    target.operators[0].params.insert(
+        (b"parameter".to_vec(), b"seconds".to_vec()),
+        whole_number(seconds),
+    );
+    target
+}
+
 fn check_response(delayed: bool) {
     let file = rows();
     let mut head = Head::new(&risk());
@@ -2730,18 +2739,17 @@ fn check_response(delayed: bool) {
                 .unwrap();
         }
         let law = head
-            .law(&fixing(row.ms + 61_000), &instant(row.ms))
+            .law(&samples(row.ms + 2_000, 1), &instant(row.ms))
             .unwrap()
             .law;
-        let source = (String::from("control"), scoped_key(id.id()));
         let market = head.public.at(&view, &head.units);
         let late_market = late.public.at(&view, &late.units);
         assert!(late_market.response_bounds(&brti(), &law).is_none());
         let price = market.price(&brti(), &law, (law.reference, law.reference));
         if !delayed {
-            assert!(!market.lead_inputs(&brti()).contains(&source));
+            assert!(!price.engines.contains("control prospective response"));
         }
-        if (delayed && market.lead_inputs(&brti()).contains(&source))
+        if (delayed && price.engines.contains("control prospective response"))
             || (!delayed && price.engines.contains("publisher response"))
         {
             assert!(price.model.is_some());
@@ -2763,7 +2771,7 @@ fn check_response(delayed: bool) {
     let (mut head, view, law) = current.unwrap();
     head.public.check_commitment();
     let at = law.reference_ms;
-    let mut priced = head.law(&fixing(at + 61_000), &instant(at)).unwrap();
+    let mut priced = head.law(&samples(at + 2_000, 1), &instant(at)).unwrap();
     let strike = head.paths[&brti()].value(at).unwrap();
     let unconditioned = priced.below(strike, true).unwrap();
     head.public
