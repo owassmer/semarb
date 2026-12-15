@@ -491,7 +491,38 @@ def test_btc_execution_window_and_conditional_submission(monkeypatch):
     report = advance.summarize([row], 0, [reaction])
     assert report["timely_comparisons"] == 1 and report["successful_replies"] == 0
     assert report["conditional_submissions"] == [
-        dict(id=order, input_to_trigger_ns=100, input_to_ipc_write_ns=400, successful_reply=False)]
+        dict(id=order, newest_input_ns=read + 500, input_to_trigger_ns=100,
+             input_to_ipc_write_ns=400, successful_reply=False)]
     timing["ipc_written_ns"] = read + 799
     with pytest.raises(ValueError, match="conditional submission clock"):
         advance.summarize([row], 0, [reaction])
+
+
+def test_execution_journal_rejects_corrupt_or_misattributed_receipts(tmp_path):
+    import hashlib
+    import struct
+
+    execution = load(ROOT / "deploy/execution.py", "execution")
+    journal = tmp_path / "write_ahead"
+    run = 1797320105231880462
+    market = dict(run=run, monotonic_ns=24941840381153)
+    decision = dict(cut=7653, evidence=dict(market=market))
+    payload = json.dumps(decision).encode()
+
+    def frame(seq, stamp, tag, data):
+        body = struct.pack("<QQQB", seq, 0, stamp, tag) + data
+        framed = struct.pack("<I", len(body)) + body
+        return framed + hashlib.sha256(framed).digest()
+
+    began = frame(0, 24938601620360, 1, struct.pack("<Q", run))
+    record = frame(139235, 24945044063574, 8, struct.pack("<QHI", 7653, 1, len(payload)) + payload)
+    journal.write_bytes(began + record + b"\x01")
+    stamps, writes = execution.execution(journal, {139235: decision})
+    assert stamps[139235] - market["monotonic_ns"] == 3203682421 and not writes
+    with pytest.raises(ValueError, match="differs"):
+        execution.execution(journal, {139235: dict(decision, cut=7654)})
+    with pytest.raises(ValueError, match="missing"):
+        execution.execution(journal, {139234: decision})
+    journal.write_bytes(began + record[:-1] + bytes([record[-1] ^ 1]))
+    with pytest.raises(ValueError, match="checksum"):
+        execution.execution(journal, {139235: decision})

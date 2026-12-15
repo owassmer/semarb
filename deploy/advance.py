@@ -13,9 +13,10 @@ import time
 
 import release
 from desk_health import decision_outcome
+from execution import attach_execution
 
 
-def summarize(rows, start_ns, reactions=()):
+def summarize(rows, start_ns, reactions=(), *, journal=None):
     """Keep the raw order and custody distinctions visible across restarts."""
     cuts = []
     successful = 0
@@ -24,6 +25,7 @@ def summarize(rows, start_ns, reactions=()):
     failures = []
     latest = None
     grants = {}
+    decisions = {}
     for row in rows:
         decision = row.get("decision", {})
         market = decision.get("evidence", {}).get("market")
@@ -41,6 +43,7 @@ def summarize(rows, start_ns, reactions=()):
         )):
             raise ValueError("decision or recording sequence regressed")
         timing = row["timing"]
+        decisions[receipt] = decision
         calls += len(row["sent"])
         successful += sum("Ok" in reply["reply"] for reply in row["sent"])
         selected += len(decision["acts"])
@@ -108,7 +111,7 @@ def summarize(rows, start_ns, reactions=()):
             raise ValueError("conditional clock regressed")
         if written is not None and written < timing["ipc_begin_ns"]:
             raise ValueError("conditional submission clock regressed")
-        conditional.append({"id": order_id, "input_to_trigger_ns": trigger - newest,
+        conditional.append({"id": order_id, "newest_input_ns": newest, "input_to_trigger_ns": trigger - newest,
                             "input_to_ipc_write_ns": written - newest if written is not None else None,
                             "successful_reply": "Ok" in reaction["reply"]})
     report = {
@@ -132,6 +135,8 @@ def summarize(rows, start_ns, reactions=()):
                     "conservation": pool["keeper"]["conservation"]}
                    for pool in latest["capital"]["ledgers"]],
         )
+    if journal is not None:
+        attach_execution(report, journal, decisions)
     return report
 
 
@@ -172,7 +177,8 @@ def observe(host, verdict):
     with (root / "desk-decisions.jsonl").open("rb") as log, (root / "desk.err").open("rb") as err:
         reactions = (json.loads(line) for line in err
                      if line.startswith(b'{') and b'"conditional_order":' in line and line.endswith(b"\n"))
-        report = summarize((json.loads(line) for line in log if line.endswith(b"\n")), start_ns, reactions)
+        report = summarize((json.loads(line) for line in log if line.endswith(b"\n")), start_ns,
+                           reactions, journal=Path(env["SEMARB_TAPE"]) / "write_ahead")
     availability = inspect_desk(root, Path(env["SEMARB_TAPE"]), 120_000_000_000, False)
     report["availability"] = availability
     if report["cuts"]:
@@ -220,6 +226,7 @@ print(subprocess.check_output(["git", "--git-dir", sys.argv[1], "rev-parse",
 
 def scoreboard(host, sha):
     import desk_health
+    import execution
 
     status = json.loads(release.ci("--status", "--release-gate", sha, "--json"))
     if status["state"] != "done" or status["verdict"]["exit_code"]:
@@ -230,6 +237,7 @@ def scoreboard(host, sha):
 from fractions import Fraction
 """
     code += inspect.getsource(desk_health).split("def main():", 1)[0]
+    code += inspect.getsource(execution) + "\n"
     code += inspect.getsource(summarize) + inspect.getsource(observe)
     code += "print(json.dumps(observe(json.loads(sys.argv[1]), json.loads(sys.argv[2]))))"
     return json.loads(release.on_desk(host, code, json.dumps(host), json.dumps(required)))
