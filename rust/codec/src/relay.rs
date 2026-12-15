@@ -15,8 +15,25 @@ use view::Event;
 /// rounded to nearest with ties to even", and its JSON renders the same eight fractional digits.
 pub const TRAILING_60_CLOSED_OPEN: &str = "trailing_mean 60 start_closed_end_open round 8";
 /// A venue's average of the series' values over the minute before a quarter-hour close,
-/// `(close - 60 s, close]`, stated at the window's end as it accumulates.
+/// `(close - 60 s, close]`, as the close tick states it: the whole minute's average. Each tick
+/// before the close states the average so far, under [`quarter_hour_statistic`] of its own count.
 pub const QUARTER_HOUR_60_OPEN_CLOSED: &str = "trailing_mean 60 start_open_end_closed quarter_hour round 8";
+
+// classified(wire_fact): Kalshi's quarter-hour final-minute window counts 60 one-second ticks, :01 -> 1 through the close tick -> 60
+/// The ticks a quarter-hour final-minute window holds: Kalshi's AsyncAPI states its counts as
+/// second-indexed, `:01 -> 1` through the close tick `-> 60` (cfbenchmarks_value,
+/// last_60s_windowed_average_15min).
+const QUARTER_HOUR_TICKS: u64 = 60;
+
+/// The statistic a quarter-hour final-minute average of `ticks` ticks is: the average of the
+/// series' values over the first `ticks` seconds of `(close - 60 s, close]`, the window the venue
+/// accumulates, stated at its last tick. Only the close tick's, of all 60, is the whole minute's
+/// ([`QUARTER_HOUR_60_OPEN_CLOSED`]); an earlier one is labelled by its own count, so no running
+/// average is read as the minute's. `None` for a count the window cannot hold.
+pub fn quarter_hour_statistic(ticks: u64) -> Option<String> {
+    (ticks > 0 && ticks <= QUARTER_HOUR_TICKS)
+        .then(|| format!("trailing_mean {ticks} start_open_end_closed quarter_hour round 8"))
+}
 
 /// The registry a relayed value's party is named in until its venue's declaration names the
 /// publisher: the code is the venue's name for the channel.

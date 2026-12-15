@@ -159,6 +159,49 @@ pub fn series_meanings() -> &'static [SeriesMeaning] {
     generated::SERIES_MEANINGS
 }
 
+/// The unit a declared series' value of `series` is in: the declared dimension and scale, the
+/// asset being the one the record's own slot names (`stated`) or, named by reference, the one the
+/// series' subject states as a parameter.
+fn declared_unit(declared: TickUnit, series: &str, stated: Option<Asset>) -> Result<UnitSpec, &'static str> {
+    let scale = declared.scale().q().ok_or("states its unit's scale as no power of ten")?;
+    let dimension = match (declared, stated) {
+        (TickUnit::Ratio(_), None) => Dimension::Ratio,
+        (TickUnit::Probability(_), None) => Dimension::Probability,
+        (TickUnit::Count(_), None) => Dimension::Count,
+        (TickUnit::Asset(_), Some(asset)) => Dimension::Asset { asset },
+        (TickUnit::Asset(_), None) => return Err("states no asset its value is an amount of"),
+        // The asset the series' subject states as the parameter, named as itself: that it is one
+        // asset or another is what the subject's terms say, and a law reading them uses it.
+        (TickUnit::AssetOf { registry, parameter, .. }, None) => Dimension::Asset {
+            asset: Asset::of(Scoped::of(format!("{registry} {parameter}").as_bytes(), series.as_bytes())),
+        },
+        (TickUnit::Ratio(_) | TickUnit::Probability(_) | TickUnit::Count(_) | TickUnit::AssetOf { .. }, Some(_)) => {
+            return Err("states an asset for a value its unit makes no amount of one")
+        }
+    };
+    Ok(UnitSpec::of(dimension, Denominator::One, scale))
+}
+
+/// A value of a declared series as a reader other than its record states it (a REST summary of
+/// the same instrument a socket's ticker states): under the party, measure, label and unit the
+/// declaration gives the series, so both readings are one series. `None` for a series no
+/// declaration states, or one whose asset only its record's own slot names.
+pub(crate) fn declared_tick(publisher: &str, measure: &str, series: &str, value: Q, valid_at: Option<UtcInstant>) -> Option<Event> {
+    let meaning = series_meaning(publisher, measure)?;
+    let unit = match declared_unit(meaning.unit, series, None) {
+        Ok(unit) => unit,
+        Err(_) => return None,
+    };
+    Some(Event::StreamTick {
+        party: exact::name::Party::of(Scoped::of(b"party", publisher.as_bytes())),
+        quantity: Quantity::of(Scoped::of(measure.as_bytes(), series.as_bytes())),
+        stream_label: series.to_owned(),
+        value,
+        unit,
+        valid_at,
+    })
+}
+
 /// The frame a message arrived as: who fetched it, on what channel, and the account the
 /// connection is signed in as (empty for a public one).
 #[derive(Clone, Copy, Debug)]
@@ -2010,30 +2053,14 @@ impl<'f> Statement<'f> {
         let measure = self.take_name("measure")?.ok_or_else(|| self.refused("names no measure".into()))?;
         let series = self.take_name("series")?.ok_or_else(|| self.refused("names no series".into()))?;
         let value = self.take_decimal("value")?.ok_or_else(|| self.refused("states no value".into()))?;
-        let Some(scale) = declared.scale().q() else {
-            return Err(self.refused("states its unit's scale as no power of ten".into()));
-        };
-        let stated_asset = self.take("asset");
-        let dimension = match (declared, stated_asset) {
-            (TickUnit::Ratio(_), None) => Dimension::Ratio,
-            (TickUnit::Probability(_), None) => Dimension::Probability,
-            (TickUnit::Count(_), None) => Dimension::Count,
-            (TickUnit::Asset(_), Some(SlotValue::Asset(asset))) => Dimension::Asset { asset },
-            (TickUnit::Asset(_), None) => return Err(self.refused("states no asset its value is an amount of".into())),
-            // The asset the series' subject states as the parameter, named as itself: that it is
-            // one asset or another is what the subject's terms say, and a law reading them uses it.
-            (TickUnit::AssetOf { registry, parameter, .. }, None) => Dimension::Asset {
-                asset: Asset::of(Scoped::of(format!("{registry} {parameter}").as_bytes(), series.as_bytes())),
-            },
-            (
-                TickUnit::Ratio(_) | TickUnit::Probability(_) | TickUnit::Count(_) | TickUnit::AssetOf { .. },
-                Some(SlotValue::Asset(_)),
-            ) => return Err(self.refused("states an asset for a value its unit makes no amount of one".into())),
-            (_, Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Name(_) | SlotValue::Agreement(_))) => {
+        let stated = match self.take("asset") {
+            None => None,
+            Some(SlotValue::Asset(asset)) => Some(asset),
+            Some(SlotValue::Decimal(_) | SlotValue::Instant(_) | SlotValue::Name(_) | SlotValue::Agreement(_)) => {
                 return Err(self.refused("fills asset with another kind of value".into()))
             }
         };
-        let unit = UnitSpec::of(dimension, Denominator::One, scale);
+        let unit = declared_unit(declared, &series, stated).map_err(|why| self.refused(why.into()))?;
         let valid_at = self.take_instant("at")?;
         out.cited.push(cited);
         out.events.push(Event::StreamTick {

@@ -93,3 +93,37 @@ fn the_bindings_a_tape_records_restate_each_relay() {
     again.declare(&recorded).expect("the recorded bindings are read");
     assert!(again.declaration("kalshi") == Some(recorded));
 }
+
+/// Kalshi's average over the minute before a quarter-hour close accumulates through that minute,
+/// one tick a second: the close tick's, of 60, is the minute's average, and every earlier one is
+/// the average so far, stated under its own count so that no running average reads as the
+/// minute's. A count the minute cannot hold is refused.
+#[test]
+fn a_quarter_hour_average_is_stated_by_its_own_count() {
+    let with_quarter = |ticks: u64| -> Vec<u8> {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/fixtures/kalshi/cfbenchmarks_1hz.json");
+        let mut frame: Value = serde_json::from_slice(&std::fs::read(file).expect("fixture")).expect("json");
+        let mut payload = frame["payload"].take();
+        payload["msg"]["last_60s_windowed_average_15min"] = serde_json::json!({
+            "value": "0.00000325",
+            "window_size": ticks,
+            "window_start_ts_ms": 1_796_608_660_000_u64,
+            "window_end_ts_exclusive": 1_796_608_721_000_u64
+        });
+        serde_json::to_vec(&payload).expect("payload")
+    };
+    let labels = |ticks: u64| -> Vec<String> {
+        let events = codec::declared_frame("kalshi", "ws/v2", "", 1, &with_quarter(ticks)).expect("a CF value");
+        ticks_of(&events)
+    };
+    let whole = labels(60);
+    assert!(whole.iter().any(|label| label == codec::relay::QUARTER_HOUR_60_OPEN_CLOSED), "{whole:?}");
+    let partial = labels(14);
+    assert!(partial.iter().any(|label| label == "trailing_mean 14 start_open_end_closed quarter_hour round 8"), "{partial:?}");
+    assert!(!partial.iter().any(|label| label == codec::relay::QUARTER_HOUR_60_OPEN_CLOSED));
+    assert!(codec::declared_frame("kalshi", "ws/v2", "", 1, &with_quarter(61)).is_err());
+}
+
+fn ticks_of(events: &[Event]) -> Vec<String> {
+    ticks(events).into_iter().map(|(_, _, _, _, label, _)| label).collect()
+}

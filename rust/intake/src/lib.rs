@@ -29,4 +29,8 @@ pub use codec::order_wire;
 pub use codec::provenance;
 pub use codec::superseded;
 pub use codec::terms;
+/// What each declared series is (its role, unit and subject) and a socket's reader of its series'
+/// values, as codec states them: the desk reads series through intake.
+pub use codec::message::ticks::{SeriesTick, TickReader};
+pub use codec::message::{series_meaning, series_meanings, Scale, SeriesMeaning, TickUnit};
 pub use fold::{ChannelStats, Count, Fold, FoldOutcome, LatencyRow, Route, Session, Sessioned, SessionElsewhere};

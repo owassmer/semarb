@@ -113,12 +113,6 @@ pub fn decode_deribit(channel: &str, payload: &[u8]) -> Result<Vec<Event>, Decod
     };
 
     let party = Party::of(Scoped::of(b"venue", b"deribit"));
-    // A book summary's mark implied volatility is Deribit's percent, the scale its ticker's
-    // declaration states for the same measure.
-    let iv_unit = crate::message::series_meaning("deribit", "deribit mark iv")
-        .and_then(|meaning| meaning.unit.scale().q())
-        .map(|scale| UnitSpec::of(Dimension::Ratio, Denominator::One, scale))
-        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "this build declares no unit of deribit's mark iv"))?;
     let mut events = Vec::with_capacity(items.len() * 4);
     for obj in items {
         let Some(inst) = obj
@@ -147,14 +141,24 @@ pub fn decode_deribit(channel: &str, payload: &[u8]) -> Result<Vec<Event>, Decod
             .filter(|&ms| ms > 0)
             .map(|ms| unix_millis_instant(ORIGIN, ms));
 
+        // What the instrument's ticker also states, its series as the declaration states it: the
+        // same party, measure, label and unit, so the summary and the socket are one series.
+        for (field, measure) in [
+            ("mark_iv", "deribit mark iv"),
+            ("mark_price", "deribit mark price"),
+            ("underlying_price", "deribit underlying price"),
+        ] {
+            if let Some(q) = non_null_q(ORIGIN, channel, field, obj)? {
+                let tick = crate::message::declared_tick(ORIGIN, measure, inst, q, valid_at.clone())
+                    .ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("this build declares no series {measure:?}")))?;
+                events.push(tick);
+            }
+        }
         for (field, unit) in [
             ("bid_price", px_unit.clone()),
             ("ask_price", px_unit.clone()),
             ("mid_price", px_unit.clone()),
-            ("mark_price", px_unit.clone()),
             ("last", px_unit.clone()),
-            ("mark_iv", iv_unit.clone()),
-            ("underlying_price", usd_unit()),
             ("estimated_delivery_price", usd_unit()),
             ("open_interest", pure_unit()),
         ] {
@@ -567,19 +571,28 @@ mod tests {
     fn global_discovery_decoders_parse_real_ashburn_wire_payloads_losslessly() {
         let deribit_raw = br#"{"jsonrpc":"2.0","result":[{"instrument_name":"BTC-18DEC26-50000-C","bid_price":0.009,"ask_price":0.01,"mark_price":0.00929033,"mark_iv":53.61,"underlying_price":47491.5,"underlying_index":"BTC-18DEC26","estimated_delivery_price":47518.67,"open_interest":903.9,"quote_currency":"BTC","creation_timestamp":1797060872357}]}"#;
         let devs = decode_deribit("rest/options_btc", deribit_raw).expect("deribit ok");
-        assert!(devs.iter().any(|ev| matches!(
-            ev,
-            Event::StreamTick { quantity, value, valid_at, .. }
-                if quantity.id().code() == b"BTC-18DEC26-50000-C:mark_iv"
-                && *value == q("53.61")
-                && valid_at.is_some()
-        )));
-        assert!(devs.iter().any(|ev| matches!(
-            ev,
-            Event::StreamTick { quantity, value, .. }
-                if quantity.id().code() == b"BTC-18DEC26-50000-C:underlying_price"
-                && *value == q("47491.5")
-        )));
+        // The summary's mark IV and underlying price are the series the instrument's ticker states,
+        // by its declaration: Deribit's party, the declared measure, the instrument as series and
+        // label, and the declared unit (a percent; the instrument's counter currency).
+        let declared = |measure: &[u8]| {
+            devs.iter().find_map(|ev| {
+                let Event::StreamTick { party, quantity, stream_label, value, unit, valid_at } = ev else {
+                    return None;
+                };
+                if quantity.id().registry() != measure || quantity.id().code() != b"BTC-18DEC26-50000-C" {
+                    return None;
+                }
+                assert!(party.id().registry() == b"party" && party.id().code() == b"deribit");
+                assert!(stream_label == "BTC-18DEC26-50000-C" && valid_at.is_some());
+                Some((value.clone(), unit.clone()))
+            })
+        };
+        let (iv, iv_unit) = declared(b"deribit mark iv").expect("the summary's mark iv");
+        assert!(iv == q("53.61") && iv_unit.quantity(&iv) == q("0.5361"));
+        let (underlying, underlying_unit) = declared(b"deribit underlying price").expect("the summary's underlying price");
+        assert!(underlying == q("47491.5"));
+        assert!(matches!(underlying_unit.numerator(), exact::unit::Dimension::Asset { asset }
+            if asset.id().registry() == b"deribit instrument counter currency"));
         assert!(decode_deribit("rest/options_btc", br#"{"jsonrpc":"2.0","error":{"code":10000}}"#).is_err());
 
         let pm_raw = br#"[{"id":"559651","question":"Xi Jinping out before 2027?","slug":"xi-jinping-out-before-2027","conditionId":"0xa467","outcomes":"[\"Yes\", \"No\"]","outcomePrices":"[\"0.0035\", \"0.9965\"]","bestBid":0.003,"bestAsk":0.004,"endDate":"2027-01-01T04:59:00Z","orderPriceMinTickSize":0.001,"orderMinSize":5,"negRisk":false}]"#;

@@ -2022,17 +2022,25 @@ fn decode_ws(
                 });
             let mut events = vec![crate::relay::spot(msg_type, index, value, valid_at)];
             // Kalshi's averages of the ticks it received: over [T - 60 s, T) on every tick (none
-            // where no tick preceded it), and over the minute before a quarter-hour close.
-            for (field, statistic) in [
-                ("avg_60s_data", crate::relay::TRAILING_60_CLOSED_OPEN),
-                ("last_60s_windowed_average_15min", crate::relay::QUARTER_HOUR_60_OPEN_CLOSED),
-            ] {
+            // where no tick preceded it), and over the minute before a quarter-hour close as it
+            // accumulates, each under the statistic of its own count (the close tick's, 60, the
+            // whole minute's).
+            for (field, quarter) in [("avg_60s_data", false), ("last_60s_windowed_average_15min", true)] {
                 let Some(window) = parse_embedded_obj(field)? else {
                     continue;
                 };
-                if window.get("window_size").and_then(Value::as_u64) == Some(0) {
+                let ticks = window.get("window_size").and_then(Value::as_u64);
+                if ticks == Some(0) {
                     continue;
                 }
+                let statistic = if quarter {
+                    let ticks = ticks.ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("cfb {field} states no window size")))?;
+                    crate::relay::quarter_hour_statistic(ticks).ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, format!("a quarter-hour average of {ticks} ticks, more than its minute holds"))
+                    })?
+                } else {
+                    crate::relay::TRAILING_60_CLOSED_OPEN.to_owned()
+                };
                 let average = window
                     .get("value")
                     .ok_or_else(|| DecodeError::new(ORIGIN, channel, format!("cfb {field} states no value")))?;
@@ -2044,7 +2052,7 @@ fn decode_ws(
                     ORIGIN,
                     msg_type,
                     index,
-                    statistic,
+                    &statistic,
                     parse_q_value(ORIGIN, channel, field, average)?,
                     Some(unix_millis_instant("cfbenchmarks", end)),
                 ));

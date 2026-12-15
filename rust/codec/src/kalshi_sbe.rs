@@ -1098,11 +1098,16 @@ pub(crate) fn decode_delivery(
             let avg_win_size = trailing.window_size();
             let avg_win_end = trailing.window_end_ts_exclusive();
             // The quarter-hour final-minute average, present only in the minute before a
-            // quarter-hour close: (close - 60 s, close].
+            // quarter-hour close: over (close - 60 s, close] as it accumulates, each tick's under
+            // the statistic of its own count, and the close tick's (60) the whole minute's.
             let mut quarter = Vec::new();
             for entry in m.last60s_windowed_average15min() {
                 let window = entry.window();
-                quarter.push((index_number(window.value(), channel)?, window.window_end_ts_exclusive()));
+                let ticks = window.window_size();
+                let statistic = crate::relay::quarter_hour_statistic(u64::from(ticks)).ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, format!("a quarter-hour average of {ticks} ticks, more than its minute holds"))
+                })?;
+                quarter.push((index_number(window.value(), channel)?, window.window_end_ts_exclusive(), statistic));
             }
             let index = m.index_id();
             // The value's own instant is the end of its trailing window (the schema's valueUsd).
@@ -1126,12 +1131,12 @@ pub(crate) fn decode_delivery(
                     valid_at,
                 ));
             }
-            for (average, end) in quarter {
+            for (average, end, statistic) in quarter {
                 events.push(crate::relay::average(
                     ORIGIN,
                     CFB_VALUE,
                     index,
-                    crate::relay::QUARTER_HOUR_60_OPEN_CLOSED,
+                    &statistic,
                     average,
                     Some(unix_millis_instant("cfbenchmarks", end)),
                 ));
@@ -1365,6 +1370,49 @@ mod tests {
         let len = u32::try_from(s.len()).expect("len");
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(s.as_bytes());
+    }
+
+    /// Kalshi's quarter-hour final-minute average is stated under the statistic of its own count:
+    /// the close tick's (60) as the whole minute's, an earlier tick's (14) as the average of its
+    /// 14 seconds and never as the minute's, and a count the minute cannot hold is refused.
+    #[test]
+    fn a_quarter_hour_average_is_stated_by_its_own_count() {
+        let frame = |ticks: u32| -> Vec<u8> {
+            let index = |out: &mut Vec<u8>, units: i64| {
+                out.push(0);
+                out.extend_from_slice(&units.to_le_bytes());
+            };
+            let mut out = Vec::new();
+            push_header(&mut out, 78, schema::CfBenchmarksValue::TEMPLATE);
+            push_delivery(&mut out, 1, 2, 1_797_223_441_000, 0);
+            out.extend_from_slice(&1_797_223_441_000i64.to_le_bytes());
+            index(&mut out, 4_716_857_000_000);
+            index(&mut out, 4_716_900_000_000);
+            out.extend_from_slice(&60u32.to_le_bytes());
+            out.extend_from_slice(&1_797_223_381_000i64.to_le_bytes());
+            out.extend_from_slice(&1_797_223_441_000i64.to_le_bytes());
+            out.extend_from_slice(&29u16.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            index(&mut out, 4_716_857_000_000);
+            out.extend_from_slice(&ticks.to_le_bytes());
+            out.extend_from_slice(&1_797_223_440_000i64.to_le_bytes());
+            out.extend_from_slice(&1_797_223_441_000i64.to_le_bytes());
+            push_utf8(&mut out, "BRTI");
+            push_utf8(&mut out, "{}");
+            out
+        };
+        let labels = |ticks: u32| -> Vec<String> {
+            decode_sbe("ws/v2", "k", 9, &frame(ticks))
+                .expect("a CF value")
+                .into_iter()
+                .filter_map(|event| if let Event::StreamTick { stream_label, .. } = event { Some(stream_label) } else { None })
+                .collect()
+        };
+        assert!(labels(60).iter().any(|label| label == crate::relay::QUARTER_HOUR_60_OPEN_CLOSED));
+        let partial = labels(14);
+        assert!(partial.iter().any(|label| label == "trailing_mean 14 start_open_end_closed quarter_hour round 8"));
+        assert!(!partial.iter().any(|label| label == crate::relay::QUARTER_HOUR_60_OPEN_CLOSED));
+        assert!(decode_sbe("ws/v2", "k", 9, &frame(61)).is_err());
     }
 
     fn push_optional(out: &mut Vec<u8>, value: Option<i64>) {
