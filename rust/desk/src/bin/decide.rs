@@ -568,7 +568,8 @@ fn save_seed_evidence(path: &Path, seed: &SeedEvidence) -> Result<(), String> {
 /// Borrowed view of `Evidence` so `live()` and `shadow()` decide with zero deep-clones of
 /// `LoweredJointRelation` (40k+ factors), `Fills`, and `Rewards`.
 struct EvidenceRef<'a> {
-    interrupted_branch: Option<usize>,
+    selection_limit: Option<usize>,
+    interrupted_branches: Vec<usize>,
     market: Option<market::Read>,
     cut: u64,
     gaps: &'a [(u64, u64)],
@@ -588,7 +589,8 @@ struct EvidenceRef<'a> {
 impl Evidence {
     fn as_ref(&self) -> EvidenceRef<'_> {
         EvidenceRef {
-            interrupted_branch: None,
+            selection_limit: None,
+            interrupted_branches: Vec::new(),
             market: None,
             cut: self.cut,
             gaps: &self.gaps,
@@ -700,8 +702,14 @@ fn prepare_at(
     }
     let issued_at = issued.monotonic_ns;
     let mut times = InputTimes::at(view);
+    let mut replacements = BTreeMap::<_, Vec<_>>::new();
+    for law in &conditional {
+        for claim in &law.claims {
+            replacements.entry(claim.clone()).or_default().push(law);
+        }
+    }
     scoped.require_inputs(|leg| {
-        times.require_current(&view.market, leg, &fixings, &dependencies, issued)
+        times.require_current(&view.market, leg, &fixings, &dependencies, issued, &replacements)
     });
     let menu = menu_digest(&scoped);
     let obs_law_count = obs_laws.laws.len();
@@ -753,7 +761,8 @@ fn prepare_at(
     }).collect();
     credal = credal.with(reward_laws);
 
-    let interrupted_branch = evidence.interrupted_branch;
+    let selection_limit = evidence.selection_limit;
+    let interrupted_branches = evidence.interrupted_branches;
     let mut ev_obj = json!({
         "cut": evidence.cut,
         "gaps": evidence.gaps,
@@ -803,14 +812,15 @@ fn prepare_at(
                 ActKind::UnwindPosition | ActKind::Hold | ActKind::CancelOrder => Sleeve::SpreadMm,
             }
         };
-        let conditional::Bundle { priced, mut requests, sleeve_orders, branches, acts, active, interrupted } =
+        let conditional::Bundle { priced, mut requests, sleeve_orders, branches, acts, active, interrupted, selection_limit, displaced } =
             conditional::price(conditional::Pricing {
                 scoped: &scoped,
                 bankroll: &bankroll,
                 credal: &credal,
                 contingent: &conditional,
                 branch_base: &credal.laws[..branch_laws],
-                interrupted_branch,
+                selection_limit,
+                interrupted_branches,
                 rates: &rates,
                 sleeves: &sleeves,
                 sleeve_of: &sleeve_of,
@@ -839,8 +849,14 @@ fn prepare_at(
             &joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests,
         );
         record["economics"] = economics(&joint, &decision, &bankroll, &requests[..active], &incentives, &by_engine)?;
-        if let Some(index) = interrupted {
-            ev_obj["interrupted_branch"] = json!(index);
+        if let Some(limit) = selection_limit {
+            ev_obj["selection_limit"] = json!(limit);
+        }
+        if let Some(displaced) = displaced {
+            record["displaced_active"] = displaced;
+        }
+        if !interrupted.is_empty() {
+            ev_obj["interrupted_branches"] = json!(interrupted);
         }
         if !branches.is_empty() {
             record["branches"] = Value::Array(branches);
@@ -1890,7 +1906,8 @@ impl Tally {
         let (census, digest) = self.evidence_metadata();
         let lowered = self.kept.as_ref().ok_or("missing lowered relation")?;
         Ok(EvidenceRef {
-            interrupted_branch: None,
+            selection_limit: None,
+            interrupted_branches: Vec::new(),
             market: None,
             cut: self.cut,
             gaps: &self.gaps,
@@ -2177,6 +2194,9 @@ impl MakerTouch {
 /// A newer unrelated receipt cannot refresh the book or any observation
 /// guarding the order. Require the actual publisher, not just a quantity name.
 struct InputTimes {
+    // A fresh native order can still lack a current observation branch.
+    // Only a replacement covering that claim may make it executable.
+    conditional_only: std::collections::BTreeSet<(String, Key, bool)>,
     books: BTreeMap<(String, Key), u64>,
     makers: BTreeMap<(String, Key), MakerTouch>,
     streams: BTreeMap<(Key, Key), Option<u64>>,
@@ -2208,7 +2228,7 @@ impl InputTimes {
                 .and_modify(|t| *t = None)
                 .or_insert(Some(tick.stamp.monotonic_ns));
         }
-        Self { books, streams, makers: BTreeMap::new() }
+        Self { books, streams, makers: BTreeMap::new(), conditional_only: Default::default() }
     }
 
     fn book(&self, origin: &str, listing: &Agreement) -> Result<u64, String> {
@@ -2254,16 +2274,16 @@ impl InputTimes {
         fixings: &Fixings,
         dependencies: &BTreeMap<(String, Key), Vec<QuoteGuard>>,
         issued: view::Stamp,
+        replacements: &BTreeMap<(String, Key), Vec<&desk::outcome::observation::ConditionalLaw>>,
     ) -> Result<(), String> {
         let key = (leg.origin.clone(), leg.listing.clone());
         let at = issued.monotonic_ns;
-        let mut first = match &leg.quote {
+        let native = match &leg.quote {
             Some(quote) => self.oldest(quote.oldest_input_ns, &quote.guards, at)?,
             None => *self.books.get(&key).ok_or("order lacks a book")?,
         };
-        if let Some(inputs) = dependencies.get(&key) {
-            first = self.oldest(first, inputs, at)?;
-        }
+        let immediate = leg.quote.is_some() || leg.mode.immediate();
+        current_at(native, at, immediate)?;
         if leg.quote.is_none() && !leg.mode.immediate() {
             use std::collections::btree_map::Entry;
             let touch = match self.makers.entry(key.clone()) {
@@ -2275,14 +2295,32 @@ impl InputTimes {
             };
             touch.own(leg.side)?;
         }
-        if let Some(regions) = fixings.get(&key) {
-            let (guards, deadline) = order_guards(leg, self, Some(regions), issued, 0)?;
-            first = self.oldest(first, &guards, at)?;
-            if deadline <= at {
-                return Err("fixing expired at decision cut".into());
+        let current = || -> Result<(), String> {
+            let mut first = native;
+            if let Some(inputs) = dependencies.get(&key) {
+                first = self.oldest(first, inputs, at)?;
             }
+            if let Some(regions) = fixings.get(&key) {
+                let (guards, deadline) = order_guards(leg, self, Some(regions), issued, 0)?;
+                first = self.oldest(first, &guards, at)?;
+                if deadline <= at {
+                    return Err("fixing expired at decision cut".into());
+                }
+            }
+            current_at(first, at, immediate)
+        };
+        if let Err(reason) = current() {
+            let covered = replacements.get(&key).is_some_and(|laws| laws.iter().any(|law| {
+                law.valid_until_ns > at && !law.guards.is_empty()
+                    && self.oldest(native, &law.guards, at)
+                        .and_then(|first| current_at(first, at, immediate)).is_ok()
+            }));
+            if !covered {
+                return Err(reason);
+            }
+            self.conditional_only.insert((key.0, key.1, immediate));
         }
-        current_at(first, at, leg.quote.is_some() || leg.mode.immediate())
+        Ok(())
     }
 }
 
@@ -3002,8 +3040,12 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 ));
             }
             let mut priced_evidence = evidence.as_ref();
-            priced_evidence.interrupted_branch = recorded["evidence"].get("interrupted_branch")
+            priced_evidence.selection_limit = recorded["evidence"].get("selection_limit")
                 .map(|n| serde_json::from_value(n.clone())).transpose().map_err(|e| e.to_string())?;
+            if let Some(interrupted) = recorded["evidence"].get("interrupted_branches") {
+                priced_evidence.interrupted_branches =
+                    serde_json::from_value(interrupted.clone()).map_err(|e| e.to_string())?;
+            }
             priced_evidence.market = market.clone().map(serde_json::from_value)
                 .transpose().map_err(|e| format!("market evidence at {cut}: {e}"))?;
             let mut made = decide_at(
@@ -4177,7 +4219,7 @@ mod tests {
         };
         let contingent = [branch(q(55, 100)), branch(q(56, 100))];
         let times = InputTimes::at(&folded);
-        let price = |interrupted_branch,
+        let price = |interrupted_branches: Vec<usize>, force_budget_hit,
                      times: &InputTimes,
                      scoped: &Scoped,
                      prior: &CredalSet,
@@ -4188,11 +4230,12 @@ mod tests {
             rates: &rates,
             contingent,
             branch_base: &prior.laws,
-            interrupted_branch,
+            selection_limit: None,
+            interrupted_branches,
             sleeves: &SleeveLedger::new(),
             sleeve_of: &|_| Sleeve::CertifiedSurplus,
             search_budget: None,
-            force_budget_hit: false,
+            force_budget_hit,
             times,
             fixings: &Fixings::new(),
             dependencies: &BTreeMap::from([(claim.clone(), contingent[1].guards.clone())]),
@@ -4202,7 +4245,7 @@ mod tests {
             cut: 1,
             deadline_monotonic_ns: 0,
         }).expect("price the guarded unwind");
-        let armed = price(None, &times, &scoped, &prior, &contingent);
+        let armed = price(vec![], false, &times, &scoped, &prior, &contingent);
         assert_eq!(armed.active, 0);
         assert_eq!(armed.requests.len(), 1);
         assert_eq!(armed.acts.len(), 1);
@@ -4210,9 +4253,23 @@ mod tests {
         assert!(armed.requests[0].guards == contingent[0].guards);
         assert_eq!(armed.requests[0].deadline_monotonic_ns, contingent[0].valid_until_ns);
         assert_eq!(armed.branches[1]["refusal"], "shared exposure or depth");
-        assert!(price(Some(0), &times, &scoped, &prior, &contingent).requests.is_empty());
-        assert!(price(Some(1), &times, &scoped, &prior, &contingent).requests == armed.requests);
-        let retired = price(None, &InputTimes::at(&Folded::default()), &scoped, &prior, &contingent);
+        let survivor = price(vec![0], false, &times, &scoped, &prior, &contingent);
+        assert_eq!(survivor.requests.len(), 1);
+        assert!(survivor.requests[0].guards == contingent[1].guards);
+        let timeout = price(vec![], true, &times, &scoped, &prior, &contingent);
+        assert!(timeout.priced.decision.timed_out);
+        assert!(timeout.requests == armed.requests);
+        assert!(price(vec![1], false, &times, &scoped, &prior, &contingent).requests == armed.requests);
+        let reversed = [branch(q(56, 100)), branch(q(55, 100))];
+        assert!(price(vec![], false, &times, &scoped, &prior, &reversed).requests == armed.requests);
+        let mut stale = InputTimes::at(&folded);
+        stale.conditional_only.insert((claim.0.clone(), claim.1.clone(), true));
+        let replaced = price(vec![], false, &stale, &scoped, &fill_laws, &contingent);
+        assert_eq!(replaced.active, 0);
+        assert_eq!(replaced.requests.len(), 1);
+        let expired = price(vec![0, 1], false, &stale, &scoped, &fill_laws, &contingent);
+        assert!(expired.requests.is_empty());
+        let retired = price(vec![], false, &InputTimes::at(&Folded::default()), &scoped, &prior, &contingent);
         assert!(retired.requests.is_empty());
         assert!(retired.acts.is_empty());
         assert!(retired.sleeve_orders.is_empty());
@@ -4239,7 +4296,7 @@ mod tests {
             lower: Q::one(),
             upper: Q::one(),
         });
-        let split = price(None, &times, &scoped, &measured, &bands);
+        let split = price(vec![], false, &times, &scoped, &measured, &bands);
         assert_eq!(split.requests.len(), 2, "{:?}", split.branches);
         for (order, expected) in split.requests.iter().zip([10, 15]) {
             assert!(matches!(&order.act, Act::Enter { quantity, .. } if *quantity == Q::from_u64(expected)));
