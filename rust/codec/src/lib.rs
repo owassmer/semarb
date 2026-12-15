@@ -781,8 +781,9 @@ mod tests {
             1
         );
 
+        // Custody binds a quote of ours to the RFQ it answers, so an RFQ's creation is kept.
         let k_rfq = br#"{"type":"rfq_created","msg":{"id":"rfq-1","market_ticker":"KX-1","contracts_fp":"50","target_cost_dollars":"25.00"}}"#;
-        assert!(frame_is_rolling_market_data(
+        assert!(!frame_is_rolling_market_data(
             &declared().expect("checked-in declarations"),
             "kalshi", "ws/v2", 1, k_rfq
         ));

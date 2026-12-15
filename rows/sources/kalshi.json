@@ -88,7 +88,7 @@
       "rest/live_data_game_stats": ["market", "catalog"],
       "rest/live_data_game_stats/{milestone}": ["market", "catalog"],
       "rest/live_data_game_stats:{milestone}": ["market", "catalog"],
-      "rest/rfqs": "market",
+      "rest/rfqs": ["custody", "market"],
       "rest/subaccount_balances": "custody",
       "rest/subaccount_transfers": "custody",
       "rest/intra_exchange_instance_transfers": "custody",
@@ -112,12 +112,14 @@
     },
     "envelopes": {
       "ws/v2": [
-        {"place": "market", "json": {"tag": "type", "values": ["orderbook_delta", "orderbook_snapshot", "rfq_batch_created", "rfq_batch_deleted", "rfq_created", "rfq_deleted", "ticker", "trade"]}},
+        {"place": "market", "json": {"tag": "type", "values": ["orderbook_delta", "orderbook_snapshot", "ticker", "trade"]}},
+        {"place": ["custody", "market"], "json": {"tag": "type", "values": ["rfq_batch_created", "rfq_batch_deleted", "rfq_created", "rfq_deleted"]}},
         {"place": ["market", "catalog"], "json": {"tag": "type", "values": ["cfbenchmarks_value", "cfbenchmarks_value_5hz", "ebattle_scores", "milestone_updated", "pyth_value"]}},
         {"place": "custody", "json": {"tag": "type", "values": ["batch_quote_accepted", "batch_quote_created", "batch_quote_executed", "fill", "market_position", "order_group_updates", "quote_accepted", "quote_created", "quote_executed", "rfq_batch_best_quotes", "rfq_batch_executed", "user_order"]}},
         {"place": "catalog", "json": {"tag": "type", "values": ["cover_market_lifecycle", "event_fee_update", "event_finalized", "event_lifecycle", "market_lifecycle_v2", "multivariate_market_lifecycle"]}},
         {"place": ["custody", "market", "catalog"], "json": {"tag": "type", "values": ["cfbenchmarks_value_5hz_indexlist", "cfbenchmarks_value_indexlist", "ebattle_scores_matchlist", "error", "list_subscriptions", "ok", "pyth_value_underlying_list", "subscribed", "unsubscribed"]}},
-        {"place": "market", "sbe": {"schema": 1, "version": 1, "templates": [1, 2, 3, 4, 5, 16, 17, 21, 22]}},
+        {"place": "market", "sbe": {"schema": 1, "version": 1, "templates": [1, 2, 3, 4, 5]}},
+        {"place": ["custody", "market"], "sbe": {"schema": 1, "version": 1, "templates": [16, 17, 21, 22]}},
         {"place": ["market", "catalog"], "sbe": {"schema": 1, "version": 1, "templates": [32, 33, 34]}},
         {"place": "custody", "sbe": {"schema": 1, "version": 1, "templates": [6, 7, 8, 9, 18, 19, 20, 23, 24, 25, 26, 27]}}
       ]

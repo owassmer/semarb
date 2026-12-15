@@ -204,7 +204,7 @@
               "kind": "single"
             },
             "every_n_cycles": 60,
-            "phase_offset": 20,
+            "phase_offset": 0,
             "extract_symbols": {
               "kind": "online_products",
               "array_field": "result",
@@ -226,7 +226,7 @@
               "kind": "single"
             },
             "every_n_cycles": 60,
-            "phase_offset": 40
+            "phase_offset": 0
           }
         ],
         "ws_streams": [
