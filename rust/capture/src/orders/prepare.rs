@@ -134,7 +134,7 @@ fn bind(
     }).clone();
     for listing in &targets {
         let key = view::scoped_key(listing.id());
-        if let Err(reason) = failures.get(&(origin.clone(), key.clone())) {
+        if let Some(reason) = failures.get(&(origin.clone(), key.clone())) {
             return Err(reason.clone());
         }
         if view.is_custody_only() && view.held_pin(&key).is_none_or(|pin| pin.origin != *origin) {
