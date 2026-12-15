@@ -2269,6 +2269,24 @@ mod tests {
             assert!(generation.ptr_eq(&markets.generation));
             assert!(!Arc::ptr_eq(&markets[0], &public));
         }
+        let Venue::Delivery(terms, exchange) = public.venue.as_ref() else {
+            panic!("recorded delivery");
+        };
+        let mut replacement = (*public).clone();
+        let mut pair = exchange.clone();
+        for same_assets in [true, false] {
+            if !same_assets {
+                std::mem::swap(&mut pair.base, &mut pair.quote);
+            }
+            replacement.venue = Arc::new(Venue::Delivery(terms.clone(), pair.clone()));
+            directory.insert(name.clone(), directory::Entry {
+                books: vec![Arc::new(replacement.clone())], refused: BTreeMap::new(),
+            });
+            let (markets, _) = directory.materialize();
+            assert!(Arc::ptr_eq(&markets[0].venue, &replacement.venue));
+            assert_eq!(generation.ptr_eq(&markets.generation), same_assets);
+        }
+        let generation = directory.materialize().0.generation.clone();
         directory.insert(name.clone(), directory::Entry::default());
         let (markets, _) = directory.materialize();
         assert!(markets.is_empty());

@@ -137,7 +137,9 @@ impl Directory {
             for (old, new) in self.ordered[first..end].iter_mut().zip(current) {
                 if old.account != new.account
                     || old.settlement.is_some() != new.settlement.is_some()
-                    || !Arc::ptr_eq(&old.venue, &new.venue)
+                    || (!Arc::ptr_eq(&old.venue, &new.venue)
+                        && super::layout::delivery_assets(&old.venue)
+                            != super::layout::delivery_assets(&new.venue))
                 {
                     self.generation = Arc::default();
                 }

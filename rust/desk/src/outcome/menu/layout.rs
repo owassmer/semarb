@@ -80,17 +80,20 @@ pub(super) struct Layout {
     pub factors: Incidence,
 }
 
-fn assets(venue: &Venue, numeraire: &Key) -> Vec<Key> {
+pub(super) fn delivery_assets(venue: &Venue) -> Option<[&exact::name::Scoped; 2]> {
     match venue {
-        Venue::Delivery(_, exchange) => [
-            scoped_key(exchange.base.id()),
-            scoped_key(exchange.quote.id()),
-        ]
-        .into_iter()
-        .filter(|a| a != numeraire)
-        .collect(),
-        Venue::Claim(_) => Vec::new(),
+        Venue::Delivery(_, exchange) => Some([exchange.base.id(), exchange.quote.id()]),
+        Venue::Claim(_) => None,
     }
+}
+
+fn assets(venue: &Venue, numeraire: &Key) -> Vec<Key> {
+    delivery_assets(venue)
+        .into_iter()
+        .flatten()
+        .map(scoped_key)
+        .filter(|a| a != numeraire)
+        .collect()
 }
 
 impl Cache {
