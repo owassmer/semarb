@@ -295,8 +295,28 @@ pub fn build() -> Result<[u8; 32], String> {
     Ok(sha256(&bytes))
 }
 
-/// Publish directly into the one sequence shared by the hot stream and
-/// archive. No disk-worker dequeue or compression precedes live publication.
+/// One kernel receive can contain several frames. Sampling the offset between
+/// clocks again for each frame can date the end of a report before its rows.
+/// Reuse the first projection on this connection only while the kernel reports
+/// that same instant. Each frame still measures its own wait to be drained.
+#[derive(Default)]
+struct ArrivalClock {
+    last: Option<clock::Stamp>,
+}
+
+impl ArrivalClock {
+    fn project(&mut self, drained: clock::Stamp, arrived: Option<u64>) -> (clock::Stamp, Option<u64>) {
+        let (stamp, waited) = receipt_stamp(drained, arrived);
+        if let Some(previous) = self.last {
+            if arrived == Some(previous.wall_ns) {
+                return (previous, waited);
+            }
+        }
+        self.last = arrived.map(|_| stamp);
+        (stamp, waited)
+    }
+}
+
 /// The stamp of a receipt drained at `drained` whose last byte the kernel received at
 /// `arrived_wall_ns`, and how long it waited between the two where that can be stated.
 ///
@@ -329,6 +349,8 @@ fn receipt_stamp(drained: clock::Stamp, arrived_wall_ns: Option<u64>) -> (clock:
     }
 }
 
+/// Publish directly into the one sequence shared by the hot stream and
+/// archive. No disk-worker dequeue or compression precedes live publication.
 pub struct AsyncTapeSink {
     writer: Arc<TapeWriter>,
     latency: Arc<latency::LatencyRegistry>,
@@ -393,8 +415,14 @@ impl AsyncTapeSink {
     /// to it. How long the bytes waited between the two is recorded as the origin's
     /// `receive_to_drain` series, so a reader's backlog is a measured quantity beside the
     /// stamp and no longer inside it.
-    pub(crate) fn arrived(&self,origin:&str,drained:clock::Stamp,arrived_wall_ns:Option<u64>)->clock::Stamp {
-        let (stamp,waited)=receipt_stamp(drained,arrived_wall_ns);
+    fn arrived(
+        &self,
+        origin: &str,
+        drained: clock::Stamp,
+        arrived_wall_ns: Option<u64>,
+        arrivals: &mut ArrivalClock,
+    ) -> clock::Stamp {
+        let (stamp, waited) = arrivals.project(drained, arrived_wall_ns);
         if let Some(waited)=waited {
             self.latency.record_ns(origin,"receive_to_drain",waited);
         }
@@ -1732,6 +1760,28 @@ fn run_with(
 #[cfg(test)]
 mod receipt_stamp_tests {
     use super::*;
+
+    #[test]
+    fn frames_from_one_kernel_arrival_share_time_but_each_measures_its_wait() {
+        // 0757Z IBKR stream 21, Position 331 and PositionEnd 333.
+        let wall_ns = 1_797_321_426_667_370_733;
+        let row = clock::Stamp { wall_ns, monotonic_ns: 26_260_036_373_422 };
+        let end = clock::Stamp { wall_ns, monotonic_ns: 26_260_036_373_359 };
+        let drain = |s: clock::Stamp, delay| clock::Stamp {
+            wall_ns: s.wall_ns + delay,
+            monotonic_ns: s.monotonic_ns + delay,
+        };
+        let mut stream = ArrivalClock::default();
+        assert_eq!(stream.project(drain(row, 100), Some(wall_ns)), (row, Some(100)));
+        assert_eq!(stream.project(drain(end, 800), Some(wall_ns)), (row, Some(800)));
+        let mut other = ArrivalClock::default();
+        assert_eq!(other.project(drain(end, 800), Some(wall_ns)), (end, Some(800)));
+        // A different kernel reading can genuinely precede the row.
+        let earlier = stream.project(drain(end, 800), Some(wall_ns - 1)).0;
+        assert!(earlier.monotonic_ns < row.monotonic_ns);
+        assert_eq!(stream.project(end, None), (end, None));
+        assert_eq!(stream.project(drain(end, 800), Some(wall_ns)), (end, Some(800)));
+    }
 
     #[test]
     fn a_receipt_is_stamped_when_the_kernel_received_it_and_its_wait_is_stated_beside() {
