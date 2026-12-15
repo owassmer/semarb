@@ -1416,6 +1416,11 @@ impl Refusal {
 /// witness, by its cut. A listing whose venue has said nothing of its life, or last said it was
 /// created, activated, resumed or subject to a corporate action, takes orders as its terms allow.
 fn listing_trades(view: &View, origin: &str, listing: &exact::name::Agreement) -> Result<(), String> {
+    // A determination may arrive without a lifecycle message. As in menu
+    // eligibility, it closes entry on this contract even on a fresh grant.
+    if view.payout_fix(listing).is_some() {
+        return Err("listing_determined".to_owned());
+    }
     let Some(record) = view.lifecycle(origin, listing) else {
         return Ok(());
     };
@@ -4673,6 +4678,21 @@ mod tests {
         assert_eq!(listing_trades(&view, "kalshi", &listing), Err("listing_closed at 5".to_owned()));
         say(&mut view, 6, "kalshi", view::LifecycleKind::Finalized);
         assert_eq!(listing_trades(&view, "kalshi", &listing), Err("listing_finalized at 6".to_owned()));
+
+        let mut determined = view::Folded::default();
+        let stamp = view::Stamp { wall_ns: 7, monotonic_ns: 7 };
+        determined.apply(7, stamp, &view::Event::Determination {
+            listing: listing.clone(),
+            value: Q::one(),
+            unit: codec::num::usd_unit(),
+            basis: None,
+            label: "yes".into(),
+            preliminary: true,
+            stated_underlying: None,
+        });
+        assert_eq!(listing_trades(&determined, "kalshi", &listing), Err("listing_determined".into()));
+        determined.apply(8, stamp, &view::Event::SettlementFinalized { listing: listing.clone() });
+        assert_eq!(listing_trades(&determined, "kalshi", &listing), Err("listing_determined".into()));
     }
 
     use super::*;
