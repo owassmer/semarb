@@ -1836,7 +1836,7 @@ fn check_declared_strike(claim: &mut LoweredClaim) {
         assert!(price.regions.cells[i] == vec![Some(Resolution::Determined(actual))]);
     }
     assert!(price.regions.cells[1] == vec![Some(Resolution::Determined(Q::one()))]);
-    assert!(pricing::bind(&(key.0, Vec::new()), Some(&award), &[claim]).is_err());
+    assert!(pricing::bind(&(key.0.clone(), Vec::new()), Some(&award), &[claim]).is_err());
     // The two recorded dates differ. Use the recorded path as a stress of this payoff,
     // never as the Dec 7 outcome.
     let calibrated = fed(&file, None, None)
@@ -1881,7 +1881,6 @@ fn check_declared_strike(claim: &mut LoweredClaim) {
     assert!(lower(&original.active[&name].regions).is_positive());
     assert!(lower(&jumped.active[&name].regions).is_zero());
     award.determination = Some((Q::zero(), Q::one()));
-    let key = scoped_key(listing.agreement.id());
     let open = pricing::bind(&key, Some(&award), &[claim]).unwrap();
     assert!(lower(&open.regions).is_zero());
 }
