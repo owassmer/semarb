@@ -539,7 +539,7 @@ mod tests {
             if large {
                 assert_eq!(reply.finish().unwrap(), expected);
             } else {
-                assert!(reply.finish().unwrap_err().to_string().contains("reply_exceeds_maximum_size"));
+                assert_eq!(reply.finish().unwrap_err().to_string(), "submission refused: reply_exceeds_maximum_size");
             }
             writer.join().unwrap().unwrap();
         }

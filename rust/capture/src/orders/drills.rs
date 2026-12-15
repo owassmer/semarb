@@ -2339,7 +2339,7 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     let mut client = super::CatalogClient::new(dir.join("catalog"), StopSignal::new());
     let request = enter("undeclared", b"KXNONE");
     let view::Act::Enter { listing, .. } = request.act else { unreachable!() };
-    let reason = client.pin("kalshi", &listing, 0).err().expect("unknown");
+    let Err(reason) = client.pin("kalshi", &listing, 0) else { panic!("accepted unknown listing") };
     let cut = checked.try_recv().expect("catalog consulted");
     assert_eq!(
         reason,
@@ -2396,7 +2396,8 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     elsewhere[0] ^= 1;
     assert_eq!(decisions.send(decision(elsewhere).as_bytes()).expect_err("foreign chain").to_string(), "submission refused: decision_chain_mismatch");
     let ack = decisions.send(decision(chain).as_bytes()).expect("decision");
-    let seq: u64 = ack.strip_prefix("recorded:").unwrap().parse().unwrap();
+    let ("recorded", number) = ack.split_once(':').unwrap() else { panic!("decision receipt") };
+    let seq: u64 = number.parse().unwrap();
     let mut template = Vec::new();
     view::Exercise { request: canonical, reads: Vec::new() }.encode(&mut template);
     let prepare = json!({"kind":"prepare_grant", "seq":seq, "requests":[template]});
@@ -4286,11 +4287,11 @@ mod plane1_custody_drills {
         let err_unknown = submitter
             .send(&encode_order_req(&unknown_req))
             .expect_err("unknown unpinned listing must be refused");
-        assert!(err_unknown.to_string().contains("custody_listing_unbound"));
-        let err_unknown = preparation.catalog.pin("kalshi",
-            &Agreement::of(Scoped::of(b"kalshi market", b"KXUNKNOWN")), 0).err().expect("unknown");
+        assert_eq!(err_unknown.to_string(), "submission refused: custody_listing_unbound");
+        let Err(err_unknown) = preparation.catalog.pin("kalshi",
+            &Agreement::of(Scoped::of(b"kalshi market", b"KXUNKNOWN")), 0) else { panic!("unknown listing admitted") };
         assert!(
-            err_unknown.contains("catalog_unknown"),
+            err_unknown == "catalog_unknown@3:not_in_catalog",
             "unexpected refusal: {err_unknown}"
         );
 
@@ -4314,10 +4315,10 @@ mod plane1_custody_drills {
         let err_tampered = submitter
             .send(&encode_order_req(&tampered_req))
             .expect_err("tampered PinListing must fail closed");
-        assert!(err_tampered.to_string().contains("custody_listing_unbound"));
+        assert_eq!(err_tampered.to_string(), "submission refused: custody_listing_unbound");
         let Act::Enter { listing, .. } = tampered_req.act else { unreachable!() };
-        let err_tampered = preparation.catalog.pin("kalshi", &listing, writer.next_seq().0)
-            .err().expect("tampered listing");
+        let Err(err_tampered) = preparation.catalog.pin("kalshi", &listing, writer.next_seq().0)
+            else { panic!("unchained pin admitted") };
         assert!(
             err_tampered
                 .split("pin_listing_unchained_agreement")

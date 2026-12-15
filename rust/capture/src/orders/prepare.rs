@@ -128,7 +128,7 @@ fn bind(
     let mut until = None;
     for listing in &targets {
         let key = view::scoped_key(listing.id());
-        if let Some(reason) = failures.get(&(origin.clone(), key.clone())) {
+        if let Err(reason) = failures.get(&(origin.clone(), key.clone())) {
             return Err(reason.clone());
         }
         if view.is_custody_only() && view.held_pin(&key).is_none_or(|pin| pin.origin != *origin) {
@@ -157,7 +157,7 @@ fn bind(
     }
     let tender = match &request.act {
         Act::RfqQuote { rfq_id, .. } => Some(rfq_id.as_str()),
-        _ => None,
+        Act::Enter { .. } | Act::Cancel { .. } => None,
     };
     for (_, term) in view.venue_terms().range((origin.clone(), String::new())..)
         .take_while(|((venue, _), _)| venue == origin)
@@ -226,7 +226,7 @@ impl Context {
             (folded.view.cut_u64(), rows)
         }).map_err(|_| "custody_ledger_ended")?;
         let mut result = GrantReady {
-            seq, through, orders: templates.len() as u64, ready: Vec::new(), failed: BTreeMap::new(),
+            seq, through, orders: u64::try_from(templates.len()).map_err(|_| "grant_count_overflow")?, ready: Vec::new(), failed: BTreeMap::new(),
         };
         let mut groups = BTreeMap::<u64, Vec<_>>::new();
         for (i, (template, row)) in templates.iter().zip(bound).enumerate() {
@@ -250,9 +250,9 @@ impl Context {
                 }
             }
             let failure = if members.len() == required {
-                check_group(&evidence).err()
+                check_group(&evidence)
             } else {
-                Some("alternative_incomplete")
+                Err("alternative_incomplete")
             };
             let group: Arc<[Evidence]> = evidence.into();
             for (i, wire, account) in members {
@@ -265,7 +265,7 @@ impl Context {
                     account,
                     group: group.clone(),
                 });
-                if let Some(reason) = failure {
+                if let Err(reason) = failure {
                     result.failed.insert(id, reason.into());
                 } else {
                     result.ready.push(id);
