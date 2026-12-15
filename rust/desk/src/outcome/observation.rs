@@ -342,14 +342,6 @@ fn instant_ns(at: &UtcInstant) -> Result<i128, Refusal> {
     int_i128(at.ticks_ns())
 }
 
-/// The standard normal law's distribution function.
-fn phi(x: f64) -> f64 {
-    if x.is_nan() {
-        return 0.5;
-    }
-    0.5 * libm::erfc(-x / std::f64::consts::SQRT_2)
-}
-
 // classified(wire_fact): IEEE 754 binary64 carries 53 significant bits, so a grid of 2^-60 holds every probability at or above 2^-7 the arithmetic states, exactly
 /// The grid probabilities are stated on, `2^-60`: the head rounds outward to it.
 const GRID: u64 = 1 << 60;
@@ -615,31 +607,11 @@ fn band_scalar(
     if rhs <= 0.0 {
         return (0.0, 0.0);
     }
-    let a = (rhs / (n_u * reference)).ln();
-    let (s_lo, s_hi) = (s2_lo.sqrt(), s2_hi.sqrt());
-    // P = Φ(a/s + s/2); over s in [s_lo, s_hi] its argument is least at sqrt(2a) when a > 0,
-    // and otherwise at the low end; most at an end.
-    // classified(wire_fact): lognormal mean-shift factor 1/2 in Φ(a/s + s/2)
-    let half = 0.5;
-    let g = |s: f64| -> f64 {
-        if s > 0.0 {
-            a / s + s * half
-        } else if a > 0.0 {
-            f64::INFINITY
-        } else if a < 0.0 {
-            f64::NEG_INFINITY
-        } else {
-            0.0
-        }
+    let Ok(model) = super::upstream::Lognormal::new((reference, reference), (s2_lo, s2_hi)) else {
+        // Invalid model coordinates cannot provide evidence for either side of the knot.
+        return (0.0, 1.0);
     };
-    // classified(wire_fact): minimizer of a/s + s/2 is sqrt(2a)
-    let least = if a > 0.0 {
-        g((2.0 * a).sqrt().clamp(s_lo, s_hi))
-    } else {
-        g(s_lo)
-    };
-    let most = g(s_lo).max(g(s_hi));
-    (phi(least), phi(most))
+    model.cdf(rhs / n_u)
 }
 
 impl Law {
