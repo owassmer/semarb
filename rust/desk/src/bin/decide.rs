@@ -4038,7 +4038,7 @@ mod tests {
             working: Vec::new(),
             now: now.clone(),
         };
-        let scoped = Scoped {
+        let mut scoped = Scoped {
             cut: 1,
             chain: [0u8; 32],
             menus: vec![menu],
@@ -4177,12 +4177,12 @@ mod tests {
         };
         let contingent = [branch(q(55, 100)), branch(q(56, 100))];
         let times = InputTimes::at(&folded);
-        let price = |interrupted_branch, times: &InputTimes| conditional::price(conditional::Pricing {
-            scoped: &scoped,
+        let price = |interrupted_branch, times: &InputTimes, scoped: &Scoped, contingent: &[desk::outcome::observation::ConditionalLaw]| conditional::price(conditional::Pricing {
+            scoped,
             bankroll: &bankroll,
             credal: &prior,
             rates: &rates,
-            contingent: &contingent,
+            contingent,
             branch_base: &prior.laws,
             interrupted_branch,
             sleeves: &SleeveLedger::new(),
@@ -4198,7 +4198,7 @@ mod tests {
             cut: 1,
             deadline_monotonic_ns: 0,
         }).expect("price the guarded unwind");
-        let armed = price(None, &times);
+        let armed = price(None, &times, &scoped, &contingent);
         assert_eq!(armed.active, 0);
         assert_eq!(armed.requests.len(), 1);
         assert_eq!(armed.acts.len(), 1);
@@ -4206,13 +4206,36 @@ mod tests {
         assert!(armed.requests[0].guards == contingent[0].guards);
         assert_eq!(armed.requests[0].deadline_monotonic_ns, contingent[0].valid_until_ns);
         assert_eq!(armed.branches[1]["refusal"], "shared exposure or depth");
-        assert!(price(Some(0), &times).requests.is_empty());
-        assert!(price(Some(1), &times).requests == armed.requests);
-        let retired = price(None, &InputTimes::at(&Folded::default()));
+        assert!(price(Some(0), &times, &scoped, &contingent).requests.is_empty());
+        assert!(price(Some(1), &times, &scoped, &contingent).requests == armed.requests);
+        let retired = price(None, &InputTimes::at(&Folded::default()), &scoped, &contingent);
         assert!(retired.requests.is_empty());
         assert!(retired.acts.is_empty());
         assert!(retired.sleeve_orders.is_empty());
         assert!(retired.branches.iter().all(|entry| entry["refusal"].is_string()));
+
+        // First band has measured contact only for ten units at the
+        // better price. At the second band a 25-unit ticket also becomes
+        // attractive, but only the fifteen uncommitted units can be armed.
+        let offers = &mut scoped.menus[0].alternatives;
+        let mut second = offers[1].clone();
+        offers[1].legs[0].quantity = Q::from_u64(10);
+        second.legs[0].limit = q(51, 100);
+        let contact = desk::outcome::credal::OrderRef::of(&second.legs[0]);
+        offers.push(second);
+        let mut bands = contingent;
+        bands[1].credal.laws.push(desk::outcome::credal::Law::Event {
+            parts: vec![desk::outcome::credal::Part {
+                order: contact, filled: Some(true), paid: None,
+            }],
+            lower: Q::one(),
+            upper: Q::one(),
+        });
+        let split = price(None, &times, &scoped, &bands);
+        assert_eq!(split.requests.len(), 2, "{:?}", split.branches);
+        for (order, expected) in split.requests.iter().zip([10, 15]) {
+            assert!(matches!(&order.act, Act::Enter { quantity, .. } if *quantity == Q::from_u64(expected)));
+        }
     }
 
     #[test]

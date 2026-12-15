@@ -63,6 +63,42 @@ impl Pricing<'_> {
         )
     }
 
+    // The unrestricted optimum can repeat an already armed column or
+    // exhaust a pool that another crossing can still draw on. Search the
+    // remaining rows under the same prices and settlement law. Keep the
+    // original problem for the final all-exercised certificate.
+    fn search_remaining(
+        &self,
+        priced: &mut Priced,
+        reserved: &[Q],
+        start: Instant,
+    ) -> Result<(), String> {
+        let joint = &mut priced.joint;
+        let incremental: Vec<_> = reserved.iter().zip(&joint.hold)
+            .map(|(used, held)| used.sub(held)).collect();
+        let mut point = proposer::factored::hold_point(&joint.problem, &incremental)
+            .map_err(|error| error.to_string())?;
+        let mut remaining = point.split_off(joint.columns.len());
+        let sleeves: Vec<_> = joint.columns.iter().map(self.sleeve_of).collect();
+        let mut caps = Vec::new();
+        for (index, column) in joint.columns.iter_mut().enumerate() {
+            if incremental[index].is_positive() {
+                caps.push((index, std::mem::replace(&mut column.units, Q::zero())));
+            }
+        }
+        std::mem::swap(&mut joint.problem.portfolio_b, &mut remaining);
+        let decision = desk::outcome::joint::decide_with_sleeves_bounded(
+            joint, self.sleeves, &sleeves, self.search_budget.map(|limit| start + limit),
+        );
+        joint.problem.portfolio_b = remaining;
+        for (index, cap) in caps {
+            joint.columns[index].units = cap;
+        }
+        priced.decision = decision?;
+        priced.searches += 1;
+        Ok(())
+    }
+
     fn requests(
         &self,
         priced: &Priced,
@@ -281,7 +317,7 @@ pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
             }
             None => None,
         };
-        let priced = input.solve(&replace(input.branch_base, law), budget)?;
+        let mut priced = input.solve(&replace(input.branch_base, law), budget)?;
         if priced.decision.timed_out {
             out.interrupted = Some(index);
             break;
@@ -290,7 +326,18 @@ pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
             out.branches.push(json!({"index": index, "hold": true}));
             continue;
         }
-        let Some(total) = combined(joint, &reserved, &priced)? else {
+        let mut admission = combined(joint, &reserved, &priced)?;
+        if admission.is_none() && reserved != joint.hold {
+            input.search_remaining(&mut priced, &reserved, start)?;
+            if priced.decision.timed_out {
+                out.interrupted = Some(index);
+                break;
+            }
+            if priced.decision.tier.is_some() {
+                admission = combined(joint, &reserved, &priced)?;
+            }
+        }
+        let Some(total) = admission else {
             out.branches
                 .push(json!({"index": index, "refusal": "shared exposure or depth"}));
             continue;
