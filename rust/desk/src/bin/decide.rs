@@ -765,6 +765,7 @@ fn prepare_at(
     }
     let semantic_revision = evidence.semantic_delta.revision;
     let semantic_revision_claims = evidence.semantic_delta.changed_claims.len();
+    let semantic_lowered_claims = evidence.semantic_delta.lowered_claims;
     let system_one = lowered_summary(&evidence.census, &evidence.totals, lowered, &credal);
     let sleeves = evidence.sleeves.clone();
     let series = obs.paths.len();
@@ -831,6 +832,7 @@ fn prepare_at(
             "menu_stages": scoped.timing,
             "semantic_revision": semantic_revision,
             "semantic_revision_claims": semantic_revision_claims,
+            "semantic_lowered_claims": semantic_lowered_claims,
         });
         let (mut requests, sleeve_orders) = requests_with_sleeves(
             &joint,

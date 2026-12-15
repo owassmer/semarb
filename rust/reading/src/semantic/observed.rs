@@ -66,6 +66,13 @@ pub struct Series {
     pub id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Running {
+    pub start: String,
+    pub interval: Closure,
+    pub maximum: bool,
+}
+
 /// A trailing mean's shape: the listing parameter stating its end, its length and its closure.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Shape {
@@ -74,6 +81,7 @@ pub struct Shape {
     pub closure: Closure,
     /// Number of order statistics removed from each tail.
     pub trim: u64,
+    pub running: Option<Running>,
 }
 
 /// A term: a window's shape and the places its mean is rounded to.
@@ -81,7 +89,31 @@ type Term = (Shape, Option<u32>);
 
 /// A window at one listing's instant: `None` where the listing declares no such instant, and
 /// its mean where the fold holds every second of it.
-type Tried = ((Series, Shape), Option<(i64, Option<Q>)>);
+type Span = (i64, i64);
+type Tried = ((Series, Shape), Option<(Span, Option<Q>)>);
+
+impl Shape {
+    fn span(&self, stated: &Stated) -> Option<Span> {
+        let instant = |name: &str| stated.instants.iter().find(|(n, _, _)| n == name).map(|t| t.2);
+        let end = instant(&self.end)?;
+        let Some(running) = &self.running else { return Some((end, end)) };
+        let start = instant(&running.start)?;
+        let (lo, hi) = match running.interval {
+            Closure::StartClosedEndOpen => (start, end.checked_sub(1)?),
+            Closure::StartOpenEndClosed => (start.checked_add(1)?, end),
+        };
+        let first = lo.div_euclid(MS_PER_S).checked_add(i64::from(lo.rem_euclid(MS_PER_S) != 0))?
+            .checked_mul(MS_PER_S)?;
+        let last = hi.div_euclid(MS_PER_S).checked_mul(MS_PER_S)?;
+        (first <= last).then_some((first, last))
+    }
+
+    fn bounds(&self, span: Span) -> Option<Span> {
+        let first = window(span.0, self.seconds, self.closure)?.0;
+        let last = window(span.1, self.seconds, self.closure)?.1;
+        Some((first, last))
+    }
+}
 
 /// A listing's fixing as System One reads it, and what establishes it: `None` where it is read
 /// among its issuer's terms and no listing so read has settled yet.
@@ -123,7 +155,7 @@ impl Stated {
 #[derive(Default)]
 struct Held {
     // A ladder of strikes repeats the same release. It is one fixing trial.
-    windows: BTreeMap<i64, (Q, Q)>,
+    windows: BTreeMap<Span, (Q, Q)>,
 }
 
 #[derive(Default)]
@@ -541,6 +573,26 @@ impl Observed {
         Some(sum.over(Sign::Pos, &PosQ::whole(PosMag::from_u64(count)?)))
     }
 
+    /// Rounding to a fixed grid is monotone, so the extreme can be taken
+    /// before testing the reported precision. Every evaluation must be held.
+    fn statistic(&self, series: &Series, span: Span, shape: &Shape) -> Option<Q> {
+        let Some(running) = &shape.running else { return self.mean(series, span.1, shape) };
+        let (first, last) = shape.bounds(span)?;
+        let required = last.checked_sub(first)? / MS_PER_S;
+        let Ok(required) = usize::try_from(required.checked_add(1)?) else { return None };
+        if required > self.paths.get(series)?.len() {
+            return None;
+        }
+        let mut at = span.0;
+        let mut value = self.mean(series, at, shape)?;
+        while at < span.1 {
+            at = at.checked_add(MS_PER_S)?;
+            let next = self.mean(series, at, shape)?;
+            value = if running.maximum { value.max(&next) } else { value.min(&next) };
+        }
+        Some(value)
+    }
+
     /// The one term of its issuer's groups that the listing's own declaration binds, with the
     /// series it names.
     fn among_its_issuers(&self, stated: &Stated) -> Option<(Series, Term)> {
@@ -552,7 +604,7 @@ impl Observed {
             .flatten()
             .filter(|((shape, _), n)| {
                 **n > 0
-                    && stated.instants.iter().any(|(name, _, _)| *name == shape.end)
+                    && shape.span(stated).is_some()
                     && stated.wholes.contains(&shape.seconds)
                     && stated.trims(shape.seconds).any(|n| n == shape.trim)
             })
@@ -595,8 +647,7 @@ impl Observed {
         // Read at tick zero just before this settlement: held to it, and counted.
         if own.is_none() {
             if let Some((series, (shape, places))) = self.among_its_issuers(stated) {
-                let end = stated.instants.iter().find(|(n, _, _)| *n == shape.end).map(|(_, _, ms)| *ms);
-                if let Some(mean) = end.and_then(|ms| self.mean(&series, ms, &shape)) {
+                if let Some(mean) = shape.span(stated).and_then(|span| self.statistic(&series, span, &shape)) {
                     self.changed_pools.insert(pool.clone());
                     let entry = self.tick_zero.entry(pool).or_insert((0, 0));
                     entry.0 += 1;
@@ -623,12 +674,12 @@ impl Observed {
         let stated = self.listings.get(claim)?;
         let group = self.groups.get(&self.group_key(stated))?;
         let (series, (shape, places)) = group.reads.as_ref()?;
-        let (_, _, end_ms) = stated.instants.iter().find(|(n, _, _)| *n == shape.end)?;
+        let span = shape.span(stated)?;
         let publisher = String::from_utf8_lossy(&series.publisher).into_owned();
         Some((
             format!(
-                "{publisher} {} | {} s {:?} | trim {} | {places:?} | ends {end_ms}",
-                series.id, shape.seconds, shape.closure, shape.trim
+                "{publisher} {} | {} s {:?} | trim {} | {places:?} | {:?} at {span:?}",
+                series.id, shape.seconds, shape.closure, shape.trim, shape.running
             ),
             group.trials(series, shape),
         ))
@@ -748,12 +799,23 @@ impl Observed {
                 };
                 let mut windows = BTreeMap::new();
                 for s in &series {
-                    for (end, _, _) in &stated.instants {
+                    for (end, _, end_ms) in &stated.instants {
                         for seconds in &stated.wholes {
                             for closure in [Closure::StartClosedEndOpen, Closure::StartOpenEndClosed] {
                                 for trim in stated.trims(*seconds) {
-                                    let shape = Shape { end: end.clone(), seconds: *seconds, closure, trim };
-                                    windows.insert((s.clone(), shape), Held::default());
+                                    let mut shape = Shape { end: end.clone(), seconds: *seconds, closure, trim, running: None };
+                                    windows.insert((s.clone(), shape.clone()), Held::default());
+                                    for (start, _, start_ms) in &stated.instants {
+                                        if start_ms >= end_ms {
+                                            continue;
+                                        }
+                                        for interval in [Closure::StartClosedEndOpen, Closure::StartOpenEndClosed] {
+                                            for maximum in [false, true] {
+                                                shape.running = Some(Running { start: start.clone(), interval, maximum });
+                                                windows.insert((s.clone(), shape.clone()), Held::default());
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -771,17 +833,16 @@ impl Observed {
         let mut means: Vec<Tried> = Vec::with_capacity(candidates.len());
         for (series, shape) in candidates {
             // A window ended by a parameter this listing does not declare is no term of it.
-            let end = stated.instants.iter().find(|(n, _, _)| *n == shape.end).map(|(_, _, ms)| *ms);
-            let mean = end.map(|ms| {
+            let mean = shape.span(stated).map(|ms| {
                 let previous = self.groups.get(key)
                     .and_then(|group| group.windows.as_ref())
                     .and_then(|windows| windows.get(&(series.clone(), shape.clone())))
                     .and_then(|held| held.windows.get(&ms))
                     .map(|(mean, _)| mean.clone());
-                (ms, previous.or_else(|| self.mean(&series, ms, &shape)))
+                (ms, previous.or_else(|| self.statistic(&series, ms, &shape)))
             });
             if let Some((ms, None)) = mean {
-                if let Some((first, last, _)) = window(ms, shape.seconds, shape.closure) {
+                if let Some((first, last)) = shape.bounds(ms) {
                     if let Some(path) = self.paths.get(&series) {
                         let mut missing = last;
                         for (&at, _) in path.range(first..=last).rev() {
@@ -988,6 +1049,18 @@ impl Observed {
                 ]),
             });
         }
+        if let Some(running) = &shape.running {
+            let (_, start, _) = stated.instants.iter().find(|(n, _, _)| *n == running.start)?;
+            let op = if running.maximum { b"running_max" } else { b"running_min" };
+            operators.push(Operator {
+                op: (b"operator".to_vec(), op.to_vec()),
+                params: BTreeMap::from([
+                    (parameter(b"start"), ParamValue::Instant { value: start.clone() }),
+                    (parameter(b"end"), ParamValue::Instant { value: end.clone() }),
+                    (parameter(b"interval"), named(running.interval.code())),
+                ]),
+            });
+        }
         Some(ReadFixing {
             fixing: Fixing {
                 series: PublishedSeries {
@@ -1027,5 +1100,41 @@ impl Observed {
             }
         }
         c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_trim_and_extrema_require_every_published_second() {
+        let rows: Vec<(String, i64, String)> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kalshi_relayed_cf_benchmarks_values.json"
+        )).expect("relayed prices");
+        let series = Series { publisher: b"cf benchmarks".to_vec(), id: "BRTI".into() };
+        let mut observed = Observed::default();
+        let path = observed.paths.entry(series.clone()).or_default();
+        for (id, ms, decimal) in rows {
+            if id == series.id {
+                path.insert(ms, crate::quantity::quantity(&decimal).expect("printed price"));
+            }
+        }
+        let mut shape = Shape {
+            end: "close".into(), seconds: 60, trim: 12, closure: Closure::StartOpenEndClosed,
+            running: Some(Running {
+                start: "open".into(), interval: Closure::StartClosedEndOpen, maximum: true,
+            }),
+        };
+        // Five complete one-second evaluations in the 64 recorded quotes.
+        // Independently summed after deleting the 12 highest and lowest prices.
+        let span = (1_797_227_997_000, 1_797_228_001_000);
+        let ratio = |n, d| Q::from_u64(n)
+            .over(Sign::Pos, &PosQ::whole(PosMag::from_u64(d).expect("positive denominator")));
+        assert!(observed.statistic(&series, span, &shape) == Some(ratio(14_229_749, 300)));
+        shape.running.as_mut().expect("running").maximum = false;
+        assert!(observed.statistic(&series, span, &shape) == Some(ratio(170_753_167, 3600)));
+        observed.paths.get_mut(&series).expect("prices").remove(&1_797_227_940_000);
+        assert!(observed.statistic(&series, span, &shape).is_none());
     }
 }

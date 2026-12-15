@@ -1,6 +1,7 @@
 //! Reverse incidence for the decision snapshot. The vectors remain dense for
 //! consumers. Removing a row moves at most one survivor and fixes its indices.
 use super::{
+    egraph::WallAuthority,
     egraph::{
         Allowed, ClaimKey, ClauseId, CoordSpan, JointFactor, LoweredJointRelation, LoweredReading,
     },
@@ -60,13 +61,46 @@ fn patch<T, K: Ord>(
 enum Owner {
     Declaration(ClauseId),
     Claim(ClaimKey),
+    Authority(String),
 }
 
 fn factor_owners(factor: &JointFactor) -> Vec<Owner> {
-    match &factor.declared_by {
+    let mut owners = match &factor.declared_by {
         Some(id) => vec![Owner::Declaration(id.clone())],
         None => factor.claims.iter().cloned().map(Owner::Claim).collect(),
+    };
+    for authority in &factor.authorities {
+        if let WallAuthority::Inferred { kind, .. } = authority {
+            owners.push(Owner::Authority(kind.clone()));
+        }
     }
+    owners
+}
+
+pub(super) struct Patch {
+    pub scope: BTreeSet<ClauseId>,
+    pub replacement: LoweredJointRelation,
+    pub counts: BTreeMap<String, (u64, u64)>,
+}
+
+fn refresh(authority: &mut WallAuthority, counts: &BTreeMap<String, (u64, u64)>) -> bool {
+    let WallAuthority::Inferred {
+        kind,
+        pairs,
+        disagreements,
+        ..
+    } = authority
+    else {
+        return false;
+    };
+    let Some(&current) = counts.get(kind) else {
+        return false;
+    };
+    if current == (*pairs, *disagreements) {
+        return false;
+    }
+    (*pairs, *disagreements) = current;
+    true
 }
 
 #[derive(Default, Clone)]
@@ -98,6 +132,7 @@ pub struct Delta {
     pub parent: Option<u64>,
     pub revision: u64,
     pub changed_claims: BTreeSet<ClaimKey>,
+    pub lowered_claims: usize,
 }
 
 /// A single writer publishes immutable cuts to concurrent readers.
@@ -106,7 +141,8 @@ pub struct Publication {
     relation: Arc<LoweredJointRelation>,
     totals: Totals,
     delta: Arc<Delta>,
-    claims: Rows<ClauseId>,
+    claims: Rows<Owner>,
+    clauses: BTreeMap<ClaimKey, ClauseId>,
     factors: Rows<Owner>,
     credal_factors: Rows<Owner>,
     walls: Rows<ClauseId>,
@@ -119,7 +155,9 @@ pub struct Publication {
 impl Publication {
     pub fn start(one: &mut SystemOne) -> Result<Self, String> {
         let mut publication = Self::default();
-        publication.replace(&BTreeSet::new(), one.lowered()?);
+        let initial = one.lowered()?;
+        Arc::make_mut(&mut publication.delta).lowered_claims = initial.claims.len();
+        publication.replace(&BTreeSet::new(), initial);
         one.track_changes();
         Ok(publication)
     }
@@ -139,16 +177,74 @@ impl Publication {
     pub fn update(&mut self, one: &mut SystemOne) -> Result<BTreeSet<ClauseId>, String> {
         let parent = self.delta.revision;
         let revision = parent.checked_add(1).ok_or("semantic revision overflow")?;
-        let (scope, changed) = one.take_changed()?;
-        if !scope.is_empty() {
+        let Patch {
+            mut scope,
+            replacement,
+            counts,
+        } = one.take_publication()?;
+        if !scope.is_empty()
+            || counts.keys().any(|kind| {
+                let owner = Owner::Authority(kind.clone());
+                self.claims.contains_key(&owner)
+                    || self.factors.contains_key(&owner)
+                    || self.credal_factors.contains_key(&owner)
+            })
+        {
             self.delta = Arc::new(Delta {
                 parent: Some(parent),
                 revision,
                 changed_claims: BTreeSet::new(),
+                lowered_claims: replacement.claims.len(),
             });
-            self.replace(&scope, changed);
+            if !scope.is_empty() {
+                self.replace(&scope, replacement);
+            }
+            if !counts.is_empty() {
+                self.reweight(&mut scope, &counts);
+            }
         }
         Ok(scope)
+    }
+
+    fn reweight(&mut self, scope: &mut BTreeSet<ClauseId>, counts: &BTreeMap<String, (u64, u64)>) {
+        let kept = Arc::make_mut(&mut self.relation);
+        let changed = &mut Arc::make_mut(&mut self.delta).changed_claims;
+        for kind in counts.keys() {
+            let key = Owner::Authority(kind.clone());
+            for &slot in self.claims.get(&key).into_iter().flatten() {
+                let claim = &mut kept.claims[slot];
+                if claim
+                    .basis
+                    .as_mut()
+                    .is_some_and(|basis| refresh(basis, counts))
+                {
+                    scope.insert(claim.clause.clone());
+                    changed.insert(claim.claim.clone());
+                }
+            }
+            for (index, rows) in [
+                (&self.factors, &mut kept.factors),
+                (&self.credal_factors, &mut kept.credal_factors),
+            ] {
+                for &slot in index.get(&key).into_iter().flatten() {
+                    let factor = &mut rows[slot];
+                    let mut moved = false;
+                    for authority in &mut factor.authorities {
+                        moved |= refresh(authority, counts);
+                    }
+                    if moved {
+                        changed.extend(factor.claims.iter().cloned());
+                        scope.extend(factor.declared_by.iter().cloned());
+                        scope.extend(
+                            factor
+                                .claims
+                                .iter()
+                                .filter_map(|claim| self.clauses.get(claim).cloned()),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn replace(&mut self, scope: &BTreeSet<ClauseId>, incoming: LoweredJointRelation) {
@@ -156,7 +252,12 @@ impl Publication {
         let changed = &mut Arc::make_mut(&mut self.delta).changed_claims;
         let mut owners: BTreeSet<_> = scope.iter().cloned().map(Owner::Declaration).collect();
         for clause in scope {
-            for slot in self.claims.get(clause).into_iter().flatten() {
+            for slot in self
+                .claims
+                .get(&Owner::Declaration(clause.clone()))
+                .into_iter()
+                .flatten()
+            {
                 owners.insert(Owner::Claim(kept.claims[*slot].claim.clone()));
             }
         }
@@ -169,10 +270,22 @@ impl Publication {
         patch(
             &mut self.claims,
             &mut kept.claims,
-            scope,
+            &owners,
             incoming.claims,
-            |c| vec![c.clause.clone()],
+            |claim| {
+                let mut keys = vec![Owner::Declaration(claim.clause.clone())];
+                if let Some(WallAuthority::Inferred { kind, .. }) = &claim.basis {
+                    keys.push(Owner::Authority(kind.clone()));
+                }
+                keys
+            },
             |claim, add| {
+                if add {
+                    self.clauses
+                        .insert(claim.claim.clone(), claim.clause.clone());
+                } else {
+                    self.clauses.remove(&claim.claim);
+                }
                 changed.insert(claim.claim.clone());
                 if matches!(claim.reading, LoweredReading::Competing { .. }) {
                     adjust(&mut self.totals.competing, 1, add);

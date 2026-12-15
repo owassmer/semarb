@@ -1817,7 +1817,7 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
                 assert!(kept.delta().changed_claims.contains(&claim.claim));
             }
         }
-        restated += kept.snapshot().claims.iter().filter(|c| scope.contains(&c.clause)).count();
+        restated += kept.delta().lowered_claims;
         let whole = one.lowered().expect("lowered");
         same_relation(kept.snapshot(), &whole).expect("the kept relation is the whole lowering");
         let rows = |factors: &[reading::semantic::egraph::JointFactor]| {
@@ -1960,7 +1960,7 @@ fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart
                     Some("observation term its issuer's groups read, among those reproducing the values recorded"),
                     "{kind}"
                 );
-                assert_eq!((*pairs, *disagreements), (u64::try_from(KEPT).expect("a count"), 0));
+                assert_eq!((*pairs, *disagreements), (1, 0), "one release per strike ladder");
             }
             WallAuthority::VenueEnforced { .. } | WallAuthority::Compiled { .. } => {
                 panic!("a term induced from recorded values is credal")

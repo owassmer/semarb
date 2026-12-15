@@ -1767,6 +1767,32 @@ impl SystemOne {
         self.changed_pools.clear();
     }
 
+    /// A changed count leaves the feasible rows intact. The indexed
+    /// publication can update those authorities without re-solving rows.
+    pub(super) fn take_publication(&mut self) -> Result<super::publication::Patch, String> {
+        let mut scope = self.graph.take_changed();
+        self.graph.connected(&mut scope);
+        let replacement = match self.lower_changed(&scope) {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.graph.restore_changed(scope);
+                return Err(error);
+            }
+        };
+        let mut counts = BTreeMap::new();
+        for pool in std::mem::take(&mut self.changed_pools) {
+            if let Some(value) = self.tick_zero.get(&pool) {
+                counts.insert(tick_zero_kind(&pool), *value);
+            }
+        }
+        for kind in std::mem::take(&mut self.changed_parents) {
+            if let Some(value) = self.counts.get(&kind) {
+                counts.insert(parent_kind(&kind.0, &kind.1), *value);
+            }
+        }
+        Ok(super::publication::Patch { scope, replacement, counts })
+    }
+
     /// What changed in the lowered relation since the last take: the clauses whose lowering may
     /// differ, and their lowering now. [`LoweredJointRelation::replace`] brings a relation
     /// [`Self::lowered`] gave up to date with it, so a consumer pays for what a transition
@@ -1795,6 +1821,10 @@ impl SystemOne {
                 Err(reason)
             }
         }
+    }
+
+    pub fn expand_scope(&self, scope: &mut BTreeSet<ClauseId>) {
+        self.graph.connected(scope);
     }
 
     /// The lowering of `scope`'s clauses as they stand now, with what the fold keeps beside the
