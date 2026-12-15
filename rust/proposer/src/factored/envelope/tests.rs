@@ -665,16 +665,48 @@ fn independent_zero_directions_leave_only_the_funded_winner() {
     let hold = vec![Q::zero(); 3];
     let upper = vec![Q::one(); 3];
     let screen = |p: &FactoredProblem| support::screen(p, &hold, &upper).unwrap();
-    assert!(matches!(screen(&p), support::Reduction::Active(v) if v == [false, true, false]));
+    assert!(matches!(screen(&p), support::Reduction::Active(v, _) if v == [false, true, false]));
     let law = support::feasible(&p.domain).unwrap();
     let (_, result) = direction::incumbent(&p, &hold, &upper, 8, &law).unwrap().unwrap();
     assert!(result.units == [Q::zero(), Q::one(), Q::zero()]);
     assert!(result.gain.is_positive());
+    // Funding can force zero even when the residual has positive
+    // marginal value. The witness must still satisfy the removed rows.
+    p.portfolio_b[0] = Q::zero();
+    let (held, result) = direction::incumbent(&p, &hold, &upper, 8, &law).unwrap().unwrap();
+    assert!(result.units == hold);
+    assert!(result.upper.is_zero());
+    assert!(held.support.iter().all(|point| point.fills[0][0] && point.fills[2][0]));
+    p.portfolio_b[0] = Q::one();
     p.portfolio_a.coefficients[0].value = Q::one().neg();
-    assert!(matches!(screen(&p), support::Reduction::Active(v) if v == [true; 3]));
+    assert!(matches!(screen(&p), support::Reduction::Active(v, _) if v == [true; 3]));
     p.portfolio_a.coefficients[0].value = Q::one();
     p.domain.scopes[1].legs[0].cash[0] = Q::zero();
     assert!(matches!(screen(&p), support::Reduction::Stationary(_)));
     let (_, held) = direction::incumbent(&p, &hold, &upper, 8, &law).unwrap().unwrap();
     assert!(held.units == hold && held.upper.is_zero());
+}
+
+#[test]
+fn shared_funding_reprices_local_alternatives_and_proves_the_original_gap() {
+    // Each component prefers its costly alternative alone. With three
+    // shared units the optimum buys both cheaper alternatives instead.
+    let mut rows = Rows::default();
+    let budget = rows.push(Q::from_u64(3));
+    for (j, use_) in [3, 1, 3, 2].into_iter().enumerate() {
+        rows.add(budget, j, Q::from_u64(use_));
+    }
+    for j in [0, 2] {
+        let row = rows.push(Q::one());
+        rows.add(row, j, Q::one());
+        rows.add(row, j + 1, Q::one());
+    }
+    let costs = [6, 5, 8, 7].into_iter().map(|v| Q::from_u64(v).neg()).collect();
+    let (a, b, c) = rows.standard(costs);
+    let result = funding::solve(&a, &b, &c, 4, 1).unwrap().unwrap();
+    assert!(result.objective == Q::from_u64(12).neg());
+    assert!(result.primal[..4] == [Q::zero(), Q::one(), Q::zero(), Q::one()]);
+    let hold = funding::solve(&a, &b, &vec![Q::zero(); c.len()], 4, 1).unwrap().unwrap();
+    assert!(hold.objective.is_zero());
+    assert!(hold.primal[..4].iter().all(Q::is_zero));
 }

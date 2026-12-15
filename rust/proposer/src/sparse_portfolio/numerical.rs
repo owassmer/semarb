@@ -49,7 +49,7 @@ struct Entry {
 }
 
 #[derive(Default)]
-pub(super) struct Dictionary {
+pub(crate) struct Dictionary {
     rows: Vec<Vec<Entry>>,
     rhs: Vec<f64>,
     basic: Vec<usize>,
@@ -57,9 +57,9 @@ pub(super) struct Dictionary {
     pivots: usize,
     incidence: Vec<Vec<(usize, usize)>>,
     infeasible: BTreeSet<(usize, usize)>,
-    // Only the row being updated is indexed. Clear its slots before
-    // touching a different row, including after a cancellation.
-    positions: Vec<Option<usize>>,
+    // Stale offsets are harmless: check the column before every lookup.
+    positions: Vec<usize>,
+    winners: Vec<usize>,
 }
 
 // A feasibility basis determines the size of the joint probability
@@ -101,20 +101,42 @@ impl Dictionary {
     fn eliminate(&mut self, i: usize, pivot: usize, index: usize) {
         let factor = self.remove(i, index);
         self.rhs[i] -= factor * self.rhs[pivot];
-        for (k, entry) in self.rows[i].iter().enumerate() {
-            self.positions[entry.column] = Some(k);
+        // A shared funding row can be thousands of entries wide while
+        // each pivot touches only a few low-degree columns. In that case
+        // use their reverse links instead of indexing the entire row.
+        let width = self.rows[i].len();
+        let mut work = 0;
+        for entry in &self.rows[pivot] {
+            work += self.incidence[entry.column].len();
+            if work >= width {
+                break;
+            }
+        }
+        let index_row = work >= width;
+        if index_row {
+            for (k, entry) in self.rows[i].iter().enumerate() {
+                self.positions[entry.column] = k;
+            }
         }
         for k in 0..self.rows[pivot].len() {
             let entry = &self.rows[pivot][k];
             let j = entry.column;
             let delta = factor * entry.value;
-            if let Some(offset) = self.positions[j] {
+            let offset = if index_row {
+                let pos = self.positions[j];
+                self.rows[i].get(pos).filter(|e| e.column == j).map(|_| pos)
+            } else {
+                self.incidence[j]
+                    .iter()
+                    .find(|&&(row, _)| row == i)
+                    .map(|&(_, pos)| pos)
+            };
+            if let Some(offset) = offset {
                 let value = self.rows[i][offset].value - delta;
                 if value.abs() <= NOISE {
                     self.remove(i, offset);
-                    self.positions[j] = None;
                     if let Some(moved) = self.rows[i].get(offset) {
-                        self.positions[moved.column] = Some(offset);
+                        self.positions[moved.column] = offset;
                     }
                 } else {
                     self.rows[i][offset].value = value;
@@ -123,12 +145,9 @@ impl Dictionary {
                 self.insert(i, j, -delta);
             }
         }
-        for entry in &self.rows[i] {
-            self.positions[entry.column] = None;
-        }
     }
 
-    fn pivot(&mut self, leaving: usize, entering: usize) -> bool {
+    fn pivot(&mut self, leaving: usize, entering: usize, rule: PivotRule) -> bool {
         let Some(index) = self.rows[leaving].iter().position(|e| e.column == entering) else {
             return false;
         };
@@ -153,28 +172,54 @@ impl Dictionary {
             self.infeasible.insert((entering, leaving));
         }
         let cost = std::mem::take(&mut self.reduced[entering]);
-        for entry in &self.rows[leaving] {
+        self.reprice(entering, rule);
+        for k in 0..self.rows[leaving].len() {
+            let entry = &self.rows[leaving][k];
             let value = &mut self.reduced[entry.column];
             *value -= cost * entry.value;
             if value.abs() <= NOISE {
                 *value = 0.0;
             }
+            self.reprice(entry.column, rule);
         }
         self.pivots += 1;
         self.rhs[leaving].is_finite()
     }
 
-    fn entering(&self, rule: PivotRule) -> Option<usize> {
-        let mut eligible = self
-            .reduced
-            .iter()
-            .enumerate()
-            .filter(|(_, value)| **value < -NOISE);
-        match rule {
-            PivotRule::Bland => eligible.next(),
-            PivotRule::Direction | PivotRule::Screen => eligible.min_by(|a, b| a.1.total_cmp(b.1)),
+    // Tournament leaves are ordered by column. Preserve first-index
+    // ties for both Bland and steepest pricing, including after a pivot.
+    fn winner(&self, node: usize, rule: PivotRule) -> usize {
+        let left = self.winners[node * 2];
+        let right = self.winners[node * 2 + 1];
+        if left == usize::MAX {
+            return right;
         }
-        .map(|(column, _)| column)
+        if right == usize::MAX
+            || matches!(rule, PivotRule::Bland)
+            || self.reduced[left] <= self.reduced[right]
+        {
+            left
+        } else {
+            right
+        }
+    }
+
+    fn reprice(&mut self, column: usize, rule: PivotRule) {
+        let mut node = self.winners.len() / 2 + column;
+        self.winners[node] = if self.reduced[column] < -NOISE {
+            column
+        } else {
+            usize::MAX
+        };
+        while node > 1 {
+            node /= 2;
+            let best = self.winner(node, rule);
+            let previous = self.winners[node];
+            self.winners[node] = best;
+            if best == previous && best != column {
+                break;
+            }
+        }
     }
 
     fn optimize(&mut self, rule: PivotRule) -> Result<bool> {
@@ -182,6 +227,17 @@ impl Dictionary {
         // this face exactly, never an economic stopping condition.
         // Brent's cycle detector keeps one basis rather than the entire
         // sequence. An apparent repetition only requests exact repair.
+        let leaves = self.reduced.len().next_power_of_two();
+        self.winners.clear();
+        self.winners.resize(2 * leaves, usize::MAX);
+        for (column, &cost) in self.reduced.iter().enumerate() {
+            if cost < -NOISE {
+                self.winners[leaves + column] = column;
+            }
+        }
+        for node in (1..leaves).rev() {
+            self.winners[node] = self.winner(node, rule);
+        }
         let mut checkpoint = self.basic.clone();
         let mut period = 0usize;
         let mut power = 1usize;
@@ -194,7 +250,8 @@ impl Dictionary {
                     .map(|e| (e.column, self.reduced[e.column] / -e.value))
                     .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
                     .map(|(j, _)| (i, j))
-            } else if let Some(j) = self.entering(rule) {
+            } else if self.winners[1] != usize::MAX {
+                let j = self.winners[1];
                 self.incidence[j]
                     .iter()
                     .filter_map(|&(i, k)| {
@@ -223,7 +280,7 @@ impl Dictionary {
             if matches!(rule, PivotRule::Screen) && self.pivots >= self.rows.len() {
                 return Ok(false);
             }
-            if !self.pivot(i, j) {
+            if !self.pivot(i, j, rule) {
                 return Ok(false);
             }
             period += 1;
@@ -253,6 +310,51 @@ impl Dictionary {
         self.recover(matrix, b, c, native)
     }
 
+    /// Reprice an unchanged feasible block at new resource prices.
+    /// Substituting the current basic variables changes only the objective.
+    pub(crate) fn price_block(
+        &mut self,
+        matrix: &SparseMatrix,
+        b: &[Q],
+        c: &[Q],
+        native: usize,
+    ) -> Result<Option<(Vec<Q>, usize)>> {
+        self.pivots = 0;
+        if self.rows.is_empty() {
+            if !self.select(matrix, b, c, native, PivotRule::Direction)? {
+                return Ok(None);
+            }
+        } else {
+            for (cost, value) in self.reduced.iter_mut().zip(c) {
+                *cost = scalar(value);
+            }
+            for (row, &basic) in self.rows.iter().zip(&self.basic) {
+                let price = std::mem::take(&mut self.reduced[basic]);
+                if price != 0.0 {
+                    for entry in row {
+                        self.reduced[entry.column] -= price * entry.value;
+                    }
+                }
+            }
+            if !self.optimize(PivotRule::Direction)? {
+                return Ok(None);
+            }
+        }
+        let mut primal = vec![Q::zero(); native];
+        for (&column, &value) in self.basic.iter().zip(&self.rhs) {
+            if !value.is_finite() {
+                return Ok(None);
+            }
+            if column < native {
+                let Some(amount) = dyadic(value.max(0.0)) else {
+                    return Ok(None);
+                };
+                primal[column] = amount;
+            }
+        }
+        Ok(Some((primal, self.pivots)))
+    }
+
     fn select(
         &mut self,
         matrix: &SparseMatrix,
@@ -272,7 +374,7 @@ impl Dictionary {
             self.reduced = c[..native].iter().map(scalar).collect();
         }
         self.reduced.resize(matrix.columns, 0.0);
-        self.positions.resize(matrix.columns, None);
+        self.positions.resize(matrix.columns, 0);
         self.incidence.resize_with(matrix.columns, Vec::new);
         let first = self.rows.len();
         let mut cursor = matrix.coefficients.partition_point(|e| e.row < first);
@@ -298,7 +400,7 @@ impl Dictionary {
         self.optimize(rule)
     }
 
-    fn recover(
+    pub(crate) fn recover(
         &self,
         matrix: &SparseMatrix,
         b: &[Q],
@@ -363,14 +465,6 @@ impl Dictionary {
     }
 }
 
-/// The direction LP suggests orders and evidence multipliers. Its objective
-/// only sets the refinement scale. No floating point result is a bound.
-pub(crate) struct Suggestion {
-    pub coordinates: Vec<Q>,
-    pub scale: Q,
-    pub pivots: usize,
-}
-
 fn dyadic(value: f64) -> Option<Q> {
     if !value.is_finite() || value < 0.0 {
         return None;
@@ -406,46 +500,15 @@ pub(crate) fn checked_face(
     screening: bool,
 ) -> Result<Option<SparseSolution>> {
     let mut face = Dictionary::default();
-    let rule = if screening { PivotRule::Screen } else { PivotRule::Direction };
+    let rule = if screening {
+        PivotRule::Screen
+    } else {
+        PivotRule::Direction
+    };
     if !face.select(matrix, b, c, native, rule)? {
         return Ok(None);
     }
     face.recover(matrix, b, c, native)
-}
-
-pub(crate) fn suggest(
-    matrix: &SparseMatrix,
-    b: &[Q],
-    c: &[Q],
-    native: usize,
-    needed: usize,
-) -> Result<Option<Suggestion>> {
-    let mut face = Dictionary::default();
-    if !face.select(matrix, b, c, native, PivotRule::Direction)? {
-        return Ok(None);
-    }
-    let mut coordinates = vec![Q::zero(); needed];
-    let mut improvement = 0.0;
-    for (&column, &amount) in face.basic.iter().zip(&face.rhs) {
-        if !amount.is_finite() {
-            return Ok(None);
-        }
-        improvement -= amount * scalar(&c[column]);
-        if column < needed {
-            let Some(value) = dyadic(amount.max(0.0)) else {
-                return Ok(None);
-            };
-            coordinates[column] = value;
-        }
-    }
-    let Some(scale) = dyadic(improvement).filter(Q::is_positive) else {
-        return Ok(None);
-    };
-    Ok(Some(Suggestion {
-        coordinates,
-        scale,
-        pivots: face.pivots,
-    }))
 }
 
 type Equations = BTreeMap<usize, (BTreeMap<usize, Q>, Q)>;

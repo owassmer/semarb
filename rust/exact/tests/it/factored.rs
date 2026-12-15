@@ -281,6 +281,13 @@ fn a_shared_law_keeps_partial_assignments_and_mixed_product_rows_exact() {
     // Hold each of the two scopes fixed in turn. Vary both the world and
     // the bits of the other, then vary only its product at a fixed world.
     for mut support in [
+        // Overlapping local runs, unequal masses and an interior zero.
+        [
+            point(true, 0, true),
+            point(true, 1, false),
+            point(false, 1, false),
+            point(false, 1, true),
+        ],
         [
             point(true, 0, true),
             point(true, 1, false),

@@ -13,7 +13,7 @@ struct Component {
     atoms: Vec<usize>,
 }
 
-fn root(parent: &mut [usize], mut i: usize) -> usize {
+pub(super) fn root(parent: &mut [usize], mut i: usize) -> usize {
     while parent[i] != i {
         parent[i] = parent[parent[i]];
         i = parent[i];
@@ -108,6 +108,7 @@ impl Component {
         for &s in &self.scopes {
             let mut scope = d.scopes[s].clone();
             // Phase one uses only the original worlds, bits and row coefficients.
+            scope.base.fill(Q::zero());
             scope.continuation.fill(Q::zero());
             for leg in &mut scope.legs {
                 leg.column = 0;
@@ -235,9 +236,26 @@ fn adverse_domain(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<Factore
     Ok(model)
 }
 
+/// Lift a residual LP dual onto the original scopes. Contact already
+/// covers components whose rows held without solving a marginal LP.
+pub(super) struct Screened {
+    point: FactoredPoint,
+    parts: Vec<Marginal>,
+}
+
+pub(super) fn restore(
+    screened: Screened,
+    scopes: Vec<usize>,
+    support: Support,
+) -> Result<Support> {
+    let Screened { point, mut parts } = screened;
+    parts.push(Marginal { scopes, support, cursor: 0, end: Q::zero() });
+    couple(point, parts)
+}
+
 pub(super) enum Reduction {
     Stationary(Support),
-    Active(Vec<bool>),
+    Active(Vec<bool>, Screened),
 }
 
 /// A zero upper bound on a component is witnessed by one feasible
@@ -297,7 +315,7 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
         eprintln!("direction components: {count}, active scopes {} of {}", active.iter().filter(|v| **v).count(), active.len());
     }
     if active.iter().any(|v| *v) {
-        Ok(Reduction::Active(active))
+        Ok(Reduction::Active(active, Screened { point, parts }))
     } else {
         couple(point, parts).map(Reduction::Stationary)
     }
@@ -350,7 +368,7 @@ pub(super) fn orientations(d: &FactoredDomain) -> Option<Vec<Vec<bool>>> {
     fill_orientations(d)
 }
 
-fn fill_orientations(d: &FactoredDomain) -> Option<Vec<Vec<bool>>> {
+pub(super) fn fill_orientations(d: &FactoredDomain) -> Option<Vec<Vec<bool>>> {
     let mut polarities = Vec::new();
     for scope in &d.scopes {
         let mut edges = vec![Vec::new(); scope.legs.len()];
@@ -511,18 +529,13 @@ fn coupled_witness(d: &FactoredDomain) -> Result<Coupling> {
 }
 
 fn meets_rows(d: &FactoredDomain, candidate: &Support) -> Result<bool> {
-    let mut totals = vec![Q::zero(); d.bounds.len()];
+    check_deadline()?;
+    // Phase one has unit free wealth, zero base, zero quantity and
+    // zero continuation. The kernel checks all rows on the joint law
+    // without allocating one dense activity vector per support point.
     let zero = vec![Q::zero(); d.columns];
-    for (point, mass) in candidate.points.iter().zip(&candidate.masses) {
-        check_deadline()?;
-        let activity = evaluate(d, &zero, point)?.2;
-        for (total, value) in totals.iter_mut().zip(activity) {
-            if !value.is_zero() {
-                *total = total.add(&mass.mul(&value));
-            }
-        }
-    }
-    Ok(totals.iter().zip(&d.bounds).all(|(a, b)| !q_lt(a, b)))
+    let checked = check_factored_upper(d, &zero, &candidate.points, &candidate.masses, 1);
+    Ok(matches!(checked, exact::certificate::Verdict::Established { .. }))
 }
 
 /// Minimize total row shortfall. Centering each column by its required
