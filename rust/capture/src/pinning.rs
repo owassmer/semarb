@@ -124,18 +124,25 @@ fn place(plan: &Plan, refused: &mut BTreeMap<i32, String>) {
         let (Some(cpus), Some(pid)) = (plan.cpus_of(name), rustix::process::Pid::from_raw(tid)) else {
             continue;
         };
-        seen.insert(tid);
         let mut set = rustix::thread::CpuSet::new();
         for cpu in cpus {
             set.set(*cpu);
         }
+        // A thread is seen once the kernel answers for it. One that has ended can still be listed,
+        // with its name, until the kernel reaps it (after its join has returned): it is not seen,
+        // and a refusal held for it goes.
         let held = match rustix::thread::sched_getaffinity(Some(pid)) {
             Ok(now) => now == set,
-            // The thread ended between the listing and now.
             Err(_) => continue,
         };
+        seen.insert(tid);
         let placed = held || match rustix::thread::sched_setaffinity(Some(pid), &set) {
             Ok(()) => true,
+            // It ended between the reading and the placing: ended, not refused.
+            Err(rustix::io::Errno::SRCH) => {
+                seen.remove(&tid);
+                continue;
+            }
             Err(err) => {
                 let why = format!("cannot be placed on {cpus:?}: {err}");
                 if refused.get(&tid) != Some(&why) {
