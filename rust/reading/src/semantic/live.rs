@@ -998,6 +998,10 @@ fn parent_kind(pool: &str, parent: &str) -> String {
     format!("listings of {pool} under one {parent} read one observation")
 }
 
+fn construction_kind(name: &str) -> String {
+    format!("programs induced from the settled determinations of {name}")
+}
+
 fn tick_zero_kind(pool: &str) -> String {
     format!("tick-zero reading among the programs of {pool}")
 }
@@ -1080,6 +1084,68 @@ struct Taught {
     slots: Vec<(String, ByteSpan)>,
     bodies: BTreeMap<String, String>,
     construction: String,
+}
+
+/// The counts carried on a decision. Construction contributions move once
+/// per changed construction in each transition, regardless of its member count.
+#[derive(Default)]
+pub struct DecisionCensus {
+    pub listings: usize,
+    pub unread: BTreeMap<String, usize>,
+    pub determinations: usize,
+    pub trials: usize,
+    pub untried: BTreeMap<String, usize>,
+    pub constructions: usize,
+    pub explained_constructions: usize,
+    pub unexplained_constructions: BTreeMap<String, usize>,
+    pub readings: usize,
+    pub without_program: usize,
+    pub unexplained: usize,
+    pub refuted_kinds: usize,
+}
+
+fn reason_count(counts: &mut BTreeMap<String, usize>, reason: String, add: bool) {
+    if add {
+        *counts.entry(reason).or_default() += 1;
+    } else {
+        let count = counts.get_mut(&reason).expect("previously counted reason");
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&reason);
+        }
+    }
+}
+
+fn set_reason<T: std::fmt::Debug + Eq>(
+    reasons: &mut BTreeMap<ClaimKey, T>,
+    counts: &mut BTreeMap<String, usize>,
+    claim: &ClaimKey,
+    next: Option<T>,
+) {
+    if reasons.get(claim) == next.as_ref() {
+        return;
+    }
+    if let Some(old) = reasons.remove(claim) {
+        reason_count(counts, format!("{old:?}"), false);
+    }
+    if let Some(why) = next {
+        reason_count(counts, format!("{why:?}"), true);
+        reasons.insert(claim.clone(), why);
+    }
+}
+
+impl DecisionCensus {
+    fn account(&mut self, c: &Construction, add: bool) {
+        super::publication::adjust(&mut self.trials, c.trials.len(), add);
+        match (&c.space, &c.unexplained) {
+            (Some(_), None) => super::publication::adjust(&mut self.explained_constructions, 1, add),
+            (Some(_) | None, Some(why)) => {
+                reason_count(&mut self.unexplained_constructions, why.clone(), add);
+                super::publication::adjust(&mut self.unexplained, c.members.len(), add);
+            }
+            (None, None) => super::publication::adjust(&mut self.without_program, c.members.len(), add),
+        }
+    }
 }
 
 /// What the fold has read, by why: nothing is dropped silently.
@@ -1276,6 +1342,9 @@ pub struct SystemOne {
     listings: BTreeMap<ClaimKey, Listed>,
     unread: BTreeMap<ClaimKey, Unread>,
     constructions: BTreeMap<String, Construction>,
+    decision: DecisionCensus,
+    recount: BTreeSet<String>,
+    authority_counts: BTreeMap<String, (u64, u64)>,
     /// The listings whose governing text is each clause.
     by_clause: BTreeMap<ClauseId, BTreeSet<ClaimKey>>,
     combinations_by_leg: BTreeMap<ClaimKey, BTreeSet<ClaimKey>>,
@@ -1305,6 +1374,7 @@ pub struct SystemOne {
     /// For each issuer and kind of agreement: settled pairs under one agreement, and how many
     /// stated two values.
     counts: BTreeMap<(String, String), (u64, u64)>,
+    changed_trials: BTreeSet<String>,
     changed_parents: BTreeSet<(String, String)>,
     changed_pools: BTreeSet<String>,
     /// Under each (issuer, agreement): how many of its listings are settled, and how many stated
@@ -1522,6 +1592,9 @@ impl SystemOne {
             listings: BTreeMap::new(),
             unread: BTreeMap::new(),
             constructions: BTreeMap::new(),
+            decision: DecisionCensus::default(),
+            recount: BTreeSet::new(),
+            authority_counts: BTreeMap::new(),
             by_clause: BTreeMap::new(),
             combinations_by_leg: BTreeMap::new(),
             aligned: Families::new(ALIGNMENT_CELLS),
@@ -1536,6 +1609,7 @@ impl SystemOne {
             verbatim_signed: BTreeMap::new(),
             anchors: BTreeMap::new(),
             counts: BTreeMap::new(),
+            changed_trials: BTreeSet::new(),
             changed_parents: BTreeSet::new(),
             changed_pools: BTreeSet::new(),
             stated_under: BTreeMap::new(),
@@ -1720,13 +1794,6 @@ impl SystemOne {
         if lowered.claims.is_empty() && lowered.factors.is_empty() && lowered.credal_factors.is_empty() {
             return;
         }
-        let mut evidence = BTreeMap::new();
-        for (pool, counts) in &self.tick_zero {
-            evidence.insert(tick_zero_kind(pool), *counts);
-        }
-        for ((pool, parent), counts) in &self.counts {
-            evidence.insert(parent_kind(pool, parent), *counts);
-        }
         let current = |authority: &mut WallAuthority| {
             if let WallAuthority::Inferred {
                 kind,
@@ -1735,7 +1802,7 @@ impl SystemOne {
                 ..
             } = authority
             {
-                if let Some(counts) = evidence.get(kind) {
+                if let Some(counts) = self.authority_counts.get(kind) {
                     *pairs = counts.0;
                     *disagreements = counts.1;
                 }
@@ -1760,6 +1827,7 @@ impl SystemOne {
     /// from its first transition; otherwise they are recorded from the first take.
     pub fn track_changes(&mut self) {
         self.graph.track_changes();
+        self.changed_trials.clear();
         self.changed_parents.clear();
         self.changed_pools.clear();
     }
@@ -1777,6 +1845,12 @@ impl SystemOne {
             }
         };
         let mut counts = BTreeMap::new();
+        for construction in std::mem::take(&mut self.changed_trials) {
+            let kind = construction_kind(&construction);
+            if let Some(value) = self.authority_counts.get(&kind) {
+                counts.insert(kind, *value);
+            }
+        }
         for pool in std::mem::take(&mut self.changed_pools) {
             if let Some(value) = self.tick_zero.get(&pool) {
                 counts.insert(tick_zero_kind(&pool), *value);
@@ -1797,6 +1871,15 @@ impl SystemOne {
     /// the take, on the claims and factors it restates.
     pub fn take_changed(&mut self) -> Result<(BTreeSet<ClauseId>, LoweredJointRelation), String> {
         let mut scope = BTreeSet::new();
+        for name in std::mem::take(&mut self.changed_trials) {
+            if let Some(c) = self.constructions.get(&name) {
+                for member in &c.members {
+                    if let Some(listed) = self.listings.get(member) {
+                        scope.insert(listed.read.clause()?);
+                    }
+                }
+            }
+        }
         for pool in &self.changed_pools {
             scope.extend(self.tick_zero_clauses(pool)?);
         }
@@ -2241,7 +2324,7 @@ impl SystemOne {
             }) {
                 Ok(r) => Some(r),
                 Err(why) => {
-                    self.unread.insert(claim.clone(), why);
+                    set_reason(&mut self.unread, &mut self.decision.unread, &claim, Some(why));
                     None
                 }
             },
@@ -2396,6 +2479,7 @@ impl SystemOne {
                     set.remove(claim);
                 }
             }
+            self.changing(&previous.construction);
             if let Some(c) = self.constructions.get_mut(&previous.construction) {
                 c.members.remove(claim);
                 if c.contradicted.remove(claim) {
@@ -2429,7 +2513,7 @@ impl SystemOne {
             self.at_tick_zero.remove(claim);
         }
         if let Some((read, written)) = fresh {
-            self.unread.remove(claim);
+            set_reason(&mut self.unread, &mut self.decision.unread, claim, None);
             let construction = read.construction(&written);
             // The listing as the view holds it, made once for everything here that reads it.
             let held = held.or_else(|| view.listing(agreement));
@@ -2474,6 +2558,7 @@ impl SystemOne {
                     .entry((read.pool.clone(), p.clone()))
                     .or_insert_with(|| claim.clone());
             }
+            self.changing(&construction);
             self.constructions
                 .entry(construction.clone())
                 .or_insert_with(|| Construction {
@@ -2594,7 +2679,7 @@ impl SystemOne {
             }
             // A determination already folded for it is tried again under what it now declares.
             if view.payout_fix(agreement).is_some() {
-                self.untried.remove(claim);
+                set_reason(&mut self.untried, &mut self.decision.untried, claim, None);
                 return self.determined_then(view, agreement, touched, rebuild);
             }
         }
@@ -2638,7 +2723,7 @@ impl SystemOne {
         if listed.combination.is_some() {
             // Read exactly by its legs' function: its determination tries no program over its
             // text and teaches no reading of it. Counted, by why.
-            self.untried.insert(claim.clone(), Untried::Combination);
+            set_reason(&mut self.untried, &mut self.decision.untried, &claim, Some(Untried::Combination));
             if let Some(l) = self.listings.get(&claim) {
                 touched.insert(l.read.clause()?);
             }
@@ -2653,7 +2738,7 @@ impl SystemOne {
         let (new_trial, stated) = match made {
             Ok(t) => t,
             Err(why) => {
-                self.untried.insert(claim.clone(), why);
+                set_reason(&mut self.untried, &mut self.decision.untried, &claim, Some(why));
                 if let Some((record, _, stated)) = previous {
                     self.pair_evidence(&read, &stated, false, &mut touched)?;
                     self.observed.retract(&claim);
@@ -2661,6 +2746,7 @@ impl SystemOne {
                     if let Some(l) = self.listings.get_mut(&claim) {
                         l.determined = None;
                     }
+                    self.changing(&construction);
                     if let Some(c) = self.constructions.get_mut(&construction) {
                         c.trials.remove(&(Record(record), claim.clone()));
                         c.contradicted.remove(&claim);
@@ -2671,7 +2757,7 @@ impl SystemOne {
                 return self.restate(&touched);
             }
         };
-        self.untried.remove(&claim);
+        set_reason(&mut self.untried, &mut self.decision.untried, &claim, None);
         if let Some((_, old, old_stated)) = &previous {
             if *old == new_trial && *old_stated == stated {
                 self.rebuild_all(rebuild, &mut touched)?;
@@ -2713,6 +2799,7 @@ impl SystemOne {
             Some((program, _)) => Some(program.evaluate(&new_trial.history)? == new_trial.awards),
             None => None,
         };
+        self.changing(&construction);
         if let Some(holds) = declared_holds {
             let c = self
                 .constructions
@@ -2829,6 +2916,7 @@ impl SystemOne {
                 if !paid {
                     entry.1 += 1;
                 }
+                self.authority_counts.insert(tick_zero_kind(&read.pool), *entry);
                 // The kind's first settled listing gives its readings a measure: they are
                 // restated with it. Later counts are stated at lowering ([`Self::lowered`]).
                 if first {
@@ -2877,6 +2965,10 @@ impl SystemOne {
                 }
             }
             if before != *counts {
+                if (before.1 > 0) != (counts.1 > 0) {
+                    super::publication::adjust(&mut self.decision.refuted_kinds, 1, counts.1 > 0);
+                }
+                self.authority_counts.insert(parent_kind(&kind.0, &kind.1), *counts);
                 self.changed_parents.insert(kind.clone());
             }
             if supported(before) != supported(*counts) {
@@ -2912,6 +3004,7 @@ impl SystemOne {
     /// one was revised or withdrawn; the clauses of its listings to restate.
     fn rebuild(&mut self, construction: &str) -> Result<BTreeSet<ClauseId>, String> {
         let mut touched = BTreeSet::new();
+        self.changing(construction);
         let Some(c) = self.constructions.get_mut(construction) else {
             return Ok(touched);
         };
@@ -3323,7 +3416,26 @@ impl SystemOne {
             }
             deltas.push((clause.clone(), edges));
         }
-        self.graph.apply_clause_deltas(deltas)
+        self.graph.apply_clause_deltas(deltas)?;
+        // A confirmation changes the weight of a construction even when it
+        // leaves every candidate program intact. Publish the count separately.
+        for name in std::mem::take(&mut self.recount) {
+            let kind = construction_kind(&name);
+            if let Some(c) = self.constructions.get(&name) {
+                self.decision.account(c, true);
+                let trials = u64::try_from(c.trials.len()).map_err(|_| "a trial count")?;
+                if trials > 0 {
+                    let current = (trials, 0);
+                    if self.authority_counts.insert(kind, current) != Some(current) {
+                        self.changed_trials.insert(name);
+                    }
+                    continue;
+                }
+            }
+            // Losing the final trial rebuilds the construction's programs.
+            self.authority_counts.remove(&kind);
+        }
+        Ok(())
     }
 
     fn edges_of(&mut self, claim: &ClaimKey, edges: &mut Vec<HyperEdge>) -> Result<(), String> {
@@ -3379,10 +3491,7 @@ impl SystemOne {
                     Some(listed.construction.clone()),
                     Some(WallAuthority::Inferred {
                         reader_version: self.version.clone(),
-                        kind: format!(
-                            "programs induced from the settled determinations of {}",
-                            listed.construction
-                        ),
+                        kind: construction_kind(&listed.construction),
                         pairs: u64::try_from(c.trials.len()).map_err(|_| "a trial count")?,
                         disagreements: 0,
                     }),
@@ -3581,6 +3690,24 @@ impl SystemOne {
             });
         }
         Ok(())
+    }
+
+    fn changing(&mut self, name: &str) {
+        if !self.recount.contains(name) {
+            self.recount.insert(name.to_owned());
+            if let Some(c) = self.constructions.get(name) {
+                self.decision.account(c, false);
+            }
+        }
+    }
+
+    /// Read the aggregate maintained by each completed transition.
+    pub fn decision_census(&mut self) -> &DecisionCensus {
+        self.decision.listings = self.listings.len();
+        self.decision.constructions = self.constructions.len();
+        self.decision.readings = self.reading_kind.len();
+        self.decision.determinations = self.decision.trials + self.untried.len();
+        &self.decision
     }
 
     /// What the fold has read, by why.

@@ -26,17 +26,6 @@ pub enum Cumulative {
     MissingStatedFilled { summed: Q, fills: usize },
 }
 
-/// The sum of quantities.
-fn summed(quantities: &[Q]) -> Q {
-    let mut total = Q::zero();
-    let mut i: usize = 0;
-    while i < quantities.len() {
-        total = total.add(&quantities[i]);
-        i += 1;
-    }
-    total
-}
-
 /// A stated filled quantity against the sum of the fills.
 fn compared(stated: &Q, total: Q, fills: usize) -> Cumulative {
     let agrees = stated.sub(&total).is_zero();
@@ -58,8 +47,17 @@ fn compared(stated: &Q, total: Q, fills: usize) -> Cumulative {
 /// states one; whether its state is terminal in the interest's protocol; and the quantity of each
 /// fill of the interest, each trade once.
 pub fn cumulative(stated: &Opt<Q>, terminal: bool, fills: &[Q]) -> Cumulative {
-    let total = summed(fills);
-    let count = fills.len();
+    cumulative_from_total(stated, terminal, crate::conservation::sum_postings(fills), fills.len())
+}
+
+/// The identical comparison for a maintained set of distinct executions.
+/// The caller supplies its cardinality and exact sum at the same receipt.
+pub fn cumulative_from_total(
+    stated: &Opt<Q>,
+    terminal: bool,
+    total: Q,
+    count: usize,
+) -> Cumulative {
     if !terminal {
         return Cumulative::OrderOpen {
             summed: total,

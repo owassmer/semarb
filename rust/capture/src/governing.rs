@@ -287,7 +287,7 @@ pub struct GoverningQueue {
 struct QueueInner {
     pending: VecDeque<GoverningFetchJob>,
     // One deadline per URL, independent of how many parents name it.
-    refresh: BTreeMap<(u64, String), Option<String>>,
+    refresh: BTreeMap<(u128, String), Option<String>>,
     scheduled: BTreeSet<String>,
     // Each edition of a referring document supplies its own evidence edge.
     seen: BTreeSet<(String, Option<String>, Option<String>)>,
@@ -450,7 +450,7 @@ impl GoverningQueue {
     fn schedule(&self, job: &GoverningFetchJob, checked: u64) {
         let mut guard = self.inner.lock().expect("governing queue mutex");
         if guard.scheduled.insert(job.url.clone()) {
-            let due = checked.saturating_add(DETAIL_REFRESH_NS);
+            let due = u128::from(checked) + u128::from(DETAIL_REFRESH_NS);
             guard.refresh.insert((due, job.url.clone()), job.governor_origin.clone());
         }
     }
@@ -461,7 +461,7 @@ impl GoverningQueue {
 
     fn pop_at(&self, now: u64) -> Option<GoverningFetchJob> {
         let mut guard = self.inner.lock().expect("governing queue mutex");
-        while guard.refresh.first_key_value().is_some_and(|((due, _), _)| *due <= now) {
+        while guard.refresh.first_key_value().is_some_and(|((due, _), _)| *due <= u128::from(now)) {
             let ((_, url), governor_origin) = guard.refresh.pop_first()?;
             guard.scheduled.remove(&url);
             guard.pending.push_back(GoverningFetchJob {
@@ -1743,8 +1743,10 @@ pub fn run_governing_fetcher(
                 queue.schedule(&job, clock::now().wall_ns);
             } else {
                 let now = clock::now().wall_ns;
-                let checked = cache.entries.lock().expect("url cache mutex")
-                    .get(&job.url).map_or(now, |entry| entry.last_checked_unix_ns.min(now));
+                let checked = match cache.entries.lock().expect("url cache mutex").get(&job.url) {
+                    Some(entry) => entry.last_checked_unix_ns.min(now),
+                    None => now,
+                };
                 queue.schedule(&job, checked);
             }
         }
