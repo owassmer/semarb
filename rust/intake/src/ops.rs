@@ -86,6 +86,7 @@ use view::Op;
 use crate::bus::{snapshot_with, Applied, Diverged, Publisher, Published, Receipt, Replica, Step};
 use crate::lane::MarketLane;
 use crate::fold::{ChannelStats, Count};
+use crate::Fold;
 
 /// The directory of a tape's stores, one per build.
 pub const DIR: &str = "ops";
@@ -103,6 +104,32 @@ const PRUNED: &str = "pruned";
 /// Whether the store `dir` was pruned ([`PRUNED`]).
 fn pruned(dir: &Path) -> bool {
     dir.join(PRUNED).exists()
+}
+
+/// The kind of the mark a store writes where it resumes after a stop ([`Store::resume_at`]):
+/// `gap_<last receipt stored before it>.gap`, holding the receipt it resumes at
+/// ([`Store::resume_after_gap`]).
+const GAP: &str = "gap";
+
+/// Receipts a store does not hold, between two it does: it stopped after `after` and resumed at
+/// `resumes` ([`Store::resume_after_gap`]), and the tape alone holds the receipts between. A restart and
+/// the checkpointer fold the tape across a gap ([`restore`], [`advance`]); a reader of the steps
+/// stops at it by name ([`Steps::next_step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gap {
+    pub after: u64,
+    pub resumes: u64,
+}
+
+/// The gaps of the store `dir`, oldest first.
+pub fn gaps(dir: &Path) -> io::Result<Vec<Gap>> {
+    let mut found = Vec::new();
+    for (after, path) in marked(dir, GAP, GAP)? {
+        let bytes = fs::read(&path)?;
+        let resumes: u64 = decode_all(&bytes).map_err(|err| invalid(format!("{}: {err}", path.display())))?;
+        found.push(Gap { after, resumes });
+    }
+    Ok(found)
 }
 
 /// The file of a store that states its forms.
@@ -818,6 +845,12 @@ impl Store {
                 aside.take(&path)?;
             }
         }
+        // A gap the store now ends at or before is past it: the store goes on from its end.
+        for (after, path) in marked(&dir, GAP, GAP)? {
+            if after + 1 >= next {
+                aside.take(&path)?;
+            }
+        }
         let chain_of = |kept: Option<(u64, [u8; 32])>| match kept {
             Some((_, chain)) => chain,
             None => [0; 32],
@@ -915,6 +948,30 @@ impl Store {
         let mut bytes = Vec::new();
         mark.encode(&mut bytes);
         write_whole(&self.dir, &format!("checkpoint_{cut:020}.snap"), &[&bytes, snapshot], checkpoints, cut, self.keep)
+    }
+
+    /// Go on storing at receipt `resumes`, after a stop that left the receipts from the store's
+    /// end to `resumes − 1` unstored (capture's applier, when the store fell too far behind the
+    /// fold): the gap is marked ([`Gap`]), and each stream's next record begins a segment of its
+    /// own, its links going on from the record before the gap. A reader of the steps stops at the
+    /// gap by name; a restart and the checkpointer fold the tape across it.
+    pub fn resume_after_gap(&mut self, resumes: u64) -> io::Result<()> {
+        let Some(after) = self.next.checked_sub(1) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a store resumes only after a receipt it stored"));
+        };
+        if resumes <= self.next {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("a store at {} resumes past its end, not at {resumes}", self.next),
+            ));
+        }
+        self.ledger.close()?;
+        self.market.close()?;
+        let mut bytes = Vec::new();
+        resumes.encode(&mut bytes);
+        write_whole(&self.dir, &format!("{GAP}_{after:020}.{GAP}"), &[&bytes], |_| Ok(Vec::new()), after, Keep::Every)?;
+        self.next = resumes;
+        Ok(())
     }
 
     /// A carried checkpoint at the last stored receipt: the fold's carried state there
@@ -1054,12 +1111,20 @@ pub fn advance(
     for (_, path) in marked(&dir.join(WRITING), "checkpoint", "snap")? {
         fs::remove_file(&path)?;
     }
+    // Past a gap the store holds no steps to build on: the first checkpoint past it is built by
+    // folding the tape across it ([`cross_gap`]), and what is due after that is built from the
+    // store as before.
+    let mut written = Vec::new();
+    while let Some(built) = cross_gap(dir, blobs.clone(), keep)? {
+        each(&built);
+        written.push(built);
+    }
     let base = match checkpoints(dir)?.pop() {
         Some((_, path)) => Some(read_checkpoint(&path)?),
         None => None,
     };
     let from = base.as_ref().map(|(checkpoint, _, _)| checkpoint.mark.cut);
-    let Some(batch) = due_read(dir, from, every.get(), keep)? else { return Ok(Vec::new()) };
+    let Some(batch) = due_read(dir, from, every.get(), keep)? else { return Ok(written) };
 
     let (mark, mut replica) = match base {
         Some((checkpoint, file, at)) => {
@@ -1080,7 +1145,6 @@ pub fn advance(
         }
         applying.end();
     })?;
-    let mut written = Vec::new();
     let mut next = Some(batch);
     let mut walked = Ok(());
     while let Some(due) = next.take() {
@@ -1115,6 +1179,91 @@ pub fn advance(
         return Err(RestoreError::Diverged("the checkpointer's market lane panicked".to_owned()));
     }
     walked.map(|()| written)
+}
+
+/// The tape a store belongs to: a store is kept under `<tape>/ops/<build>/` (a plane's one level
+/// further down, [`plane_dir`]), so its tape is the directory that holds its `ops`.
+fn tape_dir_of(dir: &Path) -> Option<&Path> {
+    dir.ancestors()
+        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == DIR))
+        .and_then(Path::parent)
+}
+
+/// Build a full checkpoint past the store's first gap after its newest checkpoint, at the first
+/// carried checkpoint past the gap: from the state a restart takes before the gap ([`restore_dir`],
+/// which stops there, or the tape's start where there is no checkpoint), the tape is folded
+/// through the carried checkpoint's receipt, and the publisher's chain there must be the one it
+/// names. The checkpoint holds the fold's view and market there with the carried checkpoint's
+/// carried state, as every checkpoint built from the store does. `None` when the store has no gap
+/// after its newest checkpoint, or no carried checkpoint past it yet.
+fn cross_gap(dir: &Path, blobs: Option<BlobStore>, keep: Keep) -> Result<Option<Advanced>, RestoreError> {
+    let base = checkpoints(dir)?.pop().map(|(cut, _)| cut);
+    let Some(gap) = gaps(dir)?.into_iter().find(|gap| base.is_none_or(|base| gap.after >= base)) else {
+        return Ok(None);
+    };
+    let Some((cut, path)) = carried_checkpoints(dir)?.into_iter().find(|(cut, _)| *cut >= gap.resumes) else {
+        return Ok(None);
+    };
+    let tape = tape_dir_of(dir).ok_or_else(|| {
+        RestoreError::Diverged(format!(
+            "{} has a gap from {} to {} and is under no tape's {DIR} to fold it from",
+            dir.display(),
+            gap.after + 1,
+            gap.resumes - 1
+        ))
+    })?;
+    let (light, bytes, at) = read_checkpoint(&path)?;
+    let mut publisher = match restore_dir(dir, blobs.clone(), u64::MAX, |next| begins_run(tape, next))? {
+        Some(restored) => restored.publisher,
+        None => match blobs {
+            Some(blobs) => Publisher::new(Fold::with_blob_store(blobs)),
+            None => Publisher::new(Fold::new()),
+        },
+    };
+    let folded_from = publisher.taken();
+    let mut reader = tape::store::TapeReader::open_at(tape, tape::record::Seq(folded_from))?;
+    while publisher.taken() <= cut {
+        let Some(env) = reader.read_next()? else {
+            return Err(RestoreError::Diverged(format!(
+                "{} ends at {} before {cut}, the carried checkpoint past the gap from {} to {}",
+                tape.display(),
+                publisher.taken(),
+                gap.after + 1,
+                gap.resumes - 1
+            )));
+        };
+        publisher.take(&env)?;
+    }
+    let stands = Mark {
+        cut,
+        chain: publisher.chain(),
+        ledger: light.mark.ledger,
+        market: light.mark.market,
+    };
+    if stands.chain != light.mark.chain {
+        return Err(RestoreError::Diverged(format!(
+            "the tape folded across the gap from {} to {} does not reach the chain {} names",
+            gap.after + 1,
+            gap.resumes - 1,
+            light.path.display()
+        )));
+    }
+    let folded = publisher.fold().folded();
+    let mut market = Vec::new();
+    folded.market.encode(&mut market);
+    let snapshot = snapshot_with(cut + 1, &stands.chain, &folded.view, &market, &bytes[at..]);
+    drop(bytes);
+    sync_segments(dir, cut)?;
+    let mut head = Vec::new();
+    stands.encode(&mut head);
+    write_whole(dir, &format!("checkpoint_{cut:020}.snap"), &[&head, &snapshot], checkpoints, cut, keep)?;
+    if keep == Keep::Newest {
+        prune_before(dir, cut)?;
+    }
+    Ok(Some(Advanced {
+        cut,
+        applied: cut + 1 - folded_from,
+    }))
 }
 
 /// Carried checkpoints a full checkpoint is due at, oldest first, the first of them read.
@@ -1230,6 +1379,12 @@ fn advance_to(
 /// holds the steps decoded, about 2.5 times the tape's own bytes on tape 2002Z. The [`PRUNED`]
 /// mark is written first, so a reader that asks for the store's start is refused by name.
 fn prune_before(dir: &Path, cut: u64) -> io::Result<()> {
+    // A gap wholly before the checkpoint is never read again: a restart starts at the checkpoint.
+    for (after, path) in marked(dir, GAP, GAP)? {
+        if after < cut {
+            fs::remove_file(&path)?;
+        }
+    }
     let mut removed = Vec::new();
     for name in ["ledger", "market"] {
         let segments = Stream::segments(dir, name)?;
@@ -1359,6 +1514,8 @@ pub struct Steps {
     count: Option<Counted>,
     bytes: Vec<u8>,
     ended: Option<String>,
+    /// The store's gaps: a step after one is refused with the gap named.
+    gaps: Vec<Gap>,
 }
 
 impl Steps {
@@ -1377,6 +1534,7 @@ impl Steps {
             count: None,
             bytes: Vec::new(),
             ended: None,
+            gaps: gaps(dir)?,
         })
     }
 
@@ -1457,6 +1615,7 @@ impl Steps {
             count: None,
             bytes: Vec::new(),
             ended: None,
+            gaps: gaps(dir)?,
         })
     }
 
@@ -1516,6 +1675,7 @@ impl Steps {
             count: None,
             bytes: Vec::new(),
             ended: None,
+            gaps: gaps(dir)?,
         })
     }
 
@@ -1630,6 +1790,14 @@ impl Steps {
         step.encode(&mut self.bytes);
         let linked = link(&self.chain, &self.bytes);
         if linked != chain {
+            if let Some(gap) = self.gaps.iter().find(|gap| gap.resumes == cut) {
+                let why = format!(
+                    "the store holds no step from {} to {}: it resumed at {cut} after a stop, and the tape alone holds them",
+                    gap.after + 1,
+                    cut - 1
+                );
+                return self.stop(why);
+            }
             let why = match &self.market_stopped {
                 Some(stopped) => format!(
                     "the step at {cut} is not the one the publisher published there (the market stream's records end before it: {stopped})"
@@ -1794,9 +1962,10 @@ struct Scanned {
 }
 
 /// Read the ledger stream of the store `dir` after `checkpoint` by each record's receipt and cut
-/// alone: the record at the checkpoint must be the one it names, and each record after it says
-/// only what it is a receipt of. `holds` asks whether a record of receipt `asked` is among them.
-fn scan_after(dir: &Path, checkpoint: &Checkpoint, asked: Option<u64>) -> Result<Scanned, RestoreError> {
+/// alone, through receipt `bound` where one is given (a gap's start): the record at the checkpoint
+/// must be the one it names, and each record after it says only what it is a receipt of. `holds`
+/// asks whether a record of receipt `asked` is among them.
+fn scan_after(dir: &Path, checkpoint: &Checkpoint, asked: Option<u64>, bound: Option<u64>) -> Result<Scanned, RestoreError> {
     let from = checkpoint.mark.cut;
     let mut records = Records::open_from(dir, "ledger", from)?;
     let mut reached = false;
@@ -1821,6 +1990,9 @@ fn scan_after(dir: &Path, checkpoint: &Checkpoint, asked: Option<u64>) -> Result
         }
         if !reached {
             return Err(RestoreError::Diverged(format!("the ledger stream has no record {from}")));
+        }
+        if bound.is_some_and(|bound| cut > bound) {
+            break;
         }
         scanned.last = Some(cut);
         if matches!(receipt, Receipt::Began { .. }) {
@@ -1886,8 +2058,14 @@ pub fn restore_dir(
     restorable(&dir)?;
     let (checkpoint, file, snapshot_at) = read_checkpoint(&newest)?;
     let from = checkpoint.mark.cut;
-    let carried_file = carried_checkpoints(&dir)?.pop();
-    let scanned = scan_after(&dir, &checkpoint, carried_file.as_ref().map(|(cut, _)| *cut))?;
+    // The store's first gap after the checkpoint bounds what a restart reads of it: the records
+    // past the gap are not the fold's from the checkpoint on, so the tape is folded from before
+    // the gap instead, and the store, reopened where the fold stands, sets them aside.
+    let gap = gaps(&dir)?.into_iter().find(|gap| gap.after >= from);
+    let carried_file = carried_checkpoints(&dir)?
+        .into_iter()
+        .rfind(|(cut, _)| gap.is_none_or(|gap| *cut <= gap.after));
+    let scanned = scan_after(&dir, &checkpoint, carried_file.as_ref().map(|(cut, _)| *cut), gap.map(|gap| gap.after))?;
     let stored_next = match scanned.last {
         Some(last) => last + 1,
         None => from + 1,

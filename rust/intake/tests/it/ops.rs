@@ -23,10 +23,12 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use intake::bus::{Publisher, Replica, Step};
-use intake::ops::{advance, plane_dir, restore, restore_dir, resume_at, store_dir, Counted, Keep, LedgerReader, Steps, Store};
+use intake::ops::{advance, begins_run, gaps, plane_dir, restore, restore_dir, resume_at, store_dir, Counted, Gap, Keep, LedgerReader, Steps, Store};
 use codec::Plane;
 use intake::Fold;
 use tape::record::{Envelope, Record};
+use tape::retention::StorageClass;
+use tape::store::{TapeConfig, TapeReader, TapeWriter};
 
 use common::FIRST_RUN;
 
@@ -909,4 +911,99 @@ fn a_follower_resumes_from_the_store_at_its_receipt_given_its_chain() {
     for stop in stops {
         let _ = fs::remove_dir_all(stop.tape);
     }
+}
+
+
+/// The recorded receipts as a tape of their own in `dir`, read back as a fold reads it.
+fn seeded(dir: &Path, records: &[Envelope]) -> Vec<Envelope> {
+    let writer = TapeWriter::open(dir, TapeConfig::unbounded()).expect("open the tape");
+    for env in records {
+        writer.append_with_class(env.record.clone(), StorageClass::Permanent).expect("record");
+    }
+    writer.close("seeded").expect("close the seeded tape");
+    let mut reader = TapeReader::open(dir).expect("read the tape");
+    let mut read = Vec::new();
+    while let Some(env) = reader.read_next().expect("a record") {
+        read.push(env);
+    }
+    read
+}
+
+/// A store that fell behind and resumed past a gap ([`Store::resume_after_gap`]) is read up to
+/// the gap and refused at it by name; a restart takes the store up to the gap alone (its
+/// checkpoint, and the carried checkpoint before the gap) and folds the tape from there into the
+/// straight fold; and the checkpointer builds the checkpoint past the gap by folding the tape
+/// across it, the publisher's own snapshot byte for byte, and keeps no gap behind it. On the
+/// recorded receipts as a tape of their own: receipts through 700 stored with a checkpoint at 300
+/// and a carried checkpoint at 600, a gap to 999, then the rest with a carried checkpoint at 1,100,
+/// every carried checkpoint kept.
+#[test]
+fn a_store_resumes_past_a_gap_and_a_restart_and_the_checkpointer_fold_the_tape_across_it() {
+    let tape = scratch("gap");
+    let envs = seeded(&tape, &records());
+    let total = envs.len();
+    let (checkpoint, before, after, resumes, past) = (300usize, 600usize, 700usize, 1_000usize, 1_100usize);
+    assert!(envs.iter().enumerate().all(|(position, env)| env.seq.0 == u64::try_from(position).expect("a seq")), "the tape's receipts are its positions");
+    let dir = store_dir(&tape, &BUILD);
+    let mut store = Store::open(&tape, &BUILD).expect("the store");
+    // Every carried checkpoint kept, so the one before the gap is there for a restart to take.
+    store.keep(Keep::Every);
+    let mut publisher = Publisher::new(Fold::new());
+    let mut snapshot_past = None;
+    for (position, env) in envs.iter().enumerate() {
+        let published = publisher.take(env).expect("fold and publish");
+        let count = Counted::of(publisher.fold().count(), &published.step.receipt);
+        if position > after && position < resumes {
+            continue;
+        }
+        if position == resumes {
+            store.resume_after_gap(env.seq.0).expect("the store resumes past the gap");
+        }
+        store.append(&published, count).expect("store the step");
+        if position == checkpoint {
+            store.checkpoint(&published.chain, &publisher.snapshot().expect("a snapshot")).expect("a checkpoint");
+        }
+        if position == before || position == past {
+            let mut carried = Vec::new();
+            publisher.fold().carried(&mut carried).expect("the fold holds its session");
+            store.carry(&published.chain, &carried).expect("a carried checkpoint");
+        }
+        if position == past {
+            snapshot_past = Some(publisher.snapshot().expect("a snapshot"));
+        }
+    }
+    store.flush().expect("flush");
+    drop(store);
+    let end = publisher.snapshot().expect("the straight fold's end");
+    assert_eq!(gaps(&dir).expect("the gaps"), vec![Gap { after: 700, resumes: 1_000 }], "the gap the store marks");
+
+    let mut steps = Steps::open_store(&dir).expect("the store's steps");
+    let mut read = 0;
+    while steps.next_step().expect("a step").is_some() {
+        read += 1;
+    }
+    assert_eq!(read, after + 1, "the steps read before the gap");
+    assert_eq!(
+        steps.ended(),
+        Some("the store holds no step from 701 to 999: it resumed at 1000 after a stop, and the tape alone holds them"),
+        "the gap named where the steps stop"
+    );
+
+    let restored = restore_dir(&dir, None, u64::try_from(total).expect("a count"), |cut| begins_run(&tape, cut))
+        .expect("the store restarts")
+        .expect("it has a checkpoint");
+    assert_eq!((restored.checkpoint, restored.carried, restored.next), (300, Some(600), 601), "the restart stays before the gap");
+    let mut restarted = restored.publisher;
+    for env in &envs[before + 1..] {
+        restarted.take(env).expect("fold the tape across the gap");
+    }
+    assert!(restarted.snapshot().expect("its end") == end, "the restart did not fold into the straight fold");
+
+    let written = advance(&dir, None, NonZeroU64::MIN, Keep::Newest, &mut |_| {}).expect("the checkpointer");
+    assert_eq!(written.iter().map(|built| built.cut).collect::<Vec<_>>(), vec![1_100], "the checkpoint built past the gap");
+    let file = fs::read(dir.join(format!("checkpoint_{:020}.snap", 1_100))).expect("the checkpoint past the gap");
+    let own = snapshot_past.expect("the straight fold's snapshot past the gap");
+    assert!(file.len() > own.len() && file[file.len() - own.len()..] == own[..], "the checkpoint past the gap is not the publisher's snapshot");
+    assert_eq!(gaps(&dir).expect("the gaps"), Vec::<Gap>::new(), "no gap is kept behind the newest checkpoint");
+    let _ = fs::remove_dir_all(tape);
 }

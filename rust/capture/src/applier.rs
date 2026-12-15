@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -114,6 +114,9 @@ pub struct Ops {
 enum ToStore {
     /// A published step and the fold's count after it.
     Step(Arc<Published>, Counted),
+    /// A published step the store resumes at after a gap: it stored nothing from the receipt after
+    /// its end to the one before this step's ([`intake::ops::Store::resume_after_gap`]).
+    Resumed(Arc<Published>, Counted),
     /// A carried checkpoint at the receipt of the step handed over last, with the fold's carried
     /// state there.
     Carried { cut: u64, carried: Vec<u8> },
@@ -185,8 +188,10 @@ const CELL_SERIES: u32 = 65_536;
 
 // classified(estimated_band): about 7 KB a queued step (0536Z), so some 1.8 GB; ten times the 25,000 steps the store was seen behind at its worst, and about 10 s of a live tape's 27,000 receipts a second
 /// How many published steps may wait for the ops store's thread. A store that falls this far
-/// behind the fold stops there ([`StoreStopped`]): the store is a cache of what the tape holds, so
-/// the fold neither waits for it nor holds its backlog, and a restart resumes it where it stopped.
+/// behind the fold takes no step until it has stored the ones it took, then resumes past a gap
+/// the tape holds ([`StoreFeed::hand`]): the store is a cache of what the tape holds, so the fold
+/// neither waits for it nor holds its backlog, and a restart and the checkpointer fold the tape
+/// across the gap.
 const STORE_QUEUE: usize = 262_144;
 // classified(measured_machine): receipt weight the fold may leave untaken before it reads the tape instead; 2320Z held about 65 MB a second of lag, so this is about a minute of it, inside capture's 100 GiB beside its state
 /// How much receipt weight the sequencer's tap holds for the fold ([`Tap::behind_bytes`]). A
@@ -203,13 +208,97 @@ const ARCHIVE_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
 /// leaves its receipts on the tape ([`TAP_WINDOW`]), so no queue between them grows past this.
 const STEP_QUEUE: usize = 65_536;
 
-/// Why the ops store stopped taking steps while the fold went on.
-#[derive(Debug)]
-enum StoreStopped {
-    /// It fell [`STORE_QUEUE`] steps behind the fold, at the step of this receipt.
-    Behind(u64),
-    /// Its thread stopped, having said why.
+/// How the ops store takes the steps the fold hands it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreHand {
+    /// Taking each step; the last receipt whose step it took.
+    Taking { last: Option<u64> },
+    /// Behind: it took nothing since the step of `since`, and takes nothing until its thread has
+    /// stored that one.
+    Behind { since: Option<u64> },
+}
+
+/// What handing a published step to the ops store came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Handed {
+    Taken,
+    /// Behind, the store took nothing of this step.
+    Skipped,
+    /// The store fell [`STORE_QUEUE`] steps behind at this step: it took nothing since `since`.
+    Stopped { since: Option<u64> },
+    /// The store goes on at this step, `at`, the receipts after `after` up to it left to the tape.
+    Resumed { at: u64, after: Option<u64> },
+    /// The store's thread has stopped, having said why.
     Ended,
+}
+
+/// The fold's end of an ops store: its queue, how far its thread has stored, and the carried
+/// checkpoint the fold is asked for when the store resumes after a gap.
+struct StoreFeed {
+    sender: mpsc::SyncSender<ToStore>,
+    stored: Arc<AtomicU64>,
+    carry_now: Arc<AtomicBool>,
+    hand: StoreHand,
+}
+
+impl StoreFeed {
+    fn new(sender: mpsc::SyncSender<ToStore>, stored: Arc<AtomicU64>, carry_now: Arc<AtomicBool>) -> StoreFeed {
+        StoreFeed { sender, stored, carry_now, hand: StoreHand::Taking { last: None } }
+    }
+
+    /// Hand the store what one published step at `cut` gives it, in order and without waiting:
+    /// the step with the fold's count after it, then the carried state taken there, if any. A
+    /// store [`STORE_QUEUE`] steps behind takes nothing more until its thread has stored every
+    /// step it took. Then it resumes at the step in hand, the receipts between left to the tape
+    /// as a gap ([`ToStore::Resumed`], one message with the step, so the gap is never marked
+    /// without the step that ends it), and the fold is asked for a carried checkpoint at once,
+    /// so a restart and the checkpointer go on past the gap from there.
+    fn hand(&mut self, step: Option<(Arc<Published>, Counted)>, carried: Option<Vec<u8>>, cut: u64) -> Handed {
+        let (behind, before) = match self.hand {
+            StoreHand::Taking { last } => (false, last),
+            StoreHand::Behind { since } => {
+                let stored = self.stored.load(Ordering::Acquire);
+                if since.is_some_and(|since| stored <= since) || step.is_none() {
+                    return Handed::Skipped;
+                }
+                (true, since)
+            }
+        };
+        // A store that caught up goes on here, across a gap unless it skipped no step.
+        let gap = behind && before.is_some_and(|before| cut > before + 1);
+        let mut last = before;
+        if let Some((published, count)) = step {
+            let message = if gap { ToStore::Resumed(published, count) } else { ToStore::Step(published, count) };
+            match self.sender.try_send(message) {
+                Ok(()) => last = Some(cut),
+                Err(mpsc::TrySendError::Full(_)) if behind => return Handed::Skipped,
+                Err(mpsc::TrySendError::Full(_)) => {
+                    self.hand = StoreHand::Behind { since: before };
+                    return Handed::Stopped { since: before };
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return Handed::Ended,
+            }
+        }
+        self.hand = StoreHand::Taking { last };
+        if gap {
+            self.carry_now.store(true, Ordering::Release);
+        }
+        if let Some(carried) = carried {
+            match self.sender.try_send(ToStore::Carried { cut, carried }) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    self.hand = StoreHand::Behind { since: last };
+                    return Handed::Stopped { since: last };
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return Handed::Ended,
+            }
+        }
+        if gap {
+            Handed::Resumed { at: cut, after: before }
+        } else {
+            Handed::Taken
+        }
+    }
 }
 
 /// The world state the fold holds, for a reader on another thread of this process.
@@ -542,6 +631,16 @@ fn keep(mut store: Store, steps: mpsc::Receiver<ToStore>, progress: Progress) {
                 chain = Some(published.chain);
                 stored
             }
+            ToStore::Resumed(published, count) => {
+                let cut = published.step.cut();
+                let stored = store
+                    .resume_after_gap(cut)
+                    .and_then(|()| store.append(&published, count))
+                    .map_err(|err| format!("resume at step {cut}: {err}"));
+                progress.stored.store(store.next(), Ordering::Release);
+                chain = Some(published.chain);
+                stored
+            }
             ToStore::Carried { cut, carried } => match chain {
                 Some(chain) if store.next() == cut + 1 => store
                     .carry(&chain, &carried)
@@ -560,19 +659,30 @@ fn keep(mut store: Store, steps: mpsc::Receiver<ToStore>, progress: Progress) {
     }
 }
 
-/// Hand the ops store's thread what one published step gives it, in order, without waiting: the
-/// step with the fold's count after it, then any carried checkpoint taken there. A store
-/// [`STORE_QUEUE`] steps behind takes nothing more ([`StoreStopped::Behind`], at `cut`), and what it
-/// was handed before is a whole store ending at a whole receipt.
-fn hand_to_store(store: &mpsc::SyncSender<ToStore>, messages: impl Iterator<Item = ToStore>, cut: u64) -> Result<(), StoreStopped> {
-    for message in messages {
-        match store.try_send(message) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(_)) => return Err(StoreStopped::Behind(cut)),
-            Err(mpsc::TrySendError::Disconnected(_)) => return Err(StoreStopped::Ended),
+/// Say what handing a step to the store named `store` came to, where it changes how the store
+/// takes steps; `true` when its thread has stopped, having said why, so the fold lets it go.
+fn report_hand(handed: Handed, store: &str) -> bool {
+    match handed {
+        Handed::Taken | Handed::Skipped => false,
+        Handed::Stopped { since } => {
+            let after = match since {
+                Some(since) => format!("after receipt {since}"),
+                None => "before taking any receipt".to_owned(),
+            };
+            eprintln!(
+                "capture: {store} fell {STORE_QUEUE} steps behind the fold {after}: it takes no step until it has stored the ones it took, then resumes past a gap the tape holds"
+            );
+            false
         }
+        Handed::Resumed { at, after } => {
+            match after {
+                Some(after) => eprintln!("capture: {store} resumes at receipt {at}: receipts {} to {} are on the tape alone", after + 1, at - 1),
+                None => eprintln!("capture: {store} resumes at receipt {at}"),
+            }
+            false
+        }
+        Handed::Ended => true,
     }
-    Ok(())
 }
 
 /// Start the fold. `tap` must have been made before this run's first record, so that the tape
@@ -599,11 +709,9 @@ pub fn spawn(
                 .name("ops".to_owned())
                 .spawn(move || keep(store, taken, shared))
                 .map_err(|err| format!("spawn the ops store: {err}"))?;
-            let marks = Marks {
-                every: ops.carry_every.get(),
-                since: 0,
-            };
-            (publisher, Some((steps, marks, keeping)), restart, Some(progress))
+            let marks = Marks::new(ops.carry_every.get());
+            let feed = StoreFeed::new(steps, Arc::clone(&progress.stored), Arc::clone(&marks.carry_now));
+            (publisher, Some((feed, marks, keeping)), restart, Some(progress))
         }
         None => (Publisher::new(Fold::with_blob_store(blobs)), None, None, None),
     };
@@ -732,11 +840,9 @@ pub fn spawn_custody(
                 .name("ops-custody".to_owned())
                 .spawn(move || keep(store, taken, shared))
                 .map_err(|err| format!("spawn custody ops store: {err}"))?;
-            let marks = Marks {
-                every: ops.carry_every.get(),
-                since: 0,
-            };
-            (publisher, Some((steps, marks, keeping)), restart, Some(progress))
+            let marks = Marks::new(ops.carry_every.get());
+            let feed = StoreFeed::new(steps, Arc::clone(&progress.stored), Arc::clone(&marks.carry_now));
+            (publisher, Some((feed, marks, keeping)), restart, Some(progress))
         }
         None => (
             Publisher::new(Fold::custody_with_blob_store(blobs)),
@@ -797,7 +903,7 @@ fn follow_custody(
     asked: &mpsc::Receiver<Read>,
     mut lag: Lag,
     undecoded: &Mutex<Undecoded>,
-    mut store: Option<mpsc::SyncSender<ToStore>>,
+    mut store: Option<StoreFeed>,
     mut marks: Option<Marks>,
 ) -> Result<(), String> {
     let mut waiting: Vec<Read> = Vec::new();
@@ -829,32 +935,20 @@ fn follow_custody(
         if live {
             lag.record(env);
         }
-        if let Some(ref tx) = store {
+        if let Some(feed) = &mut store {
             let count = Counted::of(publisher.fold().count(), &published.step.receipt);
             let mut carried = None;
             if let Some(ref mut m) = marks {
-                let is_stopped = matches!(env.record, Record::Stopped { .. });
-                m.since += 1;
-                if is_stopped || m.since >= m.every {
-                    m.since = 0;
+                if m.due(env) {
                     let mut buf = Vec::new();
                     if publisher.fold().carried(&mut buf).is_ok() {
                         carried = Some(buf);
                     }
                 }
             }
-            if tx.try_send(ToStore::Step(Arc::clone(&published), count)).is_err() {
+            let cut = env.seq.0;
+            if report_hand(feed.hand(Some((Arc::clone(&published), count)), carried, cut), "custody's ops store") {
                 store = None;
-            } else if let Some(bytes) = carried {
-                if tx
-                    .try_send(ToStore::Carried {
-                        cut: env.seq.0,
-                        carried: bytes,
-                    })
-                    .is_err()
-                {
-                    store = None;
-                }
             }
         }
         Ok(())
@@ -975,17 +1069,34 @@ fn answer(waiting: &mut Vec<Read>, publisher: &mut Publisher, lane: &MarketLane)
 struct Marks {
     every: u64,
     since: u64,
+    /// Set when the store resumes after a gap ([`StoreFeed::hand`]): a carried checkpoint is taken
+    /// at the next receipt, so a restart and the checkpointer go on past the gap from there.
+    carry_now: Arc<AtomicBool>,
 }
 
 impl Marks {
-    /// The session encoded after it read `env`, when a carried checkpoint is to be taken there.
-    fn at(&mut self, env: &Envelope, session: &Session) -> Option<Vec<u8>> {
+    fn new(every: u64) -> Marks {
+        Marks { every, since: 0, carry_now: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// Whether a carried checkpoint is to be taken at the receipt just read: every `every`
+    /// receipts, at every `Stopped`, and at once when the store asks after a gap.
+    fn due(&mut self, env: &Envelope) -> bool {
         self.since += 1;
         let stopped = matches!(env.record, Record::Stopped { .. });
-        if !stopped && self.since < self.every {
-            return None;
+        let asked = self.carry_now.swap(false, Ordering::AcqRel);
+        if !stopped && !asked && self.since < self.every {
+            return false;
         }
         self.since = 0;
+        true
+    }
+
+    /// The session encoded after it read `env`, when a carried checkpoint is to be taken there.
+    fn at(&mut self, env: &Envelope, session: &Session) -> Option<Vec<u8>> {
+        if !self.due(env) {
+            return None;
+        }
         let mut bytes = Vec::new();
         session.encode(&mut bytes);
         Some(bytes)
@@ -1019,7 +1130,7 @@ fn follow(
     asked: &mpsc::Receiver<Read>,
     mut lag: Lag,
     undecoded: &Mutex<Undecoded>,
-    store: Option<mpsc::SyncSender<ToStore>>,
+    store: Option<StoreFeed>,
     marks: Option<Marks>,
     guards: Arc<GuardBook>,
     cells: Option<(CellsWriter, SeriesWriter)>,
@@ -1083,17 +1194,16 @@ fn follow(
                     let published = publication
                         .publish(receipt, outcome)
                         .map_err(|err| format!("publish {cut}: {err}"))?;
-                    // The store never holds publication back: one that has fallen too far behind,
-                    // or whose thread has stopped, takes nothing more, and publication goes on.
-                    if let Some(sender) = &store {
-                        let step = counted.map(|count| ToStore::Step(Arc::clone(&published), count));
-                        if let Err(stopped) = hand_to_store(sender, step.into_iter().chain(handed), cut) {
-                            if let StoreStopped::Behind(at) = stopped {
-                                eprintln!(
-                                    "capture: the ops store stops at receipt {at}: it fell {STORE_QUEUE} steps behind the fold. \
-                                     It keeps what it was handed before; a restart resumes it there."
-                                );
-                            }
+                    // The store never holds publication back: one that has fallen too far behind
+                    // takes nothing until it has caught up and then resumes past a gap, and one
+                    // whose thread has stopped takes nothing more. Publication goes on.
+                    if let Some(feed) = &mut store {
+                        let step = counted.map(|count| (Arc::clone(&published), count));
+                        let carried = match handed {
+                            Some(ToStore::Carried { carried, .. }) => Some(carried),
+                            Some(ToStore::Step(..) | ToStore::Resumed(..)) | None => None,
+                        };
+                        if report_hand(feed.hand(step, carried, cut), "the ops store") {
                             store = None;
                         }
                     }
@@ -1407,31 +1517,61 @@ mod tests {
         assert_eq!(noted, Undecoded::default());
     }
 
-    /// The ops store never holds the fold back. Handed more than its queue holds, it stops at the
-    /// receipt it was handed then, and its thread reads what it took before, in order; one whose
-    /// thread has gone stops too. The queue here holds two; capture's holds [`STORE_QUEUE`].
+    /// The ops store never holds the fold back. Handed more than its queue holds, it stops taking
+    /// steps after the last it took; behind, it takes none until its thread has stored that one;
+    /// then it resumes at the step in hand, in one message with the gap it leaves, and the fold is
+    /// asked for a carried checkpoint there. A store that stopped on a carried checkpoint after
+    /// taking its step resumes at the next step with no gap; one whose thread has gone ends. The
+    /// queues here hold two and one; capture's holds [`STORE_QUEUE`].
     #[test]
-    fn a_store_its_queue_behind_or_ended_stops_and_never_holds_the_fold() {
-        let (store, taken) = mpsc::sync_channel(2);
-        let carried = |cut: u64| ToStore::Carried { cut, carried: Vec::new() };
-        assert!(hand_to_store(&store, [carried(1), carried(2)].into_iter(), 2).is_ok(), "a store with room took a step");
-        assert!(
-            matches!(hand_to_store(&store, [carried(3)].into_iter(), 3), Err(StoreStopped::Behind(3))),
-            "a store its queue behind took a step"
-        );
-        let held: Vec<u64> = taken
-            .try_iter()
-            .map(|message| match message {
-                ToStore::Carried { cut, .. } => cut,
-                ToStore::Step(published, _) => published.step.cut(),
+    fn a_store_behind_takes_nothing_until_caught_up_then_resumes_past_a_gap() {
+        let mut publisher = Publisher::new(intake::Fold::new());
+        let steps: Vec<(Arc<Published>, Counted)> = (0..6u64)
+            .map(|seq| {
+                let env = Envelope {
+                    seq: Seq(seq),
+                    stamp: Stamp { wall_ns: seq, monotonic_ns: seq },
+                    record: Record::Began {
+                        run_id: seq,
+                        monotonic_clock: tape::clock::MONOTONIC_CLOCK.to_owned(),
+                        binary_sha256: [0; 32],
+                    },
+                };
+                let published = publisher.take(&env).expect("fold a run's start");
+                let count = Counted::of(publisher.fold().count(), &published.step.receipt);
+                (published, count)
             })
             .collect();
-        assert_eq!(held, vec![1, 2], "the store's thread reads what it took, in order");
+        let read = |message: ToStore| match message {
+            ToStore::Step(published, _) => ("step", published.step.cut()),
+            ToStore::Resumed(published, _) => ("resumed", published.step.cut()),
+            ToStore::Carried { cut, .. } => ("carried", cut),
+        };
+
+        let (sender, taken) = mpsc::sync_channel(2);
+        let stored = Arc::new(AtomicU64::new(0));
+        let carry_now = Arc::new(AtomicBool::new(false));
+        let mut feed = StoreFeed::new(sender, Arc::clone(&stored), Arc::clone(&carry_now));
+        assert_eq!(feed.hand(Some(steps[0].clone()), None, 0), Handed::Taken);
+        assert_eq!(feed.hand(Some(steps[1].clone()), None, 1), Handed::Taken);
+        assert_eq!(feed.hand(Some(steps[2].clone()), None, 2), Handed::Stopped { since: Some(1) });
+        assert_eq!(feed.hand(Some(steps[3].clone()), None, 3), Handed::Skipped, "behind, before its thread stored what it took");
+        assert_eq!(taken.try_iter().map(read).collect::<Vec<_>>(), vec![("step", 0), ("step", 1)]);
+        stored.store(2, Ordering::Release);
+        assert_eq!(feed.hand(Some(steps[4].clone()), Some(Vec::new()), 4), Handed::Resumed { at: 4, after: Some(1) });
+        assert!(carry_now.load(Ordering::Acquire), "the fold is asked for a carried checkpoint past the gap");
+        assert_eq!(taken.try_iter().map(read).collect::<Vec<_>>(), vec![("resumed", 4), ("carried", 4)]);
+        assert_eq!(feed.hand(Some(steps[5].clone()), None, 5), Handed::Taken);
+
+        let (sender, taken) = mpsc::sync_channel(1);
+        let stored = Arc::new(AtomicU64::new(0));
+        let mut feed = StoreFeed::new(sender, Arc::clone(&stored), Arc::new(AtomicBool::new(false)));
+        assert_eq!(feed.hand(Some(steps[0].clone()), Some(Vec::new()), 0), Handed::Stopped { since: Some(0) });
+        assert_eq!(taken.try_iter().map(read).collect::<Vec<_>>(), vec![("step", 0)]);
+        stored.store(1, Ordering::Release);
+        assert_eq!(feed.hand(Some(steps[1].clone()), None, 1), Handed::Taken, "no step was skipped, so no gap");
         drop(taken);
-        assert!(
-            matches!(hand_to_store(&store, [carried(4)].into_iter(), 4), Err(StoreStopped::Ended)),
-            "a store whose thread has gone took a step"
-        );
+        assert_eq!(feed.hand(Some(steps[2].clone()), None, 2), Handed::Ended);
     }
 
     /// A read of the view alone is answered on the fold as it stands while the market lane has
