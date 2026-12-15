@@ -2765,6 +2765,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
 /// The evidence a recorded decision cites: the cut it was read at, the tally's gaps then,
 /// deferred System One schedules, and the digest of its counts.
 struct Cited {
+    market: Option<Value>,
     at: u64,
     gaps: Vec<(u64, u64)>,
     s1_deferred: Vec<S1Batch>,
@@ -2873,6 +2874,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             *cut,
             Cited {
                 at,
+                market: evidence.get("market").cloned(),
                 gaps: stated,
                 s1_deferred: stated_deferred,
                 counts: counts.to_owned(),
@@ -2890,6 +2892,21 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut last_use = BTreeMap::new();
     for (&cut, citation) in &cited {
         last_use.insert(citation.at, cut);
+    }
+    let mut split = None;
+    for (&cut, citation) in &cited {
+        if let Some(market) = &citation.market {
+            if citation.at != cut {
+                return Err(format!("independent market read without its ledger cut {cut}"));
+            }
+            let run = market["run"].as_u64().ok_or("missing market run")?;
+            if split.is_none() {
+                split = Some(reaction::replay::Split::open(&tape, run)?);
+            }
+        }
+    }
+    if split.is_some() && cited.values().any(|c| c.market.is_none()) {
+        return Err("decision stream changed its publisher".into());
     }
     let mut read: BTreeMap<u64, Evidence> = BTreeMap::new();
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
@@ -2917,10 +2934,19 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if let Some(&gap) = gaps.iter().find(|(_, to)| *to == seq) {
             tally.gaps.push(gap);
         }
+        if let (Some(replay), Some(market)) = (
+            split.as_mut(), cited.get(&seq).and_then(|c| c.market.as_ref())
+        ) {
+            replay.advance(market, &mut tally)?;
+        }
+        let folded = match &split {
+            Some(replay) => replay.folded(),
+            None => fold.folded(),
+        };
         if s1_deferred_mode {
             if let Some(batches) = defer_at_cut.remove(&seq) {
                 for batch in &batches {
-                    tally.replay_s1_batch(fold.view(), batch)?;
+                    tally.replay_s1_batch(&folded.view, batch)?;
                 }
             }
         }
@@ -2939,6 +2965,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
             let Cited {
                 at,
+                market,
                 gaps: stated,
                 s1_deferred: stated_deferred,
                 counts,
@@ -2955,10 +2982,13 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     "the evidence the decision at {cut} cites is not the tape's count"
                 ));
             }
+            let mut priced_evidence = evidence.as_ref();
+            priced_evidence.market = market.clone().map(serde_json::from_value)
+                .transpose().map_err(|e| format!("market evidence at {cut}: {e}"))?;
             let mut made = decide_at(
-                fold.folded(),
+                folded,
                 &mut compiler,
-                evidence.as_ref(),
+                priced_evidence,
                 &mut kinds,
                 chain,
                 &ledger,
@@ -2968,7 +2998,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             )?
             .ok_or_else(|| format!("a decision was recorded at cut {cut} with no funded pool"))?;
             if let Some(cells) = recorded.get("market_cells") {
-                conditional::replay(&mut made, &fold.folded().market, cells)?;
+                conditional::replay(&mut made, &folded.market, cells)?;
             }
             if made.record != recorded {
                 return Err(format!(
@@ -2981,6 +3011,10 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
             checked += 1;
             pending.next();
+        }
+        if let Some(replay) = split.as_mut() {
+            linked = replay.take(&env, &mut tally)?;
+            continue;
         }
         let step = fold.take(&env);
         let receipt = intake::bus::Receipt::of(&env.record);
@@ -3373,6 +3407,42 @@ mod tests {
             }
         }
 
+        // Advance the market socket beyond the funded custody cut, as live does.
+        let split_read = if gap_mode.is_none() && !deferred_s1 {
+            let cells = tape::shm::cells::Cells::create(&ring.with_extension("cells"), 1)
+                .map_err(|e| e.to_string())?;
+            let mut sockets = intake::book_cells::Replay::new(
+                std::sync::Arc::new(cells),
+                std::sync::Arc::clone(publisher.fold().codecs()),
+            );
+            let fixture: Value = serde_json::from_slice(include_bytes!(
+                "../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
+            )).expect("recorded book");
+            let mut publish = |direction, payload: Value| {
+                let frame = writer.append(Record::Frame {
+                    origin: fixture["origin"].as_str().unwrap().into(),
+                    channel: "ws/v2".into(),
+                    stream_id: 7,
+                    account: String::new(),
+                    direction,
+                    kind: 1,
+                    payload: serde_json::to_vec(&payload).unwrap(),
+                }).map_err(|e| e.to_string())?;
+                sockets.take(&frame)?;
+                Ok::<_, String>(frame.seq.0)
+            };
+            publish(Direction::Out, json!({
+                "cmd": "subscribe",
+                "params": {"channels": ["orderbook_delta"], "use_yes_price": true}
+            }))?;
+            let receipt = publish(Direction::In, fixture["payload"].clone())?;
+            let mut feed = market::Feed::open(&ring, false)?;
+            let read = feed.read(&mut follower, &mut tally)?;
+            assert_eq!(json!(&read)["last_receipt"], receipt);
+            Some(read)
+        } else {
+            None
+        };
         let mut evidence = tally.evidence()?;
         // Real PMUS fixture has 8 periods across 4 markets: 7 resolve immediately (2 explicit-end,
         // 3 daily_event recurring Eastern-day pools, 1 early, 1 day_of); 1 live waits on market close.
@@ -3389,43 +3459,20 @@ mod tests {
         let mut kinds = BTreeMap::new();
         let ledger = Ledger::default();
         let cut = follower.view().cut_u64();
-        if gap_mode.is_none() && !tamper_digest && !deferred_s1 {
-            // The live market lane samples independently of the last custody receipt.
+        let mut live = evidence.as_ref();
+        live.market = split_read;
+        if let Some(read) = &live.market {
             let custody = follower.view().last_stamp().expect("custody receipt");
-            let mut live = evidence.as_ref();
-            let read: market::Read = serde_json::from_value(json!({
-                "run": 1, "begin": 0, "end": 1,
-                "wall_ns": custody.wall_ns + 1_000_000,
-                "monotonic_ns": custody.monotonic_ns + 1_000_000,
-                "observations": hex(&live.obs.digest()),
-                "last_receipt": cut.checked_sub(1), "gaps": []
-            })).expect("market read");
             let issued = read.at(custody)?;
             assert!(read.at(view::Stamp {
                 monotonic_ns: issued.monotonic_ns + 1,
                 ..custody
             }).is_err());
-            live.market = Some(read);
-            let valued = decide_at(
-                follower.folded(),
-                &mut Compiler::default(),
-                live,
-                &mut BTreeMap::new(),
-                chain,
-                &ledger,
-                0,
-                None,
-                false,
-            )?.expect("funded decision at market read");
-            let now = view::terms::utc_from_wall_ns(issued.wall_ns);
-            assert_eq!(valued.record["at_ns"], ratio(&now.ticks_ns().to_q()));
-            assert_eq!(valued.record["cut"], cut);
-            assert_eq!(follower.view().last_stamp(), Some(custody));
         }
         let made = decide_at(
             follower.folded(),
             &mut compiler,
-            evidence.as_ref(),
+            live,
             &mut kinds,
             chain,
             &ledger,
@@ -3523,6 +3570,7 @@ mod tests {
             assert_eq!(portfolio.last_decided_cut, cut);
             assert!(portfolio.searching.is_none());
         }
+        let _ = std::fs::remove_file(ring.with_extension("cells"));
         let _ = std::fs::remove_file(&ring);
         Ok(cut)
     }

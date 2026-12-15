@@ -23,6 +23,9 @@ use tape::{
 };
 use view::{encoding::Encoded, Exercise, MarketRead, OrderRequest};
 
+#[path = "reaction/replay.rs"]
+pub(super) mod replay;
+
 #[path = "reaction/snapshot.rs"]
 mod snapshot;
 pub(super) use snapshot::{measurement, Snapshot};
