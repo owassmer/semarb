@@ -59,11 +59,10 @@ impl Graph {
         } else {
             // The snapshot may be advancing a long history. Intake can
             // always start with cold cursors instead of blocking on it.
-            let cursors = self
-                .0
-                .try_lock()
-                .map(|s| s.cursors.clone())
-                .unwrap_or_default();
+            let cursors = match self.0.try_lock() {
+                Ok(state) => state.cursors.clone(),
+                Err(_) => BTreeMap::new(),
+            };
             self.0 = Arc::new(Mutex::new(State {
                 cursors,
                 ..State::default()
@@ -95,12 +94,14 @@ impl Graph {
             let key = (program.seconds, program.closure, k, phase);
             // A backward query never reads later trials. An empty future
             // interval cannot advance the durable cursor past the tape.
-            let through = path.last_ms().map_or(at, |last| last.min(at));
-            let mut counts = state
-                .cursors
-                .get(&key)
-                .filter(|(cut, _)| *cut <= through)
-                .map_or_else(|| Stratum::new(0, k, phase), |(_, counts)| counts.clone());
+            let through = match path.last_ms() {
+                Some(last) => last.min(at),
+                None => at,
+            };
+            let mut counts = match state.cursors.get(&key) {
+                Some((cut, counts)) if *cut <= through => counts.clone(),
+                _ => Stratum::new(0, k, phase),
+            };
             counts.advance(path, program, through);
             if state
                 .cursors
