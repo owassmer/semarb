@@ -209,6 +209,13 @@ pub struct Statement<'f> {
     sums: Vec<(&'static str, Addends)>,
     /// The values each reduced parameter is the coarsest of, with their tokens.
     reductions: Vec<(&'static str, Vec<(Q, Span)>)>,
+    /// The assets each parameter reduced to one asset is stated as, with their tokens.
+    ones: Vec<(&'static str, Vec<(Asset, Span)>)>,
+    /// Each mapped name slot's token in the venue's own words, as the record states it.
+    words: Vec<(&'static str, String)>,
+    /// The record states nothing but parameters reduced across arrays: where nothing reduces, it
+    /// states nothing at all.
+    reduced_alone: bool,
     /// The slots of events attached to a listing, as the record fills them.
     attached: Vec<(&'static str, &'static str, AttachedValue, Option<Span>)>,
 }
@@ -241,6 +248,9 @@ impl<'f> Statement<'f> {
             conditions: Vec::new(),
             sums: Vec::new(),
             reductions: Vec::new(),
+            ones: Vec::new(),
+            words: Vec::new(),
+            reduced_alone: false,
             attached: Vec::new(),
         })
     }
@@ -259,6 +269,9 @@ impl<'f> Statement<'f> {
             conditions: Vec::new(),
             sums: Vec::new(),
             reductions: Vec::new(),
+            ones: Vec::new(),
+            words: Vec::new(),
+            reduced_alone: false,
             attached: Vec::new(),
         }
     }
@@ -287,6 +300,28 @@ impl<'f> Statement<'f> {
         match self.reductions.iter_mut().find(|(reduced, _)| *reduced == name) {
             Some((_, values)) => values.push((q, value.span())),
             None => self.reductions.push((name, vec![(q, value.span())])),
+        }
+        Ok(())
+    }
+
+    /// The record's declaration states nothing but reductions.
+    pub fn reduced_alone(&mut self) {
+        self.reduced_alone = true;
+    }
+
+    /// A token of a parameter reduced to the one asset every token states. A null states none,
+    /// and a token that names no asset is refused.
+    pub fn reduce_one(&mut self, name: &'static str, value: Value<'_>) -> Result<(), DecodeError> {
+        if value.is_null() {
+            return Ok(());
+        }
+        let Some(code) = stated_text(value) else {
+            return Err(self.refused(format!("states {name} as {}", value.written())));
+        };
+        let asset = num::asset(&code);
+        match self.ones.iter_mut().find(|(reduced, _)| *reduced == name) {
+            Some((_, assets)) => assets.push((asset, value.span())),
+            None => self.ones.push((name, vec![(asset, value.span())])),
         }
         Ok(())
     }
@@ -321,6 +356,18 @@ impl<'f> Statement<'f> {
             }
             self.params.push(Param { quantity: term(name), value: ParamValue::Scalar { value: coarsest } });
             self.spans.push(values.iter().map(|(_, at)| *at).collect());
+        }
+        // A parameter reduced to one asset states it where every token states the same asset.
+        for (name, assets) in std::mem::take(&mut self.ones) {
+            let Some((first, _)) = assets.first() else {
+                continue;
+            };
+            if assets.iter().any(|(asset, _)| asset != first) {
+                return Err(self.refused(format!("states two values of {name}")));
+            }
+            let asset = first.clone();
+            self.params.push(Param { quantity: term(name), value: ParamValue::Asset { asset } });
+            self.spans.push(assets.iter().map(|(_, at)| *at).collect());
         }
         Ok(())
     }
@@ -484,7 +531,7 @@ impl<'f> Statement<'f> {
     }
 
     /// The lifecycle signal a listing's record states beside it, where its kind is stated.
-    fn lifecycle(&mut self, listing: &Agreement, out: &mut Stated) -> Result<(), DecodeError> {
+    fn attached_lifecycle(&mut self, listing: &Agreement, out: &mut Stated) -> Result<(), DecodeError> {
         let cited = self.attached_cited("lifecycle");
         let kind = match self.take_attached("lifecycle", "kind") {
             None => return Ok(()),
@@ -923,6 +970,7 @@ impl<'f> Statement<'f> {
             return Err(self.refused(format!("states {slot} as {token:?}, a word its declaration does not map")));
         };
         self.fill(slot, rank, SlotValue::Name((*name).to_owned()), Some(value.span()));
+        self.words.push((slot, token));
         Ok(())
     }
 
@@ -1337,13 +1385,16 @@ impl<'f> Statement<'f> {
                 legs,
             });
         }
-        self.lifecycle(&listing, out)?;
+        self.attached_lifecycle(&listing, out)?;
         self.determination(&listing, out)
     }
 
     /// End the statement as terms of an agreement that listings are under.
     pub fn agreement_terms(mut self, out: &mut Stated) -> Result<(), DecodeError> {
         self.reduce()?;
+        if self.reduced_alone && self.params.is_empty() {
+            return Ok(());
+        }
         let agreement = self.subject()?;
         out.cited.push(self.cited());
         out.events.push(Event::AgreementTerms { agreement, params: self.params });
@@ -1737,6 +1788,30 @@ impl<'f> Statement<'f> {
             }
             other => return Err(self.refused(format!("states a book {other:?}, neither snapshot nor update"))),
         }
+        Ok(())
+    }
+
+    /// End the statement as a change in a listing's lifecycle: the listing, the kind its
+    /// declaration maps the venue's word to, the venue's own word as the detail where no other
+    /// place states one, and when the change took effect where the venue states that.
+    pub fn lifecycle(mut self, out: &mut Stated) -> Result<(), DecodeError> {
+        self.reduce()?;
+        self.market_members()?;
+        let cited = self.cited();
+        let target = self.take_listing()?;
+        let word = self.words.iter().find(|(slot, _)| *slot == "kind").map(|(_, word)| word.clone());
+        let Some(kind) = self.take_name("kind")? else {
+            return Err(self.refused("states no lifecycle kind".into()));
+        };
+        let Some(kind) = lifecycle_kind(&kind) else {
+            return Err(self.refused(format!("names a lifecycle kind {kind:?} the desk has none of")));
+        };
+        let Some(detail) = self.take_name("detail")?.or(word) else {
+            return Err(self.refused("states its lifecycle change in no words of the venue".into()));
+        };
+        let effective_at = self.take_instant("at")?;
+        out.cited.push(cited);
+        out.events.push(Event::LifecycleSignal { origin: self.frame.origin.to_owned(), target, kind, detail, effective_at });
         Ok(())
     }
 

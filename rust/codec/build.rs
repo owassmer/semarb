@@ -200,11 +200,21 @@ struct Shape {
     /// The record's conditions this place's token decides: each by its index and the values
     /// the declaration lists for it.
     conditions: Vec<(usize, Vec<String>)>,
-    /// The parameters this place's tokens are reduced into, across the arrays on the way.
-    reductions: Vec<String>,
+    /// The parameters this place's tokens are reduced into, across the arrays on the way, each
+    /// with how: the coarsest of decimals, or the one asset every token states.
+    reductions: Vec<(String, Reduce)>,
     /// The slots of events attached to the record that this place's token fills.
     attached: Vec<(String, String, Attached)>,
     withheld: bool,
+}
+
+/// How the tokens at a place under arrays reduce into one parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reduce {
+    /// The coarsest of decimals: the step every one of them divides.
+    Coarsest,
+    /// The one asset every token states; tokens that state two are refused.
+    One,
 }
 
 /// How a token fills a slot of an event attached to a record.
@@ -385,6 +395,18 @@ const EVENTS: &[(&str, &[(&str, SlotType)])] = &[
             ("side", SlotType::Name),
             ("price", SlotType::Decimal),
             ("size", SlotType::Decimal),
+        ],
+    ),
+    // A change in a listing's lifecycle as one frame states it: the listing, which change (by the
+    // venue's word for it, mapped to the desk's kinds), the venue's own word where no other place
+    // states the detail, and when it took effect where the venue states that.
+    (
+        "lifecycle",
+        &[
+            ("listing", SlotType::Agreement),
+            ("kind", SlotType::Name),
+            ("detail", SlotType::Name),
+            ("at", SlotType::Instant),
         ],
     ),
     // A public trade on a listing: the taker's side where the venue states it ("buy" or "sell"),
@@ -850,20 +872,25 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
     for stated in map.get("fields").and_then(Value::as_array).ok_or("no fields")? {
         let within = |why: &str| format!("field {stated}: {why}");
         if let Some(reduce) = stated.get("reduce") {
-            // The coarsest of the values at a place under arrays: the step every one of them
-            // divides, held to that when read.
+            // The tokens at a place under arrays as one parameter: the coarsest of decimals (the
+            // step every one of them divides, held to that when read), or the one asset every
+            // token states (a denomination the venue repeats on every level of a book).
             let at = path(stated.get("at").and_then(Value::as_str).ok_or(within("no path"))?)?;
             let states = stated.get("states").and_then(Value::as_str).ok_or(within("states no name"))?;
-            if reduce.as_str() != Some("coarsest")
-                || stated.get("as").and_then(Value::as_str) != Some("decimal")
-                || !at.iter().any(|step| match step {
-                    Step::Each => true,
-                    Step::Member(_) | Step::Index(_) => false,
-                })
-            {
-                return Err(within("a reduction is \"coarsest\" of decimals under an array"));
-            }
-            shape.at(&at).reductions.push(states.to_owned());
+            let under_array = at.iter().any(|step| match step {
+                Step::Each => true,
+                Step::Member(_) | Step::Index(_) => false,
+            });
+            let how = match (reduce.as_str(), stated.get("as").and_then(Value::as_str)) {
+                (Some("coarsest"), Some("decimal")) if under_array => Reduce::Coarsest,
+                (Some("one"), Some("asset")) if under_array => Reduce::One,
+                _ => {
+                    return Err(within(
+                        "a reduction is \"coarsest\" of decimals or \"one\" of assets, under an array",
+                    ))
+                }
+            };
+            shape.at(&at).reductions.push((states.to_owned(), how));
             continue;
         }
         let (at, field) = field(stated)?;
@@ -1154,8 +1181,12 @@ fn read_shape(
         };
         let _ = writeln!(out, "{pad}st.{read}({}, {index}, {var})?;", lit(slot));
     }
-    for states in &shape.reductions {
-        let _ = writeln!(out, "{pad}st.reduce_coarsest({}, {var})?;", lit(states));
+    for (states, how) in &shape.reductions {
+        let read = match how {
+            Reduce::Coarsest => "reduce_coarsest",
+            Reduce::One => "reduce_one",
+        };
+        let _ = writeln!(out, "{pad}st.{read}({}, {var})?;", lit(states));
     }
     for (event, slot, how) in &shape.attached {
         let (event, slot) = (lit(event), lit(slot));
@@ -1422,9 +1453,32 @@ fn write_record(out: &mut String, record: &Record) {
     for (event, slot, value) in &record.attached_constants {
         let _ = writeln!(out, "    st.event_constant({}, {}, {});", lit(event), lit(slot), lit(value));
     }
+    if matches!(record.declares, Declares::Agreement) && reduces_alone(&record.shape) {
+        let _ = writeln!(out, "    st.reduced_alone();");
+    }
     read_shape(out, 1, &record.shape, "r", &[], 0);
     let _ = writeln!(out, "    Ok(st)");
     let _ = writeln!(out, "}}");
+}
+
+/// Whether a shape states nothing but parameters reduced across arrays, and at least one.
+fn reduces_alone(shape: &Shape) -> bool {
+    fn states_other(shape: &Shape) -> bool {
+        !shape.fields.is_empty()
+            || shape.slot.is_some()
+            || !shape.addends.is_empty()
+            || !shape.attached.is_empty()
+            || shape.members.values().any(states_other)
+            || shape.each.as_deref().is_some_and(states_other)
+            || shape.positions.values().any(states_other)
+    }
+    fn reduces(shape: &Shape) -> bool {
+        !shape.reductions.is_empty()
+            || shape.members.values().any(reduces)
+            || shape.each.as_deref().is_some_and(reduces)
+            || shape.positions.values().any(reduces)
+    }
+    reduces(shape) && !states_other(shape)
 }
 
 /// Whether a record declares a listing's book.

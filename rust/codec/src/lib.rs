@@ -772,7 +772,8 @@ mod tests {
             if *f == q("10")
         ));
 
-        let pmus_trade = br#"{"trade":{"marketSlug":"slug-1","price":{"value":"0.52"},"quantity":"4","tradeId":"t1","side":"ORDER_SIDE_BUY"}}"#;
+        // The trade as PMUS's Markets WebSocket page states it: the taker's side is the side.
+        let pmus_trade = br#"{"requestId":"t","subscriptionType":"SUBSCRIPTION_TYPE_TRADE","trade":{"marketSlug":"slug-1","price":{"value":"0.52","currency":"USD"},"quantity":{"value":"4","currency":"USD"},"id":"t1","tradeTime":"2026-12-14T21:37:00Z","state":"TRADE_STATE_NEW","maker":{"side":"ORDER_SIDE_SELL","intent":"ORDER_INTENT_SELL_LONG"},"taker":{"side":"ORDER_SIDE_BUY","intent":"ORDER_INTENT_BUY_LONG"}}}"#;
         let tevs = declared_frame("polymarket-us", "ws/markets", "", 2, pmus_trade).expect("trade");
         assert!(matches!(
             tevs.as_slice(),

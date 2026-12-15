@@ -45,7 +45,6 @@ pub enum Reader {
     Orders,
     Positions,
     Rfqs,
-    WsMarkets,
     WsPrivate,
 }
 
@@ -58,7 +57,6 @@ impl Reader {
             "orders" => Self::Orders,
             "positions" => Self::Positions,
             "rfqs" => Self::Rfqs,
-            "ws_markets" => Self::WsMarkets,
             "ws_private" => Self::WsPrivate,
             _ => return None,
         })
@@ -72,10 +70,17 @@ impl Reader {
             Self::Orders => "orders",
             Self::Positions => "positions",
             Self::Rfqs => "rfqs",
-            Self::WsMarkets => "ws_markets",
             Self::WsPrivate => "ws_private",
         }
     }
+}
+
+/// Read one frame of Polymarket US's markets socket by its declared message,
+/// `polymarket-us.ws_markets`: a market's book, the currency its levels are
+/// priced in, its state, and its public trades.
+pub fn read_markets(channel: &str, account: &str, stream_id: u64, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+    let frame = crate::message::Frame { origin: ORIGIN, channel, account, stream_id };
+    crate::message::read(crate::message::Message::PolymarketUsWsMarkets, frame, payload).map(|stated| stated.events)
 }
 
 /// Decode one Polymarket US payload as the message its declaration names.
@@ -95,7 +100,6 @@ pub fn read(
         Reader::Orders => decode_orders(channel, account, &val),
         Reader::Positions => decode_positions(channel, account, &val),
         Reader::Rfqs => decode_rfqs(channel, &val),
-        Reader::WsMarkets => decode_ws_markets(channel, stream_id, &val),
         Reader::WsPrivate => decode_ws_private(channel, account, stream_id, payload, &val),
     }
 }
@@ -1643,139 +1647,6 @@ fn decode_positions(channel: &str, account: &str, val: &Value) -> Result<Vec<Eve
 /// currency declaration and a halt. Never classify by body prefix alone.
 pub fn public_market(origin:&str,channel:&str,account:&str,kind:u16)->bool {
     origin==ORIGIN && channel=="ws/markets" && account.is_empty() && kind==1
-}
-
-fn decode_ws_markets(
-    channel: &str,
-    stream_id: u64,
-    val: &Value,
-) -> Result<Vec<Event>, DecodeError> {
-    if let Some(md) = val.get("marketData") {
-        let slug = md
-            .get("marketSlug")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "marketData missing marketSlug"))?;
-        let bids = parse_pmus_book_levels(channel, md.get("bids").and_then(Value::as_array))?;
-        let asks = parse_pmus_book_levels(channel, md.get("offers").and_then(Value::as_array))?;
-        let seq = md
-            .get("sequence")
-            .or_else(|| val.get("sequence"))
-            .and_then(Value::as_u64);
-        let mut events = book_currency_event(channel, md, slug)?;
-        events.push(Event::BookSnapshot {
-            origin: ORIGIN.to_owned(),
-            stream_id,
-            listing: listing(slug),
-            extent: BookExtent::Full,
-            bids,
-            asks,
-            sequence: seq,
-        });
-        push_book_state(&mut events, md, slug);
-        return Ok(events);
-    }
-    if let Some(mdl) = val.get("marketDataLite") {
-        let slug = mdl
-            .get("marketSlug")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                DecodeError::new(ORIGIN, channel, "marketDataLite missing marketSlug")
-            })?;
-        let bids = parse_pmus_book_levels(channel, mdl.get("bids").and_then(Value::as_array))?;
-        let asks = parse_pmus_book_levels(channel, mdl.get("offers").and_then(Value::as_array))?;
-        let mut events = book_currency_event(channel, mdl, slug)?;
-        events.push(Event::BookSnapshot {
-            origin: ORIGIN.to_owned(),
-            stream_id,
-            listing: listing(slug),
-            extent: BookExtent::Top,
-            bids,
-            asks,
-            sequence: None,
-        });
-        push_book_state(&mut events, mdl, slug);
-        return Ok(events);
-    }
-    if let Some(tr) = val.get("trade") {
-        let slug = tr
-            .get("marketSlug")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "WS trade missing marketSlug"))?;
-        let px_v = tr
-            .get("price")
-            .and_then(|p| p.get("value"))
-            .or_else(|| tr.get("price"))
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "WS trade missing price"))?;
-        let qty_v = tr
-            .get("quantity")
-            .and_then(|q| q.get("value"))
-            .or_else(|| tr.get("quantity"))
-            .or_else(|| tr.get("qtyDecimal"))
-            .or_else(|| tr.get("qty"))
-            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "WS trade missing quantity"))?;
-        let price = parse_q_value(ORIGIN, channel, "trade.price", px_v)?;
-        let qty = parse_q_value(ORIGIN, channel, "trade.quantity", qty_v)?;
-        let trade_id = match tr
-            .get("tradeId")
-            .or_else(|| tr.get("id"))
-            .and_then(Value::as_str)
-        {
-            Some(s) => s.to_owned(),
-            None => String::new(),
-        };
-        let side_str = tr
-            .get("side")
-            .or_else(|| tr.get("taker").and_then(|t| t.get("side")))
-            .and_then(Value::as_str);
-        let side = match side_str {
-            Some("ORDER_SIDE_BUY") | Some("BUY") => Some(Side::Buy),
-            Some("ORDER_SIDE_SELL") | Some("SELL") => Some(Side::Sell),
-            Some("ORDER_SIDE_UNSPECIFIED") | None => None,
-            Some(other) => {
-                return Err(DecodeError::new(
-                    ORIGIN,
-                    channel,
-                    format!("unexpected PMUS WS trade side {other:?}"),
-                ))
-            }
-        };
-        let event_ts = tr
-            .get("executedTime")
-            .or_else(|| tr.get("tradeTime"))
-            .or_else(|| tr.get("timestamp"))
-            .or_else(|| tr.get("transactTime"))
-            .and_then(Value::as_str)
-            .and_then(|s| parse_rfc3339(ORIGIN, s));
-        return Ok(vec![Event::TradePrint {
-            origin: ORIGIN.to_owned(),
-            listing: listing(slug),
-            side,
-            price,
-            qty,
-            trade_id,
-            event_ts,
-            sending_ts: None,
-        }]);
-    }
-    if let Some(err) = val.get("error") {
-        return Err(DecodeError::new(
-            ORIGIN,
-            channel,
-            format!("PMUS WS error frame: {err}"),
-        ));
-    }
-    if val.get("heartbeat").is_some()
-        || val.get("subscription").is_some()
-        || val.get("subscribed").is_some()
-        || val.get("requestId").is_some()
-    {
-        return Ok(Vec::new());
-    }
-    Err(DecodeError::new(
-        ORIGIN,
-        channel,
-        format!("unhandled PMUS WS message: {val}"),
-    ))
 }
 
 fn decode_ws_private(

@@ -136,13 +136,7 @@ impl BookLane {
             }
             Direction::In if pmus => (
                 Footprint::Barrier,
-                Some(codec::pmus::read(
-                    codec::pmus::Reader::WsMarkets,
-                    channel,
-                    account,
-                    self.stream,
-                    payload,
-                )),
+                Some(codec::pmus::read_markets(channel, account, self.stream, payload)),
             ),
             Direction::In => {
                 let (keys, out) = self.codec.inbound(channel, payload);
