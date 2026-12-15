@@ -420,6 +420,12 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
         orders.push(peer);
     }
     let mut made = crate::Made {
+        clocks: clock_index.freeze(
+            &priced_market,
+            priced.cut,
+            &Default::default(),
+            &Default::default(),
+        ),
         plan: None,
         requests: orders.clone(),
         record: json!({
@@ -430,6 +436,10 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
         at_ns: Q::zero(),
         timing: Value::Null,
     };
+    assert_eq!(made.clocks.cut, snapshot.clocks.cut);
+    assert_ne!(made.clocks.revision, snapshot.clocks.revision);
+    assert!(crate::conditional::prepare(&mut made, &mut source, &mut snapshot).is_err());
+    made.clocks = snapshot.clocks.clone();
     crate::conditional::prepare(&mut made, &mut source, &mut snapshot).unwrap();
     let plan = made.plan.take().unwrap();
     let live_record = made.record.clone();
