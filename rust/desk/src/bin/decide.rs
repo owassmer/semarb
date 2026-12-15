@@ -4323,15 +4323,17 @@ mod tests {
             },
         );
         assert_eq!(listings.len(), 1);
+        let funding = desk::outcome::joint::FundingState::default();
+        let admissions = conditional::Selections::default();
         let price = |interrupted_branches: Vec<usize>, force_budget_hit: bool,
                      times: &InputTimes,
                      scoped: &Scoped,
                      prior: &CredalSet,
                      contingent: &[desk::outcome::observation::ConditionalLaw]| conditional::price(conditional::Pricing {
-            funding: &desk::outcome::joint::FundingState::default(),
+            funding: &funding,
             scoped,
             listings: &listings,
-            admissions: &conditional::Selections::default(),
+            admissions: &admissions,
             bankroll: &bankroll,
             credal: &desk::outcome::joint::LawBook::new(&prior.laws, &[]),
             rates: &rates,
@@ -4360,6 +4362,12 @@ mod tests {
         assert!(armed.requests[0].guards == contingent[0].guards);
         assert_eq!(armed.requests[0].deadline_monotonic_ns, contingent[0].valid_until_ns);
         assert_eq!(armed.branches[1]["refusal"], "shared exposure or depth");
+        // Same funding and rank. Reuse admission but bind new guard evidence.
+        let renewed = [branch(q(57, 100)), branch(q(58, 100))];
+        let fresh = price(vec![], false, &times, &scoped, &prior, &renewed);
+        assert!(armed.priced.joint.shares_exposure(&fresh.priced.joint));
+        assert_eq!(fresh.requests.len(), 1);
+        assert!(fresh.requests[0].guards == renewed[0].guards);
         let survivor = price(vec![0], false, &times, &scoped, &prior, &contingent);
         assert_eq!(survivor.requests.len(), 1);
         assert!(survivor.requests[0].guards == contingent[1].guards);
@@ -4420,7 +4428,12 @@ mod tests {
             upper: Q::one(),
         });
         let split = price(vec![], false, &times, &scoped, &measured, &bands);
+        assert!(!armed.priced.joint.shares_exposure(&split.priced.joint));
         assert_eq!(split.requests.len(), 2, "{:?}", split.branches);
+        let retained = price(vec![], false, &times, &scoped, &measured, &bands);
+        assert!(split.priced.joint.shares_exposure(&retained.priced.joint));
+        assert!(retained.requests == split.requests);
+        assert_eq!(retained.branches, split.branches);
         for (order, expected) in split.requests.iter().zip([10, 15]) {
             assert!(matches!(&order.act, Act::Enter { quantity, .. } if *quantity == Q::from_u64(expected)));
         }
