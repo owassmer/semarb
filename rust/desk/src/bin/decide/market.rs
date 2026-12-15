@@ -106,7 +106,7 @@ impl Feed {
                         tally.fills.print(&origin, scoped_key(listing.id()), taker, &price, &size);
                         tally
                             .rewards
-                            .print(&origin, &scoped_key(listing.id()), &price, &size);
+                            .print(&origin, &scoped_key(listing.id()), &price, &size, made.monotonic_ns);
                     }
                     Observed::Series(tick) => record(tick.made),
                     Observed::Origin { made, .. }
@@ -127,7 +127,13 @@ impl Feed {
         self.last_ns = last_ns;
         let folded = follower.folded();
         if overlaid.reread {
+            // A discontinuity cleared all trials. Only publications since
+            // the first retained print can start one, even on a full reread.
             for cell in folded.market.cells() {
+                let Some(book) = &cell.book else { continue };
+                if !tally.rewards.can_score(&cell.origin, book.updated_at.monotonic_ns) {
+                    continue;
+                }
                 tally
                     .rewards
                     .observe_book(folded, &cell.origin, &cell.listing);

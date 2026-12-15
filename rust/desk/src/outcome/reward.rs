@@ -915,7 +915,7 @@ pub struct Rewards {
     open: BTreeMap<Key, Windows>,
     pub kinds: BTreeMap<Kind, Count>,
     // Origins whose prints have been observed since the last interruption.
-    printed: BTreeSet<String>,
+    first_print_ns: BTreeMap<String, u64>,
     // Current refusal reason per program agreement key (idempotent across re-deliveries and
     // cleared if a waiting program later resolves).
     refused: BTreeMap<Key, String>,
@@ -1060,7 +1060,7 @@ impl Rewards {
             of_market: self.of_market.clone(),
             open: BTreeMap::new(),
             kinds: self.kinds.clone(),
-            printed: BTreeSet::new(),
+            first_print_ns: BTreeMap::new(),
             refused: self.refused.clone(),
         }
     }
@@ -1128,7 +1128,7 @@ impl Rewards {
                 ..
             } = event
             {
-                self.print(origin, &scoped_key(listing.id()), price, qty);
+                self.print(origin, &scoped_key(listing.id()), price, qty, now_ns);
             }
             if let Event::BookSnapshot {
                 origin, listing, ..
@@ -1154,7 +1154,7 @@ impl Rewards {
     /// A gap in the tape: every open window is let go uncounted.
     pub fn interrupt(&mut self) {
         self.open.clear();
-        self.printed.clear();
+        self.first_print_ns.clear();
     }
 
     fn venue_grid(
@@ -1177,6 +1177,12 @@ impl Rewards {
             }
             Err(_) => None,
         }
+    }
+
+    /// A gap clears open windows. Prints drained before a full reread
+    /// cannot retroactively start a trial on an older publication.
+    pub fn can_score(&self, origin: &str, book_ns: u64) -> bool {
+        self.first_print_ns.get(origin).is_some_and(|&start| start <= book_ns)
     }
 
     /// Score an actual cell publication at its own receipt time. A later
@@ -1207,6 +1213,9 @@ impl Rewards {
         now_ns: u64,
         at: &UtcInstant,
     ) {
+        if !self.can_score(origin, now_ns) {
+            return;
+        }
         let now = &at.ticks_ns().to_q();
         let Some(book) = view.market.book(origin, listing) else {
             self.refused.insert(
@@ -1269,8 +1278,8 @@ impl Rewards {
 
     /// A print on `market` at `origin`: every open window whose quote it traded at or through
     /// may have been filled by it.
-    pub fn print(&mut self, origin: &str, market: &Key, price: &Q, qty: &Q) {
-        self.printed.insert(origin.to_owned());
+    pub fn print(&mut self, origin: &str, market: &Key, price: &Q, qty: &Q, now_ns: u64) {
+        self.first_print_ns.entry(origin.to_owned()).or_insert(now_ns);
         if !qty.is_positive() {
             return;
         }
@@ -1318,7 +1327,7 @@ impl Rewards {
         // A window can open only after a print from this origin. An
         // interruption clears both the windows and the observed origins,
         // so the initial book reread has no trials to advance either.
-        if !self.printed.contains(origin) {
+        if !self.can_score(origin, now_ns) {
             return;
         }
         let bid_walk = walk(program, tick, true, bids);
@@ -1971,17 +1980,20 @@ mod tests {
         };
         let mut rewards = Rewards::default();
         rewards.state(id.clone(), p.clone());
-        rewards.print(origin, &market(), &bids[0].price, &bids[0].qty);
+        rewards.print(origin, &market(), &bids[0].price, &bids[0].qty, NS_PER_SECOND);
         score(&mut rewards, 1);
         assert!(!rewards.open.is_empty());
         rewards.interrupt();
         let mut fresh = rewards.counts();
-        rewards.print("another origin", &market(), &asks[0].price, &asks[0].qty);
+        rewards.print("another origin", &market(), &asks[0].price, &asks[0].qty, 3 * NS_PER_SECOND);
         score(&mut rewards, 3);
         assert!(rewards.open.is_empty());
         assert!(rewards.kinds.is_empty());
         for reader in [&mut rewards, &mut fresh] {
-            reader.print(origin, &market(), &asks[0].price, &asks[0].qty);
+            reader.print(origin, &market(), &asks[0].price, &asks[0].qty, 3 * NS_PER_SECOND);
+            score(reader, 2);
+            assert!(reader.open.is_empty());
+            assert!(reader.can_score(origin, 3 * NS_PER_SECOND));
             score(reader, 4);
             score(reader, 5);
         }
@@ -1998,7 +2010,7 @@ mod tests {
         let bids = [level(q(50, 100), 1000)];
         let asks = [level(q(52, 100), 1000)];
         let now = Q::from_u64(NS_PER_SECOND);
-        rewards.print("control", &market(), &q(51, 100), &Q::zero());
+        rewards.print("control", &market(), &q(51, 100), &Q::zero(), NS_PER_SECOND);
         for key in [&id, &other] {
             rewards.state(key.clone(), p.clone());
             rewards.score("control", key, &p, &cent(), &bids, &asks, NS_PER_SECOND, &now);
@@ -2027,7 +2039,7 @@ mod tests {
         let t = |k: u64| Q::from_u64(k * second);
         rewards.score("control", &id, &p, &cent(), &bids, &asks, second, &t(1));
         assert!(rewards.open.is_empty());
-        rewards.print("control", &market(), &q(51, 100), &Q::zero());
+        rewards.print("control", &market(), &q(51, 100), &Q::zero(), NS_PER_SECOND);
         rewards.score("control", &id, &p, &cent(), &bids, &asks, second, &t(1));
         // A second later the others at the bid have doubled: the quote's share is at least half.
         let doubled = [level(q(50, 100), 2000)];
@@ -2068,7 +2080,7 @@ mod tests {
         let two_seconds = rewards.kinds.get(&kind(true, 1)).unwrap();
         assert!(two_seconds.windows == 1 && two_seconds.retained == u128::from(GRID / 4 * 3));
         // A print at the offer may have filled the offers followed since: they retain nothing.
-        rewards.print("control", &market(), &q(52, 100), &Q::one());
+        rewards.print("control", &market(), &q(52, 100), &Q::one(), NS_PER_SECOND);
         rewards.score(
             "control",
             &id,
