@@ -2,6 +2,7 @@
 //! and scale-invariant empirical 1:1 return coherence. Zero static ticker,
 //! venue, or alias tables. None of these statistical relationships move
 //! collateral, convert cash, or remove a settlement world.
+use super::commitment::{identity, Commitment, Hash};
 use super::{f, instant_ns, q_f64, Law, Path, Series};
 use crate::outcome::upstream::Lognormal;
 use exact::{
@@ -368,6 +369,7 @@ struct Catalog {
 
 #[derive(Clone)]
 pub(super) struct Public {
+    commitment: Commitment,
     catalog: Arc<Catalog>,
     pub(super) discontinuity: u64,
     pub(super) aliases: super::maintenance::Signals<Vec<u8>>,
@@ -384,6 +386,39 @@ pub(super) struct Public {
     last_discovery: BTreeMap<Series, (i64, f64, u128)>,
 }
 
+type LeadId = (Series, String, Key);
+
+fn lead_id(tag: &[u8], (series, origin, key): &LeadId) -> Hash {
+    let mut h = identity(tag, series);
+    for part in [origin.as_bytes(), &key.0, &key.1] {
+        h.update(super::count(part.len()).to_le_bytes());
+        h.update(part);
+    }
+    h.finalize().into()
+}
+
+fn basis_value(b: &Basis) -> Hash {
+    let mut h = Sha256::new();
+    h.update(b.cut.to_le_bytes());
+    h.update(b.reference_ms.to_le_bytes());
+    for x in [b.price, b.reference, b.reference_error, b.error] {
+        h.update(x.to_le_bytes());
+    }
+    h.update(b.trials.to_le_bytes());
+    h.finalize().into()
+}
+
+fn coherence_value(c: &Coherence) -> Hash {
+    let mut h = Sha256::new();
+    h.update(c.cut.to_le_bytes());
+    h.update(c.last_ms.to_le_bytes());
+    h.update(c.last_ratio.to_le_bytes());
+    h.update(c.eproc.trials.to_le_bytes());
+    h.update(c.eproc.sum_r2.to_le_bytes());
+    h.update(c.eproc.sum_e2.to_le_bytes());
+    h.finalize().into()
+}
+
 impl Default for Public {
     fn default() -> Self {
         Self::new(0.0)
@@ -393,6 +428,7 @@ impl Default for Public {
 impl Public {
     pub(super) fn new(risk: f64) -> Self {
         Self {
+            commitment: Default::default(),
             catalog: Arc::default(),
             discontinuity: 0,
             aliases: Default::default(),
@@ -513,12 +549,25 @@ impl Public {
             self.leads.record(series);
             false
         };
-        self.basis.retain(|id, _| keep(id));
-        self.coherence.retain(|id, _| keep(id));
+        self.basis.retain(|id, b| {
+            let retained = keep(id);
+            if !retained && !b.eproc.refuted {
+                self.commitment.set(lead_id(b"basis", id), None);
+            }
+            retained
+        });
+        self.coherence.retain(|id, c| {
+            let retained = keep(id);
+            if !retained && c.is_promoted() {
+                self.commitment.set(lead_id(b"coherence", id), None);
+            }
+            retained
+        });
     }
 
     pub(super) fn reset_basis(&mut self) {
         self.discontinuity += 1;
+        self.commitment = Commitment::default();
         self.basis.clear();
         self.coherence.clear();
         self.opaque_last.clear();
@@ -569,57 +618,26 @@ impl Public {
 
     pub(super) fn digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"semarb:observation-public:v3");
+        h.update(b"semarb:observation-public:v4");
         h.update(self.nominations.to_le_bytes());
-        for ((series, origin, key), b) in &self.basis {
-            if b.eproc.refuted {
-                continue;
-            }
-            h.update(origin.len().to_le_bytes());
-            h.update(origin.as_bytes());
-            for field in [
-                &series.publisher.0,
-                &series.publisher.1,
-                &series.id,
-                &key.0,
-                &key.1,
-            ] {
-                h.update(field.len().to_le_bytes());
-                h.update(field);
-            }
-            h.update(b.cut.to_le_bytes());
-            h.update(b.reference_ms.to_le_bytes());
-            h.update(b.price.to_le_bytes());
-            h.update(b.reference.to_le_bytes());
-            h.update(b.reference_error.to_le_bytes());
-            h.update(b.error.to_le_bytes());
-            h.update(b.trials.to_le_bytes());
-        }
-        for ((series, origin, key), c) in &self.coherence {
-            if !c.is_promoted() {
-                continue;
-            }
-            h.update(b"coh");
-            h.update(origin.len().to_le_bytes());
-            h.update(origin.as_bytes());
-            for field in [
-                &series.publisher.0,
-                &series.publisher.1,
-                &series.id,
-                &key.0,
-                &key.1,
-            ] {
-                h.update(field.len().to_le_bytes());
-                h.update(field);
-            }
-            h.update(c.cut.to_le_bytes());
-            h.update(c.last_ms.to_le_bytes());
-            h.update(c.last_ratio.to_le_bytes());
-            h.update(c.eproc.trials.to_le_bytes());
-            h.update(c.eproc.sum_r2.to_le_bytes());
-            h.update(c.eproc.sum_e2.to_le_bytes());
-        }
+        h.update(self.commitment.root());
         h.finalize().into()
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_commitment(&self) {
+        let mut cold = Commitment::default();
+        for (id, c) in self.coherence.iter().rev() {
+            if c.is_promoted() {
+                cold.set(lead_id(b"coherence", id), Some(coherence_value(c)));
+            }
+        }
+        for (id, b) in self.basis.iter().rev() {
+            if !b.eproc.refuted {
+                cold.set(lead_id(b"basis", id), Some(basis_value(b)));
+            }
+        }
+        assert_eq!(cold.root(), self.commitment.root());
     }
 
     fn declared_books_for(
@@ -791,10 +809,12 @@ impl Public {
                 if t.cut >= cut || t.wall_ns > stamp.wall_ns || t.value <= 0.0 {
                     continue;
                 }
-                let basis = self.basis.entry((series.clone(), origin, key)).or_default();
+                let id = (series.clone(), origin, key);
+                let basis = self.basis.entry(id.clone()).or_default();
                 if basis.cut != 0 && basis.reference_ms >= at_ms {
                     continue;
                 }
+                let was_live = !basis.eproc.refuted;
                 let ratio = t.value / spot;
                 if basis.price > 0.0 {
                     let residual = (ratio / basis.price).ln();
@@ -810,6 +830,12 @@ impl Public {
                 basis.reference = spot;
                 basis.price = ratio;
                 basis.cut = t.cut;
+                if was_live {
+                    self.commitment.set(
+                        lead_id(b"basis", &id),
+                        (!basis.eproc.refuted).then(|| basis_value(basis)),
+                    );
+                }
             }
             // A nominating return contributes zero wealth. All later
             // publications score an existing hypothesis, even on quiet books.
@@ -850,6 +876,7 @@ impl Public {
                     let coh_key = (series.clone(), origin, key);
                     if let Some(coh) = self.coherence.get_mut(&coh_key) {
                         if !coh.eproc.refuted && (coh.cut == 0 || coh.last_ms < at_ms) {
+                            let was_live = coh.is_promoted();
                             if coh.last_spot > 0.0 && coh.last_ratio > 0.0 {
                                 let r = (spot / coh.last_spot).ln();
                                 let old_b = coh.last_ratio * coh.last_spot;
@@ -860,6 +887,13 @@ impl Public {
                             coh.cut = t.cut;
                             coh.last_spot = spot;
                             coh.last_ratio = ratio;
+                            let promoted = coh.is_promoted();
+                            if promoted || was_live {
+                                self.commitment.set(
+                                    lead_id(b"coherence", &coh_key),
+                                    promoted.then(|| coherence_value(coh)),
+                                );
+                            }
                         }
                     } else {
                         let previous = self.opaque_last.insert(coh_key.clone(), (at_ms, t.value));

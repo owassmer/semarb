@@ -56,6 +56,7 @@ use std::collections::BTreeMap;
 use view::encoding::Encoded;
 use view::{scoped_key, terms::Fixing, Event, Key};
 
+mod commitment;
 mod delta;
 mod drivers;
 mod graph;
@@ -1315,6 +1316,7 @@ fn statistic(label: &str) -> Option<Statistic> {
 /// The observation head.
 #[derive(Clone)]
 pub struct Head {
+    commitment: commitment::Commitment,
     outputs: maintenance::Engine,
     signals: maintenance::Signals,
     plans: plans::Plans,
@@ -1339,6 +1341,7 @@ impl Head {
     /// half for publication forecasts and half for adaptive relationship discovery.
     pub fn new(risk: &Q) -> Self {
         Self {
+            commitment: Default::default(),
             outputs: maintenance::Engine::default(),
             signals: maintenance::Signals::default(),
             plans: plans::Plans::default(),
@@ -1399,10 +1402,9 @@ impl Head {
         if party == series.publisher {
             if ns.rem_euclid(1_000_000) == 0 {
                 self.bind(event, &series, unit);
-                self.paths
-                    .entry(series)
-                    .or_default()
-                    .note(at_ms, &unit.quantity(value));
+                let path = self.paths.entry(series.clone()).or_default();
+                path.note(at_ms, &unit.quantity(value));
+                self.commitment.path(&series, path);
             }
         } else if let Some(stat) = statistic(stream_label) {
             let program = Program {
@@ -1463,13 +1465,14 @@ impl Head {
             self.signals.record(&series);
             let next = count(self.agreement.len());
             let key = (series, program.seconds, program.closure);
-            let agreement = self.agreement.entry(key).or_insert_with(|| Agreement {
+            let agreement = self.agreement.entry(key.clone()).or_insert_with(|| Agreement {
                 first: next,
                 ..Agreement::default()
             });
             // A statement whose rounding is not stated cannot be held to the mean exactly.
             let Some(places) = program.places else {
                 agreement.unstated += 1;
+                self.commitment.agreement(&key, agreement);
                 continue;
             };
             let (first, last) = program.window_bounds();
@@ -1482,6 +1485,7 @@ impl Head {
                 agreement.misses += miss;
                 agreement.last_sample_ms = Some(last);
             }
+            self.commitment.agreement(&key,agreement);
         }
         self.pending = keep;
     }
@@ -1560,6 +1564,7 @@ impl Head {
     /// Snapshot of recorded paths and calibration state for passing off the tally thread.
     pub fn snapshot(&self) -> Self {
         Self {
+            commitment: self.commitment.clone(),
             outputs: self.outputs.clone(),
             signals: self.signals.clone(),
             plans: self.plans.clone(),
@@ -1580,30 +1585,10 @@ impl Head {
     /// A digest of the head's recorded paths and measurement counts for deterministic replay.
     pub fn digest(&self) -> [u8; 32] {
         let mut h = crate::markout::Sha256::new();
-        h.update(b"semarb:observation-head:v5");
+        h.update(b"semarb:observation-head:v6");
         h.update(self.public.digest());
         h.update(self.evidence.clone().finalize());
-        for (series, path) in &self.paths {
-            crate::markout::field(&mut h, &series.publisher.0);
-            crate::markout::field(&mut h, &series.publisher.1);
-            crate::markout::field(&mut h, &series.id);
-            h.update(count(path.len()).to_le_bytes());
-            if let Some(last) = path.last_ms() {
-                h.update(last.to_le_bytes());
-            }
-            h.update(path.conflicts.to_le_bytes());
-        }
-        for ((series, seconds, closure), a) in &self.agreement {
-            crate::markout::field(&mut h, &series.publisher.0);
-            crate::markout::field(&mut h, &series.publisher.1);
-            crate::markout::field(&mut h, &series.id);
-            h.update(seconds.to_le_bytes());
-            h.update([u8::from(*closure == Closure::StartOpenEndClosed)]);
-            h.update(a.compared.to_le_bytes());
-            h.update(a.disagreed.to_le_bytes());
-            h.update(a.trials.to_le_bytes());
-            h.update(a.misses.to_le_bytes());
-        }
+        h.update(self.commitment.root());
         h.finalize()
     }
 
