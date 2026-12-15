@@ -20,6 +20,7 @@ use std::sync::Arc;
 use codec::message::books::BookReader;
 use intake::guards::GuardBook;
 use tape::shm::cells::{Cells, NOT_INTEGER};
+use tape::shm::changes::{Change, Made};
 use view::OriginState;
 
 use crate::AsyncTapeSink;
@@ -57,6 +58,8 @@ pub(crate) struct SocketCells {
     /// The receipt the socket last read, and its stamp: where a retirement is stamped.
     last: (u64, tape::clock::Stamp),
     refused: bool,
+    /// The cells written for the receipt being read, published to the change feed as one run.
+    run: Vec<Change>,
 }
 
 impl SocketCells {
@@ -77,6 +80,7 @@ impl SocketCells {
             asks: Vec::new(),
             last: (0, tape::clock::Stamp { wall_ns: 0, monotonic_ns: 0 }),
             refused: false,
+            run: Vec::new(),
         })
     }
 
@@ -95,6 +99,20 @@ impl SocketCells {
             self.publish(*place);
         }
         self.changed = changed;
+        self.publish_run();
+    }
+
+    /// Publish the cells written for the receipt last read, as one run of the change feed.
+    fn publish_run(&mut self) {
+        let (receipt, stamp) = self.last;
+        let made = Made { receipt, stream_id: self.stream_id, wall_ns: stamp.wall_ns, monotonic_ns: stamp.monotonic_ns };
+        if let Err(why) = self.cells.changes().publish(made, &self.run) {
+            if !self.refused {
+                eprintln!("capture: change feed: {}'s changes at {receipt} were not published: {why}", self.origin);
+                self.refused = true;
+            }
+        }
+        self.run.clear();
     }
 
     /// The slot this socket writes the book at `place` in, where it writes it.
@@ -140,12 +158,15 @@ impl SocketCells {
         let Some(slot) = self.claim(place) else { return };
         let Some((listing, book)) = self.reader.books().get(place) else { return };
         let (receipt, stamp) = self.last;
-        let cell = intake::book_cells::cell_of(book, receipt, stamp, &mut self.bids, &mut self.asks);
+        let cell = intake::book_cells::cell_of(book, receipt, stamp, self.stream_id, &mut self.bids, &mut self.asks);
         let (flags, bid_scales, ask_scales) = (cell.flags, cell.bid_scales, cell.ask_scales);
-        if let Err(why) = self.cells.write(slot, &cell) {
-            if !self.refused {
-                eprintln!("capture: book cells: {} {:?} was not written: {why}", self.origin, String::from_utf8_lossy(listing.id().code()));
-                self.refused = true;
+        match self.cells.write(slot, &cell) {
+            Ok(cell_seq) => self.run.push(Change::Book { slot, cell_seq }),
+            Err(why) => {
+                if !self.refused {
+                    eprintln!("capture: book cells: {} {:?} was not written: {why}", self.origin, String::from_utf8_lossy(listing.id().code()));
+                    self.refused = true;
+                }
             }
         }
         // A book whose figures are no 64-bit decimals is checked by the lane on the fold's exact
@@ -177,6 +198,7 @@ impl SocketCells {
             }
             self.publish(place);
         }
+        self.publish_run();
     }
 
     /// The socket closed: it holds none of its books, their cells read as no book, and each
@@ -199,6 +221,7 @@ impl SocketCells {
                 *claim = Claim::Unasked;
             }
         }
+        self.publish_run();
     }
 }
 

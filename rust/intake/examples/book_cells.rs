@@ -131,7 +131,7 @@ fn main() -> ExitCode {
                     socket.reader.books_mut().retire_all();
                     for (place, slot) in &socket.slots {
                         if let (Some(slot), Some((_, book))) = (slot, socket.reader.books().get(*place)) {
-                            let cell = cell_of(book, env.seq.0, env.stamp, &mut bids, &mut asks);
+                            let cell = cell_of(book, env.seq.0, env.stamp, *stream_id, &mut bids, &mut asks);
                             if let Err(why) = cells.write(*slot, &cell) {
                                 eprintln!("book_cells: write: {why}");
                                 return ExitCode::from(1);
@@ -178,7 +178,7 @@ fn main() -> ExitCode {
             };
             let Some(slot) = slot else { continue };
             let start = Instant::now();
-            let cell = cell_of(book, env.seq.0, env.stamp, &mut bids, &mut asks);
+            let cell = cell_of(book, env.seq.0, env.stamp, *stream_id, &mut bids, &mut asks);
             let wrote = cells.write(slot, &cell);
             let took = start.elapsed();
             if let Err(why) = wrote {

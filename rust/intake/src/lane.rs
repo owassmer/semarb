@@ -13,7 +13,8 @@ use view::encoding::Encoded;
 use exact::instant::UtcInstant;
 use exact::name::{Party, Quantity};
 use exact::num::{Int, Mag, Sign, Q};
-use tape::shm::cells::{Cells as BookCells, SeriesValue, SeriesWriter, NOT_INTEGER, NO_VALID_TIME};
+use tape::shm::cells::{Cells as BookCells, SeriesValue, NOT_INTEGER, NO_STREAM, NO_VALID_TIME};
+use tape::shm::changes::{Change, Made};
 use view::{Event, Folded, Lane, Market, Op, Stamp, Transition, View};
 
 use crate::guards::GuardBook;
@@ -31,18 +32,20 @@ pub struct MarketLane {
 
 /// What the lane publishes in shared memory. The sockets that hold the books write their cells;
 /// the lane writes the two marks it alone knows of, each origin's halt and each listing's end,
-/// and every published series' latest value.
+/// and the latest value of every series a step states, beside them in the same cells.
 struct Cells {
     books: Arc<BookCells>,
-    series: SeriesWriter,
     refused: bool,
+    /// What the step being published changed, published to the change feed as one run.
+    run: Vec<Change>,
 }
 
 impl Cells {
     /// Publish a series' value as the step at `cut` stated it.
-    fn tick(&mut self, party: &Party, quantity: &Quantity, value: &Q, valid_at: Option<&UtcInstant>, cut: u64, stamp: Stamp) {
+    #[allow(clippy::too_many_arguments)]
+    fn tick(&mut self, party: &Party, quantity: &Quantity, label: &str, value: &Q, valid_at: Option<&UtcInstant>, cut: u64, stamp: Stamp) {
         let (party, quantity) = (party.id(), quantity.id());
-        let slot = match self.series.slot((party.registry(), party.code()), (quantity.registry(), quantity.code())) {
+        let slot = match self.books.series((party.registry(), party.code()), (quantity.registry(), quantity.code()), label.as_bytes()) {
             Ok(slot) => slot,
             Err(why) => {
                 if !self.refused {
@@ -64,10 +67,12 @@ impl Cells {
             },
             Some(Int::Of { sign: Sign::Neg, .. }) | None => (0, NO_VALID_TIME),
         };
-        self.series.write(
+        // A value a step stated: no socket's stream wrote it here.
+        let cell_seq = self.books.write_series(
             slot,
-            &SeriesValue { value: units, scale, flags: exact | timed, valid_ns, receipt: cut, wall_ns: stamp.wall_ns, monotonic_ns: stamp.monotonic_ns, seq: 0 },
+            &SeriesValue { value: units, scale, flags: exact | timed | NO_STREAM, valid_ns, receipt: cut, wall_ns: stamp.wall_ns, monotonic_ns: stamp.monotonic_ns, stream_id: 0, seq: 0 },
         );
+        self.run.push(Change::Series { slot, cell_seq });
     }
 
     /// Publish what `transition` changed that the lane alone knows: each series value it stated,
@@ -77,21 +82,35 @@ impl Cells {
         let (cut, stamp) = (transition.cut, transition.stamp);
         for op in &transition.ops {
             let Op::Apply { event, .. } = op else { continue };
-            if let Event::StreamTick { party, quantity, value, valid_at, .. } = event {
-                self.tick(party, quantity, value, valid_at.as_ref(), cut, stamp);
+            if let Event::StreamTick { party, quantity, stream_label, value, valid_at, .. } = event {
+                self.tick(party, quantity, stream_label, value, valid_at.as_ref(), cut, stamp);
             } else if let Event::Maintenance { origin, active } = event {
-                if let Err(why) = self.books.origin(origin, lane.origin(origin).epoch, *active) {
-                    if !self.refused {
-                        eprintln!("capture: book cells: {origin}'s halt has no mark: {why}");
-                        self.refused = true;
+                match self.books.origin(origin, lane.origin(origin).epoch, *active) {
+                    Ok((slot, cell_seq)) => self.run.push(Change::Origin { slot, cell_seq }),
+                    Err(why) => {
+                        if !self.refused {
+                            eprintln!("capture: book cells: {origin}'s halt has no mark: {why}");
+                            self.refused = true;
+                        }
                     }
                 }
             }
             if let Some(listing) = event.ends() {
                 let id = listing.id();
-                self.books.end_listing(id.registry(), id.code());
+                for slot in self.books.end_listing(id.registry(), id.code()) {
+                    self.run.push(Change::Ended { slot });
+                }
             }
         }
+        // What this step changed, as one run: no socket read it, so no stream is stated.
+        let made = Made { receipt: cut, stream_id: 0, wall_ns: stamp.wall_ns, monotonic_ns: stamp.monotonic_ns };
+        if let Err(why) = self.books.changes().publish(made, &self.run) {
+            if !self.refused {
+                eprintln!("capture: change feed: the changes of step {cut} were not published: {why}");
+                self.refused = true;
+            }
+        }
+        self.run.clear();
     }
 }
 
@@ -120,10 +139,11 @@ impl MarketLane {
     }
 
     /// From the next step on, put each origin's halt and each listing's end beside `books`'
-    /// cells, which the sockets that hold the books write, and publish every series' value into
-    /// `series`, where the guards, the quoter and decide read them in shared memory. Set once.
-    pub fn publish_cells(&self, books: Arc<BookCells>, series: SeriesWriter) {
-        let cells = Cells { books, series, refused: false };
+    /// cells, which the sockets that hold the books write, and every series value a step states
+    /// in its own cell among them, where the guards, the quoter and decide read them in shared
+    /// memory. Set once.
+    pub fn publish_cells(&self, books: Arc<BookCells>) {
+        let cells = Cells { books, refused: false, run: Vec::new() };
         // A second writer is refused; the first stands, and capture gives one.
         let _ = self.cells.set(Mutex::new(cells));
     }
@@ -220,12 +240,11 @@ mod tests {
     #[test]
     fn the_lane_marks_an_origins_halt_and_a_listings_end_beside_the_books_and_publishes_series() {
         let file = std::env::temp_dir().join(format!("semarb-lane-cells-{}", std::process::id()));
-        let series_file = file.with_extension("series");
         let books = Arc::new(BookCells::create(&file, 1).expect("cells"));
         let lane = MarketLane::new(Market::default(), &View::default(), 0);
-        lane.publish_cells(Arc::clone(&books), SeriesWriter::create(&series_file, 4, 1).expect("series"));
+        lane.publish_cells(Arc::clone(&books));
         // The sockets write the books.
-        let book = CellBook { book_sequence: 41, receipt: 5, epoch: 0, wall_ns: 5_000, monotonic_ns: 5, bid_scales: (0, 0), ask_scales: (0, 0), flags: 0, bids: &[(40, 10)], asks: &[(45, 7)] };
+        let book = CellBook { book_sequence: 41, receipt: 5, epoch: 0, wall_ns: 5_000, monotonic_ns: 5, stream_id: 77, bid_scales: (0, 0), ask_scales: (0, 0), flags: 0, bids: &[(40, 10)], asks: &[(45, 7)] };
         let a = books.slot("kalshi", b"kalshi market", b"A").expect("slot");
         let x = books.slot("okx", b"okx instrument", b"X").expect("slot");
         books.write(a, &book).expect("write");
@@ -266,14 +285,27 @@ mod tests {
             valid_at: None,
         });
         lane.apply(&step(9, vec![brti]));
-        let mut series = tape::shm::cells::SeriesReader::open(&series_file).expect("series reader");
-        let slot = series.slot((b"party", b"cf benchmarks"), (b"quantity", b"BRTI")).expect("BRTI has a cell");
+        let slot = reader.series((b"party", b"cf benchmarks"), (b"quantity", b"BRTI"), b"BRTI").expect("BRTI has a cell");
         let mut value = SeriesValue::default();
-        assert!(series.read(slot, &mut value));
+        assert!(reader.read_series(slot, &mut value));
         assert_eq!((value.value, value.scale, value.receipt, value.wall_ns, value.monotonic_ns), (10_123_456, 2, 9, 9_000, 9));
-        assert_eq!(value.flags, NO_VALID_TIME, "the publisher stated no time");
-        let _ = std::fs::remove_file(&series_file);
+        assert_eq!(value.flags, NO_VALID_TIME | NO_STREAM, "the publisher stated no time, and no socket wrote it");
+        // Each step's marks and values are on the change feed as that step's run, with no stream.
+        let mut feed = tape::shm::changes::ChangesReader::open_oldest(&file.with_extension("changes")).expect("the change feed");
+        let mut out = Vec::new();
+        let mut runs = Vec::new();
+        while feed.next(&mut out) == Ok(true) {
+            runs.push((out[0].made.receipt, out.iter().map(|taken| taken.change).collect::<Vec<_>>()));
+            assert!(out.iter().all(|taken| taken.made.stream_id == 0 && taken.made.receipt == out[0].made.receipt));
+        }
+        let origin = books.origin("kalshi", 0, false).expect("the origin's slot").0;
+        assert_eq!(runs.len(), 4, "one run for each step that changed a cell: {runs:?}");
+        assert!(matches!(runs[0].1[..], [tape::shm::changes::Change::Origin { slot, .. }] if slot == origin) && runs[0].0 == 6, "the halt: {:?}", runs[0]);
+        assert!(matches!(runs[1].1[..], [tape::shm::changes::Change::Origin { slot, .. }] if slot == origin) && runs[1].0 == 7, "its end: {:?}", runs[1]);
+        assert!(matches!(runs[2].1[..], [tape::shm::changes::Change::Ended { slot }] if slot == a) && runs[2].0 == 8, "the listing's end: {:?}", runs[2]);
+        assert!(matches!(runs[3].1[..], [tape::shm::changes::Change::Series { slot: s, .. }] if s == slot) && runs[3].0 == 9, "the series: {:?}", runs[3]);
         let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(file.with_extension("changes"));
         for kind in ['d', 'n', 'l'] {
             let _ = std::fs::remove_file(format!("{}.{kind}0", file.display()));
         }

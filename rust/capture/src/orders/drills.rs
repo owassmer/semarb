@@ -3761,6 +3761,8 @@ mod plane1_custody_drills {
                 epoch: 0,
                 wall_ns: snap_env.stamp.wall_ns,
                 monotonic_ns: snap_env.stamp.monotonic_ns,
+                // The socket the snapshot's frame came on, as the auditor's replay states it.
+                stream_id: 7,
                 bid_scales: (2, 0),
                 ask_scales: (2, 0),
                 flags: 0,
@@ -4063,6 +4065,8 @@ mod plane1_custody_drills {
                 epoch: 0,
                 wall_ns: snap_env.stamp.wall_ns,
                 monotonic_ns: snap_env.stamp.monotonic_ns,
+                // The socket the snapshot's frame came on, as the auditor's replay states it.
+                stream_id: 7,
                 bid_scales: (0, 0),
                 ask_scales: (0, 0),
                 flags: NO_BOOK,
