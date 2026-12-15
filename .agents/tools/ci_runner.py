@@ -13,7 +13,7 @@ zero weakening of any check.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -282,12 +282,15 @@ class LaneStop:
 
     def red(self, label: str, exit_code: int) -> bool:
         """Record a red step; returns True when this step is the one that stops the job."""
+        return self.stop(f"{label} exited {exit_code}")
+
+    def stop(self, reason: str) -> bool:
         if not self.enabled:
             return False
         with self._lock:
             if self.reason is not None:
                 return False
-            self.reason = f"{label} exited {exit_code}"
+            self.reason = reason
             procs = list(self._procs)
         for proc in procs:
             _signal_group(proc, signal.SIGTERM)
@@ -1015,6 +1018,29 @@ def publish_release_gate_binaries(
     return published
 
 
+class ReleaseWaiting(Exception):
+    """The branch check yielded its slot. No verdict was produced."""
+
+
+def yield_branch_to_release(job, stop, lanes):
+    """An ordinary speculative run may yield to an urgent shipping job.
+
+    All four futures share one stop token. The pool joins their subprocesses
+    before the daemon returns the original request to the queue.
+    """
+    if not stop.enabled or not already_in_integration_candidate(job):
+        return None
+    while wait(lanes, timeout=1).not_done and stop.reason is None:
+        for _, queued in _read_queue():
+            urgent = (queued.get("mode") == "release-gate" and queued.get("merge")
+                      and queue_rank(queued)[0] < 0)
+            if (urgent or is_next_land(queued)) and held_by(queued) is None:
+                if stop.stop(f"yield to release {queued['sha']}"):
+                    return queued["sha"]
+                return None
+    return None
+
+
 def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
     sha = str(job["sha"])
     mode = str(job.get("mode", "fast"))
@@ -1398,6 +1424,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             f_tests = pool.submit(lane_tests)
             f_formal = pool.submit(lane_formal)
             f_python = pool.submit(lane_python)
+            yielded = yield_branch_to_release(job, stop, [f_clippy, f_tests, f_formal, f_python])
             res_clippy = f_clippy.result()
             res_tests = f_tests.result()
             res_formal = f_formal.result()
@@ -1410,6 +1437,8 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             "python": res_python,
             "shm": shm_guard(shm_before),
         }
+        if yielded and lanes["shm"]["exit_code"] == 0:
+            raise ReleaseWaiting(yielded)
         outcome = lane_outcome(lanes, stop)
         exit_code = outcome["exit_code"]
         verdict = {
@@ -2119,7 +2148,7 @@ def queue_rank(data: dict[str, Any]) -> tuple[int, int]:
     `--next` is the release lane: a change the live desk is waiting for, which the integrator
     sends to gate alone and ahead of everything queued (twice on 14 Dec a release stack waited
     behind ordinary batches until the queue was held by hand: avior's at 17:27Z, liesma's at
-    18:41Z, room #2755). A running gate finishes before the lane takes over. A
+    18:41Z, room #2755). A running gate finishes before the lane takes over; speculative branch checks yield. A
     build is about a minute of compile that moves no ref, and a
     read of a real tape waits on its binary; ranked behind lands, three builds waited 75-85 minutes
     on 14 Dec while every new land entered ahead of them (room #2622)."""
@@ -2445,7 +2474,13 @@ def daemon_loop(idle_exit_s: int) -> int:
             if mode_key == LAND_MODE:
                 run_land_batch([data for _, data in batch])
             elif mode_key in PER_COMMIT_MODES:
-                run_per_commit_job(job)
+                try:
+                    run_per_commit_job(job)
+                except ReleaseWaiting as waiting:
+                    os.replace(in_prog_path, job_path)
+                    ACTIVE_JOB.unlink(missing_ok=True)
+                    print(json.dumps({"requeued": sha, "yielded_to": str(waiting)}), flush=True)
+                    continue
             else:
                 run_ci_job(job)
             in_prog_path.unlink(missing_ok=True)

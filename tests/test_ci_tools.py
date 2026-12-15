@@ -1670,3 +1670,21 @@ def test_release_submissions_join_only_a_gate_covering_their_request(tmp_path, m
     assert runner.enqueue_job(other)["state"] == "queued"
     wip = dict(job, ref="refs/ci/wip-20079593507e", merge=False, priority=2)
     assert runner.queue_rank(other) < runner.queue_rank(wip)
+
+
+def test_shipping_job_reclaims_the_slot_from_a_running_branch(tmp_path, monkeypatch):
+    runner = _load("ci_runner")
+    monkeypatch.setattr(runner, "QUEUE_DIR", tmp_path)
+    monkeypatch.setattr(runner, "HOLDS_DIR", tmp_path / "holds")
+    release = {"sha": "b" * 40, "mode": "release-gate", "priority": -1, "merge": True}
+    runner.atomic_write_json(tmp_path / "release.json", release)
+    branch = {"sha": "a" * 40, "mode": "release", "priority": 2}
+    stop = runner.LaneStop(enabled=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        lane = pool.submit(runner.run_step, _sh("sleep 20"), cwd=tmp_path, env=os.environ.copy(),
+                           log_path=tmp_path / "build.log", stop=stop)
+        for protected in (release, dict(branch, priority=0), dict(branch, force=True)):
+            assert runner.yield_branch_to_release(protected, stop, [lane]) is None
+        assert runner.yield_branch_to_release(branch, stop, [lane]) == release["sha"]
+        assert lane.result(timeout=5)["stopped"] == stop.reason
+    assert (tmp_path / "release.json").exists()
