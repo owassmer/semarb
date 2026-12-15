@@ -49,7 +49,7 @@ use wire::ws::{WsConnection, WsMessage};
 
 use crate::governing::GoverningQueue;
 use crate::governor::{Priority, RateGovernor};
-use crate::{AsyncTapeSink, HandleGuard, StopSignal, TwsConfig};
+use crate::{ArrivalClock, AsyncTapeSink, HandleGuard, StopSignal, TwsConfig};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -449,32 +449,15 @@ fn append_with_known_class(
 }
 
 fn append_or_stop(sink: &AsyncTapeSink, stop: &StopSignal, record: Record) -> bool {
-    append_arrived(sink, stop, None, record)
+    append_stamped(sink, stop, clock::now(), record)
 }
 
-/// Append a record read from a connection whose last byte the kernel received at
-/// `arrived_wall_ns`, where it said ([`AsyncTapeSink::arrived`]).
-fn append_arrived(
+fn append_stamped(
     sink: &AsyncTapeSink,
     stop: &StopSignal,
-    arrived_wall_ns: Option<u64>,
+    stamp: clock::Stamp,
     record: Record,
 ) -> bool {
-    let stamp = match &record {
-        Record::Frame {
-            origin,
-            direction: Direction::In,
-            ..
-        } => sink.arrived(origin, clock::now(), arrived_wall_ns),
-        Record::Frame { .. }
-        | Record::Began { .. }
-        | Record::Stopped { .. }
-        | Record::Word { .. }
-        | Record::OrderIntent { .. }
-        | Record::OrderOutcome { .. }
-        | Record::Forecast { .. }
-        | Record::EconomicDecision { .. } => clock::now(),
-    };
     let class = match &record {
         Record::Frame {
             origin,
@@ -582,10 +565,12 @@ fn record_http_body(
     kind: u16,
     payload: Vec<u8>,
 ) -> bool {
-    append_arrived(
+    // HTTP issues the next request only after consuming this entire response.
+    let stamp = sink.arrived(origin, clock::now(), arrived_wall_ns, &mut ArrivalClock::default());
+    append_stamped(
         sink,
         stop,
-        arrived_wall_ns,
+        stamp,
         Record::Frame {
             stream_id,
             origin: origin.to_owned(),
@@ -1873,6 +1858,7 @@ fn sync_ws_symbol_diff(
 struct LiveWsConn {
     messages: Messages,
     ws: WsConnection,
+    arrivals: ArrivalClock,
     _guard: Option<HandleGuard>,
     _route: Option<RouteWatch>,
     stream_id: u64,
@@ -2041,6 +2027,7 @@ fn dial_nonblocking_ws(
     Ok(LiveWsConn {
         messages,
         ws,
+        arrivals: ArrivalClock::default(),
         _guard: handle_guard,
         _route: route,
         stream_id,
@@ -2600,7 +2587,9 @@ pub fn run_dynamic_ws_pool(
             if let Some(ref mut c) = slots[idx].conn {
                 match c.ws.read_turn(&mut msg_buf, clock::now) {
                     Ok(batch_stamp) => {
-                        let batch_stamp = sink.arrived(&origin, batch_stamp, c.ws.arrived_wall_ns());
+                        let batch_stamp = sink.arrived(
+                            &origin, batch_stamp, c.ws.arrived_wall_ns(), &mut c.arrivals,
+                        );
                         if !msg_buf.is_empty() {
                             c.last_activity = Instant::now();
                             for msg in msg_buf.drain(..) {
@@ -2859,7 +2848,9 @@ pub fn run_sharded_ws_worker(
                 msg_buf.clear();
                 match conn.ws.read_turn(&mut msg_buf, clock::now) {
                     Ok(batch_stamp) => {
-                        let batch_stamp = sink.arrived(&origin, batch_stamp, conn.ws.arrived_wall_ns());
+                        let batch_stamp = sink.arrived(
+                            &origin, batch_stamp, conn.ws.arrived_wall_ns(), &mut conn.arrivals,
+                        );
                         let mut closed = false;
                         if !msg_buf.is_empty() {
                             conn.last_activity = Instant::now();
@@ -3040,6 +3031,7 @@ pub(crate) fn run_brokerage_session_worker(
             None => stream_alloc.fetch_add(1, Ordering::Relaxed),
         };
         let mut ready = false;
+        let mut arrivals = ArrivalClock::default();
         let mut summary_req_id: i32 = 1;
         let mut next_req_id: i32 = 100;
         let mut next_whatif_oid: i32 = 1;
@@ -3177,10 +3169,13 @@ pub(crate) fn run_brokerage_session_worker(
             }
             match tws.read_frame(stop.flag()) {
                 Ok(frame) => {
-                    if !append_arrived(
+                    let stamp = writer.arrived(
+                        &origin, clock::now(), tws.arrived_wall_ns(), &mut arrivals,
+                    );
+                    if !append_stamped(
                         &writer,
                         &stop,
-                        tws.arrived_wall_ns(),
+                        stamp,
                         Record::Frame {
                             stream_id,
                             origin: origin.clone(),
