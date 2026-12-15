@@ -336,7 +336,6 @@ struct Made {
     plan: Option<reaction::Plan>,
     record: Value,
     requests: Vec<OrderRequest>,
-    sleeve_orders: Vec<SleeveOrderRecord>,
     equity: AccountEquity,
     at_ns: Q,
     /// Seconds each stage took: no fact of the tape, so never in the record.
@@ -506,18 +505,15 @@ fn install_measurements(tally: &mut Tally, seed: &SeedEvidence) -> Result<[u8; 3
             return Err("inconsistent measured fill counts".into());
         }
     }
-    if seed.sleeves.pending_sides().any(|order| {
-        order.is_short_leg
-            && order
-                .complement_scale
-                .is_none_or(|full| !full.is_finite() || full <= 0.0)
-    }) || seed.sleeves.open_lots.iter().any(|(key, lots)| {
-        key.3
-            && lots.iter().any(|lot| {
-                lot.complement_scale
-                    .is_none_or(|full| !full.is_finite() || full <= 0.0)
-            })
-    }) {
+    if seed.sleeves.attributed_sides().any(SleeveOrderRecord::missing_complement)
+        || seed.sleeves.open_lots.iter().any(|(key, lots)| {
+            key.3
+                && lots.iter().any(|lot| {
+                    lot.complement_scale
+                        .is_none_or(|full| !full.is_finite() || full <= 0.0)
+                })
+        })
+    {
         return Err("short exposure without declared complementary payoff".into());
     }
     let mut rewards = BTreeMap::new();
@@ -846,6 +842,9 @@ fn prepare_at(
         );
         record["economics"] = economics(&joint, &decision, &bankroll, &requests, &incentives, &by_engine)?;
         record["authorizations"] = Value::Array(authorizations);
+        if !sleeve_orders.is_empty() {
+            record["order_attribution"] = json!(sleeve_orders);
+        }
         record["system_one"] = system_one;
         if decision.timed_out {
             ev_obj["search_budget_hit"] = json!(true);
@@ -902,7 +901,6 @@ fn prepare_at(
             plan: None,
             record,
             requests,
-            sleeve_orders,
             equity,
             at_ns,
             timing,
@@ -1674,10 +1672,12 @@ impl Tally {
             {
                 return Err("different recording span or parent at empirical checkpoint".into());
             }
-            if full_observations {
-                // Only registrations are external to a full publisher.
-                self.sleeves = seed.sleeves;
-            } else {
+            // Both publishers contain the policy, durable intents and keeper
+            // events. No checkpoint can introduce extra order attribution.
+            if self.sleeves != seed.sleeves {
+                return Err("sleeve attribution differs from the custody prefix".into());
+            }
+            if !full_observations {
                 // A custody prefix cannot reproduce the independent book and
                 // print reads. Keep closed trials and the original parent.
                 install_measurements(self, &seed)?;
@@ -1752,15 +1752,10 @@ impl Tally {
         }
         self.fills.observe_settlement(view, step);
         self.rewards.observe(view, step);
+        self.sleeves.observe_receipt(receipt)?;
         self.sleeves.observe_step(&view.view, step);
         self.cut = step.cut.checked_add(1).ok_or("the tape's last record")?;
         Ok(())
-    }
-
-    fn register_sleeve_orders(&mut self, orders: &[SleeveOrderRecord]) {
-        for order in orders {
-            self.sleeves.register_order(order.clone());
-        }
     }
 
     fn has_s1_backlog(&self) -> bool {
@@ -1988,7 +1983,6 @@ impl Portfolio {
         self.searching = None;
         let made = answer.and_then(|mut decision| {
             prepare(&mut decision)?;
-            tally.register_sleeve_orders(&decision.sleeve_orders);
             self.last_decided_cut = cut;
             Ok(decision)
         });
@@ -2731,7 +2725,6 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 None
             }
             Ok(Some(made)) => {
-                tally.register_sleeve_orders(&made.sleeve_orders);
                 ledger.note(&made.equity, &made.at_ns);
                 decided += 1;
                 Some(json!({
@@ -2973,7 +2966,6 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     "the decision recorded at cut {cut} differs from its replay"
                 ));
             }
-            tally.register_sleeve_orders(&made.sleeve_orders);
             ledger.note(&made.equity, &made.at_ns);
             if last_use.get(at) == Some(*cut) {
                 read.remove(at);
@@ -3274,6 +3266,11 @@ mod tests {
             sign(&mut observed);
             assert!(rebuild(Some(observed.clone()), true).is_err());
             assert_eq!(observed.digest, rebuild(Some(observed.clone()), false)?.digest);
+            let mut forged = observed.clone();
+            forged.sleeves.lip_risk_by_origin.insert(("venue".into(), "acct".into()), (1.0, 0.0));
+            sign(&mut forged);
+            assert!(matches!(rebuild(Some(forged), false),
+                Err(e) if e == "sleeve attribution differs from the custody prefix"));
             let mut forged = observed.clone();
             forged.source.through_ns += 1;
             sign(&mut forged);
@@ -4260,12 +4257,8 @@ mod tests {
             let mut tally = Tally::new()?;
             let mut folded = Folded::default();
             let usd = Asset::of(Name::of(b"asset", b"USD"));
-            let receipt = intake::bus::Receipt::of(&tape::record::Record::Began {
-                run_id: 0,
-                monotonic_clock: String::new(),
-                binary_sha256: [0; 32],
-            });
-            // Feed 36 registered LipQuoting orders that each get filled at $0.50 and settle at $0
+            let receipt = intake::bus::Receipt::OrderOutcome;
+            // Feed 38 LipQuoting orders that each get filled at $0.50 and settle at $0
             // (`-0.50` unit-notional return each), halting LipQuoting via the mixture test.
             for i in 0..38u64 {
                 let listing = Agreement::of(Name::of(
@@ -4274,7 +4267,7 @@ mod tests {
                 ));
                 let cid = format!("lip-cid-{i}");
                 let oid = format!("lip-oid-{i}");
-                tally.register_sleeve_orders(&[SleeveOrderRecord {
+                let order = SleeveOrderRecord {
                     client_order_id: cid.clone(),
                     sleeve: Sleeve::LipQuoting,
                     account: "acct".into(),
@@ -4286,8 +4279,36 @@ mod tests {
                     remaining_qty: 10.0,
                     limit: 0.50,
                     predicted_return: 0.05,
-                }]);
-                let buy_cut = i * 2;
+                };
+                let cut = i * 4;
+                let policy = intake::bus::Receipt::of(&Record::EconomicDecision {
+                    cut: tape::record::Seq(cut),
+                    schema: ECONOMIC_INLINE_SCHEMA,
+                    payload: json!({"cut": cut, "order_attribution": [order]}).to_string().into_bytes(),
+                });
+                let publication = make_outcome(cut, vec![]);
+                folded.view.record_decision_receipt(cut, cut);
+                folded.view.advance(cut, publication.stamp);
+                tally.step(&policy, &folded, &publication)?;
+                assert!(tally.sleeves.pending_orders.is_empty());
+                let submitted = Event::OrderSubmitted {
+                    origin: "polymarket-us".into(),
+                    account: "acct".into(),
+                    asset: usd.clone(),
+                    client_order_id: cid.clone(),
+                    worst_debit: Q::from_u64(5),
+                    worst_loss: Q::from_u64(5),
+                    order_intent: Some(OrderIntent::BuyLong),
+                    listing: Some(listing.clone()),
+                    body_sha256: None,
+                    body_bytes: 0,
+                    governing_term_sources: Vec::new(),
+                };
+                let intent = make_outcome(cut + 1, vec![submitted]);
+                folded.apply(intent.cut, intent.stamp, &intent.events[0]);
+                tally.step(&intake::bus::Receipt::OrderIntent, &folded, &intent)?;
+                assert_eq!(tally.sleeves.pending_orders.len(), 1);
+                let buy_cut = cut + 2;
                 let buy_events = vec![
                     Event::OrderState {
                         origin: "polymarket-us".into(),
@@ -4324,7 +4345,7 @@ mod tests {
                 }
                 tally.step(&receipt, &folded, &buy_step)?;
 
-                let settle_cut = i * 2 + 1;
+                let settle_cut = cut + 3;
                 let settle_ev = Event::Determination {
                     listing,
                     value: Q::zero(),

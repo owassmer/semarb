@@ -57,12 +57,14 @@ pub enum Receipt {
         direction: Direction,
         kind: u16,
     },
-    /// The four records below are the desk's own acts. What each did is in the step's
-    /// transition; the bytes it carried stay on the recording.
+    /// The desk's own acts. What each did is in the step's transition.
     OrderIntent,
     OrderOutcome,
     Forecast,
     EconomicDecision,
+    /// Attribution of the current publication. Only the desk interprets it.
+    /// A decision with no attributed orders supersedes it just as a new quote does.
+    AttributedDecision { orders: String },
     Word,
     Stopped {
         reason: String,
@@ -100,6 +102,19 @@ impl Receipt {
             Record::OrderIntent { .. } => Receipt::OrderIntent,
             Record::OrderOutcome { .. } => Receipt::OrderOutcome,
             Record::Forecast { .. } => Receipt::Forecast,
+            Record::EconomicDecision { schema: tape::record::ECONOMIC_INLINE_SCHEMA, payload, .. } => {
+                #[derive(serde::Deserialize)]
+                struct Policy<'a> {
+                    #[serde(borrow)]
+                    order_attribution: Option<&'a serde_json::value::RawValue>,
+                }
+                match serde_json::from_slice::<Policy<'_>>(payload) {
+                    Ok(Policy { order_attribution: Some(orders) }) => Receipt::AttributedDecision {
+                        orders: orders.get().to_owned(),
+                    },
+                    Ok(Policy { order_attribution: None }) | Err(_) => Receipt::EconomicDecision,
+                }
+            }
             Record::EconomicDecision { .. } => Receipt::EconomicDecision,
             Record::Word { .. } => Receipt::Word,
             Record::Stopped { reason } => Receipt::Stopped {
@@ -256,6 +271,10 @@ impl Encoded for Receipt {
                 out.push(7);
                 reason.encode(out);
             }
+            Receipt::AttributedDecision { orders } => {
+                out.push(8);
+                orders.encode(out);
+            }
         }
     }
 
@@ -290,6 +309,9 @@ impl Encoded for Receipt {
             7 => Receipt::Stopped {
                 reason: Encoded::decode(input)?,
             },
+            8 => Receipt::AttributedDecision {
+                orders: Encoded::decode(input)?,
+            },
             _ => return Err(Malformed { reading: "Receipt" }),
         })
     }
@@ -303,6 +325,7 @@ impl Encoded for Receipt {
             | Receipt::OrderOutcome
             | Receipt::Forecast
             | Receipt::EconomicDecision
+            | Receipt::AttributedDecision { .. }
             | Receipt::Word
             | Receipt::Stopped { .. } => {}
         };
@@ -329,6 +352,9 @@ impl Encoded for Receipt {
                 (6, "Word", Vec::new()),
                 (7, "Stopped", vec![
                     ("reason", variant_field(|r: Receipt| if let Receipt::Stopped { reason } = r { Some(reason) } else { None })),
+                ]),
+                (8, "AttributedDecision", vec![
+                    ("orders", variant_field(|r: Receipt| if let Receipt::AttributedDecision { orders } = r { Some(orders) } else { None })),
                 ]),
             ],
         );
