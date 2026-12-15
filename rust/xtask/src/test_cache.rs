@@ -65,7 +65,7 @@ impl TestCache {
         };
         fs::create_dir_all(&dir)
             .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
-        let inputs = inputs_digest(repo_root, &dir)?;
+        let inputs = inputs_digest(repo_root)?;
         Ok(Some(TestCache {
             dir,
             inputs,
@@ -83,7 +83,7 @@ impl TestCache {
     }
 
     pub(crate) fn revalidate(&self, repo_root: &Path, metadata: &Value, plan: &Plan) -> Result<(), String> {
-        if inputs_digest(repo_root, &self.dir)? != self.inputs || self.plan(metadata)?.keys != plan.keys {
+        if inputs_digest(repo_root)? != self.inputs || self.plan(metadata)?.keys != plan.keys {
             return Err("verification inputs changed while testing".into());
         }
         Ok(())
@@ -305,7 +305,7 @@ pub(crate) fn cached_lines(cached: &[CachedBinary]) -> String {
 }
 
 /// The digest of every input a test reads at runtime that no binary holds.
-fn inputs_digest(repo_root: &Path, nodes: &Path) -> Result<String, String> {
+fn inputs_digest(repo_root: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let listing = run_checked(
         Command::new("git")
@@ -327,7 +327,7 @@ fn inputs_digest(repo_root: &Path, nodes: &Path) -> Result<String, String> {
         if let Some(value) = env::var_os(name) {
             let root = PathBuf::from(value);
             hasher.update(root.as_os_str().as_encoded_bytes());
-            hasher.update(input_tree(&root, nodes)?);
+            hasher.update(input_tree(&root)?);
         }
         hasher.update(b"\n");
     }
@@ -364,13 +364,8 @@ pub(crate) fn tree_entries_outside_compiled_sources(listing: &[u8]) -> Vec<&[u8]
         .collect()
 }
 
-/// The content is the identity. On gate-1 an inode's change timestamp also
-/// changes on a same-length rewrite with a restored modification time.
-/// Only this local read accelerator uses inode metadata.
-fn input_tree(root: &Path, nodes: &Path) -> Result<String, String> {
-    let index = nodes.join("inputs");
-    fs::create_dir_all(&index).map_err(|err| err.to_string())?;
-    let mut files = BTreeMap::new();
+fn input_tree(root: &Path) -> Result<String, String> {
+    let mut paths = Vec::new();
     let mut pending = vec![root.to_owned()];
     while let Some(path) = pending.pop() {
         let meta = fs::symlink_metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -379,30 +374,40 @@ fn input_tree(root: &Path, nodes: &Path) -> Result<String, String> {
                 pending.push(entry.map_err(|err| err.to_string())?.path());
             }
         } else if meta.is_file() {
-            let name = path.to_str().ok_or("non-UTF8 verification input")?.to_owned();
-            files.insert(name, content(&path, &meta, &index)?);
+            paths.push((meta.len(), path));
         } else {
             return Err(format!("non-regular verification input {}", path.display()));
         }
     }
-    Ok(crate::combine_named_digests(&files))
+    // Timestamps can collide within one filesystem tick, including ctime.
+    // Read mutable inputs by bytes, largest first to balance the workers.
+    paths.sort_unstable();
+    let cpus = std::thread::available_parallelism().map_err(|e| e.to_string())?;
+    let workers = cpus.get().min(paths.len());
+    let pending = std::sync::Mutex::new(paths);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| -> Result<_, String> {
+                let mut files = BTreeMap::new();
+                loop {
+                    let next = pending.lock().map_err(|e| e.to_string())?.pop();
+                    let Some((_, path)) = next else { break };
+                    let name = path.to_str().ok_or("non-UTF8 verification input")?.to_owned();
+                    files.insert(name, content(&path)?);
+                }
+                Ok(files)
+            }));
+        }
+        let mut files = BTreeMap::new();
+        for handle in handles {
+            files.extend(handle.join().map_err(|_| "verification worker panicked")??);
+        }
+        Ok(crate::combine_named_digests(&files))
+    })
 }
 
-#[cfg(unix)]
-fn content(path: &Path, meta: &fs::Metadata, index: &Path) -> Result<String, String> {
-    use std::os::unix::fs::MetadataExt;
-    let stamp = |m: &fs::Metadata| {
-        (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec())
-    };
-    let key = sha256_bytes(format!("{:?}:{:?}", path, stamp(meta)).as_bytes());
-    let node = index.join(&key);
-    if let Ok(record) = fs::read_to_string(&node) {
-        if let Some((digest, checksum)) = record.split_once(' ') {
-            if sha256_bytes(format!("{key}:{digest}").as_bytes()) == checksum {
-                return Ok(digest.to_owned());
-            }
-        }
-    }
+fn content(path: &Path) -> Result<String, String> {
     let mut file = fs::File::open(path).map_err(|err| err.to_string())?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 128 * 1024];
@@ -413,20 +418,7 @@ fn content(path: &Path, meta: &fs::Metadata, index: &Path) -> Result<String, Str
         }
         hasher.update(&buffer[..size]);
     }
-    let digest = hex(hasher);
-    if stamp(&fs::metadata(path).map_err(|err| err.to_string())?) != stamp(meta) {
-        return Err(format!("verification input changed: {}", path.display()));
-    }
-    let checksum = sha256_bytes(format!("{key}:{digest}").as_bytes());
-    let staged = index.join(format!("{key}.{}.tmp", std::process::id()));
-    fs::write(&staged, format!("{digest} {checksum}")).map_err(|err| err.to_string())?;
-    fs::rename(staged, node).map_err(|err| err.to_string())?;
-    Ok(digest)
-}
-
-#[cfg(not(unix))]
-fn content(path: &Path, _: &fs::Metadata, _: &Path) -> Result<String, String> {
-    sha256_file(path)
+    Ok(hex(hasher))
 }
 
 #[cfg(test)]
@@ -521,14 +513,13 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         let path = data.join("receipt");
         fs::write(&path, b"old").unwrap();
-        let index = root.join("nodes");
-        let old = input_tree(&data, &index).unwrap();
+        let old = input_tree(&data).unwrap();
         let original = path.metadata().unwrap().modified().unwrap();
         fs::write(&path, b"new").unwrap();
         fs::File::options().write(true).open(&path).unwrap().set_modified(original).unwrap();
-        assert_ne!(old, input_tree(&data, &index).unwrap());
+        assert_ne!(old, input_tree(&data).unwrap());
         fs::write(&path, b"old").unwrap();
-        assert_eq!(old, input_tree(&data, &index).unwrap());
+        assert_eq!(old, input_tree(&data).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -78,6 +78,8 @@ SHM_LAKE_PACKAGES = Path(os.environ.get("SEMARB_CI_SHM_LAKE", "/dev/shm/ci-lake-
 VENV_BIN = CI_ROOT / "venv" / "bin"
 RUNNER_LOCK = CI_ROOT / "runner.lock"
 RUNNER_PID = CI_ROOT / "runner.pid"
+RUNNER_FILE = Path(__file__).resolve()
+RUNNER_ID = hashlib.sha256(RUNNER_FILE.read_bytes()).hexdigest()
 ACTIVE_JOB = CI_ROOT / "active.json"
 # The slowest tests of the last green release gate, as nextest overrides that give each a priority,
 # so a run starts its longest tests first instead of finishing on them (see write_test_priorities).
@@ -1251,9 +1253,12 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                 successor = release_successor(job)
                 if successor:
                     return drop_job(None, job, "superseded", {"by": successor})
+                verdict["runner_sha256"] = RUNNER_ID
+                verdict["eligible_ns"] = time.time_ns()
+                if "enqueued_ns" in job:
+                    verdict["enqueue_to_eligible_ms"] = (verdict["eligible_ns"] - job["enqueued_ns"]) // 1_000_000
                 if "published_ns" in job:
                     verdict["published_ns"] = job["published_ns"]
-                    verdict["eligible_ns"] = time.time_ns()
                     verdict["publication_to_eligible_ms"] = (
                         verdict["eligible_ns"] - verdict["published_ns"]
                     ) // 1_000_000
@@ -2132,6 +2137,8 @@ def _read_queue() -> list[tuple[Path, dict[str, Any]]]:
 
 def _supersedes_by_branch(job: dict[str, Any]) -> bool:
     """Below integration priority, and every land job: a branch's newer job replaces its older."""
+    if job.get("force") or job.get("all_lanes") or job.get("merge"):
+        return False
     return int(job.get("priority", 1)) >= 1 or verdict_mode_key(job) == LAND_MODE
 
 
@@ -2144,6 +2151,8 @@ def supersede_queued_jobs(job: dict[str, Any]) -> int:
         return 0
     removed = 0
     for path, data in _read_queue():
+        if path.stem == job.get("job_id"):
+            continue
         if _supersedes_by_branch(data) and branch_of(data) == branch and verdict_mode_key(data) == mode_key:
             if str(data.get("sha", "")) == str(job.get("sha", "")):
                 path.unlink(missing_ok=True)
@@ -2187,7 +2196,7 @@ def prune_queue() -> list[dict[str, Any]]:
 
 
 def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
-    published_ns = time.time_ns()
+    enqueued_ns = time.time_ns()
     sha = str(job_payload["sha"])
     force = bool(job_payload.get("force", False))
     priority = int(job_payload.get("priority", 2))
@@ -2223,9 +2232,20 @@ def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
     dropped_record_path(mode_key, sha).unlink(missing_ok=True)
     payload = dict(job_payload)
     payload.setdefault("submitted_utc", utc_now())
-    payload.setdefault("published_ns", published_ns)
+    payload["enqueued_ns"] = enqueued_ns
+    # Receive-pack publishes each detached revision by atomically installing
+    # this ref. Read its timestamp and value from the same open descriptor.
+    for prefix in ("commit", "wip"):
+        ref = f"refs/ci/{prefix}-{sha[:12]}"
+        if payload.get("ref") == ref:
+            try:
+                with (REPO_BARE / ref).open() as published:
+                    if published.read().strip() == sha:
+                        payload["published_ns"] = os.fstat(published.fileno()).st_mtime_ns
+            except FileNotFoundError:
+                pass
     QUEUE_DIR.mkdir(parents=True, exist_ok=True)
-    superseded = supersede_queued_jobs(payload)
+    superseded = 0
     if already_in_integration_candidate(payload):
         tip = integration_tip()
         if already_in_integration(payload, tip):
@@ -2234,6 +2254,7 @@ def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
     job_id = f"{priority}-{int(time.time() * 1000)}-{sha[:12]}-{mode_key}"
     payload["job_id"] = job_id
     atomic_write_json(QUEUE_DIR / f"{job_id}.json", payload)
+    superseded = supersede_queued_jobs(payload)
     return {
         "state": "queued",
         "job_id": job_id,
@@ -2299,32 +2320,39 @@ def pick_next_job() -> tuple[Path, dict[str, Any]] | None:
     return chosen_path, chosen_data
 
 
-def maybe_refresh_runner_from_integration() -> bool:
-    """Refresh /work/ci/ci_runner.py strictly from integration/one-state in the bare mirror.
-
-    Returns True if the script on disk changed so the caller can re-exec cleanly between jobs.
-    """
-    if not REPO_BARE.is_dir():
-        return False
-    res = subprocess.run(
-        ["git", "--git-dir", str(REPO_BARE), "show", "refs/heads/integration/one-state:.agents/tools/ci_runner.py"],
-        capture_output=True,
-        check=False,
-    )
-    if res.returncode != 0 or not res.stdout:
-        return False
-    self_path = Path(__file__).resolve()
-    try:
-        current = self_path.read_bytes()
-    except OSError:
-        return False
-    if res.stdout == current:
-        return False
-    tmp = self_path.with_name(f".{self_path.name}.{os.getpid()}.tmp")
-    tmp.write_bytes(res.stdout)
-    tmp.chmod(0o755)
-    os.replace(tmp, self_path)
-    return True
+def install_runner(source: str) -> None:
+    """Publish just the independently tested scheduler. No application ref moves."""
+    sha = _git_bare("rev-parse", "--verify", "--end-of-options", source + "^{commit}")
+    sha.check_returncode()
+    commit = sha.stdout.strip()
+    versions = CI_ROOT / "runner-versions"
+    versions.mkdir(exist_ok=True)
+    with (versions / "install.lock").open("w") as lock, tempfile.TemporaryDirectory(dir=versions) as tmp:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        tree = Path(tmp) / "src"
+        _git_bare("worktree", "add", "--detach", str(tree), commit).check_returncode()
+        try:
+            candidate = tree / ".agents/tools/ci_runner.py"
+            source_bytes = candidate.read_bytes()
+            compile(source_bytes, str(candidate), "exec")
+            env = dict(os.environ, PATH=build_tool_path(), SEMARB_CI_ROOT=str(Path(tmp) / "test-ci"))
+            subprocess.run([str(VENV_BIN / "pytest"), "-q", "tests/test_ci_tools.py"],
+                           cwd=tree, env=env, check=True)
+            dest = CI_ROOT / "ci_runner.py"
+            if dest.exists():
+                previous = dest.read_bytes()
+                (versions / hashlib.sha256(previous).hexdigest()).write_bytes(previous)
+            digest = hashlib.sha256(source_bytes).hexdigest()
+            (versions / digest).write_bytes(source_bytes)
+            record = {"commit": commit, "sha256": digest, "verified": utc_now()}
+            atomic_write_json(versions / f"{digest}.json", record)
+            staged = Path(tmp) / "runner"
+            staged.write_bytes(source_bytes)
+            staged.chmod(0o755)
+            os.replace(staged, dest)
+            print(json.dumps(record))
+        finally:
+            _git_bare("worktree", "remove", "--force", str(tree)).check_returncode()
 
 
 def requeue_orphaned_in_progress() -> None:
@@ -2525,7 +2553,7 @@ def daemon_loop(idle_exit_s: int) -> int:
     idle_since = time.monotonic()
     try:
         while True:
-            if maybe_refresh_runner_from_integration():
+            if hashlib.sha256(RUNNER_FILE.read_bytes()).hexdigest() != RUNNER_ID:
                 ACTIVE_JOB.unlink(missing_ok=True)
                 RUNNER_PID.unlink(missing_ok=True)
                 lock_file.close()
@@ -2583,7 +2611,8 @@ def daemon_loop(idle_exit_s: int) -> int:
 
             atomic_write_json(
                 ACTIVE_JOB,
-                {"sha": sha, "mode": mode_key, "started_utc": utc_now(), "pid": os.getpid()},
+                {"sha": sha, "mode": mode_key, "started_utc": utc_now(), "pid": os.getpid(),
+                 "runner_sha256": RUNNER_ID, "published_ns": job.get("published_ns")},
             )
             # What waits behind this job gets its formal step done meanwhile.
             spawn_prewarm()
@@ -2613,6 +2642,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SemArb gate-1 serialized CI runner")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    sub.add_parser("install-runner", help="Verify and activate CI independently").add_argument("source")
     p_daemon = sub.add_parser("daemon", help="Run the serialized CI queue worker")
     p_daemon.add_argument("--idle-exit", type=int, default=0, help="Exit after N idle seconds (0 = stay resident)")
 
@@ -2661,6 +2691,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--mode", choices=("fast", "release", "release-gate"), default="fast")
 
     args = parser.parse_args(argv)
+    if args.cmd == "install-runner":
+        install_runner(args.source)
+        return 0
     if args.cmd == "daemon":
         return daemon_loop(args.idle_exit)
     if args.cmd == "prewarm":
