@@ -131,11 +131,20 @@ impl Plan {
     }
 }
 
+// A feed gap revokes the whole publication at once. Its predicates and
+// timer tree can be reclaimed by the submitter after the handoff.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Publication {
+    Preparing,
+    Active,
+    Revoked,
+}
+
 pub struct Reactor {
     // Only regions complete before acknowledgement or waiting for a clock
     // boundary enter this index. Atomic market updates take precedence.
     wake: Minimum<(u64, usize)>,
-    enabled: bool,
+    publication: Publication,
     plans: Vec<Plan>,
     affected: BTreeMap<u64, Vec<(usize, usize)>>,
     dirty: Vec<usize>,
@@ -206,7 +215,7 @@ impl Reactor {
         }
         Ok(Self {
             wake: Minimum::new(plans.len(), (u64::MAX, usize::MAX)),
-            enabled: true,
+            publication: Publication::Active,
             dirty: Vec::with_capacity(plans.len()),
             plans,
             affected,
@@ -215,13 +224,23 @@ impl Reactor {
     }
 
     pub fn state(&self, index: usize) -> Option<State> {
-        self.plans.get(index).map(|p| p.state)
+        let state = self.plans.get(index)?.state;
+        if self.revoked() && state == State::Armed {
+            return Some(State::Withdrawn);
+        }
+        Some(state)
+    }
+
+    pub(super) fn revoked(&self) -> bool {
+        self.publication == Publication::Revoked
     }
 
     /// A prepared policy tracks publications while custody records the grant.
     /// Its first admissible state is the one at acknowledgement.
     pub(super) fn prepare(&mut self) {
-        self.enabled = false;
+        if !self.revoked() {
+            self.publication = Publication::Preparing;
+        }
     }
 
     pub(super) fn authorize(
@@ -229,18 +248,18 @@ impl Reactor {
         now: u64,
         mut emit: impl FnMut(Trigger<'_>),
     ) -> Result<(), &'static str> {
-        if self.enabled || self.last_ns.is_some_and(|last| last > now) {
+        if self.publication != Publication::Preparing || self.last_ns.is_some_and(|last| last > now) {
             self.withdraw();
             return Err("inconsistent authorization clock or repeated activation");
         }
         self.last_ns = Some(now);
-        self.enabled = true;
+        self.publication = Publication::Active;
         self.activate(now, &mut emit);
         Ok(())
     }
 
     pub(super) fn waiting(&self) -> bool {
-        self.enabled && self.wake.first().1 != usize::MAX
+        self.publication == Publication::Active && self.wake.first().1 != usize::MAX
     }
 
     fn activate(&mut self, now: u64, emit: &mut impl FnMut(Trigger<'_>)) {
@@ -256,7 +275,9 @@ impl Reactor {
 
     pub(super) fn withdraw_region(&mut self, index: usize) -> Result<(), &'static str> {
         let plan = self.plans.get_mut(index).ok_or("unknown reaction region")?;
-        plan.state = State::Withdrawn;
+        if plan.state == State::Armed {
+            plan.state = State::Withdrawn;
+        }
         self.wake.set(index, (u64::MAX, usize::MAX));
         Ok(())
     }
@@ -274,11 +295,7 @@ impl Reactor {
     }
 
     pub(super) fn withdraw(&mut self) {
-        for plan in &mut self.plans {
-            if plan.state == State::Armed {
-                plan.state = State::Withdrawn;
-            }
-        }
+        self.publication = Publication::Revoked;
     }
 
     /// One atomic producer transition per call (including scheduled clock changes). Do not
@@ -291,6 +308,9 @@ impl Reactor {
         now_ns: u64,
         mut emit: impl FnMut(Trigger<'_>),
     ) -> Result<(), &'static str> {
+        if self.revoked() {
+            return Ok(());
+        }
         if self.last_ns.is_some_and(|last| last > now_ns) {
             self.withdraw();
             return Err("monotonic clock regression");
@@ -364,7 +384,7 @@ impl Reactor {
             let plan = &mut self.plans[idx];
             plan.dirty = false;
             let start = plan.region.valid_from_ns;
-            if self.enabled && now_ns >= start {
+            if self.publication == Publication::Active && now_ns >= start {
                 plan.evaluate(now_ns, &mut emit);
             } else if plan.state == State::Armed && plan.deadlines.first() > start.max(now_ns) {
                 self.wake.set(idx, (start, idx));
