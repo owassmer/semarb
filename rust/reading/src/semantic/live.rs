@@ -254,6 +254,16 @@ enum Coordinate {
     Word(Arc<str>),
 }
 
+/// A program can compare a name for equality or do arithmetic with a number.
+/// Spans that coincide must continue to coincide in every use of the cached binding.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Slot {
+    Number(usize),
+    Word(usize),
+}
+
+type Applicable = BTreeMap<String, BTreeMap<Vec<Slot>, Vec<Program>>>;
+
 /// A coordinate the governing text writes: the parameter, its value, and the span that writes
 /// it (a number's first numeral, an outcome's own text).
 type Written = (String, Coordinate, Range<usize>);
@@ -908,6 +918,57 @@ impl Listed {
             .collect()
     }
 
+    fn offered(&self) -> BTreeMap<String, Port> {
+        let mut offered = ports(self.written.len());
+        offered.retain(|_, port| match *port {
+            Port::Stated => true,
+            Port::Slot(k) | Port::LessSlot(k) => matches!(self.written[k].1, Coordinate::Number(_)),
+            Port::IsSlot(k) => matches!(self.written[k].1, Coordinate::Word(_)),
+        });
+        offered
+    }
+
+    /// The whole-page edge contains the entire bound program. Equality of readings therefore
+    /// depends only on which slot references alias one another. Renaming the distinct spans
+    /// preserves equality. Cache only the programs, never another listing's spans or scores.
+    fn applicable(
+        &self,
+        pools: &BTreeMap<String, Vec<(Program, usize)>>,
+        cache: &mut Applicable,
+    ) -> Result<Vec<Program>, String> {
+        let Some(pool) = pools.get(&self.read.pool) else {
+            return Ok(Vec::new());
+        };
+        let mut seen = BTreeMap::new();
+        let aliases = self.written.iter().map(|(_, coordinate, span)| {
+            let next = seen.len();
+            let id = *seen.entry((span.start, span.end)).or_insert(next);
+            match coordinate {
+                Coordinate::Number(_) => Slot::Number(id),
+                Coordinate::Word(_) => Slot::Word(id),
+            }
+        }).collect::<Vec<_>>();
+        let by_slots = cache.entry(self.read.pool.clone()).or_default();
+        if let Some(programs) = by_slots.get(&aliases) {
+            return Ok(programs.clone());
+        }
+        let offered = self.offered();
+        let leaves = crate::semantic::determination::leaves_over(&self.slots()?);
+        let mut targets = BTreeSet::new();
+        let mut programs = Vec::new();
+        for (program, _) in pool {
+            if !program.ports().iter().all(|port| offered.contains_key(*port)) {
+                continue;
+            }
+            let target = crate::semantic::determination::program_target(program, &leaves)?;
+            if targets.insert(target) {
+                programs.push(program.clone());
+            }
+        }
+        by_slots.insert(aliases, programs.clone());
+        Ok(programs)
+    }
+
     /// A program's edges over its texts, where the program reads only what its texts write.
     fn edges(&self, program: &Graph) -> Result<Vec<TypedEdge>, String> {
         let layers = self.layers();
@@ -1112,6 +1173,8 @@ pub struct SystemOne {
     /// Every distinct program each issuer pays by, with how many of its constructions hold it:
     /// kept as constructions' programs change, never recounted from them.
     pool_programs: BTreeMap<String, Vec<(Program, usize)>>,
+    /// Distinct readable issuer programs for each slot alias pattern, in pool order.
+    applicable: Applicable,
     /// Every program the fold holds, each in one allocation however many readings, pools,
     /// constructions and listings name it.
     programs: Programs,
@@ -1322,6 +1385,7 @@ impl SystemOne {
             weighed: BTreeMap::new(),
             pools: BTreeMap::new(),
             pool_programs: BTreeMap::new(),
+            applicable: BTreeMap::new(),
             programs: Programs::default(),
             pages: BTreeMap::new(),
             unreadable_governing: BTreeMap::new(),
@@ -1682,16 +1746,6 @@ impl SystemOne {
         out
     }
 
-    /// Every program its issuer pays by, each once.
-    fn pool_programs(&self, pool: &str) -> Vec<Program> {
-        self.pool_programs
-            .get(pool)
-            .into_iter()
-            .flatten()
-            .map(|(g, _)| g.clone())
-            .collect()
-    }
-
     /// A construction's programs went from `before` to `after`: keep its issuer's distinct
     /// programs, and return those that entered or left that set (a program no construction of it
     /// held, or one none holds any more).
@@ -1715,6 +1769,9 @@ impl SystemOne {
                     changed.push(g.clone());
                 }
             }
+        }
+        if !changed.is_empty() {
+            self.applicable.remove(pool);
         }
         changed
     }
@@ -1741,15 +1798,10 @@ impl SystemOne {
             if !c.programs().is_empty() {
                 continue;
             }
-            let Some(slots) = c
-                .members
-                .iter()
-                .find_map(|m| self.listings.get(m))
-                .map(|l| l.written.len())
-            else {
+            let Some(listed) = c.members.iter().find_map(|m| self.listings.get(m)) else {
                 continue;
             };
-            let offered = ports(slots);
+            let offered = listed.offered();
             if !needs
                 .iter()
                 .any(|need| need.iter().all(|port| offered.contains_key(*port)))
@@ -1790,22 +1842,25 @@ impl SystemOne {
     /// whether a reader weighed them.
     fn weights(
         &mut self,
-        bodies: &BTreeMap<String, String>,
-        alternatives: &[Vec<TypedEdge>],
+        claim: &ClaimKey,
+        programs: &[Program],
     ) -> Result<(Vec<Q>, String, Option<bool>), String> {
-        let n = alternatives.len();
+        let n = programs.len();
         if n == 1 {
             return Ok((vec![Q::one()], self.version.clone(), None));
         }
         match &self.reader {
             Some(reader) => {
                 let version = reader.version();
+                let listed = &self.listings[claim];
+                let bodies = listed.bodies();
+                let alternatives = programs.iter().map(|g| listed.edges(g)).collect::<Result<Vec<_>, _>>()?;
                 let layers: Vec<&String> = bodies.keys().collect();
                 let key = digest(format!("{version}\u{0}{layers:?}\u{0}{alternatives:?}").as_bytes());
                 if let Some(w) = self.weighed.get(&key) {
                     return Ok((w.clone(), version, Some(true)));
                 }
-                let probs = reader.weigh(bodies, alternatives)?;
+                let probs = reader.weigh(&bodies, &alternatives)?;
                 let w = exact_credal_weights(&probs)?;
                 self.weighed.insert(key, w.clone());
                 Ok((w, version, Some(true)))
@@ -2599,28 +2654,16 @@ impl SystemOne {
         let Some(listed) = self.listings.get(claim) else {
             return Ok(());
         };
-        let mut alternatives: Vec<Vec<TypedEdge>> = Vec::new();
-        let mut compatible: Vec<bool> = Vec::new();
-        let mut programs: Vec<Program> = Vec::new();
-        for g in self.pool_programs(&listed.read.pool) {
-            let Ok(edges) = listed.edges(&g) else {
-                continue;
-            };
-            if alternatives.contains(&edges) {
-                continue;
-            }
-            alternatives.push(edges);
-            compatible.push(pays(&g, trial));
-            programs.push(g);
-        }
+        let programs = listed.applicable(&self.pool_programs, &mut self.applicable)?;
+        let compatible: Vec<bool> = programs.iter().map(|g| pays(g, trial)).collect();
         // classified(wire_fact): a choice is between two alternatives at least
-        if alternatives.len() < 2 || !compatible.contains(&true) || !compatible.contains(&false) {
+        if programs.len() < 2 || !compatible.contains(&true) || !compatible.contains(&false) {
             return Ok(());
         }
         let choice = GraphChoice {
             id: format!("{READING_TASK}:{} {}", claim.registry, claim.code),
             task: READING_TASK.into(),
-            alternatives,
+            alternatives: programs.iter().map(|g| listed.edges(g)).collect::<Result<_, _>>()?,
             compatible,
         }
         .distinguishing()?;
@@ -2907,7 +2950,7 @@ impl SystemOne {
         // Otherwise, at tick zero, every program its issuer pays by that reads only what its
         // texts write: credal, one choice for its construction, counted on its issuer's settled
         // tick-zero readings.
-        let (candidates, shared, basis, tick_zero): (
+        let (programs, shared, basis, tick_zero): (
             Vec<Program>,
             Option<String>,
             Option<WallAuthority>,
@@ -2951,7 +2994,7 @@ impl SystemOne {
                         Some(_) | None => None,
                     };
                     (
-                        self.pool_programs(&listed.read.pool),
+                        listed.applicable(&self.pool_programs, &mut self.applicable)?,
                         Some(listed.construction.clone()),
                         basis,
                         true,
@@ -2962,28 +3005,14 @@ impl SystemOne {
         if basis.as_ref().is_some_and(|b| b.validate().is_err()) {
             return Ok(());
         }
-        // Each candidate over the listing's texts. At tick zero a program reading what its texts
-        // do not write is no reading of it, and programs reading alike over them are one.
-        let mut programs: Vec<Program> = Vec::new();
-        let mut alternatives: Vec<Vec<TypedEdge>> = Vec::new();
-        for g in candidates {
-            let read_over = match listed.edges(&g) {
-                Ok(e) => e,
-                Err(why) => {
-                    if tick_zero {
-                        continue;
-                    }
-                    return Err(format!(
-                        "a program of `{} {}` that its own texts do not bind: {why}",
-                        claim.registry, claim.code
-                    ));
+        // Declared and induced programs must bind even when no reader weighs them.
+        if !tick_zero {
+            let offered = listed.offered();
+            for program in &programs {
+                if let Some(missing) = program.ports().iter().find(|port| !offered.contains_key(**port)) {
+                    return Err(format!("{} {} lacks program input {missing}", claim.registry, claim.code));
                 }
-            };
-            if tick_zero && alternatives.contains(&read_over) {
-                continue;
             }
-            alternatives.push(read_over);
-            programs.push(g);
         }
         if programs.is_empty() {
             if tick_zero {
@@ -2991,10 +3020,9 @@ impl SystemOne {
             }
             return Ok(());
         }
-        let bodies = listed.bodies();
         let coords = listed.read.coords(&listed.written)?;
         let undetermined = listed.determined.is_none();
-        let (weights, weigher, weighed) = self.weights(&bodies, &alternatives)?;
+        let (weights, weigher, weighed) = self.weights(claim, &programs)?;
         self.reading_kind.insert(claim.clone(), (tick_zero, weighed));
         if tick_zero && undetermined {
             self.at_tick_zero.insert(claim.clone(), programs.clone());

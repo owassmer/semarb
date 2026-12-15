@@ -389,7 +389,7 @@ fn expr_target(
 
 /// A whole program as a target: each award with the condition it pays under and its amount,
 /// and each obligation with the condition it applies under.
-fn program_target(
+pub(super) fn program_target(
     g: &Graph,
     leaves: &BTreeMap<String, BindingTarget>,
 ) -> Result<BindingTarget, String> {
@@ -425,7 +425,7 @@ fn program_target(
 
 /// What each history coordinate of a listing is in its texts: the stated value named as what it
 /// is, and each slot bound to the bytes that write it, in the construction's order.
-fn leaves_over(slots: &[(String, ByteSpan)]) -> BTreeMap<String, BindingTarget> {
+pub(super) fn leaves_over(slots: &[(String, ByteSpan)]) -> BTreeMap<String, BindingTarget> {
     let mut leaves = BTreeMap::new();
     let stated = BindingTarget::Descriptor(STATED.into());
     leaves.insert(port_name(Port::Stated), stated.clone());
