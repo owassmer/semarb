@@ -282,7 +282,6 @@ fn conditional_benchmarks_use_only_marks_known_at_issue() -> Result<(), Box<dyn 
     write.end = Some(first + 5);
     write.reads = None;
     write.rows = Some((root.join("set"), 1));
-    let architecture = write.architecture;
     replay::run(write)?;
     let report: Value = serde_json::from_slice(&fs::read(root.join("rows.json"))?)?;
     assert_eq!(report["decode_errors"], 0);
@@ -354,19 +353,19 @@ fn conditional_benchmarks_use_only_marks_known_at_issue() -> Result<(), Box<dyn 
             ]
         );
     }
-    super::fit::run(super::fit::FitOptions {
-        rows: root.join("set"),
-        reader: reader.clone(),
-        checkpoint: root.join("fit.pack"),
-        report: root.join("fit.json"),
-        device: "flex".into(),
-        train_segments: 1,
-        epochs: 1,
-        batch: 32,
-        rates: latent::world::Rates::flat(0.00001),
-        resume: None,
-        architecture,
-    })?;
+    // Select the first segment through the same interface as a fit on a saved set.
+    let args = [
+        "--rows".into(), root.join("set").display().to_string(),
+        "--reader".into(), reader.display().to_string(),
+        "--checkpoint".into(), root.join("fit.pack").display().to_string(),
+        "--report".into(), root.join("fit.json").display().to_string(),
+        "--train-segments".into(), "1".into(),
+        "--neighbors".into(), "0".into(),
+        "--batch".into(), "32".into(),
+        "--head-rate".into(), "0.00001".into(),
+        "--warmup".into(), "0".into(),
+    ];
+    super::fit::run(super::fit::FitOptions::parse(args.into_iter())?)?;
     let fitted: Value = serde_json::from_slice(&fs::read(root.join("fit.json"))?)?;
     // Independently warm the table from the beginning and resume the fitted
     // weights at their own cut. Replaying must recover the same denominators

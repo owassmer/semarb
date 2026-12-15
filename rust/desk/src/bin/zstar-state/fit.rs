@@ -10,7 +10,7 @@
 //!
 //! The rows' neighbours and codes are those the set's own weights recalled and coded, not these
 //! weights as they train: a set is rewritten under newer weights to refresh them.
-use super::score::{label, Filled, Outcome, Report};
+use super::score::{label, Report};
 use latent::world::{
     dataset::{Reader, Reference, Row},
     device, Architecture, Example, Lesson, Query, Target, Trainer,
@@ -146,7 +146,7 @@ fn order(epoch: u64, segment: u64, rows: &[Option<Row>]) -> Result<Vec<usize>, S
 /// A forecast and the outcome it will be scored on.
 struct Held {
     query: Query,
-    outcome: Outcome,
+    outcome: super::score::Outcome,
     table: Option<Reference>,
 }
 
@@ -319,6 +319,7 @@ fn score_held_out(
     through: u64,
     report: &mut Report,
 ) -> Result<(), String> {
+    use super::score::{Filled, Outcome};
     let segments = set.extent().segments;
     for segment in options.train_segments..segments {
         let mut held = Vec::new();
