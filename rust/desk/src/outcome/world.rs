@@ -238,6 +238,10 @@ impl WorldCache {
 }
 
 impl WorldDomain {
+    pub(super) fn same_grid(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.grid, &other.grid)
+    }
+
     /// Compile the exact admissible world set `Γ` of a scope from System One's certified factors
     /// over its claims: each factor's rows (a review or undefined outcome opened to every award
     /// its claim's terms allow, and every claim's void added), joined on the claims factors share;

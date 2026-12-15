@@ -10,7 +10,7 @@ use exact::{
 use proposer::qmath::{q_div, verdict_to_result, ProposerError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use view::liquidity::LiquidityInventory;
+use view::liquidity::PortfolioInventory;
 
 struct Walk {
     column: usize,
@@ -21,7 +21,7 @@ struct Walk {
 
 #[derive(Default)]
 pub(super) struct Depth {
-    inventory: Arc<LiquidityInventory>,
+    inventory: Arc<PortfolioInventory>,
     reserved: Arc<Vec<RouteUse>>,
     ladder: Vec<Walk>,
 }
@@ -123,8 +123,8 @@ impl Depth {
                 .inventory
                 .resource_capacity(route.resource_id)
                 .ok_or_else(|| invalid("missing depth resource"))?;
-            resources.insert(resource.id, resource.clone());
-            routes.push(route.clone());
+            resources.insert(resource.id, resource);
+            routes.push(route);
         }
         let resources: Vec<_> = resources.into_values().collect();
         let (kind, index, excess) =
@@ -201,7 +201,7 @@ mod tests {
             .agreement;
         let book = fold.folded().market.book("coinbase", &listing).unwrap();
         let first = book.asks.first().unwrap();
-        let inventory = LiquidityInventory::at(fold.folded(), &fold.view().current_utc().unwrap());
+        let inventory = view::liquidity::LiquidityInventory::at(fold.folded(), &fold.view().current_utc().unwrap());
         let key = NativeRouteKey {
             origin: "coinbase".into(),
             listing,
@@ -220,7 +220,7 @@ mod tests {
             },
         };
         let mut depth = Depth {
-            inventory: Arc::new(inventory),
+            inventory: Arc::new(inventory.into()),
             reserved: Arc::new(Vec::new()),
             ladder: vec![at_touch(0), at_touch(1)],
         };

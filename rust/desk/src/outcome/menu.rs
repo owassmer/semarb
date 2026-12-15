@@ -29,9 +29,13 @@ use std::{
 };
 use view::Stamp;
 use view::{
-    liquidity::{reserved_uses, LiquidityInventory, NativeRouteKey, OrderReach},
+    liquidity::{PortfolioInventory, NativeRouteKey, OrderReach},
     scoped_key, Folded, Key, LifecycleKind, TermRole, View,
 };
+
+mod books;
+mod plan;
+pub use books::{BookChanges, BookIndex, MenuDelta, MenuState};
 
 pub type MenuId = [u8; 32];
 pub type AlternativeId = [u8; 32];
@@ -198,7 +202,7 @@ impl Alternative {
 }
 
 /// Content-addressed menu of one scope's acts at a single decision cut, bound to the bus
-/// chain digest and the cut's deduplicated [`LiquidityInventory`].
+/// chain digest and the cut's deduplicated [`PortfolioInventory`].
 pub struct Menu {
     pub id: MenuId,
     pub cut: u64,
@@ -206,7 +210,7 @@ pub struct Menu {
     pub chain: [u8; 32],
     pub numeraire: Key,
     pub domain: WorldDomain,
-    pub inventory: Arc<LiquidityInventory>,
+    pub inventory: Arc<PortfolioInventory>,
     pub reserved_uses: Arc<Vec<RouteUse>>,
     /// `alternatives[0]` is always [`Alternative::hold`].
     pub alternatives: Vec<Alternative>,
@@ -264,7 +268,7 @@ impl Menu {
         chain: [u8; 32],
         numeraire: Key,
         domain: WorldDomain,
-        inventory: Arc<LiquidityInventory>,
+        inventory: Arc<PortfolioInventory>,
         reserved_uses: Arc<Vec<RouteUse>>,
         alternatives: Vec<Alternative>,
         holdings: Vec<usize>,
@@ -387,7 +391,7 @@ struct LiveBook {
     origin: String,
     agreement: Agreement,
     key: Key,
-    listing: view::state::Listing,
+    listing: Arc<view::state::Listing>,
     bids: Arc<[BookLevel]>,
     asks: Arc<[BookLevel]>,
     venue: Arc<Venue>,
@@ -400,6 +404,7 @@ struct LiveBook {
     quotes: Vec<Alternative>,
     immediate: bool,
     resting: bool,
+    plans: Arc<plan::Plans>,
     buy_routes: OnceLock<RouteLadder>,
     sell_routes: OnceLock<RouteLadder>,
 }
@@ -522,31 +527,29 @@ fn can_spend(bankroll: &BankrollState, origin: &str, account: &str, asset: &Key)
 
 /// One alternative per eligible clearing account. They share every
 /// displayed route, including when fee schedules differ.
+#[allow(clippy::too_many_arguments)]
 fn live_books(
     view: &View,
     bankroll: &BankrollState,
     compiler: &mut Compiler,
     (origin, agreement): (&str, &Agreement),
-    (bids, asks): (&view::market::Ladder, &view::market::Ladder),
+    courses: &books::Courses,
+    (bids, asks, levels): (&view::market::Ladder, &view::market::Ladder, &OnceLock<books::Levels>),
     (immediate, resting): (bool, bool),
     at: &exact::instant::UtcInstant,
 ) -> Result<Vec<Result<LiveBook, String>>, String> {
     if !listing_active(view, origin, agreement, at) {
         return Err("book: listing not open for trading".into());
     }
-    let listing = view
-        .listing(agreement)
-        .ok_or("book: no listing declaration")?;
+    let listing = Arc::new(view.listing(agreement).ok_or("book: no listing declaration")?);
     let eligible = bankroll.pools.iter().filter(|p| p.origin == origin).map(|p| p.account.as_str());
     let accounts = intake::clearing::clearing_accounts(view, origin, &listing, at, eligible)
         .map_err(|reason| format!("book: {reason}"))?;
-    let mut levels = None;
     let mut settlement_at_cut = None;
     let for_account = |account: &str| {
-        let (venue, lot, tick, units, admits_sell) =
-            Fold::venue_for(view, origin, &listing, Some(account), at).map_err(|e| format!("book: venue terms: {e}"))?;
-        let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
-        let (admits_buy, admits_sell) = match &venue {
+        let books::Course { venue, lot, tick, units, admits_sell, plans } =
+            courses.resolve(view, origin, &listing, account, at)?;
+        let (admits_buy, admits_sell) = match &*venue {
             Venue::Claim(_) => (true, admits_sell),
             Venue::Delivery(_, exchange) => {
                 let buy = can_spend(bankroll, origin, account, &scoped_key(exchange.quote.id()));
@@ -557,7 +560,7 @@ fn live_books(
                 (buy, sell)
             }
         };
-        let settlement = match &venue {
+        let settlement = match &*venue {
             Venue::Claim(_) => Some(settlement_at_cut.get_or_insert_with(|| {
                 compiler.compile(view, &listing).map(Arc::new)
                     .map_err(|e| format!("book: settlement terms: {e}"))
@@ -566,13 +569,11 @@ fn live_books(
         };
         // Stale markets still contribute their settlement worlds and
         // coupling. Only executable orders need a materialized ladder.
-        let (bids, asks) = levels.get_or_insert_with(|| {
-            if immediate || resting {
-                (bids.iter().collect::<Arc<[BookLevel]>>(), asks.iter().collect::<Arc<[BookLevel]>>())
-            } else {
-                (Arc::from([]), Arc::from([]))
-            }
-        });
+        let (bids, asks) = if immediate || resting {
+            levels.get_or_init(|| (bids.iter().collect(), asks.iter().collect())).clone()
+        } else {
+            (Arc::from([]), Arc::from([]))
+        };
         Ok(LiveBook {
             immediate,
             resting,
@@ -582,15 +583,16 @@ fn live_books(
             agreement: agreement.clone(),
             key: scoped_key(agreement.id()),
             listing: listing.clone(),
-            bids: bids.clone(),
-            asks: asks.clone(),
-            venue: Arc::new(venue),
+            bids,
+            asks,
+            venue,
             settlement,
             lot,
             tick,
             units,
             admits_buy,
             admits_sell,
+            plans,
             buy_routes: OnceLock::new(),
             sell_routes: OnceLock::new(),
         })
@@ -609,7 +611,7 @@ impl RouteLadder {
         book: &LiveBook,
         side: Side,
         levels: &[BookLevel],
-        routes: &LiquidityInventory,
+        routes: &PortfolioInventory,
     ) -> Self {
         let mut total = Q::zero();
         let mut entries = Vec::with_capacity(levels.len());
@@ -621,9 +623,9 @@ impl RouteLadder {
                 price: level.price.clone(),
             };
             // No order may skip a missing native route to reach deeper liquidity.
-            let Some(route) = routes.route(&key) else { break };
+            let Some(route) = routes.route_id(&key) else { break };
             total = total.add(&level.qty);
-            entries.push((route.id, total.clone()));
+            entries.push((route, total.clone()));
         }
         Self(entries.into())
     }
@@ -656,7 +658,7 @@ fn bind_leg(
     limit: Q,
     qty: Q,
     closing: bool,
-    routes: &LiquidityInventory,
+    routes: &PortfolioInventory,
 ) -> Result<BoundLeg, String> {
     let order = Order {
         origin: m.origin.clone(),
@@ -770,7 +772,7 @@ fn fee_floor(m: &LiveBook, price: &Q) -> Result<Q, String> {
 fn surplus_basket(
     domain: &WorldDomain,
     claim_books: &[&LiveBook],
-    routes: &LiquidityInventory,
+    routes: &PortfolioInventory,
 ) -> Result<Option<Alternative>, String> {
     use proposer::bracket::{solve_tier1_bracket, BookLevel as BracketLevel, InstrumentBook};
     if claim_books.is_empty() {
@@ -1136,7 +1138,8 @@ impl Scoped {
     ) -> Result<Self, String> {
         Self::from_view_cached(
             view, compiler, lowered, chain, bankroll, reward_anchors, at,
-            &mut super::world::WorldCache::default(),
+            &mut MenuState::default(),
+            &BookIndex::at(&view.market),
         )
     }
 
@@ -1149,7 +1152,8 @@ impl Scoped {
         bankroll: &BankrollState,
         reward_anchors: &Anchors,
         at: Stamp,
-        cache: &mut super::world::WorldCache,
+        state: &mut MenuState,
+        index: &BookIndex,
     ) -> Result<Self, String> {
         let now = view::terms::utc_from_wall_ns(at.wall_ns);
         let cut = view.cut_u64();
@@ -1163,16 +1167,17 @@ impl Scoped {
         let acting: BTreeSet<&str> = bankroll.pools.iter().map(|p| p.origin.as_str()).collect();
         // A cell is unique by (origin, agreement). Preserve canonical ordering
         // and full-book precedence without decoding rejected or shadowed levels.
-        let liveness = book_liveness_map(&view.market);
-        let cells = view.market.cells_by_listing();
-        let build_books = |chunk: &[&view::market::Cell], compiler: &mut Compiler| {
+        state.advance(view, bankroll, &now)?;
+        let cells: Vec<_> = index.books.values().collect();
+        let build_books = |chunk: &[&books::IndexedBook], compiler: &mut Compiler| {
             let mut markets = Vec::new();
             let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
-            for cell in chunk {
-                let (bids, asks, stream_id, stamp) = match (&cell.book, &cell.top) {
-                    (Some(book), _) => (&book.bids, &book.asks, book.stream_id, book.updated_at),
-                    (None, Some(top)) => (&top.bids, &top.asks, top.stream_id, top.updated_at),
-                    (None, None) => continue,
+            for entry in chunk {
+                let cell = &view.market.cells()[entry.slot];
+                let (bids, asks) = match (&cell.book, &cell.top) {
+                    (Some(book), _) => (&book.bids, &book.asks),
+                    (None, Some(top)) => (&top.bids, &top.asks),
+                    (None, None) => unreachable!("indexed book retired without a change"),
                 };
                 if bids.is_empty() && asks.is_empty() {
                     continue;
@@ -1184,7 +1189,7 @@ impl Scoped {
                         .or_default() += 1;
                     continue;
                 }
-                let observed_ns = book_observed_ns(&liveness, origin, stream_id, stamp.monotonic_ns);
+                let observed_ns = index.arrival(origin, entry);
                 let mut eligible = |immediate| {
                     match current_at(observed_ns, at.monotonic_ns, immediate) {
                         Ok(()) => true,
@@ -1197,7 +1202,8 @@ impl Scoped {
                 };
                 let modes = (eligible(true), eligible(false));
                 let alternatives = match live_books(
-                    view, bankroll, compiler, (&cell.origin, &cell.listing), (bids, asks), modes, &now,
+                    view, bankroll, compiler, (&cell.origin, &cell.listing),
+                    &state.courses[entry.slot], (bids, asks, &entry.levels), modes, &now,
                 ) {
                     Ok(books) => books,
                     Err(reason) => {
@@ -1260,10 +1266,10 @@ impl Scoped {
                 let form = view.order_endpoint_config(&rfq.origin, &now)
                     .and_then(|cfg| cfg.endpoints.iter().find_map(|rule| rule.quote.as_deref()))
                     .ok_or("undeclared quote endpoint")?;
-                let plan = super::rfq::price(view, rfq, form, &liveness)?;
+                let plan = super::rfq::price(view, rfq, form, index)?;
                 let indices = by_listing.entry(key).or_default();
                 if indices.is_empty() {
-                    for book in live_books(view, bankroll, compiler, (&rfq.origin, &rfq.listing), (&empty, &empty), (false, false), &now)? {
+                    for book in live_books(view, bankroll, compiler, (&rfq.origin, &rfq.listing), &books::Courses::default(), (&empty, &empty, &OnceLock::new()), (false, false), &now)? {
                         match book {
                             Ok(book) => {
                                 indices.push(markets.len());
@@ -1292,10 +1298,8 @@ impl Scoped {
         let roster = markets.iter().filter(|m| m.immediate).map(|m| {
             (m.origin.clone(), m.agreement.clone(), order_reach(m, bankroll))
         });
-        let inventory = Arc::new(LiquidityInventory::for_order_prefixes(
-            &view.view, &view.market, &now, roster,
-        ));
-        let reserved = Arc::new(reserved_uses(view, &inventory).map_err(|e| format!("{e:?}"))?);
+        let inventory = state.depth.snapshot(&view.view, &view.market, &now, roster);
+        let reserved = Arc::new(inventory.reserved_uses(view).map_err(|e| format!("{e:?}"))?);
         lap("inventory", &mut timing);
         // Claim nodes: books first, then held claims and working orders with no book.
         let mut nodes: Vec<Node> = (0..markets.len()).map(Node::Book).collect();
@@ -1465,7 +1469,8 @@ impl Scoped {
         // and refusals back in exact deterministic scope order.
         // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on tiny cuts
         let parallel_threshold = 64usize;
-        let worlds = &*cache;
+        let worlds = &state.worlds;
+        let funding = &state.funding;
         let mut menus = Vec::with_capacity(scope_jobs.len());
         if threads > 1 && scope_jobs.len() >= parallel_threshold {
             let chunk_size = scope_jobs.len().div_ceil(threads);
@@ -1502,6 +1507,7 @@ impl Scoped {
                                 &mut local_refusals,
                                 reward_anchors,
                                 worlds,
+                                funding,
                             ) {
                                 Ok(menu) => local_menus.push(menu),
                                 Err(reason) => {
@@ -1545,13 +1551,15 @@ impl Scoped {
                     &mut refusals,
                     reward_anchors,
                     worlds,
+                    funding,
                 ) {
                     Ok(menu) => menus.push(menu),
                     Err(reason) => *refusals.entry(format!("scope: {reason}")).or_default() += 1,
                 }
             }
         }
-        cache.retain_live()?;
+        state.publish(&menus)?;
+        state.worlds.retain_live()?;
         lap("scopes", &mut timing);
         Ok(Self {
             cut,
@@ -1637,11 +1645,12 @@ impl Scoped {
         cut: u64,
         at: &Stamp,
         chain: [u8; 32],
-        inventory: &Arc<LiquidityInventory>,
+        inventory: &Arc<PortfolioInventory>,
         reserved: &Arc<Vec<RouteUse>>,
         refusals: &mut BTreeMap<String, u64>,
         reward_anchors: &Anchors,
         worlds: &super::world::WorldCache,
+        funding: &Arc<[super::world::PoolAccount]>,
     ) -> Result<Menu, String> {
         let books: Vec<&LiveBook> = scope.iter().map(|&i| &markets[i]).collect();
         let mut claims: Vec<ClaimEntry> = Vec::new();
@@ -1668,14 +1677,31 @@ impl Scoped {
             }
         }
         let factors = scope_factors(lowered, factors_by_claim, &claims, refusals)?;
-        let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
-
         let mut alternatives = vec![Alternative::hold()];
         for m in &books {
             alternatives.extend_from_slice(&m.quotes);
             if !m.immediate && !m.resting {
                 continue;
             }
+            let inputs = plan::Inputs {
+                book: m,
+                funding,
+                exposed: !holdings.is_empty() || !working.is_empty(),
+                held: holdings.iter().map(|&i| &bankroll.holdings[i])
+                    .filter(|h| h.origin == m.origin && h.account == m.account && h.holding.listing == m.key)
+                    .map(|h| h.holding.clone()).collect(),
+                rewards: reward_anchors,
+            };
+            if inputs.reuse(inventory, &mut alternatives, refusals)? {
+                continue;
+            }
+            let start = alternatives.len();
+            let mut reasons = BTreeMap::<String, u64>::new();
+            let mut refuse = |reason: String| {
+                *reasons.entry(reason.clone()).or_default() += 1;
+                *refusals.entry(reason).or_default() += 1;
+            };
+            let mut complete_routes = true;
             let conditions = match view::terms::OrderConditions::read(&m.listing, &m.units) {
                 Ok(c) => c,
                 Err(reason) => {
@@ -1723,7 +1749,10 @@ impl Scoped {
                             Alternative::orders(ActKind::UnwindPosition, vec![leg], vec![lot], uses)
                         }) {
                         Ok(alt) => alternatives.push(alt),
-                        Err(reason) => refuse(format!("unwind: {reason}")),
+                        Err(reason) => {
+                                complete_routes = false;
+                                refuse(format!("unwind: {reason}"));
+                            }
                     }
                     if qty == held.holding.quantity {
                         break;
@@ -1800,7 +1829,10 @@ impl Scoped {
                                 Alternative::orders(ActKind::Take, vec![leg], vec![lot], uses)
                             }) {
                             Ok(alt) => alternatives.push(alt),
-                            Err(reason) => refuse(format!("take: {reason}")),
+                            Err(reason) => {
+                                complete_routes = false;
+                                refuse(format!("take: {reason}"));
+                            }
                         }
                     }
                 }
@@ -1922,6 +1954,9 @@ impl Scoped {
                     }
                 }
             }
+            if complete_routes {
+                inputs.remember(&alternatives[start..], reasons)?;
+            }
         }
         // Conversion circuits across the scope's spot books.
         let spot: Vec<&LiveBook> = books
@@ -1998,7 +2033,7 @@ fn vertex(vertices: &mut Vec<view::state::AccountKey>, book: &LiveBook, asset: K
 fn circuits(
     markets: &[&LiveBook],
     bankroll: &BankrollState,
-    routes: &LiquidityInventory,
+    routes: &PortfolioInventory,
     refusals: &mut BTreeMap<String, u64>,
 ) -> Vec<Alternative> {
     let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
@@ -2159,7 +2194,7 @@ mod tests {
         let listing = fold.view().resolved_listing_by_code(origin, "BTC-USD").unwrap().agreement;
         let book = fold.folded().market.book(origin, &listing).unwrap();
         let at = fold.view().current_utc().unwrap();
-        let full = LiquidityInventory::for_orders(fold.folded(), &at, [(origin.into(), listing.clone())]);
+        let full = view::liquidity::LiquidityInventory::for_orders(fold.folded(), &at, [(origin.into(), listing.clone())]);
         for (side, levels) in [(Side::Buy, &book.asks), (Side::Sell, &book.bids)] {
             let touch = levels.first().unwrap().qty;
             for qty in [touch.clone(), touch.add(&touch)] {
@@ -2167,7 +2202,7 @@ mod tests {
                     Side::Buy => OrderReach { buy: qty.clone(), sell: Q::zero() },
                     Side::Sell => OrderReach { sell: qty.clone(), buy: Q::zero() },
                 };
-                let prefix = LiquidityInventory::for_order_prefixes(
+                let prefix = view::liquidity::LiquidityInventory::for_order_prefixes(
                     fold.view(), &fold.folded().market, &at,
                     [(origin.into(), listing.clone(), Some(reach))],
                 );
@@ -2207,7 +2242,7 @@ mod tests {
             account: account.into(),
             origin: origin.into(),
             key: scoped_key(agreement.id()),
-            listing: fold.view().listing(&agreement).unwrap(),
+            listing: Arc::new(fold.view().listing(&agreement).unwrap()),
             agreement,
             bids: book.bids.iter().collect(),
             asks: book.asks.iter().collect(),
@@ -2220,6 +2255,7 @@ mod tests {
             admits_sell,
             immediate: true,
             resting: false,
+            plans: Arc::default(),
             buy_routes: OnceLock::new(),
             sell_routes: OnceLock::new(),
         };

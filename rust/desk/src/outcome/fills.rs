@@ -7,8 +7,8 @@ mod resting;
 
 use super::{
     bootstrap::{Trials, IOC},
-    credal::{CredalSet, Law, OrderRef, Part},
-    menu::Scoped,
+    credal::{CredalSet, Law, OrderRef, OrderedQ, Part},
+    menu::{BookIndex, Scoped},
     observation::{down, q_f64},
 };
 use crate::markout::{latency::Routes, ActionId, Emitted, Kind as LabelKind};
@@ -91,7 +91,7 @@ pub struct Kind {
 
 /// What has been counted of one kind: marginal arrival fills, plus settlement-conditioned fill
 /// rates (one non-overlapping trial per distinct settled market, keeping adverse selection inside `K`).
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Count {
     /// Its order of first appearance: its share of the risk, fixed when it appears.
     pub first: u64,
@@ -327,6 +327,18 @@ impl Fills {
         scoped: &Scoped,
         pricing: &CredalSet,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
+        self.laws_indexed(view, scoped, pricing, &BookIndex::at(&view.market), &mut FillIndex::default())
+    }
+
+    pub fn laws_indexed(
+        &self,
+        view: &Folded,
+        scoped: &Scoped,
+        pricing: &CredalSet,
+        books: &BookIndex,
+        index: &mut FillIndex,
+    ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
+        index.update(&self.kinds)?;
         let mut bilateral = BTreeMap::<_, QuoteContacts>::new();
         for ticket in view.quote_contacts() {
             let mut offered: Offered = ticket.exercises.iter().map(|s| {
@@ -340,7 +352,6 @@ impl Fills {
                 cohort.local.entry(offered.clone()).or_default().observe(&side.quantity, filled);
             }
         }
-        let touches = touches(view);
         let mut laws = Vec::new();
         let mut seen = BTreeSet::new();
         let mut refusals = BTreeMap::new();
@@ -351,35 +362,6 @@ impl Fills {
                     priced.insert((origin.clone(), key.clone()));
                 }
             }
-        }
-        let mut peers: BTreeMap<(String, bool), Trials> = BTreeMap::new();
-        let mut by_context = BTreeMap::new();
-        for (kind, count) in &self.kinds {
-            if kind.immediate {
-                peers
-                    .entry((kind.origin.clone(), kind.buy))
-                    .or_default()
-                    .include(Trials::counts(count.labels, count.whole));
-            }
-            let mut context = kind.clone();
-            context.quantity.clear();
-            let size = intake::forecast::number(&kind.quantity)?;
-            if !size.is_positive() {
-                return Err("invalid fill observation size".into());
-            }
-            by_context
-                .entry(context)
-                .or_insert_with(DepthEvidence::default)
-                .samples
-                .push((size, count));
-        }
-        for data in by_context.values_mut() {
-            data.samples
-                .sort_unstable_by(|(a, _), (b, _)| match a.compare(b) {
-                    Cmp::Greater => std::cmp::Ordering::Less,
-                    Cmp::Equal => std::cmp::Ordering::Equal,
-                    Cmp::Less => std::cmp::Ordering::Greater,
-                });
         }
         for menu in &scoped.menus {
             for (alt, leg) in menu.alternatives.iter().flat_map(|alt| alt.legs.iter().map(move |leg| (alt, leg))) {
@@ -396,20 +378,20 @@ impl Fills {
                         .laws(&offered, order, &mut laws);
                     continue;
                 }
-                let touch = touches.get(&(leg.origin.clone(), leg.listing.clone()));
+                let touch = books.touch(&view.market, &(leg.origin.clone(), leg.listing.clone()));
                 let bid = touch.and_then(|t| t.0.as_ref());
                 let ask = touch.and_then(|t| t.1.as_ref());
-                let context = Kind {
+                let opposite = if order.buy { ask } else { bid };
+                let context = Context {
                     origin: leg.origin.clone(),
                     buy: order.buy,
                     immediate: order.immediate,
                     post_only: order.post_only,
-                    through: through(order.buy, &leg.limit, bid, ask),
-                    spread: spread(bid, ask),
-                    quantity: String::new(),
+                    through: opposite.map(|p| OrderedQ(if order.buy { leg.limit.sub(p) } else { p.sub(&leg.limit) })),
+                    spread: bid.zip(ask).map(|(b, a)| OrderedQ(a.sub(b))),
                 };
                 let mut trials = [Trials::default(); 3];
-                if let Some(observations) = by_context.get_mut(&context) {
+                if let Some(observations) = index.contexts.get_mut(&context) {
                     trials = observations.at_size(&leg.quantity);
                 }
                 let [local, paid, unpaid] = trials;
@@ -426,7 +408,7 @@ impl Fills {
                             .or_default() += 1;
                         continue;
                     }
-                    let cohort = match peers.get(&(order.origin.clone(), order.buy)) {
+                    let cohort = match index.peers.get(&(order.origin.clone(), order.buy)) {
                         Some(trials) => *trials,
                         None => Trials::default(),
                     };
@@ -496,18 +478,18 @@ impl Fills {
 /// Every trial enters once. A larger full fill is sufficient for the
 /// smaller quantity. A partial is conservatively left out of the hits.
 #[derive(Default)]
-struct DepthEvidence<'a> {
-    samples: Vec<(Q, &'a Count)>,
+struct DepthEvidence {
+    samples: Vec<(Q, Count)>,
     prefix: Vec<[Trials; 3]>,
 }
 
-impl DepthEvidence<'_> {
+impl DepthEvidence {
     fn at_size(&mut self, quantity: &Q) -> [Trials; 3] {
         let end = self
             .samples
             .partition_point(|(q, _)| q.compare(quantity) != Cmp::Less);
         while self.prefix.len() < end {
-            let (_, count) = self.samples[self.prefix.len()];
+            let (_, count) = &self.samples[self.prefix.len()];
             let mut data = match self.prefix.last() {
                 Some(data) => *data,
                 None => [Trials::default(); 3],
@@ -524,21 +506,85 @@ impl DepthEvidence<'_> {
     }
 }
 
-fn touches(view: &Folded) -> BTreeMap<(String, Key), (Option<Q>, Option<Q>)> {
-    let price = |l: exact::schema::BookLevel| l.price;
-    let mut out = BTreeMap::new();
-    for cell in view.market.cells() {
-        let touch = match (&cell.book, &cell.top) {
-            (Some(book), _) => (book.bids.first().map(price), book.asks.first().map(price)),
-            (None, Some(top)) => (top.bids.first().map(price), top.asks.first().map(price)),
-            (None, None) => continue,
-        };
-        out.insert(
-            (cell.origin.clone(), view::scoped_key(cell.listing.id())),
-            touch,
-        );
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Context {
+    origin: String,
+    buy: bool,
+    immediate: bool,
+    post_only: bool,
+    through: Option<OrderedQ>,
+    spread: Option<OrderedQ>,
+}
+
+impl Context {
+    fn of(kind: &Kind) -> Result<Self, String> {
+        let parse = |text: &str| intake::forecast::number(text).map(OrderedQ);
+        Ok(Self {
+            origin: kind.origin.clone(),
+            buy: kind.buy,
+            immediate: kind.immediate,
+            post_only: kind.post_only,
+            through: kind.through.as_deref().map(parse).transpose()?,
+            spread: kind.spread.as_deref().map(parse).transpose()?,
+        })
     }
-    out
+}
+
+/// The sufficient statistics are independent of current books. A label
+/// revision invalidates its depth prefix and its sibling cohort. Compute
+/// each affected sum in original Kind order to preserve numerical identity.
+#[derive(Default)]
+pub struct FillIndex {
+    counts: BTreeMap<Kind, Count>,
+    contexts: BTreeMap<Context, DepthEvidence>,
+    peers: BTreeMap<(String, bool), Trials>,
+}
+
+impl FillIndex {
+    fn update(&mut self, counts: &BTreeMap<Kind, Count>) -> Result<(), String> {
+        if &self.counts == counts {
+            return Ok(());
+        }
+        let mut contexts = BTreeSet::new();
+        let mut peers = BTreeSet::new();
+        for kind in counts.keys().chain(self.counts.keys()) {
+            if counts.get(kind) != self.counts.get(kind) {
+                contexts.insert(Context::of(kind)?);
+                if kind.immediate {
+                    peers.insert((kind.origin.clone(), kind.buy));
+                }
+            }
+        }
+        let mut revised = BTreeMap::<Context, DepthEvidence>::new();
+        let mut totals = BTreeMap::<_, Trials>::new();
+        for (kind, count) in counts {
+            let cohort = (kind.origin.clone(), kind.buy);
+            if kind.immediate && peers.contains(&cohort) {
+                totals.entry(cohort).or_default().include(Trials::counts(count.labels, count.whole));
+            }
+            let context = Context::of(kind)?;
+            if contexts.contains(&context) {
+                let size = intake::forecast::number(&kind.quantity)?;
+                if !size.is_positive() {
+                    return Err("invalid fill observation size".into());
+                }
+                revised.entry(context).or_default().samples.push((size, count.clone()));
+            }
+        }
+        for data in revised.values_mut() {
+            data.samples.sort_unstable_by(|(a, _), (b, _)| OrderedQ(b).cmp(&OrderedQ(a)));
+        }
+        for context in contexts {
+            self.contexts.remove(&context);
+        }
+        for cohort in peers {
+            self.peers.remove(&cohort);
+        }
+        self.contexts.extend(revised);
+        self.peers.extend(totals);
+        self.counts.clone_from(counts);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -583,7 +629,7 @@ mod tests {
             unpaid_whole: 0,
         };
         let mut observations = DepthEvidence {
-            samples: vec![(Q::one(), &count)],
+            samples: vec![(Q::one(), count)],
             prefix: Vec::new(),
         };
         let [all, positive, nonpositive] = observations.at_size(&Q::one());

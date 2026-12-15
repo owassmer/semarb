@@ -399,7 +399,7 @@ mod decision {
             [0; 32],
             numeraire,
             domain,
-            Arc::new(LiquidityInventory::at(f.folded(), &now)),
+            Arc::new(LiquidityInventory::at(f.folded(), &now).into()),
             Arc::new(Vec::new()),
             vec![Alternative::hold(), take],
             Vec::new(),
@@ -872,7 +872,7 @@ mod decision {
                 [0; 32],
                 numeraire.clone(),
                 domain.clone(),
-                Arc::new(LiquidityInventory::at(f.folded(), &now)),
+                Arc::new(LiquidityInventory::at(f.folded(), &now).into()),
                 Arc::new(Vec::new()),
                 vec![Alternative::hold(), alt],
                 vec![0],
@@ -1004,7 +1004,7 @@ mod decision {
                 [0; 32],
                 numeraire.clone(),
                 domain.clone(),
-                Arc::new(LiquidityInventory::at(f.folded(), &now)),
+                Arc::new(LiquidityInventory::at(f.folded(), &now).into()),
                 Arc::new(Vec::new()),
                 vec![Alternative::hold(), quote],
                 Vec::new(),
@@ -1140,7 +1140,7 @@ mod decision {
                 [0; 32],
                 numeraire.clone(),
                 domain.clone(),
-                Arc::new(LiquidityInventory::at(f.folded(), &now)),
+                Arc::new(LiquidityInventory::at(f.folded(), &now).into()),
                 Arc::new(Vec::new()),
                 vec![Alternative::hold(), quote],
                 Vec::new(),
@@ -1262,7 +1262,7 @@ mod decision {
             [0; 32],
             numeraire,
             domain,
-            Arc::new(LiquidityInventory::at(f.folded(), &now)),
+            Arc::new(LiquidityInventory::at(f.folded(), &now).into()),
             Arc::new(Vec::new()),
             vec![Alternative::hold(), alt],
             vec![0],
@@ -1391,7 +1391,7 @@ mod decision {
             [0; 32],
             numeraire,
             domain,
-            Arc::new(LiquidityInventory::at(f.folded(), &f.view().current_utc().unwrap())),
+            Arc::new(LiquidityInventory::at(f.folded(), &f.view().current_utc().unwrap()).into()),
             Arc::new(Vec::new()),
             alts,
             Vec::new(),
@@ -1431,7 +1431,7 @@ mod decision {
         let numeraire = scoped_key(base_settlement.asset.id());
         let stamp = f.view().last_stamp().expect("stamp");
         let now = f.view().current_utc().expect("now");
-        let empty_inv = Arc::new(LiquidityInventory::at(f.folded(), &now));
+        let empty_inv: Arc<view::liquidity::PortfolioInventory> = Arc::new(LiquidityInventory::at(f.folded(), &now).into());
         let bankroll = BankrollState::new(
             numeraire.clone(),
             vec![PoolAccount {
@@ -1657,7 +1657,7 @@ mod decision {
         let numeraire = scoped_key(base_settlement.asset.id());
         let stamp = f.view().last_stamp().expect("stamp");
         let now = f.view().current_utc().expect("now");
-        let empty_inv = Arc::new(LiquidityInventory::at(f.folded(), &now));
+        let empty_inv: Arc<view::liquidity::PortfolioInventory> = Arc::new(LiquidityInventory::at(f.folded(), &now).into());
         let bankroll = BankrollState::new(
             numeraire.clone(),
             vec![PoolAccount {

@@ -1,7 +1,7 @@
 //! One invitation consumes one right to quote. Its maker sides are alternative
 //! exercises of the same submission, each sized on its own native price axis.
 use super::{
-    menu::{book_observed_ns, ActKind, Alternative},
+    menu::{BookIndex, ActKind, Alternative},
     Leg, Order,
 };
 use crate::markout::cash::Venue;
@@ -13,7 +13,6 @@ use exact::{
 };
 use intake::admission::LimitMode;
 use reading::outcome::Settlement;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use view::{scoped_key, Act, Folded, GuardSource, QuoteGuard, RfqRecord, Stamp};
 
@@ -48,16 +47,16 @@ pub(super) fn price(
     view: &Folded,
     rfq: &RfqRecord,
     form: &view::QuoteForm,
-    liveness: &BTreeMap<(String, u64), u64>,
+    index: &BookIndex,
 ) -> Result<QuotePlan, &'static str> {
     let mut guards = Vec::new();
     let mut oldest_input_ns = rfq.stamp.monotonic_ns;
     let mut touch = |listing: &exact::name::Agreement| {
-        let (bids, asks, stream_id, stamp) = match view.market.book(&rfq.origin, listing) {
-            Some(book) => (&book.bids, &book.asks, book.stream_id, book.updated_at),
+        let (bids, asks) = match view.market.book(&rfq.origin, listing) {
+            Some(book) => (&book.bids, &book.asks),
             None => {
                 let top = view.market.top(&rfq.origin, listing).ok_or("missing underlying book")?;
-                (&top.bids, &top.asks, top.stream_id, top.updated_at)
+                (&top.bids, &top.asks)
             }
         };
         let low = bids.first().ok_or("missing underlying bid")?.price;
@@ -65,7 +64,8 @@ pub(super) fn price(
         if low.is_negative() || high.sub(&Q::one()).is_positive() || low.sub(&high).is_positive() {
             return Err("invalid binary touch");
         }
-        let observed_ns = book_observed_ns(liveness, &rfq.origin, stream_id, stamp.monotonic_ns);
+        let observed_ns = index.observed(&(rfq.origin.clone(), view::scoped_key(listing.id())))
+            .ok_or("missing underlying book")?;
         oldest_input_ns = oldest_input_ns.min(observed_ns);
         guards.push(QuoteGuard {
             source: GuardSource::Book { origin: rfq.origin.clone(), listing: listing.clone() },

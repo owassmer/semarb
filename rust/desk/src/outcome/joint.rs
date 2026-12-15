@@ -1540,25 +1540,17 @@ fn assemble_until(
                 .or_default()
                 .push((c, u.quantity.over(Sign::Pos, &positive(&columns[c].units)?)));
         }
-        // The cut's routes by id and by resource, read once and only where a column takes depth.
-        let mut by_id: BTreeMap<u64, &exact::liquidity::RouteCapacity> = BTreeMap::new();
-        let mut by_resource: BTreeMap<u64, Vec<&exact::liquidity::RouteCapacity>> = BTreeMap::new();
-        if !uses.is_empty() {
-            for route in &inventory.routes {
-                budget.check()?;
-                by_id.insert(route.id, route);
-                by_resource
-                    .entry(route.resource_id)
-                    .or_default()
-                    .push(route);
-            }
+        // Every alias used by an outstanding or proposed order consumes its
+        // canonical resource once. Untouched routes add zero to every row.
+        let mut by_resource = BTreeMap::<u64, Vec<exact::liquidity::RouteCapacity>>::new();
+        for id in uses.keys().chain(standing.keys()).copied().collect::<std::collections::BTreeSet<_>>() {
+            budget.check()?;
+            let route = inventory.route_capacity(id).ok_or("missing portfolio route")?;
+            by_resource.entry(route.resource_id).or_default().push(route);
         }
-        let mut used_resources: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
         for (route_id, users) in &uses {
-            let Some(route) = by_id.get(route_id) else {
-                return Err("a column takes depth from a route the cut's inventory lacks".into());
-            };
-            used_resources.insert(route.resource_id);
+            budget.check()?;
+            let route = inventory.route_capacity(*route_id).ok_or("missing portfolio route")?;
             let held = match standing.get(route_id) {
                 Some(q) => q.clone(),
                 None => Q::zero(),
@@ -1568,14 +1560,12 @@ fn assemble_until(
                 rows.add(r, *c, q.clone());
             }
         }
-        for resource in &inventory.resources {
+        for (id, routes) in &by_resource {
             budget.check()?;
-            if !used_resources.contains(&resource.id) {
+            if !routes.iter().any(|route| uses.contains_key(&route.id)) {
                 continue;
             }
-            let Some(routes) = by_resource.get(&resource.id) else {
-                continue;
-            };
+            let resource = inventory.resource_capacity(*id).ok_or("missing shared depth")?;
             let mut held = Q::zero();
             for route in routes {
                 if let Some(q) = standing.get(&route.id) {

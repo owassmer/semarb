@@ -29,7 +29,7 @@
 //! constraints with checked prices can enter the opportunity cost of capital.
 
 use desk::markout::{latency::Routes, Fold as Markout};
-use desk::outcome::menu::{book_liveness_map, book_observed_ns, current_at, validity_ns};
+use desk::outcome::menu::{BookIndex, current_at, validity_ns};
 use desk::outcome::{
     credal::{source_risk, CredalSet, JointRead},
     fills::Fills,
@@ -629,7 +629,8 @@ fn decide_at(
         deadline_monotonic_ns,
         search_budget,
         replay_after,
-        &mut desk::outcome::world::WorldCache::default(),
+        &mut EconomicState::default(),
+        Arc::new(BookIndex::at(&view.market)),
         None,
     )?
     .map(|work| work())
@@ -639,6 +640,12 @@ fn decide_at(
 /// Freeze the economic inputs at their linked cut. The search owns this
 /// snapshot and cannot refresh an expiring order by reading a later book.
 type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
+
+#[derive(Default)]
+struct EconomicState {
+    menus: desk::outcome::menu::MenuState,
+    fills: desk::outcome::fills::FillIndex,
+}
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_at(
@@ -651,7 +658,8 @@ fn prepare_at(
     deadline_monotonic_ns: u64,
     search_budget: Option<Duration>,
     replay_after: Option<usize>,
-    worlds: &mut desk::outcome::world::WorldCache,
+    state: &mut EconomicState,
+    books: Arc<BookIndex>,
     reaction: Option<(&mut reaction::Snapshot, &mut intake::markets::Markets)>,
 ) -> Result<Option<Valuation>, String> {
     let cut = view.cut_u64();
@@ -682,7 +690,7 @@ fn prepare_at(
     let rates = BTreeMap::new();
     let t0 = Instant::now();
     let anchors = rewards.anchors(view, &now, issued.monotonic_ns);
-    let mut scoped = Scoped::from_view_cached(view, compiler, lowered, chain, &bankroll, &anchors, issued, worlds)?;
+    let mut scoped = Scoped::from_view_cached(view, compiler, lowered, chain, &bankroll, &anchors, issued, &mut state.menus, &books)?;
     let t1 = Instant::now();
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
     // source of the desk's risk (`source_risk(1)`).
@@ -698,7 +706,7 @@ fn prepare_at(
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let issued_at = issued.monotonic_ns;
-    let mut times = InputTimes::at(view);
+    let mut times = InputTimes::from_books(view, books.clone());
     scoped.require_inputs(|leg| {
         times.require_current(&view.market, leg, &fixings, &dependencies, issued)
     });
@@ -714,7 +722,7 @@ fn prepare_at(
     }
     // Pricing and arrival share the same contingent settlement coordinates.
     let mut credal = credal.with(obs_laws);
-    let (fill_laws, refused) = fills.laws(view, &scoped, &credal)?;
+    let (fill_laws, refused) = fills.laws_indexed(view, &scoped, &credal, &books, &mut state.fills)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
@@ -2164,29 +2172,18 @@ impl MakerTouch {
 /// A newer unrelated receipt cannot refresh the book or any observation
 /// guarding the order. Require the actual publisher, not just a quantity name.
 struct InputTimes {
-    books: BTreeMap<(String, Key), u64>,
+    books: Arc<BookIndex>,
     makers: BTreeMap<(String, Key), MakerTouch>,
     streams: BTreeMap<(Key, Key), Option<u64>>,
 }
 
 impl InputTimes {
+    #[cfg(test)]
     fn at(view: &Folded) -> Self {
-        let liveness = book_liveness_map(&view.market);
-        let mut books = BTreeMap::new();
-        for cell in view.market.cells() {
-            let stream_stamp = cell
-                .book
-                .as_ref()
-                .map(|b| (b.stream_id, b.updated_at.monotonic_ns))
-                .or_else(|| cell.top.as_ref().map(|b| (b.stream_id, b.updated_at.monotonic_ns)));
-            if let Some((stream_id, ns)) = stream_stamp {
-                let observed = book_observed_ns(&liveness, &cell.origin, stream_id, ns);
-                books.insert(
-                    (cell.origin.clone(), scoped_key(cell.listing.id())),
-                    observed,
-                );
-            }
-        }
+        Self::from_books(view, Arc::new(BookIndex::at(&view.market)))
+    }
+
+    fn from_books(view: &Folded, books: Arc<BookIndex>) -> Self {
         let mut streams = BTreeMap::new();
         for tick in view.market.stream_ticks().values() {
             let key = (scoped_key(tick.party.id()), scoped_key(tick.quantity.id()));
@@ -2199,8 +2196,8 @@ impl InputTimes {
     }
 
     fn book(&self, origin: &str, listing: &Agreement) -> Result<u64, String> {
-        self.books.get(&(origin.to_owned(), scoped_key(listing.id())))
-            .copied().ok_or_else(|| format!("no current book at {origin}"))
+        self.books.observed(&(origin.to_owned(), scoped_key(listing.id())))
+            .ok_or_else(|| format!("no current book at {origin}"))
     }
 
     fn oldest(&self, mut first: u64, guards: &[QuoteGuard], at: u64) -> Result<u64, String> {
@@ -2246,7 +2243,7 @@ impl InputTimes {
         let at = issued.monotonic_ns;
         let mut first = match &leg.quote {
             Some(quote) => self.oldest(quote.oldest_input_ns, &quote.guards, at)?,
-            None => *self.books.get(&key).ok_or("order lacks a book")?,
+            None => self.books.observed(&key).ok_or("order lacks a book")?,
         };
         if let Some(inputs) = dependencies.get(&key) {
             first = self.oldest(first, inputs, at)?;
@@ -2324,7 +2321,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     // restore. Authority still comes exclusively from recorded decisions.
     let reactor = reaction::Handle::start(&tape, &ring)?;
     let mut snapshot = reactor.snapshot(&ring)?;
-    let mut worlds = desk::outcome::world::WorldCache::default();
+    let mut economic = EconomicState::default();
+    let mut books = desk::outcome::menu::BookChanges::default();
     let mut market: Option<market::Feed> = None;
     let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
         .map_err(|e| format!("ring: {e}"))?;
@@ -2522,6 +2520,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 None => &[],
             };
             let read = market.read(&mut follower, &mut tally)?;
+            let frozen_books = books.freeze(follower.market_mut(), &mut economic.menus);
             let prepared = tally.borrow_evidence(zstar_reads).and_then(|mut evidence| {
                 evidence.market = Some(read);
                 prepare_at(
@@ -2534,7 +2533,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     0,
                     budget,
                     None,
-                    &mut worlds,
+                    &mut economic,
+                    frozen_books,
                     Some((&mut snapshot, &mut market.source)),
                 )
             });
@@ -3978,7 +3978,7 @@ mod tests {
             chain: [0u8; 32],
             numeraire: usd.clone(),
             domain,
-            inventory: Arc::new(view::liquidity::LiquidityInventory::default()),
+            inventory: Arc::new(view::liquidity::PortfolioInventory::default()),
             reserved_uses: Arc::new(Vec::new()),
             alternatives: vec![Alternative::hold(), unwind_alt],
             holdings: vec![0],
