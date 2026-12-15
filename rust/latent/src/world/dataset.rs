@@ -298,6 +298,7 @@ fn put_lesson(out: &mut Vec<u8>, x: &Lesson, places: &[u64]) -> Result<(), Strin
     for place in places {
         put_u64(out, *place);
     }
+    out.extend_from_slice(&x.choice.digest());
     put_bools(out, &x.choice.compatible)?;
     put_len(out, x.layers.len())?;
     for (layer, length) in &x.layers {
@@ -498,6 +499,7 @@ impl<'a> Cursor<'a> {
         for _ in 0..self.count()? {
             programs.push(place(held, self, "a program")?);
         }
+        let stated: [u8; 32] = self.array()?;
         let compatible = self.list(Self::bool)?;
         let layers = self.list(|c| Ok((c.string()?, c.usize()?)))?;
         let slots = self.list(|c| Ok((c.string()?, c.span()?)))?;
@@ -510,6 +512,9 @@ impl<'a> Cursor<'a> {
         }
         let construction = self.string()?;
         let choice = Lesson::rendered(id, task, &programs, compatible, &layers, &slots)?;
+        if choice.digest() != stated {
+            return Err("a lesson whose rendering is not the choice it was written with".into());
+        }
         Ok(Lesson {
             evidence,
             record,
@@ -2028,8 +2033,9 @@ mod tests {
         assert_eq!(sealed(&again), bytes);
     }
 
-    /// Adversarial: a program record whose digest is not its bytes', and a lesson naming a
-    /// program the segment has not given, are each refused by name.
+    /// Adversarial: a program record whose digest is not its bytes', a lesson naming a program
+    /// the segment has not given, and a lesson whose programs render otherwise than the choice it
+    /// was written with, are each refused by name.
     #[test]
     fn a_misnamed_program_and_an_ungiven_place_are_refused() {
         let bytes = sealed(&reading_rows(1));
@@ -2053,6 +2059,16 @@ mod tests {
         match (Cursor { bytes: &row }).lesson(&held) {
             Err(why) => assert_eq!(why, "a program the segment has not given"),
             Ok(_) => panic!("a lesson naming an ungiven program was read"),
+        }
+        // A choice the renderer no longer reads its programs as is refused, not read otherwise.
+        let mut row = Vec::new();
+        put_lesson(&mut row, &lesson(), &[0, 1]).expect("a row");
+        let digest = lesson().choice.digest();
+        let at = row.windows(32).position(|w| *w == digest).expect("the choice's digest");
+        row[at] ^= 1;
+        match (Cursor { bytes: &row }).lesson(&held) {
+            Err(why) => assert_eq!(why, "a lesson whose rendering is not the choice it was written with"),
+            Ok(_) => panic!("a lesson whose rendering differs from its choice was read"),
         }
     }
 }

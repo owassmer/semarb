@@ -7,6 +7,13 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+/// Feed `text` to `h`, its length first.
+fn hash_text(h: &mut sha2::Sha256, text: &str) {
+    use sha2::Digest as _;
+    h.update(u64::try_from(text.len()).expect("a length").to_le_bytes());
+    h.update(text.as_bytes());
+}
+
 /// Half-open UTF-8 byte interval `[start, end)` within a content-addressed text layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ByteSpan {
@@ -46,6 +53,33 @@ pub enum BindingTarget {
 }
 
 impl BindingTarget {
+    /// Feed the target to `h`, each part tagged and length-prefixed.
+    fn hash(&self, h: &mut sha2::Sha256) {
+        use sha2::Digest as _;
+        match self {
+            Self::Span { layer, bytes } => {
+                h.update(b"s");
+                hash_text(h, layer);
+                h.update(u64::try_from(bytes.start).expect("a span's start").to_le_bytes());
+                h.update(u64::try_from(bytes.end).expect("a span's end").to_le_bytes());
+            }
+            Self::Descriptor(text) => {
+                h.update(b"d");
+                hash_text(h, text);
+            }
+            Self::Null => h.update(b"n"),
+            Self::Composed { head, parts } => {
+                h.update(b"c");
+                hash_text(h, head);
+                h.update(u64::try_from(parts.len()).expect("a count").to_le_bytes());
+                for (role, part) in parts {
+                    hash_text(h, role);
+                    part.hash(h);
+                }
+            }
+        }
+    }
+
     /// Every `(layer, span)` this target cites, at any depth.
     pub fn spans<'a>(&'a self, out: &mut Vec<(&'a str, ByteSpan)>) {
         match self {
@@ -81,6 +115,33 @@ pub struct GraphChoice {
 }
 
 impl GraphChoice {
+    /// The choice's digest: its id, its task, every alternative's edges in order and which
+    /// alternatives are compatible, each part tagged and length-prefixed, so two choices hash
+    /// alike exactly when they are equal. What a lesson set states beside a lesson whose choice it
+    /// renders again on reading, so a renderer that reads otherwise is refused.
+    pub fn digest(&self) -> [u8; 32] {
+        use sha2::Digest as _;
+        let mut h = sha2::Sha256::new();
+        hash_text(&mut h, &self.id);
+        hash_text(&mut h, &self.task);
+        h.update(u64::try_from(self.alternatives.len()).expect("a count").to_le_bytes());
+        for alternative in &self.alternatives {
+            h.update(u64::try_from(alternative.len()).expect("a count").to_le_bytes());
+            for edge in alternative {
+                hash_text(&mut h, &edge.source_layer);
+                h.update(u64::try_from(edge.source_bytes.start).expect("a span's start").to_le_bytes());
+                h.update(u64::try_from(edge.source_bytes.end).expect("a span's end").to_le_bytes());
+                hash_text(&mut h, &edge.relation);
+                edge.target.hash(&mut h);
+            }
+        }
+        h.update(u64::try_from(self.compatible.len()).expect("a count").to_le_bytes());
+        for c in &self.compatible {
+            h.update([u8::from(*c)]);
+        }
+        h.finalize().into()
+    }
+
     /// Remove edges that appear identically in EVERY alternative of this choice.
     ///
     /// In any additive energy model `S(a) = sum_{e in a} E(e)`, an edge shared identically

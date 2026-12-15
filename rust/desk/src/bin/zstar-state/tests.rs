@@ -1148,6 +1148,74 @@ fn follow_live_bus_matches_offline_serve() -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+/// A lesson set holds the lessons the fold teaches as the fold taught them: one settled KXHIGHNY
+/// event's six markets as Kalshi served them, folded as replay folds them, every lesson written
+/// to a set (format 5: its programs once, by place) and read back with its choice rendered again,
+/// edge for edge the fold's, with the same programs, pages, slots and texts.
+#[test]
+fn a_set_reads_back_the_lessons_the_fold_teaches_edge_for_edge() -> Result<(), Box<dyn std::error::Error>> {
+    use latent::world::{dataset, lesson_usable, Example, Target};
+    use reading::semantic::live::SystemOne;
+    use std::sync::Arc;
+
+    let root = std::env::temp_dir().join(format!("zstar-set-lessons-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root)?;
+    let w = TapeWriter::open(&root.join("tape"), TapeConfig::unbounded())?;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join("rows/sources");
+    let bundle = intake::provenance::load_scoped_bundle(&dir, |origin| origin == "kalshi")
+        .map_err(|e| format!("the declarations: {e}"))?;
+    let wall = 1_797_134_400_000_000_000u64;
+    let mut frames: Vec<(String, String, Vec<u8>)> =
+        bundle.frames.into_iter().map(|f| (f.origin, f.channel, f.payload)).collect();
+    frames.push(("kalshi".into(), "rest/markets".into(), include_bytes!("kxhighny_one_event.json").to_vec()));
+    for (i, (origin, channel, payload)) in frames.into_iter().enumerate() {
+        let t = wall + u64::try_from(i)?;
+        w.append_batch_stamped(vec![(
+            Stamp { wall_ns: t, monotonic_ns: t },
+            Record::Frame { stream_id: 1, origin, channel, account: String::new(), direction: Direction::In, kind: 200, payload },
+            StorageClass::Permanent,
+        )])?;
+    }
+    w.close("completed")?;
+    let mut tape = TapeReader::open(&root.join("tape"))?;
+    let mut fold = Intake::with_blob_store(tape.blob_store());
+    let mut one = SystemOne::new("zstar-state test")?;
+    one.keep_lessons();
+    while let Some(env) = tape.read_next()? {
+        let out = fold.take(&env);
+        one.apply_transition(fold.view(), out.transition.events())?;
+    }
+    let lessons = one.take_lessons();
+    assert!(!lessons.is_empty(), "the settlements taught nothing");
+    let origin = dataset::Origin { initial: [1; 32], tokenizer: [2; 32], config: [3; 32], checkpoint: None, steps: 0, through: None };
+    let mut set = dataset::Writer::create(&root.join("set"), origin, 1_000)?;
+    let mut through = 0;
+    for lesson in &lessons {
+        let usable = lesson_usable(lesson)?;
+        through = through.max(usable);
+        set.write(&Example { usable, target: Target::Reading(Arc::new(lesson.clone())) }, None)?;
+    }
+    set.finish(through, [0; 32])?;
+    let read = dataset::Reader::open(&root.join("set"))?;
+    let mut back = Vec::new();
+    for segment in 0..read.extent().segments {
+        back.extend(read.segment(segment)?);
+    }
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(back.len(), lessons.len());
+    for (row, lesson) in back.iter().zip(&lessons) {
+        let Target::Reading(again) = &row.example.target else {
+            return Err("a lesson read back as another kind of row".into());
+        };
+        assert_eq!(again.choice, lesson.choice, "{}", lesson.choice.id);
+        assert_eq!(again.programs, lesson.programs, "{}", lesson.choice.id);
+        assert_eq!((&again.layers, &again.slots), (&lesson.layers, &lesson.slots), "{}", lesson.choice.id);
+        assert_eq!((&again.bodies, &again.construction), (&lesson.bodies, &lesson.construction), "{}", lesson.choice.id);
+    }
+    Ok(())
+}
+
 /// The lessons System One draws from real settled Kalshi markets train the reader in Z*'s one
 /// step. Each is a target of the step under its causal cut; the step scores it through the
 /// world's own reader and compositional heads, and the reader's backbone takes its gradient; the
