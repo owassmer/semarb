@@ -749,7 +749,7 @@ fn each_spot_publication_updates_the_lead_from_the_benchmark_instant() {
     let applied = head
         .overlay(&mut folded.market, &mut stream, |_| {})
         .unwrap();
-    assert_eq!((applied.receipts, applied.books), (1, 1));
+    assert_eq!((applied.runs.len(), applied.books), (1, 1));
     let (units, scale) = view::decimal_units(&sample.value).unwrap();
     let cell_seq = cells.write_series(
         stream_slot,
@@ -785,7 +785,7 @@ fn each_spot_publication_updates_the_lead_from_the_benchmark_instant() {
     let applied = head
         .overlay(&mut folded.market, &mut stream, |_| {})
         .unwrap();
-    assert_eq!((applied.receipts, applied.books), (1, 0));
+    assert_eq!((applied.runs.len(), applied.books), (1, 0));
     let law = head
         .law(&fixing(sample.ms + 61_000), &instant(sample.ms))
         .unwrap()
@@ -795,7 +795,7 @@ fn each_spot_publication_updates_the_lead_from_the_benchmark_instant() {
     let applied = head
         .overlay(&mut folded.market, &mut stream, |_| {})
         .unwrap();
-    assert_eq!((applied.receipts, applied.books), (1, 1));
+    assert_eq!((applied.runs.len(), applied.books), (1, 1));
     let change = head
         .public
         .at(&folded, &head.units)
@@ -868,7 +868,7 @@ fn real_market_overlay_values_each_benchmark_publication_on_arrival() {
             )
             .unwrap();
         let summary = head.overlay(&mut view, &mut observed, |_| {}).unwrap();
-        assert_eq!(summary.receipts, 1);
+        assert_eq!(summary.runs.len(), 1);
         let current = view.stream_ticks().values().next().unwrap();
         assert!(current.value == row.value && current.unit == usd());
         assert_eq!(current.cut, receipt);

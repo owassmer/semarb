@@ -7,14 +7,10 @@ use intake::{
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
-use tape::shm::changes::{ChangesReader, Made, Taken};
+use tape::shm::changes::Made;
 use view::{scoped_key, Stamp};
 
-// One changes publication can carry many books or prints. Its receipt
-// can repeat (e.g. a disconnect retires the last frame's socket), so
-// preserve the writer's boundaries as well as its sequence.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
-pub(super) struct Run(pub u64, pub u64, pub u64);
+pub(super) use intake::markets::PublicationRun as Run;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub(super) struct Drain {
@@ -57,8 +53,6 @@ pub(super) struct Feed {
     run: u64,
     latest: Option<u64>,
     last_ns: u64,
-    cursor: ChangesReader,
-    scratch: Vec<Taken>,
     pending: Option<(u64, usize, usize)>,
     schedule: Vec<Drain>,
     gaps: Vec<(u64, u64, u64)>,
@@ -66,34 +60,13 @@ pub(super) struct Feed {
 
 impl Feed {
     pub(super) fn open(ring: &Path, resume: bool) -> Result<Self, String> {
-        let changes = ring.with_extension("changes");
-        let mut cursor = if resume {
-            ChangesReader::open(&changes)
-        } else {
-            ChangesReader::open_oldest(&changes)
-        }
-        .map_err(|e| e.to_string())?;
         let source = if resume {
             Markets::open(ring)
         } else {
             Markets::open_oldest(ring)
         }
         .map_err(|e| format!("market changes: {e}"))?;
-        let mut scratch = Vec::new();
-        while cursor.position() < source.position() {
-            match cursor.next(&mut scratch) {
-                Ok(true) => continue,
-                Err(gap) if gap.to <= source.position() => continue,
-                Err(gap) => return Err(format!("market startup cursor lost {gap:?}")),
-                Ok(false) => return Err("unpublished market prefix at startup".into()),
-            }
-        }
-        if cursor.run() != source.run() || cursor.position() != source.position() {
-            return Err("market readers disagree at startup".into());
-        }
         Ok(Self {
-            cursor,
-            scratch,
             schedule: Vec::new(),
             pending: None,
             begin: source.position(),
@@ -209,32 +182,10 @@ impl Feed {
                 tally.rewards.observe_book(folded, &origin, &listing);
             }
         }
-        if overlaid.reread || self.cursor.position() != end {
-            let mut runs = Vec::with_capacity(overlaid.receipts);
-            while self.cursor.position() < end {
-                let from = self.cursor.position();
-                match self.cursor.next(&mut self.scratch) {
-                    Ok(true) => {
-                        let made = self.scratch.first().ok_or("empty publication")?.made;
-                        runs.push(Run(
-                            made.receipt,
-                            made.stream_id,
-                            self.cursor.position() - from,
-                        ));
-                    }
-                    Ok(false) => return Err("market cursor ahead of publication".into()),
-                    Err(gap) if self.gaps.contains(&(self.run, gap.from, gap.to)) => continue,
-                    Err(gap) => {
-                        return Err(format!(
-                            "schedule lost publications {}..{}",
-                            gap.from, gap.to
-                        ))
-                    }
-                }
-            }
-            if runs.len() != overlaid.receipts || self.cursor.position() != end {
-                return Err("market publication schedule diverged during overlay".into());
-            }
+        // The writer can lap the reader while books are scored. The
+        // publication boundaries belong to the same read as the prices.
+        let runs = overlaid.runs;
+        if overlaid.reread || !runs.is_empty() {
             if overlaid.reread {
                 let delivered: std::collections::BTreeSet<_> =
                     runs.iter().map(|run| run.0).collect();

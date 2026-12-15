@@ -70,11 +70,16 @@ pub enum Observed {
     Discontinuity { run: u64, from: u64, to: u64 },
 }
 
+/// A single committed changes publication (receipt, stream, entry count).
+/// Receipts can repeat across publications. Never merge adjacent runs.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PublicationRun(pub u64, pub u64, pub u64);
+
 /// What one [`Markets::overlay`] did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Overlaid {
     /// Whole receipts' changes taken from the feed.
-    pub receipts: usize,
+    pub runs: Vec<PublicationRun>,
     /// Books applied to the market, each once, at its latest.
     pub books: usize,
     /// Whether every cell was read again: the first overlay of a run, or after a gap.
@@ -220,9 +225,17 @@ impl Markets {
         }
         let bound = self.changes.reserved();
         while self.changes.position() < bound {
+            let from = self.changes.position();
             match self.changes.next(&mut self.taken) {
                 Ok(true) => {
-                    done.receipts += 1;
+                    let made = self.taken.first().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "empty market publication")
+                    })?.made;
+                    done.runs.push(PublicationRun(
+                        made.receipt,
+                        made.stream_id,
+                        self.changes.position() - from,
+                    ));
                     self.take(market, &mut each);
                 }
                 Ok(false) => break,
@@ -602,7 +615,7 @@ mod tests {
         let mut market = view::Market::default();
         let mut seen = Vec::new();
         let done = markets.overlay(&mut market, |observed| seen.push(kind(&observed))).expect("overlay");
-        assert_eq!((done.reread, done.books, done.receipts), (true, 2, 0));
+        assert_eq!((done.reread, done.books, done.runs.len()), (true, 2, 0));
         assert_eq!(markets.revision(sa), Some((2, made(10))));
         assert_eq!(markets.revision(sb), Some((2, made(11))));
         assert_eq!(seen, vec!["discontinuity 5 0".to_owned()]);
@@ -629,7 +642,7 @@ mod tests {
         cells.changes().publish(made(16), &[Change::Origin { slot: pmus, cell_seq, halted: true }]).expect("publish");
         seen.clear();
         let done = markets.overlay(&mut market, |observed| seen.push(kind(&observed))).expect("overlay");
-        assert_eq!((done.reread, done.books, done.receipts), (false, 1, 5));
+        assert_eq!((done.reread, done.books, done.runs.len()), (false, 1, 5));
         assert_eq!(markets.revision(sa), Some((6, made(13))));
         assert_eq!(markets.revision(brti), Some((series_seq, made(14))));
         assert_eq!(markets.revision(sc), None);
@@ -691,12 +704,27 @@ mod tests {
             }
         }).unwrap();
         assert_eq!(gaps, [(0, 0), (0, 1), (1, 2)]);
-        assert_eq!((done.books, done.receipts), (1, 1));
+        assert_eq!(done.books, 1);
+        assert_eq!(done.runs, [PublicationRun(21, 9, 1)]);
         assert_eq!(markets.revision(brti), Some((retained, made(21))));
         assert!(same_book(&market, &mut markets, "kalshi", &a));
         assert!(market.is_retired(&b) && market.book("kalshi", &b).is_none());
         markets.overlay(&mut market, |_| {}).unwrap();
         assert_eq!(markets.revision(brti), Some((latest, made(22))));
+
+        // Overwrite the publication during the consumer callback, as
+        // happens when the writer laps a busy pricing reader.
+        publish(23);
+        let accepted = markets.overlay(&mut market, |observed| {
+            if let Observed::Series(tick) = observed {
+                assert_eq!(tick.made, made(23));
+                publish(24);
+                publish(25);
+            }
+        }).unwrap();
+        assert_eq!(accepted.runs, [PublicationRun(23, 9, 1)]);
+        let following = markets.overlay(&mut market, |_| {}).unwrap();
+        assert_eq!(following.runs, [PublicationRun(24, 9, 1), PublicationRun(25, 9, 1)]);
 
         // Capture begins a new run: the reader opens its files, says so, and reads them whole.
         drop(cells);
