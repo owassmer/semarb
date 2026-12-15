@@ -4880,9 +4880,9 @@ fn decode_flex_statement(
                         let day=|(y,m,d):(u32,u8,u8)|format!("{y:04}{m:02}{d:02}");
                         let field=|name:&[u8],text:&[u8]|Param{quantity:Quantity::of(Scoped::of(b"term",name)),value:ParamValue::Quantity{quantity:Quantity::of(Scoped::of(b"value",text))}};
                         events.push(Event::AccountTerms{
-                            replace_scope: false,
+                            replace_scope: true,
                             origin:ORIGIN.to_owned(),account:cur_account.clone(),
-                            scope:Agreement::of(Scoped::of(b"statement_identity",cur_account.as_bytes())),
+                            scope:view::state::keeper::statement_identity(&cur_account),
                             params:vec![field(b"entity",entity.as_bytes()),field(b"opened",day(opened).as_bytes()),field(b"through",day(end).as_bytes()),field(b"statement",&view::source::sha256_digest(payload).lower_hex())],
                         });
                     }

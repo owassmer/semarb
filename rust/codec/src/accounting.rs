@@ -6,8 +6,8 @@
 //! Cursor completion is deliberately absent from this module's evidence vocabulary.
 
 use exact::conservation::{Occurrence, PostingTerm};
-use exact::name::{Scoped, Source};
-use exact::schema::SourceVersion;
+use exact::name::{Quantity, Scoped, Source};
+use exact::schema::{Param, ParamValue, SourceVersion};
 use view::{
     AccountFact, Event, PositionFact, PostingInputs, RetainedSourceDocument, VenueTermRecord,
     VenueTermRule, View,
@@ -36,8 +36,20 @@ pub fn retain_native_sources(
     );
     let source = document.version().clone();
     let mut evidence = Vec::new();
-    for event in events.iter() {
+    let mut statement = false;
+    for event in events.iter_mut() {
         match event {
+            // The period statement identifies the keeper even when it
+            // contains no current balance and no new postings.
+            Event::AccountTerms { account, scope, params, .. }
+                if *scope == view::state::keeper::statement_identity(account) =>
+            {
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"statement_source")),
+                    value: ParamValue::Source { source: source.source.clone() },
+                });
+                statement = true;
+            }
             Event::BalanceAttested {
                 origin,
                 account,
@@ -150,7 +162,7 @@ pub fn retain_native_sources(
             | Event::ForecastIssued { .. } => {}
         }
     }
-    if !evidence.is_empty() {
+    if statement || !evidence.is_empty() {
         events.push(document.into_account_event(origin, account));
         events.append(&mut evidence);
     }

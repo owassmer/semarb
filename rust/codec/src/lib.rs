@@ -83,6 +83,9 @@ fn with_account_sources(
     mut events: Vec<Event>,
 ) -> Vec<Event> {
     if events.iter().any(|event| {
+        if let Event::AccountTerms { account, scope, .. } = event {
+            return *scope == view::state::keeper::statement_identity(account);
+        }
         matches!(
             event,
             Event::BalanceAttested { .. }

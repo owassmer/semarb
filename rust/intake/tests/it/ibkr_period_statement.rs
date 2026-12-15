@@ -77,6 +77,35 @@ fn a_period_statements_closing_cash_is_no_later_total_of_the_account() {
                 && ledger.orders.values().any(|order| order.client_order_id == RESTING)
         })
         .expect("the account the resting order is in");
+    // Flex identifies the legal entity and its period, independently
+    // of TWS's later cash observations.
+    let statement = view.statement(ledger).expect("retained Flex identity");
+    assert_eq!((statement.entity, statement.opened, statement.through),
+        ("IBLLC-US", "20261204", "20261211"));
+    assert!(records.iter().any(|env| env.seq.0 == statement.cut &&
+        matches!(&env.record, Record::Frame { channel, .. } if channel == "flex/statement")));
+    assert!(!ledger.cash_attestations.contains_key(&statement.cut));
+
+    let mut corrupted = fold.folded().clone();
+    let scope = view::state::keeper::statement_identity(&ledger.account);
+    let mut params = view.account_term_params(&ledger.origin, &ledger.account, &scope)
+        .expect("account identity terms").to_vec();
+    let digest = params.iter_mut().find(|p| p.quantity.id().code() == b"statement").expect("digest");
+    digest.value = exact::schema::ParamValue::Quantity {
+        quantity: exact::name::Quantity::of(exact::name::Scoped::of(b"value", &[b'0'; 64])),
+    };
+    let last = records.last().expect("last receipt");
+    corrupted.apply(last.seq.0 + 1, view::Stamp {
+        wall_ns: last.stamp.wall_ns,
+        monotonic_ns: last.stamp.monotonic_ns,
+    }, &view::Event::AccountTerms {
+        replace_scope: true, origin: ledger.origin.clone(), account: ledger.account.clone(),
+        scope, params,
+    });
+    assert!(corrupted.view.statement(ledger).is_none());
+    assert!(corrupted.view.check_pool_conservation(&ledger.origin, &ledger.account, &ledger.asset)
+        == view.check_pool_conservation(&ledger.origin, &ledger.account, &ledger.asset));
+
     // Every total stated of the account since custody is the session's.
     assert!(ledger
         .cash_attestations

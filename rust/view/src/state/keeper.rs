@@ -318,8 +318,10 @@ impl View {
     }
 
     pub fn statement(&self, ledger: &AccountLedger) -> Option<Statement<'_>> {
-        let scope = Agreement::of(Scoped::of(b"statement_identity", ledger.account.as_bytes()));
-        let params = self.account_term_params(&ledger.origin, &ledger.account, &scope)?;
+        let scope = statement_identity(&ledger.account);
+        let key = (ledger.origin.clone(), ledger.account.clone(), crate::scoped_key(scope.id()));
+        let entry = self.account_terms.get(&key)?;
+        let params = &entry.params;
         let field = |name: &[u8]| {
             let item = params.iter().find(|p| p.quantity.id().code() == name)?;
             let ParamValue::Quantity { quantity } = &item.value else {
@@ -330,20 +332,25 @@ impl View {
                 _ => None,
             }
         };
-        // The statement the account's identity names is the latest balance statement of this
-        // account received in those exact bytes, and retained.
-        let named = field(b"statement")?;
-        let (cut, source) = ledger
-            .attestation_sources
-            .iter()
-            .rev()
-            .find(|(_, source)| named.as_bytes() == source.digest.lower_hex())?;
+        // Identity comes from the retained period statement at the
+        // account's own declaration. A later live balance has its own
+        // source, cut, opening and independent conservation check.
+        let citation = params.iter().find(|p| p.quantity.id().code() == b"statement_source")?;
+        let ParamValue::Source { source } = &citation.value else { return None };
+        let lineage = self.account_evidence_lineage(source)?;
+        let revision = lineage.active()?;
+        if lineage.has_conflict()
+            || field(b"statement")?.as_bytes() != revision.version.digest.lower_hex()
+            || !entry.records.contains(&revision.record)
+        {
+            return None;
+        }
         let opened = field(b"opened")?;
         let through = field(b"through")?;
         if opened > through
             || day(opened).is_none()
             || day(through).is_none()
-            || self.retained_account_evidence(source).is_none()
+            || self.retained_account_evidence(&revision.version).is_none()
         {
             return None;
         }
@@ -351,7 +358,7 @@ impl View {
             entity: field(b"entity")?,
             opened,
             through,
-            cut: *cut,
+            cut: revision.observed_cut,
         })
     }
 
@@ -459,3 +466,9 @@ impl View {
 // stated here stops the build at the statement that lacks it.
 crate::encoding::record!(ExecutionSpan { first_cut, last_cut, from_ns, through_ns });
 crate::encoding::record!(Reports { changed_at, designated, managed, summaries, positions, previews, executions, batches });
+
+
+/// Exact account-scoped identity declared by a period statement.
+pub fn statement_identity(account: &str) -> Agreement {
+    Agreement::of(Scoped::of(b"statement_identity", account.as_bytes()))
+}
