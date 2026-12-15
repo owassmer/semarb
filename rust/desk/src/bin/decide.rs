@@ -1199,8 +1199,8 @@ fn decision_predicted_return(joint: &Joint, decision: &Decision) -> f64 {
     }
     let bankroll_usd = q_f64(&joint.bankroll.to_q());
     let mut new_risk_usd = 0.0;
-    for (c, u) in decision.units.iter().enumerate() {
-        let delta = u.sub(&joint.hold[c]);
+    for &c in &decision.changed {
+        let delta = decision.units[c].sub(&joint.hold[c]);
         if !delta.is_positive() {
             continue;
         }
