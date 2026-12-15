@@ -2606,7 +2606,7 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
         host: Some("api.elections.kalshi.com:443".to_owned()),
         credential_account: "drill-key".to_owned(),
         credentialed: true,
-        sessions: BTreeMap::new(),
+        sessions: Default::default(),
     };
     let deadline = now.monotonic_ns + 60_000_000_000;
     let make_req = |id: &str, count: &str, price: &str, debit: &str| {
@@ -5114,7 +5114,7 @@ mod order_fast_path_drills {
             host: Some(host.clone()),
             credential_account: acct,
             credentialed: true,
-            sessions: std::collections::BTreeMap::new(),
+            sessions: Default::default(),
         };
         let req = OrderRequest {
             client_order_id: "fast-enter-1".to_owned(),

@@ -24,7 +24,8 @@ pub(crate) struct Context {
 }
 
 pub(crate) struct Slot {
-    pub(super) template: Exercise,
+    template: std::sync::Mutex<Arc<Exercise>>,
+    pub(super) cancel: bool,
     pub(super) wire: PreparedSubmission,
     pub(super) account: String,
     group: Arc<[Evidence]>,
@@ -38,6 +39,18 @@ struct Evidence {
 }
 
 impl Slot {
+    /// The template is allocated before publication. Bind it once and share
+    /// that exact exercise through admission, retry and the durable audit.
+    pub(super) fn exercise(&self, trigger: &GrantTrigger<'_>) -> Result<Arc<Exercise>, &'static str> {
+        let mut template = self.template.try_lock().map_err(|_| "grant_in_use")?;
+        if template.request.deadline_monotonic_ns == 0 {
+            trigger.apply(Arc::get_mut(&mut template).ok_or("unbound_grant_shared")?)?;
+        } else if !trigger.same_witness(&template) {
+            return Err("grant_witness_changed");
+        }
+        Ok(Arc::clone(&template))
+    }
+
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         let now = clock::now();
         let at = utc_from_wall_ns(now.wall_ns);
@@ -237,7 +250,13 @@ impl Context {
             for (i, wire, account) in members {
                 let template = templates[i].clone();
                 let id = template.request.client_order_id.clone();
-                let slot = Arc::new(Slot { template, wire, account, group: group.clone() });
+                let slot = Arc::new(Slot {
+                    cancel: matches!(template.request.act, Act::Cancel { .. }),
+                    template: std::sync::Mutex::new(Arc::new(template)),
+                    wire,
+                    account,
+                    group: group.clone(),
+                });
                 if !complete {
                     result.failed.insert(id, "alternative_incomplete".into());
                 } else if let Err(reason) = slot.check() {

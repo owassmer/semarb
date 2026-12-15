@@ -531,11 +531,11 @@ impl Auditor {
             host: Some(reading.host.clone()),
             credential_account: account.clone(),
             credentialed: true,
-            sessions: reading
+            sessions: std::sync::Arc::new(reading
                 .broker_client
                 .map(|client| (reading.host.clone(), (account.clone(), client)))
                 .into_iter()
-                .collect(),
+                .collect()),
         };
         if let Some(order) = authorized {
             // The grant covers the request, not whatever a serializer happened
