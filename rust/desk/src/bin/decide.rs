@@ -4177,10 +4177,14 @@ mod tests {
         };
         let contingent = [branch(q(55, 100)), branch(q(56, 100))];
         let times = InputTimes::at(&folded);
-        let price = |interrupted_branch, times: &InputTimes, scoped: &Scoped, contingent: &[desk::outcome::observation::ConditionalLaw]| conditional::price(conditional::Pricing {
+        let price = |interrupted_branch,
+                     times: &InputTimes,
+                     scoped: &Scoped,
+                     prior: &CredalSet,
+                     contingent: &[desk::outcome::observation::ConditionalLaw]| conditional::price(conditional::Pricing {
             scoped,
             bankroll: &bankroll,
-            credal: &prior,
+            credal: prior,
             rates: &rates,
             contingent,
             branch_base: &prior.laws,
@@ -4198,7 +4202,7 @@ mod tests {
             cut: 1,
             deadline_monotonic_ns: 0,
         }).expect("price the guarded unwind");
-        let armed = price(None, &times, &scoped, &contingent);
+        let armed = price(None, &times, &scoped, &prior, &contingent);
         assert_eq!(armed.active, 0);
         assert_eq!(armed.requests.len(), 1);
         assert_eq!(armed.acts.len(), 1);
@@ -4206,32 +4210,36 @@ mod tests {
         assert!(armed.requests[0].guards == contingent[0].guards);
         assert_eq!(armed.requests[0].deadline_monotonic_ns, contingent[0].valid_until_ns);
         assert_eq!(armed.branches[1]["refusal"], "shared exposure or depth");
-        assert!(price(Some(0), &times, &scoped, &contingent).requests.is_empty());
-        assert!(price(Some(1), &times, &scoped, &contingent).requests == armed.requests);
-        let retired = price(None, &InputTimes::at(&Folded::default()), &scoped, &contingent);
+        assert!(price(Some(0), &times, &scoped, &prior, &contingent).requests.is_empty());
+        assert!(price(Some(1), &times, &scoped, &prior, &contingent).requests == armed.requests);
+        let retired = price(None, &InputTimes::at(&Folded::default()), &scoped, &prior, &contingent);
         assert!(retired.requests.is_empty());
         assert!(retired.acts.is_empty());
         assert!(retired.sleeve_orders.is_empty());
         assert!(retired.branches.iter().all(|entry| entry["refusal"].is_string()));
 
-        // First band has measured contact only for ten units at the
-        // better price. At the second band a 25-unit ticket also becomes
-        // attractive, but only the fifteen uncommitted units can be armed.
+        // Both tickets have contact. Only the better price beats holding
+        // in the first band. In the next band the 25-unit ticket also
+        // qualifies, but only fifteen units remain uncommitted.
         let offers = &mut scoped.menus[0].alternatives;
         let mut second = offers[1].clone();
         offers[1].legs[0].quantity = Q::from_u64(10);
-        second.legs[0].limit = q(51, 100);
+        second.legs[0].limit = q(25, 100);
         let contact = desk::outcome::credal::OrderRef::of(&second.legs[0]);
         offers.push(second);
         let mut bands = contingent;
-        bands[1].credal.laws.push(desk::outcome::credal::Law::Event {
+        let desk::outcome::credal::Law::World { lower, .. } = &mut bands[0].credal.laws[0]
+            else { panic!("expected settlement bound") };
+        *lower = q(6, 10);
+        let mut measured = prior.clone();
+        measured.laws.push(desk::outcome::credal::Law::Event {
             parts: vec![desk::outcome::credal::Part {
                 order: contact, filled: Some(true), paid: None,
             }],
             lower: Q::one(),
             upper: Q::one(),
         });
-        let split = price(None, &times, &scoped, &bands);
+        let split = price(None, &times, &scoped, &measured, &bands);
         assert_eq!(split.requests.len(), 2, "{:?}", split.branches);
         for (order, expected) in split.requests.iter().zip([10, 15]) {
             assert!(matches!(&order.act, Act::Enter { quantity, .. } if *quantity == Q::from_u64(expected)));

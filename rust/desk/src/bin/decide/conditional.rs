@@ -129,28 +129,37 @@ impl Pricing<'_> {
 
 // A crossing replaces the old observation, even if the new bound is vacuous.
 // A joint event mentioning any replaced claim cannot be kept in part.
-fn replace(base: &[Law], branch: &ConditionalLaw) -> CredalSet {
-    let affected = |origin: &String, listing: &Key| {
-        branch
-            .claims
-            .iter()
-            .any(|(o, k)| o == origin && k == listing)
-    };
+fn replace(base: &[Law], branch: &ConditionalLaw) -> Result<CredalSet, String> {
+    let affected: BTreeSet<_> = branch.claims.iter().map(|(o, k)| (o, k)).collect();
+    let mut priced = BTreeSet::new();
+    for replacement in &branch.credal.laws {
+        let Law::World { at, .. } = replacement else {
+            return Err("conditional observation must price settlement events".into());
+        };
+        if at.is_empty() {
+            return Err("conditional settlement event has no claims".into());
+        }
+        for (origin, listing, _) in at {
+            if !affected.contains(&(origin, listing)) {
+                return Err("conditional law prices a claim outside its coverage".into());
+            }
+            priced.insert((origin, listing));
+        }
+    }
     let retained = base.iter().filter(|law| match law {
-        Law::World { at, .. } => !at.iter().any(|(o, k, _)| affected(o, k)),
+        Law::World { at, .. } => !at.iter().any(|(o, k, _)| affected.contains(&(o, k))),
         Law::ConditionalFill { order, .. } => {
-            !affected(&order.origin, &order.listing) || branch.credal.laws.iter().any(|bound| {
-                matches!(bound, Law::World { at, .. } if at.iter().any(|(o, k, _)| *o == order.origin && *k == order.listing))
-            })
+            let claim = (&order.origin, &order.listing);
+            !affected.contains(&claim) || priced.contains(&claim)
         }
         // Settlement identities and measured marginal contacts remain
         // binding when an observation changes.
         Law::Rows { .. } | Law::Combination { .. } | Law::Contact { .. }
         | Law::Event { .. } | Law::Accrual(_) => true,
     });
-    CredalSet {
+    Ok(CredalSet {
         laws: retained.chain(&branch.credal.laws).cloned().collect(),
-    }
+    })
 }
 
 // A repriced leg can move every combination above it, including nested
@@ -317,7 +326,7 @@ pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
             }
             None => None,
         };
-        let mut priced = input.solve(&replace(input.branch_base, law), budget)?;
+        let mut priced = input.solve(&replace(input.branch_base, law)?, budget)?;
         if priced.decision.timed_out {
             out.interrupted = Some(index);
             break;
@@ -599,4 +608,34 @@ pub(super) fn replay(made: &mut Made, market: &Market, cells: &Value) -> Result<
         grants.push(bindings.authorization(&order.client_order_id)?.0);
     }
     commit(made, &inputs, &grants)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use desk::outcome::Resolution;
+
+    #[test]
+    fn vacuous_replacement_withdraws_joint_bounds_and_keeps_other_origins() {
+        let listing = (b"registry".to_vec(), b"claim".to_vec());
+        let event = |origin: &str| {
+            (origin.to_owned(), listing.clone(), Resolution::Determined(Q::one()))
+        };
+        let bound = |at| Law::World { at, lower: Q::one(), upper: Q::one() };
+        let prior = [
+            bound(vec![event("observed")]),
+            bound(vec![event("other"), event("observed")]),
+            bound(vec![event("other")]),
+        ];
+        let mut branch = ConditionalLaw {
+            claims: vec![("observed".into(), listing.clone())],
+            guards: Vec::new(),
+            valid_until_ns: 1,
+            credal: CredalSet::vacuous(),
+        };
+        let revised = replace(&prior, &branch).unwrap();
+        assert!(matches!(&revised.laws[..], [Law::World { at, .. }] if at == &[event("other")]));
+        branch.credal.laws.push(bound(vec![event("other")]));
+        assert!(replace(&prior, &branch).is_err());
+    }
 }
