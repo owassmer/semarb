@@ -368,6 +368,7 @@ struct Catalog {
 #[derive(Clone)]
 pub(super) struct Public {
     catalog: Arc<Catalog>,
+    indexed: bool,
     risk: f64,
     nominations: u64,
     opaque_last: BTreeMap<(Series, String, Key), (i64, f64)>,
@@ -389,6 +390,7 @@ impl Public {
     pub(super) fn new(risk: f64) -> Self {
         Self {
             catalog: Arc::default(),
+            indexed: false,
             risk,
             nominations: 0,
             opaque_last: BTreeMap::new(),
@@ -641,7 +643,8 @@ impl Public {
         paths: &BTreeMap<Series, Path>,
         units: &BTreeMap<Series, UnitSpec>,
     ) -> Result<(), String> {
-        if self.catalog.price_books.is_empty() {
+        if !self.indexed {
+            self.indexed = true;
             for listing in view.resolved_listings() {
                 let key = scoped_key(listing.agreement.id());
                 if !self.catalog.book_meta.contains_key(&key) {

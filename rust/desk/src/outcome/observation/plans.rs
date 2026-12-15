@@ -50,7 +50,7 @@ pub(super) struct Plans(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     revision: Option<Revision>,
-    active: BTreeMap<Name, Arc<Plan>>,
+    active: Arc<BTreeMap<Name, Arc<Plan>>>,
     rejected: BTreeMap<Name, Refusal>,
     counts: BTreeMap<String, u64>,
 }
@@ -81,7 +81,7 @@ impl Changes<'_> {
 }
 
 pub(super) struct Snapshot {
-    pub(super) active: BTreeMap<Name, Arc<Plan>>,
+    pub(super) active: Arc<BTreeMap<Name, Arc<Plan>>>,
     pub(super) refusals: BTreeMap<String, u64>,
 }
 
@@ -94,7 +94,7 @@ impl State {
     }
 
     fn remove(&mut self, key: &Name) {
-        self.active.remove(key);
+        Arc::make_mut(&mut self.active).remove(key);
         if let Some(why) = self.rejected.remove(key) {
             if let Some(count) = self.counts.get_mut(why) {
                 *count -= 1;
@@ -106,6 +106,12 @@ impl State {
     }
 }
 
+pub(super) struct Input<'a> {
+    pub(super) origin: &'a String,
+    pub(super) listing: &'a Key,
+    pub(super) award: Option<&'a view::terms::MeasuredAward>,
+}
+
 impl Plans {
     pub(super) fn resolve(
         &self,
@@ -113,11 +119,42 @@ impl Plans {
         scoped: &Scoped,
         changes: Option<Changes<'_>>,
     ) -> Result<Snapshot, String> {
+        let inputs = scoped
+            .menus
+            .iter()
+            .flat_map(|m| &m.domain.claims)
+            .filter_map(|claim| {
+                let settlement = &claim.settlement;
+                if settlement.origin != claim.origin
+                    || settlement.listing != claim.listing
+                    || settlement.cut > scoped.cut
+                {
+                    return Some(Err("observation: foreign or future settlement"));
+                }
+                if matches!(settlement.law, reading::outcome::Law::Exchange(_)) {
+                    return None;
+                }
+                Some(Ok(Input {
+                    origin: &claim.origin,
+                    listing: &claim.listing,
+                    award: settlement.measurement(),
+                }))
+            });
+        self.update(scoped.cut, &lowered.claims, inputs, changes)
+    }
+
+    pub(super) fn update<'a>(
+        &self,
+        cut: u64,
+        lowered: &[super::LoweredClaim],
+        inputs: impl IntoIterator<Item = Result<Input<'a>, Refusal>>,
+        changes: Option<Changes<'_>>,
+    ) -> Result<Snapshot, String> {
         let mut state = self.0.lock().map_err(|_| "observation plans interrupted")?;
         let mut dirty = BTreeSet::new();
         let mut listings = BTreeSet::new();
         let current = changes.as_ref().map(|c| c.current);
-        if current.is_some_and(|r| r.cut != scoped.cut) {
+        if current.is_some_and(|r| r.cut != cut) {
             return Err("observation: menu delta from a different decision".into());
         }
         let previous = state.revision.take();
@@ -143,37 +180,30 @@ impl Plans {
             let mut readings = BTreeMap::<Key, Vec<_>>::new();
             let mut seen = BTreeSet::new();
             listings.extend(dirty.iter().map(|(_, key)| key.clone()));
-            for claim in &lowered.claims {
+            for claim in lowered {
                 let key = claim_key(&claim.claim);
                 if !incremental || listings.contains(&key) {
                     readings.entry(key).or_default().push(claim);
                 }
             }
-            for claim in scoped.menus.iter().flat_map(|m| &m.domain.claims) {
-                if incremental && !listings.contains(&claim.listing) {
+            for input in inputs {
+                let Input {
+                    origin,
+                    listing,
+                    award,
+                } = input?;
+                if incremental && !listings.contains(listing) {
                     continue;
                 }
-                let name = (claim.origin.clone(), claim.listing.clone());
+                let name = (origin.clone(), listing.clone());
                 if !seen.insert(name.clone()) {
                     continue;
                 }
-                let settlement = &claim.settlement;
-                if settlement.origin != claim.origin
-                    || settlement.listing != claim.listing
-                    || settlement.cut > scoped.cut
-                {
-                    return Err("observation: foreign or future settlement".into());
-                }
                 state.remove(&name);
-                if matches!(settlement.law, reading::outcome::Law::Exchange(_)) {
-                    continue;
-                }
-                let candidates = readings.get(&claim.listing).map_or(&[][..], Vec::as_slice);
-                match pricing::bind(&claim.listing, settlement.measurement(), candidates)
-                    .and_then(Plan::compile)
-                {
+                let candidates = readings.get(listing).map_or(&[][..], Vec::as_slice);
+                match pricing::bind(listing, award, candidates).and_then(Plan::compile) {
                     Ok(plan) => {
-                        state.active.insert(name, Arc::new(plan));
+                        Arc::make_mut(&mut state.active).insert(name, Arc::new(plan));
                     }
                     Err(why) => {
                         state.rejected.insert(name, why);
