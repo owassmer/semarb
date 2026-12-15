@@ -973,8 +973,8 @@ fn shared_sum_contiguous(start_d: f64, m: u64) -> f64 {
 /// The levels of the band the calibration counts at: a grid even in log odds, so its tails are
 /// as fine as its middle.
 fn levels() -> &'static [f64] {
+    // classified(estimated_band): calibration samples log odds from -24 to 24 in quarter steps.
     static GRID: std::sync::LazyLock<Vec<f64>> = std::sync::LazyLock::new(|| {
-        // Log odds from -24 to 24 in quarter steps.
         (-96..=96).map(|k: i32| 1.0 / (1.0 + (-f64::from(k) / 4.0).exp())).collect()
     });
     &GRID

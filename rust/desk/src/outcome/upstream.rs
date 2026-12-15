@@ -205,6 +205,7 @@ impl Joint {
     pub(super) fn prepare(&self, retained: &Partitions) -> Result<(), Refusal> {
         let mut next = BTreeMap::new();
         for (key, group) in &self.0 {
+            // classified(wire_fact): a joint partition requires at least two readings.
             if group.readings.len() < 2 {
                 continue;
             }
