@@ -840,3 +840,73 @@ fn each_plane_keeps_a_store_of_its_own_and_its_checkpoints_are_built_from_it() {
     assert!(whole.is_none(), "the build's own store took a plane's checkpoint");
     let _ = fs::remove_dir_all(tape);
 }
+
+/// A follower the ring went past resumes from the store at the receipt it stands at
+/// ([`Steps::open_from`]): from any receipt, in the stream's first segment or in a later one
+/// (a full checkpoint ends a segment), given the publisher's chain through the receipt before,
+/// it reads the straight fold's steps and chains from there to the store's end. A chain the
+/// store's record does not state there, a receipt past the store's end, and a chain stated
+/// before the tape's first receipt are each refused by name.
+#[test]
+fn a_follower_resumes_from_the_store_at_its_receipt_given_its_chain() {
+    let records = records();
+    let total = records.len();
+    let checkpoint = 600;
+    let stops = [Stop { tape: scratch("open-from"), last: total - 1, checkpoints: vec![checkpoint], carries: vec![], from_store: false, keep: Keep::Every }];
+    let folded = straight(&records, &stops);
+    let dir = store_dir(&stops[0].tape, &BUILD);
+    let read_from = |position: usize, chain: [u8; 32]| -> Result<Vec<(u64, [u8; 32])>, String> {
+        let mut steps = Steps::open_from(&dir, records[position].seq.0, chain).map_err(|err| err.to_string())?;
+        let mut read = Vec::new();
+        while let Some(published) = steps.next_step().map_err(|err| err.to_string())? {
+            read.push((published.step.cut(), published.chain));
+        }
+        assert_eq!(steps.ended(), None, "the store's steps stopped early from {position}");
+        Ok(read)
+    };
+    // In the first segment, at the first receipt of the second, and inside the second.
+    for position in [1, 300, checkpoint + 1, checkpoint + 2, checkpoint + 100] {
+        assert_eq!(records[position].seq.0, records[position - 1].seq.0 + 1, "the control resumes inside a run");
+        let read = read_from(position, folded.chains[position - 1]).expect("a follower resumes from the store");
+        let straight: Vec<(u64, [u8; 32])> = (position..total)
+            .map(|at| (folded.steps[at].cut(), folded.chains[at]))
+            .collect();
+        assert!(read == straight, "the steps read from {position} are not the straight fold's");
+    }
+    let from_start = Steps::open_from(&dir, 0, [0; 32]);
+    assert!(from_start.is_ok(), "a follower resumes from the tape's first receipt");
+
+    let at = records[checkpoint + 100].seq.0 - 1;
+    let mut wrong = folded.chains[checkpoint + 99];
+    wrong[0] ^= 1;
+    assert_eq!(
+        read_from(checkpoint + 100, wrong),
+        Err(format!(
+            "{}'s step at {at} is not the reader's: the store does not continue its state",
+            dir.display()
+        )),
+        "a chain the store's record does not state"
+    );
+    let past = records[total - 1].seq.0 + 2;
+    match Steps::open_from(&dir, past, folded.chains[total - 1]) {
+        Ok(_) => panic!("a receipt past the store's end resumed"),
+        Err(err) => assert_eq!(
+            err.to_string(),
+            format!(
+                "{} holds no record of receipt {}, where the reader stands: its end",
+                dir.display(),
+                past - 1
+            )
+        ),
+    }
+    match Steps::open_from(&dir, 0, folded.chains[0]) {
+        Ok(_) => panic!("a chain before the tape's first receipt resumed"),
+        Err(err) => assert_eq!(
+            err.to_string(),
+            "a chain stated before the tape's first receipt"
+        ),
+    }
+    for stop in stops {
+        let _ = fs::remove_dir_all(stop.tape);
+    }
+}

@@ -1380,6 +1380,86 @@ impl Steps {
         })
     }
 
+    /// The steps of the store `dir` from receipt `next` on, for a reader that holds the state
+    /// through `next − 1` with the publisher's chain `chain` there: a follower the ring went past,
+    /// resuming from the store instead of folding the tape again. The ledger record at `next − 1`
+    /// must state `chain`, so a store that does not continue the reader's state is refused by
+    /// name, and every step after it is linked into the chain as [`Self::next_step`] reads it.
+    /// Each stream is read from the segment holding `next − 1`; where that is not the stream's
+    /// first, its own links begin at the first record read, and the publisher's chain anchors
+    /// the whole. From receipt 0 it is [`Self::open_store`], with the chain the tape starts at.
+    pub fn open_from(dir: &Path, next: u64, chain: [u8; 32]) -> io::Result<Steps> {
+        let Some(through) = next.checked_sub(1) else {
+            if chain != [0; 32] {
+                return Err(invalid("a chain stated before the tape's first receipt".to_owned()));
+            }
+            return Steps::open_store(dir);
+        };
+        let mut ledger = LedgerReader::open_from(dir, through)?;
+        let ledger_chain = loop {
+            let Some((entry, ledger_chain)) = ledger.next_entry()? else {
+                let why = match ledger.ended() {
+                    Some(why) => why.to_owned(),
+                    None => "its end".to_owned(),
+                };
+                return Err(invalid(format!(
+                    "{} holds no record of receipt {through}, where the reader stands: {why}",
+                    dir.display()
+                )));
+            };
+            let cut = entry.step.transition.cut;
+            if cut < through {
+                continue;
+            }
+            if cut > through {
+                return Err(invalid(format!(
+                    "{} holds no record of receipt {through}, where the reader stands: its records begin at {cut}",
+                    dir.display()
+                )));
+            }
+            if entry.chain != chain {
+                return Err(invalid(format!(
+                    "{}'s step at {through} is not the reader's: the store does not continue its state",
+                    dir.display()
+                )));
+            }
+            break ledger_chain;
+        };
+        let mut market = MarketReader::open_from(dir, through)?;
+        let mut market_chain = [0; 32];
+        let mut pending = None;
+        let mut market_done = false;
+        let mut market_stopped = None;
+        loop {
+            match market.next_entry()? {
+                Some((entry, chain)) if entry.cut <= through => market_chain = chain,
+                Some(read) => {
+                    pending = Some(read);
+                    break;
+                }
+                None => {
+                    market_done = true;
+                    market_stopped = market.ended().map(str::to_owned);
+                    break;
+                }
+            }
+        }
+        Ok(Steps {
+            dir: dir.to_path_buf(),
+            ledger,
+            market,
+            pending,
+            market_done,
+            market_stopped,
+            chain,
+            ledger_chain,
+            market_chain,
+            count: None,
+            bytes: Vec::new(),
+            ended: None,
+        })
+    }
+
     /// The steps of the store `dir` after the receipt `mark` is at (from its first receipt
     /// where there is no mark): each stream is read from the segment holding that receipt, and
     /// the publisher's chain and each stream's chain there must be the ones `mark` names, which
