@@ -2047,7 +2047,7 @@ fn submitter_loop(
     tape: PathBuf,
     report: PathBuf,
     state_path: Option<PathBuf>,
-    mut reactor: reaction::Handle,
+    reactor: reaction::Handle,
     slot: Arc<(Mutex<SubmitterSlot>, Condvar)>,
 ) -> Result<(), String> {
     let decisions = Submitter::decisions(&tape);
@@ -2086,22 +2086,36 @@ fn submitter_loop(
                 let recording_finished = tape::clock::now().monotonic_ns;
                 let mut sent = Vec::new();
                 let mut published_ns = None;
-                if recorded.is_ok() {
-                    reactor.publish(job.cut, made.plan)?;
-                    published_ns = Some(tape::clock::now().monotonic_ns);
-                    for r in &made.requests {
-                        let mut bytes = Vec::new();
-                        r.encode(&mut bytes);
-                        let started = tape::clock::now().monotonic_ns;
-                        let reply = orders.send_within(&bytes, job.timeout).map_err(|e| e.to_string());
-                        let finished = tape::clock::now().monotonic_ns;
-                        sent.push(json!({
-                            "id": r.client_order_id,
-                            "deadline_ns": r.deadline_monotonic_ns,
-                            "submission_started_ns": started,
-                            "capture_reply_ns": finished,
-                            "reply": reply,
-                        }));
+                let mut preparation = None;
+                if let Ok(receipt) = &recorded {
+                    reactor.recorded(job.cut)?;
+                    if made.requests.is_empty() {
+                        published_ns = Some(tape::clock::now().monotonic_ns);
+                    } else {
+                        let ready = reactor.prepare_grant(
+                            receipt, &made.requests, made.plan.as_ref(), &decisions, &orders, job.timeout,
+                        );
+                        if let Ok(ack) = &ready {
+                            published_ns = Some(tape::clock::now().monotonic_ns);
+                            let mut bytes = Vec::new();
+                            for (slot, r) in made.requests.iter().enumerate() {
+                                if !matches!(r.act, Act::Cancel { .. }) || ack.failed.contains_key(&r.client_order_id) {
+                                    continue;
+                                }
+                                view::encoding::GrantTrigger::write(&mut bytes, ack.seq, slot, r.deadline_monotonic_ns, &[]);
+                                let started = tape::clock::now().monotonic_ns;
+                                let reply = orders.send_within(&bytes, job.timeout).map_err(|e| e.to_string());
+                                let finished = tape::clock::now().monotonic_ns;
+                                sent.push(json!({
+                                    "id": r.client_order_id,
+                                    "deadline_ns": r.deadline_monotonic_ns,
+                                    "submission_started_ns": started,
+                                    "capture_reply_ns": finished,
+                                    "reply": reply,
+                                }));
+                            }
+                        }
+                        preparation = Some(ready);
                     }
                     recorded_ledger = Some((made.equity, made.at_ns));
                 }
@@ -2111,6 +2125,7 @@ fn submitter_loop(
                     "recording_started_ns": recording_started,
                     "recording_finished_ns": recording_finished,
                     "published_ns": published_ns,
+                    "preparation": preparation,
                     "sent": sent,
                     "timing": made.timing,
                 });

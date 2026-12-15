@@ -12,7 +12,7 @@ use tape::{
         cells::{CellBook, Cells, SeriesValue},
         changes::{Change, Level, Made, Top},
     },
-    submission::{Incoming, PendingSubmission, Progress, Submissions},
+    submission::{Incoming, PendingSubmission, Progress, Submissions, Submitter},
 };
 use view::{
     Act, DecisionRef, Event, GuardSource, Market, OrderIntent, OriginState, QuoteGuard, Stamp,
@@ -76,7 +76,16 @@ fn a_ready_leg_waits_for_the_other_leg_and_both_use_the_earliest_expiry() {
     exercise_crossing(false, false, Some(0));
 }
 
+#[test]
+fn refused_listing_does_not_suppress_an_independent_crossing() {
+    run_crossing(false, false, Some(1), true);
+}
+
 fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
+    run_crossing(sweep, passive, peer_column, false);
+}
+
+fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_peer: bool) {
     let csv =
         include_str!("../../../../../../rows/evidence/fixtures/kalshi/cfbenchmarks_brti_0436Z.csv");
     let ticks: Vec<_> = csv
@@ -142,13 +151,17 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     // changing the book we intend to trade.
     let sibling: Value = serde_json::from_slice(include_bytes!(
         "../../../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot.json"
-    )).unwrap();
+    ))
+    .unwrap();
     let sibling = Event::BookSnapshot {
         origin: origin.into(),
         stream_id: 7,
         listing: Agreement::of(Scoped::of(
             origin.as_bytes(),
-            sibling["payload"]["msg"]["market_ticker"].as_str().unwrap().as_bytes(),
+            sibling["payload"]["msg"]["market_ticker"]
+                .as_str()
+                .unwrap()
+                .as_bytes(),
         )),
         extent: BookExtent::Full,
         bids: Vec::new(),
@@ -222,7 +235,10 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     let top = book.asks.first().unwrap();
     let (limit, size) = if passive {
         let bid = book.bids.first().unwrap();
-        (bid.price.add(&intake::forecast::number("0.001").unwrap()), bid.qty)
+        (
+            bid.price.add(&intake::forecast::number("0.001").unwrap()),
+            bid.qty,
+        )
     } else if sweep {
         let next = book.asks.iter().nth(1).unwrap();
         (next.price, top.qty.add(&next.qty))
@@ -300,9 +316,12 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     let mut source = intake::markets::Markets::open_oldest(&ring).unwrap();
     let mut head = desk::outcome::observation::Head::new(&desk::outcome::credal::total_risk());
     head.overlay(&mut market, &mut source, |_| {}).unwrap();
-    let later = Stamp { monotonic_ns: start, wall_ns: stamp.wall_ns + quiet };
+    let later = Stamp {
+        monotonic_ns: start,
+        wall_ns: stamp.wall_ns + quiet,
+    };
     market.apply_delivery(2, later, &sibling, false, None, state);
-    let mut handle = Handle::start(&dir, &ring).unwrap();
+    let handle = Handle::start(&dir, &ring).unwrap();
     let mut snapshot = handle.snapshot(&ring).unwrap();
     let version = Sha256::digest(recorded).into();
     let age = crate::validity_ns(!passive);
@@ -324,12 +343,16 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     use crate::{MakerTouch, Side};
     use intake::guards::book_breached;
     let external = MakerTouch::at(&market, origin, &listing).unwrap();
-    let touch = external.guard(origin, listing.clone(), Side::Buy, &limit).unwrap();
+    let touch = external
+        .guard(origin, listing.clone(), Side::Buy, &limit)
+        .unwrap();
     if passive {
         let bid = external.own(Side::Buy).unwrap();
         let ask = external.own(Side::Sell).unwrap();
         let tick = intake::forecast::number("0.001").unwrap();
-        let sell = external.guard(origin, listing.clone(), Side::Sell, &ask.sub(&tick)).unwrap();
+        let sell = external
+            .guard(origin, listing.clone(), Side::Sell, &ask.sub(&tick))
+            .unwrap();
         assert!(touch.low.as_ref() == Some(bid));
         assert!(sell.high.as_ref() == Some(ask));
         assert!(!book_breached(&touch, Some(bid), Some(ask)));
@@ -341,15 +364,29 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     }
     let mut clock_index = view::market::MarketClockIndex::default();
     let book_key = (origin.to_owned(), view::scoped_key(listing.id()));
-    let stream_key = (view::scoped_key(party.id()),view::scoped_key(quantity.id()));
+    let stream_key = (
+        view::scoped_key(party.id()),
+        view::scoped_key(quantity.id()),
+    );
     let changed = market.take_changed_slots();
     let clocks = clock_index.freeze(&mut market, priced.cut, &changed);
-    snapshot.refresh(&market, &mut source, &clocks, &changed).unwrap();
+    snapshot
+        .refresh(&market, &mut source, &clocks, &changed)
+        .unwrap();
     snapshot.freeze(&priced, version, clocks).unwrap();
-    assert_eq!(snapshot.clocks.observed(&book_key).unwrap(), later.monotonic_ns);
+    assert_eq!(
+        snapshot.clocks.observed(&book_key).unwrap(),
+        later.monotonic_ns
+    );
     let rebuilt = view::market::MarketClocks::at(&market, priced.cut);
-    assert_eq!(snapshot.clocks.observed(&book_key), rebuilt.observed(&book_key));
-    assert_eq!(snapshot.clocks.stream(&stream_key), rebuilt.stream(&stream_key));
+    assert_eq!(
+        snapshot.clocks.observed(&book_key),
+        rebuilt.observed(&book_key)
+    );
+    assert_eq!(
+        snapshot.clocks.stream(&stream_key),
+        rebuilt.stream(&stream_key)
+    );
     let priced_market = market.clone();
     // A new benchmark update enters the strategic view during the solve.
     // The answer still binds the first tick and exercises on the third.
@@ -400,13 +437,13 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     };
     let mut wrong = order.clone();
     wrong.decision.as_mut().unwrap().chain[0] ^= 1;
-    assert!(Plan::prepare(&mut snapshot, vec![wrong], &inputs, &mut source).is_err());
+    assert!(Plan::prepare(&mut snapshot, &[wrong], &inputs, &mut source).is_err());
     let mut wrong = order.clone();
     wrong.decision.as_mut().unwrap().cut = 3;
-    assert!(Plan::prepare(&mut snapshot, vec![wrong], &inputs, &mut source).is_err());
+    assert!(Plan::prepare(&mut snapshot, &[wrong], &inputs, &mut source).is_err());
     let mut wrong = order.clone();
     wrong.decision.as_mut().unwrap().menu[0] ^= 1;
-    assert!(Plan::prepare(&mut snapshot, vec![wrong], &inputs, &mut source).is_err());
+    assert!(Plan::prepare(&mut snapshot, &[wrong], &inputs, &mut source).is_err());
     let mut orders = vec![order.clone()];
     if let Some(column) = peer_column {
         let mut peer = order.clone();
@@ -442,7 +479,10 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     crate::conditional::replay(&mut made, &priced_market, &live_record["market_cells"]).unwrap();
     assert_eq!(made.record, live_record);
     made.record["evidence"]["market"]["monotonic_ns"] = json!(start - 1);
-    assert!(crate::conditional::replay(&mut made, &priced_market, &live_record["market_cells"]).is_err());
+    assert!(
+        crate::conditional::replay(&mut made, &priced_market, &live_record["market_cells"])
+            .is_err()
+    );
     let grant = plan.authorizations()[0].clone();
     // A tick between pricing and WAL acknowledgement must be included at activation.
     if sweep {
@@ -450,16 +490,92 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     } else {
         publish(1);
     }
-    handle.publish(2, Some(plan)).unwrap();
-    assert!(handle.publish(2, None).is_err());
+    handle.recorded(2).unwrap();
+    assert!(handle.recorded(2).is_err());
+    let mut ack = intake::execution::GrantReady {
+        seq: 8,
+        through: 9,
+        orders: u64::try_from(orders.len()).unwrap(),
+        ready: orders
+            .iter()
+            .map(|order| order.client_order_id.clone())
+            .collect(),
+        failed: BTreeMap::new(),
+    };
+    assert!(custody::membership(2, 9, &orders, &ack).is_err());
+    let mut stale = ack.clone();
+    stale.through = 1;
+    assert!(custody::membership(2, 8, &orders, &stale).is_err());
+    if peer_column == Some(0) || refuse_peer {
+        let mut partial = ack.clone();
+        partial
+            .failed
+            .insert(partial.ready.pop().unwrap(), "listing withdrawn".into());
+        if refuse_peer {
+            ack = partial;
+        } else {
+            assert!(custody::membership(2, 8, &orders, &partial).is_err());
+        }
+    }
+    let lane = Submissions::bind_decisions(&dir).unwrap();
+    let tape = dir.clone();
+    let response = ack.clone();
+    let templates = thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            let start = Instant::now();
+            let request = loop {
+                if let Some(incoming) = lane.try_begin().unwrap() {
+                    break receive(incoming);
+                }
+                assert!(start.elapsed() < Duration::from_secs(10));
+                thread::yield_now();
+            };
+            let message: Value = serde_json::from_slice(&request.payload).unwrap();
+            assert_eq!(message["kind"], "prepare_grant");
+            assert_eq!(message["seq"], 8);
+            let templates: Vec<Vec<u8>> =
+                serde_json::from_value(message["requests"].clone()).unwrap();
+            request
+                .reply(true, &serde_json::to_string(&response).unwrap())
+                .unwrap();
+            templates
+        });
+        assert!(socket.try_begin().unwrap().is_none());
+        let prepared = handle
+            .prepare_grant(
+                "recorded:8",
+                &orders,
+                Some(&plan),
+                &Submitter::decisions(&tape),
+                &Submitter::new(&tape),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(prepared, ack);
+        server.join().unwrap()
+    });
+    let decode = |payload: &[u8], slot: usize| {
+        let trigger = GrantTrigger::decode(payload).unwrap().unwrap();
+        assert_eq!((trigger.seq, trigger.slot), (8, slot));
+        let mut exercise = view::encoding::decode_all::<Exercise>(&templates[slot]).unwrap();
+        assert!(exercise
+            .reads
+            .iter()
+            .all(|read| read.cell_sequence == 0 && read.valid_ns.is_none()));
+        assert!(payload.len() < templates[slot].len());
+        trigger.apply(&mut exercise).unwrap();
+        exercise
+    };
     let incoming = prewarmed(&socket);
-    let second = peer_column.map(|_| prewarmed(&socket));
+    let second = peer_column
+        .filter(|_| !refuse_peer)
+        .map(|_| prewarmed(&socket));
     publish(2);
     if sweep {
         publish_depth(6, asks.len());
     }
     let packet = receive(incoming);
-    let exercise = view::encoding::decode_all::<Exercise>(&packet.payload).unwrap();
+    let exercise = decode(&packet.payload, 0);
     let mut expected = order;
     if peer_column == Some(0) {
         expected.deadline_monotonic_ns = orders[1].deadline_monotonic_ns;
@@ -485,7 +601,7 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
     );
     if let Some(second) = second {
         let next = receive(second);
-        let other = view::encoding::decode_all::<Exercise>(&next.payload).unwrap();
+        let other = decode(&next.payload, 1);
         assert!(other.request == orders[1]);
         if peer_column == Some(0) {
             assert!(other.reads == exercise.reads[1..]);
@@ -495,35 +611,65 @@ fn exercise_crossing(sweep: bool, passive: bool, peer_column: Option<u64>) {
         next.reply(false, "second recorded control").unwrap();
     }
     packet.reply(false, "recorded control").unwrap();
-    handle.publish(4, None).unwrap();
+    handle.recorded(4).unwrap();
     drop(handle);
     assert!(socket.try_begin().unwrap().is_none());
     drop(socket);
     let previous = std::sync::Arc::clone(&snapshot.clocks);
     let changed = market.take_changed_slots();
     let clocks = clock_index.freeze(&mut market, priced.cut, &changed);
-    snapshot.refresh(&market, &mut source, &clocks, &changed).unwrap();
+    snapshot
+        .refresh(&market, &mut source, &clocks, &changed)
+        .unwrap();
     snapshot.freeze(&priced, version, clocks).unwrap();
     assert!(snapshot.priced(&stream, 2, version, age).is_err());
-    assert_eq!(snapshot.priced(&depth, 2, version, age).unwrap().sequence, 2);
+    assert_eq!(
+        snapshot.priced(&depth, 2, version, age).unwrap().sequence,
+        2
+    );
     let rebuilt = view::market::MarketClocks::at(&market, priced.cut);
-    assert_eq!(snapshot.clocks.observed(&book_key), rebuilt.observed(&book_key));
-    assert_eq!(snapshot.clocks.stream(&stream_key), rebuilt.stream(&stream_key));
-    let Event::BookSnapshot { listing: sibling_id, .. } = &sibling else { panic!() };
+    assert_eq!(
+        snapshot.clocks.observed(&book_key),
+        rebuilt.observed(&book_key)
+    );
+    assert_eq!(
+        snapshot.clocks.stream(&stream_key),
+        rebuilt.stream(&stream_key)
+    );
+    let Event::BookSnapshot {
+        listing: sibling_id,
+        ..
+    } = &sibling
+    else {
+        panic!()
+    };
     market.retire_subscription(origin, 7, sibling_id, BookExtent::Full, 0);
     let changed = market.take_changed_slots();
     assert_eq!(changed.len(), 1);
     let clocks = clock_index.freeze(&mut market, priced.cut, &changed);
-    snapshot.refresh(&market, &mut source, &clocks, &changed).unwrap();
+    snapshot
+        .refresh(&market, &mut source, &clocks, &changed)
+        .unwrap();
     snapshot.freeze(&priced, version, clocks).unwrap();
     let rebuilt = view::market::MarketClocks::at(&market, priced.cut);
-    assert_eq!(snapshot.clocks.observed(&book_key), rebuilt.observed(&book_key));
-    assert_eq!(snapshot.clocks.stream(&stream_key), rebuilt.stream(&stream_key));
-    assert_eq!(snapshot.clocks.observed(&book_key).unwrap(), stamp.monotonic_ns);
+    assert_eq!(
+        snapshot.clocks.observed(&book_key),
+        rebuilt.observed(&book_key)
+    );
+    assert_eq!(
+        snapshot.clocks.stream(&stream_key),
+        rebuilt.stream(&stream_key)
+    );
+    assert_eq!(
+        snapshot.clocks.observed(&book_key).unwrap(),
+        stamp.monotonic_ns
+    );
     market.retire_origin(origin);
     let changed = market.take_changed_slots();
     let clocks = clock_index.freeze(&mut market, priced.cut, &changed);
-    snapshot.refresh(&market, &mut source, &clocks, &changed).unwrap();
+    snapshot
+        .refresh(&market, &mut source, &clocks, &changed)
+        .unwrap();
     snapshot.freeze(&priced, version, clocks).unwrap();
     assert!(snapshot.priced(&depth, 2, version, age).is_err());
     assert!(snapshot.clocks.observed(&book_key).is_none());
