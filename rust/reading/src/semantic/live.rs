@@ -1164,6 +1164,49 @@ impl SystemOne {
             .map(|(name, c)| (name.as_str(), c.members.len()))
     }
 
+    /// What the fold holds, by structure: how many entries each holds and their bytes, programs
+    /// counted as the catalog's wire writes them and texts by their length. For finding where a
+    /// walk's memory goes, not for any decision.
+    pub fn footprint(&self) -> BTreeMap<&'static str, (usize, usize)> {
+        use view::encoding::Encoded as _;
+        let bytes = |g: &Graph| {
+            let mut out = Vec::new();
+            g.encode(&mut out);
+            out.len()
+        };
+        let mut out = BTreeMap::new();
+        let mut entry = |name: &'static str, programs: &mut dyn Iterator<Item = &Graph>| {
+            let mut total = (0usize, 0usize);
+            for g in programs {
+                total.0 += 1;
+                total.1 += bytes(g);
+            }
+            out.insert(name, total);
+        };
+        entry("tick-zero programs kept per listing", &mut self.at_tick_zero.values().flatten());
+        entry("pool programs", &mut self.pool_programs.values().flatten().map(|(g, _)| g));
+        entry("reading alternatives in the graph", &mut self.graph.reading_programs());
+        entry(
+            "construction programs",
+            &mut self.constructions.values().flat_map(|c| c.programs().iter()),
+        );
+        out.insert(
+            "listing texts",
+            (
+                self.listings.len(),
+                self.listings.values().map(|l| l.read.text.len()).sum(),
+            ),
+        );
+        out.insert(
+            "construction trials",
+            (self.constructions.values().map(|c| c.trials.len()).sum(), 0),
+        );
+        out.insert("graph clauses and hyperedges", self.graph.size());
+        out.insert("families", (self.families.len(), 0));
+        out.insert("weighed readings", (self.weighed.len(), self.weighed.values().map(Vec::len).sum()));
+        out
+    }
+
     /// Keep every lesson taught from now on, for a consumer that takes them
     /// ([`Self::take_lessons`]). A fold no consumer takes lessons from counts each one and keeps
     /// none: a lesson holds every page its listing reads, by value, and a walk of a venue's
@@ -1239,9 +1282,17 @@ impl SystemOne {
     /// the take, on the claims and factors it restates.
     pub fn take_changed(&mut self) -> Result<(BTreeSet<ClauseId>, LoweredJointRelation), String> {
         let scope = self.graph.take_changed();
-        let mut changed = self.graph.lower_changed(&scope)?;
-        self.state_current(&mut changed);
+        let changed = self.lower_changed(&scope)?;
         Ok((scope, changed))
+    }
+
+    /// The lowering of `scope`'s clauses as they stand now, with what the fold keeps beside the
+    /// graph stated on it: what a catalog sends a client for the clauses changed since its cut
+    /// ([`crate::semantic::wire::ChangeLog::since`]).
+    pub fn lower_changed(&self, scope: &BTreeSet<ClauseId>) -> Result<LoweredJointRelation, String> {
+        let mut changed = self.graph.lower_changed(scope)?;
+        self.state_current(&mut changed);
+        Ok(changed)
     }
 
     /// The lowering of what changed since the last take, for a consumer that labels factors

@@ -354,6 +354,11 @@ fn main() -> Result<(), String> {
             "prior_sha256": prior_sha256,
             "cut": view.cut_u64(),
             "view_listings": listings,
+            "footprint": one
+                .footprint()
+                .into_iter()
+                .map(|(name, (entries, bytes))| (name.to_owned(), json!({ "entries": entries, "bytes": bytes })))
+                .collect::<serde_json::Map<String, Value>>(),
             "determinations_in_view": view.payout_fixes().len(),
             "fold_seconds": fold_seconds,
             "lower_seconds": lower_seconds,

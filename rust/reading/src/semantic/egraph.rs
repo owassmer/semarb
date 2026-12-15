@@ -1835,6 +1835,26 @@ impl CredalEGraph {
         Ok(())
     }
 
+    /// Every program a claim's reading keeps whole, one per alternative of each reading: what a
+    /// census weighs the graph's memory by.
+    pub fn reading_programs(&self) -> impl Iterator<Item = &Graph> {
+        self.clauses.values().flatten().flat_map(|edge| match &edge.kind {
+            HyperEdgeKind::NormativeReading { alternatives, .. } => {
+                alternatives.iter().map(|a| &a.program).collect::<Vec<_>>()
+            }
+            HyperEdgeKind::CoordinateUnify { .. }
+            | HyperEdgeKind::FactualObservation { .. }
+            | HyperEdgeKind::SemanticWall { .. }
+            | HyperEdgeKind::NormativeBranch { .. }
+            | HyperEdgeKind::ResolutionFactor { .. } => Vec::new(),
+        })
+    }
+
+    /// How many clauses the graph holds, and how many hyperedges they assert.
+    pub fn size(&self) -> (usize, usize) {
+        (self.clauses.len(), self.clauses.values().map(Vec::len).sum())
+    }
+
     /// Record every change from now on, for a consumer that takes them from the first delta.
     pub fn track_changes(&mut self) {
         self.tracking = true;

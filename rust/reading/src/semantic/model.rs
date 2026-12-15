@@ -22,7 +22,7 @@ use burn::module::{Module, Param};
 use burn::nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig};
 use burn::prelude::*;
 use burn::tensor::activation::{gelu, log_softmax, softmax, tanh};
-use burn::tensor::TensorData;
+use burn::tensor::{IndexingUpdateOp, TensorData};
 
 use crate::encoder::HIDDEN;
 use crate::governance::supervision::{event_loss, Loss};
@@ -46,6 +46,65 @@ pub fn count_f64(n: usize) -> Result<f64, String> {
 fn hidden_sqrt() -> f32 {
     let width = u16::try_from(HIDDEN).expect("verified encoder width");
     f32::from(width).sqrt()
+}
+
+/// Positions as the device's integer tensor.
+fn indices(values: &[usize], device: &Device) -> Result<Tensor<1, Int>, String> {
+    let wide = values
+        .iter()
+        .map(|v| i64::try_from(*v).map_err(|_| "an index past i64".to_owned()))
+        .collect::<Result<Vec<i64>, String>>()?;
+    let n = wide.len();
+    Ok(Tensor::<1, Int>::from_data(TensorData::new(wide, [n]), device))
+}
+
+/// Rows laid end to end in `segments` segments (`owner` names each row's segment), each segment
+/// pooled by attention: the softmax of `attn` over the segment's own rows weighs them. Each
+/// segment's peak logit is taken off first, detached since a softmax is unmoved by a constant,
+/// so no exponent overflows however the logits grow.
+fn pool_segments(
+    attn: &Linear,
+    rows: Tensor<2>,
+    owner: Tensor<1, Int>,
+    segments: usize,
+) -> Tensor<2> {
+    let device = rows.device();
+    let logits = attn.forward(rows.clone());
+    let peak = Tensor::<2>::full([segments, 1], f32::NEG_INFINITY, &device).select_assign(
+        0,
+        owner.clone(),
+        logits.clone().detach(),
+        IndexingUpdateOp::Max,
+    );
+    let lifted = (logits - peak.select(0, owner.clone())).exp();
+    let mass = Tensor::<2>::zeros([segments, 1], &device).select_assign(
+        0,
+        owner.clone(),
+        lifted.clone(),
+        IndexingUpdateOp::Add,
+    );
+    let weights = lifted / mass.select(0, owner.clone());
+    Tensor::<2>::zeros([segments, HIDDEN], &device).select_assign(
+        0,
+        owner,
+        rows * weights,
+        IndexingUpdateOp::Add,
+    )
+}
+
+/// Each row's segment, for segments laid end to end in order and covering every row.
+fn owners(ranges: &[Range<usize>], rows: usize) -> Result<Vec<usize>, String> {
+    let mut owner = Vec::with_capacity(rows);
+    for (i, r) in ranges.iter().enumerate() {
+        if r.is_empty() || r.start != owner.len() {
+            return Err("segments not laid end to end".into());
+        }
+        owner.extend(std::iter::repeat_n(i, r.len()));
+    }
+    if owner.len() != rows {
+        return Err("segments that do not cover their rows".into());
+    }
+    Ok(owner)
 }
 
 /// Boundary-aware contextual span encoder over token hidden states `[L, HIDDEN]`.
@@ -93,10 +152,24 @@ impl SpanEncoder {
         }
         let span_len = tokens.len();
         let slice = page_states.clone().narrow(0, tokens.start, span_len);
-        let weights = softmax(self.attn.forward(slice.clone()), 0);
-        let pooled = weights.transpose().matmul(slice.clone());
-        let first = slice.clone().narrow(0, 0, 1);
-        let last = slice.narrow(0, span_len - 1, 1);
+        self.encode_rows(slice, std::slice::from_ref(&(0..span_len)))
+    }
+
+    /// Encode spans whose token states lie end to end in `rows: [R, HIDDEN]`, span `i` being the
+    /// rows `ranges[i]`, into `[spans, HIDDEN]`: each span's attention-pooled interior, fused with
+    /// its first and last token, every span in the same few operations.
+    pub fn encode_rows(&self, rows: Tensor<2>, ranges: &[Range<usize>]) -> Result<Tensor<2>, String> {
+        let [total, width] = rows.dims();
+        if width != HIDDEN || ranges.is_empty() {
+            return Err("invalid token spans for page states".into());
+        }
+        let device = rows.device();
+        let owner = indices(&owners(ranges, total)?, &device)?;
+        let first: Vec<usize> = ranges.iter().map(|r| r.start).collect();
+        let last: Vec<usize> = ranges.iter().map(|r| r.end - 1).collect();
+        let pooled = pool_segments(&self.attn, rows.clone(), owner, ranges.len());
+        let first = rows.clone().select(0, indices(&first, &device)?);
+        let last = rows.select(0, indices(&last, &device)?);
         let fused = gelu(
             self.start_proj.forward(first)
                 + self.end_proj.forward(last)
@@ -134,12 +207,32 @@ impl RelationalHead {
 
     /// Directional compatibility energy for `source --[relation]--> target`, returning `[1]`.
     pub fn score(&self, source: Tensor<2>, relation: Tensor<2>, target: Tensor<2>) -> Tensor<1> {
-        let q = self.query.forward(source);
-        let k = self.key.forward(target);
-        let modulation =
-            tanh(self.rel_gate.forward(relation)) * self.rel_scale.val().unsqueeze::<2>();
-        let gated_q = q.clone() + q * modulation;
-        (gated_q * k).sum().div_scalar(hidden_sqrt())
+        self.energies(self.queries(source), self.gates(relation), self.keys(target))
+    }
+
+    /// The query each source row asks with.
+    pub fn queries(&self, sources: Tensor<2>) -> Tensor<2> {
+        self.query.forward(sources)
+    }
+
+    /// The key each target row answers with.
+    pub fn keys(&self, targets: Tensor<2>) -> Tensor<2> {
+        self.key.forward(targets)
+    }
+
+    /// The gate each relation row sets on a query.
+    pub fn gates(&self, relations: Tensor<2>) -> Tensor<2> {
+        tanh(self.rel_gate.forward(relations)) * self.rel_scale.val().unsqueeze::<2>()
+    }
+
+    /// The energy of each row's edge, `[edges]`, from its query, gate and key rows.
+    pub fn energies(&self, queries: Tensor<2>, gates: Tensor<2>, keys: Tensor<2>) -> Tensor<1> {
+        let [edges, _] = queries.dims();
+        let gated = queries.clone() + queries * gates;
+        (gated * keys)
+            .sum_dim(1)
+            .reshape([edges])
+            .div_scalar(hidden_sqrt())
     }
 }
 
@@ -175,15 +268,51 @@ impl SubgraphComposer {
         if edges.is_empty() {
             return Ok(self.norm.forward(head));
         }
-        let inv_count = 1.0f64 / count_f64(edges.len())?;
-        let mut messages = Vec::with_capacity(edges.len());
-        for (rel, child) in edges {
-            let modulated = child.clone() + child.clone() * tanh(self.rel_mod.forward(rel.clone()));
-            let msg = self.edge_out.forward(gelu(self.edge_in.forward(modulated)));
-            messages.push(msg);
+        let device = head.device();
+        let (relations, children): (Vec<Tensor<2>>, Vec<Tensor<2>>) = edges.iter().cloned().unzip();
+        let owner = indices(&vec![0; edges.len()], &device)?;
+        self.compose_rows(
+            head,
+            Tensor::cat(children, 0),
+            self.modulations(Tensor::cat(relations, 0)),
+            owner,
+            &[edges.len()],
+        )
+    }
+
+    /// How each relation row modulates the child it labels.
+    pub fn modulations(&self, relations: Tensor<2>) -> Tensor<2> {
+        tanh(self.rel_mod.forward(relations))
+    }
+
+    /// Compose every head row (`heads: [N, HIDDEN]`) with its parts at once: part `p` is the
+    /// child row `children[p]`, modulated by `modulations[p]` (its relation's, from
+    /// [`Self::modulations`]), and belongs to the head `owner[p]`; `parts[n]` is how many parts
+    /// head `n` has. Each head reads the mean of its parts' messages, none where it has none.
+    pub fn compose_rows(
+        &self,
+        heads: Tensor<2>,
+        children: Tensor<2>,
+        modulations: Tensor<2>,
+        owner: Tensor<1, Int>,
+        parts: &[usize],
+    ) -> Result<Tensor<2>, String> {
+        let device = heads.device();
+        let [n, _] = heads.dims();
+        if parts.len() != n {
+            return Err("another number of part counts than heads".into());
         }
-        let summed = Tensor::cat(messages, 0).sum_dim(0).mul_scalar(inv_count);
-        Ok(self.norm.forward(head + summed))
+        let modulated = children.clone() + children * modulations;
+        let messages = self.edge_out.forward(gelu(self.edge_in.forward(modulated)));
+        let summed = Tensor::<2>::zeros([n, HIDDEN], &device).select_assign(
+            0,
+            owner,
+            messages,
+            IndexingUpdateOp::Add,
+        );
+        // A head with no part reads a zero sum over one, not over none.
+        let counts = indices(parts, &device)?.float().clamp_min(1.0).reshape([n, 1]);
+        Ok(self.norm.forward(heads + summed / counts))
     }
 }
 
@@ -404,8 +533,8 @@ impl Bodies for BTreeMap<String, String> {
     }
 }
 
-/// Encoded spans, by layer and bytes.
-type SpanCache = BTreeMap<(String, usize, usize), Tensor<2>>;
+/// A span by the layer it is read in and its bytes there.
+type SpanKey = (String, usize, usize);
 
 /// Where a choice's reader states come from: the reader itself, on its graph, or the states a
 /// frozen reader gave once ([`Frozen`]). The heads read them alike, so a choice is scored by one
@@ -740,9 +869,11 @@ impl SemanticHeads {
             .descriptor_states(processor, &[text])?
             .pop()
             .ok_or("no states for a descriptor")?;
-        let weights = softmax(self.desc_attn.forward(states.clone()), 0);
-        let pooled = weights.transpose().matmul(states);
-        Ok(self.desc_norm.forward(pooled))
+        let n = states.dims()[0];
+        let owner = indices(&vec![0; n], &states.device())?;
+        Ok(self
+            .desc_norm
+            .forward(pool_segments(&self.desc_attn, states, owner, 1)))
     }
 
     fn cached_descriptor(
@@ -760,87 +891,53 @@ impl SemanticHeads {
         Ok(encoded)
     }
 
-    /// The vector a binding target is: a span read in its context, an open-vocabulary
-    /// descriptor, the abstention anchor, or a composed subgraph, which the composer reads from
-    /// its operator and its role-labelled parts at any depth. Composed vectors are kept by their
-    /// target, so a subtree shared by many alternatives is composed once.
-    fn target_vector(
-        &self,
-        reader: &dyn States,
-        target: &BindingTarget,
-        spans: &SpanCache,
-        descriptors: &mut BTreeMap<String, Tensor<2>>,
-        composed: &mut BTreeMap<BindingTarget, Tensor<2>>,
-        processor: &Processor,
-    ) -> Result<Tensor<2>, String> {
-        match target {
-            BindingTarget::Span { layer, bytes } => Ok(spans
-                .get(&(layer.clone(), bytes.start, bytes.end))
-                .ok_or("a target span no layer encoded")?
-                .clone()),
-            BindingTarget::Descriptor(text) => {
-                self.cached_descriptor(reader, descriptors, processor, text)
-            }
-            BindingTarget::Null => Ok(self.null_anchor.val()),
-            BindingTarget::Composed { head, parts } => {
-                if let Some(existing) = composed.get(target) {
-                    return Ok(existing.clone());
-                }
-                let head_vec = self.cached_descriptor(reader, descriptors, processor, head)?;
-                let mut edges = Vec::with_capacity(parts.len());
-                for (role, part) in parts {
-                    let role_vec = self.cached_descriptor(reader, descriptors, processor, role)?;
-                    let part_vec =
-                        self.target_vector(reader, part, spans, descriptors, composed, processor)?;
-                    edges.push((role_vec, part_vec));
-                }
-                let vector = self.composer.compose(head_vec, &edges)?;
-                composed.insert(target.clone(), vector.clone());
-                Ok(vector)
-            }
-        }
-    }
-
-    /// Encode every descriptor these alternatives name (relations, operators, roles, constants)
-    /// into `cache`, all in one batched pass of `reader`, so scoring encodes none one at a time.
-    fn prime_descriptors<'a>(
+    /// Every descriptor `alternatives` name, pooled by `desc_attn` over its reader states and
+    /// normalized, all in one pass: the descriptors in name order, and their rows.
+    fn descriptor_block<'a>(
         &self,
         reader: &dyn States,
         processor: &Processor,
         alternatives: impl IntoIterator<Item = &'a Vec<TypedEdge>>,
-        cache: &mut BTreeMap<String, Tensor<2>>,
-    ) -> Result<(), String> {
-        let mut texts = Vec::new();
-        for text in descriptor_names(alternatives) {
-            if cache.contains_key(text) {
-                continue;
-            }
+    ) -> Result<(Vec<String>, Tensor<2>), String> {
+        let names: Vec<&str> = descriptor_names(alternatives).into_iter().collect();
+        if names.is_empty() {
+            return Err("alternatives that name no descriptor".into());
+        }
+        for text in &names {
             if text.trim().is_empty() {
                 return Err("empty descriptor text".into());
             }
-            texts.push(text);
         }
-        let read = reader.descriptor_states(processor, &texts)?;
-        if read.len() != texts.len() {
+        let read = reader.descriptor_states(processor, &names)?;
+        if read.len() != names.len() {
             return Err("another number of descriptor states than descriptors".into());
         }
-        for (text, states) in texts.into_iter().zip(read) {
-            let weights = softmax(self.desc_attn.forward(states.clone()), 0);
-            let pooled = weights.transpose().matmul(states);
-            cache.insert(text.to_owned(), self.desc_norm.forward(pooled));
+        let mut ranges = Vec::with_capacity(read.len());
+        let mut at = 0usize;
+        for states in &read {
+            let n = states.dims()[0];
+            ranges.push(at..at + n);
+            at += n;
         }
-        Ok(())
+        let rows = Tensor::cat(read, 0);
+        let device = rows.device();
+        let owner = indices(&owners(&ranges, at)?, &device)?;
+        let pooled = pool_segments(&self.desc_attn, rows, owner, names.len());
+        Ok((
+            names.into_iter().map(str::to_owned).collect(),
+            self.desc_norm.forward(pooled),
+        ))
     }
 
-    /// Every span these alternatives cite, sources and targets, encoded in its layer's context:
-    /// the distinct layers in one batched pass of `reader`.
-    fn span_vectors<'a>(
+    /// Every span `alternatives` cite, sources and targets, encoded in its layer's context and
+    /// all in one pass: the spans by layer and bytes, and their rows.
+    fn span_block<'a>(
         &self,
         reader: &dyn States,
         processor: &Processor,
         bodies: &dyn Bodies,
         alternatives: impl IntoIterator<Item = &'a Vec<TypedEdge>>,
-    ) -> Result<SpanCache, String> {
+    ) -> Result<(Vec<SpanKey>, Tensor<2>), String> {
         let spans_by_layer = cited_spans(alternatives);
         let mut texts = Vec::with_capacity(spans_by_layer.len());
         for (layer, spans) in &spans_by_layer {
@@ -853,56 +950,181 @@ impl SemanticHeads {
         if read.len() != texts.len() {
             return Err("another number of layers' states than layers".into());
         }
-        let mut cache = SpanCache::new();
-        for ((layer, spans), rows) in spans_by_layer.into_iter().zip(read) {
-            if rows.len() != spans.len() {
+        let mut keys = Vec::new();
+        let mut rows = Vec::new();
+        let mut ranges = Vec::new();
+        let mut at = 0usize;
+        for ((layer, spans), states) in spans_by_layer.into_iter().zip(read) {
+            if states.len() != spans.len() {
                 return Err("another number of span states than spans".into());
             }
-            for ((start, end), states) in spans.into_iter().zip(rows) {
-                let len = states.dims()[0];
-                let vec = self.span.encode(&states, 0..len)?;
-                cache.insert((layer.to_owned(), start, end), vec);
+            for ((start, end), state) in spans.into_iter().zip(states) {
+                let n = state.dims()[0];
+                keys.push((layer.to_owned(), start, end));
+                ranges.push(at..at + n);
+                at += n;
+                rows.push(state);
             }
         }
-        Ok(cache)
+        if rows.is_empty() {
+            return Err("alternatives that cite no span".into());
+        }
+        let encoded = self.span.encode_rows(Tensor::cat(rows, 0), &ranges)?;
+        Ok((keys, encoded))
     }
 
-    /// One energy per alternative: the sum of its edges' directional relation energies.
-    fn alternative_scores(
+    /// Each alternative's energy, for every alternative of every set, end to end: the sum of
+    /// its edges' directional relation energies. Every distinct span, descriptor and composed
+    /// subgraph is read once. A composed subgraph is composed together with every other of its
+    /// height, after its parts. Every edge's energy is then one row of a few operations over the
+    /// whole batch (queries over the distinct sources, keys over the distinct targets, gates
+    /// over the distinct relations), gathered by position and summed into its alternative.
+    fn energies(
         &self,
         reader: &dyn States,
         processor: &Processor,
-        spans: &SpanCache,
-        alternatives: &[Vec<TypedEdge>],
-        descriptors: &mut BTreeMap<String, Tensor<2>>,
-        composed: &mut BTreeMap<BindingTarget, Tensor<2>>,
+        bodies: &dyn Bodies,
+        sets: &[&[Vec<TypedEdge>]],
     ) -> Result<Tensor<1>, String> {
-        if alternatives.is_empty() {
-            return Err("no alternative to score".into());
+        let all = || sets.iter().flat_map(|set| set.iter());
+        let (span_keys, span_rows) = self.span_block(reader, processor, bodies, all())?;
+        let (desc_names, desc_rows) = self.descriptor_block(reader, processor, all())?;
+        let device = span_rows.device();
+        // The table every target is a row of: spans, descriptors, the abstention anchor, then
+        // composed subgraphs, lowest first.
+        let spans = span_keys.len();
+        let descs = desc_names.len();
+        let span_at: BTreeMap<SpanKey, usize> =
+            span_keys.into_iter().enumerate().map(|(i, k)| (k, i)).collect();
+        let desc_at: BTreeMap<String, usize> =
+            desc_names.into_iter().enumerate().map(|(i, d)| (d, i)).collect();
+        let null_row = spans + descs;
+        let mut table = Tensor::cat(
+            vec![span_rows.clone(), desc_rows.clone(), self.null_anchor.val()],
+            0,
+        );
+        let span_row = |layer: &str, bytes: &ByteSpan| -> Result<usize, String> {
+            span_at
+                .get(&(layer.to_owned(), bytes.start, bytes.end))
+                .copied()
+                .ok_or_else(|| "a span no layer encoded".to_owned())
+        };
+        let desc = |text: &str| -> Result<usize, String> {
+            desc_at
+                .get(text)
+                .copied()
+                .ok_or_else(|| format!("a descriptor never read: `{text}`"))
+        };
+        // Every composed subgraph, by its height: a part that is no subgraph is height 0.
+        fn height<'t>(t: &'t BindingTarget, out: &mut BTreeMap<&'t BindingTarget, usize>) -> usize {
+            let BindingTarget::Composed { parts, .. } = t else {
+                return 0;
+            };
+            if let Some(h) = out.get(t) {
+                return *h;
+            }
+            let h = 1 + parts.iter().map(|(_, part)| height(part, out)).fold(0, usize::max);
+            out.insert(t, h);
+            h
         }
-        let mut scores = Vec::with_capacity(alternatives.len());
-        for alt in alternatives {
-            if alt.is_empty() {
+        let mut heights = BTreeMap::<&BindingTarget, usize>::new();
+        for alternative in all() {
+            for edge in alternative {
+                height(&edge.target, &mut heights);
+            }
+        }
+        let mut levels: Vec<Vec<&BindingTarget>> = Vec::new();
+        for (target, h) in &heights {
+            if levels.len() < *h {
+                levels.resize_with(*h, Vec::new);
+            }
+            levels[*h - 1].push(*target);
+        }
+        let mut composed_at = BTreeMap::<&BindingTarget, usize>::new();
+        let row_of = |target: &BindingTarget,
+                      composed_at: &BTreeMap<&BindingTarget, usize>|
+         -> Result<usize, String> {
+            match target {
+                BindingTarget::Span { layer, bytes } => span_row(layer, bytes),
+                BindingTarget::Descriptor(text) => Ok(spans + desc(text)?),
+                BindingTarget::Null => Ok(null_row),
+                BindingTarget::Composed { .. } => composed_at
+                    .get(target)
+                    .copied()
+                    .ok_or_else(|| "a subgraph composed before its parts".to_owned()),
+            }
+        };
+        let role_mods = self.composer.modulations(desc_rows.clone());
+        for level in levels {
+            let mut heads = Vec::with_capacity(level.len());
+            let mut parts = Vec::with_capacity(level.len());
+            let mut children = Vec::new();
+            let mut roles = Vec::new();
+            let mut owner = Vec::new();
+            for (j, node) in level.iter().enumerate() {
+                let BindingTarget::Composed { head, parts: of } = node else {
+                    return Err("a level holds what is no subgraph".into());
+                };
+                heads.push(spans + desc(head)?);
+                parts.push(of.len());
+                for (role, part) in of {
+                    roles.push(desc(role)?);
+                    children.push(row_of(part, &composed_at)?);
+                    owner.push(j);
+                }
+            }
+            let head_rows = table.clone().select(0, indices(&heads, &device)?);
+            let out = if children.is_empty() {
+                self.composer.norm.forward(head_rows)
+            } else {
+                self.composer.compose_rows(
+                    head_rows,
+                    table.clone().select(0, indices(&children, &device)?),
+                    role_mods.clone().select(0, indices(&roles, &device)?),
+                    indices(&owner, &device)?,
+                    &parts,
+                )?
+            };
+            let first = table.dims()[0];
+            for (j, node) in level.into_iter().enumerate() {
+                composed_at.insert(node, first + j);
+            }
+            table = Tensor::cat(vec![table, out], 0);
+        }
+        // Every edge, as positions in the tables its energy reads.
+        let mut sources = Vec::new();
+        let mut relations = Vec::new();
+        let mut targets = Vec::new();
+        let mut owner = Vec::new();
+        let mut alternatives = 0usize;
+        for alternative in all() {
+            if alternative.is_empty() {
                 return Err("an alternative with no edge".into());
             }
-            let mut edge_scores = Vec::with_capacity(alt.len());
-            for edge in alt {
-                let src_vec = spans
-                    .get(&(
-                        edge.source_layer.clone(),
-                        edge.source_bytes.start,
-                        edge.source_bytes.end,
-                    ))
-                    .ok_or("missing cached source span")?
-                    .clone();
-                let rel_vec = self.cached_descriptor(reader, descriptors, processor, &edge.relation)?;
-                let tgt_vec =
-                    self.target_vector(reader, &edge.target, spans, descriptors, composed, processor)?;
-                edge_scores.push(self.relation.score(src_vec, rel_vec, tgt_vec));
+            for edge in alternative {
+                sources.push(span_row(&edge.source_layer, &edge.source_bytes)?);
+                relations.push(desc(&edge.relation)?);
+                targets.push(row_of(&edge.target, &composed_at)?);
+                owner.push(alternatives);
             }
-            scores.push(Tensor::cat(edge_scores, 0).sum());
+            alternatives += 1;
         }
-        Ok(Tensor::cat(scores, 0))
+        let queries = self
+            .relation
+            .queries(span_rows)
+            .select(0, indices(&sources, &device)?);
+        let gates = self
+            .relation
+            .gates(desc_rows)
+            .select(0, indices(&relations, &device)?);
+        let keys = self.relation.keys(table).select(0, indices(&targets, &device)?);
+        let per_edge = self.relation.energies(queries, gates, keys);
+        Ok(Tensor::<1>::zeros([alternatives], &device).select_assign(
+            0,
+            indices(&owner, &device)?,
+            per_edge,
+            IndexingUpdateOp::Add,
+        ))
     }
 
     /// The reader's distribution over alternatives that are each a set of edges (a listing's
@@ -915,18 +1137,10 @@ impl SemanticHeads {
         bodies: &dyn Bodies,
         alternatives: &[Vec<TypedEdge>],
     ) -> Result<Vec<f32>, String> {
-        let spans = self.span_vectors(reader, processor, bodies, alternatives)?;
-        let mut descriptors = BTreeMap::new();
-        self.prime_descriptors(reader, processor, alternatives, &mut descriptors)?;
-        let mut composed = BTreeMap::new();
-        let logits = self.alternative_scores(
-            reader,
-            processor,
-            &spans,
-            alternatives,
-            &mut descriptors,
-            &mut composed,
-        )?;
+        if alternatives.is_empty() {
+            return Err("no alternative to score".into());
+        }
+        let logits = self.energies(reader, processor, bodies, &[alternatives])?;
         let probs = softmax(logits, 0)
             .try_into_vec_as::<f32>()
             .map_err(|e| format!("probability readback: {e:?}"))?;
@@ -981,33 +1195,21 @@ impl SemanticHeads {
         bodies: &dyn Bodies,
         choices: &[GraphChoice],
     ) -> Result<Vec<ChoiceScore>, String> {
-        let spans = self.span_vectors(
-            reader,
-            processor,
-            bodies,
-            choices.iter().flat_map(|c| c.alternatives.iter()),
-        )?;
-        let mut descriptors = BTreeMap::new();
-        self.prime_descriptors(
-            reader,
-            processor,
-            choices.iter().flat_map(|c| c.alternatives.iter()),
-            &mut descriptors,
-        )?;
-        let mut composed = BTreeMap::new();
-        let mut scores = Vec::with_capacity(choices.len());
         for gc in choices {
             if gc.alternatives.len() != gc.compatible.len() || gc.alternatives.is_empty() {
                 return Err(format!("invalid graph choice `{}`", gc.id));
             }
-            let energies = self.alternative_scores(
-                reader,
-                processor,
-                &spans,
-                &gc.alternatives,
-                &mut descriptors,
-                &mut composed,
-            )?;
+        }
+        if choices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sets: Vec<&[Vec<TypedEdge>]> = choices.iter().map(|c| c.alternatives.as_slice()).collect();
+        let all = self.energies(reader, processor, bodies, &sets)?;
+        let mut scores = Vec::with_capacity(choices.len());
+        let mut at = 0usize;
+        for gc in choices {
+            let energies = all.clone().narrow(0, at, gc.alternatives.len());
+            at += gc.alternatives.len();
             let loss = event_loss(energies.clone(), &gc.compatible)?;
             scores.push(ChoiceScore {
                 task: gc.task.clone(),
@@ -1424,34 +1626,19 @@ impl SemanticGraph {
             });
         }
         let eval_model = self.valid();
-        let heads = &eval_model.heads;
-        let reader = &eval_model.reader;
-        let spans = heads.span_vectors(
-            reader,
-            processor,
-            bodies,
-            choices.iter().flat_map(|c| c.alternatives.iter()),
-        )?;
-        let mut descriptors = BTreeMap::<String, Tensor<2>>::new();
-        let mut composed = BTreeMap::<BindingTarget, Tensor<2>>::new();
         let mut evaluated = 0usize;
         let mut nll_sum = 0.0f64;
         let mut mass_sum = 0.0f64;
         let mut top_compatible_hits = 0usize;
 
-        for gc in choices {
-            if gc.alternatives.len() != gc.compatible.len() || gc.alternatives.is_empty() {
-                return Err(format!("invalid graph choice `{}`", gc.id));
-            }
-            let logits = heads.alternative_scores(
-                reader,
-                processor,
-                &spans,
-                &gc.alternatives,
-                &mut descriptors,
-                &mut composed,
-            )?;
-            let Some(loss_tensor) = event_loss(logits.clone(), &gc.compatible)? else {
+        for (gc, scored) in choices.iter().zip(eval_model.heads.choice_scores(
+            &eval_model.reader,
+            processor,
+            bodies,
+            choices,
+        )?) {
+            let logits = scored.energies;
+            let Some(loss_tensor) = scored.loss else {
                 continue;
             };
             let nll_vec = loss_tensor

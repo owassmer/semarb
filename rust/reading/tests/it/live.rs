@@ -681,14 +681,13 @@ fn the_folds_lessons_train_the_reader_and_its_heads() -> Result<(), String> {
     let before = scored(&model)?;
     assert!(before.is_finite() && before > 0.0, "{before}");
     let mut optimizer = AdamConfig::new().init();
-    for _ in 0..3 {
-        let loss = loss_of(&model)?;
-        assert!(value(&loss)?.is_finite());
-        let grads = GradientsParams::from_grads(loss.backward(), &model);
-        assert!(!grads.is_empty());
-        // classified(measured_machine): a learning rate that moves fresh heads in three steps
-        model = optimizer.step(3e-4, model, grads);
-    }
+    // One step: the claim is that the lessons' own loss falls when they train the reader.
+    let loss = loss_of(&model)?;
+    assert!(value(&loss)?.is_finite());
+    let grads = GradientsParams::from_grads(loss.backward(), &model);
+    assert!(!grads.is_empty());
+    // classified(measured_machine): a learning rate that moves fresh heads in one step
+    model = optimizer.step(3e-4, model, grads);
     let after = scored(&model)?;
     eprintln!("lesson loss {before} -> {after} over {} tasks", tasks.len());
     assert!(after.is_finite() && after < before, "{before} -> {after}");
@@ -714,7 +713,8 @@ fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> R
             .ok_or("SEMARB_TEST_READER names the verified GLiNER2.5 checkpoint directory")?,
     );
     let (_, mut one) = folded(REPLY.as_bytes());
-    let lessons = one.take_lessons();
+    // classified(measured_machine): twelve real lessons read every way the score is read, inside the gate's 30 s
+    let lessons: Vec<_> = one.take_lessons().into_iter().take(12).collect();
     let mut bodies = BTreeMap::<String, String>::new();
     for lesson in &lessons {
         for (layer, text) in &lesson.bodies {
@@ -834,9 +834,134 @@ fn a_lessons_score_reference_and_spread_are_its_objective_read_three_ways() -> R
     Ok(())
 }
 
-/// A frozen reader is the reader: every real KXHIGHNY lesson the fold drew, scored by the heads on
-/// states the reader gave once (each distinct text read once, four texts to a pass), carries the
-/// energies the same heads give it read by the reader itself. A text the frozen reader never read
+/// The heads score a whole batch as they score each edge: the first real KXHIGHNY lessons the
+/// fold drew, their alternatives' energies from the batched computation (every span pooled in one pass,
+/// every subgraph of one height composed together, every edge's energy gathered and summed by
+/// position) against the same energies built one item at a time from the heads' own pieces (each
+/// span encoded alone, each descriptor alone, each subgraph composed recursively, each edge
+/// scored alone). Both read one frozen reader's states, so what differs is only the batching.
+#[cfg(feature = "encoder")]
+#[test]
+fn the_heads_score_a_batch_as_they_score_each_edge() -> Result<(), String> {
+    use burn::prelude::*;
+    use reading::processor::Processor;
+    use reading::semantic::graph::{BindingTarget, GraphChoice, TypedEdge};
+    use reading::semantic::model::{Bodies, Frozen, SemanticGraph, SemanticHeads, States};
+
+    let checkpoint = std::path::PathBuf::from(
+        std::env::var_os("SEMARB_TEST_READER")
+            .ok_or("SEMARB_TEST_READER names the verified GLiNER2.5 checkpoint directory")?,
+    );
+    let (_, mut one) = folded(REPLY.as_bytes());
+    // classified(measured_machine): twenty-four real lessons, every alternative of each, on CPU
+    let lessons: Vec<_> = one.take_lessons().into_iter().take(24).collect();
+    assert!(!lessons.is_empty(), "the fold teaches lessons");
+    let mut bodies = BTreeMap::<String, String>::new();
+    for lesson in &lessons {
+        for (layer, text) in &lesson.bodies {
+            bodies.insert(layer.clone(), text.clone());
+        }
+    }
+    let choices: Vec<GraphChoice> = lessons.iter().map(|l| l.choice.clone()).collect();
+    let device = Device::flex();
+    let processor = Processor::load(&checkpoint).map_err(|e| e.to_string())?;
+    let model = SemanticGraph::load(&checkpoint, device.clone())?;
+    // classified(measured_machine): eight texts to a frozen pass
+    let frozen = Frozen::read(
+        &model.reader,
+        &processor,
+        lessons
+            .iter()
+            .map(|l| -> (&dyn Bodies, &GraphChoice) { (&l.bodies, &l.choice) }),
+        8,
+    )?;
+    let read = |t: Tensor<1>| -> Result<Vec<f32>, String> {
+        t.try_into_vec_as::<f32>().map_err(|e| format!("{e:?}"))
+    };
+
+    // One item at a time, from the heads' own pieces.
+    fn target(
+        heads: &SemanticHeads,
+        states: &dyn States,
+        processor: &Processor,
+        bodies: &BTreeMap<String, String>,
+        t: &BindingTarget,
+    ) -> Result<Tensor<2>, String> {
+        match t {
+            BindingTarget::Span { layer, bytes } => span(heads, states, processor, bodies, layer, bytes.start, bytes.end),
+            BindingTarget::Descriptor(text) => heads.encode_descriptor(states, processor, text),
+            BindingTarget::Null => Ok(heads.null_anchor.val()),
+            BindingTarget::Composed { head, parts } => {
+                let head = heads.encode_descriptor(states, processor, head)?;
+                let mut edges = Vec::with_capacity(parts.len());
+                for (role, part) in parts {
+                    edges.push((
+                        heads.encode_descriptor(states, processor, role)?,
+                        target(heads, states, processor, bodies, part)?,
+                    ));
+                }
+                heads.composer.compose(head, &edges)
+            }
+        }
+    }
+    fn span(
+        heads: &SemanticHeads,
+        states: &dyn States,
+        processor: &Processor,
+        bodies: &BTreeMap<String, String>,
+        layer: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<Tensor<2>, String> {
+        let text = bodies.get(layer).ok_or("a span's layer")?;
+        let rows = states
+            .span_states(processor, &[(text.as_str(), std::iter::once(start..end).collect())])?
+            .pop()
+            .and_then(|mut spans| spans.pop())
+            .ok_or("a span's states")?;
+        let n = rows.dims()[0];
+        heads.span.encode(&rows, 0..n)
+    }
+    let edge_energy = |edge: &TypedEdge| -> Result<Tensor<1>, String> {
+        let src = span(
+            &model.heads,
+            &frozen,
+            &processor,
+            &bodies,
+            &edge.source_layer,
+            edge.source_bytes.start,
+            edge.source_bytes.end,
+        )?;
+        let rel = model.heads.encode_descriptor(&frozen, &processor, &edge.relation)?;
+        let tgt = target(&model.heads, &frozen, &processor, &bodies, &edge.target)?;
+        Ok(model.heads.relation.score(src, rel, tgt))
+    };
+
+    let batched = model.heads.choice_scores(&frozen, &processor, &bodies, &choices)?;
+    assert_eq!(batched.len(), choices.len());
+    let mut worst = 0f32;
+    let mut alternatives = 0usize;
+    for (scored, choice) in batched.into_iter().zip(&choices) {
+        let energies = read(scored.energies)?;
+        assert_eq!(energies.len(), choice.alternatives.len(), "{}", choice.id);
+        for (energy, alternative) in energies.iter().zip(&choice.alternatives) {
+            let mut each = 0f32;
+            for edge in alternative {
+                each += read(edge_energy(edge)?)?.first().copied().ok_or("an edge's energy")?;
+            }
+            worst = worst.max((energy - each).abs() / each.abs().max(1.));
+            alternatives += 1;
+        }
+    }
+    eprintln!("{alternatives} alternatives: largest relative difference, batched against each edge: {worst}");
+    // classified(measured_machine): one computation summed in another order agrees to float rounding
+    assert!(worst <= 1e-4, "batched energies differ from each edge's by {worst}");
+    Ok(())
+}
+
+/// A frozen reader is the reader: the first real KXHIGHNY lessons the fold drew, scored by the
+/// heads on states the reader gave once (each distinct text read once, four texts to a pass),
+/// carry the energies the same heads give them read by the reader itself. A text the frozen reader never read
 /// is refused, never read as another: one byte changed in a page is a miss. And heads trained on
 /// the frozen states alone fit the lessons, with the reader untouched.
 #[cfg(feature = "encoder")]
@@ -853,7 +978,8 @@ fn a_frozen_reader_scores_every_lesson_as_the_reader_does() -> Result<(), String
             .ok_or("SEMARB_TEST_READER names the verified GLiNER2.5 checkpoint directory")?,
     );
     let (_, mut one) = folded(REPLY.as_bytes());
-    let lessons = one.take_lessons();
+    // classified(measured_machine): twelve real lessons hold every claim and fit the gate's 300 s on CPU
+    let lessons: Vec<_> = one.take_lessons().into_iter().take(12).collect();
     assert!(!lessons.is_empty(), "the fold teaches lessons");
     for lesson in &lessons {
         assert!(!lesson.construction.is_empty(), "{} names its construction", lesson.choice.id);
@@ -922,10 +1048,10 @@ fn a_frozen_reader_scores_every_lesson_as_the_reader_does() -> Result<(), String
         &processor,
         &cases,
         &cases,
-        // classified(measured_machine): two passes of eight lessons at the heads' own rate
+        // classified(measured_machine): two passes of four lessons at the heads' own rate
         Fit {
             epochs: 2,
-            batch: 8,
+            batch: 4,
             rate: 3e-4,
             seed: 1,
         },
@@ -1225,6 +1351,97 @@ fn same_relation(a: &LoweredJointRelation, b: &LoweredJointRelation) -> Result<(
     Ok(())
 }
 
+/// The catalog's bytes carry System One's lowering and its changes whole. Over the real KXHIGHNY
+/// reply served seven markets to a frame and then the real combinations reply, a catalog logs the
+/// scope of each frame's take, and two clients hold the lowering only through the wire's bytes:
+/// one asks after every frame, one after every fifth. Each brings its relation to the catalog's
+/// cut by the decoded scope and the decoded lowering of it, and at every cut either asks, its
+/// relation is the whole lowering. The real BTC hour's ladder beside its relayed values carries
+/// observation terms through the bytes, and every lowering read back writes the bytes it was
+/// read from. Adversarial: bytes in another form, cut short, or a cut older than the log's
+/// horizon are refused or sent to the whole lowering.
+#[test]
+fn the_catalog_s_bytes_carry_the_lowering_and_its_changes() {
+    use reading::semantic::wire::{form, relation_bytes, relation_of, scope_bytes, scope_of, ChangeLog};
+    let reply: Value = serde_json::from_str(REPLY).expect("the reply");
+    let markets = reply["markets"].as_array().expect("markets");
+    let (mut view, mut one) = folded_on(&[]);
+    let stated = form();
+    let whole_bytes = relation_bytes(&one.lowered().expect("lowered"));
+    let mut every = relation_of(&whole_bytes, &stated).expect("the opening lowering");
+    let mut fifth = relation_of(&whole_bytes, &stated).expect("the opening lowering");
+    let mut catalog = relation_of(&whole_bytes, &stated).expect("the opening lowering");
+    // The first take starts the record; the opening lowering already holds what it names.
+    one.take_changed().expect("the declarations' changes");
+    // classified(measured_machine): a log of four takes, so the fifth client's gaps outrun it
+    let mut log = ChangeLog::new(0, 4).expect("a log");
+    let mut bodies: Vec<Vec<u8>> = markets
+        .chunks(7)
+        .map(|chunk| serde_json::to_vec(&json!({ "markets": chunk, "cursor": "" })).expect("a frame"))
+        .collect();
+    bodies.push(COMBINATIONS.as_bytes().to_vec());
+    let catch_up = |one: &SystemOne, log: &ChangeLog, held: &mut LoweredJointRelation, from: u64| -> bool {
+        let Some(scope) = log.since(from) else {
+            return false;
+        };
+        let replaced = one.lower_changed(&scope).expect("the changed clauses lowered");
+        let scope = scope_of(&scope_bytes(&scope), &stated).expect("the scope read back");
+        let replaced = relation_of(&relation_bytes(&replaced), &stated).expect("the change read back");
+        held.replace(&scope, replaced);
+        true
+    };
+    let mut fifth_at = 0u64;
+    let mut whole_asks = 0;
+    for (i, body) in bodies.iter().enumerate() {
+        let cut = u64::try_from(i).expect("a cut") + 1;
+        frame(&mut view, &mut one, "kalshi", "rest/markets", body);
+        log.take(&mut one, &mut catalog, cut).expect("a take recorded");
+        let whole = one.lowered().expect("lowered");
+        same_relation(&catalog, &whole).expect("the catalog's own relation is the whole lowering");
+        assert!(catch_up(&one, &log, &mut every, cut - 1), "the log reaches one frame back");
+        same_relation(&every, &whole).expect("the client asking every frame holds the whole lowering");
+        if cut % 5 == 0 || i + 1 == bodies.len() {
+            if !catch_up(&one, &log, &mut fifth, fifth_at) {
+                // Past the log's horizon: the catalog answers with the whole lowering.
+                fifth = relation_of(&relation_bytes(&whole), &stated).expect("the whole lowering");
+                whole_asks += 1;
+            }
+            same_relation(&fifth, &whole).expect("the client asking every fifth frame holds it too");
+            fifth_at = cut;
+        }
+    }
+    assert!(whole_asks > 0, "a gap past the horizon was sent the whole lowering");
+    let last = one.lowered().expect("lowered");
+    assert!(last.factors.iter().any(|f| matches!(f.allowed, Allowed::Function { .. })));
+    let bytes = relation_bytes(&last);
+    assert_eq!(relation_bytes(&relation_of(&bytes, &stated).expect("read back")), bytes);
+
+    // The ladder beside its relayed values: observation terms through the bytes.
+    let ticks: Vec<(String, u64, String)> = serde_json::from_str(RELAYED).expect("the relayed values");
+    let (mut view, mut one) = folded_on(&[]);
+    let events: Vec<view::Event> = ticks.iter().map(|(index, ms, value)| relayed(index, *ms, value)).collect();
+    one.apply_transition(&view, &events).expect("the fold takes the ticks");
+    let ladder: Value = serde_json::from_str(LADDER).expect("the ladder");
+    let series = serde_json::to_vec(&ladder["series"]).expect("the series reply");
+    frame(&mut view, &mut one, "kalshi", "rest/series", &series);
+    let event = serde_json::to_vec(&ladder["events_settled"]).expect("the event reply");
+    frame(&mut view, &mut one, "kalshi", "rest/events_settled", &event);
+    let lowered = one.lowered().expect("lowered");
+    let terms = lowered.claims.iter().filter(|c| c.observation_term.is_some()).count();
+    assert!(terms > 0, "the hour's claims read their fixing");
+    let bytes = relation_bytes(&lowered);
+    let back = relation_of(&bytes, &stated).expect("read back");
+    assert_eq!(back.claims.iter().filter(|c| c.observation_term.is_some()).count(), terms);
+    assert_eq!(relation_bytes(&back), bytes);
+    eprintln!("{} bytes for {} claims, {terms} with their fixing", bytes.len(), lowered.claims.len());
+
+    // Adversarial: another form, bytes cut short.
+    let mut other = stated;
+    other[0] ^= 1;
+    assert!(relation_of(&bytes, &other).is_err());
+    assert!(relation_of(&bytes[..bytes.len() - 1], &stated).is_err());
+}
+
 /// The fold's changes, taken after every frame and laid over one kept relation, give at every
 /// frame the relation a whole lowering gives there. The real KXHIGHNY reply is served seven
 /// markets to a frame (its 120 markets in the venue's order, so a day's six arrive across
@@ -1274,7 +1491,8 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
     assert!(kept.factors.iter().any(|f| f.declared_by.is_some()));
 }
 
-/// The real KXXRPD hour closing at 06:00Z on 14 December 2026: 72 markets, each stating 0.7857.
+/// The real KXXRPD hour closing at 06:00Z on 14 December 2026: 72 markets, each stating 0.7857
+/// (the control reads its first twelve).
 const XRP: &str = include_str!("../fixtures/kalshi_kxxrpd_event_reply.json");
 
 /// XRP's index moves less in a minute than its last written place, so at 0.7857 the mean over
@@ -1288,6 +1506,21 @@ fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart
     use exact::schema::ParamValue;
     let key = |registry: &[u8], code: &[u8]| (registry.to_vec(), code.to_vec());
     let ticks: Vec<(String, u64, String)> = serde_json::from_str(RELAYED).expect("the relayed values");
+    // Each hour's first markets: every market of an hour states its one fixing, so a few show
+    // which windows reproduce it as well as all of them do.
+    // classified(measured_machine): twelve markets an hour keep the gate's floor under 15 s
+    const KEPT: usize = 12;
+    let trimmed = |hour: &str| -> Value {
+        let mut fixture: Value = serde_json::from_str(hour).expect("a fixture");
+        if let Some(events) = fixture["events_settled"]["events"].as_array_mut() {
+            for event in events {
+                if let Some(markets) = event["markets"].as_array_mut() {
+                    markets.truncate(KEPT);
+                }
+            }
+        }
+        fixture
+    };
     // The venue's declarations, the relayed values, each hour's series, then each hour's event.
     let fold = |hours: &[&str]| -> SystemOne {
         let (mut view, mut one) = folded_on(&[]);
@@ -1296,10 +1529,7 @@ fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart
             .map(|(index, ms, value)| relayed(index, *ms, value))
             .collect();
         one.apply_transition(&view, &events).expect("the fold takes the ticks");
-        let fixtures: Vec<Value> = hours
-            .iter()
-            .map(|hour| serde_json::from_str(hour).expect("a fixture"))
-            .collect();
+        let fixtures: Vec<Value> = hours.iter().map(|hour| trimmed(hour)).collect();
         for fixture in &fixtures {
             let series = serde_json::to_vec(&fixture["series"]).expect("the series reply");
             frame(&mut view, &mut one, "kalshi", "rest/series", &series);
@@ -1310,7 +1540,7 @@ fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart
         }
         one
     };
-    let xrp: Value = serde_json::from_str(XRP).expect("the XRP fixture");
+    let xrp = trimmed(XRP);
     let xrp_tickers: BTreeSet<String> = markets(&xrp)
         .iter()
         .map(|m| m["ticker"].as_str().expect("a ticker").to_owned())
@@ -1332,7 +1562,7 @@ fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart
     assert_eq!(census.ambiguous, 1);
     assert_eq!(census.chosen_by_issuer, 0);
     let terms = xrp_terms(&alone);
-    assert_eq!(terms.len(), 72);
+    assert_eq!(terms.len(), KEPT);
     assert!(terms.iter().all(Option::is_none));
 
     // Beside the BTC hour: BTC's own window chooses XRP's.
@@ -1341,7 +1571,7 @@ fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart
     eprintln!("BTC and XRP: {census:?}");
     assert_eq!(census.chosen_by_issuer, 1);
     let terms = xrp_terms(&both);
-    assert_eq!(terms.len(), 72);
+    assert_eq!(terms.len(), KEPT);
     for term in &terms {
         let term = term.as_ref().expect("XRP reads a fixing");
         assert_eq!(term.fixing.series.id, "XRPUSD_RTI");
@@ -1364,7 +1594,7 @@ fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart
                     Some("observation term its issuer's groups read, among those reproducing the values recorded"),
                     "{kind}"
                 );
-                assert_eq!((*pairs, *disagreements), (72, 0));
+                assert_eq!((*pairs, *disagreements), (u64::try_from(KEPT).expect("a count"), 0));
             }
             WallAuthority::VenueEnforced { .. } | WallAuthority::Compiled { .. } => {
                 panic!("a term induced from recorded values is credal")

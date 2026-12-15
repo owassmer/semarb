@@ -157,3 +157,28 @@ impl Calendar {
         Ok(out)
     }
 }
+
+/// A day on the catalog socket: its three numbers, read back through [`Day::new`], so a day that
+/// is no Gregorian day is refused by name.
+impl view::encoding::Encoded for Day {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.year.encode(out);
+        self.month.encode(out);
+        self.day.encode(out);
+    }
+    fn decode(input: &mut view::encoding::Input<'_>) -> Result<Self, view::encoding::Malformed> {
+        let year = u64::decode(input)?;
+        let month = u64::decode(input)?;
+        let day = u64::decode(input)?;
+        match Day::new(year, month, day) {
+            Ok(day) => Ok(day),
+            Err(_) => view::encoding::malformed("Day"),
+        }
+    }
+    fn form(form: &mut view::encoding::Form) {
+        form.record(
+            std::any::type_name::<Self>(),
+            vec![("year", u64::form), ("month", u64::form), ("day", u64::form)],
+        );
+    }
+}

@@ -35,3 +35,4 @@ pub mod observed;
 pub mod model;
 pub mod relation;
 pub mod shard;
+pub mod wire;

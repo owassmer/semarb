@@ -26,7 +26,44 @@ pub struct Reader {
     encoder: Deberta,
 }
 
+/// A float precision a reader can read at.
+pub use burn::tensor::FloatDType;
+
+/// Every float weight cast to one dtype.
+struct Cast(FloatDType);
+
+impl burn::module::ModuleMapper for Cast {
+    fn map_float<const D: usize>(
+        &mut self,
+        param: burn::module::Param<Tensor<D>>,
+    ) -> burn::module::Param<Tensor<D>> {
+        let dtype = self.0;
+        param.map(|t| t.cast(dtype))
+    }
+}
+
+/// What a reader at `dtype` is, for keeping what it reads: its weights' digest where it reads at
+/// full precision, and otherwise the digest of its weights' digest and the precision's name, so a
+/// reading kept at one precision is never taken for one read at another.
+pub fn precision_digest(weights: [u8; 32], dtype: FloatDType) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    if dtype == FloatDType::F32 {
+        return weights;
+    }
+    let mut h = Sha256::new();
+    h.update(weights);
+    h.update(format!("{dtype:?}").as_bytes());
+    h.finalize().into()
+}
+
 impl Reader {
+    /// The reader with every float weight cast to `dtype`. Its passes run at that precision on a
+    /// device whose default float dtype is the same (`Device::configure`), which also holds the
+    /// tensors a pass makes along the way.
+    pub fn at(self, dtype: FloatDType) -> Self {
+        self.map(&mut Cast(dtype))
+    }
+
     pub fn load(checkpoint: &Path, device: Device) -> Result<Self, String> {
         Self::open(checkpoint, device).map(|(reader, _)| reader)
     }

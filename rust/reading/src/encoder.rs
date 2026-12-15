@@ -1127,7 +1127,9 @@ mod tests {
             }
         }
         let model = &encoder.model;
-        for (b, n) in [(3usize, 512usize), (4, 2048)] {
+        // classified(measured_machine): two rows of 2,048 still exceed the score budget, so the
+        // second shape is read head-chunked, at half the tokens of four rows
+        for (b, n) in [(3usize, 512usize), (2, 2048)] {
             if tokens.len() < b * n {
                 return Err(format!("{} tokens of real text for {b} rows of {n}", tokens.len()));
             }

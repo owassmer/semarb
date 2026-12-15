@@ -719,3 +719,134 @@ fn issuer_workbook_keeps_the_column_and_both_compressed_members() {
     }
     assert_eq!(checked, ["E5", "E14", "E10", "E12"]);
 }
+
+/// A byte range on the catalog socket: its two ends, the start first.
+fn encode_range(range: &Range<usize>, out: &mut Vec<u8>) {
+    use view::encoding::Encoded as _;
+    range.start.encode(out);
+    range.end.encode(out);
+}
+
+fn decode_range(input: &mut view::encoding::Input<'_>) -> Result<Range<usize>, view::encoding::Malformed> {
+    use view::encoding::Encoded as _;
+    let start = usize::decode(input)?;
+    let end = usize::decode(input)?;
+    if end < start {
+        return view::encoding::malformed("Range");
+    }
+    Ok(start..end)
+}
+
+fn range_form(form: &mut view::encoding::Form) {
+    use view::encoding::Encoded as _;
+    form.record("core::ops::range::Range<usize>", vec![("start", usize::form), ("end", usize::form)]);
+}
+
+impl view::encoding::Encoded for workbook::Part {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.name.encode(out);
+        encode_range(&self.compressed, out);
+    }
+    fn decode(input: &mut view::encoding::Input<'_>) -> Result<Self, view::encoding::Malformed> {
+        Ok(Self {
+            name: String::decode(input)?,
+            compressed: decode_range(input)?,
+        })
+    }
+    fn form(form: &mut view::encoding::Form) {
+        form.record(std::any::type_name::<Self>(), vec![("name", String::form), ("compressed", range_form)]);
+    }
+}
+
+impl view::encoding::Encoded for CellAddress {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.sheet.to_string().encode(out);
+        self.coordinate.encode(out);
+        self.worksheet.encode(out);
+        self.shared.encode(out);
+    }
+    fn decode(input: &mut view::encoding::Input<'_>) -> Result<Self, view::encoding::Malformed> {
+        Ok(Self {
+            sheet: std::sync::Arc::from(String::decode(input)?),
+            coordinate: String::decode(input)?,
+            worksheet: std::sync::Arc::decode(input)?,
+            shared: Option::decode(input)?,
+        })
+    }
+    fn form(form: &mut view::encoding::Form) {
+        form.record(
+            std::any::type_name::<Self>(),
+            vec![
+                ("sheet", String::form),
+                ("coordinate", String::form),
+                ("worksheet", <std::sync::Arc<workbook::Part> as view::encoding::Encoded>::form),
+                ("shared", <Option<(std::sync::Arc<workbook::Part>, usize)> as view::encoding::Encoded>::form),
+            ],
+        );
+    }
+}
+
+impl view::encoding::Encoded for PassageText {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Verbatim(passage) => {
+                out.push(0);
+                passage.encode(out);
+            }
+            Self::Pdf { original, page, layer, bytes } => {
+                out.push(1);
+                original.encode(out);
+                page.encode(out);
+                layer.encode(out);
+                encode_range(bytes, out);
+            }
+            Self::Cell { original, page, address, layer, bytes } => {
+                out.push(2);
+                original.encode(out);
+                page.encode(out);
+                address.encode(out);
+                layer.encode(out);
+                encode_range(bytes, out);
+            }
+        }
+    }
+    fn decode(input: &mut view::encoding::Input<'_>) -> Result<Self, view::encoding::Malformed> {
+        match u8::decode(input)? {
+            0 => Ok(Self::Verbatim(Passage::decode(input)?)),
+            1 => Ok(Self::Pdf {
+                original: Passage::decode(input)?,
+                page: usize::decode(input)?,
+                layer: Digest::decode(input)?,
+                bytes: decode_range(input)?,
+            }),
+            2 => Ok(Self::Cell {
+                original: Passage::decode(input)?,
+                page: usize::decode(input)?,
+                address: Box::decode(input)?,
+                layer: Digest::decode(input)?,
+                bytes: decode_range(input)?,
+            }),
+            _ => view::encoding::malformed("PassageText"),
+        }
+    }
+    fn form(form: &mut view::encoding::Form) {
+        form.choice(
+            std::any::type_name::<Self>(),
+            vec![
+                (0, "Verbatim", vec![("f0", Passage::form)]),
+                (1, "Pdf", vec![("original", Passage::form), ("page", usize::form), ("layer", Digest::form), ("bytes", range_form)]),
+                (
+                    2,
+                    "Cell",
+                    vec![
+                        ("original", Passage::form),
+                        ("page", usize::form),
+                        ("address", <Box<CellAddress> as view::encoding::Encoded>::form),
+                        ("layer", Digest::form),
+                        ("bytes", range_form),
+                    ],
+                ),
+            ],
+        );
+    }
+}
