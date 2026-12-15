@@ -133,9 +133,15 @@ impl Grants {
         Ok(*index)
     }
 
-    pub(crate) fn preflight(&self, exercise: &Exercise, now: u64) -> Result<(), &'static str> {
+    pub(crate) fn preflight(
+        &self,
+        exercise: &Exercise,
+        now: u64,
+    ) -> Result<Arc<crate::orders::prepare::Slot>, &'static str> {
         let index = self.grant(exercise, now, true)?;
-        self.prepared.get(index).and_then(Option::as_ref).ok_or("grant_not_prepared")?.check()
+        let slot = self.prepared.get(index).and_then(Option::as_ref).ok_or("grant_not_prepared")?;
+        slot.check()?;
+        Ok(slot.clone())
     }
 
     pub(crate) fn slot(&self, seq: u64, slot: usize) -> Result<&Arc<crate::orders::prepare::Slot>, &'static str> {
@@ -148,12 +154,12 @@ impl Grants {
     pub(crate) fn consume_live(
         &mut self,
         exercise: &Exercise,
-        prepared: Option<&Arc<crate::orders::prepare::Slot>>,
+        prepared: &Arc<crate::orders::prepare::Slot>,
         now: u64,
     ) -> Result<(), &'static str> {
-        let index = self.grant(exercise, now, prepared.is_none())?;
+        let index = self.grant(exercise, now, false)?;
         let slot = self.prepared.get(index).and_then(Option::as_ref).ok_or("grant_not_prepared")?;
-        if prepared.is_some_and(|bound| !Arc::ptr_eq(bound, slot)) {
+        if !Arc::ptr_eq(prepared, slot) {
             return Err("decision_superseded");
         }
         slot.check()?;
