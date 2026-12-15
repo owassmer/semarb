@@ -22,13 +22,13 @@ use exact::name::{Agreement, Quantity, Scoped, Source};
 use exact::num::{Mag, PosQ, Q};
 use exact::schema::{Param, ParamValue};
 use exact::unit::{Denominator, Dimension, UnitSpec};
-use intake::pin::{encode_record, FRAME_KIND_PIN_LISTING};
+use intake::pin::{apply_pin, apply_pin_overlay, encode_record, FRAME_KIND_PIN_LISTING};
 use intake::Fold;
 use tape::clock::Stamp as TapeStamp;
 use tape::record::{decode_body, Direction, Envelope, Record, Seq};
 use tape::retention::StorageClass;
 use tape::store::{TapeConfig, TapeReader, TapeWriter};
-use view::{Folded, LifecycleKind, LifecycleRecord, PayoutFix, PinListing, PinnedSource, Stamp};
+use view::{Event, Folded, LifecycleKind, LifecycleRecord, Op, PayoutFix, PinListing, PinnedSource, Stamp};
 
 const KALSHI_FIRST_FILL: &str = "tape-20261214T0615Z-cb-kalshi/records.bin";
 const COINBASE_FUTURES: &str = "tape-20261214T0615Z-coinbase/records.bin";
@@ -602,8 +602,10 @@ fn pin_listing_repins_lifecycle_and_determination_idempotently_and_fails_closed_
     assert!(out5.decode_error.is_some());
     assert!(fold.view().agreement_params(&foreign).is_none());
 
-    // 6. Adversarial: conflicting restatement of contract_size -> fails closed, preserves 1.
-    let mut forged_param = base_pin.clone();
+    // 6. Adversarial: conflicting restatement of contract_size, in a pin newer than the one custody
+    // holds (an older one is taken as nothing) -> fails closed, preserves 1.
+    let mut forged_param = settled_pin.clone();
+    forged_param.catalog_cut = 40;
     forged_param.params[1].value = ParamValue::Scalar { value: Q::from_u64(100) };
     let out6 = fold.take(&Envelope {
         seq: Seq(6),
@@ -621,8 +623,9 @@ fn pin_listing_repins_lifecycle_and_determination_idempotently_and_fails_closed_
         .expect("contract_size");
     assert!(held_size.value == ParamValue::Scalar { value: Q::one() });
 
-    // 7. Adversarial: conflicting final PayoutFix (0 instead of 1) -> fails closed!
+    // 7. Adversarial: conflicting final PayoutFix (0 instead of 1), in a newer pin -> fails closed!
     let mut forged_pf = settled_pin.clone();
+    forged_pf.catalog_cut = 40;
     forged_pf.payout_fix.as_mut().expect("pf").value = Q::zero();
     let out7 = fold.take(&Envelope {
         seq: Seq(7),
@@ -645,4 +648,162 @@ fn pin_listing_repins_lifecycle_and_determination_idempotently_and_fails_closed_
         record: bad_kind,
     });
     assert!(out8.decode_error.is_some());
+}
+
+/// Custody takes from a pin nothing older than what it holds, through the fold's path
+/// (`apply_pin`, as a pin record's receipt takes it) and through the order boundary's overlay: a
+/// halt it took directly is not reversed by a pin extracted before it and recorded after it, a
+/// pin older than the one it holds only advances the cut, the catalog states one thing at one cut,
+/// a pin stating a fact after its own cut is refused, and a newer preliminary determination stands
+/// against a pin's older one until a final one comes.
+#[test]
+fn custody_takes_nothing_older_than_it_holds_from_a_pin_through_the_fold_or_the_overlay() {
+    let market = Agreement::of(Scoped::of(b"kalshi market", b"KX-STALE-1"));
+    let event = Agreement::of(Scoped::of(b"kalshi event", b"EV-STALE"));
+    let at = |cut: u64| Stamp { wall_ns: cut * 1_000, monotonic_ns: cut * 1_000 };
+    let stated = |kind: LifecycleKind, cut: u64| LifecycleRecord {
+        origin: "kalshi".to_owned(),
+        target: market.clone(),
+        kind,
+        detail: String::new(),
+        effective_at: None,
+        stamp: at(cut),
+        cut,
+    };
+    let usd = UnitSpec::of(
+        Dimension::Asset { asset: exact::name::Asset::of(Scoped::of(b"asset", b"USD")) },
+        Denominator::One,
+        PosQ::one(),
+    );
+    let fix = |preliminary: bool, value: Q, record: u64| PayoutFix {
+        listing: market.clone(),
+        value,
+        unit: usd.clone(),
+        basis: None,
+        label: "yes".to_owned(),
+        preliminary,
+        disputed: false,
+        stated_underlying: None,
+        record: Mag::from_u64(record),
+        stamp: at(record),
+    };
+    let pin = |catalog_cut: u64, lifecycle: Option<LifecycleRecord>, payout_fix: Option<PayoutFix>| PinListing {
+        origin: "kalshi".to_owned(),
+        listing: market.clone(),
+        constituting_source: Source::of(Scoped::of(b"source", b"kalshi_markets")),
+        params: vec![Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"event")),
+            value: ParamValue::Agreement { agreement: event.clone() },
+        }],
+        legs: Vec::new(),
+        agreements: vec![(event.clone(), Vec::new())],
+        sources: Vec::new(),
+        lifecycle,
+        payout_fix,
+        settlement_finalized: false,
+        catalog_cut,
+        catalog_chain: [1u8; 32],
+    };
+    let direct_halt = Op::Apply {
+        event: Event::LifecycleSignal {
+            origin: "kalshi".to_owned(),
+            target: market.clone(),
+            kind: LifecycleKind::Halted,
+            detail: "direct".to_owned(),
+            effective_at: None,
+        },
+        sequenced: false,
+        sending_wall_ns: None,
+    };
+    let halted = |folded: &Folded| {
+        folded
+            .view
+            .lifecycle("kalshi", &market)
+            .is_some_and(|record| record.kind == LifecycleKind::Halted)
+    };
+    let held_cut = |folded: &Folded| {
+        folded
+            .view
+            .held_pin(&view::scoped_key(market.id()))
+            .map(|held| held.catalog_cut)
+    };
+
+    // The fold's path, and a replica taking the same ops at the same cuts.
+    let mut folded = Folded::custody();
+    let mut replica = Folded::custody();
+    let take = |folded: &mut Folded, replica: &mut Folded, cut: u64, taken: PinListing| {
+        let mut ops = Vec::new();
+        let result = apply_pin(folded, &mut ops, cut, at(cut), taken);
+        for op in &ops {
+            replica.apply_op(cut, at(cut), op);
+        }
+        result.map(|events| (events, ops))
+    };
+    take(&mut folded, &mut replica, 11, pin(10, Some(stated(LifecycleKind::Activated, 5)), None))
+        .expect("the first pin");
+    folded.apply_op(40, at(40), &direct_halt);
+    replica.apply_op(40, at(40), &direct_halt);
+    take(&mut folded, &mut replica, 50, pin(30, Some(stated(LifecycleKind::Activated, 25)), None))
+        .expect("a pin extracted before the halt, recorded after it");
+    assert!(halted(&folded) && halted(&replica), "a pin extracted before a halt custody took directly does not reverse it");
+    assert_eq!(held_cut(&folded), Some(30), "custody holds the newer pin");
+
+    let (events, ops) = take(&mut folded, &mut replica, 60, pin(10, Some(stated(LifecycleKind::Activated, 5)), None))
+        .expect("an older pin recorded later is no error");
+    assert!(events.is_empty() && matches!(ops.as_slice(), [Op::Advance]), "an older pin only advances the cut");
+    assert_eq!(held_cut(&folded), Some(30), "an older pin changes nothing custody holds");
+    assert!(halted(&folded) && halted(&replica));
+
+    assert!(
+        take(&mut folded, &mut replica, 61, pin(30, Some(stated(LifecycleKind::Halted, 28)), None)).is_err(),
+        "a different pin at the held pin's catalog cut is refused"
+    );
+    assert!(
+        take(&mut folded, &mut replica, 62, pin(35, Some(stated(LifecycleKind::Halted, 36)), None)).is_err(),
+        "a pin stating a fact after its catalog cut is refused"
+    );
+
+    let direct_preliminary = Op::Apply {
+        event: Event::Determination {
+            listing: market.clone(),
+            value: dec("0.4"),
+            unit: usd.clone(),
+            basis: None,
+            label: "yes".to_owned(),
+            preliminary: true,
+            stated_underlying: None,
+        },
+        sequenced: false,
+        sending_wall_ns: None,
+    };
+    folded.apply_op(70, at(70), &direct_preliminary);
+    replica.apply_op(70, at(70), &direct_preliminary);
+    take(&mut folded, &mut replica, 72, pin(66, None, Some(fix(true, dec("0.6"), 65))))
+        .expect("a pin with an older preliminary determination");
+    assert!(
+        folded.view.payout_fix(&market).is_some_and(|f| f.preliminary && f.value == dec("0.4")),
+        "a preliminary determination custody took directly stands against a pin's older one"
+    );
+    take(&mut folded, &mut replica, 82, pin(80, None, Some(fix(false, Q::one(), 75))))
+        .expect("a pin with a final determination");
+    assert!(
+        [&folded, &replica]
+            .iter()
+            .all(|f| f.view.payout_fix(&market).is_some_and(|fix| !fix.preliminary && fix.value == Q::one())),
+        "a final determination replaces a preliminary one"
+    );
+
+    // The order boundary's overlay, on a scratch of custody's view holding the direct halt.
+    let mut base = Folded::custody();
+    apply_pin(&mut base, &mut Vec::new(), 11, at(11), pin(10, Some(stated(LifecycleKind::Activated, 5)), None))
+        .expect("the first pin");
+    base.apply_op(40, at(40), &direct_halt);
+    let mut scratch = base.clone();
+    apply_pin_overlay(&mut scratch, 50, at(50), &pin(30, Some(stated(LifecycleKind::Activated, 25)), None))
+        .expect("an overlaid pin extracted before the halt");
+    assert!(halted(&scratch), "an overlaid pin extracted before a halt does not reverse it");
+    apply_pin_overlay(&mut scratch, 51, at(51), &pin(10, Some(stated(LifecycleKind::Activated, 5)), None))
+        .expect("an older overlaid pin is no error");
+    assert_eq!(held_cut(&scratch), Some(30), "an older overlaid pin changes nothing");
+    assert!(halted(&scratch));
 }

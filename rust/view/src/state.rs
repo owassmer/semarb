@@ -1578,6 +1578,10 @@ pub struct View {
     account_changes: BTreeMap<(String, String), u64>,
     /// Ended listings leave the state, except those our records name ([`retire`]).
     retirement: retire::Retirement,
+    /// What custody holds of each pinned listing: the newest pin of it on the tape, by the catalog
+    /// cut it was extracted at (`Op::PinListing`'s `held`), the same in every plane that folds pin
+    /// records.
+    pinned: BTreeMap<Key, crate::custody::Pinned>,
     /// Plane 1 Custody mode: drops public market data, forecasts, official releases, and unpinned
     /// catalog listings/agreements in O(1) before interning names or digests.
     custody_only: bool,
@@ -1596,6 +1600,15 @@ fn upsert_params(target: &mut Vec<Param>, incoming: &[Param]) {
 fn push_unique_record(records: &mut Vec<Mag>, rec: Mag) {
     if !records.iter().any(|r| r == &rec) {
         records.push(rec);
+    }
+}
+
+/// The cut a record states: a receipt's, below 2^64, so a [`Mag::Small`]; `None` for a
+/// [`Mag::Wide`], which states no receipt and so orders before every one.
+fn record_cut(record: &Mag) -> Option<u64> {
+    match record {
+        Mag::Small { value } => Some(*value),
+        Mag::Wide { .. } => None,
     }
 }
 
@@ -1728,6 +1741,66 @@ impl View {
         }
     }
 
+    /// What custody holds of each pinned listing, as the newest pin record of it states.
+    pub fn pinned(&self) -> impl Iterator<Item = &crate::custody::Pinned> {
+        self.pinned.values()
+    }
+
+    /// What custody holds of the listing `key` names, where a pin record has pinned it.
+    pub fn held_pin(&self, key: &Key) -> Option<&crate::custody::Pinned> {
+        self.pinned.get(key)
+    }
+
+    /// Custody holds `held`, unless it holds a pin of the listing extracted at a later catalog cut:
+    /// pins reach the tape from more than one sender, so a pin extracted earlier can be recorded
+    /// later, and custody keeps the newer. Custody's own view takes the life `held` states as the
+    /// venue stated it, at the cut and stamp it was stated at, not the pin record's.
+    pub(crate) fn hold_pin(&mut self, held: &crate::custody::Pinned) {
+        let key = scoped_key(held.listing.id());
+        if self
+            .pinned
+            .get(&key)
+            .is_some_and(|current| current.catalog_cut > held.catalog_cut)
+        {
+            return;
+        }
+        if self.custody_only {
+            self.take_pinned_life(held);
+        }
+        self.pinned.insert(key, held.clone());
+    }
+
+    /// Custody's own view takes a pinned listing's life from its newest pin, as stated, and only
+    /// where it is newer than what custody holds: a lifecycle record stated after the newest one it
+    /// holds from that origin (a halt custody took directly at h is not reversed by a pin
+    /// extracted before h and recorded after it), and a determination where none stands, or where
+    /// a preliminary one stands that the pin's is final to or stated after.
+    fn take_pinned_life(&mut self, held: &crate::custody::Pinned) {
+        if let Some(record) = &held.lifecycle {
+            let records = self
+                .lifecycle_signals
+                .entry(scoped_key(record.target.id()))
+                .or_default();
+            if records
+                .iter()
+                .rev()
+                .find(|r| r.origin == record.origin)
+                .is_none_or(|newest| newest.cut < record.cut)
+            {
+                records.push(record.clone());
+            }
+        }
+        if let Some(fix) = &held.payout_fix {
+            let key = scoped_key(fix.listing.id());
+            if self.payout_fixes.get(&key).is_none_or(|existing| {
+                existing.preliminary
+                    && (!fix.preliminary || record_cut(&existing.record) < record_cut(&fix.record))
+            }) {
+                self.payout_fixes.insert(key, fix.clone());
+            }
+        }
+    }
+
     /// Every agreement in `agreement`'s current inheritance lineage (itself plus every transitive
     /// `ParamValue::Agreement` parent currently held in `self.listings` or `self.agreements`).
     pub fn agreement_lineage(&self, agreement: &Agreement) -> Vec<Agreement> {
@@ -1846,7 +1919,7 @@ impl View {
         let lifecycle = self
             .lifecycle_signals
             .get(&root_key)
-            .and_then(|records| records.last().cloned());
+            .and_then(|records| records.iter().rev().find(|record| record.origin == origin).cloned());
         let payout_fix = self.payout_fixes.get(&root_key).cloned();
         let settlement_finalized = payout_fix.as_ref().is_some_and(|f| !f.preliminary);
 
@@ -1876,47 +1949,41 @@ impl View {
         &self,
         pin: &crate::custody::PinListing,
     ) -> Result<(), &'static str> {
-        let root_key = scoped_key(pin.listing.id());
-        if let Some(existing) = self.listings.get(&root_key) {
-            let existing_src = Source::of(self.names.scoped(existing.constituting_source));
-            if existing_src != pin.constituting_source {
+        // Against what custody holds, as the tape's pin records state it ([`Self::pinned`]), so
+        // every plane that folds a pin record accepts or refuses it as custody does.
+        let restates = |held: &[Param], incoming: &[Param]| {
+            incoming.iter().any(|new| {
+                held.iter()
+                    .any(|old| old.quantity == new.quantity && old.value != new.value)
+            })
+        };
+        if let Some(held) = self.pinned.get(&scoped_key(pin.listing.id())) {
+            if held.constituting_source != pin.constituting_source {
                 return Err("pin_listing_conflicting_constituting_source");
             }
-            let existing_legs: Vec<Leg> =
-                existing.legs.iter().map(|l| self.names.leg(l)).collect();
-            if !existing_legs.is_empty() && !pin.legs.is_empty() && existing_legs != pin.legs {
+            if !held.legs.is_empty() && !pin.legs.is_empty() && held.legs != pin.legs {
                 return Err("pin_listing_conflicting_legs");
             }
-            for incoming in &pin.params {
-                for current in &existing.params {
-                    let cur = self.names.param(current);
-                    if cur.quantity == incoming.quantity && cur.value != incoming.value {
-                        return Err("pin_listing_conflicting_listing_param");
-                    }
+            if restates(&held.params, &pin.params) {
+                return Err("pin_listing_conflicting_listing_param");
+            }
+            if let (Some(existing_pf), Some(incoming_pf)) = (&held.payout_fix, &pin.payout_fix) {
+                if !existing_pf.preliminary
+                    && !incoming_pf.preliminary
+                    && (existing_pf.value != incoming_pf.value
+                        || existing_pf.unit != incoming_pf.unit)
+                {
+                    return Err("pin_listing_conflicting_final_payout_fix");
                 }
             }
         }
-        for (agreement, incoming_params) in &pin.agreements {
-            let key = scoped_key(agreement.id());
-            if let Some(existing) = self.agreements.get(&key) {
-                for incoming in incoming_params {
-                    for current in &existing.params {
-                        let cur = self.names.param(current);
-                        if cur.quantity == incoming.quantity && cur.value != incoming.value {
-                            return Err("pin_listing_conflicting_agreement_param");
-                        }
+        for (agreement, incoming) in &pin.agreements {
+            for held in self.pinned.values() {
+                for (other, params) in &held.agreements {
+                    if other == agreement && restates(params, incoming) {
+                        return Err("pin_listing_conflicting_agreement_param");
                     }
                 }
-            }
-        }
-        if let (Some(existing_pf), Some(incoming_pf)) =
-            (self.payout_fixes.get(&root_key), &pin.payout_fix)
-        {
-            if !existing_pf.preliminary
-                && !incoming_pf.preliminary
-                && (existing_pf.value != incoming_pf.value || existing_pf.unit != incoming_pf.unit)
-            {
-                return Err("pin_listing_conflicting_final_payout_fix");
             }
         }
         Ok(())
@@ -3833,6 +3900,7 @@ impl View {
             ("listing_params", n(self.listings.values().map(|l| l.params.len()).sum())),
             ("listing_records", n(self.listings.values().map(|l| l.records.len()).sum())),
             ("pinned_listings", n(self.retirement.held().0)),
+            ("pins_held", n(self.pinned.len())),
             ("ended_listings_waiting", n(self.retirement.held().1)),
             ("retired_listings", n(self.retirement.held().2)),
             ("agreements", n(self.agreements.len())),
@@ -10106,4 +10174,4 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, custody_only });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, custody_only });

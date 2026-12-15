@@ -7,7 +7,7 @@
 
 use tape::record::{Direction, Envelope, Record};
 use view::encoding::{decode_all, Encoded};
-use view::{Event, Folded, Op, PinListing, Stamp, PIN_LISTING_CHANNEL};
+use view::{scoped_key, Event, Folded, Op, PinListing, Pinned, Stamp, PIN_LISTING_CHANNEL};
 
 /// Origin recorded on durable pin frames.
 pub const ORIGIN: &str = "capture";
@@ -43,9 +43,10 @@ pub fn decode_payload(payload: &[u8]) -> Result<PinListing, String> {
 }
 
 /// Apply a validated [`PinListing`] atomically onto `folded` at `(cut, stamp)`, appending every
-/// canonical [`Op`] (`Op::PinListing` followed by `Op::Apply` for sources, declaration, parent
-/// agreements, lifecycle, determination, and settlement finality) so live folds, step replicas,
-/// and Plane 3's catalog fold stay bit-identical.
+/// canonical [`Op`] so live folds, step replicas, and Plane 3's catalog fold stay bit-identical:
+/// `Op::PinListing` for the listing, holding what custody now holds of it ([`Pinned`], whose life
+/// custody's own view takes as stated), and for each parent agreement; then, in custody's own
+/// view only, `Op::Apply` for sources, declaration and parent agreements' terms.
 ///
 /// Fails closed before mutating `folded` if `pin` fails structural validation or conflicts with
 /// already-held declaration/parent/final-determination state.
@@ -57,24 +58,54 @@ pub fn apply_pin(
     pin: PinListing,
 ) -> Result<Vec<Event>, String> {
     pin.validate().map_err(str::to_owned)?;
-    folded.view.check_pin_conflicts(&pin).map_err(str::to_owned)?;
-
-    // Pin the listing and every chained parent agreement via `Op::PinListing` FIRST so
-    // custody-only replicas apply every subsequent `IfPinned` event identically.
-    let mut pin_targets = Vec::with_capacity(1 + pin.agreements.len());
-    pin_targets.push(pin.listing.clone());
-    for (agreement, _) in &pin.agreements {
-        if agreement != &pin.listing {
-            pin_targets.push(agreement.clone());
+    if let Some(held) = folded.view.held_pin(&scoped_key(pin.listing.id())) {
+        // Pins reach the tape from more than one sender, so one extracted earlier can be recorded
+        // later: custody holds the newer, and nothing of the older one is taken, in any plane.
+        if held.catalog_cut > pin.catalog_cut {
+            let op = Op::Advance;
+            folded.apply_op(cut, stamp, &op);
+            ops.push(op);
+            return Ok(Vec::new());
+        }
+        // The catalog states one thing at one cut.
+        if held.catalog_cut == pin.catalog_cut && *held != pin.held() {
+            return Err("pin_listing_differs_from_the_pin_held_at_its_catalog_cut".to_owned());
         }
     }
-    for agreement in pin_targets {
-        let op = Op::PinListing { agreement };
+    folded.view.check_pin_conflicts(&pin).map_err(str::to_owned)?;
+
+    // Pin the listing, holding what custody now holds of it, and every chained parent agreement
+    // via `Op::PinListing` FIRST so custody-only replicas apply every subsequent `IfPinned` event
+    // identically.
+    let held: Pinned = pin.held();
+    let mut marks = Vec::with_capacity(1 + pin.agreements.len());
+    marks.push(Op::PinListing {
+        agreement: pin.listing.clone(),
+        held: Some(held),
+    });
+    for (agreement, _) in &pin.agreements {
+        if agreement != &pin.listing {
+            marks.push(Op::PinListing {
+                agreement: agreement.clone(),
+                held: None,
+            });
+        }
+    }
+    for op in marks {
         folded.apply_op(cut, stamp, &op);
         ops.push(op);
     }
 
-    let events = pin.into_events();
+    // Only custody's own view takes the pin's facts: it holds nothing of the catalog but its
+    // pins, and it took the pin's life as stated with the mark above. Every other plane holds
+    // them as the venue stated them, from the frames it folded through the pin's `catalog_cut`,
+    // which precedes the record; stated again at the record's cut they would read as the newest
+    // statement, so a pin extracted before a halt and recorded after it would read the listing as
+    // open again.
+    if !folded.view.is_custody_only() {
+        return Ok(Vec::new());
+    }
+    let events = pin.into_terms();
     for event in &events {
         let op = Op::Apply {
             event: event.clone(),

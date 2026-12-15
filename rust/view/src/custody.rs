@@ -6,15 +6,17 @@
 //!    `channel = "custody/pin-listing"`, `StorageClass::Permanent`);
 //! 3. `intake::Fold` and `capture::orders::audit::Auditor` cold replay with zero Plane 3 socket.
 //!
-//! Re-pinning: when Plane 3's catalog fold receives a `LifecycleSignal`, `Determination`, or
-//! `SettlementFinalized` for a listing whose `PinListing` it has seen on the tape, it submits a
-//! fresh [`PinListing`] at its current cut carrying the updated `lifecycle`, `payout_fix`, and
-//! `settlement_finalized` so Plane 1 Custody and cold replay stay exact through one record kind.
+//! Re-pinning: what custody holds of a pinned listing is what the tape's pin records state
+//! ([`Pinned`]), which every plane that folds them keeps. Where the life Plane 3's catalog states
+//! for a pinned listing ([`PinListing::life`]: its lifecycle, determination and settlement
+//! finality) differs from the life custody holds, the catalog submits a fresh [`PinListing`] at
+//! its current cut, so Plane 1 Custody and cold replay stay exact through one record kind.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Source};
+use exact::num::Mag;
 use exact::schema::{Digest, Leg, Param, ParamValue};
 
 use crate::encoding::{choice, record, Encoded, Forms};
@@ -200,17 +202,62 @@ impl PinListing {
                 return Err("pin_listing_payout_fix_listing_mismatch");
             }
         }
+        // A pin states the catalog as of its catalog_cut, so none of its facts was stated later.
+        if self
+            .lifecycle
+            .as_ref()
+            .is_some_and(|record| record.cut > self.catalog_cut)
+        {
+            return Err("pin_listing_lifecycle_after_catalog_cut");
+        }
+        if self.payout_fix.as_ref().is_some_and(
+            |fix| !matches!(fix.record, Mag::Small { value } if value <= self.catalog_cut),
+        ) {
+            return Err("pin_listing_payout_fix_after_catalog_cut");
+        }
         Ok(())
     }
 
-    /// Lower this validated pin into its ordered sequence of canonical domain events.
-    pub fn into_events(self) -> Vec<Event> {
-        let mut events = Vec::with_capacity(self.sources.len() + self.agreements.len() + 4);
+    /// What this pin states of its listing's life, as the venue stated it: its lifecycle,
+    /// determination and settlement finality, as events. The cuts and stamps they were stated at
+    /// are not among them, so two pins of a listing state the same life exactly when these are
+    /// equal.
+    pub fn life(&self) -> Vec<Event> {
+        life_of(
+            &self.listing,
+            self.lifecycle.as_ref(),
+            self.payout_fix.as_ref(),
+            self.settlement_finalized,
+        )
+    }
+
+    /// What custody holds once it takes this pin: all the pin states of its listing but the
+    /// documents it cites and the catalog's chain.
+    pub fn held(&self) -> Pinned {
+        Pinned {
+            origin: self.origin.clone(),
+            listing: self.listing.clone(),
+            constituting_source: self.constituting_source.clone(),
+            params: self.params.clone(),
+            legs: self.legs.clone(),
+            agreements: self.agreements.clone(),
+            lifecycle: self.lifecycle.clone(),
+            payout_fix: self.payout_fix.clone(),
+            settlement_finalized: self.settlement_finalized,
+            catalog_cut: self.catalog_cut,
+        }
+    }
+
+    /// Lower this validated pin's terms into canonical domain events: its sources, its
+    /// declaration and its parent agreements' terms. Its life is not among them: custody takes it
+    /// as it was stated, at the cut and stamp it was stated at ([`crate::View::pinned`]).
+    pub fn into_terms(self) -> Vec<Event> {
+        let mut events = Vec::with_capacity(self.sources.len() + 1 + self.agreements.len());
         for src in self.sources {
             events.push(src.into_event());
         }
         events.push(Event::ListingDeclared {
-            listing: self.listing.clone(),
+            listing: self.listing,
             constituting_source: self.constituting_source,
             params: self.params,
             legs: self.legs,
@@ -218,32 +265,76 @@ impl PinListing {
         for (agreement, params) in self.agreements {
             events.push(Event::AgreementTerms { agreement, params });
         }
-        if let Some(lc) = self.lifecycle {
-            events.push(Event::LifecycleSignal {
-                origin: lc.origin,
-                target: lc.target,
-                kind: lc.kind,
-                detail: lc.detail,
-                effective_at: lc.effective_at,
-            });
-        }
-        if let Some(pf) = self.payout_fix {
-            events.push(Event::Determination {
-                listing: pf.listing,
-                value: pf.value,
-                unit: pf.unit,
-                basis: pf.basis,
-                label: pf.label,
-                preliminary: pf.preliminary,
-                stated_underlying: pf.stated_underlying,
-            });
-        }
-        if self.settlement_finalized {
-            events.push(Event::SettlementFinalized {
-                listing: self.listing,
-            });
-        }
         events
+    }
+}
+
+/// A listing's life as statements: its lifecycle, determination and settlement finality, as the
+/// events that state them.
+fn life_of(
+    listing: &Agreement,
+    lifecycle: Option<&LifecycleRecord>,
+    payout_fix: Option<&PayoutFix>,
+    settlement_finalized: bool,
+) -> Vec<Event> {
+    let mut events = Vec::new();
+    if let Some(lc) = lifecycle {
+        events.push(Event::LifecycleSignal {
+            origin: lc.origin.clone(),
+            target: lc.target.clone(),
+            kind: lc.kind,
+            detail: lc.detail.clone(),
+            effective_at: lc.effective_at.clone(),
+        });
+    }
+    if let Some(pf) = payout_fix {
+        events.push(Event::Determination {
+            listing: pf.listing.clone(),
+            value: pf.value.clone(),
+            unit: pf.unit.clone(),
+            basis: pf.basis,
+            label: pf.label.clone(),
+            preliminary: pf.preliminary,
+            stated_underlying: pf.stated_underlying.clone(),
+        });
+    }
+    if settlement_finalized {
+        events.push(Event::SettlementFinalized {
+            listing: listing.clone(),
+        });
+    }
+    events
+}
+
+/// What custody holds of one pinned listing: the newest pin of it on the tape, by the catalog cut
+/// it was extracted at, as it states the listing (its declaration, its parent agreements' terms,
+/// and its life with the cuts and stamps it was stated at). Every plane that folds pin records
+/// keeps it ([`crate::View::pinned`]) and a checkpoint carries it, so every plane accepts a pin by
+/// the same rule, and Plane 3's catalog compares what custody admits on with what it states, from
+/// the tape alone, across restarts.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Pinned {
+    pub origin: String,
+    pub listing: Agreement,
+    pub constituting_source: Source,
+    pub params: Vec<Param>,
+    pub legs: Vec<Leg>,
+    pub agreements: Vec<(Agreement, Vec<Param>)>,
+    pub lifecycle: Option<LifecycleRecord>,
+    pub payout_fix: Option<PayoutFix>,
+    pub settlement_finalized: bool,
+    pub catalog_cut: u64,
+}
+
+impl Pinned {
+    /// What it states of the listing's life, as [`PinListing::life`] states a pin's.
+    pub fn life(&self) -> Vec<Event> {
+        life_of(
+            &self.listing,
+            self.lifecycle.as_ref(),
+            self.payout_fix.as_ref(),
+            self.settlement_finalized,
+        )
     }
 }
 
@@ -324,6 +415,18 @@ record!(PinnedSource {
     published_at,
     effective_at,
     body
+});
+record!(Pinned {
+    origin,
+    listing,
+    constituting_source,
+    params,
+    legs,
+    agreements,
+    lifecycle,
+    payout_fix,
+    settlement_finalized,
+    catalog_cut
 });
 record!(PinListing {
     origin,

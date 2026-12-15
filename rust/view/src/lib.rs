@@ -17,7 +17,7 @@ pub mod state;
 pub mod terms;
 pub mod transition;
 
-pub use custody::{CatalogReply, CatalogRequest, PinListing, PinnedSource, PIN_LISTING_CHANNEL};
+pub use custody::{CatalogReply, CatalogRequest, PinListing, Pinned, PinnedSource, PIN_LISTING_CHANNEL};
 pub use event::{
     scoped_key, AccountFact, CustodyScope, DispatchOutcome, Event, LevelOp, LevelUpdate,
     LifecycleKind, OrderIntent, PositionFact, PostingOrder, RfqAction, RfqDetails,

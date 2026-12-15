@@ -258,6 +258,19 @@ impl Submitter {
         self.begin(payload)?.finish()
     }
 
+    /// Submit `payload` and wait for `capture`'s answer: its reply once it has recorded the
+    /// submission, or why it is not recorded.
+    pub fn record(&self, payload: &[u8]) -> Result<String, Unrecorded> {
+        if payload.len() > self.max_bytes {
+            return Err(Unrecorded::Refused(format!(
+                "{} bytes, over this lane's {}",
+                payload.len(),
+                self.max_bytes
+            )));
+        }
+        self.begin(payload).map_err(Unrecorded::Unanswered)?.reply()
+    }
+
     /// Submit `payload` and wait up to `wait` for the reply. Capture answers an order once the
     /// fold has taken every receipt sequenced before it, so the reply can come as late as the
     /// order's own deadline; its sender waits that long, and the I/O bound after it.
@@ -329,32 +342,64 @@ impl PendingReply {
         }
     }
     pub fn finish(self) -> io::Result<String> {
+        self.reply().map_err(|unrecorded| match unrecorded {
+            Unrecorded::Refused(text) => io::Error::other(format!("submission refused: {text}")),
+            Unrecorded::Unanswered(e) => e,
+        })
+    }
+
+    /// `capture`'s answer: its reply once it has recorded the submission, or why it is not
+    /// recorded.
+    pub fn reply(self) -> Result<String, Unrecorded> {
         let mut stream = self.stream;
         let mut status = [0u8; 1];
         if let Some(byte) = self.status {
             status[0] = byte;
         } else {
-            stream.read_exact(&mut status)?;
+            stream
+                .read_exact(&mut status)
+                .map_err(Unrecorded::Unanswered)?;
         }
         let mut rlen_buf = [0u8; 4];
-        stream.read_exact(&mut rlen_buf)?;
-        let rlen = usize::try_from(u32::from_le_bytes(rlen_buf))
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply length overflow"))?;
+        stream
+            .read_exact(&mut rlen_buf)
+            .map_err(Unrecorded::Unanswered)?;
+        let rlen = usize::try_from(u32::from_le_bytes(rlen_buf)).map_err(|_| {
+            Unrecorded::Unanswered(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reply length overflow",
+            ))
+        })?;
         if rlen > MAX_REPLY_BYTES {
-            return Err(io::Error::new(
+            return Err(Unrecorded::Unanswered(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "reply exceeds maximum size",
-            ));
+            )));
         }
         let mut detail = vec![0u8; rlen];
-        stream.read_exact(&mut detail)?;
-        let text = String::from_utf8(detail)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("utf8: {err}")))?;
+        stream
+            .read_exact(&mut detail)
+            .map_err(Unrecorded::Unanswered)?;
+        let text = String::from_utf8(detail).map_err(|err| {
+            Unrecorded::Unanswered(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("utf8: {err}"),
+            ))
+        })?;
         if status[0] != 1 {
-            return Err(io::Error::other(format!("submission refused: {text}")));
+            return Err(Unrecorded::Refused(text));
         }
         Ok(text)
     }
+}
+
+/// Why a submission is not recorded: it is refused, and why (by `capture`, or over its lane's
+/// bound), or no answer came from `capture` (no socket, a broken connection, a timeout), so
+/// whether `capture` recorded it is not known here.
+#[derive(Debug)]
+pub enum Unrecorded {
+    Refused(String),
+    Unanswered(io::Error),
 }
 
 #[cfg(test)]

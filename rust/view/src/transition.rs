@@ -15,6 +15,7 @@ use exact::name::{Agreement, Party, Quantity};
 use exact::num::Q;
 use exact::schema::{BookExtent, Side, SourceVersion};
 
+use crate::custody::Pinned;
 use crate::liquidity::RecordedLiquidityReservation;
 use crate::release::Observation;
 use crate::state::keeper::Delivery;
@@ -190,8 +191,12 @@ pub enum Op {
     },
     /// `View::pin_listing`: pin `agreement` (a listing or its parent agreement) so Plane 1
     /// Custody keeps its declaration, terms, lifecycle, determination, and settlement across both
-    /// live folds and step replicas.
-    PinListing { agreement: Agreement },
+    /// live folds and step replicas. `held` is what custody now holds of the listing a pin record
+    /// names, on that listing's own op; the ops pinning its parent agreements hold none.
+    PinListing {
+        agreement: Agreement,
+        held: Option<Pinned>,
+    },
 }
 
 impl Op {
@@ -307,9 +312,12 @@ impl View {
             Op::HistoryRevision { stream, id, sources } => {
                 self.record_history_revision(stream.clone(), id.clone(), sources.clone())
             }
-            Op::PinListing { agreement } => {
+            Op::PinListing { agreement, held } => {
                 self.advance(cut, stamp);
                 self.pin_listing(agreement);
+                if let Some(held) = held {
+                    self.hold_pin(held);
+                }
             }
         }
     }
