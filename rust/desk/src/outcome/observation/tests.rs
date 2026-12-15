@@ -1860,7 +1860,11 @@ fn check_declared_strike(claim: &mut LoweredClaim) {
     let name = (origin.clone(), key.clone());
     let names = std::collections::BTreeSet::from([name.clone()]);
     let empty = std::collections::BTreeSet::new();
+    let slots = Default::default();
+    let streams = Default::default();
+    let declarations = Default::default();
     let change = |menu, semantics, changed| plans::Changes {
+        slots: &slots, streams: &streams, declarations: &declarations,
         current: plans::Revision { cut: 7, menu, semantics },
         parent_cut: Some(7),
         parent_semantics: semantics.checked_sub(1),
@@ -2526,49 +2530,51 @@ fn decision_snapshots_share_only_causally_equal_law_nodes() {
 
 /// Replay the actual BRTI branch rows through successive publications.
 fn check_output_deltas(branches: &[ConditionalLaw], fixings: &Fixings) {
-    let publisher = delta::Publisher::default();
-    let names = std::collections::BTreeSet::new();
-    let change = |menu| plans::Changes {
-        current: plans::Revision { cut: 10, menu, semantics: 1 },
-        parent_cut: Some(10),
-        parent_semantics: None,
-        names: &names,
-        listings: Default::default(),
+    let mut publisher = delta::Publisher::default();
+    let mut publish = |reset, rows:&[CredalLaw], branches:&[ConditionalLaw], guards:&BTreeMap<_,_>, cells:&Fixings| {
+        let mut updates = BTreeMap::new();
+        updates.insert(SegmentId::Marginal(branches.first().map(|b| b.claims[0].clone()).or_else(|| cells.keys().next().cloned()).unwrap()),
+            Some(delta::Block { laws: rows.to_vec(), guards:guards.clone(),regions:cells.clone(),..Default::default() }));
+        updates.insert(SegmentId::Triggers(brti()), Some(delta::Block {branches:branches.to_vec(),..Default::default()}));
+        let forecast = publisher.publish(updates,reset,BTreeMap::new()).unwrap();
+        assert_eq!(forecast.conditional.len(),branches.len());
+        assert_eq!(forecast.credal.laws.len(),rows.len());
+        forecast.delta
     };
     let mut laws = branches[0].credal.laws.clone();
     let claim = branches[0].claims[0].clone();
     let sibling = branches[0].claims[1].clone();
     let guards = BTreeMap::from([(claim.clone(), branches[0].guards.clone())]);
-    let first = publisher.publish(Some(&change(1)), &laws, branches, &guards, fixings).unwrap();
+    let first = publish(true, &laws, branches, &guards, fixings);
     assert!(first.parent.is_none() && &first.changed == first.incidence());
-    let same = publisher.publish(Some(&change(2)), &laws, branches, &guards, fixings).unwrap();
+    let same = publish(false, &laws, branches, &guards, fixings);
     assert_eq!(same.parent, Some(first.revision));
     assert!(same.changed.is_empty() && same.withdrawn.is_empty());
     let mut different = branches.to_vec();
     different[0].valid_until_ns -= 1;
-    let renewed = publisher.publish(Some(&change(3)), &laws, &different, &guards, fixings).unwrap();
+    let renewed = publish(false, &laws, &different, &guards, fixings);
     assert_eq!(renewed.changed.len(), 2);
     let empty = BTreeMap::new();
-    let cleared = publisher.publish(Some(&change(4)), &laws, &different, &empty, fixings).unwrap();
+    let cleared = publish(false, &laws, &different, &empty, fixings);
     assert_eq!(cleared.changed.len(), 1);
     assert!(cleared.changed[&claim].dependencies_changed);
     assert!(!cleared.changed[&claim].regions_changed);
     let joint = laws.iter().find(|law| matches!(law, CredalLaw::World {at, ..} if at.len() == 2)).unwrap().clone();
     laws.insert(0, joint);
-    let shifted = publisher.publish(Some(&change(5)), &laws, &different, &empty, fixings).unwrap();
+    let shifted = publish(false, &laws, &different, &empty, fixings);
     assert!(shifted.changed[&claim].laws.contains(&0));
     assert!(shifted.changed[&sibling].laws.contains(&0));
     let CredalLaw::World { lower, upper, .. } = &mut laws[0] else { panic!() };
     *lower = Q::zero();
     *upper = Q::one();
-    let repriced = publisher.publish(Some(&change(6)), &laws, &different, &empty, fixings).unwrap();
+    let repriced = publish(false, &laws, &different, &empty, fixings);
     assert_eq!(repriced.changed.len(), 2);
-    let reduced = publisher.publish(Some(&change(7)), &[], &[], &empty, fixings).unwrap();
+    let reduced = publish(false, &[], &[], &empty, fixings);
     assert!(reduced.withdrawn.contains(&sibling));
     assert!(reduced.changed[&claim].laws.is_empty());
     assert!(reduced.changed[&claim].conditional.is_empty());
-    let missed = publisher.publish(Some(&change(9)), &laws, branches, &guards, fixings).unwrap();
+    let missed = publish(true, &laws, branches, &guards, fixings);
     assert!(missed.parent.is_none() && &missed.changed == missed.incidence());
-    let replay = publisher.publish(None, &laws, branches, &guards, fixings).unwrap();
+    let replay = publish(true, &laws, branches, &guards, fixings);
     assert!(replay.parent.is_none() && replay.incidence() == missed.incidence());
 }

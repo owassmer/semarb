@@ -1,7 +1,7 @@
 //! Price the consequences of a forecast on all linked settlements. Γ supplies the
 //! relation (including review and refunds), K supplies mass. No parity assumption.
 use super::{Cmp, Key, Law, Refusal, Resolution, Q};
-use crate::outcome::menu::Scoped;
+use crate::outcome::world::WorldDomain;
 use std::collections::BTreeMap;
 
 struct Mass<'a> {
@@ -83,17 +83,17 @@ fn image<'a>(
     ))
 }
 
-pub(in crate::outcome) fn project(
-    scoped: &Scoped,
-    laws: &mut Vec<Law>,
-    dependencies: &mut BTreeMap<(String, Key), Vec<view::QuoteGuard>>,
-    branches: &mut [super::super::observation::ConditionalLaw],
+type Claim = (String, Key);
+pub(in crate::outcome) fn project<'a>(
+    domain: &WorldDomain,
+    laws: impl Iterator<Item = &'a Law>,
+    direct: &BTreeMap<Claim, Vec<view::QuoteGuard>>,
+    dependencies: &mut BTreeMap<Claim, Vec<view::QuoteGuard>>,
     mut refuse: impl FnMut(&str),
-) {
-    let direct = dependencies.clone();
+) -> (Vec<Law>, BTreeMap<Claim, Vec<Claim>>) {
     let mut outputs = BTreeMap::<_, Vec<_>>::new();
     let mut sources = BTreeMap::<(&String, &Key), Vec<Mass<'_>>>::new();
-    for law in laws.iter() {
+    for law in laws {
         if let Law::World { at, lower, upper } = law {
             if let [(origin, listing, outcome)] = at.as_slice() {
                 sources.entry((origin, listing)).or_default().push(Mass {
@@ -105,8 +105,7 @@ pub(in crate::outcome) fn project(
         }
     }
     let mut derived = Vec::new();
-    for menu in &scoped.menus {
-        let domain = &menu.domain;
+    {
         let mut anchors = Vec::new();
         for (i, claim) in domain.claims.iter().enumerate() {
             if let Some(bounds) = sources.get(&(&claim.origin, &claim.listing)) {
@@ -114,7 +113,7 @@ pub(in crate::outcome) fn project(
             }
         }
         if anchors.is_empty() || domain.claims.len() <= 1 {
-            continue;
+            return (derived, outputs);
         }
         for (j, target) in domain.claims.iter().enumerate() {
             let own = sources.get(&(&target.origin, &target.listing));
@@ -155,7 +154,7 @@ pub(in crate::outcome) fn project(
                         improved = true;
                         let source = &domain.claims[i];
                         outputs
-                            .entry((&source.origin, &source.listing))
+                            .entry((source.origin.clone(), source.listing.clone()))
                             .or_default()
                             .push((target.origin.clone(), target.listing.clone()));
                         if let Some(guards) =
@@ -191,19 +190,7 @@ pub(in crate::outcome) fn project(
             }
         }
     }
-    // Only direct laws were used for projection. Withdraw all their derived
-    // bounds when the event changes, even if the new marginal is vacuous.
-    for branch in branches {
-        let mut affected = std::collections::BTreeSet::new();
-        for (origin, key) in &branch.claims {
-            if let Some(targets) = outputs.get(&(origin, key)) {
-                affected.extend(targets.iter().cloned());
-            }
-        }
-        affected.extend(std::mem::take(&mut branch.claims));
-        branch.claims = affected.into_iter().collect();
-    }
-    laws.extend(derived);
+    (derived, outputs)
 }
 
 #[cfg(test)]

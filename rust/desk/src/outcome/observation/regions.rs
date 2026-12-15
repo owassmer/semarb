@@ -21,8 +21,8 @@ pub struct Forecast {
     pub credal: CredalSet,
     pub conditional: Vec<ConditionalLaw>,
     pub refusals: BTreeMap<String, u64>,
-    pub regions: Fixings,
-    pub dependencies: BTreeMap<(String, Key), Vec<QuoteGuard>>,
+    pub regions: std::sync::Arc<Fixings>,
+    pub dependencies: std::sync::Arc<BTreeMap<(String, Key), Vec<QuoteGuard>>>,
     pub by_engine: BTreeMap<String, u64>,
 }
 

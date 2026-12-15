@@ -5,7 +5,7 @@
 //! refute strict structural surplus. No draw, route or reward may finance
 //! another action by taking one of these columns.
 use super::{
-    BankrollState, Budget, BuildError, Column, CredalSet, Debits, Key, Law, Menu, Scoped, Q,
+    BankrollState, Budget, BuildError, Column, Debits, Key, Law, LawBook, Menu, Scoped, Q,
 };
 use crate::outcome::{credal::OrderRef, menu::least_role_course, observation::ConditionalLaw, Due};
 use exact::schema::Side;
@@ -68,7 +68,7 @@ fn restrictions<'a>(law: &'a Law, mut visit: impl FnMut(&'a Key, Option<bool>)) 
 }
 
 pub(super) struct Family<'a> {
-    pub active: &'a CredalSet,
+    pub active: &'a LawBook<'a>,
     pub branches: &'a [ConditionalLaw],
 }
 
@@ -79,7 +79,7 @@ impl Family<'_> {
         budget: &Budget<'_>,
     ) -> Result<BTreeMap<&'a Key, Requirements>, BuildError> {
         let mut seen = BTreeSet::new();
-        let mut rows = BTreeMap::<&Key, Requirements>::new();
+        let mut rows = self.active.requirements().clone();
         for menu in &scoped.menus {
             budget.check()?;
             for claim in &menu.domain.claims {
@@ -94,46 +94,26 @@ impl Family<'_> {
                 rows.entry(key).or_default().coupled = true;
             }
         }
-        for law in &self.active.laws {
-            budget.check()?;
-            restrictions(law, |key, side| {
-                let row = rows.entry(key).or_default();
-                match side {
-                    Some(true) => row.buy = true,
-                    Some(false) => row.sell = true,
-                    None => row.coupled = true,
-                }
-            });
-        }
         Ok(rows)
     }
 }
 
 pub(super) struct Witness {
     pub world: usize,
-    pub fills: Requirements,
     pub columns: usize,
 }
 
 pub(super) type Projection = BTreeMap<Key, Witness>;
 
-pub(super) fn check(law: &Law, projection: &Projection) -> Result<bool, BuildError> {
-    let mut projected = false;
-    let mut valid = true;
+pub(super) fn record<'a>(law: &'a Law, rows: &mut BTreeMap<&'a Key, Requirements>) {
     restrictions(law, |key, side| {
-        if let Some(witness) = projection.get(key) {
-            projected = true;
-            valid &= match side {
-                None => false,
-                Some(true) => witness.fills.buy,
-                Some(false) => witness.fills.sell,
-            };
+        let row = rows.entry(key).or_default();
+        match side {
+            Some(true) => row.buy = true,
+            Some(false) => row.sell = true,
+            None => row.coupled = true,
         }
     });
-    if !valid {
-        return Err("pricing law outside the projected family".into());
-    }
-    Ok(projected)
 }
 
 pub(super) fn witness(
@@ -224,7 +204,6 @@ pub(super) fn witness(
     }
     Ok(possible.iter().position(|&yes| yes).map(|world| Witness {
         world,
-        fills,
         columns: columns.len(),
     }))
 }

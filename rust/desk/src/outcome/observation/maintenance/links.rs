@@ -1,0 +1,263 @@
+//! Reverse dependencies for transported indications and the exact world
+//! relation. Transport consumes books. Projection consumes only direct and
+//! transported marginals, so these two layers are acyclic.
+use super::{block, laws, unlink, Cut, Market, Name, Publisher, Snapshot, Updates};
+use crate::outcome::{
+    menu::claim_key,
+    observation::{delta::Block, ConditionalLaw, SegmentId},
+    upstream::cross,
+    world::WorldDomain,
+};
+use reading::semantic::egraph::{Allowed, JointFactor};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use view::Key;
+
+#[derive(Default)]
+pub(super) struct Links {
+    factors: BTreeMap<Key, Vec<Arc<JointFactor>>>,
+    by_source: BTreeMap<Key, BTreeSet<Key>>,
+    by_label: BTreeMap<Vec<u8>, BTreeSet<Key>>,
+    domains: BTreeMap<Name, WorldDomain>,
+    incident: BTreeMap<Name, BTreeSet<Name>>,
+    projected: BTreeMap<Name, BTreeMap<Name, Vec<Name>>>,
+}
+
+impl Links {
+    fn refresh_factors(&mut self, cut: &Cut<'_>, reset: bool) -> BTreeSet<Key> {
+        let mut touched = BTreeSet::new();
+        if let Some(changes) = cut.changes {
+            touched.clone_from(&changes.listings);
+        }
+        if !reset && touched.is_empty() {
+            return touched;
+        }
+        // A semantic publication includes every participant before and
+        // after a factor mutation. Reindex all factors of a changed target.
+        for target in &touched {
+            if let Some(old) = self.factors.remove(target) {
+                for factor in old {
+                    for claim in &factor.claims {
+                        let source = claim_key(claim);
+                        unlink(&mut self.by_source, &source, target);
+                        if !self.by_source.contains_key(&source) {
+                            unlink(&mut self.by_label, &source.1, &source);
+                        }
+                    }
+                }
+            }
+        }
+        for factor in cut
+            .lowered
+            .factors
+            .iter()
+            .chain(&cut.lowered.credal_factors)
+        {
+            if !matches!(factor.allowed, Allowed::Rows(_)) {
+                continue;
+            }
+            let keys: BTreeSet<_> = factor.claims.iter().map(claim_key).collect();
+            let mut shared = None;
+            for target in &keys {
+                if !reset && !touched.contains(target) {
+                    continue;
+                }
+                touched.insert(target.clone());
+                let row = shared.get_or_insert_with(|| Arc::new(factor.clone()));
+                self.factors
+                    .entry(target.clone())
+                    .or_default()
+                    .push(row.clone());
+                for source in &keys {
+                    self.by_source
+                        .entry(source.clone())
+                        .or_default()
+                        .insert(target.clone());
+                    self.by_label
+                        .entry(source.1.clone())
+                        .or_default()
+                        .insert(source.clone());
+                }
+            }
+        }
+        touched
+    }
+
+    fn refresh_domains(&mut self, cut: &Cut<'_>, reset: bool) -> BTreeSet<Name> {
+        let mut dirty = BTreeSet::new();
+        let names = cut.changes.map(|c| c.names);
+        if !reset && names.is_none_or(BTreeSet::is_empty) {
+            return dirty;
+        }
+        if let Some(changed) = names {
+            for name in changed {
+                if let Some(ids) = self.incident.get(name) {
+                    dirty.extend(ids.iter().cloned());
+                }
+            }
+        }
+        for id in &dirty {
+            if let Some(old) = self.domains.remove(id) {
+                for claim in old.claims {
+                    unlink(&mut self.incident, &(claim.origin, claim.listing), id);
+                }
+            }
+        }
+        for menu in &cut.scoped.menus {
+            let domain = &menu.domain;
+            if domain.claims.len() <= 1 {
+                continue;
+            }
+            let key = |c: &crate::outcome::world::ClaimEntry| (c.origin.clone(), c.listing.clone());
+            if !reset
+                && !domain
+                    .claims
+                    .iter()
+                    .any(|c| names.is_some_and(|set| set.contains(&key(c))))
+            {
+                continue;
+            }
+            let id = key(&domain.claims[0]);
+            for claim in &domain.claims {
+                self.incident
+                    .entry(key(claim))
+                    .or_default()
+                    .insert(id.clone());
+            }
+            self.domains.insert(id.clone(), domain.clone());
+            dirty.insert(id);
+        }
+        dirty
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        cut: &Cut<'_>,
+        snapshot: &Snapshot,
+        market: &Market<'_>,
+        inputs: (&BTreeSet<Key>, &BTreeSet<Vec<u8>>),
+        reset: bool,
+        publication: (&Publisher, &mut Updates),
+    ) -> BTreeSet<Name> {
+        let (market_keys, labels) = inputs;
+        let (prior, updates) = publication;
+        let mut targets = self.refresh_factors(cut, reset);
+        let mut dirty = self.refresh_domains(cut, reset);
+        for name in &snapshot.touched {
+            if self.factors.contains_key(&name.1) {
+                targets.insert(name.1.clone());
+            }
+        }
+        let streams = labels
+            .iter()
+            .filter_map(|label| self.by_label.get(label))
+            .flatten();
+        for key in market_keys.iter().chain(streams) {
+            if let Some(users) = self.by_source.get(key) {
+                targets.extend(users.iter().cloned());
+            }
+        }
+        let mut affected = BTreeSet::new();
+        for key in targets {
+            let id = SegmentId::Transport(key.clone());
+            if let Some(old) = prior.block(&id) {
+                affected.extend(old.guards.keys().cloned());
+            }
+            let next = self
+                .factors
+                .get(&key)
+                .filter(|_| snapshot.projection.members.contains_key(&key))
+                .map(|factors| {
+                    let mut output = Block::default();
+                    market.transport(&key, factors, &snapshot.projection, &mut output);
+                    affected.extend(output.guards.keys().cloned());
+                    output
+                });
+            updates.insert(id, next);
+        }
+        for id in updates.keys() {
+            if let SegmentId::Marginal(name) = id {
+                affected.insert(name.clone());
+            }
+        }
+        for name in affected {
+            if let Some(ids) = self.incident.get(&name) {
+                dirty.extend(ids.iter().cloned());
+            }
+        }
+        let mut changed = BTreeSet::new();
+        for id in dirty {
+            let output_id = SegmentId::Projection(id.clone());
+            let old = self.projected.remove(&id);
+            let Some(domain) = self.domains.get(&id) else {
+                if let Some(previous) = old {
+                    changed.extend(previous.into_keys());
+                }
+                updates.insert(output_id, None);
+                continue;
+            };
+            let mut refs = Vec::new();
+            let mut guards = BTreeMap::<Name, Vec<view::QuoteGuard>>::new();
+            for claim in &domain.claims {
+                let name = (claim.origin.clone(), claim.listing.clone());
+                for input in [
+                    SegmentId::Marginal(name.clone()),
+                    SegmentId::Transport(name.1.clone()),
+                ] {
+                    for law in laws(prior, updates, &input) {
+                        if matches!(law,crate::outcome::credal::Law::World {at,..}
+                            if matches!(at.as_slice(),[(o,k,_)] if o == &name.0 && k == &name.1))
+                        {
+                            refs.push(law);
+                        }
+                    }
+                    if let Some(deps) =
+                        block(prior, updates, &input).and_then(|b| b.guards.get(&name))
+                    {
+                        guards
+                            .entry(name.clone())
+                            .or_default()
+                            .extend_from_slice(deps);
+                    }
+                }
+            }
+            let mut output = Block::default();
+            let (rows, links) = cross::project(
+                domain,
+                refs.into_iter(),
+                &guards,
+                &mut output.guards,
+                |why| *output.refusals.entry(why.to_owned()).or_default() += 1,
+            );
+            output.laws = rows;
+            if old.as_ref() != Some(&links) {
+                if let Some(previous) = old {
+                    changed.extend(previous.into_keys());
+                }
+                changed.extend(links.keys().cloned());
+            }
+            self.projected.insert(id, links);
+            updates.insert(output_id, Some(output));
+        }
+        changed
+    }
+
+    pub(super) fn cover(&self, branch: &mut ConditionalLaw) {
+        let mut covered = BTreeSet::new();
+        for claim in &branch.claims {
+            covered.insert(claim.clone());
+            for domain in self.incident.get(claim).into_iter().flatten() {
+                if let Some(targets) = self
+                    .projected
+                    .get(domain)
+                    .and_then(|links| links.get(claim))
+                {
+                    covered.extend(targets.iter().cloned());
+                }
+            }
+        }
+        branch.claims = covered.into_iter().collect();
+    }
+}
