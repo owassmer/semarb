@@ -174,8 +174,11 @@ def test_a_new_tape_removes_the_former_tapes_ops_store_once_its_capture_is_up():
     removal = release.START.split("former_store = None")[1]
     assert "first is not None and former_tape is not None and former_tape != tape" in removal
     assert "shutil.rmtree(former_tape / 'ops')" in removal
-    assert "Path(former_env['SEMARB_RING']).with_suffix('.cells')" in removal
-    assert "with_suffix('.series')" in removal and "kept not in (Path(ring)" in removal
+    # Every shared-memory file named for the former tape goes (ring, cells, series and the cells'
+    # segments), by the tape's name rather than a list of suffixes, and none named for this tape.
+    assert "named = former_ring.with_suffix('').name + '.'" in removal
+    assert "for kept in sorted(former_ring.parent.iterdir()):" in removal
+    assert "kept.name.startswith(named) and not kept.name.startswith(own)" in removal
 
 
 def test_a_decide_only_release_moves_decide_alone_and_switches_back_on_a_refused_ring():
