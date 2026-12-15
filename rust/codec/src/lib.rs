@@ -6,6 +6,7 @@
 pub mod accounting;
 pub mod codecs;
 pub mod coinbase;
+pub mod conversion;
 pub mod delivery;
 pub mod global_discovery;
 pub mod gzip;

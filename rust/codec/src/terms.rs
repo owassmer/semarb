@@ -1525,6 +1525,58 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                 domain,
             }))
         }
+        "conversion_endpoint" => {
+            let invalid = || DecodeError::new(origin, "venue/terms", "invalid conversion route");
+            let text = |field| name(field)?.ok_or_else(invalid);
+            let pairs: Vec<(String, String)> = serde_json::from_value(
+                obj.get("pairs").ok_or_else(invalid)?.clone()
+            ).map_err(|_| invalid())?;
+            let safe = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            let mut seen = std::collections::BTreeSet::new();
+            if obj.len() != 11 || pairs.is_empty() || pairs.iter().any(|(a, b)| {
+                a == b || !safe(a) || !safe(b) || !seen.insert((a, b))
+            }) {
+                return Err(invalid());
+            }
+            let route = view::ConversionEndpointSpec {
+                pairs,
+                quote_path: text("quote_path")?.to_owned(),
+                trade_path: text("trade_path")?.to_owned(),
+                source_field: text("source_field")?.to_owned(),
+                target_field: text("target_field")?.to_owned(),
+                amount_field: text("amount_field")?.to_owned(),
+                scope_registry: text("scope_registry")?.to_owned(),
+                quote_channel: text("quote_channel")?.to_owned(),
+                commit_channel: text("commit_channel")?.to_owned(),
+                status_channel: text("status_channel")?.to_owned(),
+            };
+            let mut keys = std::collections::BTreeSet::new();
+            let mut channels = std::collections::BTreeSet::new();
+            let path = |s: &str, trade: bool| {
+                let mut parts = s.split('/');
+                if parts.next() != Some("") {
+                    return false;
+                }
+                let mut has_id = false;
+                for part in parts {
+                    if part == "{trade_id}" && !has_id {
+                        has_id = true;
+                    } else if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
+                        return false;
+                    }
+                }
+                has_id == trade
+            };
+            if !path(&route.quote_path, false) || !path(&route.trade_path, true)
+                || [&route.source_field, &route.target_field, &route.amount_field].into_iter()
+                    .any(|key| !safe(key) || !keys.insert(key))
+                || [&route.quote_channel, &route.commit_channel, &route.status_channel].into_iter()
+                    .any(|channel| !channels.insert(channel))
+            {
+                return Err(invalid());
+            }
+            Ok(VenueTermRule::ConversionEndpoint(Box::new(route)))
+        }
         "transfer_endpoint" => {
             let refuse = |why: &str| DecodeError::new(origin, "venue/terms", format!("transfer_endpoint: {why}"));
             if let Some(key) = obj.keys().find(|k| {

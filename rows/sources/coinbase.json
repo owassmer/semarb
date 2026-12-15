@@ -2,6 +2,9 @@
   "schema_version": 1,
   "origin": "coinbase",
   "readers": {
+    "rest/convert/quote": "coinbase.convert",
+    "rest/convert/commit": "coinbase.convert",
+    "rest/convert/status": "coinbase.convert",
     "ws/market": "coinbase.market_ws",
     "ws/advanced": "coinbase.market_ws",
     "rest/accounts": "coinbase.accounts",
@@ -23,6 +26,9 @@
   },
   "planes": {
     "frames": {
+      "rest/convert/quote": "custody",
+      "rest/convert/commit": "custody",
+      "rest/convert/status": "custody",
       "ws/market": "market",
       "rest/accounts": "custody",
       "rest/products": "catalog",
@@ -81,6 +87,32 @@
   },
   "venue": "coinbase",
   "records": {
+    "conversion": {
+      "declares": "account_terms",
+      "subject": {"at": "$.id", "registry": "coinbase conversion"},
+      "whole": true,
+      "provenance": [
+        {"doc_key": "coinbase_advanced_openapi", "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2", "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml", "from": "  /api/v3/brokerage/convert/quote:", "through": "coinbase.retail.rest.proxy.convert.CommitConvertTradeRequest'"},
+        {"doc_key": "coinbase_advanced_openapi", "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2", "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml", "from": "    coinbase.retail.rest.proxy.convert.CreateConvertQuoteRequest:", "through": "    coinbase.retail.rest.proxy.fcm.CancelFCMSweepResponse:"}
+      ],
+      "fields": [
+        {"at": "$.status", "states": "status", "as": {"quantity": "coinbase convert status"}},
+        {"at": "$.source_currency", "states": "source_asset", "as": "asset"},
+        {"at": "$.source.ledger_account.account_id", "states": "source_ledger", "as": {"quantity": "coinbase ledger account"}},
+        {"at": "$.source.ledger_account.currency", "states": "source_ledger_asset", "as": "asset"},
+        {"at": "$.target_currency", "states": "target_asset", "as": "asset"},
+        {"at": "$.target.ledger_account.account_id", "states": "target_ledger", "as": {"quantity": "coinbase ledger account"}},
+        {"at": "$.target.ledger_account.currency", "states": "target_ledger_asset", "as": "asset"},
+        {"at": "$.amount.value", "states": "amount", "as": "decimal"},
+        {"at": "$.amount.currency", "states": "amount_asset", "as": "asset"},
+        {"at": "$.subtotal.value", "states": "subtotal", "as": "decimal"},
+        {"at": "$.subtotal.currency", "states": "subtotal_asset", "as": "asset"},
+        {"at": "$.total.value", "states": "total", "as": "decimal"},
+        {"at": "$.total.currency", "states": "total_asset", "as": "asset"},
+        {"at": "$.total_fee.amount.value", "states": "fee", "as": "decimal"},
+        {"at": "$.total_fee.amount.currency", "states": "fee_asset", "as": "asset"}
+      ]
+    },
     "account": {
       "declares": "balance",
       "provenance": [
@@ -181,6 +213,13 @@
     }
   },
   "messages": {
+    "coinbase.convert": {
+      "provenance": [
+        {"doc_key": "coinbase_advanced_openapi", "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2", "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml", "from": "  /api/v3/brokerage/convert/quote:", "through": "coinbase.retail.rest.proxy.convert.CommitConvertTradeRequest'"},
+        {"doc_key": "coinbase_advanced_openapi", "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2", "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml", "from": "    coinbase.retail.rest.proxy.convert.CreateConvertQuoteRequest:", "through": "    coinbase.retail.rest.proxy.fcm.CancelFCMSweepResponse:"}
+      ],
+      "places": [{"each": "$.trade", "record": "conversion"}]
+    },
     "coinbase.accounts": {
       "provenance": [
         {"doc_key": "coinbase_advanced_openapi", "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2", "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml", "from": "  /api/v3/brokerage/accounts:", "through": "- Accounts"},
@@ -209,6 +248,47 @@
     }
   },
   "terms": [
+    {
+      "id": "coinbase.convert",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {"doc_key": "coinbase_advanced_openapi", "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2", "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml", "from": "  /api/v3/brokerage/convert/quote:", "through": "coinbase.retail.rest.proxy.convert.CommitConvertTradeRequest'"},
+        {"doc_key": "coinbase_advanced_openapi", "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2", "file": "sources/e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml", "from": "    coinbase.retail.rest.proxy.convert.CreateConvertQuoteRequest:", "through": "    coinbase.retail.rest.proxy.fcm.CancelFCMSweepResponse:"}
+      ],
+      "why": "The source amount is quoted for a pair of currencies. Commit and status refer to the returned trade ID and the same pair. The quoted trade carries amounts and fees but states no expiry. Settlement requires account evidence.",
+      "scope": {"role": null, "when": []},
+      "rule": {
+        "kind": "conversion_endpoint",
+        "pairs": [
+          [
+            "USDC",
+            "USD"
+          ],
+          [
+            "PYUSD",
+            "USD"
+          ],
+          [
+            "EURC",
+            "EUR"
+          ],
+          [
+            "PYUSD",
+            "USDC"
+          ]
+        ],
+        "quote_path": "/api/v3/brokerage/convert/quote",
+        "trade_path": "/api/v3/brokerage/convert/trade/{trade_id}",
+        "source_field": "from_account",
+        "target_field": "to_account",
+        "amount_field": "amount",
+        "scope_registry": "coinbase conversion",
+        "quote_channel": "rest/convert/quote",
+        "commit_channel": "rest/convert/commit",
+        "status_channel": "rest/convert/status"
+      }
+    },
     {
       "id": "coinbase.taker_fee_stablepair_usdt_usd",
       "effective_from": null,

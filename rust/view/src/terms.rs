@@ -603,6 +603,23 @@ impl CancelValue {
     }
 }
 
+/// A quoted conversion between two ledgers of the same account. Each pair
+/// names the source and target in request order. A quote binds one amount.
+/// Only the account's settlement evidence can establish a change in cash.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConversionEndpointSpec {
+    pub pairs: Vec<(String, String)>,
+    pub quote_path: String,
+    pub trade_path: String,
+    pub source_field: String,
+    pub target_field: String,
+    pub amount_field: String,
+    pub scope_registry: String,
+    pub quote_channel: String,
+    pub commit_channel: String,
+    pub status_channel: String,
+}
+
 /// A venue's request that moves the account's own cash between two of the scopes the venue keeps
 /// it in (Kalshi: between two exchange shards). It is no order: nothing is bought, no reserve is
 /// taken, and the account's total is the same before and after.
@@ -1199,6 +1216,7 @@ pub enum VenueTermRule {
     FeedManifest(FeedManifestSpec),
     CapitalEnvironment(CapitalEnvironmentSpec),
     TransferEndpoint(TransferEndpointSpec),
+    ConversionEndpoint(Box<ConversionEndpointSpec>),
     RestingReward(Box<RestingRewardSpec>),
 }
 

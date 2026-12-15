@@ -89,7 +89,7 @@ use crate::terms::KeyRows;
 use crate::terms::LifecycleQuery;
 use crate::terms::{Bound, DeclaredOperator, MeasurementRule, ObservationTerm, PublishedSeries};
 use crate::terms::OrderEndpointConfig;
-use crate::terms::{CancelForm, CancelQuery, CancelValue, OrderEndpointRule, PeriodEnd, PeriodStart, RestingRewardSpec, TransferEndpointSpec};
+use crate::terms::{CancelForm, CancelQuery, CancelValue, OrderEndpointRule, PeriodEnd, PeriodStart, RestingRewardSpec, ConversionEndpointSpec, TransferEndpointSpec};
 use crate::terms::OrderFeeFoldSpec;
 use crate::terms::OrderTransport;
 use crate::terms::PaginationSpec;
@@ -1619,6 +1619,7 @@ choice!(VenueTermRule {
     14 => CapitalEnvironment(f0),
     15 => TransferEndpoint(f0),
     16 => RestingReward(f0),
+    17 => ConversionEndpoint(f0),
 });
 choice!(LevelOp {
     0 => AddDelta,
@@ -1727,6 +1728,7 @@ choice!(PeriodStart {
     0 => LocalMidnight { zone },
     1 => BeforeEventStart { seconds },
 });
+record!(ConversionEndpointSpec { pairs, quote_path, trade_path, source_field, target_field, amount_field, scope_registry, quote_channel, commit_channel, status_channel });
 record!(TransferEndpointSpec { method, path, scope_registry, body, amount_per_unit, asset, reply_channel, history_stream });
 record!(CancelQuery { key, value });
 choice!(CancelValue {

@@ -644,6 +644,7 @@ impl crate::View {
                 | crate::VenueTermRule::FeedManifest(_)
                 | crate::VenueTermRule::CapitalEnvironment(_)
                 | crate::VenueTermRule::TransferEndpoint(_)
+                | crate::VenueTermRule::ConversionEndpoint(_)
                 | crate::VenueTermRule::RestingReward(_) => false,
             };
             if charges && self.retained_governing_sources(term).is_none() {

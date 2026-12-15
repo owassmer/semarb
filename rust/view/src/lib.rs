@@ -44,7 +44,7 @@ pub use state::{
 };
 pub use terms::{
     AssetExchange, ExchangeRule, BrokerageSessionSpec, CancelForm, CancelQuery, CapitalEnvironmentSpec, CashHistorySpec,
-    CancelValue, ContractDiscoveryQuery, PeriodEnd, PeriodStart, RestingRewardSpec, TransferEndpointSpec, TransferSlot, CANCEL_SLOT_KEY,
+    CancelValue, ContractDiscoveryQuery, ConversionEndpointSpec, PeriodEnd, PeriodStart, RestingRewardSpec, TransferEndpointSpec, TransferSlot, CANCEL_SLOT_KEY,
     ContractSpecRule, EndpointDecision, FeeFormulaSpec, FeedManifestSpec, FeedPriority,
     GoverningRootKind, GoverningRootSpec, NtpServerSpec, OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec,
     OrderTransport, PaginationSpec, PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec,

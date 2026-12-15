@@ -1,0 +1,93 @@
+{
+  "captured_utc": "2026-12-15T04:42:32.554734Z",
+  "projection": "Coinbase Advanced convert quote and GET. Only trade terms retained. Identifiers replaced.",
+  "request": {
+    "from_account": "USDC",
+    "to_account": "USD",
+    "amount": "1"
+  },
+  "reply": {
+    "trade": {
+      "status": "TRADE_STATUS_UNSPECIFIED",
+      "amount": {
+        "value": "1",
+        "currency": "USDC",
+        "cbrn": ""
+      },
+      "subtotal": {
+        "value": "1",
+        "currency": "USD",
+        "cbrn": ""
+      },
+      "total": {
+        "value": "1",
+        "currency": "USD",
+        "cbrn": ""
+      },
+      "source_currency": "USDC",
+      "target_currency": "USD",
+      "total_fee": {
+        "amount": {
+          "value": "0",
+          "currency": "USD",
+          "cbrn": ""
+        }
+      },
+      "id": "recorded-trade",
+      "source": {
+        "ledger_account": {
+          "currency": "USDC",
+          "account_id": "recorded-source"
+        }
+      },
+      "target": {
+        "ledger_account": {
+          "currency": "USD",
+          "account_id": "recorded-target"
+        }
+      }
+    }
+  },
+  "inquiry": {
+    "trade": {
+      "status": "TRADE_STATUS_UNSPECIFIED",
+      "amount": {
+        "value": "1",
+        "currency": "USDC",
+        "cbrn": ""
+      },
+      "subtotal": {
+        "value": "1",
+        "currency": "USD",
+        "cbrn": ""
+      },
+      "total": {
+        "value": "1",
+        "currency": "USD",
+        "cbrn": ""
+      },
+      "source_currency": "USDC",
+      "target_currency": "USD",
+      "total_fee": {
+        "amount": {
+          "value": "0",
+          "currency": "USD",
+          "cbrn": ""
+        }
+      },
+      "id": "recorded-trade",
+      "source": {
+        "ledger_account": {
+          "currency": "USDC",
+          "account_id": "recorded-source"
+        }
+      },
+      "target": {
+        "ledger_account": {
+          "currency": "USD",
+          "account_id": "recorded-target"
+        }
+      }
+    }
+  }
+}
