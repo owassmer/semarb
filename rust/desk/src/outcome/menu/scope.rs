@@ -8,6 +8,43 @@ use super::{
 use crate::outcome::{reward::AnchorQuote, world::PoolAccount};
 use std::sync::{Mutex, Weak};
 
+/// Cash and minimum balances are account-local inputs to book sizing.
+/// Asset marks also enter other accounts' world bounds. Keep that separate
+/// identity in the same order as include_pool_marks (first quotation wins).
+#[derive(Default)]
+pub(super) struct Funding {
+    pub pools: Arc<[PoolAccount]>,
+    marks: Arc<()>,
+}
+
+impl Funding {
+    pub fn update(&mut self, pools: &[PoolAccount]) -> BTreeSet<(String, String)> {
+        let mut affected = BTreeSet::new();
+        if self.pools.as_ref() == pools {
+            return affected;
+        }
+        let mut previous: BTreeMap<_, _> = self.pools.iter().map(|p| (p.key(), p)).collect();
+        for pool in pools {
+            if previous.remove(&pool.key()) != Some(pool) {
+                affected.insert((pool.origin.clone(), pool.account.clone()));
+            }
+        }
+        for pool in previous.into_values() {
+            affected.insert((pool.origin.clone(), pool.account.clone()));
+        }
+        if !self
+            .pools
+            .iter()
+            .map(|p| (&p.asset, &p.numeraire_rate))
+            .eq(pools.iter().map(|p| (&p.asset, &p.numeraire_rate)))
+        {
+            self.marks = Arc::default();
+        }
+        self.pools = pools.into();
+        affected
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Slot(Mutex<Option<Arc<Compiled>>>);
 
@@ -20,7 +57,7 @@ impl Clone for Slot {
 
 pub(super) struct Compiled {
     books: Vec<Weak<LiveBook>>,
-    funding: Weak<[PoolAccount]>,
+    marks: Weak<()>,
     numeraire: Key,
     rewards: Rewards,
     factors: Vec<ScopeFactor>,
@@ -39,7 +76,7 @@ pub(super) struct Inputs<'a> {
     slot: &'a Slot,
     markets: &'a [Arc<LiveBook>],
     members: &'a [usize],
-    funding: &'a Arc<[PoolAccount]>,
+    funding: &'a Funding,
     numeraire: &'a Key,
     rewards: Rewards,
 }
@@ -49,7 +86,7 @@ impl<'a> Inputs<'a> {
         markets: &'a [Arc<LiveBook>],
         members: &'a [usize],
         bankroll: &'a BankrollState,
-        funding: &'a Arc<[PoolAccount]>,
+        funding: &'a Funding,
         anchors: &Anchors,
         unexposed: bool,
     ) -> Option<Self> {
@@ -101,7 +138,7 @@ impl<'a> Inputs<'a> {
         let Some(prior) = prior else { return Ok(None) };
         if prior.books.len() != self.members.len()
             || prior.numeraire != *self.numeraire
-            || !prior.funding.ptr_eq(&Arc::downgrade(self.funding))
+            || !prior.marks.ptr_eq(&Arc::downgrade(&self.funding.marks))
             || prior.rewards != self.rewards
             || !prior.books.iter().zip(self.members).all(|(book, &index)| {
                 std::ptr::eq(book.as_ptr(), Arc::as_ptr(&self.markets[index]))
@@ -125,7 +162,7 @@ impl<'a> Inputs<'a> {
                 .iter()
                 .map(|&i| Arc::downgrade(&self.markets[i]))
                 .collect(),
-            funding: Arc::downgrade(self.funding),
+            marks: Arc::downgrade(&self.funding.marks),
             numeraire: self.numeraire.clone(),
             rewards: self.rewards,
             factors,

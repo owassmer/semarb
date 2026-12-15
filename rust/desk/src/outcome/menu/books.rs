@@ -253,10 +253,10 @@ pub struct MenuState {
     delta: MenuDelta,
     pub(super) courses: Vec<Courses>,
     readers: BTreeMap<Key, BTreeSet<usize>>,
-    by_origin: BTreeMap<String, BTreeSet<usize>>,
+    by_account: BTreeMap<(String, String), BTreeSet<usize>>,
     recourse: BTreeSet<(String, String, view::state::AccountKey)>,
     retry: BTreeSet<usize>,
-    pub(super) funding: Arc<[super::super::world::PoolAccount]>,
+    pub(super) funding: super::scope::Funding,
     terms: BTreeMap<String, Vec<ApplicableTerm>>,
     cut: u64,
     accounts: BTreeSet<(String, String)>,
@@ -372,7 +372,7 @@ impl MenuState {
                     .map(|w| (w.origin.clone(), scoped_key(w.listing.id()))),
             )
             .collect();
-        let changed_funding = !Arc::ptr_eq(&self.depth_funding, &self.funding);
+        let changed_funding = !Arc::ptr_eq(&self.depth_funding, &self.funding.pools);
         let mut changes = Vec::new();
         let mut affected = self.directory.take_changes();
         if std::mem::take(&mut self.directory.rebased) {
@@ -435,7 +435,7 @@ impl MenuState {
                 },
             );
         }
-        self.depth_funding = self.funding.clone();
+        self.depth_funding = self.funding.pools.clone();
         let inventory = self.depth.snapshot(&view.view, &view.market, now, &self.pending, changes);
         // A mirror, standing reservation or authority change can replace a
         // native route even if this listing received no price update.
@@ -546,10 +546,12 @@ impl MenuState {
                 self.readers.entry(key.clone()).or_default().insert(slot);
             }
             let origin = &market.cells()[slot].origin;
-            self.by_origin
-                .entry(origin.clone())
-                .or_default()
-                .insert(slot);
+            if let Ok(courses) = &binding.accounts {
+                for (account, _) in courses {
+                    self.by_account.entry((origin.clone(), account.clone()))
+                        .or_default().insert(slot);
+                }
+            }
         }
     }
 
@@ -566,8 +568,16 @@ impl MenuState {
                 }
             }
         }
-        if let Some(slots) = self.by_origin.get_mut(&market.cells()[slot].origin) {
-            slots.remove(&slot);
+        if let Ok(courses) = binding.accounts {
+            for (account, _) in courses {
+                let key = (market.cells()[slot].origin.clone(), account);
+                if let Some(slots) = self.by_account.get_mut(&key) {
+                    slots.remove(&slot);
+                    if slots.is_empty() {
+                        self.by_account.remove(&key);
+                    }
+                }
+            }
         }
     }
 
@@ -657,7 +667,7 @@ impl MenuState {
                 }
             }
             for origin in origins {
-                if let Some(slots) = self.by_origin.get(&origin) {
+                if let Some(slots) = self.directory.by_origin.get(&origin) {
                     invalid.extend(slots);
                 }
             }
@@ -669,11 +679,15 @@ impl MenuState {
             self.lost_parent = true;
             self.courses.clear();
             self.readers.clear();
-            self.by_origin.clear();
+            self.by_account.clear();
         }
-        if self.funding.as_ref() != bankroll.pools.as_slice() {
-            self.directory = super::directory::Directory::default();
-            self.funding = bankroll.pools.clone().into();
+        // Account membership changes above re-resolve clearing even for
+        // previously unfunded books. A cash edit only changes the reachable
+        // levels and funded quantities of books mapped to that account.
+        for key in self.funding.update(&bankroll.pools) {
+            if let Some(slots) = self.by_account.get(&key) {
+                self.directory.dirty.extend(slots);
+            }
         }
         self.accounts = accounts;
         self.terms = terms;
@@ -712,7 +726,8 @@ mod tests {
         let view = fold.folded();
         let listing = fold.view().resolved_listing_by_code("coinbase", "BTC-USD").unwrap();
         let key = scoped_key(listing.agreement.id());
-        let slot = BookIndex::at(view).books[&("coinbase".to_owned(), key.clone())].slot;
+        let books = BookIndex::at(view);
+        let slot = books.books[&("coinbase".to_owned(), key.clone())].slot;
         let now = fold.view().current_utc().unwrap();
         let mut compiler = reading::outcome::Compiler::default();
         let mut state = MenuState::default();
@@ -720,6 +735,8 @@ mod tests {
         let asset = scoped_key(delivery.exchange.quote.id());
         let mut funds = BankrollState::new(asset.clone(), vec![], vec![], vec![]).unwrap();
         state.advance(view, &funds, &now).unwrap();
+        let dirty = state.changed_books(view, &books, fold.view().last_stamp().unwrap());
+        assert!(dirty.contains(&slot));
         let binding = state.courses[slot].bind(
             fold.view(), "coinbase", &listing.agreement, &funds, &now, &mut compiler,
         ).unwrap();

@@ -1537,7 +1537,7 @@ impl Scoped {
         refusals: &mut BTreeMap<String, u64>,
         reward_anchors: &Anchors,
         worlds: &super::world::WorldCache,
-        funding: &Arc<[super::world::PoolAccount]>,
+        funding: &scope::Funding,
     ) -> Result<Menu, String> {
         // Funding identity governs reuse. Bind current cut, route inventory
         // and reservations on every hit.
@@ -1591,7 +1591,7 @@ impl Scoped {
         refusals: &mut BTreeMap<String, u64>,
         reward_anchors: &Anchors,
         worlds: &super::world::WorldCache,
-        funding: &Arc<[super::world::PoolAccount]>,
+        funding: &scope::Funding,
     ) -> Result<(Menu, Vec<ScopeFactor>), String> {
         let books: Vec<&LiveBook> = scope.iter().map(|&i| markets[i].as_ref()).collect();
         let mut claims: Vec<ClaimEntry> = Vec::new();
@@ -1631,7 +1631,7 @@ impl Scoped {
             }
             let inputs = plan::Inputs {
                 book: m,
-                funding,
+                funding: &funding.pools,
                 exposed: !holdings.is_empty() || !working.is_empty(),
                 held: holdings.iter().map(|&i| &bankroll.holdings[i])
                     .filter(|h| h.origin == m.origin && h.account == m.account && h.holding.listing == m.key)
@@ -2265,6 +2265,54 @@ mod tests {
     }
 
     #[test]
+    fn account_edits_reprice_only_dependent_books_and_match_cold_menu() {
+        let (fold, book) = recorded_delivery();
+        let Venue::Delivery(_, exchange) = &*book.venue else { panic!("expected delivery") };
+        let asset = scoped_key(exchange.quote.id());
+        let account = PoolAccount {
+            origin: book.origin.clone(),
+            account: "account".into(),
+            asset: asset.clone(),
+            available_cash: book.asks[0].price.clone(),
+            maintenance_floor: Q::zero(),
+            numeraire_rate: Q::one(),
+        };
+        let mut outside = account.clone();
+        outside.origin.push_str("-independent");
+        let mut funds = BankrollState::new(asset, vec![account, outside], vec![], vec![]).unwrap();
+        let mut state = MenuState::default();
+        let books = BookIndex::at(fold.folded());
+        let stamp = fold.view().last_stamp().unwrap();
+        let lowered = Arc::new(LoweredJointRelation::default());
+        let build = |state: &mut MenuState, funds: &BankrollState| {
+            Scoped::from_view_cached(
+                fold.folded(), &mut Compiler::default(), &lowered, [0; 32],
+                funds, &Anchors::default(), stamp, state, &books,
+            ).unwrap()
+        };
+        let first = build(&mut state, &funds);
+        assert_eq!(first.menus.len(), 1, "{:?}", first.refusals);
+        assert!(first.menus[0].alternatives.len() > 1);
+        funds.pools[1].available_cash = Q::zero();
+        let unrelated = build(&mut state, &funds);
+        assert!(Arc::ptr_eq(&first.menus[0].domain, &unrelated.menus[0].domain));
+        assert!(first.menus[0].alternatives.identity().ptr_eq(&unrelated.menus[0].alternatives.identity()));
+        let opening = funds.pools[0].available_cash.clone();
+        for cash in [Q::zero(), opening] {
+            funds.pools[0].available_cash = cash;
+            let warm = build(&mut state, &funds);
+            let cold = build(&mut MenuState::default(), &funds);
+            assert_eq!(warm.refusals, cold.refusals);
+            assert_eq!(warm.menus.len(), cold.menus.len());
+            assert_eq!(warm.menus.is_empty(), funds.pools[0].available_cash.is_zero());
+            for (a, b) in warm.menus.iter().zip(&cold.menus) {
+                assert_eq!(a.id, b.id);
+                assert!(a.domain.worlds == b.domain.worlds);
+            }
+        }
+    }
+
+    #[test]
     fn unchanged_scope_rebinds_cut_and_recompiles_on_depth_or_reward_changes() {
         let (fold, book) = recorded_delivery();
         let Venue::Delivery(_, exchange) = &*book.venue else { panic!("expected delivery") };
@@ -2277,7 +2325,8 @@ mod tests {
             maintenance_floor: Q::zero(),
             numeraire_rate: Q::one(),
         }], vec![], vec![]).unwrap();
-        let funding = funds.pools.clone().into();
+        let mut funding = scope::Funding::default();
+        funding.update(&funds.pools);
         let name = (book.origin.clone(), book.key.clone());
         let now = fold.view().current_utc().unwrap();
         let stamp = fold.view().last_stamp().unwrap();
@@ -2285,7 +2334,7 @@ mod tests {
         directory.insert(name.clone(), directory::Entry {
             books: vec![Arc::new(book)], refused: BTreeMap::new(),
         });
-        let build = |directory: &mut directory::Directory, cut, rewards: &Anchors, funding: &Arc<[PoolAccount]>| {
+        let build = |directory: &mut directory::Directory, cut, rewards: &Anchors, funding: &scope::Funding| {
             let (markets, mut refused) = directory.materialize();
             let inventory = Arc::new(view::liquidity::LiquidityInventory::for_orders(
                 fold.folded(), &now, [(name.0.clone(), markets[0].agreement.clone())],
@@ -2314,7 +2363,8 @@ mod tests {
         rewards.assets.insert(name.1.clone(), BTreeSet::from([funds.numeraire.clone()]));
         let (changed, _) = build(&mut directory, 2, &rewards, &funding);
         assert!(!Arc::ptr_eq(&rebound.domain, &changed.domain));
-        let other = funds.pools.clone().into();
+        let mut other = scope::Funding::default();
+        other.update(&funds.pools);
         let (fresh, _) = build(&mut directory, 2, &rewards, &other);
         assert!(!Arc::ptr_eq(&fresh.domain, &changed.domain));
         assert_eq!(fresh.id, changed.id);
