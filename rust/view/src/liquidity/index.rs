@@ -6,169 +6,364 @@ use super::*;
 
 type BookKey = (String, Key);
 
-#[derive(PartialEq, Eq)]
-struct Evidence {
-    observation: Option<BookObservation>,
-    declaration: Option<(Vec<Mag>, bool)>,
+// The root and the ordered pages are shared by in-flight solves. A writer
+// copies only the directory and touched pages. Page size affects storage
+// locality alone. A split retains both halves and every key.
+#[derive(Clone)]
+struct Pages<K, V>(BTreeMap<K, Arc<BTreeMap<K, V>>>);
+
+impl<K, V> Default for Pages<K, V> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
 }
 
-impl Evidence {
-    fn read(view: &View, market: &Market, at: &UtcInstant, origin: &str, id: &Agreement) -> Self {
-        Self {
-            observation: market
-                .book(origin, id)
-                .map(|book| BookObservation::of(origin, id, book)),
-            declaration: view.listing(id).map(|listing| {
-                let closed = retired(view, origin, &listing, at);
-                (listing.records, closed)
-            }),
+impl<K: Ord + Clone, V: Clone> Pages<K, V> {
+    fn floor(&self, key: &K) -> Option<&V> {
+        self.0
+            .range(..=key)
+            .next_back()?
+            .1
+            .range(..=key)
+            .next_back()
+            .map(|(_, v)| v)
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.0.range(..=key).next_back()?.1.get(key)
+    }
+
+    fn remove(&mut self, key: &K) {
+        let Some((start, page)) = self.0.range_mut(..=key).next_back() else {
+            return;
+        };
+        if page.contains_key(key) {
+            Arc::make_mut(page).remove(key);
+            if page.is_empty() {
+                let start = start.clone();
+                self.0.remove(&start);
+            }
+        }
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        const PAGE: usize = 128;
+        let Some((_, page)) = self.0.range_mut(..=key.clone()).next_back() else {
+            self.0
+                .insert(key.clone(), Arc::new(BTreeMap::from([(key, value)])));
+            return;
+        };
+        let entries = Arc::make_mut(page);
+        entries.insert(key, value);
+        if entries.len() > PAGE {
+            let mid = entries
+                .keys()
+                .nth(PAGE / 2)
+                .expect("page over capacity")
+                .clone();
+            let right = entries.split_off(&mid);
+            self.0.insert(mid, Arc::new(right));
         }
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct Native {
-    listing: Agreement,
-    reach: Option<OrderReach>,
-    mirror: Result<Option<SharedBookMirrorBinding>, MirrorResolutionError>,
-    alias: Option<Evidence>,
+#[derive(Clone, PartialEq, Eq)]
+struct Boundary(exact::num::Int);
+impl Ord for Boundary {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match self.0.compare(&other.0) {
+            Cmp::Less => Ordering::Less,
+            Cmp::Equal => Ordering::Equal,
+            Cmp::Greater => Ordering::Greater,
+        }
+    }
+}
+impl PartialOrd for Boundary {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 #[derive(PartialEq, Eq)]
-struct Domain {
-    authority: Evidence,
-    routes: BTreeMap<Key, Native>,
-    maintenance: bool,
-    mirrored_origin: bool,
+struct Rule {
+    term: VenueTermRecord,
+    records: Vec<Mag>,
+    active: bool,
+    citations: Vec<Option<(bool, Mag, bool)>>,
 }
 
-struct Compiled {
-    inputs: Domain,
-    depth: Arc<LiquidityInventory>,
+fn mirror_rules(view: &View, at: &UtcInstant) -> BTreeMap<String, Vec<Rule>> {
+    let mut rules = BTreeMap::<String, Vec<Rule>>::new();
+    for term in view.all_structural_venue_terms() {
+        if !matches!(term.rule, VenueTermRule::SharedBookMirror(_)) {
+            continue;
+        }
+        let citations = term
+            .provenance
+            .iter()
+            .map(|citation| {
+                let lineage = view.source_lineage(&citation.version.source)?;
+                let revision = lineage.active()?;
+                Some((
+                    lineage.has_conflict(),
+                    revision.record.clone(),
+                    revision.body.is_some(),
+                ))
+            })
+            .collect();
+        rules.entry(term.origin.clone()).or_default().push(Rule {
+            term: term.clone(),
+            records: view.venue_term_records(&term.origin, &term.id).to_vec(),
+            active: crate::terms::is_term_active_at(term, at),
+            citations,
+        });
+    }
+    rules
 }
 
-/// Construct a fresh index when switching receipt histories. Stream, epoch,
-/// cut and sequence identify a book revision within that history.
+/// One index per receipt history. All consumers see immutable snapshots.
+/// IDs stay valid for unchanged domains. Superseded ranges are never reused.
 #[derive(Default)]
 pub struct DepthIndex {
-    live: BTreeMap<BookKey, Compiled>,
+    roster: Scope,
+    extra: Scope,
+    groups: BTreeMap<BookKey, BTreeSet<BookKey>>,
+    authority: BTreeMap<BookKey, BookKey>,
+    rules: BTreeMap<String, Vec<Rule>>,
+    closes: BTreeMap<Boundary, BTreeSet<BookKey>>,
+    scheduled: BTreeMap<BookKey, Boundary>,
+    previous_end: Option<Boundary>,
+    next_base: u64,
+    current: Arc<PortfolioInventory>,
+    changed: BTreeSet<BookKey>,
 }
 
 struct Segment {
-    depth: Arc<LiquidityInventory>,
-    route_base: u64,
-    resource_base: u64,
+    depth: LiquidityInventory,
+    base: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PortfolioInventory {
-    segments: Vec<Segment>,
-    native: BTreeMap<BookKey, usize>,
-    canonical: BTreeMap<BookKey, usize>,
-    route_count: u64,
-    resource_count: u64,
+    segments: Pages<u64, Arc<Segment>>,
+    native: Pages<BookKey, Arc<Segment>>,
+    canonical: Pages<BookKey, Arc<Segment>>,
 }
 
 impl DepthIndex {
-    /// Reconcile a full menu roster. Quantity reach includes every pool,
-    /// pending depth and resting size. Re-evaluate effective terms and
-    /// trading windows even where no price changed.
+    /// Native ladders whose route ids may have changed since the last freeze.
+    pub fn changed_books(&self) -> &BTreeSet<(String, Key)> {
+        &self.changed
+    }
+
+    fn schedule(&mut self, view: &View, group: &BookKey, listing: &Agreement) {
+        if let Some(old) = self.scheduled.remove(group) {
+            if let Some(keys) = self.closes.get_mut(&old) {
+                keys.remove(group);
+                if keys.is_empty() {
+                    self.closes.remove(&old);
+                }
+            }
+        }
+        if let crate::ScheduledTradingClose::Declared(close) = view.scheduled_trading_close(listing)
+        {
+            let boundary = Boundary(close.ticks_ns().clone());
+            self.scheduled.insert(group.clone(), boundary.clone());
+            self.closes
+                .entry(boundary)
+                .or_default()
+                .insert(group.clone());
+        }
+    }
+
+    fn advance(&mut self, at: &UtcInstant, dirty: &mut BTreeSet<BookKey>) {
+        let end = Boundary(at.ticks_ns().plus(at.precision().step_ns().as_mag()));
+        if let Some(prev) = self.previous_end.replace(end.clone()) {
+            let range = if prev < end { prev..end } else { end..prev };
+            for keys in self.closes.range(range).map(|(_, keys)| keys) {
+                dirty.extend(keys.iter().cloned());
+            }
+        }
+    }
+
+    /// First call supplies the full roster. Thereafter every changed listing
+    /// supplies all current account reaches, or an empty vector on removal.
+    /// The menu reports declaration and lifecycle changes even at equal size.
     pub fn snapshot(
         &mut self,
         view: &View,
         market: &Market,
         at: &UtcInstant,
-        orders: impl IntoIterator<Item = (String, Agreement, Option<OrderReach>)>,
+        changed_slots: &BTreeSet<usize>,
+        roster_delta: impl IntoIterator<Item = (String, Agreement, Vec<Option<OrderReach>>)>,
     ) -> Arc<PortfolioInventory> {
-        let mirrors = mirror_origins(view);
-        let mut domains = BTreeMap::new();
-        for (origin, listings) in LiquidityInventory::order_scope(view, orders) {
-            let mirrored_origin = mirrors.contains(origin.as_str());
-            for (key, (listing, reach)) in listings {
-                let mirror = if mirrored_origin {
-                    view.shared_book_mirror_binding(&origin, &listing, at)
-                } else {
-                    Ok(None)
-                };
-                let authority = match &mirror {
-                    Ok(Some(rule)) => &rule.canonical_listing,
-                    Ok(None) | Err(_) => &listing,
-                };
-                let group = (origin.clone(), scoped_key(authority.id()));
-                let domain = domains.entry(group).or_insert_with(|| Domain {
-                    authority: Evidence::read(view, market, at, &origin, authority),
-                    routes: BTreeMap::new(),
-                    maintenance: view.is_in_maintenance(&origin),
-                    mirrored_origin,
+        let mut dirty = BTreeSet::new();
+        for (origin, listing, reaches) in roster_delta {
+            let key = scoped_key(listing.id());
+            dirty.insert((origin.clone(), key.clone()));
+            let books = self.roster.entry(origin).or_default();
+            if reaches.is_empty() {
+                books.remove(&key);
+            } else {
+                let mut reach = Some(OrderReach {
+                    buy: Q::zero(),
+                    sell: Q::zero(),
                 });
-                let alias = (authority != &listing)
-                    .then(|| Evidence::read(view, market, at, &origin, &listing));
-                domain.routes.insert(
-                    key,
-                    Native {
-                        listing,
-                        reach: if mirrored_origin { None } else { reach },
-                        mirror,
-                        alias,
-                    },
-                );
+                for amount in reaches {
+                    accumulate(&mut reach, &amount);
+                }
+                books.insert(key, (listing, reach));
             }
         }
-        self.live.retain(|key, _| domains.contains_key(key));
-        let mut out = PortfolioInventory::default();
-        for (group, inputs) in domains {
-            if self.live.get(&group).is_none_or(|old| old.inputs != inputs) {
-                let selected = inputs
-                    .routes
-                    .iter()
-                    .map(|(key, native)| {
-                        (key.clone(), (native.listing.clone(), native.reach.clone()))
-                    })
-                    .collect();
-                let scope = Scope::from([(group.0.clone(), selected)]);
-                let depth = LiquidityInventory::compile(view, market, at, Some(&scope), &mirrors);
-                self.live.insert(
-                    group.clone(),
-                    Compiled {
-                        inputs,
-                        depth: Arc::new(depth),
-                    },
-                );
-            }
-            let compiled = &self.live[&group];
-            let segment = out.segments.len();
-            for key in compiled.inputs.routes.keys() {
-                out.native.insert((group.0.clone(), key.clone()), segment);
-            }
-            out.canonical.insert(group, segment);
-            out.push(compiled.depth.clone());
+        for slot in changed_slots {
+            let cell = market.cell(*slot).expect("slot belongs to this market");
+            dirty.insert((cell.origin.clone(), scoped_key(cell.listing.id())));
         }
-        Arc::new(out)
+        let mut extra = LiquidityInventory::order_scope(view, []);
+        for resting in view.resting_orders() {
+            let key = scoped_key(resting.listing.id());
+            if self
+                .roster
+                .get(&resting.key.0)
+                .is_some_and(|books| books.contains_key(&key))
+            {
+                extra
+                    .entry(resting.key.0)
+                    .or_default()
+                    .insert(key, (resting.listing, None));
+            }
+        }
+        for (origin, books) in self.extra.iter().chain(&extra) {
+            for key in books.keys() {
+                if self.extra.get(origin).and_then(|b| b.get(key))
+                    != extra.get(origin).and_then(|b| b.get(key))
+                {
+                    dirty.insert((origin.clone(), key.clone()));
+                }
+            }
+        }
+        self.extra = extra;
+        let rules = mirror_rules(view, at);
+        for origin in rules.keys().chain(self.rules.keys()) {
+            if rules.get(origin) != self.rules.get(origin) {
+                for scope in [&self.roster, &self.extra] {
+                    if let Some(books) = scope.get(origin) {
+                        dirty.extend(books.keys().map(|key| (origin.clone(), key.clone())));
+                    }
+                }
+            }
+        }
+        self.rules = rules;
+        self.advance(at, &mut dirty);
+        self.rebuild(view, market, at, dirty);
+        self.current.clone()
+    }
+
+    fn selected(&self, key: &BookKey) -> Option<&(Agreement, Option<OrderReach>)> {
+        self.extra
+            .get(&key.0)
+            .and_then(|books| books.get(&key.1))
+            .or_else(|| self.roster.get(&key.0)?.get(&key.1))
+    }
+
+    fn rebuild(&mut self, view: &View, market: &Market, at: &UtcInstant, dirty: BTreeSet<BookKey>) {
+        self.changed.clear();
+        let mut touched = BTreeSet::new();
+        for key in dirty {
+            if self.groups.contains_key(&key) {
+                touched.insert(key.clone());
+            }
+            if let Some(old) = self.authority.remove(&key) {
+                self.groups
+                    .get_mut(&old)
+                    .expect("indexed native book")
+                    .remove(&key);
+                touched.insert(old);
+                self.changed.insert(key.clone());
+            }
+            let Some((listing, _)) = self.selected(&key) else {
+                continue;
+            };
+            let alias = self
+                .rules
+                .contains_key(&key.0)
+                .then(|| view.shared_book_mirror_binding(&key.0, listing, at));
+            let authority = match alias {
+                Some(Ok(Some(binding))) => binding.canonical_listing,
+                _ => listing.clone(),
+            };
+            let group = (key.0.clone(), scoped_key(authority.id()));
+            self.schedule(view, &key, &listing.clone());
+            self.schedule(view, &group, &authority);
+            self.authority.insert(key.clone(), group.clone());
+            self.groups.entry(group.clone()).or_default().insert(key);
+            touched.insert(group);
+        }
+        if touched.is_empty() {
+            return;
+        }
+        let mirrors = self.rules.keys().map(String::as_str).collect();
+        for group in &touched {
+            if let Some(old) = self.current.canonical.get(group) {
+                let base = old.base;
+                let out = Arc::make_mut(&mut self.current);
+                out.segments.remove(&base);
+                out.canonical.remove(group);
+            }
+            self.changed.extend(self.groups[group].iter().cloned());
+        }
+        for key in &self.changed {
+            Arc::make_mut(&mut self.current).native.remove(key);
+        }
+        for group in touched {
+            let keys = &self.groups[&group];
+            if keys.is_empty() {
+                self.groups.remove(&group);
+                continue;
+            }
+            let selected = keys
+                .iter()
+                .map(|key| {
+                    (
+                        key.1.clone(),
+                        self.selected(key).expect("active route").clone(),
+                    )
+                })
+                .collect();
+            let scope = Scope::from([(group.0.clone(), selected)]);
+            let depth = LiquidityInventory::compile(view, market, at, Some(&scope), &mirrors);
+            let base = self.next_base;
+            let width = depth.routes.len().max(depth.resources.len()).max(1);
+            self.next_base = base
+                .checked_add(u64::try_from(width).expect("inventory fits u64"))
+                .expect("depth id space exhausted");
+            let segment = Arc::new(Segment { depth, base });
+            let out = Arc::make_mut(&mut self.current);
+            out.segments.insert(base, segment.clone());
+            out.canonical.insert(group, segment.clone());
+            for key in keys {
+                out.native.insert(key.clone(), segment.clone());
+            }
+        }
     }
 }
 
 impl PortfolioInventory {
-    fn push(&mut self, depth: Arc<LiquidityInventory>) {
-        self.segments.push(Segment {
-            route_base: self.route_count,
-            resource_base: self.resource_count,
-            depth: depth.clone(),
-        });
-        self.route_count += u64::try_from(depth.routes.len()).expect("inventory fits u64");
-        self.resource_count += u64::try_from(depth.resources.len()).expect("inventory fits u64");
-    }
-
     #[cfg(test)]
     pub(super) fn shares_book(&self, other: &Self, key: &NativeRouteKey) -> bool {
         let id = (key.origin.clone(), scoped_key(key.listing.id()));
         Arc::ptr_eq(
-            &self.segments[self.native[&id]].depth,
-            &other.segments[other.native[&id]].depth,
+            self.native.get(&id).unwrap(),
+            other.native.get(&id).unwrap(),
         )
     }
 
     pub fn obligations(&self) -> impl Iterator<Item = &LiquidityObligation> {
-        self.segments.iter().flat_map(|s| &s.depth.obligations)
+        self.segments
+            .0
+            .values()
+            .flat_map(|page| page.values())
+            .flat_map(|s| &s.depth.obligations)
     }
 
     pub fn reserved_uses(&self, view: &View) -> Result<Vec<RouteUse>, ReservationBindingError> {
@@ -180,47 +375,38 @@ impl PortfolioInventory {
     }
 
     pub fn route_capacity(&self, id: u64) -> Option<RouteCapacity> {
-        let end = self.segments.partition_point(|s| s.route_base < id);
-        let segment = self.segments.get(end.checked_sub(1)?)?;
-        let mut route = segment
-            .depth
-            .route_capacity(id - segment.route_base)?
-            .clone();
+        let segment = self.segments.floor(&id.checked_sub(1)?)?;
+        let mut route = segment.depth.route_capacity(id - segment.base)?.clone();
         route.id = id;
-        route.resource_id += segment.resource_base;
-        route.source += segment.resource_base;
-        route.observation += segment.resource_base;
+        route.resource_id += segment.base;
+        route.source += segment.base;
+        route.observation += segment.base;
         Some(route)
     }
 
     pub fn resource_capacity(&self, id: u64) -> Option<ResourceCapacity> {
-        let end = self.segments.partition_point(|s| s.resource_base < id);
-        let segment = self.segments.get(end.checked_sub(1)?)?;
-        let mut resource = segment
-            .depth
-            .resource_capacity(id - segment.resource_base)?
-            .clone();
+        let segment = self.segments.floor(&id.checked_sub(1)?)?;
+        let mut resource = segment.depth.resource_capacity(id - segment.base)?.clone();
         resource.id = id;
-        resource.source += segment.resource_base;
-        resource.observation += segment.resource_base;
+        resource.source += segment.base;
+        resource.observation += segment.base;
         Some(resource)
     }
 }
 
 impl InventoryRead for PortfolioInventory {
     fn lookup(&self, key: &NativeRouteKey) -> Option<(u64, &RouteBinding)> {
-        let index = self
+        let segment = self
             .native
             .get(&(key.origin.clone(), scoped_key(key.listing.id())))?;
-        let segment = &self.segments[*index];
         let route = segment.depth.route(key)?;
-        Some((route.id + segment.route_base, route))
+        Some((route.id + segment.base, route))
     }
 
     fn has_resource(&self, key: &SharedResourceKey) -> bool {
         self.canonical
             .get(&(key.origin.clone(), scoped_key(key.canonical_listing.id())))
-            .is_some_and(|index| self.segments[*index].depth.resource(key).is_some())
+            .is_some_and(|segment| segment.depth.resource(key).is_some())
     }
 
     fn capacity(&self, id: u64) -> Option<RouteCapacity> {
@@ -235,19 +421,22 @@ impl InventoryRead for PortfolioInventory {
 impl From<LiquidityInventory> for PortfolioInventory {
     fn from(depth: LiquidityInventory) -> Self {
         let mut out = Self::default();
-        for binding in &depth.route_bindings {
+        let segment = Arc::new(Segment { depth, base: 0 });
+        for binding in &segment.depth.route_bindings {
             let key = &binding.key;
-            out.native
-                .insert((key.origin.clone(), scoped_key(key.listing.id())), 0);
+            out.native.insert(
+                (key.origin.clone(), scoped_key(key.listing.id())),
+                segment.clone(),
+            );
         }
-        for binding in &depth.resource_bindings {
+        for binding in &segment.depth.resource_bindings {
             let key = &binding.key;
             out.canonical.insert(
                 (key.origin.clone(), scoped_key(key.canonical_listing.id())),
-                0,
+                segment.clone(),
             );
         }
-        out.push(Arc::new(depth));
+        out.segments.insert(0, segment);
         out
     }
 }
