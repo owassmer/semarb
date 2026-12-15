@@ -121,6 +121,23 @@ fn mirror_rules(view: &View, at: &UtcInstant) -> BTreeMap<String, Vec<Rule>> {
     rules
 }
 
+/// Last change of each lifecycle or agreement target. Multiple freezes
+/// and skipped valuation cuts can read the same receipt interval.
+#[derive(Default, Clone)]
+pub(crate) struct DepthEvents {
+    latest: BTreeMap<Key, u64>,
+    by_cut: BTreeSet<(u64, Key)>,
+}
+
+impl DepthEvents {
+    pub(crate) fn record(&mut self, cut: u64, key: Key) {
+        if let Some(old) = self.latest.insert(key.clone(), cut) {
+            self.by_cut.remove(&(old, key.clone()));
+        }
+        self.by_cut.insert((cut, key));
+    }
+}
+
 /// One index per receipt history. All consumers see immutable snapshots.
 /// IDs stay valid for unchanged domains. Superseded ranges are never reused.
 #[derive(Default)]
@@ -133,6 +150,11 @@ pub struct DepthIndex {
     closes: BTreeMap<Boundary, BTreeSet<BookKey>>,
     scheduled: BTreeMap<BookKey, Boundary>,
     previous_end: Option<Boundary>,
+    previous_start: Option<Boundary>,
+    previous_cut: Option<u64>,
+    targets: BTreeMap<BookKey, Vec<Key>>,
+    readers: BTreeMap<Key, BTreeSet<BookKey>>,
+    effective: BTreeMap<Boundary, BTreeSet<Key>>,
     next_base: u64,
     current: Arc<PortfolioInventory>,
     changed: BTreeSet<BookKey>,
@@ -156,27 +178,88 @@ impl DepthIndex {
         &self.changed
     }
 
-    fn schedule(&mut self, view: &View, group: &BookKey, listing: &Agreement) {
-        if let Some(old) = self.scheduled.remove(group) {
+    fn forget(&mut self, key: &BookKey) {
+        if let Some(targets) = self.targets.remove(key) {
+            for target in targets {
+                let readers = self.readers.get_mut(&target).expect("registered target");
+                readers.remove(key);
+                if readers.is_empty() {
+                    self.readers.remove(&target);
+                }
+            }
+        }
+        if let Some(old) = self.scheduled.remove(key) {
             if let Some(keys) = self.closes.get_mut(&old) {
-                keys.remove(group);
+                keys.remove(key);
                 if keys.is_empty() {
                     self.closes.remove(&old);
                 }
             }
         }
-        if let crate::ScheduledTradingClose::Declared(close) = view.scheduled_trading_close(listing)
+    }
+
+    fn schedule(&mut self, view: &View, key: &BookKey, id: &Agreement) {
+        self.forget(key);
+        let listing = view.listing(id);
+        let targets = match &listing {
+            Some(listing) => lifecycle_targets(listing),
+            None => vec![key.1.clone()],
+        };
+        for target in &targets {
+            self.readers
+                .entry(target.clone())
+                .or_default()
+                .insert(key.clone());
+            if let Some(events) = view.lifecycle_signals().get(target) {
+                for at in events
+                    .iter()
+                    .filter_map(|event| event.effective_at.as_ref())
+                {
+                    self.effective
+                        .entry(Boundary(at.ticks_ns().clone()))
+                        .or_default()
+                        .insert(target.clone());
+                }
+            }
+        }
+        self.targets.insert(key.clone(), targets);
+        if let Some(crate::ScheduledTradingClose::Declared(close)) =
+            listing.map(|l| l.scheduled_trading_close())
         {
             let boundary = Boundary(close.ticks_ns().clone());
-            self.scheduled.insert(group.clone(), boundary.clone());
-            self.closes
-                .entry(boundary)
-                .or_default()
-                .insert(group.clone());
+            self.scheduled.insert(key.clone(), boundary.clone());
+            self.closes.entry(boundary).or_default().insert(key.clone());
         }
     }
 
-    fn advance(&mut self, at: &UtcInstant, dirty: &mut BTreeSet<BookKey>) {
+    fn advance(&mut self, view: &View, at: &UtcInstant, dirty: &mut BTreeSet<BookKey>) {
+        if let Some(first) = self.previous_cut.replace(view.cut_u64()) {
+            for (_, target) in view.depth_events.by_cut.range((first, Key::default())..) {
+                if let Some(keys) = self.readers.get(target) {
+                    dirty.extend(keys.iter().cloned());
+                }
+            }
+        }
+        let start = Boundary(at.ticks_ns().clone());
+        if let Some(prev) = self.previous_start.replace(start.clone()) {
+            use std::ops::Bound::{Excluded, Included};
+            let (lo, hi) = if prev < start {
+                (prev, start)
+            } else {
+                (start, prev)
+            };
+            for targets in self
+                .effective
+                .range((Excluded(lo), Included(hi)))
+                .map(|(_, values)| values)
+            {
+                for target in targets {
+                    if let Some(keys) = self.readers.get(target) {
+                        dirty.extend(keys.iter().cloned());
+                    }
+                }
+            }
+        }
         let end = Boundary(at.ticks_ns().plus(at.precision().step_ns().as_mag()));
         if let Some(prev) = self.previous_end.replace(end.clone()) {
             let range = if prev < end { prev..end } else { end..prev };
@@ -254,7 +337,7 @@ impl DepthIndex {
             }
         }
         self.rules = rules;
-        self.advance(at, &mut dirty);
+        self.advance(view, at, &mut dirty);
         self.rebuild(view, market, at, dirty);
         self.current.clone()
     }
@@ -282,6 +365,13 @@ impl DepthIndex {
                 self.changed.insert(key.clone());
             }
             let Some((listing, _)) = self.selected(&key) else {
+                if self.groups.contains_key(&key) {
+                    let (registry, code) = &key.1;
+                    let id = Agreement::of(exact::name::Scoped::of(registry, code));
+                    self.schedule(view, &key, &id);
+                } else {
+                    self.forget(&key);
+                }
                 continue;
             };
             let alias = self
@@ -293,7 +383,9 @@ impl DepthIndex {
                 _ => listing.clone(),
             };
             let group = (key.0.clone(), scoped_key(authority.id()));
-            self.schedule(view, &key, &listing.clone());
+            if group != key {
+                self.schedule(view, &key, &listing.clone());
+            }
             self.schedule(view, &group, &authority);
             self.authority.insert(key.clone(), group.clone());
             self.groups.entry(group.clone()).or_default().insert(key);
@@ -301,6 +393,11 @@ impl DepthIndex {
         }
         if touched.is_empty() {
             return;
+        }
+        for group in &touched {
+            if self.groups[group].is_empty() && !self.authority.contains_key(group) {
+                self.forget(group);
+            }
         }
         let mirrors = self.rules.keys().map(String::as_str).collect();
         for group in &touched {

@@ -1636,6 +1636,7 @@ pub struct View {
     clock_truths: BTreeMap<Key, ClockTruth>,
     accounts: BTreeMap<AccountKey, AccountLedger>,
     funding_index: funding::FundingIndex,
+    pub(crate) depth_events: crate::liquidity::DepthEvents,
     account_positions: BTreeMap<(String, String), AccountPositions>,
     source_lineages: BTreeMap<Key, SourceLineage>,
     /// Private account-scoped documentary evidence (`Event::AccountSourceServed`), completely
@@ -2435,6 +2436,13 @@ impl View {
             return;
         }
         self.funding_index.observe(event);
+        if let Event::LifecycleSignal { target, .. }
+            | Event::Determination { listing: target, .. }
+            | Event::SettlementFinalized { listing: target }
+            | Event::AgreementTerms { agreement: target, .. } = event
+        {
+            self.depth_events.record(cut, scoped_key(target.id()));
+        }
         self.retire_ended(cut);
         // Recorded for a retired listing too, so a crawl restating it is told apart from news.
         if let Some((entity, digest)) = event.declares() {
@@ -10718,5 +10726,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived funding_index, depth_events });
 crate::encoding::record!(OpenSet { members, completed, closed });

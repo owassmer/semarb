@@ -300,6 +300,19 @@ fn extend_records(target: &mut Vec<Mag>, additional: &[Mag]) {
     target.dedup_by(|a, b| matches!(a.compare(b), Cmp::Equal));
 }
 
+fn lifecycle_targets(listing: &Listing) -> Vec<Key> {
+    let mut targets = vec![scoped_key(listing.agreement.id())];
+    for param in &listing.params {
+        if let ParamValue::Agreement { agreement } = &param.value {
+            let key = scoped_key(agreement.id());
+            if !targets.contains(&key) {
+                targets.push(key);
+            }
+        }
+    }
+    targets
+}
+
 /// Lifecycle is checked at query time as well as when frames are folded. A delayed snapshot
 /// after a halt cannot make the listing executable again without an observed activation/resume.
 pub fn retired(view: &View, origin: &str, listing: &Listing, at: &UtcInstant) -> bool {
@@ -311,15 +324,7 @@ pub fn retired(view: &View, origin: &str, listing: &Listing, at: &UtcInstant) ->
         crate::ScheduledTradingClose::Conflicting(_) => return true,
         crate::ScheduledTradingClose::Declared(_) | crate::ScheduledTradingClose::Absent => {}
     }
-    let mut targets = vec![scoped_key(listing.agreement.id())];
-    for param in &listing.params {
-        if let ParamValue::Agreement { agreement } = &param.value {
-            let key = scoped_key(agreement.id());
-            if !targets.contains(&key) {
-                targets.push(key);
-            }
-        }
-    }
+    let targets = lifecycle_targets(listing);
     targets.iter().any(|key| {
         view.lifecycle_signals()
             .get(key)
@@ -422,6 +427,7 @@ type Scope = BTreeMap<String, BTreeMap<Key, (Agreement, Option<OrderReach>)>>;
 
 mod index;
 pub use index::{DepthIndex, PortfolioInventory};
+pub(crate) use index::DepthEvents;
 
 fn accumulate(total: &mut Option<OrderReach>, reach: &Option<OrderReach>) {
     match (total.as_mut(), reach) {
@@ -1700,6 +1706,32 @@ mod tests {
         )
         .expect("record immutable use");
         key
+    }
+
+    #[test]
+    fn a_quiet_canonical_book_invalidates_its_alias_at_the_effective_halt() {
+        let mut f = setup(true);
+        let mut index = DepthIndex::default();
+        let at = |cut| crate::terms::utc_from_wall_ns(stamp(cut).wall_ns);
+        let slots = f.market.take_changed_slots();
+        let orders = [("venue".into(), agreement("X_NO"), vec![None])];
+        let first = index.snapshot(&f.view, &f.market, &at(20), &slots, orders);
+        let alias = key("X_NO", Side::Buy, "0.4");
+        assert!(first.route_id(&alias).is_some());
+        f.apply(21, stamp(21), &Event::LifecycleSignal {
+            origin: "venue".into(), target: agreement("X_YES"),
+            kind: LifecycleKind::Halted, detail: "halt".into(), effective_at: Some(at(30)),
+        });
+        let empty = BTreeSet::new();
+        let before = index.snapshot(&f.view, &f.market, &at(29), &empty, []);
+        assert!(before.route_id(&alias).is_some());
+        let during = index.snapshot(&f.view, &f.market, &at(30), &empty, []);
+        assert!(during.route_id(&alias).is_none());
+        let earlier = index.snapshot(&f.view, &f.market, &at(29), &empty, []);
+        assert!(earlier.route_id(&alias).is_some());
+        let unchanged = index.snapshot(&f.view, &f.market, &at(29), &empty, []);
+        assert!(Arc::ptr_eq(&earlier, &unchanged));
+        assert!(index.changed_books().is_empty());
     }
 
     #[test]
