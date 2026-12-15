@@ -4042,9 +4042,8 @@ mod plane1_custody_drills {
         // tape scan is independent of the lifetime of a venue connection.
         let cut = snap_env.seq.0;
         let menu = [17; 32];
-        let chain = crate::decisions::grants::TapeChain::default()
-            .at(&dir, None, &writer.blob_store(), cut)
-            .expect("decision cut");
+        let mut publication = crate::decisions::grants::Publication::new(None);
+        let chain = publication.chain(&writer, cut).expect("decision cut");
 
         // Loopback TLS venue server accepting enters + DELETE guard cancels.
         let (handshake_tx, handshake_rx) = mpsc::channel();
@@ -4127,7 +4126,6 @@ mod plane1_custody_drills {
         let (guard_tx, guard_ch) = guard_channel().expect("guard channel");
         let submissions = Submissions::bind(&dir).expect("bind submissions");
         let submitter = Submitter::new(&dir);
-        let mut publication = crate::decisions::grants::Publication::new(None);
         let grants = publication.grants.clone();
         let warmup = Arc::new(super::super::Warmup::default());
         let boundary = {
