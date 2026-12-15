@@ -1,14 +1,14 @@
 //! Push forward ONE distribution on a published fixing through every claim reading it.
 //! The joint atoms are the refinement of their payout partitions, never the Cartesian
 //! product of independently priced claims. All statements here belong to K, not Γ.
+mod conditional;
 pub(super) mod cross;
 mod lognormal;
-mod conditional;
 pub use lognormal::Lognormal;
 
 use super::{
     credal::{At, Law},
-    observation::{up, Calibrated, ClaimRegions, Program, Refusal, Series, StatisticKey},
+    observation::{up, Calibrated, ClaimRegions, Program, Refusal, Series},
     Resolution,
 };
 use exact::num::{Cmp, Q};
@@ -102,10 +102,7 @@ pub(super) fn marginal(
     }
     // On measurement failure the entire fixing can move. Its probability bounds
     // lost mass once for any event, including both tails of a range.
-    let mut error = up(error).add(&up(calibrated.measurement()));
-    if let Some((_,risk))=calibrated.schedule_risk(){
-        error=error.add(&risk);
-    }
+    let error = up(error).add(&up(calibrated.measurement()));
     Ok(distinct
         .into_iter()
         .map(|outcome| {
@@ -139,10 +136,9 @@ struct Reading {
 struct Group {
     calibrated: Calibrated,
     readings: Vec<Reading>,
-    schedules:BTreeMap<(String,Vec<u8>),Q>,
 }
 
-type GroupKey = (Series, Program, StatisticKey);
+type GroupKey = (Series, Program);
 
 #[derive(Default)]
 pub(super) struct Joint(BTreeMap<GroupKey, Group>);
@@ -157,19 +153,14 @@ impl Joint {
         regions: ClaimRegions,
         error: f64,
     ) {
-        let schedule=calibrated.schedule_risk().map(|(k,p)|(k.clone(),p));
         let group = self
             .0
-            .entry((series, calibrated.law.program.clone(),calibrated.statistic_key()))
+            .entry((series, calibrated.law.program.clone()))
             .and_modify(|group| group.calibrated.market.extend(&calibrated.market))
             .or_insert_with(|| Group {
                 calibrated,
                 readings: Vec::new(),
-                schedules:BTreeMap::new(),
             });
-        if let Some((key,risk))=schedule {
-            group.schedules.insert(key,risk);
-        }
         group.readings.push(Reading {
             claims: origins.iter().map(|o| (o.clone(), key.clone())).collect(),
             regions,
@@ -198,8 +189,11 @@ fn order(a: &Q, b: &Q) -> std::cmp::Ordering {
 
 impl Group {
     fn push_forward(&self, calibrated: &Calibrated, laws: &mut Vec<Law>) -> Result<(), Refusal> {
-        let common=self.schedules.values().fold(up(calibrated.measurement()), |e,risk|e.add(risk));
-        let error = self.readings.iter().fold(common, |e, r| e.add(&up(r.error)));
+        let common = up(calibrated.measurement());
+        let error = self
+            .readings
+            .iter()
+            .fold(common, |e, r| e.add(&up(r.error)));
         if error.compare(&Q::one()) != Cmp::Less {
             return Err("joint fixing measurement and authority errors cover the unit interval");
         }

@@ -16,7 +16,6 @@ pub(super) fn bind<'a>(
     listing: &Key,
     measured: Option<&'a MeasuredAward>,
     readings: &[&'a LoweredClaim],
-    prediction: Option<&'a Fixing>,
 ) -> Result<Pricing<'a>, Refusal> {
     let mut authorities = Vec::new();
     let mut fixing = None;
@@ -45,14 +44,17 @@ pub(super) fn bind<'a>(
             }
         }
     }
-    let fixing = fixing.or(prediction).ok_or("observation: issuer determination has no identified fixing")?;
+    let fixing = fixing.ok_or("observation: issuer determination has no identified fixing")?;
     let regions = match measured {
         Some(award) => declared(award)?,
         None => {
             let [claim] = readings else {
                 return Err("observation: no unique governing payout program set");
             };
-            let basis = claim.basis.as_ref().ok_or("observation: no evidence for payout program")?;
+            let basis = claim
+                .basis
+                .as_ref()
+                .ok_or("observation: no evidence for payout program")?;
             if !authorities.contains(&basis) {
                 authorities.push(basis);
             }

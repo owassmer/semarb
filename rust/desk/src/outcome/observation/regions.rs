@@ -92,14 +92,17 @@ pub(super) fn reference_tick(
     if matched.any(|other| other.value != tick.value || other.unit != tick.unit) {
         return Err("observation: conflicting native units for guard publication");
     }
-    Ok((QuoteGuard {
-        source: GuardSource::Stream {
-            party: tick.party.clone(),
-            quantity: tick.quantity.clone(),
+    Ok((
+        QuoteGuard {
+            source: GuardSource::Stream {
+                party: tick.party.clone(),
+                quantity: tick.quantity.clone(),
+            },
+            low: Some(tick.value.clone()),
+            high: Some(tick.value.clone()),
         },
-        low: Some(tick.value.clone()),
-        high: Some(tick.value.clone()),
-    }, tick.unit.scale().clone()))
+        tick.unit.scale().clone(),
+    ))
 }
 
 struct Remaining<'a> {

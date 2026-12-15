@@ -41,7 +41,7 @@ use super::{
 use exact::{
     amount::ScalarExpr as E,
     instant::UtcInstant,
-    num::{Int, Mag, PosMag, PosQ, Q, Sign},
+    num::{Int, Mag, PosMag, PosQ, Sign, Q},
     schema::ParamValue,
 };
 use reading::{
@@ -56,12 +56,11 @@ use std::collections::BTreeMap;
 use view::encoding::Encoded;
 use view::{scoped_key, terms::Fixing, Event, Key};
 
+mod drivers;
+mod overlay;
 mod pricing;
 mod regions;
-mod drivers;
 mod statistic;
-pub(super) type StatisticKey = (u64, Option<(bool, i64)>);
-mod overlay;
 pub use regions::{ConditionalLaw, FixingRegion, Fixings, Forecast, CELL_PLACES};
 
 /// A published series: its publisher, by its key in the registry of publishers, and the
@@ -105,6 +104,8 @@ pub struct Program {
     /// Decimal places the mean is rounded to, to the nearest; none where the text states no
     /// rounding.
     pub places: Option<u32>,
+    trim: [u64; 2],
+    running: Option<(bool, i64)>,
 }
 
 /// Why the head states no law for a fixing.
@@ -164,6 +165,9 @@ impl Program {
         let end_ms = match param(mean, b"end")? {
             ParamValue::Instant { value } => {
                 let ns = instant_ns(value)?;
+                if ns.rem_euclid(1_000_000) != 0 {
+                    return Err("sub-millisecond fixing end");
+                }
                 i64::try_from(ns.div_euclid(1_000_000)).map_err(|_| "a window end out of range")?
             }
             ParamValue::Quantity { .. }
@@ -184,27 +188,95 @@ impl Program {
             b"start_open_end_closed" => Closure::StartOpenEndClosed,
             _ => return Err("the head has no law for the window's closure"),
         };
-        let places = match ops.next() {
-            None => None,
-            Some(round) => {
-                if round.op != key(b"operator", b"round") {
-                    return Err("the head has no law for the fixing's second operator");
-                }
-                if named(param(round, b"mode")?)? != b"nearest" {
-                    return Err("the head has no law for the rounding mode");
-                }
-                let places = whole(param(round, b"places")?)?;
-                Some(u32::try_from(places).map_err(|_| "rounding places out of range")?)
+        let duration = seconds
+            .checked_mul(1000)
+            .ok_or("fixing duration overflow")?;
+        end_ms
+            .checked_sub(duration)
+            .and_then(|start| start.checked_sub(1000))
+            .ok_or("fixing start overflow")?;
+        let count = |fraction: &ParamValue| -> Result<u64, Refusal> {
+            let ParamValue::Scalar { value } = fraction else {
+                return Err("trim fraction is not numeric");
+            };
+            let samples = value.mul(&Q::from_u64(seconds.unsigned_abs()));
+            let n = whole(&ParamValue::Scalar { value: samples })?;
+            u64::try_from(n).map_err(|_| "negative trim fraction")
+        };
+        let trim = match (
+            mean.params.len(),
+            mean.params.get(&key(b"parameter", b"trim_lower")),
+            mean.params.get(&key(b"parameter", b"trim_upper")),
+        ) {
+            (3, None, None) => [0, 0],
+            (5, Some(lo), Some(hi)) => [count(lo)?, count(hi)?],
+            _ => return Err("incomplete or unsupported sampling parameters"),
+        };
+        if trim[0] >= seconds.unsigned_abs().saturating_sub(trim[1]) {
+            return Err("trimming removes the whole fixing");
+        }
+        let mut ops = ops.peekable();
+        let places = if let Some(round) = ops.next_if(|op| op.op == key(b"operator", b"round")) {
+            if round.params.len() != 2 || named(param(round, b"mode")?)? != b"nearest" {
+                return Err("unsupported rounding parameters");
             }
+            let places = whole(param(round, b"places")?)?;
+            Some(u32::try_from(places).map_err(|_| "rounding places out of range")?)
+        } else {
+            None
+        };
+        // A monotone rounding commutes with min/max. Preserve half-grid
+        // ambiguity when the terminal comparison is pulled back through it.
+        let mut end_ms = end_ms;
+        let running = if let Some(extreme) = ops.next() {
+            let up = if extreme.op == key(b"operator", b"running_max") {
+                true
+            } else if extreme.op == key(b"operator", b"running_min") {
+                false
+            } else {
+                return Err("unsupported observation operator");
+            };
+            if extreme.params.len() != 3 || param(extreme, b"end")? != param(mean, b"end")? {
+                return Err("inconsistent running window");
+            }
+            let ParamValue::Instant { value } = param(extreme, b"start")? else {
+                return Err("running window start is not an instant");
+            };
+            let start = instant_ns(value)?;
+            let end = i128::from(end_ms) * 1_000_000;
+            let (first, last) = match named(param(extreme, b"interval")?)? {
+                b"start_closed_end_open" => (start, end - 1),
+                b"start_open_end_closed" => (start.checked_add(1).ok_or("start overflow")?, end),
+                _ => return Err("unsupported running interval"),
+            };
+            // Evaluation instants are whole UTC seconds. The extrema cache
+            // indexes by the first observation of each evaluation window.
+            let first_tick =
+                first.div_euclid(1_000_000_000) + i128::from(first.rem_euclid(1_000_000_000) != 0);
+            let last_tick = last.div_euclid(1_000_000_000);
+            if first_tick > last_tick {
+                return Err("empty running window");
+            }
+            end_ms = i64::try_from(last_tick * 1000).map_err(|_| "running end overflow")?;
+            let offset = i128::from(closure == Closure::StartOpenEndClosed) * 1000;
+            let first_sample = first_tick * 1000 - i128::from(duration) + offset;
+            Some((
+                up,
+                i64::try_from(first_sample).map_err(|_| "running start overflow")?,
+            ))
+        } else {
+            None
         };
         if ops.next().is_some() {
-            return Err("the head has no law for a third operator");
+            return Err("unsupported operator after running statistic");
         }
         Ok(Self {
             end_ms,
             seconds,
             closure,
             places,
+            trim,
+            running,
         })
     }
 
@@ -594,9 +666,10 @@ impl Path {
             // `t >= from + 1000` and `t <= at_ms`.
             // classified(wire_fact): consecutive whole seconds are 1,000 ms apart
             let (sum, count) = match self.values.range(..(from + 1000)).next_back() {
-                Some((_, lo)) if hi.ret_count >= lo.ret_count => {
-                    ((hi.sum_sq_ret - lo.sum_sq_ret).max(0.0), hi.ret_count - lo.ret_count)
-                }
+                Some((_, lo)) if hi.ret_count >= lo.ret_count => (
+                    (hi.sum_sq_ret - lo.sum_sq_ret).max(0.0),
+                    hi.ret_count - lo.ret_count,
+                ),
                 Some(_) => (0.0, 0),
                 None => (hi.sum_sq_ret, hi.ret_count),
             };
@@ -673,27 +746,41 @@ impl Law {
         let n_window = if last_ms < first_ms {
             0
         } else {
-            u64::try_from((last_ms - first_ms) / sec_ms + 1).map_err(|_| "window length out of range")?
+            u64::try_from((last_ms - first_ms) / sec_ms + 1)
+                .map_err(|_| "window length out of range")?
         };
         // A publisher can start between settlement samples. Its most recent
         // observation supplies the forecast anchor even before the first sample
         // that is eligible to enter the fixing sum.
         let (reference_ms, reference) = path
-            .point_at_or_before(at_ms).map(|(ms,point)|(ms,point.f))
+            .point_at_or_before(at_ms)
+            .map(|(ms, point)| (ms, point.f))
             .into_iter()
-            .chain(path.intermediate.range(..=at_ms).next_back().map(|(&ms,q)|(ms,q_f64(q))))
-            .max_by_key(|(ms,_)|*ms)
+            .chain(
+                path.intermediate
+                    .range(..=at_ms)
+                    .next_back()
+                    .map(|(&ms, q)| (ms, q_f64(q))),
+            )
+            .max_by_key(|(ms, _)| *ms)
             .ok_or("no value of the series by the cut")?;
         let obs_hi = last_ms.min(at_ms);
         let n_observed = path.count_in(first_ms, obs_hi);
         let n_unobserved = n_window - n_observed;
         // An incomplete forecast reads the entire variance history. A completed window only
         // reads its own samples: a dispute outside that window cannot change its mean.
-        let start = if n_unobserved == 0 { first_ms } else { i64::MIN };
+        let start = if n_unobserved == 0 {
+            first_ms
+        } else {
+            i64::MIN
+        };
         let end = if n_unobserved == 0 { last_ms } else { at_ms };
-        if start <= end && path.disputed.range(start..=end).any(|ms| {
-            n_unobserved != 0 || ms.rem_euclid(sec_ms) == 0
-        }) {
+        if start <= end
+            && path
+                .disputed
+                .range(start..=end)
+                .any(|ms| n_unobserved != 0 || ms.rem_euclid(sec_ms) == 0)
+        {
             return Err("contradictory publisher values in fixing evidence");
         }
         if n_unobserved == 0 {
@@ -724,7 +811,8 @@ impl Law {
         let expected_past = if obs_hi < first_ms {
             0
         } else {
-            u64::try_from((obs_hi - first_ms) / sec_ms + 1).map_err(|_| "window length out of range")?
+            u64::try_from((obs_hi - first_ms) / sec_ms + 1)
+                .map_err(|_| "window length out of range")?
         };
         let (observed_sum_f64, shared) = if n_observed == expected_past {
             let f_sum = if n_observed == 0 {
@@ -732,7 +820,8 @@ impl Law {
             } else {
                 path.values.range(first_ms..=obs_hi).map(|(_, p)| p.f).sum()
             };
-            let first_unobs = first_ms + i64::try_from(n_observed).map_err(|_| "count out of range")? * sec_ms;
+            let first_unobs =
+                first_ms + i64::try_from(n_observed).map_err(|_| "count out of range")? * sec_ms;
             // classified(wire_fact): milliseconds in a second
             let start_d = fi(first_unobs - reference_ms) / 1000.0;
             (f_sum, shared_sum_contiguous(start_d, n_unobserved))
@@ -771,7 +860,10 @@ impl Law {
             _ => 0.0,
         };
         let n = f(n_unobserved);
-        let (s2_lo, s2_hi) = ((v_lo * shared / (n * n)).ln_1p(), (v_hi * shared / (n * n)).ln_1p());
+        let (s2_lo, s2_hi) = (
+            (v_lo * shared / (n * n)).ln_1p(),
+            (v_hi * shared / (n * n)).ln_1p(),
+        );
         Ok(Self {
             program: program.clone(),
             n_window,
@@ -1242,8 +1334,19 @@ impl Head {
         }
     }
 
-    pub fn observe_market(&mut self, view: &view::Folded, step: &intake::FoldOutcome) -> Result<(), String> {
-        self.public.record(view, &step.events, step.cut, step.stamp, &self.paths, &self.units)
+    pub fn observe_market(
+        &mut self,
+        view: &view::Folded,
+        step: &intake::FoldOutcome,
+    ) -> Result<(), String> {
+        self.public.record(
+            view,
+            &step.events,
+            step.cut,
+            step.stamp,
+            &self.paths,
+            &self.units,
+        )
     }
 
     /// A publisher's whole seconds enter the fixing. Intermediate ticks condition the
@@ -1264,7 +1367,8 @@ impl Head {
             return Ok(());
         };
         let ns = instant_ns(at)?;
-        let at_ms = i64::try_from(ns.div_euclid(1_000_000)).map_err(|_| "an instant out of range")?;
+        let at_ms =
+            i64::try_from(ns.div_euclid(1_000_000)).map_err(|_| "an instant out of range")?;
         let series = Series {
             publisher: key(PUBLISHER, quantity.id().registry()),
             id: quantity.id().code().to_vec(),
@@ -1273,7 +1377,10 @@ impl Head {
         if party == series.publisher {
             if ns.rem_euclid(1_000_000) == 0 {
                 self.bind(event, &series, unit);
-                self.paths.entry(series).or_default().note(at_ms, &unit.quantity(value));
+                self.paths
+                    .entry(series)
+                    .or_default()
+                    .note(at_ms, &unit.quantity(value));
             }
         } else if let Some(stat) = statistic(stream_label) {
             let program = Program {
@@ -1281,6 +1388,8 @@ impl Head {
                 seconds: stat.seconds,
                 closure: stat.closure,
                 places: stat.places,
+                trim: [0, 0],
+                running: None,
             };
             self.bind(event, &series, unit);
             self.pending.push((series, program, unit.quantity(value)));
@@ -1387,9 +1496,10 @@ impl Head {
         let at_ms = i64::try_from(instant_ns(at)?.div_euclid(1_000_000))
             .map_err(|_| "an instant out of range")?;
         let law = Law::at(&program, path, at_ms)?;
+        let statistic = statistic::Statistic::at(path, &law, at_ms, program.trim, program.running)?;
         let phase = law.reference_ms.rem_euclid(1000);
         let lead_ms = program.last_second_ms() - (law.reference_ms - phase);
-        let stratum = if lead_ms <= 0 {
+        let stratum = if lead_ms <= 0 || !statistic.arithmetic() {
             Stratum::new(0, 0, 0)
         } else {
             let k = octave(lead_ms);
@@ -1414,8 +1524,7 @@ impl Head {
             agreement,
             trigger: None,
             market: BTreeMap::new(),
-            statistic: statistic::Statistic::default(),
-            inferred_schedule: None,
+            statistic,
             risk,
         })
     }
@@ -1480,14 +1589,22 @@ impl Head {
         // The market read can advance while the custody prefix stays fixed.
         let at = &view::terms::utc_from_wall_ns(issued.wall_ns);
         if view.cut_u64() != scoped.cut
-            || view.last_stamp().is_none_or(|stamp| stamp.monotonic_ns > issued.monotonic_ns)
-            || scoped.menus.iter().any(|menu| menu.cut != scoped.cut || menu.at != issued || menu.now != *at)
+            || view
+                .last_stamp()
+                .is_none_or(|stamp| stamp.monotonic_ns > issued.monotonic_ns)
+            || scoped
+                .menus
+                .iter()
+                .any(|menu| menu.cut != scoped.cut || menu.at != issued || menu.now != *at)
         {
             return Err("observation: market and menu disagree on decision cut or clock".into());
         }
         let mut readings: BTreeMap<Key, Vec<&LoweredClaim>> = BTreeMap::new();
         for claim in &lowered.claims {
-            readings.entry(claim_key(&claim.claim)).or_default().push(claim);
+            readings
+                .entry(claim_key(&claim.claim))
+                .or_default()
+                .push(claim);
         }
         let mut seen = std::collections::BTreeSet::new();
         let mut fixings = Fixings::new();
@@ -1498,9 +1615,6 @@ impl Head {
         let mut dependencies = BTreeMap::new();
         let mut by_engine = BTreeMap::new();
         let drivers = self.public.at(view, &self.units);
-        let series_index =
-            drivers::hypothesis::SeriesIndex::build(&self.paths, &self.units, &self.agreement);
-        let has_decls = self.public.has_declarations();
         let mut joint = Joint::default();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
@@ -1510,7 +1624,8 @@ impl Head {
                 continue;
             }
             let settlement = &claim.settlement;
-            if settlement.origin != claim.origin || settlement.listing != *listing_key
+            if settlement.origin != claim.origin
+                || settlement.listing != *listing_key
                 || settlement.cut > scoped.cut
             {
                 return Err("observation: foreign or future settlement".into());
@@ -1523,50 +1638,17 @@ impl Head {
                 None => &[],
             };
             let measured_award = settlement.measurement();
-            let mut predicted = if !series_index.is_empty()
-                && measured_award.is_none_or(|award| matches!(
-                    award.pays_on, view::terms::PaysOn::Determination(_)))
-                && !candidates.iter().any(|c| c.observation_term.is_some())
-            {
-                let scale = if let reading::outcome::Law::Complement { full, measured: None } = &settlement.law {
-                    candidates.iter().all(|c| c.basis.is_none()).then_some(full)
-                } else {
-                    None
-                };
-                // Zero-clone fast-path filter: skip view.listing(&id) param clones on 150k+
-                // non-fixing binary markets when declarations were already indexed by Public.
-                let eligible = if !has_decls {
-                    scale.is_some() || measured_award.is_some()
-                } else if scale.is_some() {
-                    self.public.is_asset_price_listing(listing_key)
-                } else if measured_award.is_some() {
-                    self.public.has_fixing_hint(listing_key)
-                } else {
-                    false
-                };
-                if eligible {
-                    let id = exact::name::Agreement::of(exact::name::Scoped::of(&listing_key.0, &listing_key.1));
-                    view.listing(&id).and_then(|listing| {
-                        drivers::hypothesis::read(&listing, &series_index, measured_award.is_some(), scale)
-                    })
-                } else {
-                    None
+            let pricing::Pricing {
+                fixing,
+                regions,
+                authorities,
+            } = match pricing::bind(listing_key, measured_award, candidates) {
+                Ok(pricing) => pricing,
+                Err(why) => {
+                    refuse(why);
+                    continue;
                 }
-            } else {
-                None
             };
-            let prediction = predicted.as_mut().and_then(|p|p.regions.take());
-            let forecast_fixing=predicted.as_ref().map(|p|&p.fixing);
-            let pricing::Pricing { fixing, regions, authorities } =
-                match (forecast_fixing,prediction) {
-                    (Some(fixing),Some(regions)) => pricing::Pricing{fixing,regions,authorities:Vec::new()},
-                    _=>match pricing::bind(listing_key, measured_award, candidates,forecast_fixing) {
-                    Ok(p) => p,
-                    Err(why) => {
-                        refuse(why);
-                        continue;
-                    }
-                }};
             let mut auth_err = 0.0;
             let mut measured = true;
             for authority in authorities {
@@ -1586,7 +1668,7 @@ impl Head {
                 let name = format!("obs {reader_version} {kind}");
                 let next = u64::try_from(kinds.len()).map_err(|_| "kinds")?;
                 kinds.entry(name).or_insert(next);
-                auth_err += drivers::measurement_error(*disagreements,*pairs);
+                auth_err += drivers::measurement_error(*disagreements, *pairs);
             }
             if !measured {
                 refuse("observation: invalid fixing or program evidence");
@@ -1608,12 +1690,12 @@ impl Head {
                 }
             };
             let series = Series::of_fixing(fixing);
-            let path = self.paths.get(&series).ok_or("observation: priced series missing")?;
-            if let Some(p)=predicted.as_ref() {
-                calibrated.statistic=statistic::Statistic::at(path,&calibrated.law,at_ms,p.tail,p.running_maximum)?;
-                calibrated.inferred_schedule=Some((claim.origin.clone(),listing_key.0.clone()));
-            }
-            let (engines,mut guards) = drivers.condition(&series,&mut calibrated,&regions.knots)?;
+            let path = self
+                .paths
+                .get(&series)
+                .ok_or("observation: priced series missing")?;
+            let (engines, mut guards) =
+                drivers.condition(&series, &mut calibrated, &regions.knots)?;
             let bounds = match region_resolution_bounds(&regions, &calibrated, auth_err) {
                 Ok(b) => b,
                 Err(why) => {
@@ -1621,10 +1703,18 @@ impl Head {
                     continue;
                 }
             };
-            if bounds.iter().any(|(_, (lo,hi))| lo.is_positive() || *hi != Q::one()) {
+            if bounds
+                .iter()
+                .any(|(_, (lo, hi))| lo.is_positive() || *hi != Q::one())
+            {
                 if calibrated.law.n_observed < calibrated.law.n_window {
                     let branches = if calibrated.statistic.arithmetic() {
-                        let (_, scale) = match regions::reference_tick(&view.market, &series, path, &calibrated.law) {
+                        let (_, scale) = match regions::reference_tick(
+                            &view.market,
+                            &series,
+                            path,
+                            &calibrated.law,
+                        ) {
                             Ok(reference) => reference,
                             Err(why) => {
                                 refuse(why);
@@ -1632,7 +1722,14 @@ impl Head {
                             }
                         };
                         scales.insert(series.clone(), scale.clone());
-                        match regions::compile(path, &series, &calibrated.law, &regions, at_ms, &scale) {
+                        match regions::compile(
+                            path,
+                            &series,
+                            &calibrated.law,
+                            &regions,
+                            at_ms,
+                            &scale,
+                        ) {
                             Ok(branches) => branches,
                             Err(why) => {
                                 refuse(why);
@@ -1643,7 +1740,7 @@ impl Head {
                         Vec::new()
                     };
                     if branches.is_empty() {
-                        match regions::publication(&view.market,&series,path,&calibrated.law) {
+                        match regions::publication(&view.market, &series, path, &calibrated.law) {
                             Ok(guard) => guards.push(guard),
                             Err(why) => {
                                 refuse(why);
@@ -1651,7 +1748,7 @@ impl Head {
                             }
                         }
                     } else {
-                        fixings.insert((claim.origin.clone(),listing_key.clone()), branches);
+                        fixings.insert((claim.origin.clone(), listing_key.clone()), branches);
                     }
                 }
                 let name = String::from_utf8_lossy(&series.publisher.1).into_owned();
@@ -1660,12 +1757,16 @@ impl Head {
                     *by_engine.entry(engine).or_default() += 1;
                 }
                 if !guards.is_empty() {
-                    dependencies.insert((claim.origin.clone(),listing_key.clone()),guards);
+                    dependencies.insert((claim.origin.clone(), listing_key.clone()), guards);
                 }
             }
             joint.add(
-                series, calibrated, std::slice::from_ref(&claim.origin),
-                listing_key.clone(), regions, auth_err,
+                series,
+                calibrated,
+                std::slice::from_ref(&claim.origin),
+                listing_key.clone(),
+                regions,
+                auth_err,
             );
             for (resolution, (lower, upper)) in bounds {
                 if !lower.is_positive() && upper == Q::one() {
@@ -1678,11 +1779,37 @@ impl Head {
                 });
             }
         }
-        let mut conditional = joint.conditional(&fixings, &scales, issued, view.clock_bound_ns(), &mut refuse);
+        let mut conditional = joint.conditional(
+            &fixings,
+            &scales,
+            issued,
+            view.clock_bound_ns(),
+            &mut refuse,
+        );
         joint.extend(&mut laws, &mut refuse);
-        drivers.transport(lowered, scoped, &mut laws, &mut dependencies, &mut by_engine, &mut refuse);
-        super::upstream::cross::project(scoped, &mut laws, &mut dependencies, &mut conditional, refuse);
-        Ok(Forecast { conditional, credal: CredalSet { laws }, refusals, regions: fixings, dependencies, by_engine })
+        drivers.transport(
+            lowered,
+            scoped,
+            &mut laws,
+            &mut dependencies,
+            &mut by_engine,
+            &mut refuse,
+        );
+        super::upstream::cross::project(
+            scoped,
+            &mut laws,
+            &mut dependencies,
+            &mut conditional,
+            refuse,
+        );
+        Ok(Forecast {
+            conditional,
+            credal: CredalSet { laws },
+            refusals,
+            regions: fixings,
+            dependencies,
+            by_engine,
+        })
     }
 }
 
@@ -1892,11 +2019,8 @@ pub struct Calibrated {
     trigger: Option<super::upstream::Lognormal>,
     /// Keyed by the raw model boundary after contractual rounding. Joint
     /// projection uses each knot's smile even when a different claim added it.
-    pub(super) market: BTreeMap<u64,super::upstream::Lognormal>,
+    pub(super) market: BTreeMap<u64, super::upstream::Lognormal>,
     statistic: statistic::Statistic,
-    // All strikes determined by one publisher, sample program and collection
-    // procedure at this issuer share a single possible misreading of that rule.
-    inferred_schedule:Option<(String,Vec<u8>)>,
     pub law: Law,
     pub stratum: Stratum,
     pub agreement: Agreement,
@@ -1917,7 +2041,9 @@ impl Calibrated {
         let variance = ((rate * residual).ln_1p().max(0.0), law.s2_hi);
         use super::upstream::Lognormal;
         let model = match (low, high) {
-            (Some(l), Some(h)) if l.is_positive() => Lognormal::new((q_f64(l), q_f64(h)), variance)?,
+            (Some(l), Some(h)) if l.is_positive() => {
+                Lognormal::new((q_f64(l), q_f64(h)), variance)?
+            }
             (Some(l), None) => Lognormal::above(q_f64(l), variance)?,
             (_, Some(h)) => Lognormal::below(q_f64(h), variance)?,
             _ => return Err("trigger has no informative price bound"),
@@ -1933,14 +2059,10 @@ impl Calibrated {
         if self.law.n_observed == self.law.n_window {
             return Q::zero();
         }
-        down(drivers::jump_mass(self.law.exposure_seconds, self.stratum.trials))
-    }
-
-    pub(super) fn schedule_risk(&self) -> Option<(&(String,Vec<u8>),Q)> {
-        self.inferred_schedule.as_ref().map(|key|(key,up(drivers::SCHEDULE_RISK)))
-    }
-    pub(super) fn statistic_key(&self) -> StatisticKey {
-        self.statistic.key()
+        down(drivers::jump_mass(
+            self.law.exposure_seconds,
+            self.stratum.trials,
+        ))
     }
 
     /// The chance the series as recorded disagrees with the publication the fixing is taken
@@ -1972,16 +2094,23 @@ impl Calibrated {
                 exact::num::Cmp::Less => (1.0, 1.0),
                 exact::num::Cmp::Greater => (0.0, 0.0),
                 exact::num::Cmp::Equal if self.law.program.places.is_none() => {
-                    if strict { (0.0, 0.0) } else { (1.0, 1.0) }
+                    if strict {
+                        (0.0, 0.0)
+                    } else {
+                        (1.0, 1.0)
+                    }
                 }
                 // Only a rounding boundary leaves either neighbour admissible.
                 exact::num::Cmp::Equal => (0.0, 1.0),
             }
         } else {
             let boundary = q_f64(&c);
-            let market = self.trigger.or_else(|| self.market.get(&boundary.to_bits()).copied());
-            let model = self.statistic.forecast(&self.law,market,boundary)?;
-            self.stratum.calibrated(model.0, model.1, self.law.exposure_seconds, self.risk)
+            let market = self
+                .trigger
+                .or_else(|| self.market.get(&boundary.to_bits()).copied());
+            let model = self.statistic.forecast(&self.law, market, boundary)?;
+            self.stratum
+                .calibrated(model.0, model.1, self.law.exposure_seconds, self.risk)
         };
         Ok((down(lo), up(hi)))
     }
