@@ -596,8 +596,11 @@ def point(target):
         staged.unlink()
     staged.symlink_to(target)
     os.replace(staged, link)
-def restart_and_check(target):
-    sh('systemctl', 'restart', 'semarb-desk')
+def switch_and_check(target, warm):
+    if warm:
+        sh('systemctl', 'reload', 'semarb-desk')
+    else:
+        sh('systemctl', 'restart', 'semarb-desk')
     deadline = time.monotonic() + 240
     pid = None
     while True:
@@ -617,16 +620,21 @@ def restart_and_check(target):
             raise RuntimeError(f'no current priced decision: {status}')
         time.sleep(1)
 
+old_pid = previous['desk']['MainPID']
+warm = old_pid != '0' and (before / 'handoff.py').is_file()
 point(release)
 try:
-    status = restart_and_check(release)
+    status = switch_and_check(release, warm)
     refused = None
 except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
     refused = str(error)
 if refused is not None:
     point(before)
+    current_pid = health['show']('semarb-desk')['MainPID']
+    if old_pid != '0' and old_pid == current_pid:
+        raise SystemExit(f'standby rejected before transfer, prior writer retained: {refused}')
     try:
-        restored = restart_and_check(before)
+        restored = switch_and_check(before, False)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
         raise SystemExit(f'{sha} failed: {refused}; rollback to {before} also unavailable: {error}')
     raise SystemExit(f'{sha} failed: {refused}; restored {before} at {restored["last"]}')
