@@ -10,7 +10,7 @@ use view::StreamBook;
 /// `bids` and `asks` (cleared first); [`NO_BOOK`] where the socket no longer holds it;
 /// [`NOT_INTEGER`] where a figure is no 64-bit decimal; [`NO_SEQUENCE`] where the venue states
 /// none.
-pub fn cell_of<'a>(book: &StreamBook, receipt: u64, stamp: Stamp, bids: &'a mut Vec<(i64, i64)>, asks: &'a mut Vec<(i64, i64)>) -> CellBook<'a> {
+pub fn cell_of<'a>(book: &StreamBook, receipt: u64, stamp: Stamp, stream_id: u64, bids: &'a mut Vec<(i64, i64)>, asks: &'a mut Vec<(i64, i64)>) -> CellBook<'a> {
     let (book_sequence, unsequenced) = match book.last_sequence {
         Some(sequence) => (sequence, 0),
         None => (0, NO_SEQUENCE),
@@ -35,6 +35,7 @@ pub fn cell_of<'a>(book: &StreamBook, receipt: u64, stamp: Stamp, bids: &'a mut 
         epoch: book.epoch,
         wall_ns: stamp.wall_ns,
         monotonic_ns: stamp.monotonic_ns,
+        stream_id,
         bid_scales,
         ask_scales,
         flags: flags | unsequenced,

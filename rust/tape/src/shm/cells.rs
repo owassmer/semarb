@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use super::changes::ChangesWriter;
 use super::{invalid, to_u64, Map};
 
 // classified(wire_fact): the book cells' magic, "SMBCELL2" read as a little-endian word
@@ -76,6 +77,18 @@ const D_NAME: usize = 88;
 const D_NAME_OFFSET: usize = 96;
 // classified(wire_fact): slot word offset of the receipt's monotonic stamp in nanoseconds
 const D_MONOTONIC: usize = 104;
+// classified(wire_fact): slot word offset of the tape's stream id of the socket that wrote the slot
+const D_STREAM: usize = 112;
+// A series slot keeps its value in the words a book slot keeps its sequence, epoch and scales in;
+// its sequence, receipt, stamps, stream and name are the shared words.
+// classified(wire_fact): series slot word offset of the series' value
+const S_VALUE: usize = 8;
+// classified(wire_fact): series slot word offset of the publisher's own time for the value
+const S_VALID: usize = 24;
+// classified(wire_fact): series slot word offset of the value's scale and flags
+const S_SCALE: usize = 40;
+// classified(wire_fact): the first byte of a series' name, which begins no origin's name, so a series and a book never share a name
+const SERIES_NAME: u8 = 1;
 // classified(wire_fact): bytes of one level, a price word and a quantity word
 const LEVEL: usize = 16;
 // classified(wire_fact): a name segment's length in bytes; a longer name has a segment of its own length
@@ -86,17 +99,26 @@ const LEVEL_SEGMENT: usize = 1 << 28;
 const FIRST_DEPTH: usize = 8;
 // classified(measured_machine): segment files a kind may have: 16 TiB of levels and 2^32 slots (the slot number's width), past any machine's memory, so the machine is the bound
 const SEGMENTS: usize = 1 << 16;
+// classified(estimated_band): entries the change feed holds: about 20 s of the 50,000 changes a second a live tape's opening walk makes, 128 MiB of shared memory
+const CHANGES: usize = 1 << 20;
 
 // classified(wire_fact): flag bit, the book is retired, halted or ended
 /// There is no book: the socket no longer holds it, its listing ended, or its venue halted it.
 pub const NO_BOOK: u8 = 2;
 // classified(wire_fact): flag bit, a figure of the book is no 64-bit decimal
-/// A figure of the book is no decimal 64 bits hold, so the slot carries no levels; the book is
-/// read from the fold's exact ladder instead.
+/// A figure of the book is no decimal 64 bits hold, so the slot carries no levels; the book's
+/// exact figures are the socket's frames on the tape.
 pub const NOT_INTEGER: u8 = 4;
 // classified(wire_fact): flag bit, the venue states no sequence for the book
 /// The venue states no sequence for the book; the cell's sequence word is 0 and means nothing.
 pub const NO_SEQUENCE: u8 = 8;
+// classified(wire_fact): flag bit, the publisher states no time for the value
+/// The publisher states no time for the value; the slot's valid time is 0 and means nothing.
+pub const NO_VALID_TIME: u8 = 16;
+// classified(wire_fact): flag bit, no socket's stream wrote the slot
+/// No socket's stream wrote the slot (an origin's mark, a value a step stated): its stream word is
+/// 0 and means nothing.
+pub const NO_STREAM: u8 = 32;
 
 /// One book's state as its writer publishes it.
 pub struct CellBook<'a> {
@@ -107,6 +129,9 @@ pub struct CellBook<'a> {
     /// place it among the world's events, monotonic time for its age and any deadline.
     pub wall_ns: u64,
     pub monotonic_ns: u64,
+    /// The tape's stream id of the socket whose frames the book was read from ([`NO_STREAM`]
+    /// where none).
+    pub stream_id: u64,
     /// Each side's decimal units: a price is a whole number of 10^-scale.
     pub bid_scales: (u8, u8),
     pub ask_scales: (u8, u8),
@@ -127,6 +152,8 @@ pub struct CellRead {
     /// The wall-clock and monotonic stamps of the receipt that changed the book.
     pub wall_ns: u64,
     pub monotonic_ns: u64,
+    /// The tape's stream id of the socket whose frames the book was read from.
+    pub stream_id: u64,
     pub bid_scales: (u8, u8),
     pub ask_scales: (u8, u8),
     pub flags: u8,
@@ -230,8 +257,9 @@ struct Alloc {
     levels: Cursor,
 }
 
-/// Book cells, written by every socket that holds a book and by the lane's marks. Shared by the
-/// threads of the process that writes them.
+/// Book cells, written by every socket that holds a book and by the lane's marks, with the change
+/// feed beside them that every writer publishes its changes to ([`super::changes`]). Shared by
+/// the threads of the process that writes them.
 pub struct Cells {
     header: Shared,
     _file: File,
@@ -239,12 +267,15 @@ pub struct Cells {
     names: Segments,
     levels: Segments,
     alloc: Mutex<Alloc>,
+    changes: ChangesWriter,
 }
 
 impl Cells {
-    /// A new set of book cells at `path` for the writer's run `run`. Every file is sparse: a
-    /// slot, a name or a level takes memory once it is written.
+    /// A new set of book cells at `path` for the writer's run `run`, and their change feed beside
+    /// them (the same name with the extension `changes`). Every file is sparse: a slot, a name, a
+    /// level or an entry takes memory once it is written.
     pub fn create(path: &Path, run: u64) -> io::Result<Self> {
+        let changes = ChangesWriter::create(&path.with_extension("changes"), CHANGES, run)?;
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).mode(0o644).open(path)?;
         file.set_len(to_u64(B_HEADER))?;
         let header = Map::of(&file, B_HEADER, true)?;
@@ -258,7 +289,13 @@ impl Cells {
             names: Segments::new(path, 'n'),
             levels: Segments::new(path, 'l'),
             alloc: Mutex::new(Alloc::default()),
+            changes,
         })
+    }
+
+    /// The change feed every writer of these cells publishes its changes to, a receipt's together.
+    pub fn changes(&self) -> &ChangesWriter {
+        &self.changes
     }
 
     fn lock(&self) -> MutexGuard<'_, Alloc> {
@@ -348,9 +385,10 @@ impl Cells {
         }
     }
 
-    /// Publish `book` as the state of `slot`, every level of it. Only the slot's one writer
-    /// calls this. A book deeper than its region moves to a new region twice as deep.
-    pub fn write(&self, slot: u32, book: &CellBook<'_>) -> io::Result<()> {
+    /// Publish `book` as the state of `slot`, every level of it, and say the slot's sequence after
+    /// it. Only the slot's one writer calls this. A book deeper than its region moves to a new
+    /// region twice as deep, in the same publication.
+    pub fn write(&self, slot: u32, book: &CellBook<'_>) -> io::Result<u64> {
         let (map, base) = self.desc(slot);
         let word = |offset: usize| map.atomic_u64(base + offset);
         let need = book.bids.len().max(book.asks.len());
@@ -379,6 +417,7 @@ impl Cells {
         word(D_EPOCH).store(book.epoch, Ordering::Relaxed);
         word(D_WALL).store(book.wall_ns, Ordering::Relaxed);
         word(D_MONOTONIC).store(book.monotonic_ns, Ordering::Relaxed);
+        word(D_STREAM).store(book.stream_id, Ordering::Relaxed);
         word(D_SCALES).store(scales_word(book.bid_scales, book.ask_scales, book.flags), Ordering::Relaxed);
         word(D_COUNTS).store(counts_word(book.bids.len(), book.asks.len()), Ordering::Relaxed);
         word(D_REGION).store(region, Ordering::Relaxed);
@@ -394,7 +433,7 @@ impl Cells {
         }
         // Every word is in place before the even sequence that publishes them.
         seq.store(at.wrapping_add(2), Ordering::Release);
-        Ok(())
+        Ok(at.wrapping_add(2))
     }
 
     /// The book of `slot` has ended: its listing will trade no more. A reader shows no book there
@@ -405,27 +444,64 @@ impl Cells {
     }
 
     /// The listing `code` in `registry` has ended: every origin's book of it reads as no book
-    /// from now on, a slot named for it later included.
-    pub fn end_listing(&self, registry: &[u8], code: &[u8]) {
+    /// from now on, a slot named for it later included. The slots it ended now.
+    pub fn end_listing(&self, registry: &[u8], code: &[u8]) -> Vec<u32> {
         let mut alloc = self.lock();
         let listing = (registry.to_vec(), code.to_vec());
-        if let Some(slots) = alloc.by_listing.get(&listing) {
-            for slot in slots {
-                self.end(*slot);
-            }
+        let ended = match alloc.by_listing.get(&listing) {
+            Some(slots) => slots.clone(),
+            None => Vec::new(),
+        };
+        for slot in &ended {
+            self.end(*slot);
         }
         alloc.ended.insert(listing);
+        ended
     }
 
     /// Publish `origin`'s state: its epoch, and whether it is in maintenance, while which a
-    /// reader shows no book of the origin. Only one thread publishes origins' states.
-    pub fn origin(&self, origin: &str, epoch: u64, in_maintenance: bool) -> io::Result<()> {
+    /// reader shows no book of the origin. Only one thread publishes origins' states. The origin's
+    /// slot, and its sequence after.
+    pub fn origin(&self, origin: &str, epoch: u64, in_maintenance: bool) -> io::Result<(u32, u64)> {
         let slot = {
             let mut alloc = self.lock();
             self.intern(&mut alloc, name_of(origin, b"", b""), None)?
         };
-        let flags = if in_maintenance { NO_BOOK } else { 0 };
-        self.write(slot, &CellBook { book_sequence: 0, receipt: 0, epoch, wall_ns: 0, monotonic_ns: 0, bid_scales: (0, 0), ask_scales: (0, 0), flags, bids: &[], asks: &[] })
+        let flags = if in_maintenance { NO_BOOK | NO_STREAM } else { NO_STREAM };
+        let seq = self.write(slot, &CellBook { book_sequence: 0, receipt: 0, epoch, wall_ns: 0, monotonic_ns: 0, stream_id: 0, bid_scales: (0, 0), ask_scales: (0, 0), flags, bids: &[], asks: &[] })?;
+        Ok((slot, seq))
+    }
+
+    /// The slot of a series, by its party's and its quantity's registry and code and its label:
+    /// the same slot for the life of the files, interned and published to readers the first time
+    /// the series is named. The label tells apart the series one party publishes of one quantity
+    /// (a volatility's bid, ask and mark; one statistic over two windows).
+    pub fn series(&self, party: (&[u8], &[u8]), quantity: (&[u8], &[u8]), label: &[u8]) -> io::Result<u32> {
+        let name = series_name(party, quantity, label);
+        let mut alloc = self.lock();
+        self.intern(&mut alloc, name, None)
+    }
+
+    /// Publish `value` as the latest of `slot`'s series, and say the slot's sequence after it.
+    /// Only the slot's one writer calls this.
+    pub fn write_series(&self, slot: u32, value: &SeriesValue) -> u64 {
+        let (map, base) = self.desc(slot);
+        let word = |offset: usize| map.atomic_u64(base + offset);
+        let seq = word(D_SEQ);
+        let at = seq.load(Ordering::Relaxed);
+        seq.store(at.wrapping_add(1), Ordering::Relaxed);
+        // The odd sequence is visible before any word of the value changes.
+        fence(Ordering::Release);
+        word(S_VALUE).store(value.value.cast_unsigned(), Ordering::Relaxed);
+        word(S_SCALE).store(u64::from_le_bytes([value.scale, value.flags, 0, 0, 0, 0, 0, 0]), Ordering::Relaxed);
+        word(S_VALID).store(value.valid_ns, Ordering::Relaxed);
+        word(D_RECEIPT).store(value.receipt, Ordering::Relaxed);
+        word(D_WALL).store(value.wall_ns, Ordering::Relaxed);
+        word(D_MONOTONIC).store(value.monotonic_ns, Ordering::Relaxed);
+        word(D_STREAM).store(value.stream_id, Ordering::Relaxed);
+        // Every word is in place before the even sequence that publishes them.
+        seq.store(at.wrapping_add(2), Ordering::Release);
+        at.wrapping_add(2)
     }
 }
 
@@ -520,6 +596,56 @@ impl CellsReader {
         self.by_name.get(&name).copied()
     }
 
+    /// The slot of a series, once a writer has named it.
+    pub fn series(&mut self, party: (&[u8], &[u8]), quantity: (&[u8], &[u8]), label: &[u8]) -> Option<u32> {
+        let name = series_name(party, quantity, label);
+        if let Some(slot) = self.by_name.get(&name) {
+            return Some(*slot);
+        }
+        self.refresh();
+        self.by_name.get(&name).copied()
+    }
+
+    /// Copy the value of `slot`'s series into `out`, consistent as of one publication. `false`
+    /// when no writer has published it yet.
+    pub fn read_series(&mut self, slot: u32, out: &mut SeriesValue) -> bool {
+        if u64::from(slot) >= self.known {
+            self.refresh();
+            if u64::from(slot) >= self.known {
+                return false;
+            }
+        }
+        let at_slot = usize::try_from(slot).expect("u32 fits usize");
+        let at = (at_slot % SLOTS_PER_SEGMENT) * DESC;
+        let Some(desc) = segment_of(&mut self.slots, &self.base, 'd', at_slot / SLOTS_PER_SEGMENT) else { return false };
+        loop {
+            let before = desc.atomic_u64(at + D_SEQ).load(Ordering::Acquire);
+            if before == 0 {
+                return false;
+            }
+            if before & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let word = |offset: usize| desc.atomic_u64(at + offset).load(Ordering::Relaxed);
+            let scale = word(S_SCALE).to_le_bytes();
+            out.value = word(S_VALUE).cast_signed();
+            out.scale = scale[0];
+            out.flags = scale[1];
+            out.valid_ns = word(S_VALID);
+            out.receipt = word(D_RECEIPT);
+            out.wall_ns = word(D_WALL);
+            out.monotonic_ns = word(D_MONOTONIC);
+            out.stream_id = word(D_STREAM);
+            // Every word above was read before the sequence is read again.
+            fence(Ordering::Acquire);
+            if desc.atomic_u64(at + D_SEQ).load(Ordering::Relaxed) == before {
+                out.seq = before;
+                return true;
+            }
+        }
+    }
+
     /// The flags of an origin's slot as last published.
     fn origin_flags(&mut self, slot: usize) -> u8 {
         let Some(desc) = segment_of(&mut self.slots, &self.base, 'd', slot / SLOTS_PER_SEGMENT) else { return 0 };
@@ -574,6 +700,7 @@ impl CellsReader {
             out.epoch = word(D_EPOCH);
             out.wall_ns = word(D_WALL);
             out.monotonic_ns = word(D_MONOTONIC);
+            out.stream_id = word(D_STREAM);
             out.bid_scales = (scales[0], scales[1]);
             out.ask_scales = (scales[2], scales[3]);
             out.flags = scales[4];
@@ -650,6 +777,7 @@ mod tests {
     impl Drop for Files {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(self.0.with_extension("changes"));
             for kind in ['d', 'n', 'l'] {
                 let mut index = 0;
                 while std::fs::remove_file(segment_path(&self.0, kind, index)).is_ok() {
@@ -666,6 +794,7 @@ mod tests {
             epoch: 3,
             wall_ns: receipt + 1_000,
             monotonic_ns: receipt + 2_000,
+            stream_id: receipt + 3_000,
             bid_scales: (2, 0),
             ask_scales: (2, 0),
             flags: 0,
@@ -691,7 +820,7 @@ mod tests {
         assert!(reader.read(slot, &mut out));
         assert_eq!(out.bids, vec![(280, 142), (270, 10)]);
         assert_eq!(out.asks, vec![(300, 5)]);
-        assert_eq!((out.receipt, out.book_sequence, out.epoch, out.wall_ns, out.monotonic_ns), (9, 90, 3, 1_009, 2_009));
+        assert_eq!((out.receipt, out.book_sequence, out.epoch, out.wall_ns, out.monotonic_ns, out.stream_id), (9, 90, 3, 1_009, 2_009, 3_009));
         assert_eq!((out.bid_scales, out.flags, out.seq), ((2, 0), 0, 2));
         assert!(reader.slot("kalshi", b"kalshi market", b"NONE").is_none());
     }
@@ -829,45 +958,6 @@ mod tests {
     }
 }
 
-// The series file's header and slot words, by byte offset.
-// classified(wire_fact): header word offset of the magic
-const H_MAGIC: usize = 0;
-// classified(wire_fact): header word offset of the slot capacity
-const H_CAPACITY: usize = 8;
-// classified(wire_fact): header word offset of the slots published so far
-const H_SLOTS: usize = 24;
-// classified(wire_fact): header word offset of the writer's run, so a reader sees a replaced file
-const H_RUN: usize = 32;
-// classified(wire_fact): the header's length in bytes
-const HEADER: usize = 64;
-// classified(wire_fact): bytes kept for a series' name: its length word, then its party's and quantity's names
-const NAME: usize = 256;
-// classified(wire_fact): slot word offset of the seqlock sequence
-const S_SEQ: usize = 0;
-
-// Series cells: the latest value of each published series (an index, a reference rate, a
-// price a venue publishes as a series), one slot per series, under the same seqlock.
-// classified(wire_fact): a series file's magic, "SMBSERI1" read as a little-endian word
-const SERIES_MAGIC: u64 = u64::from_le_bytes(*b"SMBSERI1");
-// classified(wire_fact): slot word offset of a series' value
-const V_VALUE: usize = 8;
-// classified(wire_fact): slot word offset of the value's scale and the slot's flags
-const V_SCALE: usize = 16;
-// classified(wire_fact): slot word offset of the publisher's own time for the value
-const V_VALID: usize = 24;
-// classified(wire_fact): slot word offset of the receipt that carried the value
-const V_RECEIPT: usize = 32;
-// classified(wire_fact): slot word offset of the receipt's wall-clock stamp
-const V_WALL: usize = 40;
-// classified(wire_fact): slot word offset of the receipt's monotonic stamp
-const V_MONOTONIC: usize = 48;
-// classified(wire_fact): a series slot's length in bytes
-const SERIES_SLOT: usize = 64;
-
-// classified(wire_fact): flag bit, the publisher states no time for the value
-/// The publisher states no time for the value; the slot's valid time is 0 and means nothing.
-pub const NO_VALID_TIME: u8 = 16;
-
 /// One series' latest value as its writer publishes it: `value` times 10^-`scale`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SeriesValue {
@@ -880,17 +970,19 @@ pub struct SeriesValue {
     /// place it among the world's events, monotonic time for its age and any deadline.
     pub wall_ns: u64,
     pub monotonic_ns: u64,
+    /// The tape's stream id of the socket whose frame stated the value ([`NO_STREAM`] where none).
+    pub stream_id: u64,
     /// The slot's sequence when a reader copied it.
     pub seq: u64,
 }
 
-fn series_bytes(capacity: usize) -> Option<usize> {
-    HEADER.checked_add(capacity.checked_mul(NAME)?)?.checked_add(capacity.checked_mul(SERIES_SLOT)?)
-}
-
-fn series_name(party: (&[u8], &[u8]), quantity: (&[u8], &[u8])) -> Vec<u8> {
-    let mut name = Vec::with_capacity(party.0.len() + party.1.len() + quantity.0.len() + quantity.1.len() + 3);
-    for (i, part) in [party.0, party.1, quantity.0, quantity.1].into_iter().enumerate() {
+/// A series' name among the cells: its party's and quantity's registry and code and its label,
+/// after a first byte no book's name begins with.
+fn series_name(party: (&[u8], &[u8]), quantity: (&[u8], &[u8]), label: &[u8]) -> Vec<u8> {
+    let parts = [party.0, party.1, quantity.0, quantity.1, label];
+    let mut name = Vec::with_capacity(parts.iter().map(|part| part.len() + 1).sum::<usize>() + 1);
+    name.push(SERIES_NAME);
+    for (i, part) in parts.into_iter().enumerate() {
         if i > 0 {
             name.push(0);
         }
@@ -899,185 +991,57 @@ fn series_name(party: (&[u8], &[u8]), quantity: (&[u8], &[u8])) -> Vec<u8> {
     name
 }
 
-fn series_slot_at(capacity: usize, slot: usize) -> usize {
-    HEADER + capacity * NAME + slot * SERIES_SLOT
-}
-
-/// The one writer of a capture's series cells.
-pub struct SeriesWriter {
-    map: Map,
-    _file: File,
-    capacity: usize,
-    slots: HashMap<Vec<u8>, u32>,
-}
-
-impl SeriesWriter {
-    /// A new series file at `path` with room for `capacity` series, for the writer's run `run`.
-    pub fn create(path: &Path, capacity: u32, run: u64) -> io::Result<Self> {
-        let capacity = usize::try_from(capacity).map_err(|_| invalid("capacity"))?;
-        if capacity == 0 {
-            return Err(invalid("a series file holds at least one series"));
-        }
-        let len = series_bytes(capacity).ok_or_else(|| invalid("series region size overflows"))?;
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).mode(0o644).open(path)?;
-        file.set_len(to_u64(len))?;
-        let map = Map::of(&file, len, true)?;
-        map.atomic_u64(H_CAPACITY).store(to_u64(capacity), Ordering::Relaxed);
-        map.atomic_u64(H_SLOTS).store(0, Ordering::Relaxed);
-        map.atomic_u64(H_RUN).store(run, Ordering::Relaxed);
-        map.atomic_u64(H_MAGIC).store(SERIES_MAGIC, Ordering::Release);
-        Ok(Self { map, _file: file, capacity, slots: HashMap::new() })
-    }
-
-    /// The slot of a series, by its party's and its quantity's registry and code: the same slot
-    /// for the file's life, published to readers the first time the series is named.
-    pub fn slot(&mut self, party: (&[u8], &[u8]), quantity: (&[u8], &[u8])) -> io::Result<u32> {
-        let name = series_name(party, quantity);
-        if let Some(slot) = self.slots.get(&name) {
-            return Ok(*slot);
-        }
-        if name.len() + 8 > NAME {
-            return Err(invalid("a series' name is longer than a cell keeps"));
-        }
-        let next = self.slots.len();
-        if next >= self.capacity {
-            return Err(invalid("the series file holds no more series"));
-        }
-        let at = HEADER + next * NAME;
-        self.map.copy_in(at + 8, &name);
-        self.map.atomic_u64(at).store(to_u64(name.len()), Ordering::Relaxed);
-        let slot = u32::try_from(next).map_err(|_| invalid("slot number"))?;
-        self.slots.insert(name, slot);
-        self.map.atomic_u64(H_SLOTS).store(to_u64(next + 1), Ordering::Release);
-        Ok(slot)
-    }
-
-    /// Publish `value` as the latest of `slot`'s series.
-    pub fn write(&self, slot: u32, value: &SeriesValue) {
-        let slot = usize::try_from(slot).expect("u32 fits usize");
-        assert!(slot < self.capacity, "a slot this file has");
-        let base = series_slot_at(self.capacity, slot);
-        let seq = self.map.atomic_u64(base + S_SEQ);
-        let at = seq.load(Ordering::Relaxed);
-        seq.store(at.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
-        let word = |offset: usize, word: u64| self.map.atomic_u64(base + offset).store(word, Ordering::Relaxed);
-        word(V_VALUE, value.value.cast_unsigned());
-        word(V_SCALE, u64::from_le_bytes([value.scale, value.flags, 0, 0, 0, 0, 0, 0]));
-        word(V_VALID, value.valid_ns);
-        word(V_RECEIPT, value.receipt);
-        word(V_WALL, value.wall_ns);
-        word(V_MONOTONIC, value.monotonic_ns);
-        seq.store(at.wrapping_add(2), Ordering::Release);
-    }
-}
-
-/// A reader of a capture's series cells, in any process.
-pub struct SeriesReader {
-    map: Map,
-    _file: File,
-    capacity: usize,
-    run: u64,
-    known: usize,
-    slots: HashMap<Vec<u8>, u32>,
-}
-
-impl SeriesReader {
-    /// Map the series file at `path` for reading.
-    pub fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let len = usize::try_from(file.metadata()?.len()).map_err(|_| invalid("series file size"))?;
-        let map = Map::of(&file, len, false)?;
-        if map.atomic_u64(H_MAGIC).load(Ordering::Acquire) != SERIES_MAGIC {
-            return Err(invalid("not a series file"));
-        }
-        let capacity = usize::try_from(map.atomic_u64(H_CAPACITY).load(Ordering::Relaxed)).map_err(|_| invalid("capacity"))?;
-        if series_bytes(capacity) != Some(len) {
-            return Err(invalid("the series file's size is not its header's"));
-        }
-        let run = map.atomic_u64(H_RUN).load(Ordering::Relaxed);
-        Ok(Self { map, _file: file, capacity, run, known: 0, slots: HashMap::new() })
-    }
-
-    /// The writer's run the file was created for.
-    pub fn run(&self) -> u64 {
-        self.run
-    }
-
-    /// The slot of a series, once its writer has named it.
-    pub fn slot(&mut self, party: (&[u8], &[u8]), quantity: (&[u8], &[u8])) -> Option<u32> {
-        let name = series_name(party, quantity);
-        if let Some(slot) = self.slots.get(&name) {
-            return Some(*slot);
-        }
-        let published = usize::try_from(self.map.atomic_u64(H_SLOTS).load(Ordering::Acquire)).expect("slot count fits usize");
-        while self.known < published.min(self.capacity) {
-            let at = HEADER + self.known * NAME;
-            let len = usize::try_from(self.map.atomic_u64(at).load(Ordering::Relaxed)).expect("name length fits usize");
-            let mut stated = vec![0; len.min(NAME - 8)];
-            self.map.copy_out(at + 8, &mut stated);
-            self.slots.insert(stated, u32::try_from(self.known).expect("slot number fits u32"));
-            self.known += 1;
-        }
-        self.slots.get(&name).copied()
-    }
-
-    /// Copy `slot`'s latest value into `out`, consistent as of one publication. `false` when the
-    /// writer has not published the slot yet.
-    pub fn read(&self, slot: u32, out: &mut SeriesValue) -> bool {
-        let slot = usize::try_from(slot).expect("u32 fits usize");
-        assert!(slot < self.capacity, "a slot this file has");
-        let base = series_slot_at(self.capacity, slot);
-        let seq = self.map.atomic_u64(base + S_SEQ);
-        let word = |offset: usize| self.map.atomic_u64(base + offset).load(Ordering::Relaxed);
-        loop {
-            let before = seq.load(Ordering::Acquire);
-            if before == 0 {
-                return false;
-            }
-            if before & 1 == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let scale = word(V_SCALE).to_le_bytes();
-            out.value = word(V_VALUE).cast_signed();
-            out.scale = scale[0];
-            out.flags = scale[1];
-            out.valid_ns = word(V_VALID);
-            out.receipt = word(V_RECEIPT);
-            out.wall_ns = word(V_WALL);
-            out.monotonic_ns = word(V_MONOTONIC);
-            fence(Ordering::Acquire);
-            if seq.load(Ordering::Relaxed) == before {
-                out.seq = before;
-                return true;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod series_tests {
     use super::*;
 
+    /// A series is a cell like a book: named by party, quantity and label, read in another mapping,
+    /// never confused with a book or with a series that differs by its label alone, and as many as
+    /// its writer names.
     #[test]
-    fn a_series_value_is_read_in_another_mapping_by_its_party_and_quantity() {
-        let file = std::env::temp_dir().join(format!("semarb-series-test-{}", std::process::id()));
-        let mut writer = SeriesWriter::create(&file, 4, 9).expect("create");
-        let brti = writer.slot((b"party", b"cf benchmarks"), (b"quantity", b"BRTI")).expect("slot");
-        let eth = writer.slot((b"party", b"cf benchmarks"), (b"quantity", b"ETHUSD_RTI")).expect("slot");
-        assert_eq!((brti, eth), (0, 1));
-        let mut reader = SeriesReader::open(&file).expect("open");
+    fn a_series_value_is_a_cell_named_by_party_quantity_and_label() {
+        let file = std::env::temp_dir().join(format!("semarb-series-cells-test-{}", std::process::id()));
+        let cells = Cells::create(&file, 9).expect("create");
+        let brti = cells.series((b"party", b"cf benchmarks"), (b"quantity", b"BRTI"), b"BRTI").expect("slot");
+        let bid = cells.series((b"party", b"deribit"), (b"quantity", b"implied volatility"), b"BTC-20DEC26-100000-C bid").expect("slot");
+        let ask = cells.series((b"party", b"deribit"), (b"quantity", b"implied volatility"), b"BTC-20DEC26-100000-C ask").expect("slot");
+        let book = cells.slot("kalshi", b"kalshi market", b"KXBTC").expect("slot");
+        assert!(brti != bid && bid != ask && ask != book, "two names share a slot");
+        let mut reader = CellsReader::open(&file).expect("open");
         assert_eq!(reader.run(), 9);
-        let slot = reader.slot((b"party", b"cf benchmarks"), (b"quantity", b"BRTI")).expect("named");
+        let slot = reader.series((b"party", b"cf benchmarks"), (b"quantity", b"BRTI"), b"BRTI").expect("named");
         let mut out = SeriesValue::default();
-        assert!(!reader.read(slot, &mut out), "an unpublished series reads as nothing");
-        let value = SeriesValue { value: 10_123_456, scale: 2, flags: 0, valid_ns: 7, receipt: 42, wall_ns: 43, monotonic_ns: 44, seq: 0 };
-        writer.write(brti, &value);
-        assert!(reader.read(slot, &mut out));
+        assert!(!reader.read_series(slot, &mut out), "an unpublished series reads as nothing");
+        let value = SeriesValue { value: 10_123_456, scale: 2, flags: 0, valid_ns: 7, receipt: 42, wall_ns: 43, monotonic_ns: 44, stream_id: 45, seq: 0 };
+        cells.write_series(brti, &value);
+        assert!(reader.read_series(slot, &mut out));
         assert_eq!(out, SeriesValue { seq: 2, ..value });
-        assert!(reader.slot((b"party", b"cf benchmarks"), (b"quantity", b"NONE")).is_none());
-        assert!(CellsReader::open(&file).is_err(), "a series file is no book cells file");
+        let (bid_read, ask_read) = (
+            reader.series((b"party", b"deribit"), (b"quantity", b"implied volatility"), b"BTC-20DEC26-100000-C bid").expect("named"),
+            reader.series((b"party", b"deribit"), (b"quantity", b"implied volatility"), b"BTC-20DEC26-100000-C ask").expect("named"),
+        );
+        cells.write_series(bid, &SeriesValue { value: 5_737, scale: 4, ..value.clone() });
+        cells.write_series(ask, &SeriesValue { value: 5_912, scale: 4, ..value.clone() });
+        let mut got = SeriesValue::default();
+        assert!(reader.read_series(bid_read, &mut got) && got.value == 5_737, "the bid's value");
+        assert!(reader.read_series(ask_read, &mut got) && got.value == 5_912, "the ask's value, not the bid's");
+        assert!(reader.series((b"party", b"cf benchmarks"), (b"quantity", b"BRTI"), b"").is_none(), "a series with another label");
+        assert!(reader.slot("kalshi", b"kalshi market", b"KXBTC").is_some_and(|found| found == book));
+        // Far past the 65,536 series a fixed file once held.
+        for n in 0..70_000u32 {
+            let slot = cells.series((b"party", b"p"), (b"quantity", b"q"), n.to_string().as_bytes()).expect("a series past any fixed count");
+            cells.write_series(slot, &SeriesValue { value: i64::from(n), ..value.clone() });
+        }
+        let last = reader.series((b"party", b"p"), (b"quantity", b"q"), b"69999").expect("the last series is named");
+        assert!(reader.read_series(last, &mut got) && got.value == 69_999);
+        drop(cells);
         let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(file.with_extension("changes"));
+        for kind in ['d', 'n', 'l'] {
+            let mut index = 0;
+            while std::fs::remove_file(segment_path(&file, kind, index)).is_ok() {
+                index += 1;
+            }
+        }
     }
 }

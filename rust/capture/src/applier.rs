@@ -31,7 +31,7 @@ use std::thread::{self, JoinHandle};
 use intake::bus::{Publication, Published, Publisher, Receipt};
 use intake::guards::{GuardBook, GuardBreach};
 use intake::lane::MarketLane;
-use tape::shm::cells::{Cells, SeriesWriter};
+use tape::shm::cells::Cells;
 use intake::ops::{self, Counted, Store};
 use intake::predecode::{Pending, Pool};
 use intake::{Fold, Session, Sessioned};
@@ -175,10 +175,6 @@ pub struct Stored {
 struct Progress {
     stored: Arc<AtomicU64>,
 }
-
-// classified(estimated_band): series a tape's series file holds; the published indices, reference rates and settling series number in the hundreds
-/// How many published series a tape's series file holds.
-const CELL_SERIES: u32 = 65_536;
 
 // classified(estimated_band): about 7 KB a queued step (0536Z), so some 1.8 GB; ten times the 25,000 steps the store was seen behind at its worst, and about 10 s of a live tape's 27,000 receipts a second
 /// How many published steps may wait for the ops store's thread. A store that falls this far
@@ -731,11 +727,7 @@ pub fn spawn(
     let cells = match bus {
         Some(bus) => {
             let path = bus.ring.with_extension("cells");
-            let books = Arc::new(Cells::create(&path, run_id).map_err(|err| format!("create book cells {}: {err}", path.display()))?);
-            let path = bus.ring.with_extension("series");
-            let series = SeriesWriter::create(&path, CELL_SERIES, run_id)
-                .map_err(|err| format!("create series cells {}: {err}", path.display()))?;
-            Some((books, series))
+            Some(Arc::new(Cells::create(&path, run_id).map_err(|err| format!("create cells {}: {err}", path.display()))?))
         }
         None => None,
     };
@@ -748,7 +740,7 @@ pub fn spawn(
         progress,
         guards: Arc::clone(&guards),
         breaches: Arc::new(Mutex::new(Some(breaches))),
-        cells: cells.as_ref().map(|(books, _)| Arc::clone(books)),
+        cells: cells.as_ref().map(Arc::clone),
     };
     let handle = thread::Builder::new()
         .name("applier".to_owned())
@@ -1138,7 +1130,7 @@ fn follow(
     store: Option<StoreFeed>,
     marks: Option<Marks>,
     guards: Arc<GuardBook>,
-    cells: Option<(Arc<Cells>, SeriesWriter)>,
+    cells: Option<Arc<Cells>>,
 ) -> Result<(), String> {
     let note = |env: &Envelope, refused: Option<&codec::DecodeError>| {
         if refused.is_some() || matches!(env.record, Record::Began { .. }) {
@@ -1163,8 +1155,8 @@ fn follow(
     let from = Seq(publisher.taken());
     let lane = publisher.hand_market_to_lane();
     lane.guard_with(guards);
-    if let Some((books, series)) = cells {
-        lane.publish_cells(books, series);
+    if let Some(cells) = cells {
+        lane.publish_cells(cells);
     }
     let mut publication = publisher.publication();
     let to_lane = publication.local(STEP_QUEUE);

@@ -15,6 +15,7 @@
 #![allow(unsafe_code)]
 
 pub mod cells;
+pub mod changes;
 
 use std::fs::{File, OpenOptions};
 use std::io;

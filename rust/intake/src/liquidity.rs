@@ -83,7 +83,7 @@ pub fn cell_read_to_market(
     let mut market = view::Market::default();
     let event = Event::BookSnapshot {
         origin: origin.to_owned(),
-        stream_id: 0,
+        stream_id: cell.stream_id,
         listing: listing.clone(),
         extent: BookExtent::Full,
         bids,
@@ -118,6 +118,7 @@ pub fn socket_book_to_cell_read(book: &view::SocketBook) -> CellRead {
             epoch: book.epoch,
             wall_ns: book.updated_at.wall_ns,
             monotonic_ns: book.updated_at.monotonic_ns,
+            stream_id: book.stream_id,
             bid_scales: (bid_price, bid_qty),
             ask_scales: (ask_price, ask_qty),
             flags: unsequenced,
@@ -131,6 +132,7 @@ pub fn socket_book_to_cell_read(book: &view::SocketBook) -> CellRead {
             epoch: book.epoch,
             wall_ns: book.updated_at.wall_ns,
             monotonic_ns: book.updated_at.monotonic_ns,
+            stream_id: book.stream_id,
             bid_scales: (0, 0),
             ask_scales: (0, 0),
             flags: NOT_INTEGER | unsequenced,
