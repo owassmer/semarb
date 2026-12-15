@@ -123,7 +123,11 @@ impl SocketCells {
         self.last = (receipt, stamp);
         match self.codecs.plane(&self.origin, &self.channel, payload) {
             Ok(place) if place.has(Plane::Market) => {}
-            Ok(_) | Err(_) => return,
+            Ok(_) => return,
+            Err(why) => {
+                self.rejected(&why);
+                return;
+            }
         }
         self.changed.clear();
         let (epoch, in_maintenance) = self.cells.origin_state(self.origin_slot);
@@ -140,21 +144,29 @@ impl SocketCells {
         } else {
             None
         };
-        self.publish_changed();
-        match decoded {
-            Some(events) => self.events(&events),
+        let events = match decoded {
             None if self.changed.is_empty() || self.catalog.is_some() => {
                 match self.codecs.decode(&self.origin, &self.channel, &self.account, self.stream_id, payload) {
-                    Ok(events) => self.events(&events),
-                    Err(why) => self.rejected(&why),
+                    Ok(events) => Some(events),
+                    Err(why) => {
+                        self.rejected(&why);
+                        return;
+                    }
                 }
             }
-            None => {}
+            events => events,
+        };
+        self.publish_changed();
+        if let Some(events) = events {
+            self.events(&events);
         }
         self.publish_run();
     }
 
     fn rejected(&mut self, why: &codec::DecodeError) {
+        // As in Fold, an unreadable delivery invalidates this stream's
+        // bases. Deltas cannot revive them before a new snapshot.
+        self.close();
         if !self.refused {
             eprintln!("capture: market cells: {} {} could not read frame at {}: {why}", self.origin, self.channel, self.last.0);
             self.refused = true;
@@ -489,8 +501,16 @@ mod tests {
         assert_eq!(current(), Some((87, 88_841)));
         late.close();
         assert_eq!(current(), Some((87, 88_841)));
+        let mut invalid: serde_json::Value = serde_json::from_slice(&payload).expect("snapshot");
+        invalid["events"][0]["updates"][0]["new_quantity"] = serde_json::json!("invalid");
+        second.frame(&serde_json::to_vec(&invalid).expect("wire"), 88_842, stamp(88_842));
+        assert_eq!(current(), Some((81, 87_126)), "a refused batch retires only its own socket");
+        second.frame(&payload, 88_843, stamp(88_843));
+        assert_eq!(current(), Some((87, 88_843)));
         second.close();
         assert_eq!(current(), Some((81, 87_126)));
+        first.frame(&payload[..payload.len() / 2], 88_844, stamp(88_844));
+        assert_eq!(current(), None, "an unreadable envelope retires the last base");
         first.close();
         assert_eq!(current(), None);
         std::fs::remove_dir_all(dir).expect("remove scratch");

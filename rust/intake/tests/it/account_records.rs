@@ -496,12 +496,13 @@ fn plane1_custody_mode_matches_full_fold_on_all_four_venues_while_dropping_unpin
     for (name, origin) in corpora {
         let records = load_records(name);
 
-        // 1. Full-universe fold reference.
-        let mut full = Fold::declared().expect("checked-in declarations");
-        full.load_default_venue_terms()
+        // 1. The reference publisher also supplies the chain for the catalog evidence.
+        let mut reference = Fold::declared().expect("checked-in declarations");
+        reference.load_default_venue_terms()
             .expect("published declarations and their documents");
+        let mut full = intake::bus::Publisher::new(reference);
         for envelope in &records {
-            let _ = full.take(envelope);
+            full.take(envelope).expect("publish the recorded step").expect("full step");
         }
         if let Err(e) = full.view().check_laws() {
             panic!("{name} full check_laws: {e}");
@@ -539,7 +540,7 @@ fn plane1_custody_mode_matches_full_fold_on_all_four_venues_while_dropping_unpin
             }
         }
 
-        // 3. Pinned custody fold: pre-pin ONLY the account's referenced listings and their
+        // 3. Watch only the account's referenced listings and their
         //    declared parent-agreement lineage, then fold the exact same raw multi-venue stream.
         let mut custody = Fold::declared_custody().expect("checked-in declarations");
         custody
@@ -552,6 +553,21 @@ fn plane1_custody_mode_matches_full_fold_on_all_four_venues_while_dropping_unpin
         }
         for envelope in &records {
             let _ = custody.take(envelope);
+        }
+        // A watch retains terms as they arrive. Only a recorded catalog answer
+        // establishes what custody holds, at the cut the catalog actually saw.
+        let stamp = records.last().expect("account records").stamp;
+        for (issuer, listing) in &account_listings {
+            let Some(pin) = full.view().extract_pin_listing(issuer, listing, full.chain(), None)
+                .expect("read the catalog evidence") else { continue };
+            let answer = Envelope {
+                seq: tape::record::Seq(custody.view().cut_u64()),
+                stamp,
+                record: intake::pin::encode_record(&pin),
+            };
+            let result = custody.take(&answer);
+            assert!(result.decode_error.is_none(), "{name}: {:?}", result.decode_error);
+            assert!(custody.view().held_pin(&view::scoped_key(listing.id())) == Some(&pin.held()));
         }
         if let Err(e) = custody.view().check_laws() {
             panic!("{name} custody check_laws: {e}");

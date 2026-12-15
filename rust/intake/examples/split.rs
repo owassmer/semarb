@@ -133,6 +133,7 @@ fn replay(dir: &Path, through: Option<u64>) -> Result<(), String> {
                     stream_label.clone(), unit.quantity(value)));
             }
         }
+        let mut retirement = false;
         intake::split::exact_only(&mut full.transition);
         if let Some(step) = exact.take(&env).map_err(|e| e.to_string())? {
             if step.step.transition != full.transition {
@@ -150,6 +151,13 @@ fn replay(dir: &Path, through: Option<u64>) -> Result<(), String> {
                 } else if let Op::Apply { event: Event::LifecycleSignal { target, kind, detail, .. }, .. } = op {
                     matches!(catalog.get(&(*stream_id, view::scoped_key(target.id()), false)),
                         Some(Event::LifecycleSignal { kind: prior, detail: name, .. }) if kind == prior && detail == name)
+                } else if let Op::RetireStreamBooks { origin, stream_id } = op {
+                    // A stream retirement can revoke both private evidence and
+                    // market depth. Verify both effects at the failing receipt.
+                    retirement = true;
+                    matches!(&env.record, Record::Frame { origin: from, stream_id: id, .. }
+                        if origin == from && stream_id == id)
+                        && whole.view().last_keeper_change() != Some(env.seq.0)
                 } else {
                     matches!(op, Op::Advance | Op::Apply { event: Event::StreamTick { .. }, .. })
                 };
@@ -177,6 +185,9 @@ fn replay(dir: &Path, through: Option<u64>) -> Result<(), String> {
         }).map_err(|e| e.to_string())?;
         if mismatch || expected.next().is_some() {
             return Err(format!("different series delivery at {}", env.seq.0));
+        }
+        if retirement {
+            compare(whole.market(), &market).map_err(|why| format!("stream retirement at {}: {why}", env.seq.0))?;
         }
         if applied.reread {
             return Err(format!("change feed discontinuity at {}", env.seq.0));
