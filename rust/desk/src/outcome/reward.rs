@@ -510,6 +510,7 @@ impl Program {
             .mul(&self.side_share)
     }
 
+    #[cfg(test)]
     fn active(&self, now: &Q) -> bool {
         self.window_at(now).is_some()
     }
@@ -524,8 +525,9 @@ pub struct Walk {
     pub adjusted: Option<Q>,
     /// The anchor price the discount is counted from.
     pub anchor: Option<Q>,
-    /// The scores of every order the walk qualifies.
-    pub scores: Q,
+    // Prices at or better than the anchor all score their full size.
+    at_anchor: Q,
+    behind: Vec<BookLevel>,
     /// The best price.
     pub best: Option<Q>,
 }
@@ -550,100 +552,135 @@ fn ticks_behind(bids: bool, anchor: &Q, price: &Q, tick: &PosQ, up: bool) -> Opt
     }
 }
 
-fn power(base: &Q, exponent: u64) -> Q {
-    let mut out = Q::one();
+fn power(base: &PosMag, mut exponent: u64) -> PosMag {
+    let mut out = PosMag::one();
     let mut square = base.clone();
-    let mut left = exponent;
-    while left > 0 {
-        if left % 2 == 1 {
+    while exponent > 0 {
+        if exponent % 2 == 1 {
             out = out.mul(&square);
         }
-        square = square.mul(&square);
-        left /= 2;
+        exponent /= 2;
+        if exponent > 0 {
+            square = square.mul(&square);
+        }
     }
     out
 }
 
-/// Walk one side of a book, best price first, as `program` scores it. The others' multipliers
-/// are taken at the ticks behind rounded down, so their scores are no less than the venue's.
-pub fn walk(program: &Program, tick: &PosQ, bids: bool, levels: &[BookLevel]) -> Walk {
+impl Walk {
+    /// Evaluate only when the snapshot counts or a quote needs its knee.
+    /// From deepest to nearest, move the subtotal up by each tick gap,
+    /// then add the next size. Keep the exact numerator and denominator
+    /// throughout so a sparse book needs just one fraction reduction.
+    fn scores(&self, program: &Program, tick: &PosQ, bids: bool) -> Q {
+        let Some(anchor) = &self.anchor else {
+            return Q::zero();
+        };
+        let mut subtotal: Option<(PosMag, PosMag, u64)> = None;
+        let discount = positive(&program.discount);
+        let levels = self.behind.iter().rev().filter_map(|level| {
+            let ticks = ticks_behind(bids, anchor, &level.price, tick, false)?;
+            Some((&level.qty, ticks))
+        });
+        for (qty, ticks) in levels.chain([(&self.at_anchor, 0)]) {
+            let Some(size) = positive(qty) else {
+                continue;
+            };
+            let mut numer = size.numer().clone();
+            let mut denom = size.denom().clone();
+            if let Some((mut n, mut d, deeper)) = subtotal {
+                let gap = deeper - ticks;
+                if gap > 0 {
+                    let Some(base) = &discount else {
+                        subtotal = Some((numer, denom, ticks));
+                        continue;
+                    };
+                    n = n.mul(&power(base.numer(), gap));
+                    d = d.mul(&power(base.denom(), gap));
+                }
+                numer = numer.mul(&d).plus(n.mul(&denom).as_mag());
+                denom = denom.mul(&d);
+            }
+            subtotal = Some((numer, denom, ticks));
+        }
+        match subtotal {
+            Some((n, d, _)) => PosQ::of(n, d).to_q(),
+            None => Q::zero(),
+        }
+    }
+}
+
+/// Walk a best-first ladder through the level crossing the program target.
+fn walk(program: &Program, levels: &[BookLevel]) -> Walk {
+    walk_levels(program, levels.iter().cloned())
+}
+
+fn walk_levels(
+    program: &Program,
+    levels: impl Iterator<Item = BookLevel>,
+) -> Walk {
     let threshold = program.anchor_share.mul(&program.target);
     let mut walked = Q::zero();
-    let mut anchor: Option<Q> = None;
-    let mut adjusted: Option<Q> = None;
-    let mut qualified: Vec<&BookLevel> = Vec::new();
+    let mut anchor = None;
+    let mut adjusted = None;
+    let mut best = None;
+    let mut at_anchor = Q::zero();
+    let mut behind = Vec::new();
     for level in levels {
         if !level.qty.is_positive() {
             continue;
         }
-        if walked.compare(&program.target) != Cmp::Less {
-            break;
-        }
-        qualified.push(level);
+        best.get_or_insert_with(|| level.price.clone());
         walked = walked.add(&level.qty);
-        if anchor.is_none() && walked.compare(&threshold) != Cmp::Less {
-            anchor = Some(level.price.clone());
-        }
-        if adjusted.is_none() && walked.compare(&program.target) != Cmp::Less {
+        let reached = walked.compare(&program.target) != Cmp::Less;
+        if reached {
             adjusted = Some(level.price.clone());
         }
-    }
-    let mut scores = Q::zero();
-    if let Some(anchor) = &anchor {
-        for level in &qualified {
-            let multiplier = match ticks_behind(bids, anchor, &level.price, tick, false) {
-                Some(ticks) => power(&program.discount, ticks),
-                None => Q::zero(),
-            };
-            scores = scores.add(&level.qty.mul(&multiplier));
+        if anchor.is_some() {
+            behind.push(level);
+        } else if walked.compare(&threshold) != Cmp::Less {
+            anchor = Some(level.price);
+            at_anchor = walked.clone();
+        }
+        if reached {
+            break;
         }
     }
     Walk {
         reaches: adjusted.is_some(),
         adjusted,
         anchor,
-        scores,
-        best: qualified.first().map(|l| l.price.clone()),
+        at_anchor,
+        behind,
+        best,
     }
 }
 
-/// The multiplier of an order of the desk's resting at `price` on a side whose book, without
-/// it, is `levels`: nothing where the size ahead of it already reaches the target (the size at
-/// better prices where a level scores whole, and its own level's too where it does not), else
-/// one at or better than the anchor and the discount to the ticks behind it, rounded up.
+/// In a best-first walk the size ahead reaches the target exactly when the
+/// target-crossing level is ahead. A tie counts ahead only when the venue
+/// excludes orders joining the last qualifying level.
 pub fn multiplier(
     program: &Program,
     tick: &PosQ,
     bids: bool,
-    levels: &[BookLevel],
     side: &Walk,
     price: &Q,
 ) -> Q {
-    let mut ahead = Q::zero();
-    for level in levels {
-        let order = if bids {
-            level.price.compare(price)
-        } else {
-            price.compare(&level.price)
-        };
-        let is_ahead = match order {
-            Cmp::Greater => true,
-            Cmp::Equal => !program.whole_level,
-            Cmp::Less => false,
-        };
-        if !is_ahead {
-            break;
+    if let Some(boundary) = &side.adjusted {
+        let order = if bids { boundary.compare(price) } else { price.compare(boundary) };
+        if order == Cmp::Greater || (order == Cmp::Equal && !program.whole_level) {
+            return Q::zero();
         }
-        ahead = ahead.add(&level.qty);
-    }
-    if ahead.compare(&program.target) != Cmp::Less {
-        return Q::zero();
     }
     let Some(anchor) = &side.anchor else {
         return Q::zero();
     };
     match ticks_behind(bids, anchor, price, tick, true) {
-        Some(ticks) => power(&program.discount, ticks),
+        Some(0) => Q::one(),
+        Some(ticks) => match positive(&program.discount) {
+            Some(base) => PosQ::of(power(base.numer(), ticks), power(base.denom(), ticks)).to_q(),
+            None => Q::zero(),
+        },
         None => Q::zero(),
     }
 }
@@ -729,12 +766,10 @@ fn unit_reserve_on_step(buy: bool, price: &Q, step: &PosQ, full: Option<&Q>) -> 
 /// Choose the highest score-per-reserved-dollar quote price among `anchor` and its adjacent
 /// `reserve_step` boundaries (`floor_step` saving a reserve quantum; `ceil_step` improving
 /// priority/score for zero extra reserve without crossing `opp_best`), `#2869`.
-#[allow(clippy::too_many_arguments)]
 fn best_reserve_efficient_price(
     program: &Program,
     tick: &PosQ,
     buy: bool,
-    levels: &[BookLevel],
     w: &Walk,
     anchor: &Q,
     opp_best: Option<&Q>,
@@ -793,7 +828,7 @@ fn best_reserve_efficient_price(
     let mut best_eff = Q::zero();
     let mut best_m = Q::zero();
     for p in candidates {
-        let m = multiplier(program, tick, buy, levels, w, &p);
+        let m = multiplier(program, tick, buy, w, &p);
         if !m.is_positive() {
             continue;
         }
@@ -1147,7 +1182,17 @@ impl Rewards {
             return;
         };
         for ((origin, market), listing) in changed {
-            self.rescore(view, &origin, &market, listing, now_ns, &now);
+            if !self.can_score(&origin, now_ns) {
+                continue;
+            }
+            let Some(book) = view.market.book(&origin, listing) else {
+                self.refused.insert(
+                    market,
+                    "reward: a program's market shows no full book to walk".into(),
+                );
+                continue;
+            };
+            self.rescore(view, &origin, &market, listing, book, now_ns, &now);
         }
     }
 
@@ -1201,31 +1246,24 @@ impl Rewards {
             return;
         };
         let at = book.updated_at;
-        self.rescore(view, origin, &key, listing, at.monotonic_ns, &view::terms::utc_from_wall_ns(at.wall_ns));
+        if self.can_score(origin, at.monotonic_ns) {
+            let utc = view::terms::utc_from_wall_ns(at.wall_ns);
+            self.rescore(view, origin, &key, listing, book, at.monotonic_ns, &utc);
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rescore(
         &mut self,
         view: &Folded,
         origin: &str,
         market: &Key,
         listing: &exact::name::Agreement,
+        book: &view::SocketBook,
         now_ns: u64,
         at: &UtcInstant,
     ) {
-        if !self.can_score(origin, now_ns) {
-            return;
-        }
         let now = &at.ticks_ns().to_q();
-        let Some(book) = view.market.book(origin, listing) else {
-            self.refused.insert(
-                market.clone(),
-                "reward: a program's market shows no full book to walk".into(),
-            );
-            return;
-        };
-        let bids: Vec<BookLevel> = book.bids.iter().collect();
-        let asks: Vec<BookLevel> = book.asks.iter().collect();
         let Some((tick, _)) = Self::venue_grid(view, origin, listing, at) else {
             self.refused.insert(
                 market.clone(),
@@ -1234,21 +1272,31 @@ impl Rewards {
             return;
         };
         self.refused.remove(market);
-        let programs = match self.of_market.get(market) {
-            Some(programs) => programs.clone(),
-            None => return,
+        let Some(programs) = self.of_market.get(market) else {
+            return;
         };
         for id in programs {
-            let Some(program) = self.programs.get(&id).cloned() else {
+            let Some(program) = self.programs.get(id) else {
                 continue;
             };
-            if !program.active(now) {
-                if let Some(seats) = self.open.get_mut(&id) {
+            let Some((start, end, _)) = program.window_at(now) else {
+                if let Some(seats) = self.open.get_mut(id) {
                     seats.retain(|(at, _), _| at != origin);
                 }
                 continue;
-            }
-            self.score(origin, &id, &program, &tick, &bids, &asks, now_ns, now);
+            };
+            Self::advance(
+                &mut self.open,
+                &mut self.kinds,
+                origin,
+                id,
+                program,
+                &tick,
+                walk_levels(program, book.bids.iter()),
+                walk_levels(program, book.asks.iter()),
+                now_ns,
+                end.sub(&start),
+            );
         }
     }
 
@@ -1330,39 +1378,68 @@ impl Rewards {
         if !self.can_score(origin, now_ns) {
             return;
         }
-        let bid_walk = walk(program, tick, true, bids);
-        let ask_walk = walk(program, tick, false, asks);
-        let spread = spread_tier(bid_walk.best.as_ref(), ask_walk.best.as_ref(), tick);
-        let Some(period_secs) = program.period_seconds_at(now_utc) else {
+        let Some((start, end, _)) = program.window_at(now_utc) else {
             return;
         };
-        let period_ns = period_secs.mul(&Q::from_u64(NS_PER_SECOND));
+        Self::advance(
+            &mut self.open,
+            &mut self.kinds,
+            origin,
+            id,
+            program,
+            tick,
+            walk(program, bids),
+            walk(program, asks),
+            now_ns,
+            end.sub(&start),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance(
+        open: &mut BTreeMap<Key, Windows>,
+        kinds: &mut BTreeMap<Kind, Count>,
+        origin: &str,
+        id: &Key,
+        program: &Program,
+        tick: &PosQ,
+        bid_walk: Walk,
+        ask_walk: Walk,
+        now_ns: u64,
+        period_ns: Q,
+    ) {
+        let spread = spread_tier(bid_walk.best.as_ref(), ask_walk.best.as_ref(), tick);
+        let mut octaves = 0u32;
+        while let Some(horizon) = horizon_ns(octaves) {
+            if Q::from_u64(horizon).compare(&period_ns) == Cmp::Greater {
+                break;
+            }
+            octaves += 1;
+        }
+        let seats = open.entry(id.clone()).or_default();
         for buy in [true, false] {
-            let (own, other, levels, opposite) = if buy {
-                (&bid_walk, &ask_walk, bids, &ask_walk.best)
+            let (own, other) = if buy {
+                (&bid_walk, &ask_walk)
             } else {
-                (&ask_walk, &bid_walk, asks, &bid_walk.best)
+                (&ask_walk, &bid_walk)
             };
-            let counted = counts(program, own, other);
+            let opposite = &other.best;
+            let scores = if counts(program, own, other) {
+                positive(&own.scores(program, tick, buy))
+            } else {
+                None
+            };
+            let mut previous: Option<(&Q, &Q, u64)> = None;
+            let mut tail = None;
             let mut closed: Vec<(u32, bool, bool, u128, Option<u8>)> = Vec::new();
-            let windows = self
-                .open
-                .entry(id.clone())
-                .or_default()
-                .entry((origin.to_owned(), buy))
-                .or_default();
-            let mut octave = 0u32;
-            while let Some(horizon) = horizon_ns(octave) {
-                // A horizon longer than the period is no window of it.
-                if Q::from_u64(horizon).compare(&period_ns) == Cmp::Greater {
-                    break;
-                }
-                let slot = usize::try_from(octave).expect("an octave");
-                if windows.len() <= slot {
-                    windows.push(None);
-                }
-                let mut ended = false;
-                if let Some(w) = &mut windows[slot] {
+            let windows = seats.entry((origin.to_owned(), buy)).or_default();
+            let len = usize::try_from(octaves).expect("a count of octaves");
+            if windows.len() < len {
+                windows.resize_with(len, || None);
+            }
+            for (octave, slot) in (0..octaves).zip(windows.iter_mut()) {
+                let horizon = horizon_ns(octave).expect("bounded by the period");
+                if let Some(w) = slot {
                     let end = w.start_ns.checked_add(horizon);
                     let upto = match end {
                         Some(end) if end < now_ns => end,
@@ -1380,7 +1457,7 @@ impl Rewards {
                             w.integral / u128::from(horizon),
                             w.spread_tier,
                         ));
-                        ended = true;
+                        *slot = None;
                     } else {
                         // The opposite quote at the quote's price may have filled it.
                         let crossed = match opposite {
@@ -1391,28 +1468,31 @@ impl Rewards {
                         if crossed {
                             w.filled = true;
                         }
-                        w.factor = match positive(&own.scores) {
-                            Some(scores) if counted => {
-                                let m = multiplier(program, tick, buy, levels, own, &w.price);
-                                on_grid(&m.mul(&w.scores).over(Sign::Pos, &scores))
+                        // Horizons opened on the same book share a factor,
+                        // even though each keeps its own integral and fill.
+                        w.factor = match (&scores, previous) {
+                            (None, _) => 0,
+                            (Some(_), Some((price, base, factor)))
+                                if price == &w.price && base == &w.scores => factor,
+                            (Some(scores), _) => {
+                                let m = multiplier(program, tick, buy, own, &w.price);
+                                on_grid(&m.mul(&w.scores).over(Sign::Pos, scores))
                             }
-                            Some(_) | None => 0,
                         };
+                        previous = slot.as_ref().map(|w| (&w.price, &w.scores, w.factor));
+                        continue;
                     }
                 }
-                if ended {
-                    windows[slot] = None;
-                }
-                if windows[slot].is_none() && counted && own.scores.is_positive() {
+                if let Some(scores) = &scores {
                     // Open the followed window at the program's anchor price (on PMUS `anchor ==
                     // best`; on Kalshi `anchor` is the 1/5-target reference level where
                     // multiplier == 1.0 even behind a small top-of-book order).
                     if let Some(anchor) = &own.anchor {
-                        windows[slot] = Some(Window {
+                        *slot = Some(Window {
                             start_ns: now_ns,
                             price: anchor.clone(),
-                            tail_price: is_tail_price(anchor, tick),
-                            scores: own.scores.clone(),
+                            tail_price: *tail.get_or_insert_with(|| is_tail_price(anchor, tick)),
+                            scores: scores.to_q(),
                             spread_tier: spread,
                             last_ns: now_ns,
                             factor: GRID,
@@ -1421,12 +1501,10 @@ impl Rewards {
                         });
                     }
                 }
-                octave += 1;
             }
             for (octave, tail_price, filled, retained, spread_tier) in closed {
-                let next = u64::try_from(self.kinds.len()).expect("a count of kinds");
-                let count = self
-                    .kinds
+                let next = u64::try_from(kinds.len()).expect("a count of kinds");
+                let count = kinds
                     .entry(Kind {
                         origin: origin.to_owned(),
                         buy,
@@ -1476,25 +1554,18 @@ impl Rewards {
             let Some(ids) = self.of_market.get(&market) else {
                 continue;
             };
-            for id in ids {
-                if let Some(program) = self.programs.get(id) {
-                    if program.active(now) {
-                        out.assets.entry(market.clone()).or_default().insert(program.asset.clone());
-                    }
-                }
-            }
-            let Some((tick, step_info)) =
-                Self::venue_grid(view, &cell.origin, &cell.listing, at)
-            else {
+            let mut active = ids.iter().filter_map(|id| {
+                let program = self.programs.get(id)?;
+                let (_, _, end) = program.window_at(now)?;
+                Some((program, end))
+            }).peekable();
+            if active.peek().is_none() {
                 continue;
-            };
-            let bids: Vec<BookLevel> = book.bids.iter().collect();
-            let asks: Vec<BookLevel> = book.asks.iter().collect();
-            for id in ids {
-                let Some(program) = self.programs.get(id) else {
-                    continue;
-                };
-                let Some((_, _, effective_end_ns)) = program.window_at(now) else {
+            }
+            let grid = Self::venue_grid(view, &cell.origin, &cell.listing, at);
+            for (program, effective_end_ns) in active {
+                out.assets.entry(market.clone()).or_default().insert(program.asset.clone());
+                let Some((tick, step_info)) = &grid else {
                     continue;
                 };
                 let left = effective_end_ns.sub(now).over(Sign::Pos, &per_second);
@@ -1502,25 +1573,27 @@ impl Rewards {
                     .side_snapshot_at(now)
                     .mul(&left)
                     .over(Sign::Pos, &program.snapshot_seconds);
-                for (buy, levels, opp_levels) in [(true, &bids, &asks), (false, &asks, &bids)] {
-                    let w = walk(program, &tick, buy, levels);
-                    let Some(anchor) = w.anchor.clone() else {
+                for (buy, levels, opposite) in [
+                    (true, &book.bids, &book.asks),
+                    (false, &book.asks, &book.bids),
+                ] {
+                    let w = walk_levels(program, levels.iter());
+                    let Some(anchor) = &w.anchor else {
                         continue;
                     };
-                    let opp_best = opp_levels.first().map(|l| &l.price);
+                    let opp_best = opposite.first();
                     let limit = best_reserve_efficient_price(
                         program,
-                        &tick,
+                        tick,
                         buy,
-                        levels,
                         &w,
-                        &anchor,
-                        opp_best,
+                        anchor,
+                        opp_best.as_ref().map(|l| &l.price),
                         step_info.as_ref(),
                     );
-                    let m = multiplier(program, &tick, buy, levels, &w, &limit);
+                    let m = multiplier(program, tick, buy, &w, &limit);
                     let knee_size = positive(&m).and_then(|m_pos| {
-                        let base_knee = w.scores.over(Sign::Pos, &m_pos);
+                        let base_knee = w.scores(program, tick, buy).over(Sign::Pos, &m_pos);
                         let mut q_target = base_knee.clone();
                         if program.minimum_payout.is_positive() {
                             let target_payout = program.minimum_payout.clone();
@@ -1588,10 +1661,13 @@ impl Rewards {
         let mut seen = BTreeSet::new();
         // Scope-local lifetime bounds depth storage. One walk serves
         // all quote prices and sizes on this book, program and tick grid.
-        struct Display {
-            bids: Vec<BookLevel>,
-            asks: Vec<BookLevel>,
-            walks: BTreeMap<Key, (PosQ, Walk, Walk)>,
+        struct QuotedSide {
+            depth: Walk,
+            scores: std::cell::OnceCell<Q>,
+        }
+        struct Display<'a> {
+            book: &'a view::SocketBook,
+            walks: BTreeMap<Key, (PosQ, QuotedSide, QuotedSide)>,
         }
         for menu in &scoped.menus {
             let mut displays = BTreeMap::new();
@@ -1611,12 +1687,11 @@ impl Rewards {
                         &leg.listing.0, &leg.listing.1,
                     ));
                     view.market.book(&leg.origin, &listing).map(|book| Display {
-                        bids: book.bids.iter().collect(),
-                        asks: book.asks.iter().collect(),
+                        book,
                         walks: BTreeMap::new(),
                     })
                 });
-                let Some(Display { bids, asks, walks }) = display else {
+                let Some(Display { book, walks }) = display else {
                     refuse("reward: a program's market shows no full book to walk");
                     continue;
                 };
@@ -1632,8 +1707,8 @@ impl Rewards {
                     continue;
                 }
                 let spread = spread_tier(
-                    bids.first().map(|l| &l.price),
-                    asks.first().map(|l| &l.price),
+                    book.bids.first().as_ref().map(|l| &l.price),
+                    book.asks.first().as_ref().map(|l| &l.price),
                     &tick,
                 );
                 let mut reserve = Q::zero();
@@ -1655,33 +1730,34 @@ impl Rewards {
                         continue;
                     };
                     any_active_program = true;
-                    let score = || (
-                        tick.clone(),
-                        walk(program, &tick, true, bids),
-                        walk(program, &tick, false, asks),
-                    );
+                    let side = |levels: &view::Ladder| QuotedSide {
+                        depth: walk_levels(program, levels.iter()),
+                        scores: std::cell::OnceCell::new(),
+                    };
+                    let score = || (tick.clone(), side(&book.bids), side(&book.asks));
                     let pair = walks.entry(id.clone()).or_insert_with(score);
                     if pair.0 != tick {
                         *pair = score();
                     }
-                    let (own, other, levels) = if buy {
-                        (&pair.1, &pair.2, bids.as_slice())
+                    let (own, other) = if buy {
+                        (&pair.1, &pair.2)
                     } else {
-                        (&pair.2, &pair.1, asks.as_slice())
+                        (&pair.2, &pair.1)
                     };
-                    if own.anchor.is_none() {
+                    if own.depth.anchor.is_none() {
                         continue;
                     }
-                    if !counts(program, own, other) {
+                    if !counts(program, &own.depth, &other.depth) {
                         refuse("reward: the book's snapshot does not count for its program now");
                         continue;
                     }
-                    let m = multiplier(program, &tick, buy, levels, own, &leg.limit);
+                    let m = multiplier(program, &tick, buy, &own.depth, &leg.limit);
                     if !m.is_positive() {
                         continue;
                     }
                     let mine = leg.quantity.mul(&m);
-                    let Some(all) = positive(&own.scores.add(&mine)) else {
+                    let scores = own.scores.get_or_init(|| own.depth.scores(program, &tick, buy));
+                    let Some(all) = positive(&scores.add(&mine)) else {
                         continue;
                     };
                     let rate = program
@@ -1874,53 +1950,53 @@ mod tests {
             level(q(48, 100), 1000),
             level(q(47, 100), 1000),
         ];
-        let side = walk(&p, &cent(), true, &bids);
+        let side = walk(&p, &bids);
         // 1,000 + 300 + 90 + 27.
-        assert!(side.scores == Q::from_u64(1417));
+        assert!(side.scores(&p, &cent(), true) == Q::from_u64(1417));
         assert!(
             side.reaches && side.adjusted == Some(q(47, 100)) && side.anchor == Some(q(50, 100))
         );
-        assert!(multiplier(&p, &cent(), true, &bids, &side, &q(50, 100)) == Q::one());
-        assert!(multiplier(&p, &cent(), true, &bids, &side, &q(49, 100)) == q(3, 10));
+        assert!(multiplier(&p, &cent(), true, &side, &q(50, 100)) == Q::one());
+        assert!(multiplier(&p, &cent(), true, &side, &q(49, 100)) == q(3, 10));
         // Offers are walked upward from the best the same way.
         let asks = [level(q(51, 100), 1000), level(q(53, 100), 3000)];
-        let offered = walk(&p, &cent(), false, &asks);
-        assert!(offered.scores == Q::from_u64(1000).add(&Q::from_u64(3000).mul(&q(9, 100))));
+        let offered = walk(&p, &asks);
+        assert!(offered.scores(&p, &cent(), false) == Q::from_u64(1000).add(&Q::from_u64(3000).mul(&q(9, 100))));
     }
 
     #[test]
     fn a_best_level_past_the_target_leaves_the_second_level_no_score() {
         let p = program(20_000, q(3, 10), Q::zero(), false, None);
         let bids = [level(q(50, 100), 25_000), level(q(49, 100), 500)];
-        let side = walk(&p, &cent(), true, &bids);
-        assert!(side.scores == Q::from_u64(25_000) && side.adjusted == Some(q(50, 100)));
-        assert!(multiplier(&p, &cent(), true, &bids, &side, &q(49, 100)).is_zero());
+        let side = walk(&p, &bids);
+        assert!(side.scores(&p, &cent(), true) == Q::from_u64(25_000) && side.adjusted == Some(q(50, 100)));
+        assert!(multiplier(&p, &cent(), true, &side, &q(49, 100)).is_zero());
         // Joining the best level scores where the level scores whole, and not where the desk's
         // order is taken as last behind a level already at target.
-        assert!(multiplier(&p, &cent(), true, &bids, &side, &q(50, 100)) == Q::one());
+        assert!(multiplier(&p, &cent(), true, &side, &q(50, 100)) == Q::one());
         let last = Program {
             whole_level: false,
             ..p
         };
-        assert!(multiplier(&last, &cent(), true, &bids, &side, &q(50, 100)).is_zero());
+        assert!(multiplier(&last, &cent(), true, &side, &q(50, 100)).is_zero());
     }
 
     #[test]
     fn a_max_spread_counts_a_snapshot_by_the_two_size_adjusted_prices() {
         let p = program(1000, q(3, 10), Q::zero(), false, Some(q(35, 1000)));
-        let side = |bids: bool, levels: &[BookLevel]| walk(&p, &cent(), bids, levels);
-        let bid = side(true, &[level(q(49, 100), 1000)]);
-        assert!(counts(&p, &bid, &side(false, &[level(q(51, 100), 1000)])));
+        let side = |levels: &[BookLevel]| walk(&p, levels);
+        let bid = side(&[level(q(49, 100), 1000)]);
+        assert!(counts(&p, &bid, &side(&[level(q(51, 100), 1000)])));
         // Offers reaching the target only by 57 cents: 8 cents apart, more than twice 3.5.
         assert!(!counts(
             &p,
             &bid,
-            &side(false, &[level(q(51, 100), 400), level(q(57, 100), 600)])
+            &side(&[level(q(51, 100), 400), level(q(57, 100), 600)])
         ));
         // Exactly on the limit still counts; a side short of target counts for neither.
-        let low = side(true, &[level(q(47, 100), 1000)]);
-        assert!(counts(&p, &low, &side(false, &[level(q(54, 100), 1000)])));
-        assert!(!counts(&p, &bid, &side(false, &[level(q(51, 100), 999)])));
+        let low = side(&[level(q(47, 100), 1000)]);
+        assert!(counts(&p, &low, &side(&[level(q(54, 100), 1000)])));
+        assert!(!counts(&p, &bid, &side(&[level(q(51, 100), 999)])));
     }
 
     #[test]
@@ -1931,15 +2007,15 @@ mod tests {
             level(q(58, 100), 300),
             level(q(57, 100), 800),
         ];
-        let side = walk(&p, &cent(), true, &bids);
+        let side = walk(&p, &bids);
         assert!(side.anchor == Some(q(58, 100)));
         // At or better than the anchor in full, one tick behind at the discount.
-        assert!(side.scores == Q::from_u64(710));
-        assert!(multiplier(&p, &cent(), true, &bids, &side, &q(60, 100)) == Q::one());
-        assert!(multiplier(&p, &cent(), true, &bids, &side, &q(57, 100)) == q(1, 2));
+        assert!(side.scores(&p, &cent(), true) == Q::from_u64(710));
+        assert!(multiplier(&p, &cent(), true, &side, &q(60, 100)) == Q::one());
+        assert!(multiplier(&p, &cent(), true, &side, &q(57, 100)) == q(1, 2));
         // Both sides must reach the target for the snapshot to count.
-        let short = walk(&p, &cent(), false, &[level(q(62, 100), 999)]);
-        let full = walk(&p, &cent(), false, &[level(q(62, 100), 1000)]);
+        let short = walk(&p, &[level(q(62, 100), 999)]);
+        let full = walk(&p, &[level(q(62, 100), 1000)]);
         assert!(!counts(&p, &side, &short) && counts(&p, &side, &full));
     }
 
@@ -1954,8 +2030,7 @@ mod tests {
         assert!(p.side_snapshot_at(&at).mul(&Q::from_u64(3200)) == Q::from_u64(16));
     }
 
-    #[test]
-    fn rereading_a_book_after_a_gap_is_inert_until_the_origin_prints_again() {
+    fn recorded_book() -> (Vec<BookLevel>, Vec<BookLevel>) {
         use intake::forecast::number;
         use serde_json::Value;
 
@@ -1969,8 +2044,60 @@ mod tests {
                 qty: number(row["qty"].as_str().unwrap()).unwrap(),
             }).collect()
         };
-        let bids = levels("bids");
-        let asks = levels("offers");
+        (levels("bids"), levels("offers"))
+    }
+
+    #[test]
+    fn discounting_by_tick_gaps_matches_each_recorded_level_weighted_separately() {
+        let (bids, asks) = recorded_book();
+        for (buy, levels) in [(true, bids), (false, asks)] {
+            for discount in [Q::zero(), q(3, 10), Q::one()] {
+                let p = program(4000, discount, q(1, 5), false, None);
+                let side = walk(&p, &levels);
+                let anchor = side.anchor.as_ref().unwrap();
+                let mut size = Q::zero();
+                let mut expected = Q::zero();
+                for level in &levels {
+                    let ticks = ticks_behind(buy, anchor, &level.price, &cent(), false).unwrap();
+                    let mut weighted = level.qty.clone();
+                    for _ in 0..ticks {
+                        weighted = weighted.mul(&p.discount);
+                    }
+                    expected = expected.add(&weighted);
+                    size = size.add(&level.qty);
+                    if size.compare(&p.target) != Cmp::Less {
+                        break;
+                    }
+                }
+                assert!(side.scores(&p, &cent(), buy) == expected);
+            }
+        }
+    }
+
+    #[test]
+    fn target_boundary_matches_the_size_ahead_on_both_recorded_ladders() {
+        let (bids, asks) = recorded_book();
+        for (buy, levels) in [(true, bids), (false, asks)] {
+            for whole_level in [true, false] {
+                let mut p = program(1000, q(3, 10), q(1, 5), false, None);
+                p.whole_level = whole_level;
+                let side = walk(&p, &levels);
+                assert!(side.adjusted.as_ref() == Some(&levels[1].price));
+                let mut ahead = Q::zero();
+                for level in &levels {
+                    let through = ahead.add(&level.qty);
+                    let queued = if whole_level { &ahead } else { &through };
+                    let m = multiplier(&p, &cent(), buy, &side, &level.price);
+                    assert_eq!(m.is_positive(), queued.compare(&p.target) == Cmp::Less);
+                    ahead = through;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rereading_a_book_after_a_gap_is_inert_until_the_origin_prints_again() {
+        let (bids, asks) = recorded_book();
         let origin = "polymarket-us";
         let id = scoped_key(Agreement::of(Name::of(b"program", b"liquidity")).id());
         let p = program(4000, q(3, 10), Q::zero(), false, None);
@@ -2376,12 +2503,11 @@ mod tests {
             price: q(14, 1_000),
             qty: Q::from_u64(200),
         }];
-        let w_14 = walk(&prog, &tick, true, &bids_14);
+        let w_14 = walk(&prog, &bids_14);
         let chosen_14 = best_reserve_efficient_price(
             &prog,
             &tick,
             true,
-            &bids_14,
             &w_14,
             w_14.anchor.as_ref().unwrap(),
             Some(&q(50, 1_000)),
@@ -2404,12 +2530,11 @@ mod tests {
                 qty: Q::from_u64(60),
             },
         ];
-        let w_21_room = walk(&prog, &tick, true, &bids_21_room);
+        let w_21_room = walk(&prog, &bids_21_room);
         let chosen_21_room = best_reserve_efficient_price(
             &prog,
             &tick,
             true,
-            &bids_21_room,
             &w_21_room,
             w_21_room.anchor.as_ref().unwrap(),
             Some(&q(50, 1_000)),
@@ -2426,12 +2551,11 @@ mod tests {
             price: q(21, 1_000),
             qty: Q::from_u64(200),
         }];
-        let w_21_full = walk(&prog, &tick, true, &bids_21_full);
+        let w_21_full = walk(&prog, &bids_21_full);
         let chosen_21_full = best_reserve_efficient_price(
             &prog,
             &tick,
             true,
-            &bids_21_full,
             &w_21_full,
             w_21_full.anchor.as_ref().unwrap(),
             Some(&q(50, 1_000)),
