@@ -187,6 +187,8 @@ impl RfqRecord {
         let b = &other.details;
         self.listing != other.listing
             || disagree(&self.side, &other.side)
+            || disagree(&self.qty, &other.qty)
+            || disagree(&a.subaccount, &b.subaccount)
             || disagree(&a.order_id, &b.order_id)
             || disagree(&a.requester_order_id, &b.requester_order_id)
             || disagree(&a.yes_bid, &b.yes_bid)
@@ -199,8 +201,14 @@ impl RfqRecord {
         if self.listing != old.listing {
             return;
         }
-        if self.qty.is_none() && self.details.target_cost.is_none() {
+        if self.qty.is_none() && self.details.quote_id.is_some() && self.details.quote_id == old.details.quote_id {
             self.qty.clone_from(&old.qty);
+        }
+        if self.qty.is_none() && self.details.target_cost.is_none() {
+            // A ticket can accept fewer contracts than the solicitation or either offer.
+            if self.details.quote_id.is_none() {
+                self.qty.clone_from(&old.qty);
+            }
             self.details.target_cost.clone_from(&old.details.target_cost);
         }
         let details = &mut self.details;
@@ -6596,6 +6604,13 @@ impl View {
         stamp: Stamp,
     ) {
         let key = (origin.to_owned(), rfq_id.to_owned());
+        // A participant row carries only the accepted size in qty. Offered
+        // sizes are per side in details, including on QuoteCreated.
+        let qty = match action {
+            RfqAction::QuoteCreated | RfqAction::QuoteDeleted => None,
+            RfqAction::Created | RfqAction::Deleted | RfqAction::QuoteAccepted
+            | RfqAction::QuoteExecuted | RfqAction::QuoteConfirmed => qty,
+        };
         let mut row = RfqRecord {
             origin: origin.to_owned(),
             listing: listing.clone(),
@@ -8764,6 +8779,31 @@ mod tests {
                 key.clone(), "ticket", request.clone(), source(b"ack"), cut,
             ).unwrap();
             if reply_first { bind(&mut fold.view, 3); }
+            let mut accepted = fold.view.clone();
+            let details = RfqDetails {
+                quote_id: Some("ticket".into()), yes_bid: Some(ratio(3, 10)), no_bid: Some(ratio(4, 10)),
+                yes_qty: Some(Q::from_u64(2)), no_qty: Some(Q::from_u64(3)),
+                confirmation_deadline: Some(utc_from_wall_ns(10)),
+                ..RfqDetails::default()
+            };
+            let check = |v: &View, account, now| v.accepted_quote(
+                &key.0, account, "invitation", "ticket", &utc_from_wall_ns(now),
+            ).map(|(row, right)| (row.qty.clone(), right.side));
+            accepted.rfq(&key.0, &mkt("combo"), "invitation", RfqAction::QuoteCreated,
+                None, Some(&Q::from_u64(2)), None, Some(&details), 4, stamp);
+            accepted.rfq(&key.0, &mkt("combo"), "invitation", RfqAction::QuoteAccepted,
+                Some(side), None, None, Some(&details), 5, stamp);
+            assert!(check(&accepted, &key.1, 9).is_none());
+            let taken = if valid { Q::one() } else { Q::from_u64(size) };
+            accepted.rfq(&key.0, &mkt("combo"), "invitation", RfqAction::QuoteAccepted,
+                Some(side), Some(&taken), None, Some(&details), 6, stamp);
+            if !reply_first {
+                assert!(check(&accepted, &key.1, 9).is_none());
+                bind(&mut accepted, 7);
+            }
+            assert!(check(&accepted, &key.1, 9) == valid.then_some((Some(taken), side)));
+            assert!(check(&accepted, "other", 9).is_none());
+            assert!(check(&accepted, &key.1, 10).is_none());
             let mut deleted = fold.view.clone();
             deleted.rfq(&key.0, &mkt("combo"), "invitation", RfqAction::QuoteDeleted,
                 None, None, None, Some(&RfqDetails {
@@ -8786,7 +8826,8 @@ mod tests {
             assert!(deleted.open_reserves().contains_key(&key));
             fold.apply(4, stamp, &Event::RfqSignal {
                 origin: key.0.clone(), listing: mkt("combo"), rfq_id: "invitation".into(),
-                action: RfqAction::QuoteExecuted, side: reply_first.then_some(side), price: None, qty: None,
+                action: RfqAction::QuoteExecuted, side: reply_first.then_some(side), price: None,
+                qty: reply_first.then(|| Q::from_u64(size)),
                 details: Some(Box::new(RfqDetails {
                     quote_id: Some("ticket".into()), order_id: Some("maker".into()),
                     requester_order_id: Some("requester".into()),
@@ -8801,7 +8842,7 @@ mod tests {
                 assert!(fold.view.client_order_id_for(&key.0, &key.1, "maker").is_none());
                 fold.apply(6, stamp, &Event::RfqSignal {
                     origin: key.0.clone(), listing: mkt("combo"), rfq_id: "invitation".into(),
-                    action: RfqAction::QuoteAccepted, side: Some(side), price: None, qty: None,
+                    action: RfqAction::QuoteAccepted, side: Some(side), price: None, qty: Some(Q::from_u64(size)),
                     details: Some(Box::new(RfqDetails {
                         quote_id: Some("ticket".into()),
                         ..RfqDetails::default()

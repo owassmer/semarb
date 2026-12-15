@@ -10,12 +10,19 @@ use view::{Act, Exercise, GuardSource, MarketRead, OrderRequest};
 
 pub(super) type Reader = Arc<Mutex<CellsReader>>;
 
+fn requires_quote_reads(request: &OrderRequest) -> bool {
+    matches!(request.act, Act::RfqQuote { .. }) && !request.guards.is_empty()
+}
+
 /// The order is a prefix of the conditional message. An empty extension
 /// cannot represent an exercise and trailing bytes are never ignored.
 pub(super) fn decode(payload: &[u8]) -> Option<Exercise> {
     let mut input = Input::new(payload);
     let Ok(request) = OrderRequest::decode(&mut input) else { return None };
     let reads = if input.is_empty() {
+        if requires_quote_reads(&request) {
+            return None;
+        }
         Vec::new()
     } else {
         let Ok(reads) = Vec::<MarketRead>::decode(&mut input) else { return None };
@@ -29,15 +36,20 @@ pub(super) fn decode(payload: &[u8]) -> Option<Exercise> {
 
 /// Common structural, order and clock checks for live admission and replay.
 pub(crate) fn check(exercise: &Exercise, now: u64) -> Result<(), &'static str> {
+    let request = &exercise.request;
     if exercise.reads.is_empty() {
+        if requires_quote_reads(request) {
+            return Err("incomplete_market_reads");
+        }
         return Ok(());
     }
-    let request = &exercise.request;
-    let Act::Enter { listing, immediate, .. } = &request.act else {
-        return Err("conditional_cancel");
+    let (listing, immediate) = match &request.act {
+        Act::Enter { listing, immediate, .. } => (listing, *immediate),
+        Act::RfqQuote { listing, .. } => (listing, false),
+        Act::Cancel { .. } => return Err("conditional_cancel"),
     };
     let decision = request.decision.as_ref().ok_or("missing_decision_reference")?;
-    if exercise.reads.len() != request.guards.len() + usize::from(*immediate) {
+    if exercise.reads.len() != request.guards.len() + usize::from(immediate) {
         return Err("incomplete_market_reads");
     }
     for (index, read) in exercise.reads.iter().enumerate() {
@@ -233,6 +245,26 @@ mod tests {
         bytes.pop();
         assert!(decode(&bytes).is_none());
         assert_eq!(validate(&good, &reader, 13, 99), Ok(()));
+        let mut quote = good.clone();
+        quote.request.act = Act::RfqQuote {
+            listing: Agreement::of(Scoped::of(b"kalshi market", b"KXBTC")),
+            observed: Stamp { wall_ns: 75, monotonic_ns: 80 },
+            rfq_id: "invitation".into(), rfq_cut: 39,
+            yes_bid: scaled_i64_to_q(45, 2).unwrap(),
+            no_bid: scaled_i64_to_q(53, 2).unwrap(),
+            rest_remainder: false,
+        };
+        assert_eq!(check(&quote, 99), Err("incomplete_market_reads"));
+        quote.reads.pop();
+        assert_eq!(validate(&quote, &reader, 13, 99), Ok(()));
+        assert_eq!(validate(&quote, &reader, 13, 100), Err("market_read_expired_or_extended"));
+        let mut payload = Vec::new();
+        quote.request.encode(&mut payload);
+        assert!(decode(&payload).is_none());
+        quote.reads.encode(&mut payload);
+        assert!(decode(&payload).is_some_and(|decoded| decoded == quote));
+        quote.reads.clear();
+        assert_eq!(check(&quote, 99), Err("incomplete_market_reads"));
         assert_eq!(validate(&good, &reader, 13, 100), Err("market_read_expired_or_extended"));
         assert_eq!(validate(&good, &reader, 14, 82), Err("foreign_market_run"));
         let mut forged = good.clone();

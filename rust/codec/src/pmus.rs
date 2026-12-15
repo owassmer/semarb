@@ -1430,6 +1430,11 @@ fn rfq_signal(channel: &str, obj: &Value, action: RfqAction) -> Result<Event, De
         requester_order_id: text("rfqCreatorOrderId").map(str::to_owned),
         ..RfqDetails::default()
     };
+    let qty = match (is_ticket, side) {
+        (true, Some(Side::Buy)) => details.yes_qty.clone(),
+        (true, Some(Side::Sell)) => details.no_qty.clone(),
+        _ => qty,
+    };
     let details = (details != RfqDetails::default()).then(|| Box::new(details));
     Ok(Event::RfqSignal {
         origin: ORIGIN.to_owned(),

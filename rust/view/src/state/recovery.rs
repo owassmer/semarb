@@ -914,6 +914,43 @@ impl View {
             .then_some(key.2.as_str())
     }
 
+    fn exercise_right<'a>(&'a self, key: &ReserveKey, row: &RfqRecord) -> Option<&'a QuoteExercise> {
+        let side = row.side?;
+        let (bid, offered) = match side {
+            Side::Buy => (&row.details.yes_bid, &row.details.yes_qty),
+            Side::Sell => (&row.details.no_bid, &row.details.no_qty),
+        };
+        let quantity = row.qty.as_ref()?;
+        if !quantity.is_positive() || offered.as_ref().is_some_and(|cap| quantity.sub(cap).is_positive()) {
+            return None;
+        }
+        self.recoveries.exercises.get(key)?.iter().find(|right| {
+            right.side == side && Some(&right.bid) == bid.as_ref()
+                && !quantity.sub(&right.quantity).is_positive()
+                && matches!(exact::funding::least_fills(quantity, &right.lot), Opt::Some { .. })
+        })
+    }
+
+    /// Recheck the exact maker right against the currently accepted native ticket.
+    /// Its original reserve remains held through confirmation and execution.
+    pub fn accepted_quote(
+        &self, origin: &str, account: &str, rfq: &str, ticket: &str, at: &UtcInstant,
+    ) -> Option<(&RfqRecord, &QuoteExercise)> {
+        let client = self.quote_client(origin, account, rfq, ticket)?;
+        let key = (origin.to_owned(), account.to_owned(), client.to_owned());
+        let reserve = self.open_reserves.get(&key)?;
+        let row = self.quote(origin, rfq, ticket)?;
+        if row.action != RfqAction::QuoteAccepted || row.details.order_id.is_some()
+            || reserve.dispatch_status != Some(DispatchOutcome::Accepted)
+            || reserve.listing.as_ref() != Some(&row.listing) || reserve.order_intent.is_some()
+            || [&row.details.confirmation_deadline, &row.details.execution_deadline]
+                .into_iter().flatten().any(|end| at.ticks_ns().compare(end.ticks_ns()) != Cmp::Less)
+        {
+            return None;
+        }
+        Some((row, self.exercise_right(&key, row)?))
+    }
+
     /// A native acknowledgement names a ticket, not an execution. Bind
     /// each id in both directions once, even across terminal releases.
     pub fn bind_entry(
@@ -1004,17 +1041,13 @@ impl View {
             return;
         }
         let (Some(order), Some(side)) = (&row.details.order_id, row.side) else { return };
-        let (price, quantity, intent) = match side {
-            Side::Buy => (&row.details.yes_bid, &row.details.yes_qty, OrderIntent::BuyLong),
-            Side::Sell => (&row.details.no_bid, &row.details.no_qty, OrderIntent::BuyShort),
+        let intent = match side {
+            Side::Buy => OrderIntent::BuyLong,
+            Side::Sell => OrderIntent::BuyShort,
         };
-        let (Some(bid), Some(quantity)) = (price, quantity) else { return };
+        let Some(quantity) = &row.qty else { return };
         let native = (key.0.clone(), key.1.clone(), order.clone());
-        let permitted = self.recoveries.exercises.get(&key).and_then(|sides| {
-            sides.iter().find(|s| s.side == side && s.bid == *bid
-                && !quantity.sub(&s.quantity).is_positive()
-                && matches!(exact::funding::least_fills(quantity, &s.lot), Opt::Some { .. }))
-        });
+        let permitted = self.exercise_right(&key, row);
         if let (Some(right), Some((size, limit))) = (permitted, self.recoveries.limits.get(&key)) {
             if quantity == size && *limit == right.limit
                 && self.recoveries.entries.get(&native).is_some_and(|(bound, _)| bound == &key)
