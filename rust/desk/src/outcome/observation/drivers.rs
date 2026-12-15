@@ -152,6 +152,7 @@ struct Touch {
     ask: f64,
     cut: u64,
     wall_ns: u64,
+    monotonic_ns: u64,
 }
 
 fn touch(market: &view::Market, origin: &str, instrument: &Agreement) -> Option<Touch> {
@@ -173,6 +174,7 @@ fn touch(market: &view::Market, origin: &str, instrument: &Agreement) -> Option<
     Some(Touch {
         cut,
         wall_ns: stamp.wall_ns,
+        monotonic_ns: stamp.monotonic_ns,
         bid: q_f64(&bid.price),
         ask: q_f64(&ask.price),
         guard: QuoteGuard {
@@ -188,9 +190,11 @@ fn touch(market: &view::Market, origin: &str, instrument: &Agreement) -> Option<
 
 #[derive(Clone, Copy)]
 struct Midpoint {
+    at_ms: Option<i64>,
     value: f64,
     cut: u64,
     wall_ns: u64,
+    monotonic_ns: u64,
 }
 
 /// Live midpoint snapshot across all active books on the SHM overlay (zero static list).
@@ -212,6 +216,8 @@ impl Anchors {
                                 value: (t.bid + t.ask) * half,
                                 cut: t.cut,
                                 wall_ns: t.wall_ns,
+                                monotonic_ns: t.monotonic_ns,
+                                at_ms: None,
                             },
                         );
                     }
@@ -251,6 +257,8 @@ impl Anchors {
                     value: (b + a) * half,
                     cut: made.receipt,
                     wall_ns: made.wall_ns,
+                    monotonic_ns: made.monotonic_ns,
+                    at_ms: None,
                 })
             }
             _ => None,
@@ -380,6 +388,7 @@ pub(super) struct Public {
     risk: f64,
     nominations: u64,
     responses: BTreeMap<Series, response::Responses>,
+    network: response::Network,
     updates: BTreeMap<u128, (String, Key)>,
     latest: BTreeMap<(String, Key), u128>,
     generation: u128,
@@ -448,6 +457,7 @@ impl Public {
             risk,
             nominations: 0,
             responses: BTreeMap::new(),
+            network: Default::default(),
             updates: BTreeMap::new(),
             latest: BTreeMap::new(),
             generation: 0,
@@ -586,6 +596,7 @@ impl Public {
         self.basis.clear();
         self.coherence.clear();
         self.responses.clear();
+        self.network = Default::default();
         self.latest.clear();
         self.updates.clear();
         self.last_discovery.clear();
@@ -631,7 +642,7 @@ impl Public {
 
     pub(super) fn digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"semarb:observation-public:v5");
+        h.update(b"semarb:observation-public:v6");
         h.update(self.nominations.to_le_bytes());
         h.update(self.commitment.root());
         h.finalize().into()
@@ -748,6 +759,8 @@ impl Public {
                     value: (t.bid + t.ask) * half,
                     cut: t.cut,
                     wall_ns: t.wall_ns,
+                    monotonic_ns: t.monotonic_ns,
+                    at_ms: None,
                 })
             },
             events,
@@ -801,7 +814,9 @@ impl Public {
             else {
                 continue;
             };
-            if party.id().registry() != super::PUBLISHER {
+            if party.id().registry() != super::PUBLISHER
+                || party.id().code() != quantity.id().registry()
+            {
                 continue;
             }
             let series = Series {
@@ -816,14 +831,17 @@ impl Public {
             };
             // Revisions of either training inputs or labels invalidate
             // the learned response. A fresh fit spends a new risk share.
-            if path.disputed.contains(&at_ms) {
-                if let Some(mut old) = self.responses.remove(&series) {
-                    old.withdraw(&series, &mut self.commitment);
-                    self.leads.record(&series);
-                }
+            if path.disputed.contains(&at_ms)
+                || units.get(&series).is_some_and(|original| {
+                    original.numerator() != unit.numerator()
+                        || original.denominator() != unit.denominator()
+                })
+            {
+                self.invalidate_publisher(&series);
                 continue;
             }
             if spot <= 0.0 || !spot.is_finite() {
+                self.invalidate_publisher(&series);
                 continue;
             }
             // Layer A: Tick-0 declared metadata links with continuous prospective e-process accountability.
@@ -895,19 +913,8 @@ impl Public {
                     at_ms,
                     spot,
                 };
-                responses.resolve(
-                    &series,
-                    instant_ns(at)?,
-                    spot,
-                    cut,
-                    stamp,
-                    &mut self.commitment,
-                );
-                let publication = Midpoint {
-                    value: spot,
-                    cut,
-                    wall_ns: stamp.wall_ns,
-                };
+                responses.resolve(&series, anchor, path, &mut self.commitment);
+                let publication = anchor.point();
                 responses.observe(&Source::Publication, Some(publication), &anchor, || {
                     allocate(risk, &mut self.nominations)
                 })?;
@@ -924,6 +931,7 @@ impl Public {
                     }
                 }
                 responses.commit(&series, &mut self.commitment);
+                self.propagate(&series, anchor)?;
                 for ((origin, key), change) in candidates {
                     let (source, previous) = match change {
                         Some(row) => row,
@@ -1016,19 +1024,30 @@ impl Public {
             units,
             surfaces,
             leads: std::cell::RefCell::default(),
+            bases: Default::default(),
         }
     }
 }
+
+type LeadKey = (Series, i64, u64, (i64, i64), u64, bool);
 
 pub(super) struct Market<'a> {
     pub(super) view: &'a Folded,
     public: &'a Public,
     units: &'a BTreeMap<Series, UnitSpec>,
     surfaces: Arc<Surfaces>,
-    leads: std::cell::RefCell<BTreeMap<(Series, i64, u64), Lead>>,
+    leads: std::cell::RefCell<BTreeMap<LeadKey, Lead>>,
+    bases: std::cell::RefCell<BTreeMap<(Series, i64, u64), BasisPool>>,
 }
 
-#[derive(Default)]
+struct BasisPool {
+    lead: Lead,
+    lower: f64,
+    upper: f64,
+    weight: f64,
+}
+
+#[derive(Default, Clone)]
 struct Lead {
     mean: Option<(f64, f64)>,
     engines: BTreeSet<String>,
@@ -1066,10 +1085,12 @@ impl Market<'_> {
             .get(series)
             .into_iter()
             .flat_map(|responses| {
-                responses.promoted().filter_map(|(source, _)| match source {
-                    Source::Publication => None,
-                    Source::Book(origin, key) => Some((origin.clone(), key.clone())),
-                })
+                responses
+                    .promoted()
+                    .filter_map(|(_, source, _)| match source {
+                        Source::Publication | Source::Stream(_) => None,
+                        Source::Book(origin, key) => Some((origin.clone(), key.clone())),
+                    })
             });
         declared.chain(learned).chain(predictive).collect()
     }
@@ -1208,7 +1229,14 @@ impl Market<'_> {
                 );
             }
         }
-        let key = (series.clone(), law.reference_ms, law.reference.to_bits());
+        let key = (
+            series.clone(),
+            law.reference_ms,
+            law.reference.to_bits(),
+            law.program.window_bounds(),
+            law.n_window - law.n_observed,
+            law.program.trim == [0, 0] && law.program.running.is_none(),
+        );
         let mut leads = self.leads.borrow_mut();
         let lead = leads.entry(key).or_insert_with(|| self.lead(series, law));
         out.engines.extend(lead.engines.iter().cloned());
@@ -1229,14 +1257,43 @@ impl Market<'_> {
         out
     }
 
-    // The immutable market cut, series and anchor determine all lead
-    // weights. Every strike and time horizon shares this book walk.
+    fn stream_guard(&self, series: &Series, source: Midpoint) -> Option<QuoteGuard> {
+        let at = source.at_ms?;
+        let q = (series.publisher.1.clone(), series.id.clone());
+        let start = (series.publisher.clone(), q.clone(), String::new());
+        let tick = self
+            .view
+            .market
+            .stream_ticks()
+            .range(start..)
+            .take_while(|((p, k, _), _)| *p == series.publisher && *k == q)
+            .map(|(_, tick)| tick)
+            .find(|tick| {
+                tick.cut == source.cut
+                    && tick.stamp.wall_ns == source.wall_ns
+                    && tick.stamp.monotonic_ns == source.monotonic_ns
+                    && tick
+                        .valid_at
+                        .as_ref()
+                        .is_some_and(|t| instant_ns(t) == Ok(i128::from(at) * 1_000_000))
+            })?;
+        let value = tick.unit.quantity(&tick.value);
+        (q_f64(&value).to_bits() == source.value.to_bits()).then(|| QuoteGuard {
+            source: GuardSource::Stream {
+                party: tick.party.clone(),
+                quantity: tick.quantity.clone(),
+            },
+            low: Some(value.clone()),
+            high: Some(value),
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn response_bounds(&self, series: &Series, law: &Law) -> Option<(f64, f64)> {
         self.lead(series, law).mean
     }
 
-    fn lead(&self, series: &Series, law: &Law) -> Lead {
+    fn basis_pool(&self, series: &Series, law: &Law) -> BasisPool {
         let series_counter = unit_counter(self.units, series);
         let mut out = Lead::default();
         let mut lower = 0.0;
@@ -1301,11 +1358,39 @@ impl Market<'_> {
                 collect_basis(origin, key, &b, "empirical lead");
             }
         }
+        BasisPool {
+            lead: out,
+            lower,
+            upper,
+            weight,
+        }
+    }
+
+    fn lead(&self, series: &Series, law: &Law) -> Lead {
+        let mut bases = self.bases.borrow_mut();
+        let pool = bases
+            .entry((series.clone(), law.reference_ms, law.reference.to_bits()))
+            .or_insert_with(|| self.basis_pool(series, law));
+        let mut out = pool.lead.clone();
+        let (lower, upper, weight) = (pool.lower, pool.upper, pool.weight);
         // The book vintage that issued a forward signal is distinct
         // from the post-anchor updates used above. A new book supersedes
         // the issued input; never count the same price twice.
-        if let Some(responses) = self.public.responses.get(series) {
-            for (source, prediction) in responses.promoted() {
+        let mut blocks = BTreeMap::<i64, (f64, f64, f64)>::new();
+        let (start, end) = law.program.window_bounds();
+        if let Some(responses) = self
+            .public
+            .responses
+            .get(series)
+            .filter(|_| law.program.trim == [0, 0] && law.program.running.is_none())
+        {
+            for (h, source, prediction) in responses.promoted() {
+                let Some((first, last)) = response::block(law.reference_ms, h) else {
+                    continue;
+                };
+                if first < start || last > end {
+                    continue;
+                }
                 if prediction.reference_ms != law.reference_ms
                     || prediction.reference.to_bits() != law.reference.to_bits()
                 {
@@ -1313,12 +1398,18 @@ impl Market<'_> {
                 }
                 let (spread, guard, engine) = match source {
                     Source::Publication => (0.0, None, String::from("publisher response")),
+                    Source::Stream(other) => {
+                        let Some(guard) = self.stream_guard(other, prediction.source) else {
+                            continue;
+                        };
+                        (0.0, Some(guard), String::from("publisher lead"))
+                    }
                     Source::Book(origin, key) => {
                         let instrument = Agreement::of(Scoped::of(&key.0, &key.1));
                         let Some(t) = touch(&self.view.market, origin, &instrument) else {
                             continue;
                         };
-                        if t.cut != prediction.cut || t.bid <= 0.0 {
+                        if t.cut != prediction.source.cut || t.bid <= 0.0 {
                             continue;
                         }
                         let spread = prediction.slope.abs() * (t.ask - t.bid) / (t.ask + t.bid);
@@ -1340,20 +1431,32 @@ impl Market<'_> {
                 if !lo.is_finite() || !hi.is_finite() || !precision.is_finite() {
                     continue;
                 }
-                lower += precision * lo;
-                upper += precision * hi;
-                weight += precision;
-                if let Some(guard) = guard {
+                let block = blocks.entry(h).or_default();
+                block.0 += precision * lo;
+                block.1 += precision * hi;
+                block.2 += precision;
+                if let Some(guard) = guard.filter(|g| !out.guards.contains(g)) {
                     out.guards.push(guard);
                 }
                 out.engines.insert(engine);
             }
         }
-        if weight > 0.0 {
-            out.mean = Some((
-                law.reference + lower / weight,
-                law.reference + upper / weight,
-            ));
+        // Pool within a block, then weight each block by its exact share
+        // of the remaining arithmetic mean. Preserve the contemporaneous
+        // basis on every uncovered sample.
+        if weight > 0.0 || !blocks.is_empty() {
+            let base = if weight > 0.0 {
+                (lower / weight, upper / weight)
+            } else {
+                (0.0, 0.0)
+            };
+            let mut mean = (law.reference + base.0, law.reference + base.1);
+            for (h, (lo, hi, w)) in blocks {
+                let share = f((h / 2).max(1).unsigned_abs()) / f(law.n_window - law.n_observed);
+                mean.0 += share * ((lower + lo) / (weight + w) - base.0);
+                mean.1 += share * ((upper + hi) / (weight + w) - base.1);
+            }
+            out.mean = Some(mean);
         }
         out
     }

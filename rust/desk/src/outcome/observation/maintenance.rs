@@ -208,10 +208,12 @@ impl State {
             }
             for (party, q) in &sources {
                 if party.0 == PUBLISHER {
-                    affected.insert(Series {
+                    let series = Series {
                         publisher: party.clone(),
                         id: q.1.clone(),
-                    });
+                    };
+                    affected.extend(head.public.publisher_users(&series).cloned());
+                    affected.insert(series);
                 }
             }
         }
