@@ -387,7 +387,7 @@ theorem explainedPostings_spec (amounts : List num.Q) (B : Nat) :
   | nil =>
     intro state stated since h _ _
     simp only [explainedPostings, List.map_nil, List.sum_nil, add_zero, List.length_nil,
-      Nat.zero_mul, Nat.add_zero]
+      Nat.zero_mul]
     rw [spec_ok]
     exact ⟨h, rfl, le_refl _⟩
   | cons amount rest ih =>
@@ -528,6 +528,37 @@ theorem remaining_commitment_positive (cap paid : num.Q) (hc : QWF cap) (hp : QW
     have hpositive := hspec.2.2.2.2.1
     have hvalue := hspec.2.2.2.2.2
     exact False.elim (by linarith)
+
+/-- One row per distinct open commitment in a common clearing unit.
+The signed debit is the cumulative posting sum at the observed cut. -/
+structure CoveredPrefix where
+  cap : num.Q
+  paid : num.Q
+  remaining : num.Q
+  capWF : QWF cap
+  paidWF : QWF paid
+  room : 2 * (qLimbs cap + qLimbs paid) + 4 < Usize.max
+  accepted : conservation.remaining_commitment cap paid = ok (.Established remaining)
+
+/-- Arbitrarily interleaved partial fills preserve the aggregate bound at
+every covered cut. Changing the order or number of fills requires no
+enumeration of execution subsets. Credits are signed and stay in the sum. -/
+theorem covered_prefixes_conserve (rows : List CoveredPrefix) :
+    0 ≤ (rows.map (fun r => absQ r.remaining)).sum ∧
+    (rows.map (fun r => absQ r.paid)).sum + (rows.map (fun r => absQ r.remaining)).sum =
+      (rows.map (fun r => absQ r.cap)).sum := by
+  induction rows with
+  | nil => simp
+  | cons r rows ih =>
+    have hspec := remaining_commitment_spec r.cap r.paid r.capWF r.paidWF r.room
+    rw [r.accepted, spec_ok] at hspec
+    simp only [RemainingCommitmentSpec] at hspec
+    obtain ⟨_, _, hpaid, hremaining⟩ := hspec
+    simp only [List.map_cons, List.sum_cons]
+    constructor
+    · exact add_nonneg (by rw [hremaining]; exact sub_nonneg.mpr hpaid) ih.1
+    · rw [hremaining]
+      linarith [ih.2]
 
 def ContinuationSpec (before debit after : ℚ) : certificate.Verdict num.Q → Prop
   | .Established slack => QWF slack ∧ 0 ≤ before ∧ 0 ≤ after ∧

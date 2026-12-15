@@ -604,6 +604,21 @@ fn replay_pmus_with_terms(pmus_terms_json: &[u8]) -> VenueReport {
             }
             if is_buy_opening {
                 actual_cash_out = actual_cash_out.add(&cost_v);
+                // Every independently recorded debit prefix must leave exactly
+                // the unconsumed part of the wire-derived cap. A subsequent
+                // receipt cannot erase an earlier overdraw.
+                match exact::conservation::remaining_commitment(&bound_debit, &actual_cash_out) {
+                    exact::certificate::Verdict::Established { checked } => {
+                        assert!(actual_cash_out.add(&checked) == bound_debit);
+                        assert!(!checked.is_negative());
+                    }
+                    exact::certificate::Verdict::Refuted { .. }
+                    | exact::certificate::Verdict::Rejected { .. } => {
+                        rep.cash_bound_failures.push(format!(
+                            "order={oid} uncovered prefix at execution {}", f.exec["id"]
+                        ));
+                    }
+                }
             }
             let fill_qty = parse_q_val(&f.exec["lastShares"]);
             let fill_px = parse_q_val(&f.exec["lastPx"]["value"]);

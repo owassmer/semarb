@@ -205,6 +205,38 @@ fn coinbase_cde_future_routes_through_recourse_subaccount_and_enforces_bounds() 
         panic!("wallet and FCM spent the same collateral");
     };
     assert_eq!(blocked.reason, "pending_shared_collateral");
+    // Once the WAL enters custody, the overlay disappears. A lost reply
+    // and a stale refusal must leave exactly the same collateral blocked.
+    let mut committed = folded.clone();
+    committed.apply(book_cut + 1, stamp, &Event::OrderSubmitted {
+        origin: pending.origin.clone(),
+        account: pending.account.clone(),
+        client_order_id: pending.client_order_id.clone(),
+        asset: pending.asset.clone(),
+        worst_debit: pending.worst_debit.clone(),
+        worst_loss: pending.worst_debit.clone(),
+        listing: None,
+        order_intent: None,
+        body_sha256: None,
+        body_bytes: 0,
+        governing_term_sources: Vec::new(),
+    });
+    let dispatch = |outcome| Event::OrderDispatched {
+        origin: pending.origin.clone(),
+        account: pending.account.clone(),
+        client_order_id: pending.client_order_id.clone(),
+        outcome,
+    };
+    use view::DispatchOutcome::{VenueRejected, WireUncertain};
+    let mut refused = committed.clone();
+    refused.apply(book_cut + 2, stamp, &dispatch(VenueRejected));
+    assert!(admit(&refused, &wire_ok, &local).is_ok());
+    committed.apply(book_cut + 2, stamp, &dispatch(WireUncertain));
+    committed.apply(book_cut + 3, stamp, &dispatch(VenueRejected));
+    let Err(blocked) = admit(&committed, &wire_ok, &local) else {
+        panic!("WAL fold freed collateral after an uncertain write");
+    };
+    assert_eq!(blocked.reason, "pending_shared_collateral");
     pending.released = true;
     assert!(admit_with_overlay(folded, &[pending], &wire_ok, &local).is_ok());
 
