@@ -28,6 +28,7 @@ pub(super) struct Pricing<'a> {
     pub listings: &'a Listings,
     pub admissions: &'a Selections,
     pub scoped: &'a Scoped,
+    pub funding: &'a desk::outcome::joint::FundingState,
     pub bankroll: &'a BankrollState,
     pub credal: &'a LawBook<'a>,
     pub contingent: &'a [ConditionalLaw],
@@ -813,7 +814,7 @@ pub(super) fn publish(
         branches.push(status);
     }
     let auction = Auction {
-        cut: PricingCut::for_family(input.scoped, input.bankroll, input.credal, input.contingent),
+        cut: PricingCut::for_family(input.scoped, input.bankroll, input.credal, input.contingent).maintain(input.funding),
         stop: Arc::default(),
         funded: OnceLock::new(),
         sleeves: OnceLock::new(),

@@ -1,6 +1,6 @@
 //! Replacement incidence for dense forecast vectors. A shifted row changes
 //! every participant's index even when its probability interval is identical.
-use super::{ConditionalLaw, CredalLaw, CredalSet, Fixings, Forecast, Refusal};
+use super::{ConditionalLaw, CredalLaw, Fixings, Forecast, Refusal};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -25,6 +25,7 @@ pub struct ForecastDelta {
     pub replacements: BTreeMap<SegmentId, Arc<[CredalLaw]>>,
     pub removed: BTreeSet<SegmentId>,
     segments: Arc<Segments>,
+    law_count: usize,
     pub parent: Option<u64>,
     pub revision: u64,
     pub changed: Incidence,
@@ -33,6 +34,10 @@ pub struct ForecastDelta {
 }
 
 impl ForecastDelta {
+    pub fn law_count(&self) -> usize {
+        self.law_count
+    }
+
     pub fn segments(&self) -> &BTreeMap<SegmentId, Arc<[CredalLaw]>> {
         &self.segments
     }
@@ -92,6 +97,7 @@ pub(super) struct Publisher {
     owners: BTreeMap<Claim, BTreeSet<SegmentId>>,
     incidence: Arc<Incidence>,
     segments: Arc<Segments>,
+    law_count: usize,
     guards: Arc<Dependencies>,
     regions: Arc<Fixings>,
     engines: Counts,
@@ -112,7 +118,7 @@ fn count(total: &mut Counts, counts: &Counts, add: bool) {
         }
     }
 }
-fn same_world(left: &CredalLaw, right: &CredalLaw) -> bool {
+pub(super) fn same_world(left: &CredalLaw, right: &CredalLaw) -> bool {
     let CredalLaw::World { at, lower, upper } = left else {
         return false;
     };
@@ -176,6 +182,10 @@ fn incidence(
 }
 
 impl Publisher {
+    pub fn reset(&mut self) {
+        *self = Self {revision: self.revision, ..Self::default()};
+    }
+
     pub fn block(&self, id: &SegmentId) -> Option<&Block> {
         self.locations.get(id).map(|loc| &loc.block)
     }
@@ -196,12 +206,6 @@ impl Publisher {
         mut refusals: Counts,
     ) -> Result<Forecast, Refusal> {
         let parent = (!reset).then_some(self.revision);
-        if reset {
-            *self = Self {
-                revision: self.revision,
-                ..Self::default()
-            };
-        }
         self.revision = self
             .revision
             .checked_add(1)
@@ -227,6 +231,12 @@ impl Publisher {
                 }
             }
             let existed = update.is_some();
+            if old.is_none() && existed {
+                if let Some((before, prior)) = self.locations.range(..id.clone()).next_back() {
+                    loc.first = prior.first + self.laws(before).len();
+                    loc.trigger = prior.trigger + prior.block.branches.len();
+                }
+            }
             if let Some(block) = update {
                 loc.block = block;
             }
@@ -323,6 +333,7 @@ impl Publisher {
                 trigger += loc.block.branches.len();
             }
             self.branch_count = trigger;
+            self.law_count = first;
         }
         let mut changed = Incidence::new();
         let mut withdrawn = BTreeSet::new();
@@ -373,6 +384,7 @@ impl Publisher {
             removed,
             incidence: self.incidence.clone(),
             segments: self.segments.clone(),
+            law_count: self.law_count,
         };
         let mut conditional = Vec::with_capacity(self.branch_count);
         for (_, loc) in self.locations.range(
@@ -385,13 +397,6 @@ impl Publisher {
         }
         Ok(Forecast {
             delta,
-            credal: CredalSet {
-                laws: self
-                    .segments
-                    .values()
-                    .flat_map(|laws| laws.iter().cloned())
-                    .collect(),
-            },
             conditional,
             regions: self.regions.clone(),
             dependencies: self.guards.clone(),

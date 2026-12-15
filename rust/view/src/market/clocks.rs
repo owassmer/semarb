@@ -72,6 +72,12 @@ impl MarketClocks {
         self.arrival(&key.0, *self.books.get(key)?)
     }
 
+    /// A streamless book has an independent freshness deadline.
+    pub fn continuity(&self, key: &BookKey) -> Option<(u64, u64)> {
+        let (_, stream, epoch) = self.books.get(key)?.socket(&key.0)?;
+        Some((stream, epoch))
+    }
+
     /// Only the selected publication may borrow its socket's continuity.
     pub fn publication(
         &self,

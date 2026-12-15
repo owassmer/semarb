@@ -1817,6 +1817,9 @@ mod tests {
         book(&mut f, "X_YES", 33, ("0.6", "1"), ("0.7", "8"));
         let next = freeze(&mut f, false);
         assert!(first.shares_book(&next, &a));
+        assert!(first.shares_route(&next, first.route_id(&a).unwrap()));
+        assert!(first.shares_route(&same, first.route_id(&no).unwrap()));
+        assert!(!first.shares_route(&next, first.route_id(&no).unwrap()));
         assert!(!first.shares_book(&next, &no));
         let route = |s: &PortfolioInventory, k| s.route_capacity(s.route_id(k).unwrap()).unwrap();
         assert!(route(&first, &no).capacity == q("3"));
@@ -1829,6 +1832,7 @@ mod tests {
         let retired = freeze(&mut f, false);
         assert!(retired.route_id(&no).is_none() && retired.route_id(&yes).is_none());
         assert!(retired.route_id(&a).is_some());
+        assert!(!next.shares_route(&retired, next.route_id(&yes).unwrap()));
     }
 
     #[test]

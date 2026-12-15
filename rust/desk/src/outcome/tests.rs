@@ -601,6 +601,38 @@ pub(super) mod decision {
     }
 
     #[test]
+    fn retained_matrix_survives_repricing_but_rotates_on_capital_or_order_changes() {
+        use super::super::joint::{FundingState, LawBook, PricingCut};
+        let (mut scoped, mut bankroll, leg) = one_take(10);
+        let evidence = edge(&leg);
+        let laws = LawBook::new(&evidence.laws, &[]);
+        let state = FundingState::default();
+        let price = |menu: &Scoped, funds: &BankrollState, rates: &BTreeMap<_, _>| {
+            PricingCut::for_family(menu, funds, &laws, &[])
+                .maintain(&state)
+                .assemble_bounded(&laws, rates, None).unwrap().unwrap()
+        };
+        let rates = BTreeMap::new();
+        let original = price(&scoped, &bankroll, &rates);
+        let scarce = BTreeMap::from([(bankroll.pools[0].key(), Q::one())]);
+        let repriced = price(&scoped, &bankroll, &scarce);
+        assert!(original.shares_exposure(&repriced));
+        let cold = assemble(&scoped, &bankroll, &evidence, &scarce).unwrap();
+        assert!(repriced.problem.domain == cold.problem.domain);
+        assert!(repriced.problem.portfolio_a == cold.problem.portfolio_a);
+        assert!(repriced.problem.portfolio_b == cold.problem.portfolio_b);
+        bankroll.pools[0].available_cash = Q::from_u64(30);
+        let changed = price(&scoped, &bankroll, &rates);
+        assert!(!repriced.shares_exposure(&changed));
+        assert!(repriced.problem.portfolio_b != changed.problem.portfolio_b);
+        let take = &mut scoped.menus[0].alternatives[1];
+        take.legs[0].quantity = take.lots[0].to_q();
+        let resized = price(&scoped, &bankroll, &rates);
+        assert!(!changed.shares_exposure(&resized));
+        assert!(resized.columns[0].units == Q::one());
+    }
+
+    #[test]
     fn adverse_projection_preserves_the_take_when_evidence_can_price_it() {
         use super::super::joint::{LawBook, PricingCut};
         let (scoped, bankroll, leg) = one_take(10);

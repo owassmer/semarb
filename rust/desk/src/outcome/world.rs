@@ -246,6 +246,10 @@ impl WorldCache {
 }
 
 impl WorldDomain {
+    pub(super) fn grid_identity(&self) -> std::sync::Weak<WorldGrid> {
+        Arc::downgrade(&self.grid)
+    }
+
     pub(super) fn same_grid(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.grid, &other.grid)
     }
@@ -920,6 +924,21 @@ impl BankrollState {
         state.shared = shared_collateral(view, &state.pools);
         state.refusals = refusals;
         Ok(state)
+    }
+
+    /// Funding reads custody coordinates and held amounts. Settlement
+    /// cash is valued afresh on each evidence cut.
+    pub(super) fn same_funding(&self, other: &Self) -> bool {
+        self.numeraire == other.numeraire
+            && self.cash_limits == other.cash_limits
+            && self.pools == other.pools
+            && self.shared == other.shared
+            && self.working_orders == other.working_orders
+            && self.holdings.len() == other.holdings.len()
+            && self.holdings.iter().zip(&other.holdings).all(|(a, b)| {
+                a.origin == b.origin && a.account == b.account
+                    && a.holding == b.holding && a.principal_basis == b.principal_basis
+            })
     }
 
     /// Total starting bankroll value in the common numeraire across all pools.

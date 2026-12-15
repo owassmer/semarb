@@ -657,6 +657,7 @@ type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 
 #[derive(Default)]
 struct EconomicState {
+    funding: Arc<desk::outcome::joint::FundingState>,
     admissions: Arc<conditional::Selections>,
     menus: desk::outcome::menu::MenuState,
     fills: desk::outcome::fills::FillIndex,
@@ -716,7 +717,6 @@ fn prepare_at(
         dependencies,
         conditional,
         by_engine,
-        ..
     } = evidence.obs.laws_incremental(
         lowered, &scoped, issued, kinds, view, state.menus.delta(), evidence.semantic_delta,
     )?;
@@ -765,7 +765,7 @@ fn prepare_at(
     );
     drop(checked);
     let menu = menu_digest(&scoped);
-    let obs_law_count: usize = forecast_delta.segments().values().map(|rows| rows.len()).sum();
+    let obs_law_count = forecast_delta.law_count();
     if let Some((snapshot, _)) = reaction {
         snapshot.freeze(&scoped, menu, Arc::clone(&books.clocks))?;
     }
@@ -845,6 +845,7 @@ fn prepare_at(
             t1 - t0, refresh + (t1b - t1)
         );
     }
+    let funding = state.funding.clone();
     let concurrent = search_budget.is_some() && !conditional.is_empty();
     Ok(Some(conditional::valuation(concurrent, move |ready| {
         let sleeve_of = |col: &Column| -> Sleeve {
@@ -877,6 +878,7 @@ fn prepare_at(
             &active_only.laws,
         );
         conditional::publish(conditional::Pricing {
+                funding: &funding,
                 scoped: &scoped,
                 bankroll: &bankroll,
                 credal: &laws,
@@ -4314,6 +4316,7 @@ mod tests {
                      scoped: &Scoped,
                      prior: &CredalSet,
                      contingent: &[desk::outcome::observation::ConditionalLaw]| conditional::price(conditional::Pricing {
+            funding: &desk::outcome::joint::FundingState::default(),
             scoped,
             listings: &listings,
             admissions: &conditional::Selections::default(),
