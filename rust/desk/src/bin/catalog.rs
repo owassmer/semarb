@@ -67,7 +67,7 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{mpsc, Arc},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -373,8 +373,7 @@ impl Repins {
 
     /// After a step: each pinned listing whose life it states (a lifecycle, a determination, a
     /// settlement's finality), or whose pin it records.
-    fn after(&mut self, view: &View, chain: [u8; 32], transition: &Transition) -> Result<(), String> {
-        self.heard();
+    fn named(transition: &Transition) -> BTreeSet<Key> {
         let mut named: BTreeSet<Key> = BTreeSet::new();
         for op in &transition.ops {
             if let Op::PinListing { held: Some(held), .. } = op {
@@ -392,6 +391,11 @@ impl Repins {
                 named.insert(scoped_key(listing.id()));
             }
         }
+        named
+    }
+
+    fn after(&mut self, view: &View, chain: [u8; 32], named: BTreeSet<Key>) -> Result<(), String> {
+        self.heard();
         for key in named {
             if let Some(held) = view.held_pin(&key) {
                 self.check(view, chain, held)?;
@@ -520,14 +524,17 @@ fn take(
     let published = publisher
         .take(env)
         .map_err(|e| format!("fold receipt {seq}: {e}"))?;
-    if let Some(published) = &published {
+    // Keep only the keys needed after storage. Re-pins must follow a successful write.
+    let named = if let Some(published) = published {
+        let named = Repins::named(&published.step.transition);
+        let count = ops::Counted::of(publisher.fold().count(), &published.step.receipt);
         store
-            .append(
-                published,
-                ops::Counted::of(publisher.fold().count(), &published.step.receipt),
-            )
+            .append_owned(Arc::unwrap_or_clone(published), count)
             .map_err(|e| format!("store receipt {seq}: {e}"))?;
-    }
+        Some(named)
+    } else {
+        None
+    };
     carry.since += 1;
     if carry.since >= carry.every || matches!(env.record, Record::Stopped { .. }) {
         carry.since = 0;
@@ -553,8 +560,8 @@ fn take(
             Err(e) => eprintln!("catalog: read through receipt {seq}, with the clock before the epoch: {e}"),
         }
     }
-    match published {
-        Some(published) => repins.after(publisher.view(), publisher.chain(), &published.step.transition),
+    match named {
+        Some(keys) => repins.after(publisher.view(), publisher.chain(), keys),
         None => Ok(()),
     }
 }

@@ -942,6 +942,12 @@ impl Store {
     /// Store a published step, with what the publishing fold's count is after it. Steps are
     /// stored in order, each once: a step before the store's end is refused.
     pub fn append(&mut self, published: &Published, count: Counted) -> io::Result<()> {
+        self.append_owned(published.clone(), count)
+    }
+
+    /// Store a step whose publisher has handed over ownership. Large listing pages
+    /// can go straight into the ledger without copying their declarations and legs.
+    pub fn append_owned(&mut self, published: Published, count: Counted) -> io::Result<()> {
         let cut = published.step.transition.cut;
         if cut < self.next {
             return Err(io::Error::new(
@@ -949,9 +955,7 @@ impl Store {
                 format!("step {cut} is before the store's end {}", self.next),
             ));
         }
-        // Move each owned op into its stream. Cloning the step after partitioning
-        // would copy all declarations, parameters and legs a second time.
-        let mut step = published.step.clone();
+        let mut step = published.step;
         let ops = std::mem::take(&mut step.transition.ops);
         let mut places = Vec::with_capacity(ops.len());
         let mut market_ops = Vec::new();
