@@ -31,7 +31,7 @@ pub(super) mod replay;
 
 #[path = "reaction/snapshot.rs"]
 mod snapshot;
-pub(super) use snapshot::{measurement, Dirty, Snapshot};
+pub(super) use snapshot::{measurement, Snapshot};
 
 #[cfg(target_os = "linux")]
 #[path = "reaction/placement.rs"]

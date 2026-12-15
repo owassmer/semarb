@@ -1445,7 +1445,8 @@ fn record(
         "same_law_lower": decision.same_law_lower.as_ref().map(ratio),
         "search_interrupted": decision.timed_out,
         "scopes": scoped.menus.len(),
-        "columns_total": joint.columns.len(),
+        "columns_total": joint.columns.len() + joint.projected_columns(),
+        "columns_projected": joint.projected_columns(),
         "credal_rows": joint.problem.domain.bounds.len(),
         "generated": decision.generated,
         "rounds": decision.rounds,
@@ -1553,7 +1554,7 @@ struct Checkpoint {
 /// head over published fixing series, the markout fold (at measured arrival delays only), the
 /// size-octave marginal + settlement-conditioned fill counts, and resting-quote reward counts.
 struct Tally {
-    dirty: reaction::Dirty,
+    reset_market: bool,
     one: SystemOne,
     kept: Option<Publication>,
     census: Option<Value>,
@@ -1581,7 +1582,7 @@ struct Tally {
 impl Tally {
     fn with_s1_mode(s1_deferred_mode: bool, bodies: reading::corpus::Bodies) -> Result<Self, String> {
         Ok(Self {
-            dirty: reaction::Dirty { reset: true, ..Default::default() },
+            reset_market: true,
             one: SystemOne::new(SYSTEM_ONE)?.with_bodies(bodies),
             kept: None,
             census: None,
@@ -1638,7 +1639,6 @@ impl Tally {
                 }
             }
         }
-        self.dirty.step(&applied.outcome);
         self.step_live(&applied.receipt, view, &mut applied.outcome)?;
         if self.checkpoint.as_ref().is_some_and(|c| c.seed.source.cut <= self.cut) {
             let Checkpoint { seed, full_observations, .. } =
@@ -2136,7 +2136,7 @@ fn recover_live_gap(
     if repaired.chain() != Some(*chain) || repaired.next() > target {
         return Err("recovery did not join the publisher at the target".into());
     }
-    tally.dirty.reset = true;
+    tally.reset_market = true;
     follower.resume(repaired);
     Ok(())
 }
@@ -2578,14 +2578,14 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let read = market.read(&mut follower, &mut tally)?;
             let refreshing = Instant::now();
             let changed = follower.market_mut().take_changed_slots();
-            if tally.dirty.reset {
+            if std::mem::take(&mut tally.reset_market) {
                 clock_index = view::market::MarketClockIndex::default();
                 books = desk::outcome::menu::BookChanges::default();
                 economic = EconomicState::default();
             }
-            let clocks = clock_index.freeze(&follower.folded().market, cut, &changed, &tally.dirty.series);
+            let clocks = clock_index.freeze(follower.market_mut(), cut, &changed);
             let frozen_books = books.freeze(&follower.folded().market, &mut economic.menus, &changed, clocks);
-            snapshot.refresh(&follower.folded().market, &mut market.source, &mut tally.dirty, &changed)?;
+            snapshot.refresh(&follower.folded().market, &mut market.source, &frozen_books.clocks, &changed)?;
             let refresh = refreshing.elapsed();
             let prepared = tally.borrow_evidence(zstar_reads).and_then(|mut evidence| {
                 evidence.market = Some(read);

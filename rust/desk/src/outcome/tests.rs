@@ -601,6 +601,34 @@ pub(super) mod decision {
     }
 
     #[test]
+    fn adverse_projection_preserves_the_take_when_evidence_can_price_it() {
+        use super::super::joint::PricingCut;
+        let (scoped, bankroll, leg) = one_take(10);
+        let empty = CredalSet::vacuous();
+        let rates = BTreeMap::new();
+        let cut = PricingCut::for_family(&scoped, &bankroll, &empty, &[]);
+        let reduced = cut.assemble_bounded(&empty, &rates, None).unwrap().unwrap();
+        let full = assemble(&scoped, &bankroll, &empty, &rates).unwrap();
+        assert_eq!(reduced.projected_columns(), 1);
+        assert!(reduced.adverse_world(&leg.listing).is_some());
+        assert!(full.precision == reduced.precision);
+        assert!(decide(&full).unwrap().tier.is_none());
+        let rejected = decide(&reduced).unwrap();
+        assert!(rejected.tier.is_none());
+        assert!(rejected.same_law_lower == Some(Q::zero()));
+        assert!(rejected.portfolio_upper == Some(Q::zero()));
+
+        let evidence = edge(&leg);
+        assert!(cut.assemble_bounded(&evidence, &rates, None).is_err());
+        let priced = PricingCut::for_family(&scoped, &bankroll, &evidence, &[]);
+        let joint = priced.assemble_bounded(&evidence, &rates, None).unwrap().unwrap();
+        assert_eq!(joint.projected_columns(), 0);
+        let selected = decide(&joint).unwrap();
+        assert!(selected.tier == Some(Tier::CredalGrowth));
+        assert_eq!(selected.changed, vec![0]);
+    }
+
+    #[test]
     fn a_lone_take_under_no_evidence_never_beats_holding() {
         let (scoped, bankroll, _) = one_take(10);
         let joint = assemble(&scoped, &bankroll, &CredalSet::vacuous(), &BTreeMap::new()).unwrap();

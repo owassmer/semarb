@@ -1,5 +1,6 @@
 //! Price the executable portfolio and the unchanged incumbent on the same domain.
 //! A search interruption is not evidence for either one.
+use exact::num::Q;
 use super::{resolution, Decision, Joint, Tier};
 use crate::outcome::sleeve::{Sleeve, SleeveLedger};
 use exact::factored::contingent_surplus;
@@ -26,6 +27,7 @@ fn unchanged(joint: &Joint) -> Decision {
     Decision {
         tier: None,
         units: joint.hold.clone(),
+        changed: Vec::new(),
         chosen: None,
         holding: None,
         same_law_lower: None,
@@ -44,7 +46,7 @@ fn unchanged(joint: &Joint) -> Decision {
 /// branches are open. A closed search takes the largest leaf bound.
 fn funded(
     joint: &Joint,
-    residual: Option<&Residual>,
+    residual: Option<&Residual<'_>>,
     upper: Vec<exact::num::Q>,
     goal: Goal,
     terms: u64,
@@ -97,8 +99,9 @@ fn funded(
     Ok((held, solution))
 }
 
-pub(super) struct Residual {
-    pub blocked: Vec<bool>,
+pub(super) struct Residual<'a> {
+    pub added: &'a std::collections::BTreeMap<usize, Q>,
+    pub unavailable: &'a dyn Fn(&super::Column) -> bool,
     pub reserved: Vec<exact::liquidity::RouteUse>,
 }
 
@@ -108,10 +111,25 @@ pub(super) fn decide_exact(
     column_sleeves: &[Sleeve],
     deadline: Option<Instant>,
     goal: Goal,
-    residual: Option<&Residual>,
+    residual: Option<&Residual<'_>>,
 ) -> Result<Decision, String> {
     if joint.columns.is_empty() {
-        return Ok(unchanged(joint));
+        let mut decision = unchanged(joint);
+        let domain = &joint.problem.domain;
+        // Each eliminated scope admits a simultaneous adverse extension.
+        // With no remaining uncertainty and a solvent hold, its relative
+        // log gain of zero is also an attainable upper bound.
+        if !joint.projected.is_empty()
+            && domain.scopes.is_empty()
+            && domain.atoms.is_empty()
+            && domain.bounds.is_empty()
+            && domain.free_wealth.is_positive()
+            && joint.problem.portfolio_b.iter().all(|bound| !bound.is_negative())
+        {
+            decision.same_law_lower = Some(Q::zero());
+            decision.portfolio_upper = Some(Q::zero());
+        }
+        return Ok(decision);
     }
     if !column_sleeves.is_empty() && column_sleeves.len() != joint.columns.len() {
         return Err("one statistical attribution per portfolio column required".into());
@@ -127,7 +145,7 @@ pub(super) fn decide_exact(
         .iter()
         .enumerate()
         .map(|(j, col)| {
-            if residual.is_some_and(|plan| plan.blocked[j]) || column_sleeves
+            if residual.is_some_and(|plan| plan.added.contains_key(&j) || (plan.unavailable)(col)) || column_sleeves
                 .get(j)
                 .is_some_and(|&s| !sleeves.is_active(s))
                 && !structural.as_ref().is_some_and(|entries| entries[j])
@@ -160,8 +178,17 @@ pub(super) fn decide_exact(
         None
     };
     let acts = tier.is_some();
+    let mut changed = Vec::new();
+    if acts {
+        for (index, (take, hold)) in solution.units.iter().zip(&joint.hold).enumerate() {
+            if take != hold {
+                changed.push(index);
+            }
+        }
+    }
     Ok(Decision {
         tier,
+        changed,
         units: if acts {
             solution.units
         } else {
