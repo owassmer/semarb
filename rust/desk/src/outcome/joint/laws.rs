@@ -51,6 +51,10 @@ impl FillBlock {
         }
     }
 
+    pub(in crate::outcome) fn native_key(&self) -> Option<&Key> {
+        self.native.map(|_| self.key(0).listing)
+    }
+
     fn key(&self, i: usize) -> OrderKey<'_> {
         Self::order(&self.rows[i]).expect("native fill law").key()
     }
@@ -69,7 +73,7 @@ impl FillBlock {
 
 #[derive(Default)]
 struct Index<'a> {
-    fills: BTreeMap<&'a Key, Vec<(usize, &'a FillBlock)>>,
+    fills: Option<(usize, &'a FillLaws)>,
     orders: BTreeMap<OrderKey<'a>, Vec<(usize, &'a Law)>>,
     settlement: Vec<(usize, &'a Law)>,
     requirements: BTreeMap<&'a Key, adverse::Requirements>,
@@ -98,29 +102,13 @@ impl<'a> LawBook<'a> {
             index.prefix += 1;
         }
         if let Some(fills) = fills {
-            for block in fills.blocks() {
-                if let Some(requirements) = block.native {
-                    let key = &FillBlock::order(&block.rows[0])
-                        .expect("native fill law")
-                        .listing;
-                    index
-                        .requirements
-                        .entry(key)
-                        .or_default()
-                        .include(requirements);
-                    index
-                        .fills
-                        .entry(key)
-                        .or_default()
-                        .push((index.prefix, block));
-                    index.prefix += block.rows.len();
-                } else {
-                    for law in &block.rows {
-                        index.insert(index.prefix, law);
-                        index.prefix += 1;
-                    }
+            index.fills = Some((index.prefix, fills));
+            for (offset, block) in fills.other() {
+                for (i, law) in block.rows.iter().enumerate() {
+                    index.insert(index.prefix + offset + i, law);
                 }
             }
+            index.prefix += fills.law_count();
         }
         for (offset, law) in active_only.iter().enumerate() {
             index.insert(index.prefix + offset, law);
@@ -190,8 +178,17 @@ impl<'a> LawBook<'a> {
         )
     }
 
-    pub(super) fn requirements(&self) -> &BTreeMap<&'a Key, adverse::Requirements> {
-        &self.index.requirements
+    pub(super) fn requirements(&self, key: &Key) -> adverse::Requirements {
+        let mut row = match self.index.requirements.get(key) {
+            Some(row) => *row,
+            None => adverse::Requirements::default(),
+        };
+        if let Some((_, fills)) = self.index.fills {
+            for (_, block) in fills.native(key) {
+                row.include(block.native.expect("indexed native block"));
+            }
+        }
+        row
     }
 
     pub(super) fn validate(
@@ -217,13 +214,17 @@ impl<'a> LawBook<'a> {
         key: OrderKey<'b>,
     ) -> impl Iterator<Item = (usize, &'b Law)> + 'b {
         let other = self.index.orders.get(&key);
+        let listing = key.listing;
         let native = self
             .index
             .fills
-            .get(key.listing)
             .into_iter()
-            .flatten()
-            .map(move |&(offset, block)| (offset, block, block.matching(&key)))
+            .flat_map(move |(base, fills)| {
+                fills
+                    .native(listing)
+                    .map(move |(offset, block)| (base + offset, block))
+            })
+            .map(move |(offset, block)| (offset, block, block.matching(&key)))
             .flat_map(|(offset, block, ids)| {
                 ids.iter().map(move |&i| (offset + i, &block.rows[i]))
             });

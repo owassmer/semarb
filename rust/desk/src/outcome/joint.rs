@@ -1612,13 +1612,7 @@ fn build_funding(
         Some(history) => history.incidence.bind(&scoped.menus, budget)?,
         None => incidence::Cache::default().bind(&scoped.menus, budget)?,
     };
-    let mut restrictions = family.map(|f| f.index(budget)).transpose()?;
-    if let Some(rows) = &mut restrictions {
-        for key in &claims.coupled {
-            budget.check()?;
-            rows.entry(key).or_default().coupled = true;
-        }
-    }
+    let restrictions = family.map(|f| f.index(&claims.coupled, budget)).transpose()?;
     let previous = match state {
         Some(cache) => cache.geometry.lock().map_err(|_| "funding history poisoned")?.clone(),
         None => None,
