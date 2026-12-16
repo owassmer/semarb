@@ -71,7 +71,7 @@ Every change must satisfy canonical realization ($Z^* = \mathcal{W}/{\sim_{\math
 
 Only fully verified milestones may be declared complete or released. The final revision requires one full release gate. Each empirical result belongs to its revision, inputs and operating conditions. Distinguish current source, verified artifacts, deployed binaries and reconciled results.
 
-Completion requires context-aware external review. Do not spawn fresh-context verifier subagents. Owen resolves the conflicting review procedure in the locked acceptance document. Roadmap completion requires the entire locked outcome on real data.
+Completion requires independent, context-aware external review of each item under `docs/ACCEPTANCE.md`. Do not spawn fresh-context verifier subagents. Roadmap completion requires the entire locked outcome on real data.
 
 1. **Positive and adversarial controls on real data:** Every built invariant has executable positive and adversarial tests/controls (verified against raw live/recorded venue data by exact equality where applicable, zero hollow mocks).
 2. **Single full `xtask gate`:** Zero-warning release Clippy, workspace tests, `aarch64-unknown-none`, crate-graph isolation, Charon+Aeneas parity, `lake build` + `Audit.lean` (`0 sorryAx`, standard axioms only), and live-vs-replay equivalence exit `0` after the final edit.
