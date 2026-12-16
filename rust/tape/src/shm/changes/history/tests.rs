@@ -276,7 +276,9 @@ fn recorder_keeps_uncommitted_depth_even_when_its_arena_wraps_first() {
     assert!(1 + count * to_u64(changes.len()) < to_u64(entries));
     // Hold an earlier socket inside publication. Later sockets can use
     // the depth arena more than once before any run can be committed.
-    thread::scope(|scope| {
+    let mut journal = Journal::at(&tape.0, 83);
+    let mut ordered = Ordered::default();
+    let (first, wrong, without, pending) = thread::scope(|scope| {
         let (started, inside) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let shared = &writer;
@@ -292,15 +294,28 @@ fn recorder_keeps_uncommitted_depth_even_when_its_arena_wraps_first() {
             made.receipt += 1;
         }
         assert_eq!(writer.checkpoint_history().unwrap(), 0);
+        // All the entry words are in place. Release the first exactly as
+        // its publisher does, then hold it until just before commit().
+        writer.map.0.atomic_u64(writer.entry(0) + super::super::E_PUBLISHED)
+            .store(1, Ordering::Release);
+        let first = ordered.next(&mut reader, Some(&mut journal));
+        let wrong = ordered.next(&mut reader, Some(&mut Journal::at(&tape.0, 84)));
+        let without = ordered.next(&mut reader, None);
+        let pending = ordered.next(&mut reader, Some(&mut journal));
         release.send(()).unwrap();
+        (first, wrong, without, pending)
     });
+    assert!(first.unwrap());
+    assert_eq!(wrong.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(without.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert!(!pending.unwrap());
+    assert_eq!(reader.position(), 1);
+    assert!(ordered.entries.is_empty() && ordered.books().is_empty());
+    assert!(!ordered.repaired);
     let end = 1 + count * to_u64(changes.len());
     assert_eq!(writer.checkpoint_history().unwrap(), end);
     drop(writer);
     assert!(errors.into_iter().next().is_none());
-    let mut journal = Journal::at(&tape.0, 83);
-    let mut ordered = Ordered::default();
-    assert!(ordered.next(&mut reader, Some(&mut journal)).unwrap());
     let first = receipt(4).0.receipt;
     for i in 0..count {
         assert!(ordered.next(&mut reader, Some(&mut journal)).unwrap());

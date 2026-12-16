@@ -132,7 +132,7 @@ impl Ordered {
         &self.books[..self.used]
     }
 
-    fn take(&mut self, reader: &mut ChangesReader) -> io::Result<bool> {
+    fn take(&mut self, reader: &mut ChangesReader, journal: Option<&Journal>) -> io::Result<bool> {
         self.begin();
         let start = reader.next;
         let result = reader.visit(|entry, _| {
@@ -159,6 +159,18 @@ impl Ordered {
             };
             if let Err(error) = result {
                 reader.next = start;
+                // A whole run can be visible before commit catches up. If
+                // its image has already wrapped, the running recorder owns
+                // the words but cannot log them until the prefix advances.
+                if error.kind() == io::ErrorKind::NotFound
+                    && journal.is_some_and(|log| log.run == reader.run)
+                    && reader.committed() <= start
+                    && reader.map.atomic_u32(H_STATE).load(Ordering::Acquire) == RUNNING
+                {
+                    reader.check_writer::<()>().map_err(|_| invalid("market writer changed"))?;
+                    self.begin();
+                    return Ok(false);
+                }
                 return Err(error);
             }
         }
@@ -172,7 +184,7 @@ impl Ordered {
         reader: &mut ChangesReader,
         journal: Option<&mut Journal>,
     ) -> io::Result<bool> {
-        match self.take(reader) {
+        match self.take(reader, journal.as_deref()) {
             Ok(found) => Ok(found),
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             Err(error) => {
