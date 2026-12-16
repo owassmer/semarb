@@ -7,6 +7,9 @@
 //! order's admission, a forecast's books, a walk closing the RFQs it did not list) waits until
 //! the lane holds every step before the cut it reads at, then borrows the lane's market for the
 //! read: it reads the market the fold would have held there, exactly.
+mod ends;
+pub use ends::ListingEnds;
+
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use view::encoding::Encoded;

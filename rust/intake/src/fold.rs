@@ -513,7 +513,54 @@ impl std::fmt::Display for SessionElsewhere {
 
 impl std::error::Error for SessionElsewhere {}
 
+// Both the exact fold and its session-only listing projection accept
+// catalog restatements under the same envelope and source checks.
+fn restatement(
+    stream_id: u64, account: &str, kind: u16, payload: &[u8], cut: u64,
+) -> Result<crate::lifecycle::Stated, String> {
+    let stated = crate::lifecycle::decode_payload(payload)?;
+    if stream_id != 0 || !account.is_empty() {
+        return Err("lifecycle record outside the public capture stream".to_owned());
+    }
+    if kind != crate::lifecycle::FRAME_KIND {
+        return Err(format!("unknown lifecycle record kind {kind}"));
+    }
+    if stated.source >= cut {
+        return Err(format!("lifecycle source {} must precede receipt {cut}", stated.source));
+    }
+    Ok(stated)
+}
+
 impl Session {
+    pub(crate) fn catalog() -> Self {
+        Self { plane: SessionPlane::Catalog, ..Self::default() }
+    }
+
+    /// Catalog deliveries that can end a listing. The session owns reader
+    /// bindings, reconnects and subscription filtering. Walk reconciliation
+    /// generates closures and reopenings, neither of which is final.
+    pub(crate) fn catalog_events(&mut self, env: &Envelope) -> Vec<Event> {
+        if !self.reads(env) {
+            return Vec::new();
+        }
+        let delivery = self.take(env, false, None);
+        if let Some(SessionRead { decoded: Ok((events, ..)), .. }) = delivery.read {
+            return events;
+        }
+        if delivery.own == Some(CaptureRecord::CatalogRestatement) {
+            if let Record::Frame {
+                origin, stream_id, account, direction: Direction::In, kind, payload, ..
+            } = &env.record {
+                if !self.closed_streams.get(origin).is_some_and(|ids| ids.contains(stream_id)) {
+                    if let Ok(stated) = restatement(*stream_id, account, *kind, payload, env.seq.0) {
+                        return vec![stated.event];
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
     fn fresh(&self) -> SessionDecoder {
         match &self.standing {
             Some(codecs) => SessionDecoder::with_codecs(codecs.clone()),
@@ -1991,18 +2038,7 @@ impl Fold {
                             advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                         } else if own == Some(CaptureRecord::CatalogRestatement) {
                             // The venue's own lifecycle event, as the socket's frame stated it.
-                            let lifecycle = crate::lifecycle::decode_payload(payload).and_then(|stated| {
-                                if *stream_id != 0 || !account.is_empty() {
-                                    return Err("lifecycle record outside the public capture stream".to_owned());
-                                }
-                                if *kind != crate::lifecycle::FRAME_KIND {
-                                    return Err(format!("unknown lifecycle record kind {kind}"));
-                                }
-                                if stated.source >= cut {
-                                    return Err(format!("lifecycle source {} must precede receipt {cut}", stated.source));
-                                }
-                                Ok(stated)
-                            });
+                            let lifecycle = restatement(*stream_id, account, *kind, payload, cut);
                             match lifecycle {
                                 Ok(stated) => {
                                     stats.events += 1;
