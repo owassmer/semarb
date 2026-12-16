@@ -165,11 +165,17 @@ impl Split {
             self.witness.staged.push_back(publication);
             self.witness.next += 1;
         }
-        // A stable read can also precede the very last published run.
+        // Beyond the last cited publication, release socket frames
+        // in tape order. Newer observations on a replacement socket
+        // must not suppress a read from its earlier predecessor.
+        let mut tail = BTreeSet::new();
         for &market::Coordinate(_, receipt, stream) in &drain.reads {
             if !self.witness.positions.contains_key(&(receipt, stream)) {
-                self.release(receipt, stream)?;
+                tail.insert((receipt, stream));
             }
+        }
+        for (receipt, stream) in tail {
+            self.release(receipt, stream)?;
         }
         let mut changed = BTreeSet::new();
         for run in &drain.runs {

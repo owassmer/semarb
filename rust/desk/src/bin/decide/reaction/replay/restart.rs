@@ -250,6 +250,9 @@ fn overlapping_sockets_keep_the_intervening_run_and_the_read_ahead_book() {
     let ring = split.overlay._scratch.0.join("publisher.ring");
     for invalid in [Vec::new(), vec![(slot, image.clone()), (slot, image.clone())]] {
         let mut invalid_reader = intake::markets::Markets::open_oldest(&ring).unwrap();
+        assert!(invalid_reader.replay_books(Vec::new()).is_err());
+        invalid_reader.seed_replay(split.publisher.custody.view()).unwrap();
+        assert!(invalid_reader.seed_replay(split.publisher.custody.view()).is_err());
         invalid_reader.replay_books(invalid).unwrap();
         assert!(invalid_reader.overlay(&mut view::Market::default(), |_| {}).is_err());
         // Failed overlays consume their image, too.
