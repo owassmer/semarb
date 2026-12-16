@@ -486,7 +486,6 @@ struct Paused {
     rounds: usize,
 }
 
-static PAUSED: std::sync::Mutex<Option<Box<Paused>>> = std::sync::Mutex::new(None);
 
 struct Search<'a> {
     problem: &'a FactoredProblem,
@@ -922,8 +921,33 @@ struct CertifiedMaster {
     answer: (WorstCase, Allocation),
 }
 
-static CERTIFIED: std::sync::Mutex<Option<std::sync::Arc<CertifiedMaster>>> =
-    std::sync::Mutex::new(None);
+// Refinement may run between successive publications, including while
+// one of them is interrupted. Never let it evict publication state or
+// substitute its answer (including round count) for a publication.
+struct GoalState {
+    paused: std::sync::Mutex<Option<Box<Paused>>>,
+    certified: std::sync::Mutex<Option<std::sync::Arc<CertifiedMaster>>>,
+}
+
+impl GoalState {
+    const fn new() -> Self {
+        Self {
+            paused: std::sync::Mutex::new(None),
+            certified: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl Goal {
+    fn state(self) -> &'static GoalState {
+        static PUBLICATION: GoalState = GoalState::new();
+        static REFINEMENT: GoalState = GoalState::new();
+        match self {
+            Goal::Publish => &PUBLICATION,
+            Goal::CloseGap => &REFINEMENT,
+        }
+    }
+}
 
 fn solve_master(
     problem: &FactoredProblem,
@@ -934,7 +958,7 @@ fn solve_master(
     goal: Goal,
 ) -> Result<(WorstCase, Allocation)> {
     check_deadline()?;
-    let previous = match CERTIFIED.try_lock() {
+    let previous = match goal.state().certified.try_lock() {
         Ok(saved) => saved.clone(),
         Err(_) => None,
     };
@@ -953,7 +977,7 @@ fn solve_master(
         problem: problem.clone(), hold: hold.to_vec(), upper: upper.to_vec(),
         tolerance: tolerance.clone(), terms, goal, answer: answer.clone(),
     });
-    let _previous = match CERTIFIED.try_lock() {
+    let _previous = match goal.state().certified.try_lock() {
         Ok(mut slot) => slot.replace(checked),
         Err(_) => None,
     };
@@ -970,7 +994,7 @@ fn solve_fresh(
 ) -> Result<(WorstCase, Allocation)> {
     let d = &problem.domain;
     let (low, high) = wealth_range(d, hold);
-    let paused = match PAUSED.try_lock() {
+    let paused = match goal.state().paused.try_lock() {
         Ok(mut slot) => slot.take(),
         Err(_) => None,
     };
@@ -1035,7 +1059,7 @@ fn solve_fresh(
                 tolerance: tolerance.clone(), terms, goal, frontier, cuts: search.cuts,
                 solvency: search.solvency, precision: search.terms, rounds: search.rounds,
             });
-            let _previous = match PAUSED.try_lock() {
+            let _previous = match goal.state().paused.try_lock() {
                 Ok(mut slot) => slot.replace(saved),
                 Err(_) => None,
             };

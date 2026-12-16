@@ -767,6 +767,10 @@ fn an_interrupted_master_retains_the_current_branch_and_matches_cold() {
             });
             assert!(matches!(expired, Err(ProposerError::BudgetExceeded)));
             assert!(frontier.visiting);
+            assert!(!std::ptr::eq(Goal::Publish.state(), Goal::CloseGap.state()));
+            let published = solve_master(&p, &hold, &[Q::one()], &tolerance, 8, Goal::Publish)
+                .unwrap().1;
+            assert!(published.gain.is_positive());
         }
         search.solve(&mut frontier, Goal::CloseGap).unwrap()
     };
