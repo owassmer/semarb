@@ -2,7 +2,7 @@
 //! receipt references, spilling only sequence numbers and control messages.
 //! Only the drain thread ever waits for or reads an archived payload.
 use super::{Control, Delivery};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -23,7 +23,7 @@ pub(super) struct Queue {
     bytes: usize,
     prefix: Option<BufWriter<File>>,
     spilled: usize,
-    last: Option<Seq>,
+    span: Option<(Seq, Seq)>,
 }
 
 impl Queue {
@@ -63,9 +63,9 @@ impl Queue {
                         return Err(io::Error::other("unrepresentable delivery sequence"));
                     }
                     file.write_all(&env.seq.0.to_le_bytes())?;
-                    self.last = Some(match self.last {
-                        Some(last) => last.max(env.seq),
-                        None => env.seq,
+                    self.span = Some(match self.span {
+                        Some((first, last)) => (first.min(env.seq), last.max(env.seq)),
+                        None => (env.seq, env.seq),
                     });
                 }
                 Delivery::Control(control) => {
@@ -86,13 +86,16 @@ impl Queue {
         mut apply: impl FnMut(Delivery) -> io::Result<()>,
     ) -> io::Result<()> {
         if let Some(prefix) = self.prefix {
-            if let Some(last) = self.last {
-                tap.wait_archived(last)?;
-            }
+            let mut archived = match self.span {
+                Some((first, last)) => {
+                    tap.wait_archived(last)?;
+                    Some(Archive::open(dir, first)?)
+                }
+                None => None,
+            };
             let mut file = prefix.into_inner().map_err(|e| e.into_error())?;
             file.rewind()?;
             let mut input = BufReader::new(file);
-            let mut reader = None;
             for _ in 0..self.spilled {
                 let mut bytes = [0; std::mem::size_of::<u64>()];
                 input.read_exact(&mut bytes)?;
@@ -102,7 +105,10 @@ impl Queue {
                     std::io::BufRead::read_until(&mut input, b'\n', &mut line)?;
                     Delivery::Control(serde_json::from_slice::<Control>(&line)?)
                 } else {
-                    Delivery::Frame(archived(&mut reader, dir, Seq(seq))?)
+                    let archive = archived
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("missing delivery span"))?;
+                    archive.frame(dir, Seq(seq))?
                 };
                 apply(item)?;
             }
@@ -117,24 +123,64 @@ impl Queue {
     }
 }
 
-fn archived(reader: &mut Option<TapeReader>, dir: &Path, seq: Seq) -> io::Result<Arc<Envelope>> {
-    // A different socket may have delivered its later receipt first.
-    let reading = match reader {
-        Some(current) if current.next_seq() <= seq => current,
-        Some(_) | None => reader.insert(TapeReader::open_at(dir, seq)?),
-    };
-    loop {
-        let at = reading.next_seq();
-        let Some(env) = reading.read_next()? else {
-            return Err(io::Error::other(format!(
-                "missing archived market delivery {seq:?}"
-            )));
-        };
+// Sequencing and delivery happen on different sockets. Read a spilled
+// interval forward once, holding a bounded window of skipped frames so
+// nearby inversions never reopen and decompress a whole tape segment.
+struct Archive {
+    reader: TapeReader,
+    skipped: BTreeMap<Seq, (usize, Delivery)>,
+    bytes: usize,
+}
+
+impl Archive {
+    fn open(dir: &Path, first: Seq) -> io::Result<Self> {
+        Ok(Self {
+            reader: TapeReader::open_at(dir, first)?,
+            skipped: BTreeMap::new(),
+            bytes: 0,
+        })
+    }
+
+    fn next(reader: &mut TapeReader) -> io::Result<Envelope> {
+        let at = reader.next_seq();
+        let env = reader
+            .read_next()?
+            .ok_or_else(|| io::Error::other(format!("missing archived market delivery {at:?}")))?;
         if env.seq != at {
             return Err(io::Error::other(format!("market delivery gap at {at:?}")));
         }
-        if env.seq == seq {
-            return Ok(Arc::new(env));
+        Ok(env)
+    }
+
+    fn frame(&mut self, dir: &Path, seq: Seq) -> io::Result<Delivery> {
+        if seq < self.reader.next_seq() {
+            if let Some((size, item)) = self.skipped.remove(&seq) {
+                self.bytes -= size;
+                return Ok(item);
+            }
+            // An arbitrarily late delivery still has its exact receipt.
+            // The one-off read leaves the advancing cursor intact.
+            return Ok(Delivery::Frame(Arc::new(Self::next(
+                &mut TapeReader::open_at(dir, seq)?,
+            )?)));
+        }
+        loop {
+            let env = Self::next(&mut self.reader)?;
+            if env.seq == seq {
+                return Ok(Delivery::Frame(Arc::new(env)));
+            }
+            if matches!(env.record, Record::Frame { .. }) {
+                let at = env.seq;
+                let item = Delivery::Frame(Arc::new(env));
+                let size = item.weight() + std::mem::size_of::<(Seq, usize, Delivery)>();
+                self.bytes += size;
+                self.skipped.insert(at, (size, item));
+                while self.bytes > WINDOW {
+                    let (_, (evicted, _)) =
+                        self.skipped.pop_first().expect("positive archive bytes");
+                    self.bytes -= evicted;
+                }
+            }
         }
     }
 }
@@ -161,5 +207,70 @@ impl Delivery {
             }
             Self::Control(control) => control.weight(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tape::{
+        clock,
+        record::Direction,
+        store::{TapeConfig, TapeWriter},
+    };
+
+    #[test]
+    fn late_delivery_uses_skipped_receipt_without_rewinding_the_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "capture-spill-{}-{}",
+            std::process::id(),
+            clock::now().monotonic_ns
+        ));
+        let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
+        writer
+            .append(Record::Began {
+                run_id: 1,
+                monotonic_clock: clock::MONOTONIC_CLOCK.into(),
+                binary_sha256: [0; 32],
+            })
+            .unwrap();
+        let frame = |stream_id| {
+            writer
+                .append(Record::Frame {
+                    origin: "coinbase".into(),
+                    channel: "ws/advanced".into(),
+                    stream_id,
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 1,
+                    payload: include_bytes!(
+                        "../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json"
+                    )
+                    .to_vec(),
+                })
+                .unwrap()
+        };
+        let [a, b, c, d] = [frame(1), frame(2), frame(3), frame(4)];
+        writer.close("complete").unwrap();
+        let mut archive = Archive::open(&dir, a.seq).unwrap();
+        // This path cannot supply an extra reader.
+        let absent = dir.join("no-such-recording");
+        let check = |item: Delivery, expected: &Envelope| {
+            let Delivery::Frame(env) = item else {
+                panic!("expected a frame")
+            };
+            assert_eq!(env.as_ref(), expected);
+        };
+        check(archive.frame(&absent, c.seq).unwrap(), &c);
+        check(archive.frame(&absent, a.seq).unwrap(), &a);
+        assert_eq!(archive.reader.next_seq(), d.seq);
+        // Simulate a gap longer than the bounded cache. One direct read
+        // repairs this delivery and leaves the advancing cursor intact.
+        archive.skipped.clear();
+        archive.bytes = 0;
+        check(archive.frame(&dir, b.seq).unwrap(), &b);
+        assert_eq!(archive.reader.next_seq(), d.seq);
+        check(archive.frame(&absent, d.seq).unwrap(), &d);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
