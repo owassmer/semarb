@@ -32,7 +32,7 @@ pub(crate) struct Snapshot {
     pub(super) prepare: Sender<super::Registration>,
     pub(crate) clocks: Arc<view::market::MarketClocks>,
     menu: Option<(u64, [u8; 32])>,
-    prices: BTreeMap<Source, Result<Priced, &'static str>>,
+    prices: Arc<BTreeMap<Source, Result<Priced, &'static str>>>,
     // The next cut is maintained beside the immutable priced cut. A
     // withdrawal is kept explicitly until that new cut becomes current.
     pending: BTreeMap<Source, Option<Result<Priced, &'static str>>>,
@@ -53,12 +53,29 @@ impl Snapshot {
             run: CellsReader::open(&ring.with_extension("cells"))
                 .map_err(|e| e.to_string())?
                 .run(),
-            prices: BTreeMap::new(),
+            prices: Arc::default(),
             pending: BTreeMap::new(),
             reset: false,
             clocks: Arc::default(),
             menu: None,
         })
+    }
+
+    /// The worker binds this exact menu even while a later drain updates
+    /// the pending changes. It releases the shared index before completion.
+    pub(crate) fn publication(&self) -> Self {
+        Self {
+            tracker: self.tracker.clone(),
+            run: self.run,
+            chain: self.chain,
+            feed: self.feed.clone(),
+            prepare: self.prepare.clone(),
+            clocks: Arc::clone(&self.clocks),
+            menu: self.menu,
+            prices: Arc::clone(&self.prices),
+            pending: BTreeMap::new(),
+            reset: false,
+        }
     }
 
     pub(crate) fn register(&self, orders: &[view::OrderRequest], record: &serde_json::Value) {
@@ -73,16 +90,17 @@ impl Snapshot {
         changed: &BTreeSet<usize>,
     ) -> Result<(), String> {
         self.advance(market, source, clocks, changed)?;
+        let prices = Arc::get_mut(&mut self.prices).ok_or("prior pricing still in flight")?;
         self.menu = None;
         self.chain = None;
         if std::mem::take(&mut self.reset) {
-            self.prices.clear();
+            prices.clear();
         }
         for (name, value) in std::mem::take(&mut self.pending) {
             if let Some(value) = value {
-                self.prices.insert(name, value);
+                prices.insert(name, value);
             } else {
-                self.prices.remove(&name);
+                prices.remove(&name);
             }
         }
         Ok(())

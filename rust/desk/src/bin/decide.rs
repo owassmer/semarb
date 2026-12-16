@@ -2185,60 +2185,82 @@ struct SubmitJob {
     timeout: Duration,
 }
 
-/// One valuation can be outstanding. Bind its checkpoint to the same
-/// evidence and market end as the decision, even through a later drain.
-struct Search {
+/// This seed stays with the valuation. A later overlay may already be
+/// running when the submitter records the result.
+struct PricingCut {
     cut: u64,
     started: Instant,
-    change: Arc<conditional::Change>,
     seed: FrozenSeed,
 }
 
+impl PricingCut {
+    fn finish(self, made: Result<Made, String>) -> SubmitJob {
+        SubmitJob {
+            cut: self.cut,
+            made,
+            seed: Some(self.seed),
+            timeout: self.started.elapsed().max(Duration::from_secs(1)),
+        }
+    }
+}
+
+struct Search {
+    cut: u64,
+    change: Arc<conditional::Change>,
+}
+
+struct ValuationJob {
+    work: Valuation,
+    issue: PricingCut,
+    snapshot: reaction::Snapshot,
+}
+
+impl ValuationJob {
+    fn complete(self, source: &mut intake::markets::Markets) -> SubmitJob {
+        let Self { work, issue, mut snapshot } = self;
+        let made = work().and_then(|mut decision| {
+            let answered = tape::clock::now().monotonic_ns;
+            conditional::prepare(&mut decision, source, &mut snapshot)?;
+            decision.timing["answered_monotonic_ns"] = json!(answered);
+            decision.timing["bound_monotonic_ns"] = json!(tape::clock::now().monotonic_ns);
+            Ok(decision)
+        });
+        issue.finish(made)
+    }
+}
+
 struct Portfolio {
-    answers: std::sync::mpsc::Receiver<Result<Made, String>>,
+    answers: std::sync::mpsc::Receiver<Result<bool, String>>,
     searching: Option<Search>,
     last_decided_cut: u64,
 }
 
 impl Portfolio {
-    fn ready(
-        &mut self,
-        tally: &Tally,
-        terminal: bool,
-        prepare: impl FnOnce(&mut Made) -> Result<(), String>,
-    ) -> Result<Option<SubmitJob>, String> {
+    // Submission has its own path. Only the permission to issue a new
+    // valuation waits for the reader to observe the completion.
+    fn ready(&mut self, tally: &Tally, terminal: bool) -> Result<(), String> {
         let Some(search) = &self.searching else {
-            return Ok(None);
+            return Ok(());
         };
-        let cut = search.cut;
-        // Notify at the first newer receipt, including inside gap recovery.
-        // Waiting for the entire frozen ring prefix delays a certified bid.
-        if tally.cut > cut {
+        if tally.cut > search.cut {
             search.change.notify();
         }
-        let answer = if terminal {
+        let answered = if terminal {
             self.answers.recv().map_err(|_| "portfolio worker stopped")?
         } else {
             match self.answers.try_recv() {
                 Ok(result) => result,
-                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     return Err("portfolio worker stopped".into());
                 }
             }
         };
-        let Search { started, seed, .. } = self.searching.take().ok_or("missing search evidence")?;
-        let made = answer.and_then(|mut decision| {
-            prepare(&mut decision)?;
-            self.last_decided_cut = cut;
-            Ok(decision)
-        });
-        Ok(Some(SubmitJob {
-            cut,
-            made,
-            seed: Some(seed),
-            timeout: started.elapsed().max(Duration::from_secs(1)),
-        }))
+        if answered? {
+            self.last_decided_cut = search.cut;
+        }
+        self.searching = None;
+        Ok(())
     }
 }
 
@@ -2253,6 +2275,21 @@ struct SubmitterSlot {
     idle: bool,
     recorded_ledger: Option<(AccountEquity, Q, String)>,
     stopped: Option<String>,
+}
+
+fn dispatch(slot: &(Mutex<SubmitterSlot>, Condvar), job: SubmitJob) -> Result<bool, String> {
+    let (lock, ready) = slot;
+    let mut guard = lock.lock().map_err(|_| "submitter lock poisoned")?;
+    if let Some(reason) = &guard.stopped {
+        return Err(reason.clone());
+    }
+    if !guard.idle || guard.pending.is_some() || guard.recorded_ledger.is_some() {
+        return Err("another issuance is still outstanding".into());
+    }
+    let decided = job.made.is_ok();
+    guard.pending = Some(job);
+    ready.notify_one();
+    Ok(decided)
 }
 
 fn submitter_loop(
@@ -2810,14 +2847,20 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     // A single worker owns the global search. There is no pending queue
     // of stale valuations. The next job takes the newest coherent cut.
-    let (schedule, jobs) = std::sync::mpsc::sync_channel::<Valuation>(1);
+    let (schedule, jobs) = std::sync::mpsc::sync_channel::<ValuationJob>(1);
     let (send_result, answers) = std::sync::mpsc::sync_channel(1);
     let mut portfolio = Portfolio { answers, searching: None, last_decided_cut: 0 };
+    // Use a separate handle to the live writer for attachment and
+    // priming. No historical overlay or portfolio poll stands between
+    // a completed solve and the custody submitter.
+    let mut publication = intake::markets::Markets::open(&ring).map_err(|e| e.to_string())?;
+    let submit = Arc::clone(&slot);
     std::thread::Builder::new()
         .name("portfolio".into())
         .spawn(move || {
             while let Ok(job) = jobs.recv() {
-                if send_result.send(job()).is_err() {
+                let done = dispatch(&submit, job.complete(&mut publication));
+                if send_result.send(done).is_err() {
                     break;
                 }
             }
@@ -2841,24 +2884,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         } else {
             published
         };
-        // A gap can span millions of receipts. Deliver on the same paired
-        // prefix inside recovery as on the ring, even during decoder warmup.
         let (lock, cvar) = &*slot;
         let mut deliver = |state: &mut Tally, _| -> Result<(), String> {
-            let terminal = until == Some(state.cut);
-            let job = portfolio.ready(state, terminal, |decision| {
-                let market = market.as_mut().ok_or("valuation missing market feed")?;
-                conditional::prepare(decision, &mut market.source, &mut snapshot)
-            })?;
-            if let Some(job) = job {
-                let mut guard = lock.lock().map_err(|_| "submitter lock poisoned")?;
-                if let Some(reason) = &guard.stopped {
-                    return Err(reason.clone());
-                }
-                guard.pending = Some(job);
-                cvar.notify_one();
-            }
-            Ok(())
+            portfolio.ready(state, until == Some(state.cut))
         };
         loop {
             deliver(&mut tally, chain)?;
@@ -3065,23 +3093,15 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                         economic.forecast_deadline,
                         economic.bankroll.next_deadline(),
                     ]);
-                    schedule
-                        .send(work)
+                    let issue = PricingCut { cut, started, seed: FrozenSeed::capture(&tally, chain) };
+                    schedule.send(ValuationJob { work, issue, snapshot: snapshot.publication() })
                         .map_err(|_| "portfolio worker stopped")?;
-                    portfolio.searching = Some(Search {
-                        cut, started, change, seed: FrozenSeed::capture(&tally, chain),
-                    });
+                    portfolio.searching = Some(Search { cut, change });
                 }
                 Ok(None) => wake = ValuationWake::priced(&[economic.bankroll.next_deadline()]),
                 Err(reason) => {
-                    let mut guard = lock.lock().map_err(|_| "submitter lock poisoned")?;
-                    guard.pending = Some(SubmitJob {
-                        cut,
-                        made: Err(reason),
-                        seed: Some(FrozenSeed::capture(&tally, chain)),
-                        timeout: started.elapsed().max(Duration::from_secs(1)),
-                    });
-                    cvar.notify_one();
+                    let issue = PricingCut { cut, started, seed: FrozenSeed::capture(&tally, chain) };
+                    dispatch(&slot, issue.finish(Err(reason)))?;
                 }
             }
             continue;
@@ -4117,14 +4137,11 @@ mod tests {
             assert_eq!(skipped.schedule.len(), 1);
             let original_market = tally.prediction.market_cursor();
             let (answer, answers) = std::sync::mpsc::sync_channel(1);
+            let cut = follower.view().cut_u64();
+            let issue = PricingCut { cut, started: Instant::now(), seed: FrozenSeed::capture(&tally, chain) };
             let mut pending = Portfolio {
                 answers,
-                searching: Some(Search {
-                    cut: follower.view().cut_u64(),
-                    started: Instant::now(),
-                    change: Arc::default(),
-                    seed: FrozenSeed::capture(&tally, chain),
-                }),
+                searching: Some(Search { cut, change: Arc::default() }),
                 last_decided_cut: 0,
             };
             let (mut after, mut continued, mut resumed_feed) =
@@ -4148,8 +4165,11 @@ mod tests {
             // The second socket advanced while the valuation was outstanding.
             // Even an interrupted answer carries precisely the issued read.
             assert_ne!(tally.prediction.market_cursor(), original_market);
-            answer.send(Err("interrupted".into())).map_err(|_| "missing search receiver")?;
-            let result = pending.ready(&tally, false, |_| Ok(()))?.ok_or("missing interrupted answer")?;
+            let result = issue.finish(Err("interrupted".into()));
+            answer.send(Ok(result.made.is_ok())).map_err(|_| "missing search receiver")?;
+            pending.ready(&tally, false)?;
+            assert!(pending.searching.is_none());
+            assert_eq!(pending.last_decided_cut, 0);
             assert!(result.made.is_err());
             let seed = result.seed.ok_or("missing interrupted seed")?.finish();
             assert_eq!(seed.source.market, original_market);
@@ -4427,28 +4447,33 @@ mod tests {
             let (tx, answers) = std::sync::mpsc::sync_channel(1);
             let mut portfolio = Portfolio {
                 answers,
-                searching: Some(Search {
-                    cut,
-                    started: Instant::now(),
-                    change: Arc::default(),
-                    seed: FrozenSeed::capture(&tally, chain),
-                }),
+                searching: Some(Search { cut, change: Arc::default() }),
                 last_decided_cut: 0,
             };
-            // Also deliver an answer after the next actual custody fold.
-            let delayed = Search {
-                cut,
-                started: Instant::now(),
-                change: Arc::default(),
-                seed: FrozenSeed::capture(&tally, chain),
-            };
-            let mut answer = Some(made);
+            let issue = || PricingCut { cut, started: Instant::now(), seed: FrozenSeed::capture(&tally, chain) };
+            let mut answer = Some(issue().finish(Ok(made)));
+            let duplicate = issue().finish(Err("duplicate".into()));
+            let delayed = issue().finish(Err("interrupted".into()));
+            let slot = (Mutex::new(SubmitterSlot {
+                cursor,
+                pending: None,
+                idle: true,
+                recorded_ledger: None,
+                stopped: None,
+            }), Condvar::new());
+            let mut duplicate = Some(duplicate);
             let mut delivered = None;
             let mut prefix = chain;
             advance_replica_forward(
                 dir, follower.take_replica(), cut + 1, &mut tally, &mut prefix,
                 |state, _| {
-                    if let Some(job) = portfolio.ready(state, false, |_| Ok(()))? {
+                    if let Some(answer) = answer.take() {
+                        tx.send(dispatch(&slot, answer)).map_err(|_| "answer receiver lost")?;
+                        // The submitter already has the exact answer. The
+                        // reader has not polled its completion even once.
+                        assert!(portfolio.searching.is_some());
+                        assert!(dispatch(&slot, duplicate.take().unwrap()).is_err());
+                        let job = slot.0.lock().unwrap().pending.take().ok_or("missing independent delivery")?;
                         assert_eq!(job.cut, cut);
                         let record = job.made?.record;
                         assert_eq!(record["cut"], cut);
@@ -4465,10 +4490,7 @@ mod tests {
                         assert_eq!(seed.source.cut, cut);
                         assert!(delivered.replace(seed.digest).is_none());
                     }
-                    if let Some(made) = answer.take() {
-                        tx.send(Ok(made)).map_err(|_| "answer receiver lost")?;
-                    }
-                    Ok(())
+                    portfolio.ready(state, false)
                 },
             )?;
             assert!(delivered.is_some());
@@ -4476,9 +4498,11 @@ mod tests {
             assert!(portfolio.searching.is_none());
             assert!(tally.cut > cut);
             assert_ne!(chain, prefix);
-            portfolio.searching = Some(delayed);
-            tx.send(Err("interrupted".into())).map_err(|_| "answer receiver lost")?;
-            let delayed = portfolio.ready(&tally, false, |_| Ok(()))?.ok_or("missing delayed answer")?;
+            portfolio.searching = Some(Search { cut, change: Arc::default() });
+            tx.send(dispatch(&slot, delayed)).map_err(|_| "answer receiver lost")?;
+            portfolio.ready(&tally, true)?;
+            let delayed = slot.0.lock().unwrap().pending.take().ok_or("missing delayed answer")?;
+            assert!(delayed.made.is_err());
             let seed = delayed.seed.ok_or("missing delayed seed")?.finish();
             assert_eq!(seed.source.cut, cut);
             assert_eq!(seed.source.chain, chain);

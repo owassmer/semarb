@@ -387,6 +387,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         rebuilt.stream(&stream_key)
     );
     let priced_market = market.clone();
+    let mut publication = snapshot.publication();
     // A new benchmark update enters the strategic view during the solve.
     // The answer still binds the first tick and exercises on the third.
     if sweep {
@@ -479,7 +480,9 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     assert_ne!(made.clocks.revision, snapshot.clocks.revision);
     assert!(crate::conditional::prepare(&mut made, &mut source, &mut snapshot).is_err());
     made.clocks = snapshot.clocks.clone();
-    crate::conditional::prepare(&mut made, &mut source, &mut snapshot).unwrap();
+    let mut independent = intake::markets::Markets::open(&ring).unwrap();
+    crate::conditional::prepare(&mut made, &mut independent, &mut publication).unwrap();
+    drop(publication);
     let plan = made.plan.take().unwrap();
     let live_record = made.record.clone();
     made.requests.clone_from(&orders);
