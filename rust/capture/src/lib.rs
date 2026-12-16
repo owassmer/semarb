@@ -32,6 +32,7 @@ pub mod orders;
 pub mod pinning;
 pub mod pins;
 pub mod pools;
+mod recovery;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -437,6 +438,7 @@ fn receipt_stamp(drained: clock::Stamp, arrived_wall_ns: Option<u64>) -> (clock:
 /// Publish directly into the one sequence shared by the hot stream and
 /// archive. No disk-worker dequeue or compression precedes live publication.
 pub struct AsyncTapeSink {
+    recovery: Option<Arc<recovery::Recovery>>,
     writer: Arc<TapeWriter>,
     latency: Arc<latency::LatencyRegistry>,
     /// The market's cells, which the sockets write, where this run publishes them.
@@ -508,7 +510,7 @@ impl Recorded {
 }
 type MarketWriters = std::collections::HashMap<
     (String, u64, String),
-    Arc<Mutex<intake::book_cells::SocketCells>>,
+    Arc<Mutex<recovery::Socket>>,
 >;
 
 impl AsyncTapeSink {
@@ -524,6 +526,7 @@ impl AsyncTapeSink {
         writer.on_live_failure(move || stopping.trigger("tape_write_error"))
             .map_err(|error| format!("archive stop signal: {error}"))?;
         Ok(Arc::new(Self {
+            recovery: None,
             writer,
             latency,
             cells,
@@ -590,18 +593,15 @@ impl AsyncTapeSink {
     }
     fn socket_cells(
         &self, origin: &str, channel: &str, account: &str, stream_id: u64,
-    ) -> Option<intake::book_cells::SocketCells> {
-        intake::book_cells::SocketCells::of(
-            Arc::clone(self.cells()?), Arc::clone(self.codecs()), Arc::clone(self.guards()),
-            origin, channel, account, stream_id,
-        )
+    ) -> Option<recovery::Socket> {
+        recovery::Socket::open(self, origin, channel, account, stream_id)
     }
 
     /// The market's cells of a frame this sink sequenced: its stream's writer reads it
     /// ([`intake::book_cells::SocketCells::frame`]), made the first time the stream and channel
     /// are seen.
-    fn market_frame(&self, receipt: &tape::record::Envelope) {
-        let Record::Frame { origin, channel, account, stream_id, direction, payload, .. } = &receipt.record else {
+    fn market_frame(&self, receipt: &Arc<tape::record::Envelope>) {
+        let Record::Frame { origin, channel, account, stream_id, .. } = &receipt.record else {
             return;
         };
         if self.cells.is_none() || self.codecs.capture_record(origin, channel).is_some() {
@@ -624,11 +624,7 @@ impl AsyncTapeSink {
         // another connection or race the broker's request/session bindings.
         let stated = {
             let mut writer = socket.lock().expect("market socket poisoned");
-            match direction {
-                Direction::In => writer.frame(payload, receipt.seq.0, receipt.stamp),
-                Direction::Out => writer.outbound(payload, receipt.seq.0, receipt.stamp),
-            }
-            writer.take_stated()
+            writer.deliver(receipt)
         };
         for (source, event) in stated {
             let record = intake::lifecycle::encode_record(*stream_id, source, &event);
@@ -715,7 +711,9 @@ fn cleanup_on_startup_error(
     for h in handles {
         let _ = h.join();
     }
+    let recovery = tape_sink.recovery.clone();
     drop(tape_sink);
+    if let Some(run) = recovery { let _ = run.finish(); }
     let _ = writer.close("startup_error");
     err
 }
@@ -838,7 +836,7 @@ fn run_with(
         None => Arc::new(codec::Codecs::default()),
     };
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
-    let tape_sink = AsyncTapeSink::attach(
+    let mut tape_sink = AsyncTapeSink::attach(
         Arc::clone(&writer),
         Arc::clone(&latency_registry),
         catalog_ledger.cells().cloned(),
@@ -846,6 +844,7 @@ fn run_with(
         codecs,
         stop.clone(),
     )?;
+    Arc::get_mut(&mut tape_sink).expect("new tape sink").recovery = custody_ledger.recovery.clone();
     if began.seq.0 != 0 && config.enable_feeds {
         // Register before any feed can start. No live socket waits on restoration.
         // The ledger calls the read even after we drop its reply receiver.
@@ -923,12 +922,6 @@ fn run_with(
 
     if let Err(reason)=accounts::record(&writer,&stream_alloc,&manifests) {
         return Err(cleanup_on_startup_error(handles,&stop,tape_sink,&writer,reason.to_owned()));
-    }
-    // The source bundle and account records overlap custody recovery.
-    // Wait only before starting the first possible socket writer. Its
-    // initial snapshot must use the same origin state as cold replay.
-    if let Err(reason) = custody_ledger.wait_market_seed(began.seq) {
-        return Err(cleanup_on_startup_error(handles, &stop, tape_sink, &writer, reason));
     }
     // Dedicated immediate governing-artifact acquisition worker (isolated from L2/order hot paths).
     let (gov_poll, gov_wake) = match WakeablePoll::new() {
@@ -1904,6 +1897,7 @@ fn run_with(
     );
     // With acquisition stopped, the writer's close orders the archive drain.
     drop(tape_sink);
+    if let Some(recovery) = &custody_ledger.recovery { recovery.finish()?; }
     if let Some(payload) = latency_registry.drain_report_json() {
         let _ = writer.append_with_class(
             Record::Frame {

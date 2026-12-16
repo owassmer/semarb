@@ -1618,7 +1618,7 @@ fn sign_ws_jwt(creds: &Credentials, origin: &str) -> Result<Option<String>, Stri
 #[allow(clippy::too_many_arguments)]
 fn record_ws_out(
     sink: &AsyncTapeSink,
-    cells: &mut Option<intake::book_cells::SocketCells>,
+    cells: &mut Option<crate::recovery::Socket>,
     stream_id: u64,
     origin: &str,
     channel: &str,
@@ -1636,8 +1636,8 @@ fn record_ws_out(
     };
     let env = sink.sequence_with_own_cells(clock::now(), frame, StorageClass::Permanent)
         .ok_or("sequence outgoing websocket frame")?;
-    if let (Some(cells), Record::Frame { payload, .. }) = (cells, &env.record) {
-        cells.outbound(payload, env.seq.0, env.stamp);
+    if let Some(cells) = cells {
+        cells.deliver(&env);
     }
     Ok(())
 }
@@ -1645,7 +1645,7 @@ fn record_ws_out(
 #[allow(clippy::too_many_arguments)]
 fn send_ws_init(
     ws: &mut WsConnection,
-    cells: &mut Option<intake::book_cells::SocketCells>,
+    cells: &mut Option<crate::recovery::Socket>,
     spec: &WsStreamSpec,
     origin: &str,
     account: &str,
@@ -1830,7 +1830,7 @@ fn sync_ws_symbol_diff(
     account: &str,
     stream_id: u64,
     sink: &AsyncTapeSink,
-    cells: &mut Option<intake::book_cells::SocketCells>,
+    cells: &mut Option<crate::recovery::Socket>,
     creds: &Credentials,
     authed: bool,
     shard_idx: usize,
@@ -1964,7 +1964,7 @@ struct LiveWsConn {
     window_due_at: Option<u64>,
     /// The books this socket holds, written to their cells in shared memory as each frame is
     /// read; `None` where the socket's channel states no book or the run publishes no cells.
-    cells: Option<intake::book_cells::SocketCells>,
+    cells: Option<crate::recovery::Socket>,
 }
 
 impl LiveWsConn {
@@ -2317,11 +2317,10 @@ fn process_ws_payload(
     };
     // The socket's books, read from the frame as sequenced and written to their cells here, on
     // the socket's own thread, with no fold between the wire and the cell.
-    if let (Some(cells), Record::Frame { payload, .. }) = (conn.cells.as_mut(), &receipt.record) {
-        cells.frame(payload, receipt.seq.0, receipt.stamp);
+    if let Some(cells) = conn.cells.as_mut() {
         // Each listing lifecycle the frame stated that differs from what this socket stated
         // before: recorded for the catalog, after the frame that stated it.
-        for (source, event) in cells.take_stated() {
+        for (source, event) in cells.deliver(&receipt) {
             if sink
                 .sequence_with_own_cells(clock::now(), intake::lifecycle::encode_record(stream_id, source, &event), StorageClass::Permanent)
                 .is_none()

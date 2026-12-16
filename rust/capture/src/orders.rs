@@ -3052,6 +3052,12 @@ fn handle_order(
             return;
         }
     };
+    if !ledger.market_ready() && !matches!(&source,
+        Asked::Request(exercise) if matches!(exercise.request.act, Act::Cancel { .. })
+    ) {
+        let _ = pending.reply(false, "market_recovery");
+        return;
+    }
     let (client_order_id, origin, _) = source.parts();
     let renewed = prior.is_some();
     let asked = source.clone();
