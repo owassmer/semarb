@@ -924,6 +924,12 @@ fn run_with(
     if let Err(reason)=accounts::record(&writer,&stream_alloc,&manifests) {
         return Err(cleanup_on_startup_error(handles,&stop,tape_sink,&writer,reason.to_owned()));
     }
+    // The source bundle and account records overlap custody recovery.
+    // Wait only before starting the first possible socket writer. Its
+    // initial snapshot must use the same origin state as cold replay.
+    if let Err(reason) = custody_ledger.wait_market_seed(began.seq) {
+        return Err(cleanup_on_startup_error(handles, &stop, tape_sink, &writer, reason));
+    }
     // Dedicated immediate governing-artifact acquisition worker (isolated from L2/order hot paths).
     let (gov_poll, gov_wake) = match WakeablePoll::new() {
         Ok(pair) => pair,

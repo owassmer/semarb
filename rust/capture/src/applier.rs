@@ -441,6 +441,18 @@ impl Ledger {
         self.cells.as_ref()
     }
 
+    /// Only a restarted socket needs an inherited venue state. The
+    /// exclusive cut after Began is served strictly after seeding, even
+    /// when the last receipt in the old run was outside custody.
+    pub(crate) fn wait_market_seed(&self, began: Seq) -> Result<(), String> {
+        if began.0 == 0 {
+            return Ok(());
+        }
+        let through = began.0.checked_add(1).ok_or("market seed cut overflow")?;
+        self.view_at(Seq(through), |_| ())
+            .map_err(|_| "custody stopped before market seeding".to_owned())
+    }
+
     pub fn guards(&self) -> &Arc<GuardBook> {
         &self.guards
     }
@@ -981,7 +993,9 @@ fn apply(
         publisher.ring(&ring, bytes, run_id, tap.first().0)
             .map_err(|err| format!("create bus ring {}: {err}", ring.display()))?;
     }
-    if !matches!(plane, Applier::Exact { separate_custody: true, .. }) {
+    // A standalone fold has no separate custody owner. Split capture
+    // seeds its cells only at the complete pre-run custody prefix below.
+    if matches!(plane, Applier::Exact { separate_custody: false, .. }) {
         if let Some(cells) = ledger.cells() {
             for (origin, state) in publisher.folded().view.origin_states() {
                 cells.origin(&origin, state.epoch, state.in_maintenance)
@@ -1114,8 +1128,10 @@ fn follow_custody(
             }
             return Ok(());
         };
-        if let Some(origins) = &mut origins {
-            origins.apply_custody(publisher.view(), &published.step.transition);
+        if live {
+            if let Some(origins) = &mut origins {
+                origins.apply_custody(publisher.view(), &published.step.transition);
+            }
         }
         ledger.changes.advance(publisher.view(), &published.step.transition);
         if live && !stop.is_stopped() {
@@ -1198,6 +1214,18 @@ fn follow_custody(
                 "the tape ends at {}, before this run's first record {first}",
                 publisher.taken()
             ));
+        }
+    }
+    // The tap starts at this writer's Began. The checkpoint can be
+    // earlier by arbitrarily many maintenance changes. Install the final
+    // ordered prefix once, before any live receipt, without publishing a
+    // historical change or allocating slots in historical encounter order.
+    if !abandoned && first != 0 {
+        if let Some(cells) = ledger.cells() {
+            for (origin, state) in publisher.view().origin_states() {
+                cells.origin(&origin, state.epoch, state.in_maintenance)
+                    .map_err(|error| format!("seed {origin} in market cells: {error}"))?;
+            }
         }
     }
     waiting.extend(asked.try_iter());
@@ -1795,6 +1823,9 @@ fn read_ahead(
         }
     }
 }
+
+#[cfg(test)]
+mod seed;
 
 #[cfg(test)]
 mod tests {
