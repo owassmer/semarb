@@ -117,6 +117,11 @@ def show(name):
     return dict(line.split("=", 1) for line in out.splitlines())
 
 
+def publication_rings_present(stem):
+    """Match intake::ops::plane_ring for every ledger the decision reader follows."""
+    return all(stem.with_suffix(suffix).is_file() for suffix in (".catalog.ring", ".custody.ring"))
+
+
 def inspect_desk(root, tape, max_age_ns, recover):
     desk = show("semarb-desk")
     capture = show("semarb-capture")
@@ -128,7 +133,7 @@ def inspect_desk(root, tape, max_age_ns, recover):
     if env["SEMARB_TAPE"] != str(tape):
         return dict(status, health="tape_changed")
     mandate = (config / "mandate.json").read_bytes()
-    if (not Path(env["SEMARB_RING"]).exists()
+    if (not publication_rings_present(Path(env["SEMARB_RING"]))
             or json.loads(mandate)["tape"] != str(tape)
             or hashlib.sha256(mandate).hexdigest() not in env["SEMARB_MANDATE_ARGS"]
             or not all((tape / name).is_socket() for name in ("decisions", "submissions"))):

@@ -409,6 +409,26 @@ def test_release_sources_read_exact_committed_bytes_in_one_batch(tmp_path):
         release.release_sources(mirror, tree, {'missing': 'missing'}, {})
 
 
+def test_desk_health_requires_both_publications_of_the_same_tape(tmp_path):
+    health = load(ROOT / "deploy/desk_health.py", "desk_health")
+    stem = tmp_path / "semarb-tape.12.ring"
+    catalog = tmp_path / "semarb-tape.12.catalog.ring"
+    custody = tmp_path / "semarb-tape.12.custody.ring"
+    assert not health.publication_rings_present(stem)
+    stem.touch()
+    assert not health.publication_rings_present(stem)
+    catalog.touch()
+    (tmp_path / "semarb-tape.11.custody.ring").touch()
+    assert not health.publication_rings_present(stem)
+    custody.touch()
+    stem.unlink()
+    assert health.publication_rings_present(stem)
+    catalog.unlink()
+    assert not health.publication_rings_present(stem)
+    catalog.mkdir()
+    assert not health.publication_rings_present(stem)
+
+
 def test_recorded_holds_must_advance_and_belong_to_this_process(tmp_path):
     health = load(ROOT / "deploy/desk_health.py", "desk_health")
     # Recorded cut, recording receipt and CLOCK_BOOTTIME of the 164452Z tape.
