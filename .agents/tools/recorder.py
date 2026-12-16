@@ -342,16 +342,17 @@ def archive_manifest(tape, bucket):
         files.append({'name': path.name[:-len('.receipt')], 'uri': receipt['uri'],
                       'bytes': int(receipt['bytes']), 'sha256': receipt['sha256'],
                       'generation': receipt['generation']})
-    # A fresh tape's reader edition is immutable. Preserve it with the closed
-    # tape so reconstruction is independent of the currently deployed release.
+    # A fresh tape's reader edition is immutable. Preserve all of it with the
+    # closed tape, whatever its manifest pins each file as (shards, witness),
+    # so reconstruction is independent of the currently deployed release.
     documents = tape / 'system-one'
     if documents.exists():
         index = documents / 'manifest.json'
-        shards = set(json.loads(index.read_bytes())['shards'].values())
-        for item in sorted(shards):
+        pinned = sorted(p.name for p in documents.iterdir() if p.name != index.name)
+        for item in pinned:
             if len(item) != 64 or not set(item) <= HEX:
-                raise ValueError('invalid native document digest')
-        for item in [*sorted(shards), index.name]:
+                raise ValueError(f'invalid native document digest {item}')
+        for item in [*pinned, index.name]:
             name = f'system-one/{item}'
             with (documents / item).open('rb') as f:
                 sha, md5, size = digests(f)
