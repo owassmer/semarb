@@ -211,57 +211,59 @@ impl Feed {
             tally.prediction.obs.overlay(
                 follower.market_mut(),
                 &mut self.source,
-                |change| match change {
-                    Observed::Book {
-                        slot,
-                        origin,
-                        listing,
-                        made,
-                        ..
-                    } => {
-                        record(made);
-                        if let Some(changed) = &mut changed {
-                            changed.insert(slot, (origin, listing));
+                |change| {
+                    tally.prediction.fills.market_change(&change);
+                    match change {
+                        Observed::Book {
+                            slot,
+                            origin,
+                            listing,
+                            made,
+                            ..
+                        } => {
+                            record(made);
+                            if let Some(changed) = &mut changed {
+                                changed.insert(slot, (origin, listing));
+                            }
                         }
-                    }
-                    Observed::Print {
-                        origin,
-                        listing,
-                        print,
-                        made,
-                    } => {
-                        record(made);
-                        use tape::shm::changes::Side;
-                        let taker = match print.side {
-                            Side::Buy => Some(super::Side::Buy),
-                            Side::Sell => Some(super::Side::Sell),
-                            Side::Unstated => None,
-                        };
-                        let price = view::q_at(print.price, print.price_scale);
-                        let size = view::q_at(print.quantity, print.quantity_scale);
-                        tally.prediction.fills.start_flow(made.monotonic_ns);
-                        tally.prediction
-                            .fills
-                            .print(&origin, scoped_key(listing.id()), taker, &price, &size);
-                        tally.prediction.rewards.print(
-                            &origin,
-                            &scoped_key(listing.id()),
-                            &price,
-                            &size,
-                            made.monotonic_ns,
-                        );
-                    }
-                    Observed::Series(tick) => record(tick.made),
-                    Observed::Origin { made, .. }
-                    | Observed::Ended { made, .. }
-                    | Observed::Lifecycle { made, .. } => record(made),
-                    Observed::Discontinuity { run, from, to } => {
-                        self.gaps.push((run, from, to));
-                        // A reread scores the final cells directly, including
-                        // publications arriving after this discontinuity.
-                        changed = None;
-                        tally.prediction.rewards.interrupt();
-                        tally.prediction.fills.interrupt();
+                        Observed::Print {
+                            origin,
+                            listing,
+                            print,
+                            made,
+                        } => {
+                            record(made);
+                            use tape::shm::changes::Side;
+                            let taker = match print.side {
+                                Side::Buy => Some(super::Side::Buy),
+                                Side::Sell => Some(super::Side::Sell),
+                                Side::Unstated => None,
+                            };
+                            let price = view::q_at(print.price, print.price_scale);
+                            let size = view::q_at(print.quantity, print.quantity_scale);
+                            tally.prediction.fills.start_flow(made.monotonic_ns);
+                            tally.prediction
+                                .fills
+                                .print(&origin, scoped_key(listing.id()), taker, &price, &size);
+                            tally.prediction.rewards.print(
+                                &origin,
+                                &scoped_key(listing.id()),
+                                &price,
+                                &size,
+                                made.monotonic_ns,
+                            );
+                        }
+                        Observed::Series(tick) => record(tick.made),
+                        Observed::Origin { made, .. }
+                        | Observed::Ended { made, .. }
+                        | Observed::Lifecycle { made, .. } => record(made),
+                        Observed::Discontinuity { run, from, to } => {
+                            self.gaps.push((run, from, to));
+                            // A reread scores the final cells directly, including
+                            // publications arriving after this discontinuity.
+                            changed = None;
+                            tally.prediction.rewards.interrupt();
+                        }
                     }
                 },
             )?;

@@ -12,7 +12,7 @@
 //! Keep the observed equity series out of valuation. Only binding resource
 //! constraints with checked prices can enter the opportunity cost of capital.
 
-use desk::markout::{latency::Routes, Fold as Markout};
+use desk::markout::{latency::{RoundTrips, Routes}, Fold as Markout};
 use desk::outcome::menu::{BookIndex, MENU_VERSION, current_at, validity_ns};
 use desk::outcome::{
     credal::{source_risk, CredalSet, JointRead},
@@ -577,6 +577,7 @@ struct EvidenceRef<'a> {
     totals: Totals,
     obs: &'a ObservationHead,
     fills: &'a Fills,
+    routes: RoundTrips,
     rewards: &'a Rewards,
     sleeves: &'a SleeveLedger,
     zstar_reads: &'a [JointRead],
@@ -601,6 +602,7 @@ impl Evidence {
             totals: self.totals.clone(),
             obs: &self.obs,
             fills: &self.fills,
+            routes: self.routes.clone(),
             rewards: &self.rewards,
             sleeves: &self.sleeves,
             zstar_reads: &[],
@@ -796,7 +798,7 @@ fn prepare_at(
     }
     // Pricing and arrival share the same contingent settlement coordinates.
     let mut active_only = CredalSet::vacuous();
-    let (fill_laws, refused) = fills.laws_indexed(view, &scoped, &forecast_delta, &books, &mut state.fills)?;
+    let (fill_laws, refused) = fills.laws_indexed(view, &scoped, &forecast_delta, &books, &mut state.fills, &evidence.routes)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
@@ -1674,6 +1676,7 @@ struct Evidence {
     totals: Totals,
     obs: desk::outcome::observation::PricingSnapshot,
     fills: Fills,
+    routes: RoundTrips,
     rewards: Rewards,
     sleeves: SleeveLedger,
     /// The digest of the counts, which a replay's own count must equal.
@@ -1853,10 +1856,16 @@ impl Tally {
         Ok(())
     }
 
+    #[cfg(test)]
     fn evidence_digest(&self) -> [u8; 32] {
+        self.digest_with_routes(&self.prediction.round_trips())
+    }
+
+    fn digest_with_routes(&self, routes: &RoundTrips) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(self.prediction.obs.digest());
         h.update(self.prediction.fills.digest());
+        h.update(routes.digest());
         h.update(self.prediction.rewards.digest());
         h.update(self.sleeves.digest());
         h.finalize().into()
@@ -1885,7 +1894,8 @@ impl Tally {
         &'a mut self,
         zstar_reads: &'a [JointRead],
     ) -> Result<EvidenceRef<'a>, String> {
-        let digest = self.evidence_digest();
+        let routes = self.prediction.round_trips();
+        let digest = self.digest_with_routes(&routes);
         let (publication, census) = self.meaning.read(self.semantic_next)?;
         let census = Self::census(census);
         let lowered = publication.snapshot();
@@ -1905,6 +1915,7 @@ impl Tally {
             totals: publication.totals().clone(),
             obs: &self.prediction.obs,
             fills: &self.prediction.fills,
+            routes,
             rewards: &self.prediction.rewards,
             sleeves: &self.sleeves,
             zstar_reads,
@@ -1914,7 +1925,8 @@ impl Tally {
 
     /// Owned snapshot of evidence (used by `replay()` when a recorded decision cites an earlier cut).
     fn evidence(&mut self) -> Result<Evidence, String> {
-        let digest = self.evidence_digest();
+        let routes = self.prediction.round_trips();
+        let digest = self.digest_with_routes(&routes);
         let (publication, census) = self.meaning.read(self.semantic_next)?;
         let census = Self::census(census);
         let lowered = Arc::clone(publication.snapshot());
@@ -1929,6 +1941,7 @@ impl Tally {
             totals: publication.totals().clone(),
             obs: self.prediction.obs.pricing_snapshot(),
             fills: self.prediction.fills.counts(),
+            routes,
             rewards: self.prediction.rewards.counts(),
             sleeves: self.sleeves.clone(),
             digest,
@@ -4443,7 +4456,7 @@ mod tests {
         folded.apply(1, stamp, &book_event);
 
         let (mut fill_laws, refusals) = fills
-            .laws(&folded, &scoped, &CredalSet::vacuous())
+            .laws(&folded, &scoped, &CredalSet::vacuous(), &Routes::default().before(folded.cut_u64()))
             .expect("fills.laws");
         assert!(
             !fill_laws.laws.is_empty(),

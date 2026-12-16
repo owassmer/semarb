@@ -223,7 +223,35 @@ impl<T: Measurement + Store> Store for Timings<T> {
     }
 }
 
+/// Only the route statistics known strictly before a decision prefix.
+/// Owned replay evidence need not clone the samples or their running heaps.
+#[derive(Clone)]
+pub struct RoundTrips(BTreeMap<String, u64>);
+
+impl RoundTrips {
+    pub fn measured(&self, origin: &str) -> Option<u64> {
+        self.0.get(origin).copied()
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hash = super::Sha256::new();
+        hash.update(b"semarb:route-medians:v1");
+        for (origin, ns) in &self.0 {
+            super::field(&mut hash, origin.as_bytes());
+            hash.update(ns.to_le_bytes());
+        }
+        hash.finalize()
+    }
+}
+
 impl Routes {
+    pub fn before(&self, next: u64) -> RoundTrips {
+        RoundTrips(self.rtts.keys().filter_map(|origin| {
+            let median = self.round_trip_ns(origin, next.checked_sub(1)?)?;
+            Some((origin.clone(), median))
+        }).collect())
+    }
+
     /// The same tape and decoder as the training service. Report completed
     /// prefixes during an archive walk; always fail on an unintended short read.
     pub fn replay(tape: &std::path::Path, through: u64) -> Result<serde_json::Value, String> {
