@@ -11,12 +11,12 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::sync::Arc;
 use view::encoding::{decode_all, Encoded};
 
-pub(super) trait Store: Sized {
+pub(crate) trait Store: Sized {
     fn save(&self, out: &mut impl Write) -> io::Result<()>;
     fn load(input: &mut impl Read) -> io::Result<Self>;
 }
 
-pub(super) fn malformed() -> io::Error {
+pub(crate) fn malformed() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid observation checkpoint")
 }
 
@@ -35,7 +35,7 @@ macro_rules! scalar {
         }
     )+};
 }
-scalar!(u8, u32, u64, u128, i64, f64);
+scalar!(u8, u32, u64, u128, i128, i64, f64);
 
 impl Store for usize {
     fn save(&self, out: &mut impl Write) -> io::Result<()> {
@@ -162,6 +162,7 @@ macro_rules! tuple {
 }
 tuple!(A:0,B:1);
 tuple!(A:0,B:1,C:2);
+tuple!(A:0,B:1,C:2,D:3);
 tuple!(A:0,B:1,C:2,D:3,E:4);
 
 macro_rules! encoded {
@@ -178,7 +179,68 @@ macro_rules! encoded {
         }
     )+};
 }
-encoded!(String, exact::num::Q, exact::unit::UnitSpec);
+encoded!(
+    String,
+    exact::num::Q,
+    exact::unit::UnitSpec,
+    exact::num::PosQ,
+    exact::instant::UtcInstant,
+    exact::name::Agreement,
+    exact::schema::BookLevel,
+    exact::schema::BookExtent,
+    exact::schema::Side,
+    exact::schema::Param,
+    view::DecisionRef,
+    view::terms::RestingRewardSpec
+);
+
+impl Store for [u8; 32] {
+    fn save(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(self)
+    }
+    fn load(input: &mut impl Read) -> io::Result<Self> {
+        let mut bytes = [0; 32];
+        input.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+impl<T: Store> Store for std::collections::VecDeque<T> {
+    fn save(&self, out: &mut impl Write) -> io::Result<()> {
+        self.len().save(out)?;
+        for item in self {
+            item.save(out)?;
+        }
+        Ok(())
+    }
+    fn load(input: &mut impl Read) -> io::Result<Self> {
+        Vec::<T>::load(input).map(Self::from)
+    }
+}
+
+impl<T: Store> Store for Arc<[T]> {
+    fn save(&self, out: &mut impl Write) -> io::Result<()> {
+        self.len().save(out)?;
+        for item in self.iter() {
+            item.save(out)?;
+        }
+        Ok(())
+    }
+    fn load(input: &mut impl Read) -> io::Result<Self> {
+        Vec::<T>::load(input).map(Self::from)
+    }
+}
+
+impl Store for Sha256 {
+    fn save(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&self.serialize())
+    }
+    fn load(input: &mut impl Read) -> io::Result<Self> {
+        let mut bytes = SerializedState::<Self>::default();
+        input.read_exact(&mut bytes)?;
+        Self::deserialize(&bytes).map_err(|_| malformed())
+    }
+}
 
 impl Store for [u64; 2] {
     fn save(&self, out: &mut impl Write) -> io::Result<()> {
@@ -207,7 +269,7 @@ macro_rules! record {
         }
     };
 }
-pub(super) use record;
+pub(crate) use record;
 record!(view::Stamp {
     wall_ns,
     monotonic_ns

@@ -524,13 +524,13 @@ impl Public {
         let key = Source::Stream(series.clone());
         for target in net.dependents.remove(series).into_iter().flatten() {
             if let Some(responses) = self.responses.get_mut(&target) {
-                if responses.retire(&target, &key, &mut self.commitment) {
+                if Arc::make_mut(responses).retire(&target, &key, &mut self.commitment) {
                     self.leads.record(&target);
                 }
             }
         }
         if let Some(mut old) = self.responses.remove(series) {
-            old.withdraw(series, &mut self.commitment);
+            Arc::make_mut(&mut old).withdraw(series, &mut self.commitment);
         }
     }
 
@@ -569,6 +569,7 @@ impl Public {
             let Some(responses) = self.responses.get_mut(&target) else {
                 continue;
             };
+            let responses = Arc::make_mut(responses);
             let mut changed = false;
             for (&h, state) in &mut responses.horizons {
                 if state.live.remove(&input).is_some() {

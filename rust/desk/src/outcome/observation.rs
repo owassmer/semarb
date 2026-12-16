@@ -56,7 +56,7 @@ use std::collections::BTreeMap;
 use view::encoding::Encoded;
 use view::{scoped_key, terms::Fixing, Event, Key};
 
-mod checkpoint;
+pub(crate) mod checkpoint;
 mod commitment;
 mod delta;
 mod drivers;

@@ -624,3 +624,10 @@ mod tests {
         );
     }
 }
+
+use crate::outcome::observation::checkpoint::record;
+record!(Sample { origin, cut, at, rtt_ns });
+record!(Delay { cut, delta_ns, clock_cut, local_error_ns, venue_error_ns, precision_ns });
+record!(Clock { cut, offset, error });
+record!(Distribution { n, values, negative, local, bounded, first, last });
+record!(Routes { rtts, outbound, summaries, clock, censored, invalid, run_start, requests, seen });

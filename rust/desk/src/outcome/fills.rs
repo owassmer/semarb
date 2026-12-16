@@ -108,6 +108,7 @@ pub struct Count {
     pub unpaid_whole: u64,
 }
 
+#[derive(Clone)]
 struct Open {
     listing: Key,
     kind: Kind,
@@ -116,7 +117,7 @@ struct Open {
 }
 
 /// The counts, kept current per step.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Fills {
     open: BTreeMap<ActionId, Open>,
     flow: resting::Flow,
@@ -770,3 +771,9 @@ mod tests {
         assert_eq!(observations.at_size(&Q::from_u64(2))[0].n, 0.0);
     }
 }
+
+use super::observation::checkpoint::record;
+record!(Open { listing, kind, arrival_ns, quantity });
+record!(Kind { origin, buy, immediate, post_only, through, spread, quantity });
+record!(Count { first, labels, whole, paid_labels, paid_whole, unpaid_labels, unpaid_whole });
+record!(Fills { open, flow, pending_settlement, kinds, unmeasured });

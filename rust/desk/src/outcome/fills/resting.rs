@@ -22,7 +22,7 @@ pub(super) struct Flow {
     start: Option<u64>,
     // One key for each *resting* side. An aggressive buy consumes an ask.
     prices: BTreeMap<(String, Key, bool), BTreeMap<Price, Volume>>,
-    evidence: sha2::Sha256,
+    evidence: sha2_checkpoint::Sha256,
 }
 
 #[derive(Clone, Copy)]
@@ -37,7 +37,7 @@ impl Flow {
     }
 
     pub fn digest(&self) -> [u8; 32] {
-        use sha2::Digest;
+        use sha2_checkpoint::Digest;
         let mut digest = self.evidence.clone();
         if let Some(start) = self.start {
             digest.update(start.to_le_bytes());
@@ -46,7 +46,7 @@ impl Flow {
     }
 
     pub fn print(&mut self, origin: &str, key: Key, taker: Option<Side>, price: &Q, quantity: &Q) {
-        use sha2::Digest;
+        use sha2_checkpoint::Digest;
         use view::encoding::Encoded;
         let Some(taker) = taker else { return };
         if !quantity.is_positive() {
@@ -138,3 +138,7 @@ impl Flow {
 pub(super) fn floor(trials: Trials, center: f64) -> Q {
     super::down(trials.contact_floor(center))
 }
+
+use crate::outcome::observation::checkpoint::record;
+record!(Flow { start, prices, evidence });
+record!(Volume { count, units });

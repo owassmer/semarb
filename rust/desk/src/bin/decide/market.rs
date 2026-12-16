@@ -118,7 +118,7 @@ impl Feed {
             last_ns = last_ns.max(made.monotonic_ns);
         };
         let overlaid =
-            tally.obs.overlay(
+            tally.prediction.obs.overlay(
                 follower.market_mut(),
                 &mut self.source,
                 |change| match change {
@@ -149,11 +149,11 @@ impl Feed {
                         };
                         let price = view::q_at(print.price, print.price_scale);
                         let size = view::q_at(print.quantity, print.quantity_scale);
-                        tally.fills.start_flow(made.monotonic_ns);
-                        tally
+                        tally.prediction.fills.start_flow(made.monotonic_ns);
+                        tally.prediction
                             .fills
                             .print(&origin, scoped_key(listing.id()), taker, &price, &size);
-                        tally.rewards.print(
+                        tally.prediction.rewards.print(
                             &origin,
                             &scoped_key(listing.id()),
                             &price,
@@ -170,8 +170,8 @@ impl Feed {
                         // A reread scores the final cells directly, including
                         // publications arriving after this discontinuity.
                         changed = None;
-                        tally.rewards.interrupt();
-                        tally.fills.interrupt();
+                        tally.prediction.rewards.interrupt();
+                        tally.prediction.fills.interrupt();
                     }
                 },
             )?;
@@ -188,19 +188,19 @@ impl Feed {
             // the first retained print can start one, even on a full reread.
             for cell in folded.market.cells() {
                 let Some(book) = &cell.book else { continue };
-                if !tally
+                if !tally.prediction
                     .rewards
                     .can_score(&cell.origin, book.updated_at.monotonic_ns)
                 {
                     continue;
                 }
-                tally
+                tally.prediction
                     .rewards
                     .observe_book(folded, &cell.origin, &cell.listing);
             }
         } else if let Some(changed) = changed {
             for (origin, listing) in changed.into_values() {
-                tally.rewards.observe_book(folded, &origin, &listing);
+                tally.prediction.rewards.observe_book(folded, &origin, &listing);
             }
         }
         // The writer can lap the reader while books are scored. The
@@ -211,6 +211,7 @@ impl Feed {
             for witness in &overlaid.reads {
                 self.last_ns = self.last_ns.max(witness.monotonic_ns);
             }
+            tally.prediction.market(self.run, end)?;
             self.schedule.push(Drain {
                 cut: follower.view().cut_u64(),
                 end,
@@ -244,7 +245,7 @@ impl Feed {
             end,
             wall_ns,
             monotonic_ns,
-            observations: hex(&tally.obs.digest()),
+            observations: hex(&tally.prediction.obs.digest()),
             last_receipt: self.latest,
             gaps: self.gaps.clone(),
         }

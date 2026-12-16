@@ -492,7 +492,7 @@ pub(super) struct Public {
     indexed: bool,
     risk: f64,
     nominations: u64,
-    responses: BTreeMap<Series, response::Responses>,
+    responses: BTreeMap<Series, Arc<response::Responses>>,
     // Includes dormant studies and pending response trials. A publisher
     // correction may leave a conservative entry until book retirement.
     readers: BTreeMap<Book, BTreeSet<Series>>,
@@ -601,7 +601,7 @@ impl Public {
                 .responses
                 .iter()
                 .filter_map(|(series, state)| {
-                    state.pricing_snapshot().map(|live| (series.clone(), live))
+                    state.pricing_snapshot().map(|live| (series.clone(), Arc::new(live)))
                 })
                 .collect(),
             network: self.pricing_network(),
@@ -710,7 +710,7 @@ impl Public {
         for series in self.readers.remove(book).into_iter().flatten() {
             let id = (series.clone(), book.0.clone(), book.1.clone());
             if let Some(responses) = self.responses.get_mut(&series) {
-                if responses.retire(&series, &source, &mut self.commitment) {
+                if Arc::make_mut(responses).retire(&series, &source, &mut self.commitment) {
                     self.leads.record(&series);
                 }
             }
@@ -1101,7 +1101,7 @@ impl Public {
                 };
                 self.vintages
                     .freeze(self.generation, &self.updates, &midpoint);
-                let responses = self.responses.entry(series.clone()).or_default();
+                let responses = Arc::make_mut(self.responses.entry(series.clone()).or_default());
                 let anchor = response::Anchor {
                     cut,
                     stamp,
