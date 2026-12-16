@@ -4,6 +4,8 @@ use super::*;
 use crate::sparse_portfolio::numerical::Dictionary;
 use exact::sparse::check_sparse_lp;
 
+mod frontier;
+
 struct Block {
     columns: Vec<usize>,
     rows: Vec<usize>,
@@ -265,9 +267,13 @@ pub(super) fn solve(
         // cannot establish its exact prices.
         let native = costs.len();
         let (m_a, m_b, m_c) = master.standard(costs);
-        let face = match crate::sparse_portfolio::numerical::checked_face(&m_a, &m_b, &m_c, native, false)? {
-            Some(solved) => solved,
-            None => GrowingMaster::default().solve(&m_a, &m_b, &m_c, native)?,
+        let face = if let Some(solved) = frontier::solve(&m_a, &m_b, &m_c, m)? {
+            solved
+        } else {
+            match crate::sparse_portfolio::numerical::checked_face(&m_a, &m_b, &m_c, native, false)? {
+                Some(solved) => solved,
+                None => GrowingMaster::default().solve(&m_a, &m_b, &m_c, native)?,
+            }
         };
         master_pivots += face.pivots;
         prices[..m].clone_from_slice(&face.dual[..m]);
