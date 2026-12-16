@@ -551,6 +551,39 @@ impl TrialProofs {
     }
 }
 
+// Only pure, non-interruptible exact checks run on helpers. Keep
+// deadline-aware search on its own thread. Callers consume the results
+// in proof order, regardless of which check completed first.
+pub(super) fn independent<A: Send, B: Send, C: Send, D>(
+    columns: usize,
+    a: impl FnOnce() -> A + Send,
+    b: impl FnOnce() -> B + Send,
+    c: impl FnOnce() -> C + Send,
+    d: impl FnOnce() -> D,
+) -> (A, B, C, D) {
+    // classified(measured_machine): amortize dispatch on large portfolios.
+    let large = columns >= 256;
+    // classified(measured_machine): three independent checks plus the caller.
+    if !large || worker_threads() < 4 {
+        return (a(), b(), c(), d());
+    }
+    let Ok(_permit) = crate::sparse_portfolio::numerical::PROOF_DISPATCH.try_lock() else {
+        return (a(), b(), c(), d());
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(a);
+        let second = scope.spawn(b);
+        let third = scope.spawn(c);
+        let last = d();
+        (
+            first.join().expect("first portfolio check"),
+            second.join().expect("second portfolio check"),
+            third.join().expect("third portfolio check"),
+            last,
+        )
+    })
+}
+
 fn certify(
     p: &FactoredProblem,
     hold: &[Q],
@@ -711,30 +744,49 @@ fn certify(
                             check_deadline()?;
                             restored = t.columns.restore(&units);
                             dual.rows = t.rows.restore(&dual.rows);
-                            let checked = verdict_to_result(same_law_lower(d, &restored, hold, &dual))?;
-                            if gain != checked {
-                                return Err(invalid("direction support changed the joint comparison"));
-                            }
                             &restored
                         } else {
                             &units
                         };
-                        // Rounding coupled quantities can break a funding row.
-                        // Shrink the joint candidate before trying another face.
+                        let check_gain = || -> Result<()> {
+                            if trial.is_some() {
+                                let checked = verdict_to_result(same_law_lower(d, proposed, hold, &dual))?;
+                                if gain != checked {
+                                    return Err(invalid("direction support changed the joint comparison"));
+                                }
+                            }
+                            Ok(())
+                        };
+                        // Rounding can break a coupled funding row. Preserve
+                        // the original proof rejection order on such paths.
                         let Ok(primal) = hold_point(p, proposed) else {
+                            check_gain()?;
                             break;
                         };
-                        verdict_to_result(check_sparse_primal(
-                            &p.portfolio_a,
-                            &p.portfolio_b,
-                            &primal,
-                        ))?;
-                        let held = baseline(d, hold, terms, law.clone())?;
-                        let (prices, bound) = upper_tangent(p, hold, upper, law)?;
+                        let funded = verdict_to_result(check_sparse_primal(
+                            &p.portfolio_a, &p.portfolio_b, &primal,
+                        ));
+                        if funded.is_err() {
+                            check_gain()?;
+                            funded?;
+                        }
+                        let (checked, held, worst, tangent) = independent(
+                            d.columns,
+                            check_gain,
+                            || baseline(d, hold, terms, law.clone()),
+                            || absolute(d, proposed, dual.clone(), law.points.clone(), law.masses.clone()),
+                            || upper_tangent(p, hold, upper, law),
+                        );
+                        checked?;
+                        let held = held?;
+                        let (prices, bound) = tangent?;
                         if q_lt(&bound, &gain) {
                             return Err(invalid("portfolio tangent below checked gain"));
                         }
-                        let worst = absolute(d, proposed, dual, law.points.clone(), law.masses.clone())?;
+                        let worst = worst?;
+                        if profile {
+                            eprintln!("direction_checked seconds={}", start.elapsed().as_secs_f64());
+                        }
                         return Ok(Some((
                             held,
                             Allocation {
@@ -918,15 +970,26 @@ mod tests {
                 row: 0, world: 0, legs: vec![0], coefficient: Q::one(),
             }],
         };
-        let p = super::super::tests::problem(vec![held_risk.clone(), held_risk, fill], vec![Q::one()], 1);
+        let columns = 257;
+        let p = super::super::tests::problem(vec![held_risk.clone(), held_risk, fill], vec![Q::one()], columns);
         let law = support::feasible(&p.domain).unwrap();
-        let change = Direction {
-            units: vec![Q::one()],
-            multipliers: vec![tick.clone()],
-            marginal: tick,
+        let held = vec![Q::zero(); columns];
+        let mut upper = held.clone();
+        upper[0] = Q::one();
+        let run = || {
+            let change = Direction {
+                units: upper.clone(),
+                multipliers: vec![tick.clone()],
+                marginal: tick.clone(),
+            };
+            certify(&p, &held, &upper, 8, &law, change).unwrap().unwrap()
         };
-        let held = [Q::zero()];
-        let (_, result) = certify(&p, &held, &[Q::one()], 8, &law, change).unwrap().unwrap();
+        let (base, result) = run();
+        let _permit = crate::sparse_portfolio::numerical::PROOF_DISPATCH.lock().unwrap();
+        let (serial_base, serial) = run();
+        assert!(base.dual == serial_base.dual && result.worst.dual == serial.worst.dual);
+        assert!(result.gain == serial.gain && result.upper == serial.upper);
+        assert!(result.units == serial.units && result.prices == serial.prices);
         assert!(result.gain.is_positive() && result.worst.dual.breakpoints.len() > 4);
         let checked = verdict_to_result(same_law_lower(
             &p.domain, &result.units, &held, &result.worst.dual,

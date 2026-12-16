@@ -489,6 +489,10 @@ impl Dictionary {
     }
 }
 
+// One fan-out per process, including when a tangent recovers a
+// sparse LP inside the portfolio's other independent checks.
+pub(crate) static PROOF_DISPATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // A column proof depends on its cost and every nonzero term of A^T y.
 // The primal always validates the entire original matrix and every row.
 // Retain exact identities, including price, instead of a hash or LP epoch.
@@ -572,7 +576,6 @@ impl Columns {
         }
         // Admit one parallel master at a time. Component workers use
         // recover() directly and never recursively dispatch a dual check.
-        static DISPATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
         // classified(measured_machine): minimum dirty columns per thread.
         let blocks = dirty.len() / 256;
         // classified(measured_machine): parallel dispatch needs distinct caller and worker blocks.
@@ -584,7 +587,7 @@ impl Columns {
         if workers < 2 {
             return verify_slice(dirty);
         }
-        let Ok(_permit) = DISPATCH.try_lock() else {
+        let Ok(_permit) = PROOF_DISPATCH.try_lock() else {
             return verify_slice(dirty);
         };
         std::thread::scope(|scope| {
