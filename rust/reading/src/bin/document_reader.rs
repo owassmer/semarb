@@ -48,6 +48,7 @@ impl Extract<'_> {
         page: usize,
         range: std::ops::Range<usize>,
         out: &mut Vec<Value>,
+        operands: &mut Vec<Value>,
         work: &mut [usize; 3],
     ) -> Result<(), String> {
         let clause = source
@@ -80,8 +81,8 @@ impl Extract<'_> {
                 return Err("prompt exceeds encoder capacity".into());
             }
             let split = range.start + half;
-            self.clause(source, page, range.start..split, out, work)?;
-            return self.clause(source, page, split..range.end, out, work);
+            self.clause(source, page, range.start..split, out, operands, work)?;
+            return self.clause(source, page, split..range.end, out, operands, work);
         }
         let mut spans = Vec::new();
         // classified(measured_machine): rows buffered by the span head, never a proposal limit
@@ -103,6 +104,20 @@ impl Extract<'_> {
             let r = source.relative_range(&clause, addr).map_err(err)?;
             Ok([range.start + r.start, range.start + r.end])
         };
+        for span in &spans {
+            let address = bytes(&span.address)?;
+            for (role, logit) in self.reader.labels.names().iter().zip(&span.scores) {
+                if *logit > 0.0 {
+                    operands.push(json!([
+                        role,
+                        range.start,
+                        range.end,
+                        address,
+                        logit.to_bits()
+                    ]));
+                }
+            }
+        }
         for (i, role) in self.roles.iter().enumerate() {
             let mut pairs = Vec::new();
             let mut scores = Vec::new();
@@ -157,6 +172,7 @@ impl Extract<'_> {
         for page in 1..=source.page_count() {
             let text = source.page(page).ok_or("missing extracted page")?;
             let mut rows = Vec::new();
+            let mut operands = Vec::new();
             let mut start = 0;
             for line in text.split_inclusive('\n') {
                 self.clause(
@@ -164,11 +180,12 @@ impl Extract<'_> {
                     page,
                     start..start + line.len(),
                     &mut rows,
+                    &mut operands,
                     &mut work,
                 )?;
                 start += line.len();
             }
-            pages.push(json!({"layer":digest(text.as_bytes()),"rows":rows}));
+            pages.push(json!({"layer":digest(text.as_bytes()),"rows":rows,"spans":operands}));
         }
         eprintln!(
             "document {key} pages={} spans={} pairs={} rejected={}",
@@ -253,7 +270,7 @@ fn main() -> Result<(), String> {
     if let Some(previous) = previous {
         let input: Value =
             serde_json::from_slice(&fs::read(previous).map_err(err)?).map_err(err)?;
-        if input["format"] != "native-document-v1" || input["reader"] != info {
+        if input["format"] != "native-document-v2" || input["reader"] != info {
             return Err(
                 "native reader, schema or checkpoint changed; rebuild all documents".into(),
             );
@@ -286,7 +303,7 @@ fn main() -> Result<(), String> {
         shards.insert(key, sha);
     }
     let manifest =
-        serde_json::to_vec(&json!({"format":"native-document-v1","reader":info,"shards":shards}))
+        serde_json::to_vec(&json!({"format":"native-document-v2","reader":info,"shards":shards}))
             .map_err(err)?;
     fs::write(out.join("manifest.tmp"), &manifest).map_err(err)?;
     fs::rename(out.join("manifest.tmp"), out.join("manifest.json")).map_err(err)?;

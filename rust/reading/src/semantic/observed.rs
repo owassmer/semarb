@@ -124,6 +124,33 @@ pub struct ReadFixing {
     pub basis: Option<WallAuthority>,
 }
 
+/// Operand proposals shared by all declarations of one verified document.
+/// Tokenization and numeric parsing are done once, away from the per-claim fold.
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct Candidates {
+    tokens: BTreeSet<String>,
+    wholes: BTreeSet<u64>,
+    percentages: BTreeSet<u64>,
+}
+
+fn names(text:&str) -> impl Iterator<Item=&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|t| !t.is_empty())
+}
+
+impl Candidates {
+    pub(super) fn add(&mut self, operand:&str) {
+        self.tokens.extend(names(operand).map(str::to_owned));
+        for t in crate::align::tokens(operand).into_iter().filter(|t| t.numeric) {
+            let Some(q)=operand.get(t.span.clone()).and_then(crate::quantity::quantity) else {continue};
+            let Some(n)=whole(&q) else {continue};
+            self.wholes.insert(n);
+            if operand[t.span.end..].trim_start().as_bytes().first() == Some(&b'%') {
+                self.percentages.insert(n);
+            }
+        }
+    }
+}
+
 /// What a listing states that a term can bind.
 struct Stated {
     pool: String,
@@ -621,6 +648,23 @@ impl Observed {
         numerals: &[(Q, std::ops::Range<usize>)],
         listing: &Listing,
     ) {
+        self.listed_with_documents(claim,pool,construction,text,numerals,listing,&[]);
+    }
+
+    /// The original declaration supplies the word group. The document can
+    /// add whole-window and publisher candidates, never a declaration,
+    /// forecast outcome or certified authority.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn listed_with_documents(
+        &mut self,
+        claim: &ClaimKey,
+        pool: &str,
+        construction: &str,
+        text: &str,
+        numerals: &[(Q, std::ops::Range<usize>)],
+        listing: &Listing,
+        documents: &[Arc<super::native::DocumentProposals>],
+    ) -> usize {
         let mut instants: Vec<(String, UtcInstant, i64)> = Vec::new();
         let mut conflicting: BTreeSet<String> = BTreeSet::new();
         for p in &listing.params {
@@ -658,9 +702,8 @@ impl Observed {
         if let Some(rest) = text.get(at..) {
             word_group.push_str(rest);
         }
-        let tokens: Box<[Arc<str>]> = text
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .filter(|t| !t.is_empty())
+        let tokens: Box<[Arc<str>]> = names(text)
+            .chain(documents.iter().flat_map(|d| d.candidates.tokens.iter().map(String::as_str)))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|word| match self.mentions.get_key_value(word) {
@@ -674,14 +717,19 @@ impl Observed {
                 attribution.add(construction, token, publisher);
             }
         }
+        let mut wholes: BTreeSet<_> = numerals.iter().filter_map(|(q, _)| whole(q)).collect();
+        let declared = wholes.len();
+        wholes.extend(documents.iter().flat_map(|d| &d.candidates.wholes).copied());
+        let additional = wholes.len() - declared;
         let stated = Stated {
             pool: pool.to_owned(),
             construction: construction.to_owned(),
             instants,
-            wholes: numerals.iter().filter_map(|(q, _)| whole(q)).collect(),
+            wholes,
             percentages: numerals.iter()
                 .filter(|(_, span)| text.get(span.end..).is_some_and(|tail| tail.trim_start().as_bytes().first() == Some(&b'%')))
                 .filter_map(|(q, _)| whole(q))
+                .chain(documents.iter().flat_map(|d| &d.candidates.percentages).copied())
                 .collect(),
             tokens,
             word_group,
@@ -713,6 +761,7 @@ impl Observed {
         if moved {
             self.retract(claim);
         }
+        additional
     }
 
     pub fn withdrawn(&mut self, claim: &ClaimKey) {

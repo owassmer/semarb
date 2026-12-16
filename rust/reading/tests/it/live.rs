@@ -2518,6 +2518,12 @@ fn native_document_links_bind_only_the_retained_edition_and_replay() -> Result<(
     let row = after.claims.first().ok_or("no lowered reading")?;
     let evidence: Vec<_> = one.document_evidence(&row.claim).collect();
     assert_eq!(evidence.len(), 5);
+    assert_eq!(one.document_spans(&row.claim).count(), 58);
+    for e in &evidence {
+        for endpoint in [e.head,e.tail] {
+            assert!(one.document_spans(&row.claim).any(|s|s.bytes==endpoint && s.page==e.page && s.document==e.document));
+        }
+    }
     assert_eq!(bare.document_evidence(&row.claim).count(), 0);
     for e in &evidence {
         assert_eq!(e.document.as_slice(), view::source::sha256_digest(GOVERNING[0].1).bytes());
@@ -2532,6 +2538,7 @@ fn native_document_links_bind_only_the_retained_edition_and_replay() -> Result<(
     let dispute = governing_record(url,GOVERNING[1].1);
     frame(&mut view,&mut one,"issuer","http/governing",&dispute);
     assert_eq!(one.document_evidence(&row.claim).count(),0);
+    assert_eq!(one.document_spans(&row.claim).count(),0);
     assert!(published.profile()["producer"]["sources"]["proposals"] == 5);
     published.update(&mut one)?;
     assert!(published.profile()["producer"]["document_bindings"]["invalidated"].as_u64().unwrap()>0);

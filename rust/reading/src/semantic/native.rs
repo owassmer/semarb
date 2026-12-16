@@ -30,7 +30,27 @@ impl DocumentEvidence {
     }
 }
 
-pub(super) type Proposals = Vec<Arc<[DocumentEvidence]>>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentSpan {
+    pub document: [u8; 32],
+    pub model: [u8; 32],
+    pub page: usize,
+    pub layer: String,
+    pub clause: ByteSpan,
+    pub bytes: ByteSpan,
+    pub role: String,
+    pub logit: u32,
+    pub text: Arc<str>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct DocumentProposals {
+    pub spans: Vec<DocumentSpan>,
+    pub links: Vec<DocumentEvidence>,
+    pub candidates: super::observed::Candidates,
+}
+
+pub(super) type Proposals = Vec<Arc<DocumentProposals>>;
 
 #[derive(Default)]
 pub(super) struct Index {
@@ -38,11 +58,13 @@ pub(super) struct Index {
     model: [u8; 32],
     roles: Vec<[String; 3]>,
     shards: BTreeMap<String, Value>,
-    pub(super) bound: BTreeMap<[u8; 32], Arc<[DocumentEvidence]>>,
+    pub(super) bound: BTreeMap<[u8; 32], Arc<DocumentProposals>>,
     pub(super) work: Work,
-    pub(super) missing: usize,
+    pub(super) missing: Arc<std::collections::BTreeSet<[u8; 32]>>,
     pub(super) abstained: usize,
     pub(super) proposed: usize,
+    pub(super) spans: usize,
+    pub(super) windows: usize,
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
@@ -78,9 +100,12 @@ fn role(item: &Value, field: &str) -> Result<String, String> {
 
 impl Index {
     fn load(path: &Path) -> Result<Self, String> {
-        let bytes = file(path)?;
-        let data = parse(&bytes)?;
-        if data["format"] != "native-document-v1" {
+        Self::decode(path, &file(path)?)
+    }
+
+    fn decode(path: &Path, bytes: &[u8]) -> Result<Self, String> {
+        let data = parse(bytes)?;
+        if data["format"] != "native-document-v2" {
             return Err("unknown native document format".into());
         }
         let reader = &data["reader"];
@@ -88,7 +113,7 @@ impl Index {
             hash(&reader[key])?;
         }
         let mut index = Self {
-            pin: Some(digest(&bytes)),
+            pin: Some(digest(bytes)),
             model: digest(&serde_json::to_vec(reader).map_err(|e| e.to_string())?),
             ..Self::default()
         };
@@ -134,7 +159,7 @@ impl Index {
             return Ok(());
         }
         let Some(shard) = self.shards.get(&hex(&document)) else {
-            self.missing += 1;
+            Arc::make_mut(&mut self.missing).insert(document);
             return Ok(());
         };
         if source.original().version().digest.bytes() != document.as_slice() {
@@ -145,11 +170,45 @@ impl Index {
             return Err("native page count mismatch".into());
         }
         let mut evidence = Vec::new();
+        let mut spans = Vec::new();
         for (i, page) in pages.iter().enumerate() {
             let text = source.page(i + 1).ok_or("native page absent")?;
             let layer = hex(&digest(text.as_bytes()));
             if hash(&page["layer"])? != layer {
                 return Err("native source layer mismatch".into());
+            }
+            let mut operands = BTreeMap::new();
+            for raw in page["spans"].as_array().ok_or("missing native spans")? {
+                let (role, start, end, [a, b], logit): (String, usize, usize, [usize; 2], u32) =
+                    serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                let clause = ByteSpan::new(start, end)?;
+                let bytes = ByteSpan::new(a, b)?;
+                if !self.roles.iter().any(|[h, _, t]| h == &role || t == &role)
+                    || a < start
+                    || b > end
+                    || text.get(clause.range()).is_none()
+                    || !f32::from_bits(logit).is_finite()
+                    || f32::from_bits(logit) <= 0.0
+                    || operands
+                        .insert((role.clone(), clause, bytes), logit)
+                        .is_some()
+                {
+                    return Err("invalid native span role, address or score".into());
+                }
+                let value = text
+                    .get(bytes.range())
+                    .ok_or("invalid native span boundaries")?;
+                spans.push(DocumentSpan {
+                    document,
+                    model: self.model,
+                    page: i + 1,
+                    layer: layer.clone(),
+                    clause,
+                    bytes,
+                    role,
+                    logit,
+                    text: Arc::from(value),
+                });
             }
             for raw in page["rows"].as_array().ok_or("missing native rows")? {
                 let (r, start, end, [hs, he], [ts, te], head, tail, link): (
@@ -169,6 +228,8 @@ impl Index {
                 let tail_span = ByteSpan::new(ts, te)?;
                 let scores = [head, tail, link];
                 if head_span == tail_span
+                    || operands.get(&(head_role.clone(), clause, head_span)) != Some(&head)
+                    || operands.get(&(tail_role.clone(), clause, tail_span)) != Some(&tail)
                     || [head_span, tail_span]
                         .iter()
                         .any(|s| s.start < start || s.end > end || text.get(s.range()).is_none())
@@ -202,10 +263,22 @@ impl Index {
         if rejected.checked_add(evidence.len()) != Some(pairs) {
             return Err("incomplete native relation work".into());
         }
-        self.abstained += usize::from(evidence.is_empty());
+        self.abstained += usize::from(spans.is_empty());
+        self.spans += spans.len();
         self.proposed += evidence.len();
         self.shards.remove(&hex(&document));
-        self.bound.insert(document, evidence.into());
+        let mut candidates = super::observed::Candidates::default();
+        for span in &spans {
+            candidates.add(&span.text);
+        }
+        self.bound.insert(
+            document,
+            Arc::new(DocumentProposals {
+                spans,
+                links: evidence,
+                candidates,
+            }),
+        );
         Ok(())
     }
 }
@@ -217,4 +290,45 @@ pub fn open(version: &str, bodies: Bodies, pinned: Option<&Path>) -> Result<Syst
         one.documents = Index::load(path)?;
     }
     Ok(one)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::corpus::Document;
+    #[test]
+    fn replay_refuses_foreign_model_cross_page_pairs_and_malformed_spans() -> Result<(), String> {
+        let manifest =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native/manifest.json");
+        let bytes = file(&manifest)?;
+        let mut data = parse(&bytes)?;
+        let mut old = data.clone();
+        old["format"] = serde_json::json!("unknown format");
+        assert!(Index::decode(&manifest, &serde_json::to_vec(&old).unwrap()).is_err());
+        data["reader"]["weights"] = data["reader"]["config"].clone();
+        assert!(Index::decode(&manifest, &serde_json::to_vec(&data).unwrap()).is_err());
+        let document = include_bytes!("../../tests/fixtures/kalshi_contract_terms_BTC.pdf");
+        let doc = Document::field(b"issuer", b"pdf", Arc::from(document.as_slice())).unwrap();
+        let key = digest(document);
+        let source = SourceText::read(&doc).map_err(|e| e.to_string())?;
+        let mut index = Index::load(&manifest)?;
+        let original = index.shards[&hex(&key)].clone();
+        for (path, corrupt) in [
+            ("/pages/0/layer", serde_json::json!(hex(&key))),
+            ("/pages/0/spans/0/4", serde_json::json!(f32::NAN.to_bits())),
+            ("/pages/0/rows/0/3/1", serde_json::json!(usize::MAX)),
+            ("/pages/0/rows/0/6", serde_json::json!(0)),
+            ("/pages/0/spans", serde_json::json!([])),
+        ] {
+            let mut shard = original.clone();
+            *shard.pointer_mut(path).ok_or("missing recorded operand")? = corrupt;
+            index.shards.insert(hex(&key), shard);
+            assert!(index.verify(key, &source).is_err());
+            assert!(index.bound.is_empty() && index.shards.contains_key(&hex(&key)));
+        }
+        index.shards.insert(hex(&key), original);
+        index.verify(key, &source)?;
+        assert!(index.spans > 0 && index.proposed > 0);
+        Ok(())
+    }
 }

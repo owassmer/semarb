@@ -72,7 +72,7 @@ use crate::semantic::egraph::{
 use crate::semantic::execution::{derive_supervision, CandidateInterpretation, ObservedHistory};
 use crate::semantic::family::{Families, FamilyDelta, Member, TemplateChange, ALIGNMENT_CELLS};
 use crate::semantic::graph::{ByteSpan, GraphChoice, TypedEdge};
-use crate::semantic::native::{DocumentEvidence, Index, Proposals};
+use crate::semantic::native::{DocumentEvidence, DocumentSpan, Index, Proposals};
 use crate::semantic::observed::{Observed, ObservedCensus};
 use crate::source_text::{PassageText, SourceText};
 
@@ -1805,7 +1805,12 @@ impl SystemOne {
 
     pub fn document_evidence(&self, claim: &ClaimKey) -> impl Iterator<Item = &DocumentEvidence> {
         self.listings.get(claim).into_iter()
-            .flat_map(|listed| &listed.binding.documents).flat_map(|doc| doc.iter())
+            .flat_map(|listed| &listed.binding.documents).flat_map(|doc| &doc.links)
+    }
+
+    pub fn document_spans(&self, claim: &ClaimKey) -> impl Iterator<Item = &DocumentSpan> {
+        self.listings.get(claim).into_iter()
+            .flat_map(|listed| &listed.binding.documents).flat_map(|doc| &doc.spans)
     }
 
     pub fn graph(&self) -> &CredalEGraph {
@@ -2266,7 +2271,7 @@ impl SystemOne {
                 self.pages.insert(key, pages);
             }
             if let Some(rows) = self.documents.bound.get(&key) {
-                if !rows.is_empty() && !proposals.iter().any(|p| Arc::ptr_eq(p, rows)) {
+                if !rows.spans.is_empty() && !proposals.iter().any(|p| Arc::ptr_eq(p, rows)) {
                     proposals.push(rows.clone());
                 }
             }
@@ -2278,7 +2283,7 @@ impl SystemOne {
         }
         // Keep the original page. Add each distinct, positively attached
         // verbatim clause as a program context and a reproducible lesson layer.
-        for row in proposals.iter().flat_map(|rows| rows.iter()) {
+        for row in proposals.iter().flat_map(|rows| &rows.links) {
             if seen.insert(row.citation.clone()) {
                 out.push((row.citation.clone(), row.text.clone()));
             }
@@ -2770,6 +2775,11 @@ impl SystemOne {
         let mut touched: BTreeSet<ClauseId> = BTreeSet::new();
         let mut rebuild: BTreeSet<String> = BTreeSet::new();
         if let Some(previous) = self.listings.remove(claim) {
+            // A new edition can add or withdraw a duration while leaving
+            // this claim in the same series group with the same settlement.
+            if fresh.as_ref().is_some_and(|(_,_,_,b)| b.documents != previous.binding.documents) {
+                self.observed.retract(claim);
+            }
             if let Some((_, _, stated)) = &previous.determined {
                 self.pair_evidence(&previous.read, stated, false, &mut touched)?;
             }
@@ -2856,25 +2866,10 @@ impl SystemOne {
             // Exact publisher samples, trial matches and disagreement counts
             // still determine whether a fixing can be used. Declared terms
             // retain their own authority.
-            if binding.documents.is_empty() {
-                self.observed.listed(claim, &read.pool, &construction, &read.text, &read.numerals, &listing);
-            } else {
-                let mut text = read.text.clone();
-                let mut numerals = read.numerals.clone();
-                let mut seen = BTreeSet::new();
-                for operand in binding.documents.iter().flat_map(|doc| doc.iter()).flat_map(DocumentEvidence::operands) {
-                    if !seen.insert(operand) { continue; }
-                    text.push('\n');
-                    let start = text.len();
-                    text.push_str(operand);
-                    for t in tokens(operand).into_iter().filter(|t| t.numeric) {
-                        if let Some(q) = operand.get(t.span.clone()).and_then(quantity) {
-                            numerals.push((q, start+t.span.start..start+t.span.end));
-                        }
-                    }
-                }
-                self.observed.listed(claim, &read.pool, &construction, &text, &numerals, &listing);
-            }
+            self.documents.windows += self.observed.listed_with_documents(
+                claim, &read.pool, &construction, &read.text, &read.numerals,
+                &listing, &binding.documents,
+            );
             self.pools
                 .entry(read.pool.clone())
                 .or_default()
@@ -3844,8 +3839,8 @@ impl SystemOne {
         let citation = (!listed.binding.documents.is_empty()).then(|| {
             let mut h = Sha256::new();
             for doc in &listed.binding.documents {
-                h.update(doc[0].model);
-                h.update(doc[0].document);
+                h.update(doc.spans[0].model);
+                h.update(doc.spans[0].document);
             }
             hex(&h.finalize().into())
         });
