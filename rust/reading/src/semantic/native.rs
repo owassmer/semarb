@@ -171,6 +171,7 @@ impl Index {
         }
         let mut evidence = Vec::new();
         let mut spans = Vec::new();
+        let mut candidates = super::observed::Candidates::default();
         for (i, page) in pages.iter().enumerate() {
             let text = source.page(i + 1).ok_or("native page absent")?;
             let layer = hex(&digest(text.as_bytes()));
@@ -178,6 +179,7 @@ impl Index {
                 return Err("native source layer mismatch".into());
             }
             let mut operands = BTreeMap::new();
+            let first = spans.len();
             for raw in page["spans"].as_array().ok_or("missing native spans")? {
                 let (role, start, end, [a, b], logit): (String, usize, usize, [usize; 2], u32) =
                     serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
@@ -210,6 +212,7 @@ impl Index {
                     text: Arc::from(value),
                 });
             }
+            candidates.add_layer(text, spans[first..].iter().map(|s| s.bytes.range()));
             for raw in page["rows"].as_array().ok_or("missing native rows")? {
                 let (r, start, end, [hs, he], [ts, te], head, tail, link): (
                     usize,
@@ -267,10 +270,6 @@ impl Index {
         self.spans += spans.len();
         self.proposed += evidence.len();
         self.shards.remove(&hex(&document));
-        let mut candidates = super::observed::Candidates::default();
-        for span in &spans {
-            candidates.add(&span.text);
-        }
         self.bound.insert(
             document,
             Arc::new(DocumentProposals {
