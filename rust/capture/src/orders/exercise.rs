@@ -147,11 +147,11 @@ impl Sources {
         Self { path, run, reader: None }
     }
 
-    pub(super) fn bind(&mut self, template: &Exercise, split: bool) -> Result<Market, &'static str> {
+    pub(super) fn bind(&mut self, template: &Exercise) -> Result<Market, &'static str> {
         structure(template)?;
         let request = &template.request;
         let target = match &request.act {
-            Act::Enter { listing, post_only: false, .. } if split => Some(listing),
+            Act::Enter { listing, post_only: false, .. } => Some(listing),
             Act::Enter { .. } | Act::Cancel { .. } | Act::RfqQuote { .. } => None,
         };
         if template.reads.is_empty() && target.is_none() {
@@ -322,7 +322,7 @@ mod tests {
     use tape::shm::cells::{CellBook, Cells, SeriesValue};
 
     fn validate(exercise: &Exercise, reader: &Mutex<Sources>, run: u64, now: u64) -> Result<(), &'static str> {
-        let market = reader.lock().unwrap().bind(exercise, true)?;
+        let market = reader.lock().unwrap().bind(exercise)?;
         market.validate(exercise, run, now)
     }
     use view::{DecisionRef, OrderIntent, QuoteGuard, Stamp};
@@ -408,7 +408,7 @@ mod tests {
         assert!(wal.write(&mut Vec::new(), &Exercise {
             request: good.request.clone(), reads: Vec::new(),
         }).is_err());
-        let pinned = reader.lock().unwrap().bind(&good, true).unwrap();
+        let pinned = reader.lock().unwrap().bind(&good).unwrap();
         assert_eq!(pinned.validate(&good, 13, 99), Ok(()));
         assert_eq!(pinned.target(&good).unwrap().unwrap().0, book);
         let mut gtc = good.clone();
@@ -416,7 +416,13 @@ mod tests {
             *immediate = false;
         }
         gtc.reads.pop();
-        let resting = reader.lock().unwrap().bind(&gtc, true).unwrap();
+        // A GTC can cross even when its independent signal has no book read.
+        let mut missing = gtc.clone();
+        if let Act::Enter { listing, .. } = &mut missing.request.act {
+            *listing = Agreement::of(Scoped::of(b"kalshi market", b"NO-CELL"));
+        }
+        assert!(matches!(reader.lock().unwrap().bind(&missing), Err("market_book_changed")));
+        let resting = reader.lock().unwrap().bind(&gtc).unwrap();
         let (target_slot, admitted) = resting.target(&gtc).unwrap().unwrap();
         assert_eq!(target_slot, book);
         assert_eq!(resting.verify_target(Some(admitted.seq)), Ok(()));

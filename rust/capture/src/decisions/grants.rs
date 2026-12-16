@@ -47,6 +47,7 @@ struct Decision {
 /// supersession. The persistent custody ledger enforces uniqueness across decisions.
 #[derive(Default)]
 pub(crate) struct Grants {
+    pub(crate) last_direct_intent: Option<Seq>,
     pub(crate) rights: Option<Arc<crate::orders::prepare::Rights>>,
     // No writer or socket may keep a superseded publication alive.
     active: Arc<()>,
@@ -208,6 +209,10 @@ impl Grants {
             return Err("decision_superseded");
         }
         self.prepared.get(slot).and_then(Option::as_ref).ok_or("grant_not_prepared")
+    }
+
+    pub(crate) fn unspent(&self, slot: usize) -> bool {
+        self.spent.get(slot) == Some(&false)
     }
 
     pub(crate) fn consume_live(

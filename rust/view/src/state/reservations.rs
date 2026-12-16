@@ -5,7 +5,7 @@ use crate::liquidity::{NativeRouteKey, RecordedLiquidityReservation};
 
 #[derive(Clone, Default)]
 pub(crate) struct Index {
-    invitations: BTreeMap<(String, String), Vec<ReserveKey>>,
+    invitations: BTreeMap<(String, String), BTreeSet<ReserveKey>>,
     pub(crate) books: BTreeMap<(String, Key), Agreement>,
     pub(crate) outstanding: BTreeSet<ReserveKey>,
     released: BTreeMap<ReserveKey, u64>,
@@ -13,13 +13,7 @@ pub(crate) struct Index {
 }
 
 impl Index {
-    pub(super) fn record(&mut self, key: &ReserveKey, row: &RecordedLiquidityReservation) {
-        if let Some(id) = &row.solicitation {
-            self.invitations
-                .entry((key.0.clone(), id.clone()))
-                .or_default()
-                .push(key.clone());
-        }
+    pub(super) fn record(&mut self, row: &RecordedLiquidityReservation) {
         for usage in &row.uses {
             let native = &usage.native;
             self.books
@@ -29,6 +23,25 @@ impl Index {
     }
 
     fn classify(
+        &mut self,
+        key: &ReserveKey,
+        row: &RecordedLiquidityReservation,
+        refused: bool,
+        release: Option<(u64, bool)>,
+    ) -> bool {
+        self.classify_depth(key, row, refused, release);
+        let Some(id) = &row.solicitation else { return false };
+        let claims = self.invitations.entry((key.0.clone(), id.clone())).or_default();
+        let free = claims.is_empty();
+        if refused {
+            claims.remove(key);
+        } else {
+            claims.insert(key.clone());
+        }
+        free != claims.is_empty()
+    }
+
+    fn classify_depth(
         &mut self,
         key: &ReserveKey,
         row: &RecordedLiquidityReservation,
@@ -72,7 +85,7 @@ impl View {
         self.reservation_index.get_or_init(|| {
             let mut index = Index::default();
             for (key, row) in &self.liquidity_reservations {
-                index.record(key, row);
+                index.record(row);
                 index.classify(
                     key,
                     row,
@@ -92,6 +105,11 @@ impl View {
             .map(|release| (release.at, !release.cash.trades.is_empty()))
     }
 
+    pub(crate) fn missing_reservation(&self, key: &ReserveKey, reserve: &Reserve) -> bool {
+        reserve.original_debit.is_positive() && !self.held_order(key)
+            && !self.liquidity_reservations.contains_key(key)
+    }
+
     pub(super) fn refresh_reservation(&mut self, key: &ReserveKey) {
         if self.reservation_index.get().is_some() {
             self.classify_reservation(key, self.release_evidence(key));
@@ -103,21 +121,31 @@ impl View {
             return;
         };
         let refused = row.definitively_refused(self, key);
-        if let Some(index) = self.reservation_index.get_mut() {
-            index.classify(key, row, refused, release);
+        let outstanding = !refused && release.is_none();
+        if outstanding && row.uses.iter().any(|usage| usage.invalid_reason(key).is_some()) {
+            self.bindings.depth_changed();
         }
+        for usage in &row.uses {
+            self.bindings.book_changed(&usage.native.origin, &usage.native.listing);
+            self.bindings.book_changed(&usage.resource.origin, &usage.resource.canonical_listing);
+        }
+        if let Some(index) = self.reservation_index.get_mut() {
+            if index.classify(key, row, refused, release) {
+                let id = row.solicitation.as_deref().expect("invitation changed");
+                for account in self.bindings.tender_readers(&key.0, id) {
+                    self.funding_index.account_changed(&key.0, account);
+                }
+            }
+        }
+        // A closed reserve needs a disposition. Restore availability only
+        // after every affected native and shared book has been withdrawn.
+        self.bindings.depth_gap(key, outstanding && !self.open_reserves.contains_key(key));
     }
 
-    /// An invitation is exclusive across accounts. Dispatch and reserve
-    /// evidence can reverse a refusal, so index identities, never verdicts.
+    /// An invitation is exclusive across accounts. Only definitive refusal
+    /// releases it. A conflicting later dispatch can reinstate the claim.
     pub fn solicitation_committed(&self, origin: &str, id: &str) -> bool {
-        let index = self.reservation_index();
-        index
-            .invitations
-            .get(&(origin.to_owned(), id.to_owned()))
-            .is_some_and(|keys| {
-                keys.iter()
-                    .any(|key| !self.liquidity_reservations[key].definitively_refused(self, key))
-            })
+        self.reservation_index().invitations.get(&(origin.to_owned(), id.to_owned()))
+            .is_some_and(|claims| !claims.is_empty())
     }
 }

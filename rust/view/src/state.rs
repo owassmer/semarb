@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod funding;
 pub use funding::FundingRevision;
 mod readiness;
+pub(crate) use readiness::DepthIntegrity;
 mod reservations;
 pub use readiness::{CustodyBinding, CustodyValidity};
 mod orders;
@@ -373,9 +374,15 @@ pub struct SharedResourceKey {
 
 
 
-fn invert_canonical_code(code: &str, rule: &SharedBookMirrorRule) -> Option<String> {
+impl SharedBookMirrorRule {
+    pub(crate) fn alias_code(&self, code: &str) -> Option<String> {
+        mirror_code(code, &self.canonical_suffix, &self.mirror_suffix)
+    }
+}
+
+fn mirror_code(code: &str, from: &str, to: &str) -> Option<String> {
     let bytes = code.as_bytes();
-    let msuf = rule.mirror_suffix.as_bytes();
+    let msuf = from.as_bytes();
     if bytes.len() <= msuf.len() {
         return None;
     }
@@ -386,7 +393,7 @@ fn invert_canonical_code(code: &str, rule: &SharedBookMirrorRule) -> Option<Stri
         Ok(s) => s,
         Err(_) => return None,
     };
-    Some(format!("{prefix}{}", rule.canonical_suffix))
+    Some(format!("{prefix}{to}"))
 }
 
 
@@ -2459,7 +2466,7 @@ impl View {
         key: ReserveKey,
         reservation: crate::liquidity::RecordedLiquidityReservation,
     ) -> Result<(), crate::liquidity::LiquidityReservationConflict> {
-        self.funding_index.clear();
+        self.funding_index.account_changed(&key.0, &key.1);
         for route in &reservation.uses {
             self.pin(&route.native.listing);
         }
@@ -2468,6 +2475,7 @@ impl View {
         }
         match self.liquidity_reservations.get(&key) {
             Some(existing) if existing != &reservation => {
+                self.bindings.depth_changed();
                 self.liquidity_reservation_conflicts.insert(key.clone());
                 Err(crate::liquidity::LiquidityReservationConflict { key })
             }
@@ -2477,7 +2485,7 @@ impl View {
                     self.adoption.add(&self.pinned, &route.native.origin, &route.native.listing);
                 }
                 if let Some(index) = self.reservation_index.get_mut() {
-                    index.record(&key, &reservation);
+                    index.record(&reservation);
                 }
                 self.liquidity_reservations.insert(key.clone(), reservation);
                 self.refresh_reservation(&key);
@@ -6749,21 +6757,41 @@ impl View {
         client: &str,
         target: &str,
     ) -> Option<&str> {
-        let mut addresses = self
-            .order_addresses
-            .iter()
-            .filter_map(|((o, a, c, address), ids)| {
-                if o != origin || a != account || c != client || ids.len() != 1 {
+        let mut addresses = self.addresses_for(origin, account, target)
+            .filter_map(|(api_client, address)| (api_client == client).then_some(address));
+        let result = addresses.next()?;
+        addresses.next().is_none().then_some(result)
+    }
+
+    /// All current clients with exactly one safe cancellation address for
+    /// this order. The connected API client remains a dispatch-time input.
+    pub fn cancellation_addresses(
+        &self, origin: &str, account: &str, target: &str,
+    ) -> BTreeMap<String, String> {
+        let mut clients = BTreeMap::new();
+        for (client, address) in self.addresses_for(origin, account, target) {
+            clients.entry(client).and_modify(|unique| *unique = None).or_insert(Some(address));
+        }
+        clients.into_iter().filter_map(|(client, unique)| {
+            Some((client.to_owned(), unique?.to_owned()))
+        }).collect()
+    }
+
+    fn addresses_for<'a, 'b: 'a>(
+        &'b self, origin: &'a str, account: &'a str, target: &'a str,
+    ) -> impl Iterator<Item = (&'b str, &'b str)> + 'a {
+        let start = (origin.to_owned(), account.to_owned(), String::new(), String::new());
+        self.order_addresses.range(start..)
+            .take_while(move |((o, a, _, _), _)| o == origin && a == account)
+            .filter_map(move |((o, a, client, address), ids)| {
+                if ids.len() != 1 {
                     return None;
                 }
                 let id = ids.first()?;
-                let reference = self
-                    .order_id_to_client
-                    .get(&(o.clone(), a.clone(), id.clone()));
-                (id == target || reference.is_some_and(|v| v == target)).then_some(address.as_str())
-            });
-        let result = addresses.next()?;
-        addresses.next().is_none().then_some(result)
+                let reference = self.order_id_to_client.get(&(o.clone(), a.clone(), id.clone()));
+                (id == target || reference.is_some_and(|v| v == target))
+                    .then_some((client.as_str(), address.as_str()))
+            })
     }
 
     pub fn has_client_order_id(&self, origin: &str, account: &str, client_order_id: &str) -> bool {
@@ -6887,6 +6915,7 @@ impl View {
             }
         }
         let terminal = matches!(row.action, RfqAction::QuoteExecuted | RfqAction::QuoteDeleted);
+        self.ticket_changed(&quote_key);
         self.quotes.insert(quote_key.clone(), row);
         if terminal {
             self.apply_exercise(&quote_key, cut);
@@ -7350,7 +7379,7 @@ impl View {
             let VenueTermRule::SharedBookMirror(rule) = &record.rule else {
                 continue;
             };
-            let Some(canonical) = invert_canonical_code(code, rule) else {
+            let Some(canonical) = mirror_code(code, &rule.mirror_suffix, &rule.canonical_suffix) else {
                 continue;
             };
             let Some(specificity) = scope_specificity(&record.scope, None, &ctx) else {
@@ -9112,6 +9141,81 @@ mod tests {
         let latest = bind(&state.view);
         state.apply(6, stamp(6), &tender("offer", RfqAction::Deleted, 3));
         assert!(!latest.current());
+    }
+
+    #[test]
+    fn a_folded_invitation_withdraws_competing_funding_but_preserves_dispatch() {
+        use crate::encoding::{decode_all, Encoded};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let message = include_str!("../../../rows/evidence/fixtures/kalshi/comm_rfq_created.json");
+        let field = |name: &str| {
+            message.split_once(&format!("\"{name}\": \"")).unwrap().1.split_once('"').unwrap().0
+        };
+        let origin = field("origin");
+        let id = field("id");
+        let listing = mkt(field("market_ticker"));
+        let size = exact::decimal::read(field("contracts_fp").as_bytes(), exact::decimal::Exponents::None).unwrap();
+        let mut fold = crate::Folded::default();
+        for account in ["sender", "competitor", "independent"] {
+            fold.apply(1, stamp(1), &Event::BalanceAttested {
+                origin: origin.into(), account: account.into(), asset: usd(),
+                total_cash: Some(size.clone()), available: Some(size.clone()), hold: Some(Q::zero()),
+                net_liquidation: None, as_of: None, includes: None, params: Vec::new(),
+            });
+        }
+        fold.apply(2, stamp(2), &Event::RfqSignal {
+            origin: origin.into(), listing: listing.clone(), rfq_id: id.into(),
+            action: RfqAction::Created, side: None, qty: Some(size.clone()), price: None, details: None,
+        });
+        let bind = |account, tender| {
+            let input = fold.bind_custody(origin, account, std::slice::from_ref(&listing), Some(tender));
+            CustodyBinding::subscribe(std::iter::once(&input))
+        };
+        let sender = bind("sender", id);
+        let competitor = bind("competitor", id);
+        let other_feed = bind("independent", "different");
+        fold.prune_custody_bindings();
+        let other = fold.funding_revision(origin, "independent").unwrap();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let proof = |v: &View, committed| {
+            let mut bytes = Vec::new();
+            v.encode(&mut bytes);
+            let cold: View = decode_all(&bytes).unwrap();
+            assert_eq!(v.solicitation_committed(origin, id), committed);
+            assert_eq!(cold.solicitation_committed(origin, id), committed);
+            assert!(sender.current() && competitor.current() && other_feed.current() && other.current());
+            let revision = v.funding_revision(origin, "competitor").unwrap();
+            revision.on_invalidate(&dirty);
+            revision
+        };
+        let available = proof(&fold, false);
+        let key = (origin.to_owned(), "sender".to_owned(), "quote".to_owned());
+        fold.apply(3, stamp(3), &Event::OrderSubmitted {
+            origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+            asset: usd(), worst_debit: size.clone(), worst_loss: size.clone(),
+            listing: Some(listing), order_intent: None, body_bytes: 0,
+            body_sha256: None, governing_term_sources: Vec::new(),
+        });
+        assert!(available.current());
+        fold.record_submission_rights(key.clone(), crate::liquidity::RecordedLiquidityReservation {
+            cut: 3, uses: Vec::new(), solicitation: Some(id.into()),
+        }, vec![QuoteExercise {
+            bid: ratio(3, 10), side: Side::Buy, quantity: size, limit: ratio(3, 10), lot: PosQ::one(),
+        }]).unwrap();
+        assert!(!available.current() && dirty.swap(false, Ordering::AcqRel));
+        let mut prior = proof(&fold, true);
+        for (cut, outcome, committed) in [
+            (4, DispatchOutcome::PreSendRefused, false),
+            (5, DispatchOutcome::WireUncertain, true),
+            (6, DispatchOutcome::Accepted, true),
+        ] {
+            fold.apply(cut, stamp(cut), &Event::OrderDispatched {
+                origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(), outcome,
+            });
+            assert_eq!(prior.current(), cut == 6);
+            assert_eq!(dirty.swap(false, Ordering::AcqRel), cut != 6);
+            prior = proof(&fold, committed);
+        }
     }
 
     #[test]

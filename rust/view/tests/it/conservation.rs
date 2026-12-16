@@ -1219,3 +1219,102 @@ fn held_orders_with_empty_client_id_and_pre_adoption_partial_fills_hold_and_rele
         "held order with an unreconciled fill after adoption MUST NOT release"
     );
 }
+
+#[test]
+fn order_evidence_withdraws_only_the_connected_funding_proof() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    // The client ID, native ID, market and quote size are the anonymized
+    // Coinbase order history. Construct a WAL and linked backer around it.
+    let tape = include_str!("../../../../rows/evidence/fixtures/coinbase/account/usd_order_settlement.json");
+    let order = tape.split_once("\"orders\": [").unwrap().1.split_once("\"attached_order_id\"").unwrap().0;
+    let field = |name: &str| {
+        order.split_once(&format!("\"{name}\": \"")).unwrap().1.split_once('"').unwrap().0
+    };
+    let key = ("coinbase".to_owned(), field("user_id").to_owned(), field("client_order_id").to_owned());
+    let debit = q(field("quote_size"));
+    assert!(debit == q(field("filled_value")).add(&q(field("total_fees"))));
+    let request = RetainedSourceDocument::from_bytes(
+        Source::of(Scoped::of(b"control", b"submission")), order.as_bytes().to_vec(),
+    );
+    let reply = RetainedSourceDocument::from_bytes(
+        Source::of(Scoped::of(b"control", b"history")), tape.as_bytes().to_vec(),
+    );
+    let mut fold = admitted_account();
+    fold.apply(2, stamp(), &Event::AccountEvidence {
+        origin: key.0.clone(), account: "backer".into(), asset: usd(),
+        fact: AccountFact::Recourse { origin: key.0.clone(), account: key.1.clone(), asset: usd() },
+    });
+    fold.apply(2, stamp(), &Event::BalanceAttested {
+        origin: key.0.clone(), account: key.1.clone(), asset: usd(),
+        total_cash: Some(debit.clone()), available: Some(debit.clone()), hold: Some(Q::zero()),
+        net_liquidation: None, as_of: None, includes: None, params: Vec::new(),
+    });
+    let independent = fold.funding_revision("control", "account").unwrap();
+    let unrelated = Arc::new(AtomicBool::new(false));
+    independent.on_invalidate(&unrelated);
+    let check = |view: &View| {
+        assert!(independent.current() && !unrelated.load(Ordering::Acquire));
+        assert!(matches!(view.check_funded("control", "account", &usd(), &q("10")),
+            Funded::Admits { left } if left.is_zero()));
+        view.funding_revision(&key.0, "backer").unwrap()
+    };
+    let before = check(&fold);
+    let dirty = Arc::new(AtomicBool::new(false));
+    before.on_invalidate(&dirty);
+    assert!(!dirty.load(Ordering::Acquire));
+    fold.apply(3, stamp(), &Event::OrderSubmitted {
+        origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+        asset: usd(), worst_debit: debit.clone(), worst_loss: debit,
+        listing: Some(Agreement::of(Scoped::of(key.0.as_bytes(), field("product_id").as_bytes()))),
+        order_intent: Some(view::OrderIntent::BuyLong),
+        body_sha256: Some(request.version().digest.clone()),
+        body_bytes: u64::try_from(order.len()).unwrap(), governing_term_sources: Vec::new(),
+    });
+    assert!(!before.current() && dirty.swap(false, Ordering::AcqRel));
+    before.on_invalidate(&dirty);
+    assert!(dirty.swap(false, Ordering::AcqRel));
+    let submitted = check(&fold);
+    // Exercise the separate limit receipt with the recorded execution coordinates.
+    fold.view.record_order_limit(key.clone(), 3, q(field("filled_size")), q(field("average_filled_price"))).unwrap();
+    assert!(!submitted.current());
+    let limited = check(&fold);
+    fold.view.record_submission_rights(key.clone(), view::liquidity::RecordedLiquidityReservation {
+        cut: 3, solicitation: None, uses: Vec::new(),
+    }, Vec::new()).unwrap();
+    assert!(!limited.current());
+    let reserved = check(&fold);
+    fold.apply(4, stamp(), &Event::OrderDispatched {
+        origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+        outcome: view::DispatchOutcome::Accepted,
+    });
+    assert!(!reserved.current());
+    let sent = check(&fold);
+    fold.view.bind_entry(key.clone(), field("order_id"), request.version().clone(), reply.version().clone(), 5).unwrap();
+    assert!(!sent.current());
+
+    // Assign session-local cancellation coordinates to the recorded native ID.
+    // Neither duplicate addresses nor an address naming two orders can be used.
+    for (i, (client, address, native)) in [
+        ("1", "11", field("order_id")), ("2", "22", field("order_id")),
+        ("3", "33", field("order_id")), ("2", "23", field("order_id")), ("3", "33", "other"),
+    ].into_iter().enumerate() {
+        let proof = check(&fold);
+        proof.on_invalidate(&dirty);
+        fold.apply(6 + u64::try_from(i).unwrap(), stamp(), &Event::AccountEvidence {
+            origin: key.0.clone(), account: key.1.clone(), asset: usd(),
+            fact: AccountFact::OrderAddress {
+                order_id: native.into(), api_client: client.into(), address: address.into(),
+            },
+        });
+        assert!(!proof.current() && dirty.swap(false, Ordering::AcqRel));
+        let map = fold.cancellation_addresses(&key.0, &key.1, &key.2);
+        assert_eq!(map, fold.cancellation_addresses(&key.0, &key.1, field("order_id")));
+        for id in ["1", "2", "3", "4"] {
+            assert_eq!(map.get(id).map(String::as_str), fold.cancellation_address(&key.0, &key.1, id, &key.2));
+        }
+    }
+    let map = fold.cancellation_addresses(&key.0, &key.1, &key.2);
+    assert_eq!(map.len(), 1);
+    assert_eq!(map["1"], "11");
+    assert!(check(&fold).current());
+}

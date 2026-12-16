@@ -356,6 +356,8 @@ struct Started {
 /// The world state the fold holds, for a reader on another thread of this process.
 #[derive(Clone)]
 pub struct Ledger {
+    pub(crate) reservations: Arc<OnceLock<crate::decisions::grants::Shared>>,
+    pub(crate) changes: Arc<crate::orders::prepare::Changes>,
     pub(crate) demand: Arc<OnceLock<crate::feeds::DemandFeed>>,
     reads: mpsc::Sender<Read>,
     nudge: Nudge,
@@ -928,6 +930,8 @@ fn launch(
         Applier::Custody { .. } => "custody-applier",
     };
     let ledger = Ledger {
+        reservations: Arc::default(),
+        changes: Arc::default(),
         demand: Arc::new(OnceLock::new()),
         reads,
         nudge: tap.nudger(),
@@ -1008,7 +1012,7 @@ fn apply(
         ),
         Applier::Custody { .. } => follow_custody(
             &mut publisher, writer, tap, &asked, lag, &ledger.undecoded, steps, marks,
-            ledger.cells.map(CellMarks::custody), &ledger.demand, stop,
+            ledger.cells.clone().map(CellMarks::custody), &ledger, stop,
         ),
     };
     drop(asked);
@@ -1071,16 +1075,22 @@ fn follow_custody(
     mut store: Option<StoreFeed>,
     mut marks: Option<Marks>,
     mut origins: Option<CellMarks>,
-    demand: &OnceLock<crate::feeds::DemandFeed>,
+    ledger: &Ledger,
     stop: &StopSignal,
 ) -> Result<(), String> {
     let mut waiting: Vec<Read> = Vec::new();
+    let retry = std::cell::Cell::new(false);
     // Custody's view holds every RFQ and every pool as they arrive, so what they ask of the
     // sockets (an RFQ's leg books) and what is told of the pools follows the tape as custody does,
     // never behind the exact fold.
     let mut pools = crate::pools::PoolWatch::default();
     let mut retention = Retention::default();
     let answer_custody = |waiting: &mut Vec<Read>, publisher: &Publisher| {
+        retry.set(false);
+        // Only a dependency change schedules a proof refresh.
+        if let Some(grants) = ledger.reservations.get() {
+            retry.set(!crate::orders::prepare::reconcile(publisher.folded(), grants, &ledger.changes));
+        }
         let taken = publisher.taken();
         if waiting.iter().all(|read| read.through > taken) {
             return;
@@ -1127,11 +1137,12 @@ fn follow_custody(
         if let Some(origins) = &mut origins {
             origins.apply_custody(publisher.view(), &published.step.transition);
         }
+        ledger.changes.advance(publisher.view(), &published.step.transition);
         if live && !stop.is_stopped() {
             retention.after(writer, publisher, &published)?;
         }
         if live {
-            if let Some(feed) = demand.get() {
+            if let Some(feed) = ledger.demand.get() {
                 if let Err(reason) = feed.publish(publisher.view(), &published.step.transition) {
                     if !stop.is_stopped() {
                         return Err(reason.to_owned());
@@ -1220,7 +1231,20 @@ fn follow_custody(
         if far_behind(Seq(publisher.taken()))? {
             break;
         }
-        match tap.take() {
+        // Real nudges precede receipts. A self-nudge on every failed lock
+        // would starve the very WAL entries a waiting reader needs.
+        let taken = if retry.get() {
+            let Some(taken) = tap.try_take() else {
+                thread::yield_now();
+                waiting.extend(asked.try_iter());
+                answer_custody(&mut waiting, publisher);
+                continue;
+            };
+            taken
+        } else {
+            tap.take()
+        };
+        match taken {
             Taken::Receipt(env) => {
                 apply_one(&env, true, publisher)?;
                 waiting.extend(asked.try_iter());

@@ -232,8 +232,13 @@ fn scaled_side(
 
 /// A whole number of 10^-`scale` as the exact rational it stands for.
 pub fn q_at(units: i64, scale: u8) -> Q {
+    let quantum = POW10[usize::from(scale)].unsigned_abs();
+    if units.unsigned_abs().is_multiple_of(quantum) {
+        let whole = Q::from_u64(units.unsigned_abs() / quantum);
+        return if units < 0 { whole.neg() } else { whole };
+    }
     let sign = if units < 0 { Sign::Neg } else { Sign::Pos };
-    let denom = PosMag::from_u64(POW10[usize::from(scale)].unsigned_abs()).expect("a power of ten is positive");
+    let denom = PosMag::from_u64(quantum).expect("a power of ten is positive");
     Q::from_u64_ratio(sign, units.unsigned_abs(), denom)
 }
 

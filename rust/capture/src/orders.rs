@@ -708,6 +708,7 @@ struct OrderInbox {
     pending_guard_cancels: VecDeque<(Option<Instant>, CachedLiveOrder)>,
     /// Highest `reading.cut` stamped by this boundary so far, preserving monotone replay cuts.
     last_reading_cut: u64,
+    last_custody_cut: u64,
     /// Deduplicated asynchronous catalog acquisition, independent of cancellation.
     catalog: Option<pins::Lane>,
     /// Plane 2 shared-memory book cells path + reader for lock-free taking-order depth checks.
@@ -1024,7 +1025,7 @@ pub fn serve_order_boundary(
     );
 }
 
-/// Plane 1 Custody order boundary: reads custody state strictly through `ledger.as_custody(...)`
+/// The boundary consumes prepared custody rights locally. A direct order reads custody
 /// overlaid with `pending_intents`. Preparation and account adoption establish
 /// the required catalog pins before exercise. Admission checks taking-
 /// order displayed liquidity directly against Plane 2's shared-memory book cells
@@ -1046,6 +1047,10 @@ pub fn serve_order_boundary_with_planes(
     planes: PlaneBoundaryConfig,
     codecs: Arc<codec::Codecs>,
 ) {
+    if ledger.reservations.set(Arc::clone(&planes.grants)).is_err() {
+        stop.trigger("duplicate_order_boundary");
+        return;
+    }
     let (poll, wake, guard_rx) = match guards {
         Some(ch) => (ch.poll, ch.wake, Some(ch.rx)),
         None => match WakeablePoll::new() {
@@ -1236,21 +1241,20 @@ pub fn serve_order_boundary_with_planes(
             }
             continue;
         };
-        handle_order(
-            pending,
-            &ledger,
-            &writer,
-            &creds,
-            &host_overrides,
-            tws_cfg.as_ref(),
-            &broker_wake,
-            &mut http_pool,
-            &governor,
-            &stop,
-            run_id,
-            &mut lane,
-            &mut inbox,
-        );
+        let mut admit = |pending, prior| {
+            let mut refresh = None;
+            handle_order(
+                pending, &ledger, &writer, &creds, &host_overrides, tws_cfg.as_ref(),
+                &broker_wake, &mut http_pool, &governor, &stop, run_id, &mut lane,
+                &mut inbox, prior, &mut refresh,
+            );
+            refresh
+        };
+        if let Some((pending, prior)) = admit(pending, None) {
+            // Full re-admission binds the new cut, mandate, listing, book,
+            // endpoint and consideration. A second revision closes the fence.
+            let _ = admit(pending, Some(prior));
+        }
     }
     for dispatch in inbox.broker.drain() {
         let _ = dispatch.finish(
@@ -1374,6 +1378,7 @@ impl Local {
 }
 
 /// An order the world state admits, with what the dispatch needs from that reading.
+#[derive(Clone)]
 pub struct Admitted {
     /// The cut of the world state this admission was read at.
     pub cut: u64,
@@ -2166,6 +2171,17 @@ fn admit_prepared_with_overlay_and_cell(
     local: &Local,
     cell: Option<(u32, &tape::shm::cells::CellRead)>,
 ) -> Result<Admitted, Refusal> {
+    check_admission(folded, overlay, prep, local, cell, None)
+}
+
+fn check_admission(
+    folded: &view::Folded,
+    overlay: &[PendingIntent],
+    prep: &PreparedSubmission,
+    local: &Local,
+    cell: Option<(u32, &tape::shm::cells::CellRead)>,
+    binding: Option<&mut Option<intake::liquidity::PreparedBook>>,
+) -> Result<Admitted, Refusal> {
     let view = &folded.view;
     let active_overlay = || overlay.iter().filter(|intent| intent.seq >= view.cut_u64());
     if prep.client_order_id.is_empty() {
@@ -2330,7 +2346,13 @@ fn admit_prepared_with_overlay_and_cell(
                     ))
                 })
                 .collect();
-        if let Some((slot, cell_read)) = cell {
+        if let Some(book) = binding.filter(|_| !wire.post_only
+            && !matches!(wire.qty, codec::order_wire::OrderQtyWire::RfqQuote { .. }))
+        {
+            *book = Some(intake::liquidity::PreparedBook::bind(folded, origin, wire, &now_utc)
+                .map_err(|why| Refusal::recorded(account, why))?);
+            (None, None)
+        } else if let Some((slot, cell_read)) = cell {
             match intake::liquidity::admit_wire_liquidity_from_cell_decoded(
                 folded, origin, wire, &now_utc, slot, cell_read, &extra_liq,
             ) {
@@ -2954,6 +2976,12 @@ pub fn admit_with_overlay_and_cell(
     })
 }
 
+struct DirectReservation {
+    wire: Arc<PreparedWire>,
+    account: String,
+    host: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_order(
     pending: PendingSubmission,
@@ -2969,6 +2997,8 @@ fn handle_order(
     run_id: u64,
     lane: &mut http::Lane,
     inbox: &mut OrderInbox,
+    prior: Option<DirectReservation>,
+    refresh: &mut Option<(PendingSubmission, DirectReservation)>,
 ) {
     let read = || {
         let Some(trigger) = view::encoding::GrantTrigger::decode(&pending.payload)? else {
@@ -3014,10 +3044,10 @@ fn handle_order(
         }
     };
     let (client_order_id, origin, _) = source.parts();
+    let renewed = prior.is_some();
     let asked = source.clone();
-    // One reading of the world state, holding everything this process has committed to before
-    // this moment, decides the order. It runs on the fold's thread between two receipts; nothing
-    // here re-reads the tape, and nothing here waits for market data still to be folded.
+    // Prepared orders consume their local authorization. Only direct
+    // submissions need a new custody read.
     let asked_at = (clock::now(), Instant::now());
     let mut local = match &prepared {
         Some(slot) => slot.local.clone(),
@@ -3056,8 +3086,8 @@ fn handle_order(
             }
         }
     };
-    let pin_required = enter_info.as_ref().map(|(listing, _)| {
-        (origin.to_owned(), view::scoped_key(listing.id()))
+    let pin_required = enter_info.as_ref().map(|(listing, passive)| {
+        (origin.to_owned(), view::scoped_key(listing.id()), !passive)
     });
 
     // Plane 2 SHM book cell read (lock-free seqlock copy, ~100 ns) performed strictly on the
@@ -3078,14 +3108,30 @@ fn handle_order(
 
     let target_sequence = shm_cell.as_ref().map(|(_, image)| image.seq);
 
-    // Admission reads the actual custody cut and its outstanding local intents.
-    let admission = {
+    // A local exercise never sends a question to the custody fold.
+    // The exclusive boundary still sees all intents since the proof cut.
+    let admission = if let (Some(slot), Asked::Request(exercise)) = (prepared.as_ref(), &asked) {
+        let Some(rights) = rights else {
+            let _ = pending.reply(false, "missing_funded_rights");
+            return;
+        };
+        let result = slot.activate(exercise, rights, &inbox.pending_intents, inbox.last_custody_cut,
+            &local, shm_cell.as_ref().map(|(id, cell)| (*id, cell)));
+        let cut = match &result {
+            Ok((_, admission)) => admission.cut,
+            Err(err) => {
+                let _ = pending.reply(false, &err.reason);
+                return;
+            }
+        };
+        Ok((cut, Vec::new(), (std::mem::take(&mut inbox.pending_intents),
+            std::mem::take(&mut inbox.reserve_cursor), std::mem::take(&mut inbox.live_cancels)), Ok(result)))
+    } else {
         // The boundary is the only writer and waits for this custody read.
         // Move its exact overlay to the fold and back without copying entries.
         let overlay = std::mem::take(&mut inbox.pending_intents);
         let mut cursor = std::mem::take(&mut inbox.reserve_cursor);
         let live = std::mem::take(&mut inbox.live_cancels);
-        let bound = prepared.clone();
         let read = move |folded: &view::Folded| {
             let cut = folded.view.cut_u64();
             let closed = cursor.closed(
@@ -3093,37 +3139,23 @@ fn handle_order(
                 live.iter().map(|(key, order)| (key, order.enter_intent_seq)),
             );
             let state = (overlay, cursor, live);
-            let pin = match &bound {
-                Some(slot) => slot.pin.as_ref(),
-                None => pin_required.as_ref(),
-            };
-            if let Some((origin, key)) = pin {
-                if folded.view.is_custody_only()
-                    && folded.view.held_pin(key).is_none_or(|pin| pin.origin != *origin)
-                {
-                    return (cut, closed, state, Err(()));
+            if !folded.view.is_custody_only() || !folded.market.is_apart() {
+                return (cut, closed, state, Err("split_custody_required"));
+            }
+            if let Some((origin, key, takes_depth)) = pin_required.as_ref() {
+                if folded.view.held_pin(key).is_none_or(|pin| pin.origin != *origin) {
+                    return (cut, closed, state, Err("custody_listing_unbound"));
+                }
+                if *takes_depth && shm_cell.is_none() {
+                    return (cut, closed, state, Err("missing_market_cells"));
                 }
             }
-            let cell_ref = if folded.market.is_apart() {
-                shm_cell.as_ref().map(|(slot, cell)| (*slot, cell))
-            } else {
-                None
-            };
+            let cell_ref = shm_cell.as_ref().map(|(slot, cell)| (*slot, cell));
             let overlay = &state.0;
             let result = (|| match asked {
                 Asked::Request(exercise) => {
-                    let mut prep = if let Some(slot) = &bound {
-                        slot.check().map_err(Refusal::reply)?;
-                        let mut wire = slot.wire.clone();
-                        wire.deadline_monotonic_ns = exercise.request.deadline_monotonic_ns;
-                        wire
-                    } else {
-                        prepare_request_bytes(folded, &exercise.request, &local)?
-                    };
+                    let mut prep = prepare_request_bytes(folded, &exercise.request, &local)?;
                     prep.rights = rights;
-                    if prep.decision.is_some() {
-                        prep.authorized = Some(exercise);
-                    }
                     let admitted = admit_prepared_with_overlay_and_cell(
                         folded,
                         overlay,
@@ -3131,12 +3163,14 @@ fn handle_order(
                         &local,
                         cell_ref,
                     )?;
-                    if bound.as_ref().is_some_and(|slot| slot.account != admitted.account) {
-                        return Err(Refusal::reply("prepared_account_changed"));
+                    if prior.is_some_and(|old| {
+                        old.account != admitted.account || old.host != admitted.host
+                            || old.wire.wal != prep.prepared.wal || old.wire.wire.asset != prep.asset
+                            || old.wire.debit != prep.prepared.debit || old.wire.loss != prep.prepared.loss
+                    }) {
+                        return Err(Refusal::reply("reservation_changed"));
                     }
-                    if !admitted.cancel {
-                        prep.funding = folded.view.funding_revision(&prep.origin, &admitted.account);
-                    }
+                    prep.funding = folded.view.funding_revision(&prep.origin, &admitted.account);
                     Ok((HandledSubmission::Prepared(prep), admitted))
                 }
                 #[cfg(test)]
@@ -3161,6 +3195,7 @@ fn handle_order(
             // Both submission paths append in durable WAL sequence order.
             let folded = inbox.pending_intents.partition_point(|intent| intent.seq < cut);
             inbox.pending_intents.drain(..folded);
+            inbox.last_custody_cut = inbox.last_custody_cut.max(cut);
             inbox.last_reading_cut = inbox.last_reading_cut.max(cut);
             for key in closed {
                 if inbox.live_cancels.get(&key).is_some_and(|order| order.enter_intent_seq < cut) {
@@ -3170,8 +3205,8 @@ fn handle_order(
             }
             let result = match result {
                 Ok(result) => result,
-                Err(_) => {
-                    let _ = pending.reply(false, "custody_listing_unbound");
+                Err(reason) => {
+                    let _ = pending.reply(false, reason);
                     return;
                 }
             };
@@ -3628,10 +3663,8 @@ fn handle_order(
                 let _ = pending.reply(false, "grant_not_prepared");
                 return;
             };
-            if !is_cancel && !prep.funding.as_ref().is_some_and(view::state::FundingRevision::current) {
-                let _ = pending.reply(false, "funding_changed_before_commit");
-                return;
-            }
+            // consume_live checks the current joint certificate under
+            // this same lock, including any expected reservation transfer.
             let consumed = current.consume_live(request, slot, clock::now().monotonic_ns);
             if let Err(reason) = consumed {
                 let _ = pending.reply(false, reason);
@@ -3644,7 +3677,17 @@ fn handle_order(
         }
         HandledSubmission::Prepared(_) if is_cancel => writer.append_durable_with_deps(intent, &evidence_seqs),
         HandledSubmission::Prepared(prep) => {
-            let Ok(current) = inbox.grants.try_lock() else {
+            if !renewed && prep.funding.as_ref().is_some_and(|proof| !proof.current()) {
+                if let Some((conn, guard)) = http_connection {
+                    let (host, port) = split_host_port(&resolved_host, 443);
+                    http_pool.put_back(origin, host, port, conn, guard);
+                }
+                *refresh = Some((pending, DirectReservation {
+                    wire: Arc::clone(&prep.prepared), account: owned_account, host: resolved_host,
+                }));
+                return;
+            }
+            let Ok(mut current) = inbox.grants.try_lock() else {
                 let _ = pending.reply(false, "decision_publication_in_progress");
                 return;
             };
@@ -3656,7 +3699,11 @@ fn handle_order(
                 let _ = pending.reply(false, "funding_changed_before_commit");
                 return;
             }
-            writer.append_durable_with_deps(intent, &evidence_seqs)
+            let append = writer.append_durable_with_deps(intent, &evidence_seqs);
+            if let Ok(env) = &append {
+                current.last_direct_intent = Some(env.seq);
+            }
+            append
         }
         #[cfg(test)]
         HandledSubmission::Wire(_) => writer.append_durable_with_deps(intent, &evidence_seqs),
@@ -3811,7 +3858,7 @@ fn dispatch_committed(
     if let Some(active) = publication {
         probe.before_write(move || {
             if let Some(slot) = &prepared {
-                slot.check().map_err(io::Error::other)?;
+                slot.check_dispatch().map_err(io::Error::other)?;
                 slot.market.verify_target(target_sequence).map_err(io::Error::other)?;
                 if let Some(exercise) = &market_check {
                     slot.market.validate(exercise, run_id, clock::now().monotonic_ns)

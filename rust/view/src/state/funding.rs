@@ -1,6 +1,8 @@
 //! Physical clearing dependencies. A reachable obligation can consume
 //! funds, but reaching an account never grants a transfer from it.
 use super::*;
+use super::readiness::Revision;
+use std::sync::{Arc, atomic::AtomicBool};
 use exact::conservation::{liability_closed, LiabilityEdge};
 
 impl AccountLedger {
@@ -46,9 +48,7 @@ impl View {
         let pools = self.funding_pools();
         let graph = &pools.groups[pools.group(origin, account)?];
         pools.populated.get_or_init(|| ());
-        Some(graph.revision.0.get_or_init(|| FundingRevision(std::sync::Arc::new(
-            std::sync::atomic::AtomicBool::new(true),
-        ))).clone())
+        Some(graph.revision.0.get_or_init(|| FundingRevision(Arc::new(Revision::new()))).clone())
     }
 
     /// Current collateral component, including the root and recourse-only
@@ -290,11 +290,21 @@ struct FundingPools {
 
 /// Not serializable. A restarted ledger must derive its own funding proof.
 #[derive(Clone)]
-pub struct FundingRevision(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct FundingRevision(Arc<Revision>);
 
 impl FundingRevision {
     pub fn current(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        self.0.current()
+    }
+
+    /// Signal when this clearing group's funding evidence is withdrawn.
+    pub fn on_invalidate(&self, dirty: &Arc<AtomicBool>) {
+        self.0.on_invalidate(dirty);
+    }
+
+    /// Weak, enqueue-only subscription. A stale proof signals immediately.
+    pub fn notify(&self, listener: &std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.0.notify(listener);
     }
 }
 
@@ -311,7 +321,7 @@ impl Clone for RevisionOwner {
 impl Drop for RevisionOwner {
     fn drop(&mut self) {
         if let Some(revision) = self.0.get() {
-            revision.0.store(false, std::sync::atomic::Ordering::Release);
+            revision.0.invalidate();
         }
     }
 }
@@ -486,9 +496,9 @@ impl FundingIndex {
             // (including native-code aliases) and their clearing groups.
             | Event::ListingDeclared { .. }
             | Event::AgreementTerms { .. } => return,
-            // Invitation membership and its terms affect the prepared quote,
-            // but only a participant ticket can change an existing reserve.
-            Event::RfqSignal { action: RfqAction::Created | RfqAction::Deleted, .. } => return,
+            // Only a bound participant ticket can change an existing reserve.
+            // The ticket fold withdraws its owner's proof before changing it.
+            Event::RfqSignal { .. } => return,
             Event::AccountEvidence { fact: AccountFact::Recourse { .. }, .. } => {
                 self.pools.take();
                 self.fills.take();
@@ -502,7 +512,6 @@ impl FundingIndex {
             | Event::AccountTerms { .. }
             | Event::AccountLifecycle { .. }
             | Event::VenueTermDeclared(_)
-            | Event::RfqSignal { .. }
             | Event::LifecycleSignal { .. }
             | Event::Determination { .. }
             | Event::SettlementFinalized { .. }
@@ -818,21 +827,40 @@ impl View {
     }
 
     pub(super) fn put_reserve(&mut self, key: ReserveKey, reserve: Reserve) {
+        let missing = self.missing_reservation(&key, &reserve);
+        if missing {
+            self.bindings.depth_gap(&key, true);
+        }
+        if let Some(id) = &reserve.listing {
+            self.bindings.book_changed(&key.0, id);
+        }
         self.update_exposure(&reserve, true);
         if let Some(old) = self.open_reserves.insert(key.clone(), reserve) {
+            if let Some(id) = &old.listing {
+                self.bindings.book_changed(&key.0, id);
+            }
             self.update_exposure(&old, false);
         } else {
             self.recoveries.close_changed(&key, true);
-            self.refresh_reservation(&key);
+        }
+        self.refresh_reservation(&key);
+        if !missing {
+            self.bindings.depth_gap(&key, false);
         }
     }
 
     pub(super) fn remove_reserve(&mut self, key: &ReserveKey) -> Option<Reserve> {
         self.reserve_notices.changed(key);
         let removed = self.open_reserves.remove(key)?;
+        if let Some(id) = &removed.listing {
+            self.bindings.book_changed(&key.0, id);
+        }
         self.update_exposure(&removed, false);
         self.recoveries.close_changed(key, self.committed_filled_loss.contains_key(key));
         self.refresh_reservation(key);
+        if !self.liquidity_reservations.contains_key(key) {
+            self.bindings.depth_gap(key, false);
+        }
         Some(removed)
     }
 }

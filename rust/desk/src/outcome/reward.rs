@@ -1006,6 +1006,60 @@ fn on_grid(q: &Q) -> u64 {
     word(&clipped.mul(&Q::from_u64(GRID)).floored().floor).expect("a share of one on the grid")
 }
 
+// Only the ordering matters here. Discounting through a deep ladder can leave a
+// rate with thousands of digits. Clear the positive denominators in the entire
+// comparison once, avoiding repeated Euclidean reductions of hypothetical payouts.
+fn sign_of_sum<const N: usize>(terms: [(Sign, &[&Q]); N]) -> Cmp {
+    let products = terms.map(|(mut sign, factors)| {
+        let mut numer = Mag::one();
+        let mut denom = Mag::one();
+        for factor in factors {
+            let Q::Of { sign: direction, size } = factor else {
+                return (sign, Mag::zero(), Mag::one());
+            };
+            sign = sign.times(*direction);
+            numer = numer.mul(size.numer().as_mag());
+            denom = denom.mul(size.denom().as_mag());
+        }
+        (sign, numer, denom)
+    });
+    let mut positive = Mag::zero();
+    let mut negative = Mag::zero();
+    for (i, (sign, numer, _)) in products.iter().enumerate() {
+        let mut scaled = numer.clone();
+        for (j, (_, _, denom)) in products.iter().enumerate() {
+            if i != j {
+                scaled = scaled.mul(denom);
+            }
+        }
+        match sign {
+            Sign::Pos => positive = positive.add(&scaled),
+            Sign::Neg => negative = negative.add(&scaled),
+        }
+    }
+    positive.compare(&negative)
+}
+
+struct Horizon {
+    rate: Q,
+    lower: Q,
+    seconds: Q,
+    fill: Q,
+    asset: Key,
+    release: Option<Q>,
+}
+
+impl Horizon {
+    fn compare(&self, other: &Self, reserve: &Q) -> Cmp {
+        sign_of_sum([
+            (Sign::Pos, &[&self.lower, &self.rate, &self.seconds]),
+            (Sign::Neg, &[&self.fill, reserve]),
+            (Sign::Neg, &[&other.lower, &other.rate, &other.seconds]),
+            (Sign::Pos, &[&other.fill, reserve]),
+        ])
+    }
+}
+
 impl Rewards {
     pub fn kinds(&self) -> &std::sync::Arc<BTreeMap<Kind, Count>> {
         &self.kinds
@@ -1860,7 +1914,7 @@ impl Rewards {
                     }
                     let tail_price = is_tail_price(&leg.limit, &tick);
                     let printed = fills.contact(view, leg, menu.at);
-                    let mut best: Option<(Q, Q, Accrual)> = None;
+                    let mut best: Option<Horizon> = None;
                     for (octave, seconds, hours) in &horizons {
                         if active
                             .iter()
@@ -1905,18 +1959,17 @@ impl Rewards {
                             None => adverse,
                         };
                         let accrued = Q::one().sub(&fill_most).mul(&retention);
-                        let mut amount = Q::zero();
+                        let mut total_rate = Q::zero();
                         let mut asset: Option<Key> = None;
                         let mut release: Option<Q> = Some(Q::zero());
                         for (program, rate, left, credited) in &active {
                             if left.compare(seconds) == Cmp::Less {
                                 continue;
                             }
-                            if rate
-                                .mul(&accrued)
-                                .mul(left)
-                                .compare(&program.minimum_payout)
-                                == Cmp::Less
+                            if sign_of_sum([
+                                (Sign::Pos, &[rate, &accrued, left]),
+                                (Sign::Neg, &[&program.minimum_payout]),
+                            ]) == Cmp::Less
                             {
                                 continue;
                             }
@@ -1925,7 +1978,7 @@ impl Rewards {
                                 Some(_) => {}
                                 None => asset = Some(program.asset.clone()),
                             }
-                            amount = amount.add(&rate.mul(seconds));
+                            total_rate = total_rate.add(rate);
                             release = match (release, credited) {
                                 (Some(a), Some(b)) => Some(a.max(b)),
                                 (None, _) | (_, None) => None,
@@ -1934,19 +1987,30 @@ impl Rewards {
                         let Some(asset) = asset else {
                             continue;
                         };
-                        let value = accrued.mul(&amount).sub(&fill_most.mul(&reserve));
-                        if best
-                            .as_ref()
-                            .is_none_or(|b| value.compare(&b.0) == Cmp::Greater)
-                        {
-                            best = Some((value, fill_most, Accrual {
-                                order: order.clone(), asset, amount, seconds: seconds.clone(), release, lower: accrued,
-                            }));
+                        let candidate = Horizon {
+                            rate: total_rate,
+                            lower: accrued,
+                            seconds: seconds.clone(),
+                            fill: fill_most,
+                            asset,
+                            release,
+                        };
+                        if best.as_ref().is_none_or(|b| candidate.compare(b, &reserve) == Cmp::Greater) {
+                            best = Some(candidate);
                         }
                     }
-                    let Some((_, fill_most, credit)) = best else {
+                    let Some(best) = best else {
                         refuse("reward: at its bounded rate the period's end is short of the minimum payout");
                         continue;
+                    };
+                    let fill_most = best.fill;
+                    let credit = Accrual {
+                        order: order.clone(),
+                        asset: best.asset,
+                        amount: best.rate.mul(&best.seconds),
+                        seconds: best.seconds,
+                        release: best.release,
+                        lower: best.lower,
                     };
                     if fill_most.compare(&Q::one()) == Cmp::Less {
                         laws.push(Law::Contact {
@@ -2156,6 +2220,55 @@ mod tests {
             }).collect()
         };
         (levels("bids"), levels("offers"))
+    }
+
+    #[test]
+    fn recorded_rates_give_the_same_payout_boundaries_and_horizon_order_as_reduced_amounts() {
+        let (bids, asks) = recorded_book();
+        for (buy, levels) in [(true, bids), (false, asks)] {
+            let p = program(4000, q(3, 10), q(1, 5), false, None);
+            let scores = walk(&p, &levels).scores(&p, &cent(), buy);
+            let mine = &levels[0].qty;
+            let rate = p.side_snapshot_at(&Q::from_u64(2 * NS_PER_SECOND))
+                .mul(&mine.over(Sign::Pos, &positive(&scores.add(mine)).unwrap()));
+            assert!(rate.is_positive());
+            let reserve = mine.mul(&levels[0].price);
+            let mut cases = Vec::new();
+            for (lower, fill, seconds) in [
+                (Q::zero(), Q::one(), Q::one()),
+                (q(1, 2), q(1, 3), Q::from_u64(2)),
+                (q(1, 4), q(1, 3), Q::from_u64(4)),
+                (Q::one(), Q::zero(), Q::from_u64(8)),
+            ] {
+                let amount = rate.mul(&seconds);
+                let payout = lower.mul(&amount);
+                for minimum in [&Q::zero(), &payout, &p.minimum_payout] {
+                    assert!(sign_of_sum([
+                        (Sign::Pos, &[&rate, &lower, &seconds]),
+                        (Sign::Neg, &[minimum]),
+                    ]) == payout.compare(minimum));
+                }
+                for extra in [Q::zero(), q(1, 11)] {
+                    let full = amount.add(&extra.mul(&seconds));
+                    let value = lower.mul(&full).sub(&fill.mul(&reserve));
+                    let candidate = Horizon {
+                        rate: rate.add(&extra),
+                        lower: lower.clone(),
+                        fill: fill.clone(),
+                        seconds: seconds.clone(),
+                        asset: p.asset.clone(),
+                        release: None,
+                    };
+                    assert!(candidate.rate.mul(&seconds) == full);
+                    cases.push((candidate, value));
+                }
+            }
+            for (a, left) in &cases {
+                for (b, right) in &cases {
+                    assert!(a.compare(b, &reserve) == left.compare(right));
+                }
+            }
+        }
     }
 
     #[test]
