@@ -1907,6 +1907,32 @@ mod tests {
     }
 
     #[test]
+    fn burst_depth_matches_cold_inventory_across_worker_boundaries() {
+        let mut f = setup(false);
+        let mut orders = Vec::new();
+        for i in 0..257 {
+            let code = format!("burst-{i}");
+            declare(&mut f, &code, 40 + i * 2);
+            book(&mut f, &code, 41 + i * 2, ("0.1", "7"), ("0.2", "11"));
+            orders.push(("venue".to_owned(), agreement(&code), None));
+        }
+        let mut index = DepthIndex::default();
+        let at = crate::terms::utc_from_wall_ns(stamp(600).wall_ns);
+        let slots = f.market.take_changed_slots();
+        let changes = orders.iter().cloned().map(|(o, l, r)| (o, l, vec![r]));
+        let snapshot = index.snapshot(&f.view, &f.market, &at, &slots, changes);
+        let dense = LiquidityInventory::for_order_prefixes(&f.view, &f.market, &at, orders);
+        assert_eq!(dense.route_bindings.len(), 514);
+        for route in &dense.route_bindings {
+            let (id, binding) = snapshot.lookup(&route.key).unwrap();
+            assert!(binding.authoritative == route.authoritative);
+            assert!(binding.resource_key == route.resource_key);
+            let capacity = snapshot.route_capacity(id).unwrap();
+            assert!(capacity.capacity == dense.route_capacity(route.id).unwrap().capacity);
+        }
+    }
+
+    #[test]
     fn compiled_depth_shares_unchanged_books_and_rebinds_reserved_aliases() {
         let mut f = setup(true);
         let before = inventory(&f);

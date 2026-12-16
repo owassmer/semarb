@@ -618,15 +618,20 @@ impl DepthIndex {
         for key in &self.changed {
             Arc::make_mut(&mut self.current).native.remove(key);
         }
+        // Each canonical book owns all of its aliases. Build only touched
+        // groups independently. Assign IDs in the original sorted order.
+        let mut jobs = Vec::with_capacity(touched.len());
         for group in touched {
-            let keys = &self.groups[&group];
-            if keys.is_empty() {
+            if self.groups[&group].is_empty() {
                 self.groups.remove(&group);
-                continue;
+            } else {
+                jobs.push((group, LiquidityInventory::default()));
             }
-            recomputed += 1;
-            let depth = if keys.len() == 1 && keys.contains(&group) && !self.rules.contains_key(&group.0) {
-                let (listing, reach) = self.selected(&group).expect("native roster");
+        }
+        let build = |group: &BookKey| {
+            let keys = &self.groups[group];
+            if keys.len() == 1 && keys.contains(group) && !self.rules.contains_key(&group.0) {
+                let (listing, reach) = self.selected(group).expect("native roster");
                 LiquidityInventory::native(view, market, at, &group.0, listing, reach.as_ref())
             } else {
                 let selected = keys.iter().map(|key|
@@ -634,7 +639,33 @@ impl DepthIndex {
                 ).collect();
                 let scope = Scope::from([(group.0.clone(), selected)]);
                 LiquidityInventory::compile(view, market, at, Some(&scope), &mirrors)
+            }
+        };
+        let fill = |batch: &mut [(BookKey, LiquidityInventory)]| {
+            for (key, result) in batch {
+                *result = build(key);
+            }
+        };
+        // classified(measured_machine): amortize scoped worker startup on a large book burst.
+        let batch_minimum = 128usize;
+        if jobs.len() <= batch_minimum {
+            fill(&mut jobs);
+        } else {
+            let threads = match std::thread::available_parallelism() {
+                Ok(count) => count.get(),
+                Err(_) => 1,
             };
+            let chunk = jobs.len().div_ceil(threads).max(batch_minimum);
+            std::thread::scope(|scope| {
+                for batch in jobs.chunks_mut(chunk) {
+                    let work = &fill;
+                    scope.spawn(move || work(batch));
+                }
+            });
+        }
+        for (group, depth) in jobs {
+            let keys = &self.groups[&group];
+            recomputed += 1;
             let segment = if let Some(old) = prior.remove(&group).filter(|s| s.depth.same_constraints(&depth)) {
                 unchanged += 1;
                 for key in keys {
