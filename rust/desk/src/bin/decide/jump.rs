@@ -217,7 +217,12 @@ fn stores(tape: &Path) -> (PathBuf, PathBuf) {
 /// where each holds a full checkpoint before it to open from. None until both do.
 pub(super) fn frontier(tape: &Path) -> Result<Option<u64>, String> {
     let (catalog, custody) = stores(tape);
-    let proven = |dir: &Path| ops::covered(dir).map_err(|e| format!("{}: {e:?}", dir.display()));
+    // A store replaces its carried mark as it carries; one replaced while read proves nothing now.
+    let proven = |dir: &Path| match ops::covered(dir) {
+        Ok(covered) => Ok(covered),
+        Err(why) if moved_on(&why) => Ok(None),
+        Err(why) => Err(format!("{}: {why}", dir.display())),
+    };
     let (Some(catalog_covered), Some(custody_covered)) = (proven(&catalog)?, proven(&custody)?) else {
         return Ok(None);
     };
