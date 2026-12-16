@@ -703,6 +703,42 @@ fn original_pages_and_manifest_bind_history_but_not_all_fee_causes() {
 }
 
 #[test]
+fn a_history_page_asked_again_after_an_unanswered_request_continues_its_walk() {
+    // Capture asks a recorded walk's lost page again: the request is on the tape twice, the
+    // first without an answer, and the walk goes on to its last page with nothing refused.
+    let mut retried = fold_with_sources();
+    for record in [request(2, 1, None), page(3, "next", false), request(4, 2, Some("next")), request(5, 2, Some("next"))] {
+        let taken = retried.take(&record);
+        assert!(taken.decode_error.is_none(), "{:?}: {:?}", record.seq, taken.decode_error);
+    }
+    let mut last = page(6, "", true);
+    if let Record::Frame { kind, .. } = &mut last.record {
+        *kind = codec::FRAME_KIND_HISTORY_COMPLETE;
+    }
+    let taken = retried.take(&last);
+    assert!(taken.decode_error.is_none(), "the walk's last page: {:?}", taken.decode_error);
+    // Its first page asked again restarts nothing it has not already restarted.
+    let mut first_again = fold_with_sources();
+    for record in [request(2, 1, None), request(3, 1, None), page(4, "", true)] {
+        assert!(first_again.take(&record).decode_error.is_none());
+    }
+
+    // Asking again is the same page of the same walk at the same cursor, and nothing else: an
+    // unanswered request followed by one for another cursor breaks the lineage, as before.
+    let mut other_cursor = fold_with_sources();
+    other_cursor.take(&request(2, 1, None));
+    other_cursor.take(&page(3, "next", false));
+    other_cursor.take(&request(4, 2, Some("next")));
+    assert!(other_cursor.take(&request(5, 2, Some("other"))).decode_error.is_some());
+    // And a later page of another walk while one is unanswered starts nothing.
+    let mut other_walk = fold_with_sources();
+    other_walk.take(&request(2, 1, None));
+    other_walk.take(&page(3, "next", false));
+    other_walk.take(&request(4, 2, Some("next")));
+    assert!(other_walk.take(&walk(5, "another-walk", 2, Some("next"))).decode_error.is_some());
+}
+
+#[test]
 fn filtered_requests_broken_cursors_and_a_missing_source_are_refused() {
     let mut eof_only = fold_with_sources();
     let mut eof = page(2, "", true);

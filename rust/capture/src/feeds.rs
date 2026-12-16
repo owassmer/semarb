@@ -262,6 +262,65 @@ fn ends_with_bytes(haystack: &str, suffix: &str) -> bool {
     h.len() >= s.len() && &h[h.len() - s.len()..] == s
 }
 
+/// How many times a walk asks for one page before it gives the walk up. A walk the state rests on
+/// counts only once its last page is in: a walk of an endpoint that states a whole set
+/// (`states_whole_set`) closes what it does not list only then (intake's `close_absent`), and an
+/// account's history stream, or a walk to genesis, is stated only then. One lost page loses the
+/// whole walk, and Kalshi's open RFQs are about 6,400 pages to a walk. Such a walk asks for a
+/// page again, each attempt waiting only on the rate governor, which
+/// holds it to what the venue states (its limits, a throttle's `Retry-After`); any other walk asks
+/// once, as before.
+fn whole_set_attempts(whole_set: bool) -> u32 {
+    if whole_set {
+        8
+    } else {
+        1
+    }
+}
+
+/// What one request for a page came to ([`ask_page`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Attempt<T> {
+    /// The page, answered.
+    Page(T),
+    /// Lost to something a later attempt can clear: the connection, the venue's throttle or its
+    /// server failing, a body cut off.
+    Retry,
+    /// Refused for a reason asking again does not change.
+    GiveUp,
+    /// The run is stopping.
+    Stopped,
+}
+
+/// What a reply refusing a page says of asking again: the venue's throttle (429) or its server
+/// failing (5xx) may answer a later attempt; any other refusal is the request's.
+fn refused<T>(status: u16) -> Attempt<T> {
+    if status == 429 || (500..600).contains(&status) {
+        Attempt::Retry
+    } else {
+        Attempt::GiveUp
+    }
+}
+
+/// Ask for one page with `once`, up to `attempts` times: again after a [`Attempt::Retry`], with no
+/// wait of its own (each attempt waits on the rate governor, which holds it to the venue's stated
+/// limits and throttles). The page, or why there is none: a refusal, a stop, or every attempt lost
+/// (as [`Attempt::GiveUp`]).
+fn ask_page<T>(attempts: u32, stop: &StopSignal, mut once: impl FnMut() -> Attempt<T>) -> Attempt<T> {
+    for _ in 0..attempts {
+        if stop.is_stopped() {
+            return Attempt::Stopped;
+        }
+        match once() {
+            Attempt::Retry => {}
+            Attempt::Page(page) => return Attempt::Page(page),
+            Attempt::GiveUp => return Attempt::GiveUp,
+            Attempt::Stopped => return Attempt::Stopped,
+        }
+    }
+    Attempt::GiveUp
+}
+
 fn next_backoff(cur: Duration) -> Duration {
     match cur.checked_mul(2) {
         Some(d) => d.min(Duration::from_secs(30)),
@@ -1144,57 +1203,69 @@ pub(crate) fn run_rest_manifest_poller(
                                 ),
                                 None => with_limit,
                             };
-                            let Ok(hdrs) =
-                                sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
-                            else {
-                                break;
-                            };
-                            if record_walk
-                                && !append_or_stop(
-                                    &writer,
+                            // A recorded walk (a whole set, an account's history, a walk to
+                            // genesis) counts only once its last page is in, so a page lost to
+                            // something a later attempt can clear is asked again at the same
+                            // cursor, held to the venue's limit by the rate governor
+                            // ([`whole_set_attempts`]).
+                            let asked = ask_page(whole_set_attempts(record_walk), &stop, || {
+                                let Ok(hdrs) =
+                                    sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
+                                else {
+                                    return Attempt::GiveUp;
+                                };
+                                if record_walk
+                                    && !append_or_stop(
+                                        &writer,
+                                        &stop,
+                                        Record::Frame {
+                                            stream_id,
+                                            origin: "capture".to_owned(),
+                                            channel: "history/request".to_owned(),
+                                            account: account.clone(),
+                                            direction: Direction::Out,
+                                            kind: 1,
+                                            payload: serde_json::to_vec(
+                                                &json!({ "schema": 1, "origin": origin,
+                                        "channel": ep.channel, "target": target, "base_path": base_path,
+                                        "cursor": cursor, "cursor_param": cursor_param, "limit": limit,
+                                        "walk_id": history_walk_id, "page": page_num + 1 }),
+                                            )
+                                            .expect("history request JSON"),
+                                        },
+                                    )
+                                {
+                                    return Attempt::Stopped;
+                                }
+                                let Ok(resp) = pool.get(
+                                    &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust,
                                     &stop,
-                                    Record::Frame {
-                                        stream_id,
-                                        origin: "capture".to_owned(),
-                                        channel: "history/request".to_owned(),
-                                        account: account.clone(),
-                                        direction: Direction::Out,
-                                        kind: 1,
-                                        payload: serde_json::to_vec(
-                                            &json!({ "schema": 1, "origin": origin,
-                                    "channel": ep.channel, "target": target, "base_path": base_path,
-                                    "cursor": cursor, "cursor_param": cursor_param, "limit": limit,
-                                    "walk_id": history_walk_id, "page": page_num + 1 }),
-                                        )
-                                        .expect("history request JSON"),
-                                    },
-                                )
-                            {
-                                return;
-                            }
-                            let Ok(resp) = pool.get(
-                                &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust,
-                                &stop,
-                            ) else {
-                                break;
-                            };
-                            let status = resp.status;
-                            if !status_accepted(status, &ep.accept_statuses) {
-                                log_http_status_once(
-                                    &mut err_log_seen,
-                                    &origin,
-                                    &ep.channel,
-                                    status,
-                                    &target,
-                                );
-                                break;
-                            }
-                            let Ok((_, body)) = gunzip_strict(resp) else {
-                                break;
-                            };
-                            let val = match serde_json::from_slice::<Value>(&body) {
-                                Ok(v) => v,
-                                Err(_) => break,
+                                ) else {
+                                    return Attempt::Retry;
+                                };
+                                let status = resp.status;
+                                if !status_accepted(status, &ep.accept_statuses) {
+                                    log_http_status_once(
+                                        &mut err_log_seen,
+                                        &origin,
+                                        &ep.channel,
+                                        status,
+                                        &target,
+                                    );
+                                    return refused(status);
+                                }
+                                let Ok((_, body)) = gunzip_strict(resp) else {
+                                    return Attempt::Retry;
+                                };
+                                let Ok(val) = serde_json::from_slice::<Value>(&body) else {
+                                    return Attempt::Retry;
+                                };
+                                Attempt::Page((status, body, val))
+                            });
+                            let (status, body, val) = match asked {
+                                Attempt::Page(page) => page,
+                                Attempt::Stopped => return,
+                                Attempt::Retry | Attempt::GiveUp => break,
                             };
                             if ep.require_auth && status==200 && !account.is_empty() && env_recorded_hosts.insert(host.to_owned()) {
                                 record_session_environment(&writer,&stop,stream_id,&origin,&account,host,true,&ep.channel);
@@ -1285,51 +1356,61 @@ pub(crate) fn run_rest_manifest_poller(
                         }
                         let with_limit = append_query_param(&ep.path, "limit", &limit.to_string());
                         let target = append_query_param(&with_limit, "offset", &offset.to_string());
-                        let Ok(hdrs) =
-                            sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
-                        else {
-                            break;
-                        };
-                        if whole_set
-                            && !append_or_stop(
-                                &writer,
+                        // As a cursor walk of a whole set: a page lost to something a later
+                        // attempt can clear is asked again at the same offset.
+                        let asked = ask_page(whole_set_attempts(whole_set), &stop, || {
+                            let Ok(hdrs) =
+                                sign_headers(&creds, &origin, "GET", host, &target, ep.require_auth)
+                            else {
+                                return Attempt::GiveUp;
+                            };
+                            if whole_set
+                                && !append_or_stop(
+                                    &writer,
+                                    &stop,
+                                    Record::Frame {
+                                        stream_id,
+                                        origin: "capture".to_owned(),
+                                        channel: "history/request".to_owned(),
+                                        account: account.clone(),
+                                        direction: Direction::Out,
+                                        kind: 1,
+                                        payload: serde_json::to_vec(&json!({ "schema": 1, "origin": origin,
+                                            "channel": ep.channel, "target": target, "base_path": ep.path,
+                                            "cursor": null, "limit": limit, "walk_id": history_walk_id,
+                                            "page": page_num + 1 }))
+                                        .expect("history request JSON"),
+                                    },
+                                )
+                            {
+                                return Attempt::Stopped;
+                            }
+                            let Ok(resp) = pool.get(
+                                &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust,
                                 &stop,
-                                Record::Frame {
-                                    stream_id,
-                                    origin: "capture".to_owned(),
-                                    channel: "history/request".to_owned(),
-                                    account: account.clone(),
-                                    direction: Direction::Out,
-                                    kind: 1,
-                                    payload: serde_json::to_vec(&json!({ "schema": 1, "origin": origin,
-                                        "channel": ep.channel, "target": target, "base_path": ep.path,
-                                        "cursor": null, "limit": limit, "walk_id": history_walk_id,
-                                        "page": page_num + 1 }))
-                                    .expect("history request JSON"),
-                                },
-                            )
-                        {
-                            return;
-                        }
-                        let Ok(resp) = pool.get(
-                            &rate_key, priority, &governor, host, 443, &target, &hdrs, &trust,
-                            &stop,
-                        ) else {
-                            break;
-                        };
-                        let status = resp.status;
-                        if !status_accepted(status, &ep.accept_statuses) {
-                            log_http_status_once(
-                                &mut err_log_seen,
-                                &origin,
-                                &ep.channel,
-                                status,
-                                &target,
-                            );
-                            break;
-                        }
-                        let Ok((_, body)) = gunzip_strict(resp) else {
-                            break;
+                            ) else {
+                                return Attempt::Retry;
+                            };
+                            let status = resp.status;
+                            if !status_accepted(status, &ep.accept_statuses) {
+                                log_http_status_once(
+                                    &mut err_log_seen,
+                                    &origin,
+                                    &ep.channel,
+                                    status,
+                                    &target,
+                                );
+                                return refused(status);
+                            }
+                            let Ok((_, body)) = gunzip_strict(resp) else {
+                                return Attempt::Retry;
+                            };
+                            Attempt::Page((status, body))
+                        });
+                        let (status, body) = match asked {
+                            Attempt::Page(page) => page,
+                            Attempt::Stopped => return,
+                            Attempt::Retry | Attempt::GiveUp => break,
                         };
                         let mut page_len = None;
                         if let Ok(val) = serde_json::from_slice::<Value>(&body) {
@@ -3794,8 +3875,8 @@ pub fn run_ibkr_flex_worker(
 #[cfg(test)]
 mod tests {
     use super::{
-        append_query_param, ends_with_bytes, flex_error_is_retryable, shard_of_symbol,
-        template_topic, Filling,
+        append_query_param, ask_page, ends_with_bytes, flex_error_is_retryable, refused, shard_of_symbol,
+        template_topic, whole_set_attempts, Attempt, Filling,
     };
 
     /// A declared message filled with a command number and topics, as an unauthenticated
@@ -4427,6 +4508,65 @@ mod tests {
         assert!(flex_error_is_retryable("1021"));
         assert!(!flex_error_is_retryable("1012"));
         assert!(!flex_error_is_retryable("1015"));
+    }
+
+    #[test]
+    fn a_whole_sets_page_lost_to_a_throttle_or_a_failing_server_is_asked_again_until_answered() {
+        let stop = crate::StopSignal::new();
+        let mut asked = 0;
+        let mut each = vec![refused(429), refused(503), Attempt::Page("page")].into_iter();
+        let got = ask_page(whole_set_attempts(true), &stop, || {
+            asked += 1;
+            match each.next() {
+                Some(reply) => reply,
+                None => Attempt::GiveUp,
+            }
+        });
+        assert_eq!(got, Attempt::Page("page"));
+        assert_eq!(asked, 3, "one request for each loss and one answered");
+        for status in [429, 500, 502, 503, 504] {
+            assert_eq!(refused::<()>(status), Attempt::Retry, "{status} may answer a later attempt");
+        }
+        for status in [400, 401, 403, 404, 410, 422] {
+            assert_eq!(refused::<()>(status), Attempt::GiveUp, "{status} is the request's own");
+        }
+    }
+
+    #[test]
+    fn a_page_refused_for_the_requests_own_reason_or_lost_every_time_gives_the_walk_up() {
+        let stop = crate::StopSignal::new();
+        // A refusal asking again cannot change ends the walk at once.
+        let mut asked = 0;
+        let got = ask_page(whole_set_attempts(true), &stop, || {
+            asked += 1;
+            refused::<()>(404)
+        });
+        assert_eq!((got, asked), (Attempt::GiveUp, 1));
+        // A page lost on every attempt gives the walk up after the bound, not before.
+        let mut asked = 0;
+        let got = ask_page(3, &stop, || {
+            asked += 1;
+            Attempt::<()>::Retry
+        });
+        assert_eq!((got, asked), (Attempt::GiveUp, 3));
+        // A walk that states no whole set asks once, as it always did.
+        let mut asked = 0;
+        let got = ask_page(whole_set_attempts(false), &stop, || {
+            asked += 1;
+            Attempt::<()>::Retry
+        });
+        assert_eq!((got, asked), (Attempt::GiveUp, 1));
+        // A stop ends the asking, between attempts as before the first.
+        let mut asked = 0;
+        let stopping = stop.clone();
+        let got = ask_page(whole_set_attempts(true), &stop, || {
+            asked += 1;
+            stopping.trigger("test stop");
+            Attempt::<()>::Retry
+        });
+        assert_eq!((got, asked), (Attempt::Stopped, 1));
+        let got = ask_page(whole_set_attempts(true), &stop, || Attempt::Page(()));
+        assert_eq!(got, Attempt::Stopped, "a stopped run asks for nothing");
     }
 
     #[test]
