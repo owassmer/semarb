@@ -165,7 +165,7 @@ pub struct WorldPoint {
 pub struct WorldDomain {
     pub claims: Vec<ClaimEntry>,
     grid: Arc<WorldGrid>,
-    basket: Arc<std::sync::Mutex<Option<Arc<RosterBasis>>>>,
+    basket: Arc<BasketOwner>,
 }
 
 impl std::ops::Deref for WorldDomain {
@@ -177,6 +177,23 @@ impl std::ops::Deref for WorldDomain {
 }
 
 type Roster = Vec<(String, Key, String, bool, bool)>;
+// A repriced first book can retire its compiled menu immediately
+// before the same scope is rebuilt. Keep its proof available through
+// that handoff, independently of external readers of the old menu.
+struct BasketOwner {
+    grid: std::sync::Weak<WorldGrid>,
+    current: std::sync::Mutex<Option<Arc<RosterBasis>>>,
+}
+
+impl Drop for BasketOwner {
+    fn drop(&mut self) {
+        let Some(basis) = self.current.get_mut().expect("scope basket").take() else { return };
+        if let Some(grid) = self.grid.upgrade() {
+            grid.retired.get_or_init(Default::default).lock().expect("retired baskets").push(basis);
+        }
+    }
+}
+
 pub(super) struct RosterBasis {
     grid: std::sync::Weak<WorldGrid>,
     roster: Roster,
@@ -199,6 +216,7 @@ pub struct WorldGrid {
     // Grids for independent identical claim shapes can share settlement
     // coordinates. Keep each roster's retained LP separate.
     baskets: std::sync::Mutex<BTreeMap<Roster, std::sync::Weak<RosterBasis>>>,
+    retired: std::sync::OnceLock<std::sync::Mutex<Vec<Arc<RosterBasis>>>>,
     pub assets: Vec<Key>,
     pub worlds: Vec<WorldPoint>,
     /// Per claim: the certified observation it pays on with others, as the index of the factor
@@ -262,18 +280,30 @@ impl WorldCache {
     // Called after all builders join, while the current cut owns its grids.
     pub(super) fn retain_live(&mut self) -> Result<(), String> {
         self.grids.get_mut().map_err(|_| "world cache poisoned")?
-            .retain(|_, entry| Arc::strong_count(&entry.grid) > 1);
+            .retain(|_, entry| {
+                if Arc::strong_count(&entry.grid) == 1 {
+                    return false;
+                }
+                if let Some(retired) = entry.grid.retired.get() {
+                    retired.lock().expect("retired baskets").clear();
+                }
+                true
+            });
         Ok(())
     }
 }
 
 impl WorldDomain {
     fn bind(claims: Vec<ClaimEntry>, grid: Arc<WorldGrid>) -> Self {
-        Self { claims, grid, basket: Arc::default() }
+        let basket = Arc::new(BasketOwner {
+            grid: Arc::downgrade(&grid),
+            current: Default::default(),
+        });
+        Self { claims, grid, basket }
     }
 
     pub(super) fn basket(&self, roster: Roster) -> Arc<RosterBasis> {
-        let mut owner = self.basket.lock().expect("scope basket");
+        let mut owner = self.basket.current.lock().expect("scope basket");
         if let Some(old) = owner.as_ref().filter(|v| v.roster == roster) {
             return old.clone();
         }
@@ -571,7 +601,7 @@ impl WorldDomain {
         }
 
         Ok(Self::bind(claims, Arc::new(WorldGrid {
-            assets, worlds, observed_with, baskets: Default::default(),
+            assets, worlds, observed_with, baskets: Default::default(), retired: Default::default(),
         })))
     }
 
@@ -1093,8 +1123,12 @@ mod basket_tests {
         ], vec![]);
         let old = prior.basis.solve(&[book(leg.quantity.clone())], &rows, &[], None).unwrap();
         assert!(old.simplex_pivots > 0);
+        let weak = Arc::downgrade(&prior);
+        drop(prior);
+        drop(first);
         let next = bind();
         let rebound = next.basket(roster(false));
+        let prior = weak.upgrade().expect("a menu reader is not required for reuse");
         assert!(Arc::ptr_eq(&prior, &rebound));
         let changed = [book(leg.quantity.add(&leg.quantity))];
         let warm = rebound.basis.solve(&changed, &rows, &[], None).unwrap();
