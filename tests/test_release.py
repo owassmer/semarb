@@ -680,3 +680,139 @@ def test_execution_journal_rejects_corrupt_or_misattributed_receipts(tmp_path):
     journal.write_bytes(began + record[:-1] + bytes([record[-1] ^ 1]))
     with pytest.raises(ValueError, match="checksum"):
         execution.execution(journal, {139235: decision})
+
+
+@pytest.mark.parametrize("case", [
+    "shared", "split", "wrong_gate", "failed_gate", "wrong_mode", "changed_tree",
+    "forged_manifest", "wrong_exe", "wrong_role", "wrong_launcher", "relinked", "restarted", "promotion",
+])
+def test_scoreboard_checks_each_running_release_in_isolation(tmp_path, monkeypatch, case):
+    import hashlib
+    import subprocess
+    import sys
+
+    monkeypatch.setitem(sys.modules, "release", release)
+    monkeypatch.syspath_prepend(str(ROOT / "deploy"))
+    advance = load(ROOT / "deploy" / "advance.py", "advance")
+    root = tmp_path.resolve()
+    desk = {name: str(root / name) for name in ("current", "decide", "releases")}
+    desk["root"] = str(root)
+    host = dict(desk=desk, gate={"mirror": str(root / ".git")},
+                files={"start_capture.py": "launcher"}, trees={},
+                binaries=[{"name": name} for name in ("capture", "decide")])
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+
+    git("init", "-q")
+    verdicts = {}
+    manifests = {}
+    for index in (1, 2):
+        launcher = (ROOT / "deploy" / "start_capture.py").read_bytes() + b"\n" * index
+        (root / "launcher").write_bytes(launcher)
+        git("add", "launcher")
+        git("-c", "user.name=release", "-c", "user.email=test@example.org", "commit", "-qm", str(index))
+        sha = git("rev-parse", "HEAD")
+        bins = {name: f"{name}-{index}".encode() for name in ("capture", "decide")}
+        manifests[sha] = lay_out(root / "releases" / sha, dict(bins, **{"start_capture.py": launcher}))
+        verdicts[sha] = dict(sha=sha, mode="release-gate", exit_code=0, wall_ms=index * 1000,
+                             finished_utc="2026-12-16T00:00:00Z", published_bins={
+                                 name: {"sha256": hashlib.sha256(data).hexdigest()} for name, data in bins.items()})
+    capture, decide = verdicts
+    if case == "shared":
+        decide = capture
+    tape = root / "tape"
+    tape.mkdir()
+    (tape / "write_ahead").touch()
+    (root / "desk.err").touch()
+    (root / "desk-decisions.jsonl").touch()
+    (root / "config").mkdir()
+    digest = manifests[decide if case == "wrong_launcher" else capture]
+    (root / "config" / "capture.env").write_text(
+        f"SEMARB_RELEASE_SHA256={digest}\nSEMARB_TAPE={tape}\nSEMARB_RING={root}/ring\n")
+    (root / "config" / "mandate.json").write_text(json.dumps({"tape": "other"}))
+    for pid, binary, link, revision in (("1", "capture", "current", capture), ("2", "decide", "decide", decide)):
+        target = root / "releases" / revision
+        (root / link).symlink_to(target)
+        proc = root / "proc" / pid
+        proc.mkdir(parents=True)
+        (proc / "exe").symlink_to(target / ("capture" if binary == "decide" and case == "wrong_exe" else binary))
+        mode = "shadow" if case == "wrong_role" else "live"
+        args = [binary, str(tape)] if pid == "1" else [binary, mode, "--tape", str(tape)]
+        (proc / "cmdline").write_bytes("\0".join(args).encode() + b"\0")
+    if case == "wrong_gate":
+        verdicts[decide]["sha"] = capture
+    if case == "failed_gate":
+        verdicts[decide]["exit_code"] = 1
+    if case == "wrong_mode":
+        verdicts[decide]["mode"] = "build-bin"
+    if case in {"changed_tree", "forged_manifest"}:
+        target = root / "releases" / decide
+        (target / "start_capture.py").write_bytes(b"changed")
+        if case == "forged_manifest":
+            lay_out(target, {name: (target / name).read_bytes() for name in ("capture", "decide", "start_capture.py")})
+
+    calls = []
+
+    def ci(status, mode, revision, output):
+        assert (status, mode, output) == ("--status", "--release-gate", "--json")
+        calls.append(revision)
+        return json.dumps({"state": "done", "verdict": verdicts[revision]})
+
+    def remote(host, script, *args):
+        # Run the transmitted source with the real isolation flags, git and
+        # checksum program. Only systemd and procfs belong to the test image.
+        if "def release_snapshot" in script:
+            script = script.replace('Path("/proc")', f"Path({str(root / 'proc')!r})")
+            script = f"""
+import subprocess
+from pathlib import Path
+root = Path({str(root)!r})
+case = {case!r}
+def show(argv, text):
+    pid = '1' if argv[2] == 'semarb-capture' else '2'
+    if argv[3].startswith('--property=') and pid == '2':
+        if case == 'relinked':
+            link = root / 'decide'
+            before = link.resolve()
+            link.unlink()
+            link.symlink_to(before)
+        if case == 'restarted':
+            (root / 'restarted').touch()
+    start = 3 if pid == '2' and (root / 'restarted').exists() else int(pid)
+    return f'''MainPID={{pid}}
+ActiveState=active
+ActiveEnterTimestamp=Wed 2026-12-16 00:00:0{{start}} UTC
+ExecMainStartTimestampMonotonic={{start}}
+NRestarts=0'''
+subprocess.check_output = show
+""" + script
+        return subprocess.check_output([sys.executable, "-IS", "-", *args], input=script, text=True,
+                                       stderr=subprocess.PIPE)
+
+    monkeypatch.setattr(release, "ci", ci)
+    monkeypatch.setattr(release, "on_gate", remote)
+    monkeypatch.setattr(release, "on_desk", remote)
+    if case in {"wrong_gate", "failed_gate", "wrong_mode", "promotion"}:
+        with pytest.raises(SystemExit, match="release moved" if case == "promotion" else "no passing release gate"):
+            advance.scoreboard(host, capture, promoted=case == "promotion")
+        return
+    errors = {
+        "wrong_exe": "not executing its staged", "wrong_role": "unexpected decide role",
+        "changed_tree": "sha256sum", "forged_manifest": "manifest differs",
+        "wrong_launcher": "launcher manifest mismatch", "relinked": "moved during verification",
+        "restarted": "moved during verification",
+    }
+    if case in errors:
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            advance.scoreboard(host, capture)
+        assert errors[case] in failure.value.stderr
+        return
+    report = advance.scoreboard(host, capture)
+    assert calls == list(dict.fromkeys([capture, decide]))
+    assert (report["sha"], report["manifest"]) == (capture, manifests[capture])
+    assert report["gate_seconds"] == 1 and report["gate_to_start_seconds"] == 2
+    for role, revision, delay in (("capture", capture, 1), ("decide", decide, 2)):
+        assert report["releases"][role] == dict(
+            sha=revision, manifest=manifests[revision], gate_seconds=verdicts[revision]["wall_ms"] / 1000,
+            gate_to_start_seconds=delay)
