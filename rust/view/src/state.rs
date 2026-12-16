@@ -5358,8 +5358,9 @@ impl View {
     }
 
     fn refresh_account_reserves(&mut self, origin: &str, account: &str, cut: u64) {
-        let closures: Vec<_> = self.order_posting_closures.iter()
-            .filter(|((o, a, _), _)| o == origin && a == account)
+        let start = (origin.to_owned(), account.to_owned(), String::new());
+        let closures: Vec<_> = self.order_posting_closures.range(start..)
+            .take_while(|((o, a, _), _)| o == origin && a == account)
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         if closures.is_empty() {
@@ -6083,6 +6084,9 @@ impl View {
                 let code = matches!(event, Event::ListingDeclared { .. }).then(|| listing.id().code());
                 let readers = self.cash_readers.get_or_init(|| law::Readers::at(self));
                 let matching = readers.matching(&key, code);
+                for (origin, account, _) in &matching {
+                    self.funding_index.account_changed(origin, account);
+                }
                 debug_assert_eq!(matching, self.accounts.iter().filter(|(_, ledger)| {
                     !ledger.law.after.is_empty() && (ledger.law.by_agreement.contains_key(&key)
                         || code.is_some_and(|c| ledger.law.by_code.contains_key(c)))
@@ -10259,7 +10263,13 @@ mod tests {
         crate::encoding::Encoded::encode(&indexed, &mut bytes);
         let restored: crate::Folded = crate::encoding::decode_all(&bytes).expect("restore fee");
         for mut fold in [indexed, restored] {
+            let pool = ("kalshi".to_owned(), "a".to_owned(), scoped_key(usd().id()));
+            let _ = fold.check_funded("kalshi", "a", &usd(), &Q::zero());
+            assert!(fold.view.has_basis(&pool));
+            fold.apply(7, stamp(7), &declare(mkt("unrelated")));
+            assert!(fold.view.has_basis(&pool));
             fold.apply(7, stamp(7), &declare(listing.clone()));
+            assert!(!fold.view.has_basis(&pool));
             let readers = fold.view.cash_readers.get().expect("catalog readers");
             let key = scoped_key(listing.id());
             let other = scoped_key(mkt("unrelated").id());

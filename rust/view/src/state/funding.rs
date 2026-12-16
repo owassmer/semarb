@@ -424,7 +424,11 @@ impl FundingIndex {
             | Event::BookUpdates { .. }
             | Event::TradePrint { .. }
             | Event::StreamTick { .. }
-            | Event::ForecastIssued { .. } => return,
+            | Event::ForecastIssued { .. }
+            // settle_cash_law fences precisely the declaration's readers
+            // (including native-code aliases) and their clearing groups.
+            | Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. } => return,
             // Invitation membership and its terms affect the prepared quote,
             // but only a participant ticket can change an existing reserve.
             Event::RfqSignal { action: RfqAction::Created | RfqAction::Deleted, .. } => return,
@@ -442,8 +446,6 @@ impl FundingIndex {
             | Event::AccountLifecycle { .. }
             | Event::VenueTermDeclared(_)
             | Event::RfqSignal { .. }
-            | Event::ListingDeclared { .. }
-            | Event::AgreementTerms { .. }
             | Event::LifecycleSignal { .. }
             | Event::Determination { .. }
             | Event::SettlementFinalized { .. }
@@ -515,6 +517,15 @@ impl View {
         let pools = self.funding_pools();
         let index = pools.group(origin, account).ok_or("missing funding coordinate")?;
         Ok(&pools.groups[index])
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_basis(&self, key: &AccountKey) -> bool {
+        self.funding_index.pools.get().is_some_and(|pools| {
+            let Some(group) = pools.group(&key.0, &key.1) else { return false };
+            let graph = &pools.groups[group];
+            matches!(graph.keys.binary_search(key), Ok(index) if graph.cells[index].get().is_some())
+        })
     }
 
     pub(super) fn funding_basis(
