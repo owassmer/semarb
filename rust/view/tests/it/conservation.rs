@@ -379,6 +379,8 @@ fn warm_funding_matches_a_fresh_checkpoint_through_pending_and_durable_intent() 
 #[test]
 fn closure_is_retained_until_reconciliation_and_never_omits_a_linked_posting() {
     let mut view = admitted_account();
+    let pool = ("control".to_owned(), "account".to_owned(), view::scoped_key(usd().id()));
+    assert!(view.reserved_debit(&pool).is_zero());
     view.apply(
         2,
         stamp(),
@@ -398,6 +400,7 @@ fn closure_is_retained_until_reconciliation_and_never_omits_a_linked_posting() {
     );
     assert!(matches!(view.check_funded("control", "account", &usd(), &q("7.39")),
         Funded::Admits { left } if left.is_zero()));
+    assert!(view.reserved_debit(&pool) == q("2.61"));
     posting(&mut view, "principal", 2, q("-2.58"), Some("order"));
     posting(&mut view, "fee", 3, q("-0.03"), Some("order"));
     fact(
@@ -423,6 +426,7 @@ fn closure_is_retained_until_reconciliation_and_never_omits_a_linked_posting() {
         },
     );
     assert_eq!(view.open_reserves().len(), 0);
+    assert!(view.reserved_debit(&pool).is_zero());
     assert!(
         matches!(view.check_funded("control", "account", &usd(), &q("7.39")),
         Funded::Admits { left } if left.is_zero())
@@ -439,12 +443,14 @@ fn closure_is_retained_until_reconciliation_and_never_omits_a_linked_posting() {
     balance(&mut view, q("7.40"));
     let key = ("control".to_owned(), "account".to_owned(), "order".to_owned());
     assert!(view.open_reserves()[&key].worst_debit == q("2.61"));
+    assert!(view.reserved_debit(&pool) == q("2.61"));
     fact(&mut view, AccountFact::OrderPostingClosure {
         client_order_id: "order".to_owned(),
         posting_ids: vec!["principal".into(), "fee".into(), "rebate".into()],
         remaining_debit: q("0.01"),
     });
     assert!(view.open_reserves()[&key].worst_debit == q("0.01"));
+    assert!(view.reserved_debit(&pool) == q("0.01"));
     assert!(matches!(view.check_funded("control", "account", &usd(), &q("7.39")),
         Funded::Admits { left } if left.is_zero()));
 

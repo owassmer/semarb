@@ -13,10 +13,13 @@ impl AccountLedger {
 impl View {
     /// Positive principal still encumbered, including pending terminal reconciliation.
     pub fn reserved_debit(&self, key: &AccountKey) -> Q {
-        self.exposure().0.get(&(key.0.clone(), key.1.clone()))
+        match self.exposure().0.get(&(key.0.clone(), key.1.clone()))
             .and_then(|assets| assets.get(&key.2))
             .and_then(|amounts| amounts.get(&false))
-            .cloned().unwrap_or_else(Q::zero)
+        {
+            Some(debit) => debit.clone(),
+            None => Q::zero(),
+        }
     }
 
     fn exposure(&self) -> &Exposure {
