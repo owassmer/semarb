@@ -806,6 +806,81 @@ fn earlier(until: &mut Option<UtcInstant>, next: &UtcInstant) {
     }
 }
 
+fn evidence(
+    view: &View,
+    request: &OrderRequest,
+    account: &str,
+    targets: &[Agreement],
+    venue: Arc<CustodyBinding>,
+    mut until: Option<UtcInstant>,
+    prepared_at: u64,
+) -> Result<Evidence, String> {
+    if let Some(listing) = targets.first() {
+        match view.scheduled_trading_close(listing) {
+            view::ScheduledTradingClose::Declared(close) => earlier(&mut until, &close),
+            view::ScheduledTradingClose::Conflicting(_) => return Err("conflicting_trading_close".into()),
+            view::ScheduledTradingClose::Absent => {}
+        }
+    }
+    let tender = match &request.act {
+        Act::RfqQuote { rfq_id, .. } => Some(rfq_id.as_str()),
+        Act::Enter { .. } | Act::Cancel { .. } => None,
+    };
+    let binding = view.bind_custody(&request.origin, account, targets, tender);
+    Ok(Evidence { binding, venue, expires: request.deadline_monotonic_ns, prepared_at, until })
+}
+
+/// Direct submissions use the same feed and venue witnesses as grants.
+/// The WAL transfers funding and private depth to the order itself. Only
+/// the independent evidence and target image must remain live afterwards.
+pub(super) struct Direct {
+    group: Group,
+    target: Option<(tape::shm::cells::PreparedBook, u64)>,
+    depth: Option<view::liquidity::PreparedBook>,
+}
+
+impl Direct {
+    pub(super) fn bind(
+        view: &View,
+        request: &OrderRequest,
+        account: &str,
+        wall_ns: u64,
+        target: Option<(tape::shm::cells::PreparedBook, u64)>,
+    ) -> Result<Self, String> {
+        let at = utc_from_wall_ns(wall_ns);
+        let targets = listings(view, request)?;
+        let (venue, until) = view.bind_venue(&request.origin, &at);
+        let row = evidence(view, request, account, &targets, Arc::new(venue), until, wall_ns)?;
+        let depth = match &request.act {
+            Act::Enter { listing, post_only: false, .. } => {
+                if target.is_none() {
+                    return Err("missing_market_cells".into());
+                }
+                Some(view::liquidity::PreparedBook::bind(view, &request.origin, listing, &at)?)
+            }
+            Act::Enter { .. } | Act::RfqQuote { .. } => None,
+            Act::Cancel { .. } => return Err("unexpected_direct_cancel".into()),
+        };
+        Ok(Self { group: Group::bind(&[row]), target, depth })
+    }
+
+    pub(super) fn check(&self) -> Result<(), &'static str> {
+        self.check_dispatch()?;
+        if self.depth.as_ref().is_some_and(|book| !book.valid_at(&utc_from_wall_ns(clock::now().wall_ns))) {
+            return Err("liquidity_binding_changed");
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_dispatch(&self) -> Result<(), &'static str> {
+        self.group.check()?;
+        if let Some((book, sequence)) = &self.target {
+            book.verify_at(*sequence).map_err(|_| "market_book_changed")?;
+        }
+        Ok(())
+    }
+}
+
 fn bind(
     folded: &view::Folded,
     exercise: &Exercise,
@@ -828,7 +903,7 @@ fn bind(
     let (_, _, account) = destination(view, origin, request.account.as_deref(), local, &at)
         .map_err(|err| err.reason)?;
     let targets = listings(view, &request)?;
-    let (venue, mut until) = venues.entry(origin.clone()).or_insert_with(|| {
+    let (venue, until) = venues.entry(origin.clone()).or_insert_with(|| {
         let (binding, until) = view.bind_venue(origin, &at);
         (Arc::new(binding), until)
     }).clone();
@@ -846,23 +921,14 @@ fn bind(
         }
         if listing == &targets[0] {
             listing_trades(view, origin, listing)?;
-            match view.scheduled_trading_close(listing) {
-                view::ScheduledTradingClose::Declared(close) => earlier(&mut until, &close),
-                view::ScheduledTradingClose::Conflicting(_) => return Err("conflicting_trading_close".into()),
-                view::ScheduledTradingClose::Absent => {}
-            }
         }
         if view.payout_fix(listing).is_some_and(|fix| fix.disputed) {
             return Err("disputed_settlement".into());
         }
     }
     let wire = prepare_request_bytes(folded, &request, local).map_err(|err| err.reason)?;
-    let tender = match &request.act {
-        Act::RfqQuote { rfq_id, .. } => Some(rfq_id.as_str()),
-        Act::Enter { .. } | Act::Cancel { .. } => None,
-    };
-    let binding = view.bind_custody(origin, &account, &targets, tender);
-    Ok((wire, account, Evidence { binding, venue, expires, prepared_at: now.wall_ns, until }))
+    let row = evidence(view, &request, &account, &targets, venue, until, now.wall_ns)?;
+    Ok((wire, account, row))
 }
 
 /// Siblings execute together. Distinct alternatives may compete for the

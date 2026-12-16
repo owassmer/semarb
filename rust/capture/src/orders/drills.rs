@@ -2839,6 +2839,38 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
         ]
     );
 
+    // A decision-free taker binds the exact image admitted from this
+    // socket. Moving that same book fences both WAL and dispatch.
+    let listing = exact::name::Agreement::of(exact::name::Scoped::of(b"kalshi market", b"KXKA"));
+    let request = view::OrderRequest {
+        client_order_id: "direct-depth".into(), origin: "kalshi".into(), account: None,
+        act: view::Act::Enter {
+            listing: listing.clone(), intent: view::OrderIntent::BuyLong,
+            quantity: exact::num::Q::one(), limit: exact::decimal::read(
+                b"0.50", exact::decimal::Exponents::None,
+            ).unwrap(),
+            immediate: true, post_only: false,
+        },
+        deadline_monotonic_ns: deadline, decision: None, guards: Vec::new(),
+    };
+    let mut inbox = super::OrderInbox { cells_path: Some(path.clone()), ..Default::default() };
+    assert!(inbox.read_shm_cell("kalshi", &listing, 2).is_none());
+    let (_, image, book) = inbox.read_shm_cell("kalshi", &listing, 1).expect("same run");
+    assert_eq!(image.seq, depth.seq);
+    let proof = super::prepare::Direct::bind(
+        &folded.view, &request, "drill-key", now.wall_ns, Some((book, image.seq)),
+    ).expect("direct taker");
+    proof.check().expect("unchanged image");
+    proof.check_dispatch().expect("unchanged feed");
+    let moved = serde_json::to_vec(&json!({
+        "type": "orderbook_snapshot", "sid": 1, "seq": 3,
+        "msg": {"market_ticker":"KXKA", "yes_dollars_fp":[["0.49","1000.00"]],
+                "no_dollars_fp":[["0.50","1.00"]]}
+    })).unwrap();
+    socket.frame(&moved, cut, tape::clock::now());
+    assert_eq!(proof.check(), Err("market_book_changed"));
+    assert_eq!(proof.check_dispatch(), Err("market_book_changed"));
+
     // Adversarial 1: raising ord-1's recorded debit to $95 leaves $5, so Auditor contradicts ord-2.
     let overdrawn = rewritten(&dir, "overlay-overdrawn", |record| {
         if let Record::OrderIntent {
