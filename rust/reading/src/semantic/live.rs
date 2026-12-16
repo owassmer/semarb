@@ -1617,7 +1617,7 @@ pub struct SystemOne {
     without_candidates: BTreeSet<ClaimKey>,
     /// Lessons not yet taken, kept only for a consumer that takes them (`keeping`), how many
     /// each task has taught, and the determinations taught.
-    lessons: Vec<Lesson>,
+    lessons: Vec<(view::Key, Lesson)>,
     keeping: bool,
     taught: BTreeMap<String, usize>,
     taught_records: BTreeSet<(ClaimKey, Record)>,
@@ -1981,6 +1981,15 @@ impl SystemOne {
     /// Every lesson taught since the last take (or since [`Self::keep_lessons`]), in the order
     /// the settlements came.
     pub fn take_lessons(&mut self) -> Vec<Lesson> {
+        self.take_scoped_lessons()
+            .into_iter()
+            .map(|(_, lesson)| lesson)
+            .collect()
+    }
+
+    /// Drain the same queue with the precise claim whose determination
+    /// taught each lesson. A receipt may have settled many claims.
+    pub fn take_scoped_lessons(&mut self) -> Vec<(view::Key, Lesson)> {
         std::mem::take(&mut self.lessons)
     }
 
@@ -3649,7 +3658,7 @@ impl SystemOne {
                 construction: listed.construction.as_ref().clone(),
             };
             let evidence = listed.binding.evidence.clone();
-            self.teach(evidence, record, choice, taught);
+            self.teach(claim, evidence, record, choice, taught);
         }
         Ok(())
     }
@@ -3658,7 +3667,12 @@ impl SystemOne {
     /// what the listing's texts write, over them, the ones paying what was paid against the ones
     /// that would have paid otherwise. Where they all pay alike, or none does, it teaches
     /// nothing.
-    fn teach_reading(&mut self, claim: &ClaimKey, record: &Mag, trial: &Trial) -> Result<(), String> {
+    fn teach_reading(
+        &mut self,
+        claim: &ClaimKey,
+        record: &Mag,
+        trial: &Trial,
+    ) -> Result<(), String> {
         let Some(listed) = self.listings.get(claim) else {
             return Ok(());
         };
@@ -3683,11 +3697,18 @@ impl SystemOne {
             construction: listed.construction.as_ref().clone(),
         };
         let evidence = listed.binding.evidence.clone();
-        self.teach(evidence, record, choice, taught);
+        self.teach(claim, evidence, record, choice, taught);
         Ok(())
     }
 
-    fn teach(&mut self, evidence: Mag, record: &Mag, choice: GraphChoice, taught: Taught) {
+    fn teach(
+        &mut self,
+        claim: &ClaimKey,
+        evidence: Mag,
+        record: &Mag,
+        choice: GraphChoice,
+        taught: Taught,
+    ) {
         *self.taught.entry(choice.task.clone()).or_default() += 1;
         if !self.keeping {
             return;
@@ -3699,7 +3720,11 @@ impl SystemOne {
             bodies,
             construction,
         } = taught;
-        self.lessons.push(Lesson {
+        let key = (
+            claim.registry.as_bytes().to_vec(),
+            claim.code.as_bytes().to_vec(),
+        );
+        self.lessons.push((key, Lesson {
             evidence,
             record: record.clone(),
             choice,
@@ -3708,7 +3733,7 @@ impl SystemOne {
             slots,
             bodies,
             construction,
-        });
+        }));
     }
 
     /// The names of the declared numbers some program of `construction` reads: its strikes.

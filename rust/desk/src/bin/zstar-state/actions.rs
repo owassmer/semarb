@@ -4,7 +4,7 @@ use super::*;
 use super::super::joint::AtIssue;
 use desk::outcome::forecast::{self, Model, Publication};
 
-fn publish(
+pub(super) fn publish(
     writer: &mut Option<BufWriter<File>>,
     report: &mut Report,
     row: &Publication,
@@ -165,7 +165,8 @@ impl Run {
                 };
                 // The count table's read of this order at issue, before any of its own labels:
                 // what a learned read of the same order is scored against.
-                let scored = self.report.trained_through.is_some_and(|c| t.cut > c);
+                let scored = self.report.model_invalidated_at.is_none()
+                    && self.report.trained_through.is_some_and(|c| t.cut > c);
                 if folded.view.payout_fix(&a).is_none() {
                     let model = if scored {
                         let Engine::Direct(trainer) = &self.engine else {
@@ -261,15 +262,14 @@ impl Run {
         let examples = self.joint_orders.observe(&row, |item| publish(&mut self.writer, &mut self.report, item))?;
         if self.previous.is_none_or(|from| seq > from) {
             for example in examples {
-                if let Some(rows) = &mut self.rows {
-                    rows.write(&example, None)?;
-                } else if self.options.through.is_some_and(|cut| seq <= cut) {
-                    self.queue.push(example);
-                } else {
-                    self.report.overlap_with_training += 1;
-                    continue;
-                }
-                *self.report.targets.entry("joint fill and payment".to_owned()).or_default() += 1;
+                let Kind::Settled { outcome, .. } = &row.kind else {
+                    return Err("joint example without an award".into());
+                };
+                self.award(
+                    std::slice::from_ref(outcome),
+                    Series::Target("joint fill and payment".to_owned()),
+                    example, None, None,
+                )?;
             }
         }
         match row.kind {

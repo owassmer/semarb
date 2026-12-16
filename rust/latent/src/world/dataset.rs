@@ -1,6 +1,10 @@
 //! Examples on disk: every label a recording matured, written once, so that a step reads rows
 //! at the speed of the device and not at the speed of the fold that made them.
 //!
+//! Settlement disputes append withdrawals naming the exact rows in the
+//! writer's original order. A training cut sees just the withdrawals
+//! already recorded at that cut. Independent examples retain their place.
+//!
 //! A row is an [`Example`] exactly as the trainer takes it (its target, with every observation
 //! the target reads, and the cut it may train at) and, where available, the count table's forecast
 //! for the same order at issue. Nothing is derived on the way in or out:
@@ -154,6 +158,7 @@ pub struct Boundary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Extent {
     pub segments: u64,
+    /// Physical labels, including any withdrawn in a subsequent record.
     pub rows: u64,
     /// Whether its writer finished: the rows are every label of the recording it read, to the
     /// cut it read through. A set without this is a prefix a writer was still extending or
@@ -630,6 +635,34 @@ fn take_origin(c: &mut Cursor<'_>) -> Result<(Origin, u64), String> {
     Ok((origin, c.u64()?))
 }
 
+// A correction names the original physical label ordinal, its first
+// usable receipt and the later receipt withdrawing it. The row stays
+// sealed in place. No reordering of unrelated examples is possible.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Withdrawal {
+    row: u64,
+    usable: u64,
+    at: u64,
+}
+impl Withdrawal {
+    fn put(&self, out: &mut Vec<u8>) {
+        put_u64(out, self.row);
+        put_u64(out, self.usable);
+        put_u64(out, self.at);
+    }
+    fn take(c: &mut Cursor<'_>) -> Result<Self, String> {
+        let item = Self {
+            row: c.u64()?,
+            usable: c.u64()?,
+            at: c.u64()?,
+        };
+        if item.usable >= item.at {
+            return Err("withdrawal before a matured label".into());
+        }
+        Ok(item)
+    }
+}
+
 /// A segment being written: each text and each observation once, by the place it first came.
 struct Open {
     body: Vec<u8>,
@@ -1050,6 +1083,7 @@ struct Sealed {
     digest: [u8; 32],
     end: Boundary,
     rows: Vec<Row>,
+    withdrawals: Vec<Withdrawal>,
 }
 fn open_segment(bytes: &[u8]) -> Result<Sealed, String> {
     let (body, seal) = bytes
@@ -1065,6 +1099,7 @@ fn open_segment(bytes: &[u8]) -> Result<Sealed, String> {
     let mut observations = Vec::new();
     let mut programs = Vec::new();
     let mut rows = Vec::new();
+    let mut withdrawals = Vec::new();
     loop {
         match c.u8()? {
             0 => break,
@@ -1072,6 +1107,7 @@ fn open_segment(bytes: &[u8]) -> Result<Sealed, String> {
             2 => observations.push(Arc::new(take_observation(&mut c, &texts)?)),
             3 => rows.push(take_row(&mut c, &observations, &programs)?),
             4 => programs.push(take_program(&mut c)?),
+            5 => withdrawals.push(Withdrawal::take(&mut c)?),
             other => return Err(format!("{other} where a record's kind stands")),
         }
     }
@@ -1091,6 +1127,7 @@ fn open_segment(bytes: &[u8]) -> Result<Sealed, String> {
         digest,
         end,
         rows,
+        withdrawals,
     })
 }
 
@@ -1103,6 +1140,7 @@ struct Stated {
     digest: [u8; 32],
     end: Boundary,
     rows: u64,
+    withdrawals: Vec<Withdrawal>,
 }
 /// What a finished set states: its segments in order, its rows, the cut it read through.
 fn complete_bytes(segments: &[Stated], rows: u64, through: u64) -> Result<Vec<u8>, String> {
@@ -1116,6 +1154,14 @@ fn complete_bytes(segments: &[Stated], rows: u64, through: u64) -> Result<Vec<u8
         put_u64(&mut out, segment.end.through);
         out.extend_from_slice(&segment.end.prefix);
         put_u64(&mut out, segment.rows);
+    }
+    // The optional stream of withdrawal records is inside the seal.
+    // A reader that cannot interpret such a record rejects trailing bytes.
+    for (index, segment) in segments.iter().enumerate() {
+        for item in &segment.withdrawals {
+            put_u64(&mut out, len(index)?);
+            item.put(&mut out);
+        }
     }
     let seal: [u8; 32] = Sha256::digest(&out).into();
     out.extend_from_slice(&seal);
@@ -1139,6 +1185,9 @@ pub struct Writer {
     rows_per_segment: u64,
     open: Open,
     sealed: Vec<Stated>,
+    claims: BTreeMap<view::Key, Vec<(u64, u64)>>,
+    revoked: std::collections::BTreeSet<u64>,
+    withdrawals: Vec<Withdrawal>,
     rows: u64,
     /// Time spent writing rows and sealing segments.
     spent_ns: u128,
@@ -1156,6 +1205,9 @@ impl Writer {
             origin,
             rows_per_segment,
             sealed: Vec::new(),
+            claims: BTreeMap::new(),
+            revoked: std::collections::BTreeSet::new(),
+            withdrawals: Vec::new(),
             rows: 0,
             spent_ns: 0,
         })
@@ -1178,11 +1230,68 @@ impl Writer {
         self.spent_ns += started.elapsed().as_nanos();
         Ok(())
     }
+    /// Keep the exact settlement dependencies of an example until a
+    /// correction arrives. An award never withdraws the independent fill.
+    pub fn write_scoped(
+        &mut self,
+        example: &Example,
+        table: Option<Reference>,
+        claims: &[view::Key],
+    ) -> Result<(), String> {
+        let scoped = match &example.target {
+            Target::Reading(_) => claims.len() == 1,
+            Target::Native { domain, .. } => domain.scope.iter().map(|o| &o.listing).eq(claims),
+            Target::Scalar { query, .. } => {
+                query.measure == Measure::Settlement
+                    && claims == std::slice::from_ref(&query.observation.listing)
+            }
+            Target::Fill { .. } | Target::Decision(_) => false,
+        };
+        if claims.is_empty() || !scoped {
+            return Err("a settlement dependency requires a scoped settlement target".into());
+        }
+        let row = self.rows;
+        self.write(example, table)?;
+        for claim in claims {
+            self.claims
+                .entry(claim.clone())
+                .or_default()
+                .push((row, example.usable));
+        }
+        Ok(())
+    }
+
+    /// Record a claim withdrawal at the receipt that revealed it. Several
+    /// claims of the same joint question can withdraw that question only once.
+    pub fn withdraw(&mut self, claim: &view::Key, at: u64) -> Result<u64, String> {
+        if self.sealed.last().is_some_and(|s| s.end.through >= at)
+            || self
+                .claims
+                .get(claim)
+                .is_some_and(|rows| rows.iter().any(|(_, u)| *u >= at))
+        {
+            return Err("withdrawal outside the open evidence interval".into());
+        }
+        let mut n = 0;
+        if let Some(rows) = self.claims.remove(claim) {
+            for (row, usable) in rows {
+                if self.revoked.insert(row) {
+                    let item = Withdrawal { row, usable, at };
+                    self.open.body.push(5);
+                    item.put(&mut self.open.body);
+                    self.withdrawals.push(item);
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
     /// The writer has read the recording through `through` and written every label usable by
     /// it: where the open segment has its rows, it ends here. `prefix` gives the digest of the
     /// recording through that cut, and is asked only when a segment is sealed.
     pub fn cut(&mut self, through: u64, prefix: impl FnOnce() -> [u8; 32]) -> Result<(), String> {
-        if self.open.rows >= self.rows_per_segment {
+        if self.open.rows >= self.rows_per_segment || !self.withdrawals.is_empty() {
             let started = std::time::Instant::now();
             self.seal(Boundary {
                 through,
@@ -1196,19 +1305,35 @@ impl Writer {
         if self.sealed.last().is_some_and(|last| last.end.through >= end.through) {
             return Err("a segment ending at or before the one before it".into());
         }
+        if self.withdrawals.iter().any(|item| item.at > end.through) {
+            return Err("a withdrawal past the segment end".into());
+        }
         let segment = len(self.sealed.len())?;
         let next = Open::new(&self.origin, segment + 1)?;
         let open = std::mem::replace(&mut self.open, next);
         let rows = open.rows;
         let (digest, bytes) = open.seal(&end);
         publish(&self.dir, &segment_name(segment, SEALED), &bytes)?;
-        self.sealed.push(Stated { digest, end, rows });
+        let withdrawals = std::mem::take(&mut self.withdrawals);
+        self.sealed.push(Stated {
+            digest,
+            end,
+            rows,
+            withdrawals,
+        });
         Ok(())
     }
     /// Seal what is open and state the set complete through `through`, the last cut its
     /// writer read, where the recording's digest is `prefix`.
     pub fn finish(mut self, through: u64, prefix: [u8; 32]) -> Result<Extent, String> {
-        if self.open.rows > 0 {
+        if self
+            .sealed
+            .last()
+            .is_some_and(|last| last.end.through > through)
+        {
+            return Err("a set ending before a sealed segment".into());
+        }
+        if self.open.rows > 0 || !self.withdrawals.is_empty() {
             self.seal(Boundary { through, prefix })?;
         }
         publish(
@@ -1230,6 +1355,8 @@ pub struct Reader {
     origin: Origin,
     extent: Extent,
     segments: Vec<Stated>,
+    offsets: Vec<u64>,
+    withdrawn: BTreeMap<u64, Withdrawal>,
 }
 impl Reader {
     /// The set in `dir`: its sealed segments, numbered from zero with none missing, and whether
@@ -1274,7 +1401,7 @@ impl Reader {
             take_format(&mut c, "a statement of a set of examples")?;
             let rows = c.u64()?;
             let through = c.u64()?;
-            let segments = c.list(|c| {
+            let mut segments = c.list(|c| {
                 Ok(Stated {
                     digest: c.array()?,
                     end: Boundary {
@@ -1282,11 +1409,17 @@ impl Reader {
                         prefix: c.array()?,
                     },
                     rows: c.u64()?,
+                    withdrawals: Vec::new(),
                 })
             })?;
-            if !c.bytes.is_empty()
-                || len(segments.len())? != count
-                || segments.iter().map(|s| s.rows).sum::<u64>() != rows
+            while !c.bytes.is_empty() {
+                let index = c.usize()?;
+                let segment = segments.get_mut(index).ok_or("withdrawal outside the set")?;
+                segment.withdrawals.push(Withdrawal::take(&mut c)?);
+            }
+            if len(segments.len())? != count
+                || segments.last().is_some_and(|segment| segment.end.through > through)
+                || segments.iter().try_fold(0u64, |n, s| n.checked_add(s.rows)) != Some(rows)
             {
                 return Err("a finished set that is not the segments its writer stated".into());
             }
@@ -1302,6 +1435,7 @@ impl Reader {
                     digest: sealed.digest,
                     end: sealed.end,
                     rows: len(sealed.rows.len())?,
+                    withdrawals: sealed.withdrawals,
                 });
             }
             (None, segments)
@@ -1309,9 +1443,42 @@ impl Reader {
         if !segments.is_sorted_by(|before, after| before.end.through < after.end.through) {
             return Err("a set whose segments do not end in order".into());
         }
+        let mut withdrawn = BTreeMap::new();
+        let mut offsets = Vec::with_capacity(segments.len());
+        let mut start = 0u64;
+        let mut previous = None;
+        for (i, segment) in segments.iter().enumerate() {
+            offsets.push(start);
+            start = start
+                .checked_add(segment.rows)
+                .ok_or("example ordinal overflow")?;
+            if complete.is_some() && !segment.withdrawals.is_empty() {
+                let part = read(len(i)?)?;
+                if part.origin != origin
+                    || part.segment != len(i)?
+                    || part.end != segment.end
+                    || part.digest != segment.digest
+                    || part.withdrawals != segment.withdrawals
+                {
+                    return Err("withdrawals disagree with their sealed segment".into());
+                }
+            }
+            for item in &segment.withdrawals {
+                if item.row >= start
+                    || item.at > segment.end.through
+                    || previous.is_some_and(|cut| item.at <= cut)
+                    || withdrawn.insert(item.row, *item).is_some()
+                {
+                    return Err("out-of-order or repeated withdrawal".into());
+                }
+            }
+            previous = Some(segment.end.through);
+        }
         Ok(Self {
             dir: dir.to_path_buf(),
             origin,
+            offsets,
+            withdrawn,
             extent: Extent {
                 segments: count,
                 rows: segments.iter().map(|s| s.rows).sum(),
@@ -1355,9 +1522,38 @@ impl Reader {
             )),
         }
     }
-    /// The rows of one segment, in the order written, held to what the set states of it.
+    /// An inherited checkpoint that learned a subsequently withdrawn label
+    /// requires a new fit from an unaffected ancestor.
+    pub fn revises(&self, trained: u64, through: u64) -> bool {
+        self.withdrawn
+            .values()
+            .any(|w| w.usable <= trained && trained < w.at && w.at <= through)
+    }
+
+    /// Physical rows removed by recorded corrections.
+    pub fn withdrawals(&self) -> Result<u64, String> {
+        len(self.withdrawn.len())
+    }
+
+    /// The rows still supported at the end of this set, in the order written.
     pub fn segment(&self, segment: u64) -> Result<Vec<Row>, String> {
+        self.segment_at(
+            segment,
+            self.segments.last().ok_or("empty set")?.end.through,
+        )
+    }
+
+    /// Read a segment under exactly the determinations known at a cut.
+    /// A later correction cannot revise the evidence used for an earlier fit.
+    pub fn segment_at(&self, segment: u64, through: u64) -> Result<Vec<Row>, String> {
         let stated = self.stated(segment)?;
+        let known = match self.extent.complete {
+            Some(cut) => cut,
+            None => self.segments.last().ok_or("empty set")?.end.through,
+        };
+        if through > known || stated.end.through > through {
+            return Err("segment or fit cut outside the recorded prefix".into());
+        }
         let path = self.dir.join(segment_name(segment, SEALED));
         let bytes = fs::read(&path).map_err(|e| io(&path, e))?;
         let sealed = open_segment(&bytes).map_err(|why| format!("{}: {why}", path.display()))?;
@@ -1367,7 +1563,41 @@ impl Reader {
         if sealed.digest != stated.digest || sealed.end != stated.end || len(sealed.rows.len())? != stated.rows {
             return Err(format!("{}: not the segment its set states", path.display()));
         }
-        Ok(sealed.rows)
+        if sealed.withdrawals != stated.withdrawals {
+            return Err("withdrawal history differs from the set".into());
+        }
+        if self.withdrawn.is_empty() {
+            return Ok(sealed.rows);
+        }
+        let start = self.offsets[usize::try_from(segment).map_err(|_| "segment index")?];
+        let mut rows = Vec::with_capacity(sealed.rows.len());
+        for (place, row) in sealed.rows.into_iter().enumerate() {
+            if let Some(w) = self.withdrawn.get(&(start + len(place)?)) {
+                if row.example.usable != w.usable
+                    || !matches!(
+                        row.example.target,
+                        Target::Reading(_)
+                            | Target::Native { .. }
+                            | Target::Scalar {
+                                query: Query {
+                                    measure: Measure::Settlement,
+                                    ..
+                                },
+                                ..
+                            }
+                    )
+                {
+                    return Err(
+                        "withdrawal references a different maturity or independent row".into(),
+                    );
+                }
+                if w.at <= through {
+                    continue;
+                }
+            }
+            rows.push(row);
+        }
+        Ok(rows)
     }
 }
 
@@ -1878,6 +2108,82 @@ mod tests {
         // And a set is written once: a second writer on its directory is refused.
         assert!(Writer::create(&dir, origin(), 4).is_err());
         fs::remove_dir_all(&dir).expect("clear");
+    }
+
+    #[test]
+    fn withdrawals_preserve_as_of_reads_and_only_remove_dependent_targets() {
+        let dir = scratch("withdrawals");
+        let all = examples();
+        let (a, b) = (
+            (b"venue".to_vec(), b"a".to_vec()),
+            (b"venue".to_vec(), b"b".to_vec()),
+        );
+        let mut writer = Writer::create(&dir, origin(), 1).expect("create");
+        let (fill, reference) = &all[2];
+        assert!(writer
+            .write_scoped(fill, *reference, std::slice::from_ref(&a))
+            .is_err());
+        writer.write(fill, *reference).expect("independent fill");
+        let mut joint = examples().remove(3).0;
+        let Target::Native { domain, .. } = &mut joint.target else {
+            panic!("expected native")
+        };
+        Arc::make_mut(&mut domain.scope[0]).listing.clone_from(&a);
+        Arc::make_mut(&mut domain.scope[1]).listing.clone_from(&b);
+        let (reading, _) = &all[4];
+        assert!(writer
+            .write_scoped(&joint, None, std::slice::from_ref(&a))
+            .is_err());
+        writer
+            .write_scoped(&joint, None, &[a.clone(), b.clone()])
+            .unwrap();
+        writer
+            .write_scoped(reading, None, std::slice::from_ref(&a))
+            .unwrap();
+        writer
+            .write_scoped(reading, None, std::slice::from_ref(&b))
+            .unwrap();
+        assert!(writer.withdraw(&a, reading.usable).is_err());
+        writer.cut(11, || [1; 32]).unwrap();
+        let before = Reader::open(&dir).unwrap();
+        assert_eq!(writer.withdraw(&a, 12).unwrap(), 2);
+        assert_eq!(writer.withdraw(&a, 12).unwrap(), 0);
+        writer.cut(12, || [2; 32]).unwrap();
+        let incomplete = Reader::open(&dir).unwrap();
+        assert_eq!(incomplete.extent().complete, None);
+        assert_eq!(incomplete.segment(0).unwrap().len(), 2);
+        assert!(incomplete.segment(1).unwrap().is_empty());
+        assert_eq!(before.segment(0).unwrap().len(), 4);
+        assert!(before.segment_at(0, 12).is_err());
+        let mut replacement = examples().remove(4).0;
+        replacement.usable = 13;
+        writer
+            .write_scoped(&replacement, None, std::slice::from_ref(&a))
+            .unwrap();
+        assert_eq!(writer.withdraw(&b, 14).unwrap(), 1);
+        writer.finish(14, [3; 32]).unwrap();
+        let after = Reader::open(&dir).unwrap();
+        assert!(after.segment_at(0, 10).is_err());
+        assert_eq!(after.segment_at(0, 11).unwrap().len(), 4);
+        assert_eq!(after.segment_at(0, 12).unwrap().len(), 2);
+        let kept = after.segment(0).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(matches!(kept[0].example.target, Target::Fill { .. }));
+        assert_eq!(kept[0].table, *reference);
+        assert_eq!(after.segment(2).unwrap()[0].example.usable, 13);
+        assert!(after.revises(11, 12));
+        assert!(!after.revises(8, 14));
+        assert!(!after.revises(11, 11));
+        assert!(!after.revises(12, 13));
+        assert!(after.revises(12, 14));
+        assert!(!after.revises(14, 14));
+        assert_eq!(after.extent().rows, 5);
+        let path = dir.join(segment_name(1, SEALED));
+        let mut data = fs::read(&path).unwrap();
+        data.pop();
+        fs::write(&path, data).unwrap();
+        assert!(Reader::open(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::outcome::{
     credal::{CredalSet, OrderRef},
     forecast::{
         calibration::{Calibration, Design, Stratum},
-        Digest, Publication,
+        Digest, Disputes, Publication,
     },
 };
 use exact::name::{Agreement, Scoped};
@@ -59,6 +59,7 @@ pub struct Bound {
     receipt: u64,
     book: u64,
     stratum: Stratum,
+    support: Arc<BTreeSet<view::Key>>,
     ordinal: u64,
 }
 
@@ -66,12 +67,23 @@ pub struct Bound {
 pub struct Snapshot {
     pub citation: Option<Citation>,
     active: Vec<Arc<Bound>>,
+    trained_through: Option<u64>,
 }
 
 impl Snapshot {
-    pub fn applicable(&self, view: &Folded, now: u64) -> Vec<Arc<Bound>> {
+    /// The decision fold may have already consumed a withdrawal whose
+    /// asynchronous forecast publication has not reached this snapshot.
+    fn supported<'a>(&'a self, disputes: &'a Disputes) -> impl Iterator<Item = &'a Arc<Bound>> {
+        let invalid = self
+            .trained_through
+            .is_some_and(|cut| disputes.affects(cut));
         self.active
             .iter()
+            .filter(move |bound| !invalid && !disputes.disputed(&bound.support))
+    }
+
+    pub fn applicable(&self, view: &Folded, now: u64, disputes: &Disputes) -> Vec<Arc<Bound>> {
+        self.supported(disputes)
             .filter(|bound| {
                 if bound.receipt >= view.cut_u64() || now < bound.issued || now >= bound.until {
                     return false;
@@ -114,6 +126,7 @@ struct Ledger {
     issued: BTreeMap<Id, Question>,
     resolved: BTreeMap<Digest, Notice>,
     withdrawn: BTreeSet<Digest>,
+    invalid_models: BTreeSet<Digest>,
     dependents: BTreeMap<Stratum, BTreeSet<(u64, Id)>>,
 }
 
@@ -130,6 +143,7 @@ impl Ledger {
             issued: BTreeMap::new(),
             resolved: BTreeMap::new(),
             withdrawn: BTreeSet::new(),
+            invalid_models: BTreeSet::new(),
             dependents: BTreeMap::new(),
         })
     }
@@ -179,6 +193,9 @@ impl Ledger {
                 citation.questions + citation.outcomes + citation.censored + citation.withdrawals;
             match &row {
                 Publication::Issue(issue) => {
+                    if self.invalid_models.contains(&issue.model.weights_sha256) {
+                        return Err("reissued a withdrawn joint model".into());
+                    }
                     if issue.model.tape != self.tape || issue.chain == [0; 32] {
                         return Err("joint read belongs to another recording".into());
                     }
@@ -238,6 +255,7 @@ impl Ledger {
                         self.active.insert(
                             id,
                             Arc::new(Bound {
+                                support: self.calibration.support(&stratum)?,
                                 stratum,
                                 ordinal,
                                 order: read.orders[0].clone(),
@@ -283,6 +301,38 @@ impl Ledger {
                     self.finish((*action, *horizon_ns), row.evidence(), None)?;
                     self.calibration.observe(&row)?;
                     citation.censored += 1;
+                }
+                Publication::Invalidate {
+                    evidence,
+                    model,
+                    first,
+                    claim,
+                } => {
+                    if model.tape != self.tape
+                        || model.weights_sha256 == [0; 32]
+                        || *first > model.trained_through
+                        || model.trained_through >= *evidence
+                        || claim.0.is_empty()
+                        || claim.1.is_empty()
+                        || !self.invalid_models.insert(model.weights_sha256)
+                    {
+                        return Err("invalid or repeated model withdrawal".into());
+                    }
+                    if let Some((_, design)) = &self.design {
+                        if design.model.weights_sha256 == model.weights_sha256 {
+                            if &design.model != model {
+                                return Err(
+                                    "withdrawn model differs from the calibrated lineage".into()
+                                );
+                            }
+                            // A ledger has a single authenticated design.
+                            // Its issued trials remain gradeable as history.
+                            self.active.clear();
+                            self.dependents.clear();
+                            self.latest.clear();
+                        }
+                    }
+                    citation.withdrawals += 1;
                 }
                 Publication::Retract { settlement, .. } => {
                     let notice = self
@@ -347,6 +397,10 @@ impl Ledger {
         Snapshot {
             citation: self.citation,
             active: self.active.values().cloned().collect(),
+            trained_through: self
+                .design
+                .as_ref()
+                .map(|(_, plan)| plan.model.trained_through),
         }
     }
 }

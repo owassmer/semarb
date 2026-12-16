@@ -99,6 +99,7 @@ pub(super) struct FollowReport {
     pub last_seq: Option<u64>,
     pub writer: u64,
     pub trained_through: u64,
+    pub model_invalidated_at: Option<u64>,
     pub checkpoint_sha256: [u8; 32],
     pub prior_sha256: Option<[u8; 32]>,
     pub last_chain: Option<[u8; 32]>,
@@ -407,6 +408,7 @@ fn project(
 }
 
 struct FollowState {
+    finals: forecast::Finals,
     tracker: BusTracker,
     trainer: Trainer,
     model: Model,
@@ -542,7 +544,28 @@ impl FollowState {
         }
         self.grids.note(t);
         self.snapshots.clear();
-        let serving = self.tracker.current && cut > self.report.trained_through;
+        for (claim, first) in self.finals.advance(self.tracker.view(), t) {
+            if self.report.model_invalidated_at.is_none()
+                && first <= self.model.trained_through
+                && self.model.trained_through < cut
+            {
+                forecast::append(
+                    &mut self.writer,
+                    &Publication::Invalidate {
+                        evidence: cut,
+                        model: self.model.clone(),
+                        claim,
+                        first,
+                    },
+                )?;
+                self.writer.flush().map_err(|e| e.to_string())?;
+                self.report.issued_to_file += 1;
+                self.report.model_invalidated_at = Some(cut);
+            }
+        }
+        let serving = self.tracker.current
+            && cut > self.report.trained_through
+            && self.report.model_invalidated_at.is_none();
         self.panel.routes_mut().observe(&applied.receipt, &applied.outcome)?;
         self.orders(t, serving)?;
         if !serving {
@@ -823,6 +846,7 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
         ..FollowReport::default()
     };
     let mut state = FollowState {
+        finals: forecast::Finals::default(),
         tracker,
         trainer,
         model,

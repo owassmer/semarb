@@ -1,6 +1,8 @@
 //! The denominator belongs to a question at its actual evidence cut. Score
 //! only reads made before the observation; give paired errors on identical
 //! populations, rather than comparing a selective baseline to the full model.
+#[path = "grades.rs"]
+pub(super) mod grades;
 use super::benchmark::count;
 use exact::num::{Cmp, Q};
 use latent::world::{dataset::Reference, tick, Cell, Estimate, LessonScore, Measure, Query};
@@ -259,6 +261,12 @@ pub struct Score {
 #[derive(Default, Serialize)]
 pub struct Report {
     pub inspect_only: bool,
+    /// Grades removed on a correction, counted once even for multi-claim rows.
+    pub withdrawn_targets: u64,
+    pub withdrawn_rows: u64,
+    pub withdrawn_claims: u64,
+    pub refit_after_withdrawal: bool,
+    pub model_invalidated_at: Option<u64>,
     /// `examples`: the sealed segments and the rows of the set this run has written.
     pub rows: Option<(u64, u64)>,
     /// What sampling drew, where observations are drawn (`super::sample::Census`).
@@ -394,18 +402,25 @@ impl Report {
     /// score, uniform reference and spreads.
     pub fn add_lessons(&mut self, scores: BTreeMap<String, LessonScore>) -> Result<(), String> {
         for (task, score) in scores {
-            let lessons = u64::try_from(score.lessons).map_err(|_| "lesson count")?;
-            let nll = self.lesson_nll.entry(task.clone()).or_insert((0, 0.));
-            nll.0 += lessons;
-            nll.1 += score.nll;
-            let uniform = self.lesson_uniform.entry(task.clone()).or_insert((0, 0.));
-            uniform.0 += lessons;
-            uniform.1 += score.uniform;
-            self.lesson_spread
-                .entry(task)
-                .or_default()
-                .add(&score.spreads)?;
+            self.add_lesson(&task, &score)?;
         }
+        Ok(())
+    }
+    fn add_lesson(&mut self, task: &str, score: &LessonScore) -> Result<(), String> {
+        let lessons = u64::try_from(score.lessons).map_err(|_| "lesson count")?;
+        let nll = self.lesson_nll.entry(task.to_owned()).or_insert((0, 0.));
+        nll.0 += lessons;
+        nll.1 += score.nll;
+        let uniform = self
+            .lesson_uniform
+            .entry(task.to_owned())
+            .or_insert((0, 0.));
+        uniform.0 += lessons;
+        uniform.1 += score.uniform;
+        self.lesson_spread
+            .entry(task.to_owned())
+            .or_default()
+            .add(&score.spreads)?;
         Ok(())
     }
     pub fn score(
@@ -416,6 +431,13 @@ impl Report {
         table: Option<Reference>,
     ) -> Result<(), String> {
         let s = self.test.entry(label(q)).or_default();
+        if q.bounded().is_some() {
+            let Outcome::Scalar { value, .. } = outcome else {
+                return Err("fill for a bounded settlement".into());
+            };
+            grades::Fix::new(q, p, value)?.add(s);
+            return Ok(());
+        }
         let one_in = match &q.action {
             Some(a) => a.one_in,
             None => q.observation.one_in,
@@ -434,23 +456,6 @@ impl Report {
         let target = f64::from(y);
         if !target.is_finite() || p.fill.is_some() {
             return Err("invalid scalar score".into());
-        }
-        if let Some(full) = q.bounded() {
-            let anchors = q.anchors();
-            let p = (p.mean / f64::from(full)).clamp(f64::EPSILON, 1. - f64::EPSILON);
-            let normalized = target / f64::from(full);
-            if !(0.0..=1.0).contains(&normalized) {
-                return Err("observed fix outside declared support".into());
-            }
-            s.bounded_n += 1;
-            s.bounded_sum_squared_error += (normalized - p).powi(2);
-            s.bounded_log_score -= normalized * p.ln() + (1. - normalized) * (1. - p).ln();
-            for (pair, anchor) in s.bounded_mean.iter_mut().zip(anchors) {
-                if let Some(a) = anchor {
-                    pair.add(normalized, p, f64::from(a / full), one_in);
-                }
-            }
-            return Ok(());
         }
         // A read of a price, in its frame: steps of the grid from its quote.
         let law = p.law.ok_or("a read of a price with no law")?;

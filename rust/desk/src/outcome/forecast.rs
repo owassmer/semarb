@@ -10,11 +10,61 @@ use exact::{
 use intake::{forecast::number as parse_ratio, order_wire::format_ratio};
 use latent::world::{Award, Native, Observation, Trainer};
 use serde::{Deserialize, Serialize};
-use std::{io::Write, sync::Arc};
+use std::{collections::BTreeMap, io::Write, sync::Arc};
 use view::Key;
 
 pub mod calibration;
 pub mod reader;
+
+/// A delivery's first final grade is the one that could have entered
+/// training. Repeating that price does not repair a subsequent dispute.
+#[derive(Default)]
+pub struct Finals {
+    accepted: BTreeMap<Key, u64>,
+    pub disputes: Arc<Disputes>,
+}
+
+/// Immutable receipt-local exclusions for coefficients frozen earlier.
+/// The live decision can observe a dispute before the spool has caught up.
+#[derive(Clone, Default)]
+pub struct Disputes(BTreeMap<Key, (u64, u64)>);
+
+impl Disputes {
+    pub fn affects(&self, cut: u64) -> bool {
+        self.0.values().any(|&(first, at)| first <= cut && cut < at)
+    }
+
+    fn disputed(&self, support: &std::collections::BTreeSet<Key>) -> bool {
+        self.0.keys().any(|key| support.contains(key))
+    }
+}
+
+impl Finals {
+    pub fn advance(&mut self, view: &view::View, t: &view::Transition) -> Vec<(Key, u64)> {
+        let mut withdrawn = Vec::new();
+        for event in t.events() {
+            if let view::Event::Determination { listing, .. }
+            | view::Event::SettlementFinalized { listing } = event
+            {
+                let Some(fix) = view.payout_fix(listing) else {
+                    continue;
+                };
+                let key = view::scoped_key(listing.id());
+                if fix.disputed {
+                    if let Some(first) = self.accepted.remove(&key) {
+                        Arc::make_mut(&mut self.disputes)
+                            .0
+                            .insert(key.clone(), (first, t.cut));
+                        withdrawn.push((key, first));
+                    }
+                } else if !fix.preliminary {
+                    self.accepted.entry(key).or_insert(t.cut);
+                }
+            }
+        }
+        withdrawn
+    }
+}
 
 pub type Digest = [u8; 32];
 pub const CELLS: [(bool, bool); 4] = [(true, true), (true, false), (false, true), (false, false)];
@@ -351,6 +401,14 @@ pub enum Publication {
         horizon_ns: u64,
         label: Digest,
     },
+    /// A final award in the frozen training prefix was withdrawn.
+    #[serde(rename = "whole_paid.invalidate")]
+    Invalidate {
+        evidence: u64,
+        model: Model,
+        claim: Key,
+        first: u64,
+    },
     #[serde(rename = "whole_paid.retract")]
     Retract { evidence: u64, settlement: Digest },
 }
@@ -361,6 +419,7 @@ impl Publication {
             Self::Issue(issue) => issue.evidence,
             Self::Outcome { evidence, .. }
             | Self::Censored { evidence, .. }
+            | Self::Invalidate { evidence, .. }
             | Self::Retract { evidence, .. } => *evidence,
         }
     }

@@ -13,6 +13,7 @@ use intake::{forecast::number, order_wire::format_ratio};
 use proposer::qmath::{q_div, q_floor_on_grid, q_outward_pinsker_tv};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use view::Key;
 
 /// A release may authorize this specific transport hypothesis. Its evidence
@@ -106,6 +107,7 @@ fn grid() -> PosMag {
 struct Population {
     rank: u64,
     seen: BTreeSet<Key>,
+    support: Arc<BTreeSet<Key>>,
     pending: Option<Question>,
     trials: u64,
     hits: [u64; 4],
@@ -187,6 +189,7 @@ impl Population {
 
 struct Trial {
     key: Stratum,
+    claim: Key,
     at: u64,
     prediction: [Q; 4],
     fill: Option<(Digest, bool)>,
@@ -236,6 +239,7 @@ impl Calibration {
             }
             let trial = Trial {
                 key,
+                claim: subject.listing.clone(),
                 at: issue.evidence,
                 prediction,
                 fill: None,
@@ -247,6 +251,13 @@ impl Calibration {
             cell.pending = Some(id);
         }
         Ok(read)
+    }
+
+    pub(super) fn support(&self, key: &Stratum) -> Result<Arc<BTreeSet<Key>>, String> {
+        self.cells
+            .get(key)
+            .map(|c| Arc::clone(&c.support))
+            .ok_or_else(|| "missing calibrated cohort".into())
     }
 
     pub fn affected(&self, settlement: &Digest) -> BTreeSet<Stratum> {
@@ -262,6 +273,9 @@ impl Calibration {
     /// execution witness remains immutable when the award is corrected.
     pub fn observe(&mut self, row: &Publication) -> Result<(), String> {
         let (id, fill, hit) = match row {
+            Publication::Invalidate { .. } => {
+                return Err("a model withdrawal is not an outcome".into())
+            }
             Publication::Issue(_) => return Err("enrol a forecast before scoring it".into()),
             Publication::Censored {
                 action, horizon_ns, ..
@@ -296,6 +310,9 @@ impl Calibration {
                         cell.hits[k] = cell.hits[k]
                             .checked_sub(1)
                             .ok_or("repeated joint retraction")?;
+                        if !Arc::make_mut(&mut cell.support).remove(&trial.claim) {
+                            return Err("missing award in calibrated cohort".into());
+                        }
                         cell.unresolved += 1;
                         cell.bound = None;
                         if row.evidence() < trial.at {
@@ -331,6 +348,9 @@ impl Calibration {
         trial.at = row.evidence();
         trial.fill = fill;
         if let Some((settlement, k)) = hit {
+            if !Arc::make_mut(&mut cell.support).insert(trial.claim.clone()) {
+                return Err("duplicate award in calibrated cohort".into());
+            }
             self.labels.entry(settlement).or_default().push((id, k));
         }
         Ok(())

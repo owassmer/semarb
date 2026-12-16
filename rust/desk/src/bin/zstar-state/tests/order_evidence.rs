@@ -10,6 +10,16 @@ use std::io::Read;
 type Test<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn with_orders(root: &Path) -> Test<(u64, u64)> {
+    order_path(root, None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Conflict {
+    Training,
+    HeldOut,
+}
+
+fn order_path(root: &Path, dispute: Option<Conflict>) -> Test<(u64, u64)> {
     let source = root.join("published");
     let offset = recording(&source, true)?;
     let mut input = TapeReader::open(&source)?;
@@ -34,10 +44,10 @@ fn with_orders(root: &Path) -> Test<(u64, u64)> {
             StorageClass::Permanent,
         )])?;
         if seq == offset || seq == offset + 2 {
-            let Record::Frame { payload, .. } = receipt.record else {
+            let Record::Frame { payload, .. } = &receipt.record else {
                 return Err("expected a declaration".into());
             };
-            let declaration: Value = serde_json::from_slice(&payload)?;
+            let declaration: Value = serde_json::from_slice(payload)?;
             // First span a complete horizon, then reset the epoch while
             // the next trials are still open. Only the first set can score.
             for (frame, sequence, delay) in [
@@ -72,6 +82,45 @@ fn with_orders(root: &Path) -> Test<(u64, u64)> {
         }
         if seq == offset + 1 {
             through = writer.next_seq().0 - 1;
+        }
+        if (dispute == Some(Conflict::HeldOut) && seq == offset + 3)
+            || (dispute == Some(Conflict::Training) && seq == offset + 1)
+        {
+            let Record::Frame {
+                origin,
+                channel,
+                payload,
+                ..
+            } = &receipt.record
+            else {
+                return Err("expected a market determination".into());
+            };
+            let mut disputed: Value = serde_json::from_slice(payload)?;
+            assert_eq!(disputed["market"]["result"], "yes");
+            disputed["market"]["result"] = Value::from("no");
+            disputed["market"]["settlement_value_dollars"] = Value::from("0.0000");
+            for (delay, bytes) in [
+                (1, payload.clone()),
+                (2, serde_json::to_vec(&disputed)?),
+                (3, payload.clone()),
+            ] {
+                writer.append_batch_stamped(vec![(
+                    Stamp {
+                        wall_ns: receipt.stamp.wall_ns + delay,
+                        monotonic_ns: receipt.stamp.monotonic_ns + delay,
+                    },
+                    Record::Frame {
+                        stream_id: 1,
+                        origin: origin.clone(),
+                        channel: channel.clone(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload: bytes,
+                    },
+                    StorageClass::Permanent,
+                )])?;
+            }
         }
         end = writer.next_seq().0 - 1;
     }
@@ -115,7 +164,7 @@ fn consume(tape: &Path, spool: PathBuf, rows: &[Publication]) -> Test<()> {
             Publication::Issue(_) => 0,
             Publication::Outcome { .. } => 1,
             Publication::Censored { .. } => 2,
-            Publication::Retract { .. } => 3,
+            Publication::Invalidate { .. } | Publication::Retract { .. } => 3,
         };
         counts[k] += 1;
         if rows
@@ -148,11 +197,25 @@ fn consume(tape: &Path, spool: PathBuf, rows: &[Publication]) -> Test<()> {
 
 #[test]
 fn joined_order_forecasts_equal_offline_through_repair() -> Test<()> {
+    compare_order_paths(None)
+}
+
+#[test]
+fn a_disputed_out_of_sample_payment_retracts_once_on_live_and_repaired_paths() -> Test<()> {
+    compare_order_paths(Some(Conflict::HeldOut))
+}
+
+#[test]
+fn withdrawal_from_a_frozen_training_prefix_ends_serving_before_the_next_book() -> Test<()> {
+    compare_order_paths(Some(Conflict::Training))
+}
+
+fn compare_order_paths(dispute: Option<Conflict>) -> Test<()> {
     let root =
         std::env::temp_dir().join(format!("order-reads-{}", tape::clock::now().monotonic_ns));
     fs::create_dir(&root)?;
     let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
-    let (through, end) = with_orders(&root)?;
+    let (through, end) = order_path(&root, dispute)?;
     let tape = root.join("tape");
     let mut fit = options(&root, &reader, "train", 0);
     fit.end = Some(through);
@@ -163,22 +226,68 @@ fn joined_order_forecasts_equal_offline_through_repair() -> Test<()> {
     serve.end = Some(end);
     replay::run(serve)?;
     let baseline = publications(&fs::read(root.join("serve.reads"))?)?;
-    assert!(
-        baseline.iter().any(|r| matches!(r, Publication::Issue(_))),
-        "no prospective joint order reads"
-    );
-    assert!(
-        baseline
+    if dispute == Some(Conflict::Training) {
+        let [Publication::Invalidate {
+            model,
+            evidence,
+            first,
+            ..
+        }] = baseline.as_slice()
+        else {
+            return Err("the original checkpoint issued after losing training support".into());
+        };
+        assert_eq!(model.trained_through, through);
+        assert_eq!(through, *first);
+        assert_eq!(*evidence, through + 2);
+        let report: Value = serde_json::from_slice(&fs::read(root.join("serve.json"))?)?;
+        assert_eq!(report["predictions"], 0);
+        assert_eq!(report["model_invalidated_at"], *evidence);
+    } else {
+        assert!(!baseline
             .iter()
-            .any(|r| matches!(r, Publication::Outcome { .. })),
-        "no paired execution and payment evidence"
+            .any(|r| matches!(r, Publication::Invalidate { .. })));
+        assert!(
+            baseline.iter().any(|r| matches!(r, Publication::Issue(_))),
+            "no prospective joint order reads"
+        );
+        assert!(
+            baseline
+                .iter()
+                .any(|r| matches!(r, Publication::Outcome { .. })),
+            "no paired execution and payment evidence"
+        );
+        assert!(
+            baseline
+                .iter()
+                .any(|r| matches!(r, Publication::Censored { .. })),
+            "book reset must censor pending observations"
+        );
+    }
+    let revoked: Vec<_> = baseline
+        .iter()
+        .filter_map(|row| {
+            if let Publication::Retract { settlement, .. } = row {
+                Some(*settlement)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        revoked.len(),
+        usize::from(dispute == Some(Conflict::HeldOut))
     );
-    assert!(
-        baseline
-            .iter()
-            .any(|r| matches!(r, Publication::Censored { .. })),
-        "book reset must censor pending observations"
-    );
+    if dispute == Some(Conflict::HeldOut) {
+        assert!(baseline.iter().any(|row| matches!(row, Publication::Outcome { settlement, .. } if settlement == &revoked[0])));
+        let report: Value = serde_json::from_slice(&fs::read(root.join("serve.json"))?)?;
+        assert_eq!(report["withdrawn_claims"], 1);
+        assert_eq!(report["joint_orders"]["determinations"], 0);
+        assert!(report["test"]
+            .as_object()
+            .ok_or("test results")?
+            .values()
+            .any(|score| score.get("fill").is_some()));
+    }
     consume(&tape, root.join("serve.reads"), &baseline)?;
     let capacity = ring_holding(&tape)?;
     fs::remove_dir_all(tape.join(intake::ops::DIR))?;

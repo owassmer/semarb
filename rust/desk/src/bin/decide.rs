@@ -65,7 +65,7 @@ use view::{
     QuoteGuard, View,
 };
 
-use desk::outcome::forecast::reader as zstar;
+use desk::outcome::forecast::{reader as zstar, Disputes, Finals};
 #[path = "decide/amounts.rs"]
 mod amounts;
 #[path = "decide/attachment.rs"]
@@ -591,6 +591,7 @@ struct EvidenceRef<'a> {
     routes: RoundTrips,
     rewards: &'a Rewards,
     sleeves: &'a SleeveLedger,
+    disputes: &'a Disputes,
     zstar_reads: Option<&'a zstar::Snapshot>,
     digest: [u8; 32],
 }
@@ -618,6 +619,7 @@ impl Evidence {
             routes: self.routes.clone(),
             rewards: &self.rewards,
             sleeves: &self.sleeves,
+            disputes: &self.disputes,
             zstar_reads: None,
             digest: self.digest,
         }
@@ -847,7 +849,7 @@ fn prepare_at(
     let zstar_history = evidence.zstar_reads.and_then(|r| r.citation);
     let zstar = match evidence.zstar_reads {
         Some(source) if evidence.sleeves.is_active(Sleeve::ZStarLatent) =>
-            source.applicable(view, issued.monotonic_ns),
+            source.applicable(view, issued.monotonic_ns, evidence.disputes),
         Some(_) | None => Vec::new(),
     };
     let zstar_law_count: usize = zstar.iter().map(|b| b.constraints.laws.len()).sum();
@@ -1636,6 +1638,7 @@ fn lowered_summary(census: &Value, totals: &Totals, lowered: &LoweredJointRelati
 /// stretches of the tape they do not cover. A decision is a pure function of the view at its
 /// own cut and of this; this is a pure function of the tape through `cut` and the gaps.
 struct Evidence {
+    disputes: Arc<Disputes>,
     heads: Option<Heads>,
     cut: u64,
     /// Ring ranges recovered from durable history, without dropping their evidence.
@@ -1677,6 +1680,7 @@ struct Checkpoint {
 /// The meaning fence, path-dependent observations and custody attribution
 /// paired with the local ledger. A market-only read reuses the same fence.
 struct Tally {
+    finals: Finals,
     heads: Option<Heads>,
     reset_market: bool,
     policy_run: Option<(u64, u64)>,
@@ -1711,6 +1715,7 @@ impl Tally {
 
     fn new(meaning: Meaning) -> Result<Self, String> {
         Ok(Self {
+            finals: Finals::default(),
             heads: None,
             reset_market: true,
             policy_run: None,
@@ -1881,6 +1886,7 @@ impl Tally {
         }
         self.sleeves.observe_receipt(receipt, step.cut, self.policy_run)?;
         self.prediction.apply(receipt, view, step)?;
+        self.finals.advance(&view.view, &step.transition);
         self.sleeves.observe_step(&view.view, step);
         self.cut = self.prediction.next();
         Ok(())
@@ -1964,6 +1970,7 @@ impl Tally {
             routes,
             rewards: &self.prediction.rewards,
             sleeves: &self.sleeves,
+            disputes: &self.finals.disputes,
             zstar_reads,
             digest,
         })
@@ -1981,6 +1988,7 @@ impl Tally {
         let census = Self::census(census, pin);
         let lowered = Arc::clone(publication.snapshot());
         Ok(Evidence {
+            disputes: Arc::clone(&self.finals.disputes),
             cut: self.cut,
             gaps: self.gaps.clone(),
             heads: self.heads,

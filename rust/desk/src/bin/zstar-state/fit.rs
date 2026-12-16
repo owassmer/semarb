@@ -187,7 +187,7 @@ fn matured(set: &Reader) -> Result<Vec<u64>, String> {
     let mut stamps = Vec::new();
     let mut latest = 0u64;
     for segment in 0..set.extent().segments {
-        for row in set.segment(segment)? {
+        for row in set.segment_at(segment, set.boundary(segment)?.through)? {
             if let Target::Scalar { query, .. } | Target::Fill { query, .. } = &row.example.target {
                 let at = query
                     .observation
@@ -271,15 +271,24 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
     let mut resumed = None;
     let mut trainer = match &options.resume {
         Some(checkpoint) => {
-            let (trainer, digest) = Trainer::resume(&options.reader, device, checkpoint)?;
+            let (trainer, digest) = Trainer::resume(&options.reader, device.clone(), checkpoint)?;
             let lineage = trainer.lineage();
             let cut = lineage.through.ok_or("checkpoint without cut")?;
             if cut > through {
                 return Err("checkpoint trained past the training evidence".into());
             }
             set.check_prefix(digest, cut, lineage.prefix)?;
-            resumed = Some(digest);
-            trainer
+            if set.revises(cut, through) {
+                // No subtraction of a loss can undo all subsequent Adam steps.
+                // Retain the architecture and prior, relearn from the clean origin.
+                split["retrained_after_withdrawal"] = json!(cut);
+                let mut fresh = Trainer::new(&options.reader, device, lineage.architecture)?;
+                fresh.set_prior(lineage.prior);
+                fresh
+            } else {
+                resumed = Some(digest);
+                trainer
+            }
         }
         None => Trainer::new(&options.reader, device, options.architecture)?,
     };
@@ -304,6 +313,7 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
     }
     let mut report = Report {
         rows: Some((segments, set.extent().rows)),
+        withdrawn_rows: set.withdrawals()?,
         ..Report::default()
     };
     // Every held-out row scored by the weights before any step, as the trained weights score
@@ -321,7 +331,7 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
         std::thread::spawn(move || {
             for _ in 0..epochs {
                 for segment in 0..segments {
-                    if tx.send(set.segment(segment)).is_err() {
+                    if tx.send(set.segment_at(segment, through)).is_err() {
                         return;
                     }
                 }

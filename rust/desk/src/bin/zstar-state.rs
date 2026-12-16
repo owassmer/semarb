@@ -415,13 +415,15 @@ fn census_report(dir: &std::path::Path) -> Result<serde_json::Value, String> {
             rows += 1;
         }
     }
-    if rows != set.extent().rows {
+    let withdrawn = set.withdrawals()?;
+    if rows.checked_add(withdrawn) != Some(set.extent().rows) {
         return Err("a set whose segments do not hold the rows it states".into());
     }
     let origin = set.origin();
     Ok(serde_json::json!({
         "segments": set.extent().segments,
         "rows": rows,
+        "withdrawn_rows": withdrawn,
         "complete_through": set.extent().complete,
         "weights_checkpoint": origin.checkpoint,
         "weights_steps": origin.steps,

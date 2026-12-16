@@ -1,4 +1,5 @@
 use super::observed::{latency::Routes, Action, ActionId, Emitted, Fold, Grid, Kind, Table};
+use super::score::grades::{Credit, Fix, Grades, Series};
 use super::{
     sample::{Draw, Sampler},
     score::{label, Filled, Outcome, Report},
@@ -143,6 +144,132 @@ fn run_batch(
     Ok(())
 }
 
+/// A training pass whose labels were withdrawn before its requested cut
+/// must replay the same prefix without those targets. It cannot take a
+/// negative step to undo all later optimizer and recurrent state changes.
+struct Refit {
+    prefix: [u8; 32],
+    removed: BTreeMap<Key, (u64, u64)>,
+}
+
+impl Refit {
+    fn inherited(&self, cut: u64) -> bool {
+        self.removed
+            .values()
+            .any(|&(first, at)| first <= cut && cut < at)
+    }
+}
+
+impl Run {
+    fn revise(&mut self, view: &view::View, t: &Transition) -> Result<(), String> {
+        for (claim, first) in self.finals.advance(view, t) {
+            self.report.withdrawn_claims += 1;
+            if let Some(trained_through) = self.report.trained_through.filter(|&cut| {
+                self.report.model_invalidated_at.is_none() && first <= cut && cut < t.cut
+            }) {
+                let model = desk::outcome::forecast::Model {
+                    tape: self.tape,
+                    trained_through,
+                    weights_sha256: self
+                        .report
+                        .checkpoint_sha256
+                        .ok_or("missing model digest")?,
+                    prior_sha256: self.report.prior_sha256,
+                };
+                let invalidation = desk::outcome::forecast::Publication::Invalidate {
+                    evidence: t.cut,
+                    model,
+                    claim: claim.clone(),
+                    first,
+                };
+                actions::publish(&mut self.writer, &mut self.report, &invalidation)?;
+                self.report.model_invalidated_at = Some(t.cut);
+            }
+            self.removed.insert(claim.clone(), (first, t.cut));
+            self.grades.withdraw(&mut self.report, &claim)?;
+            if let Some(rows) = &mut self.rows {
+                self.report.withdrawn_rows += rows.withdraw(&claim, t.cut)?;
+            }
+            if let Some(factors) = self.native_of.get(&claim) {
+                for keys in factors {
+                    if let Some(joint) = self.natives.get_mut(keys) {
+                        for (key, paid) in keys.iter().zip(&mut joint.paid) {
+                            if key == &claim {
+                                *paid = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Preserve every observation. Only the dependent target is revisable.
+    fn award(
+        &mut self,
+        claims: &[Key],
+        series: Series,
+        example: Example,
+        table: Option<Reference>,
+        estimate: Option<Estimate>,
+    ) -> Result<(), String> {
+        let usable = example.usable;
+        if self.refit.as_ref().is_some_and(|refit| {
+            claims.iter().any(|key| {
+                refit
+                    .removed
+                    .get(key)
+                    .is_some_and(|&(first, at)| first <= usable && usable < at)
+            })
+        }) {
+            return Ok(());
+        }
+        let credit = if let Some(rows) = &mut self.rows {
+            rows.write_scoped(&example, table, claims)?;
+            Credit::Example
+        } else if self.options.through.is_some_and(|cut| usable <= cut) {
+            self.queue.push(example);
+            Credit::Example
+        } else {
+            match (&example.target, estimate) {
+                (Target::Scalar { query, value, .. }, Some(p)) => {
+                    Credit::Prediction(Fix::new(query, p, *value)?)
+                }
+                (Target::Reading(lesson), None) => {
+                    let observed = record_seq(&lesson.evidence)?;
+                    if self.report.model_invalidated_at.is_none()
+                        && self
+                            .report
+                            .trained_through
+                            .is_some_and(|cut| observed > cut)
+                    {
+                        let mut scores = self
+                            .trainer()?
+                            .lesson_scores(std::slice::from_ref(lesson))?;
+                        let score = scores.remove(&lesson.choice.task);
+                        if !scores.is_empty() {
+                            return Err("lesson scored on another task".into());
+                        }
+                        match score {
+                            Some(score) => Credit::Reading(score),
+                            None => Credit::Example,
+                        }
+                    } else {
+                        Credit::Overlap
+                    }
+                }
+                (Target::Native { .. } | Target::Scalar { .. }, None) => Credit::Overlap,
+                (Target::Native { .. } | Target::Reading(_), Some(_))
+                | (Target::Fill { .. } | Target::Decision(_), _) => {
+                    return Err("non-settlement grade".into())
+                }
+            }
+        };
+        self.grades.record(&mut self.report, claims, series, credit)
+    }
+}
+
 struct Run {
     options: Options,
     engine: Engine,
@@ -168,7 +295,10 @@ struct Run {
     snapshots: BTreeMap<(String, Key, Option<u64>), Arc<Observation>>,
     fixing: BTreeMap<Key, Pending>,
     listing_read: BTreeMap<Key, Pending>,
-    fixed: BTreeSet<Key>,
+    finals: desk::outcome::forecast::Finals,
+    removed: BTreeMap<Key, (u64, u64)>,
+    grades: Grades,
+    refit: Option<Refit>,
     tape: [u8; 32],
     chain: [u8; 32],
     joint_orders: super::joint::Panel,
@@ -182,7 +312,7 @@ struct Run {
     /// states, and the lessons its settlements teach. A run without it labels each claim alone.
     one: Option<SystemOne>,
     /// Lessons waiting for the cut they may train at.
-    waiting: Vec<(u64, Arc<Lesson>)>,
+    waiting: Vec<(u64, Key, Arc<Lesson>)>,
     /// The venue each listing was declared by.
     declared_by: BTreeMap<Key, String>,
     /// Factors of rows System One has lowered whose claims have not all settled, by their
@@ -443,7 +573,7 @@ impl Run {
             .report
             .trained_through
             .is_some_and(|c| query.observation.cut > c);
-        let estimate = if test {
+        let estimate = if test && self.report.model_invalidated_at.is_none() {
             let p = self.trainer()?.predict(std::slice::from_ref(&query))?[0];
             self.spool(&query, p, table, None)?;
             Some(p)
@@ -512,6 +642,19 @@ impl Run {
             return Ok(());
         }
         let y = value(exact)?;
+        if p.query.measure == Measure::Settlement {
+            let name = label(&p.query);
+            let claim = p.query.observation.listing.clone();
+            let example = Example {
+                usable,
+                target: Target::Scalar {
+                    query: p.query,
+                    value: y,
+                    cell,
+                },
+            };
+            return self.award(&[claim], Series::Target(name), example, p.table, p.estimate);
+        }
         *self.report.targets.entry(label(&p.query)).or_default() += 1;
         if let Some(rows) = &mut self.rows {
             let example = Example {
@@ -553,23 +696,32 @@ impl Run {
         };
         let started = std::time::Instant::now();
         one.apply_transition(view, t.events())?;
-        for lesson in one.take_lessons() {
+        for (claim, lesson) in one.take_scoped_lessons() {
             let usable = lesson_usable(&lesson)?;
-            self.waiting.push((usable, Arc::new(lesson)));
+            self.waiting.push((usable, claim, Arc::new(lesson)));
         }
         self.report.system_one_ns += started.elapsed().as_nanos();
         let cut = t.cut;
         let mut ready = Vec::new();
-        self.waiting.retain(|(usable, lesson)| {
-            if *usable <= cut {
-                ready.push((*usable, Arc::clone(lesson)));
+        self.waiting.retain(|(usable, claim, lesson)| {
+            if view.payout_fixes().get(claim).is_some_and(|fix| fix.disputed) {
+                false
+            } else if *usable <= cut {
+                ready.push((*usable, claim.clone(), Arc::clone(lesson)));
                 false
             } else {
                 true
             }
         });
-        for (usable, lesson) in ready {
-            self.teach(lesson, usable)?;
+        for (usable, claim, lesson) in ready {
+            if self.previous.is_none_or(|c| usable > c) {
+                let task = lesson.choice.task.clone();
+                let example = Example {
+                    usable,
+                    target: Target::Reading(lesson),
+                };
+                self.award(&[claim], Series::Lesson(task), example, None, None)?;
+            }
         }
         Ok(())
     }
@@ -670,7 +822,12 @@ impl Run {
     }
     /// A claim settled on `paid` a contract: every factor it is in learns it, and one whose
     /// claims have all settled is a label, its rows marked by whether they are what was paid.
-    fn joint_settled(&mut self, key: &Key, paid: &exact::num::Q, usable: u64) -> Result<(), String> {
+    fn joint_settled(
+        &mut self,
+        key: &Key,
+        paid: &exact::num::Q,
+        usable: u64,
+    ) -> Result<(), String> {
         let factors: Vec<Vec<Key>> = self.native_of.get(key).into_iter().flatten().cloned().collect();
         for keys in factors {
             let Some(joint) = self.natives.get_mut(&keys) else {
@@ -753,43 +910,7 @@ impl Run {
                     compatible,
                 },
             };
-            *self.report.targets.entry("joint rows".to_owned()).or_default() += 1;
-            if let Some(rows) = &mut self.rows {
-                rows.write(&example, None)?;
-            } else if self.options.through.is_some_and(|c| usable <= c) {
-                self.queue.push(example);
-            } else {
-                self.report.overlap_with_training += 1;
-            }
-        }
-        Ok(())
-    }
-    fn teach(&mut self, lesson: Arc<Lesson>, usable: u64) -> Result<(), String> {
-        if self.previous.is_some_and(|c| usable <= c) {
-            return Ok(());
-        }
-        let evidence = record_seq(&lesson.evidence)?;
-        *self
-            .report
-            .lessons
-            .entry(lesson.choice.task.clone())
-            .or_default() += 1;
-        if let Some(rows) = &mut self.rows {
-            let example = Example {
-                usable,
-                target: Target::Reading(lesson),
-            };
-            rows.write(&example, None)?;
-        } else if self.options.through.is_some_and(|c| usable <= c) {
-            self.queue.push(Example {
-                usable,
-                target: Target::Reading(lesson),
-            });
-        } else if self.report.trained_through.is_some_and(|c| evidence > c) {
-            let scores = self.trainer()?.lesson_scores(std::slice::from_ref(&lesson))?;
-            self.report.add_lessons(scores)?;
-        } else {
-            self.report.lessons_in_training_evidence += 1;
+            self.award(&keys, Series::Target("joint rows".to_owned()), example, None, None)?;
         }
         Ok(())
     }
@@ -1019,6 +1140,7 @@ impl Run {
         self.grids.note(t);
         self.history.advance(folded, t)?;
         self.report.history_ns += started.elapsed().as_nanos();
+        self.revise(view, t)?;
         self.actions(folded, t)?;
         let mut books = BTreeMap::new();
         let mut fixes = BTreeMap::new();
@@ -1120,12 +1242,6 @@ impl Run {
         }
         for (key, listing) in fixes {
             if let Some(f) = view.payout_fix(listing) {
-                if f.disputed && self.fixed.contains(&key) {
-                    return Err(format!(
-                        "retracted fixing at {}; invalidate dependent run",
-                        t.cut
-                    ));
-                }
                 if f.preliminary || f.disputed {
                     continue;
                 }
@@ -1135,7 +1251,6 @@ impl Run {
                     .flatten()
                 {
                     self.reveal(p, t.cut, Some(&paid))?;
-                    self.fixed.insert(key.clone());
                 }
                 self.joint_settled(&key, &paid, t.cut)?;
             }
@@ -1250,6 +1365,15 @@ impl Run {
 }
 
 pub(super) fn run(options: Options) -> Result<(), String> {
+    if let Some((options, refit)) = pass(options, None)? {
+        if pass(options, Some(refit))?.is_some() {
+            return Err("the corrected prefix changed during training".into());
+        }
+    }
+    Ok(())
+}
+
+fn pass(options: Options, refit: Option<Refit>) -> Result<Option<(Options, Refit)>, String> {
     let device = device(&options.device)?;
     let prior = match &options.prior {
         Some(cfg) => {
@@ -1264,6 +1388,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     let prior_digest = prior.as_ref().map(|p| p.digest());
     let mut report = Report {
         inspect_only: options.inspect,
+        refit_after_withdrawal: refit.is_some(),
         prior_sha256: prior_digest,
         ..Report::default()
     };
@@ -1274,7 +1399,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     };
     let mut resumed = None;
     let mut model = if let Some(checkpoint) = resume {
-        let (trainer, digest) = Trainer::resume(&options.reader, device, checkpoint)?;
+        let (trainer, digest) = Trainer::resume(&options.reader, device.clone(), checkpoint)?;
         let c = trainer.lineage().through.ok_or("checkpoint without cut")?;
         if options.end.is_some_and(|end| c >= end) || options.through.is_some_and(|t| t <= c) {
             return Err("checkpoint is not before requested cut".into());
@@ -1289,7 +1414,14 @@ pub(super) fn run(options: Options) -> Result<(), String> {
             report.prefix_sha256 = Some(trainer.lineage().prefix);
             report.steps = trainer.lineage().steps;
         }
-        trainer
+        if refit.as_ref().is_some_and(|changes| changes.inherited(c)) {
+            resumed = None;
+            let mut fresh = Trainer::new(&options.reader, device, trainer.lineage().architecture)?;
+            fresh.set_prior(prior_digest);
+            fresh
+        } else {
+            trainer
+        }
     } else {
         let mut trainer = Trainer::new(&options.reader, device, options.architecture)?;
         trainer.set_prior(prior_digest);
@@ -1370,12 +1502,16 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     let bodies = desk::tape_bodies(blobs.clone());
     // Venue terms are themselves recorded publications. Never inject the
     // checkout's current source bundle into the past (it also advances cut 0).
-    let writer = options
-        .reads
-        .as_deref()
-        .map(create)
-        .transpose()?
-        .map(BufWriter::new);
+    let writer = if options.through.is_some() {
+        None
+    } else {
+        options
+            .reads
+            .as_deref()
+            .map(create)
+            .transpose()?
+            .map(BufWriter::new)
+    };
     let mut panel = if options.sample.is_some() {
         Fold::on_request(options.horizons.clone(), Routes::default())?
     } else {
@@ -1461,7 +1597,10 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         snapshots: BTreeMap::new(),
         fixing: BTreeMap::new(),
         listing_read: BTreeMap::new(),
-        fixed: BTreeSet::new(),
+        finals: desk::outcome::forecast::Finals::default(),
+        removed: BTreeMap::new(),
+        grades: Grades::default(),
+        refit,
         one,
         waiting: Vec::new(),
         declared_by: BTreeMap::new(),
@@ -1543,6 +1682,19 @@ pub(super) fn run(options: Options) -> Result<(), String> {
             run.flush(seq)?;
         }
         if run.options.through == Some(seq) {
+            if let Some(refit) = run.refit.take() {
+                if refit.prefix != prefix || refit.removed != run.removed {
+                    return Err("the corrected training prefix changed".into());
+                }
+            } else if run.report.withdrawn_targets > 0 || previous.is_some_and(|c| {
+                run.removed.values().any(|&(first, at)| first <= c && c < at)
+            }) {
+                // Nothing has been issued or checkpointed. Drop this pass
+                // and all its learned state before replaying the same prefix.
+                run.drain_pipeline()?;
+                return Ok(Some((run.options, Refit { prefix, removed: run.removed })));
+            }
+            run.writer = run.options.reads.as_deref().map(create).transpose()?.map(BufWriter::new);
             run.freeze(seq, prefix)?;
         }
         run.report.wall_ns = start.elapsed().as_nanos();
@@ -1624,7 +1776,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         "{}",
         serde_json::to_string(&run.report).map_err(|e| e.to_string())?
     );
-    Ok(())
+    Ok(None)
 }
 
 /// The history's recall census as the report states it (`latent/NEIGHBORHOOD.md`, "Recall at the

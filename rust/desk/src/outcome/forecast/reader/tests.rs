@@ -310,6 +310,20 @@ fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String>
     assert_eq!(before.active.len(), 2);
     assert!(f.open().poll(n + 2)?.active.is_empty());
     let untouched = before.active.iter().find(|b| b.receipt == n + 1).unwrap();
+    // The publication still cites the original bound. The receipt fold
+    // has already withdrawn one outcome used exclusively by the other stratum.
+    let first_market = events.values().next().ok_or("missing recorded market")?;
+    let claim = (
+        f.market.listing.0.clone(),
+        first_market["ticker"].as_str().unwrap().as_bytes().to_vec(),
+    );
+    let localized = Disputes(BTreeMap::from([(claim.clone(), (2, n + 2))]));
+    let usable: Vec<_> = before.supported(&localized).collect();
+    assert_eq!(usable.len(), 1);
+    assert!(Arc::ptr_eq(untouched, usable[0]));
+    let inherited = Disputes(BTreeMap::from([(claim.clone(), (0, n + 2))]));
+    assert_eq!(before.supported(&inherited).count(), 0);
+    assert_eq!(before.supported(&Disputes::default()).count(), 2);
     append(
         &mut w,
         &Publication::Retract {
@@ -334,6 +348,63 @@ fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String>
     let fixed = restored.poll(n + 5)?;
     assert_eq!(fixed.active.len(), 2);
     assert!(fixed.active.iter().all(|b| b.receipt > n));
-    assert!(fixed.citation == reader.poll(n + 5)?.citation);
+    let fixed_citation = fixed.citation;
+    assert!(fixed_citation == reader.poll(n + 5)?.citation);
+    append(
+        &mut w,
+        &Publication::Invalidate {
+            evidence: n + 5,
+            model: design.model,
+            claim,
+            first: 0,
+        },
+    )?;
+    assert_eq!(reader.poll(n + 5)?.active.len(), 2);
+    let removed = reader.poll(n + 6)?;
+    assert!(removed.active.is_empty());
+    let head = removed.citation.unwrap();
+    assert_eq!(head.withdrawals, 2);
+    assert!(cold
+        .restore(&record(head), n + 6)?
+        .unwrap()
+        .active
+        .is_empty());
+    let mut reopened = open();
+    reopened.resume(head)?;
+    assert!(reopened.poll(n + 6)?.active.is_empty());
+    append(&mut w, &issue(n + 6, listing, "1/2"))?;
+    assert!(reader.poll(n + 7).is_err());
+    assert!(reopened.poll(n + 7).is_err());
+    Ok(())
+}
+
+#[test]
+fn model_withdrawals_are_bound_to_one_authenticated_training_prefix() -> Result<(), String> {
+    for (evidence, first, other_tape, duplicate) in [
+        (0, 0, false, false),
+        (3, 1, false, false),
+        (3, 0, true, false),
+        (3, 0, false, true),
+    ] {
+        let f = Fixture::new();
+        let mut reader = f.open();
+        let mut writer = f.writer();
+        let mut model = f.model.clone();
+        if other_tape {
+            model.tape = action(13);
+        }
+        let row = Publication::Invalidate {
+            evidence,
+            model,
+            first,
+            claim: f.market.listing.clone(),
+        };
+        append(&mut writer, &row)?;
+        if duplicate {
+            assert_eq!(reader.poll(evidence + 1)?.citation.unwrap().withdrawals, 1);
+            append(&mut writer, &row)?;
+        }
+        assert!(reader.poll(evidence + 2).is_err());
+    }
     Ok(())
 }
