@@ -129,7 +129,7 @@ pub(super) struct Activity {
     /// in the market cells, only a different statement is a change. Never
     /// persisted: the cells path does not hold it, and after a restore the
     /// first statement retires the window, as a fresh socket's does.
-    stated: BTreeMap<(String, Key), (Vec<u8>, String)>,
+    pub(super) stated: BTreeMap<(String, Key), (Vec<u8>, String)>,
     evidence: Sha256,
 }
 
