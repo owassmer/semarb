@@ -2707,7 +2707,10 @@ impl SystemOne {
         self.term_clock.at = view.last_stamp().map(|stamp| stamp.wall_ns);
         let mut order: Vec<(Mag, u8, exact::name::Agreement)> = Vec::new();
         for l in view.resolved_listings() {
-            let Some(first) = l.records.iter().min_by(|a, b| by_mag(a, b)).cloned() else {
+            // View preserves the native declaration first and appends
+            // inherited support. An older parent cannot establish a child
+            // before it was listed, even if every sibling cites that parent.
+            let Some(first) = l.records.first().cloned() else {
                 return Err("a listing the view holds by no record".into());
             };
             order.push((first, 0, l.agreement));
@@ -4312,9 +4315,19 @@ impl SystemOne {
             let anchor = match self.anchors.entry((listed.read.pool.clone(), p.clone())) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    let first = self.under.get(p).into_iter().flatten().find(|member| {
-                        self.listings.get(*member).is_some_and(|l| l.read.pool == listed.read.pool)
-                    }).ok_or("a parent agreement without its indexed member")?;
+                    // A declared leg function has no text observation. Its
+                    // membership still carries inheritance and withdrawals,
+                    // but cannot witness what its siblings observe.
+                    let Some(first) = self.under.get(p).into_iter().flatten().find(|member| {
+                        self.listings.get(*member).is_some_and(|l| {
+                            l.read.pool == listed.read.pool && l.binding.combination.is_none()
+                        })
+                    }) else {
+                        if listed.binding.combination.is_some() {
+                            continue;
+                        }
+                        return Err("a parent agreement without its indexed member".into());
+                    };
                     entry.insert(first.clone())
                 }
             };
@@ -4625,6 +4638,42 @@ mod tests {
         assert!(mixed == read(&view, &listing, &mut None, &mut ids).unwrap());
         listing.params.pop();
         assert!(duplicate == read(&view, &listing, &mut last, &mut ids).unwrap());
+    }
+
+    #[test]
+    fn a_leg_function_cannot_supply_a_siblings_observation() -> Result<(), String> {
+        let mut view = view::Folded::default();
+        let mut one = SystemOne::new("observation witness")?;
+        let mut apply = |events: &[Event]| {
+            let seq = view.cut_u64();
+            for event in events {
+                view.apply(seq, view::Stamp { monotonic_ns: seq, wall_ns: 1_797_134_400_000_000_000 }, event);
+            }
+            one.apply_transition(&view, events)
+        };
+        let dir = codec::terms::locate_sources_dir().unwrap();
+        for f in codec::provenance::load_scoped_bundle(&dir, |_| false).unwrap().frames {
+            apply(&codec::declared_frame(&f.origin, &f.channel, "", 1, &f.payload).unwrap())?;
+        }
+        apply(&codec::declared_frame("kalshi", "rest/markets", "", 1, include_bytes!(
+            "../../tests/fixtures/kalshi_kxhighny_markets_reply.json"
+        )).unwrap())?;
+        // Put a single-asset observation and an earlier-sorting leg function
+        // under one event, as in a partially declared multivariate event.
+        let mut reply: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kalshi_combinations_reply.json"
+        )).unwrap();
+        let markets = reply["markets"].as_array_mut().unwrap();
+        let combo = markets.iter().find(|m| m["ticker"] == "KXMVECROSSCATEGORY-S2026PWKTSURIODPCQDLB-KUZIYSRPD").unwrap();
+        let event = combo["event_ticker"].as_str().unwrap().to_owned();
+        let sibling = markets.iter_mut().find(|m| m["ticker"] == "KXNEAR15M-26DEC140215-15").unwrap();
+        sibling["event_ticker"] = event.clone().into();
+        let code = sibling["ticker"].as_str().unwrap().to_owned();
+        apply(&codec::declared_frame("kalshi", "rest/markets", "", 1, &serde_json::to_vec(&reply).unwrap()).unwrap())?;
+        let anchor = one.anchors.iter().find(|((_, parent), _)| parent.1 == event).ok_or("event observation")?.1;
+        assert_eq!(anchor.code, code);
+        assert_eq!(one.census().combination_factors, 2);
+        Ok(())
     }
 
     #[test]

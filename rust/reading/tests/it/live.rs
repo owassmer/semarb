@@ -2334,6 +2334,44 @@ fn inherited_revision_reaches_indexed_valuation_through_a_shadowed_parent() -> R
     Ok(())
 }
 
+/// These six settled siblings share an earlier event. Its receipt cannot
+/// move the second page into the first one's witness selection.
+#[test]
+fn inherited_evidence_does_not_backdate_a_listing_or_a_redeclaration() -> Result<(), String> {
+    use exact::schema::ParamValue;
+    use view::Event;
+    let reply: Value = serde_json::from_str(REPLY).unwrap();
+    let day = &reply["markets"].as_array().unwrap()[..6];
+    let events = codec::declared_frame("kalshi", "rest/markets", "", 1, REPLY.as_bytes()).unwrap();
+    let (target, params) = events.iter().find_map(|event| {
+        let Event::ListingDeclared { listing, params, .. } = event else { return None };
+        Some((listing, params))
+    }).ok_or("first market")?;
+    let agreement = params.iter().find_map(|p| {
+        let ParamValue::Agreement { agreement } = &p.value else { return None };
+        Some(agreement.clone())
+    }).ok_or("event parent")?;
+    let flag = params.iter().find(|p| matches!(p.value, ParamValue::Flag { .. })).ok_or("market flag")?;
+    let parent = Event::AgreementTerms { agreement, params: vec![flag.clone()] };
+    let (mut view, mut one) = folded_on(&[]);
+    let before = view.cut_u64();
+    view.apply(before, Stamp { monotonic_ns: before, wall_ns: 1_797_134_400_000_000_000 }, &parent);
+    one.apply_transition(&view, [&parent])?;
+    let first = view.cut_u64();
+    let page = |rows: &[Value]| serde_json::to_vec(&json!({"markets": rows,"cursor": ""})).unwrap();
+    for rows in [&day[..3], &day[3..], &day[..3]] {
+        frame(&mut view, &mut one, "kalshi", "rest/markets", &page(rows));
+        let listing = view.listing(target).ok_or("retained market")?;
+        assert!(listing.records.first() == Some(&exact::num::Mag::from_u64(first)));
+        assert!(listing.records.contains(&exact::num::Mag::from_u64(before)));
+        let mut cold = SystemOne::new("system-one test")?;
+        cold.read_view(&view)?;
+        assert_eq!(one.graph().canonical_digest()?, cold.graph().canonical_digest()?);
+        same_relation(&one.lowered()?, &cold.lowered()?)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn a_parent_can_supply_the_first_text_without_a_second_listing() -> Result<(), String> {
     use exact::schema::ParamValue;
