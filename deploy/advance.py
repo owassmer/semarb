@@ -27,6 +27,7 @@ def summarize(rows, start_ns, reactions=(), *, journal=None):
     proposals = {}
     grants = {}
     decisions = {}
+    preparations = {}
     for row in rows:
         decision = row.get("decision", {})
         market = decision.get("evidence", {}).get("market")
@@ -67,6 +68,8 @@ def summarize(rows, start_ns, reactions=(), *, journal=None):
         cut["combined_seconds"] = sum(cut["stage_seconds"].values())
         published = row.get("published_ns")
         status = grant_status(row)
+        if activation := (row.get("preparation") or {}).get("Ok"):
+            preparations[receipt] = (activation, row.get("recording_finished_ns"), published)
         cancels = set()
         for grant in decision.get("authorizations", []):
             order_id = grant["client_order_id"]
@@ -154,7 +157,7 @@ def summarize(rows, start_ns, reactions=(), *, journal=None):
                    for pool in latest["capital"]["ledgers"]],
         )
     if journal is not None:
-        attach_execution(report, journal, decisions)
+        attach_execution(report, journal, decisions, preparations)
     return report
 
 

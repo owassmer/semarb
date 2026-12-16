@@ -41,14 +41,20 @@ def fields(data, offset, count):
     return values, offset
 
 
-def execution(path, decisions):
+def execution(path, decisions, *, preparations=None, activated=None):
     """Bind each sampled decision to its receipt, and each write to a preceding intent."""
     intents = {}
     writes = []
     stamps = {}
     run = None
+    epoch = None
+    if preparations is None:
+        preparations = {}
+    if activated is None:
+        activated = {}
     for seq, stamp, tag, data in custody_records(path):
         if tag == 1:  # Began
+            epoch = seq
             run, = struct.unpack_from("<Q", data)
         elif tag == 8 and seq in decisions:  # EconomicDecision
             cut, schema, size = struct.unpack_from("<QHI", data)
@@ -66,6 +72,27 @@ def execution(path, decisions):
             intents[seq] = (run, identity, stamp, deadline)
         elif tag == 2:  # Frame
             (origin, channel, account), offset = fields(data, 8, 3)
+            if (origin, channel) == (b"capture", b"order/verifier") and preparations:
+                # Kind 1 is the verifier declaration. Kind 2 is the durable
+                # GrantReady receipt shared by custody and the submitter.
+                direction, kind = struct.unpack_from("<BH", data, offset)
+                if kind == 1:
+                    continue
+                (payload,), end = fields(data, offset + 3, 1)
+                if (data[:8] != bytes(8) or account or direction or kind != 2 or end != len(data)):
+                    raise ValueError("invalid custody activation frame")
+                ack = json.loads(payload)
+                source = ack["seq"]
+                if source in preparations:
+                    expected, finished, published = preparations[source]
+                    owner = ack["binding"]["owner"]
+                    if (ack != expected or (owner["epoch"], owner["run"]) != (epoch, run)
+                            or source not in stamps or source in activated or ack["through"] > seq
+                            or stamp < stamps[source] or (finished is not None and stamp < finished)
+                            or (published is not None and published < stamp)):
+                        raise ValueError("custody activation differs from preparation")
+                    activated[source] = stamp
+                continue
             if (origin, channel) != (b"capture", b"order/transport"):
                 continue
             (payload,), end = fields(data, offset + 3, 1)
@@ -93,11 +120,14 @@ def execution(path, decisions):
                                response_ns=reply, deadline_ns=deadline))
     if stamps.keys() != decisions.keys():
         raise ValueError("reported decision missing from custody journal")
+    if activated.keys() != preparations.keys():
+        raise ValueError("reported activation missing from custody journal")
     return stamps, writes
 
 
-def attach_execution(report, path, decisions):
-    stamps, writes = execution(path, decisions)
+def attach_execution(report, path, decisions, preparations):
+    activated = {}
+    stamps, writes = execution(path, decisions, preparations=preparations, activated=activated)
     reads = {}
     for cut in report["cuts"]:
         recorded = stamps[cut["receipt"]]
@@ -108,9 +138,16 @@ def attach_execution(report, path, decisions):
             if not begin <= elapsed <= begin + cut["recording_ns"]:
                 raise ValueError("custody timestamp outside decision recording")
         cut["read_to_custody_ns"] = elapsed
+        if cut["receipt"] not in activated:
+            continue
+        approval = activated[cut["receipt"]]
+        cut["read_to_activation_ns"] = approval - read
+        if any(read + call["read_to_submission_ns"] < approval for call in cut.get("direct_submissions", [])):
+            raise ValueError("submission predates custody activation")
         for grant in cut["authorizations"]:
             grant["window_at_custody_ns"] = grant["window_at_read_ns"] - elapsed
-            reads[grant["id"]] = (cut["run"], read, recorded)
+            grant["window_at_activation_ns"] = grant["window_at_read_ns"] - (approval - read)
+            reads[grant["id"]] = (cut["run"], read, approval)
     inputs = {}
     for reaction in report["conditional_submissions"]:
         if reaction["id"] in inputs:

@@ -606,6 +606,52 @@ def test_direct_cancel_can_start_during_arming_but_no_entry_can(monkeypatch):
             advance.summarize([dict(row, sent=[dict(result, **change)])], 0)
 
 
+def test_authorizations_match_the_durable_activation_and_actual_submission_clock(tmp_path, monkeypatch):
+    import hashlib
+    import struct
+    monkeypatch.syspath_prepend(str(ROOT / "deploy"))
+    advance = load(ROOT / "deploy" / "advance.py", "advance")
+    journal = tmp_path / "write_ahead"
+    row = btc_proposal()
+    grant, = row["decision"]["authorizations"]
+    grant["pin"] = None
+    read = row["decision"]["evidence"]["market"]["monotonic_ns"]
+    run = row["decision"]["evidence"]["market"]["run"]
+    ack = row["preparation"]["Ok"]
+    row["sent"].append(dict(id=grant["client_order_id"], submission_started_ns=read+280,
+                            capture_reply_ns=read+310, deadline_ns=grant["expires_monotonic_ns"],
+                            reply={"Ok": "recorded"}))
+
+    def envelope(seq, stamp, tag, data):
+        body = struct.pack("<QQQB", seq, 0, stamp, tag) + data
+        framed = struct.pack("<I", len(body)) + body
+        return framed + hashlib.sha256(framed).digest()
+
+    def field(data):
+        return struct.pack("<I", len(data)) + data
+
+    payload = json.dumps(row["decision"]).encode()
+    prefix = envelope(0, read-1, 1, struct.pack("<Q", run))
+    prefix += envelope(139235, read+140, 8, struct.pack("<QH", 7653, 1) + field(payload))
+    channel = bytes(8) + field(b"capture") + field(b"order/verifier") + field(b"") + bytes([0, 2, 0])
+
+    def activation(receipt, seq=139236, delay=260):
+        return envelope(seq, read+delay, 2, channel + field(json.dumps(receipt).encode()))
+
+    journal.write_bytes(prefix + activation(ack))
+    report = advance.summarize([row], 0, journal=journal)
+    assert report["authorized_orders"] == 1
+    cut, = report["cuts"]
+    assert cut["read_to_activation_ns"] == 260 and cut["read_to_custody_ns"] == 140
+    assert cut["authorizations"][0]["window_at_activation_ns"] == 387256201
+    for suffix in (b"", activation(ack, delay=199), activation(ack, delay=305),
+                   activation(ack, delay=281), activation(dict(ack, ready=["foreign"])),
+                   activation(ack) + activation(ack, seq=139237)):
+        journal.write_bytes(prefix + suffix)
+        with pytest.raises(ValueError, match="activation"):
+            advance.summarize([row], 0, journal=journal)
+
+
 def test_execution_journal_rejects_corrupt_or_misattributed_receipts(tmp_path):
     import hashlib
     import struct
