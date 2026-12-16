@@ -40,7 +40,7 @@ use intake::{
 use reading::outcome::Compiler;
 use reading::semantic::{
     egraph::LoweredJointRelation,
-    publication::{Delta, Publication, Totals},
+    publication::{Delta, Totals},
     live::TermClock,
 };
 use serde::{Deserialize, Serialize};

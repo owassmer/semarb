@@ -132,7 +132,7 @@ impl Subscription {
     fn verified(&self, required: u64) -> Option<&Subscriber> {
         match &self.stage {
             Stage::Verified(root) if root.cursor().next >= required => Some(root),
-            _ => None,
+            Stage::Detached | Stage::Receiving | Stage::Pairing(_) | Stage::Verified(_) => None,
         }
     }
 
