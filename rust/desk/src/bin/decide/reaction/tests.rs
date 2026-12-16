@@ -508,12 +508,12 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     };
     let mut wrong = ack.clone();
     wrong.binding.policy.digest[0] ^= 1;
-    assert!(handle.arm(publication, &orders, Some(&plan), wrong, &Submitter::new(&tape)).is_err());
+    assert!(handle.arm(publication, &orders, Some(&plan), wrong, &Submitter::new(&dir)).is_err());
     let mut foreign = owner.clone();
     foreign.run ^= 1;
     let mut other = ack.clone();
     other.binding = intake::execution::PolicyBinding::successor(&foreign, None, [8; 32]).unwrap();
-    assert!(handle.arm(publication, &orders, Some(&plan), other, &Submitter::new(&tape)).is_err());
+    assert!(handle.arm(publication, &orders, Some(&plan), other, &Submitter::new(&dir)).is_err());
     assert!(custody::membership(2, 9, &orders, &ack).is_err());
     let mut stale = ack.clone();
     stale.through = stale.seq;
