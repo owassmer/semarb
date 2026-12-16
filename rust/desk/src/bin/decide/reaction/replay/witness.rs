@@ -195,7 +195,12 @@ impl Split {
             }
             self.overlay.ordered.publish_images(made, &changes, &mut images).map_err(|e| e.to_string())?;
         }
-        let images = self.witness.images(&drain.reads, changed)?;
+        let mut images = self.witness.images(&drain.reads, changed)?;
+        // An existing pin may outlive its listing. Observe visibility
+        // at the cited copy without ever rereading the ladder.
+        for (slot, image) in &mut images {
+            self.overlay.feed.source.cells().mask_book(*slot, image).map_err(|e| e.to_string())?;
+        }
         self.overlay.feed.source.replay_books(images).map_err(|e| e.to_string())?;
         self.witness.attached = true;
         Ok(())
