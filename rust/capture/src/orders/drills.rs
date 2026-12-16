@@ -4028,7 +4028,7 @@ mod plane1_custody_drills {
                 listings: Vec::new(),
                 complete: Vec::new(),
             },
-            CatalogRequest::Factors { claims } => CatalogReply::Lowered {
+            CatalogRequest::Factors { claims, .. } => CatalogReply::Lowered {
                 cursor: view::custody::SemanticCursor { epoch: [1; 32], next: 3, chain: [2; 32], revision: 0, continuation: [0; 32] },
                 complete: claims.is_empty(),
                 digest: [0; 32],
@@ -4036,7 +4036,7 @@ mod plane1_custody_drills {
                 census: Vec::new(),
                 relation: Vec::new(),
             },
-            CatalogRequest::FactorsSince { from } => CatalogReply::Changes {
+            CatalogRequest::FactorsSince { from, .. } => CatalogReply::Changes {
                 from,
                 to: view::custody::SemanticCursor { next: 3, ..from },
                 digest: [0; 32],

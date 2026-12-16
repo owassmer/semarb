@@ -71,11 +71,11 @@ enum Stage {
 }
 
 pub(super) struct Subscription {
-    request: SyncSender<Option<Snapshot>>,
+    request: SyncSender<(u64, Option<Snapshot>)>,
     response: Receiver<Snapshot>,
     stage: Stage,
-    // Only chain links, never events or view copies. If the socket is
-    // overtaken, request a current root instead of guessing the missing link.
+    // The latest witness plus the suffix needed by the one in-flight
+    // publication. Release that suffix as soon as its prefix is verified.
     links: VecDeque<(u64, [u8; 32])>,
 }
 
@@ -83,16 +83,16 @@ impl Subscription {
     fn open(tape: &Path) -> Result<Self, String> {
         let epoch = desk::source_epoch(tape)?;
         let path = tape.join("catalog");
-        let (request, work) = mpsc::sync_channel::<Option<Snapshot>>(1);
+        let (request, work) = mpsc::sync_channel::<(u64, Option<Snapshot>)>(1);
         let (result, response) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("semantic-reader".into())
             .spawn(move || {
                 let mut stream = None;
-                while let Ok(mut prior) = work.recv() {
+                while let Ok((mut at_least, mut prior)) = work.recv() {
                     let mut retry = Duration::from_millis(1);
                     loop {
-                        let candidate = receive(&path, &mut stream, epoch, prior.take());
+                        let candidate = receive(&path, &mut stream, epoch, at_least, prior.take());
                         match candidate {
                             Ok(next) => {
                                 if result.send(next).is_err() {
@@ -108,7 +108,7 @@ impl Subscription {
                                 match work.recv_timeout(retry) {
                                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                                     Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                    Ok(newer) => prior = newer,
+                                    Ok(newer) => (at_least, prior) = newer,
                                 }
                                 retry = (retry * 2).min(Duration::from_secs(1));
                             }
@@ -121,12 +121,17 @@ impl Subscription {
     }
 
     pub(super) fn observe(&mut self, next: u64, chain: [u8; 32]) {
-        // classified(measured_machine): 2.5 MiB of outstanding prefix proofs
-        const LINKS: usize = 65_536;
-        if self.links.len() == LINKS {
-            self.links.pop_front();
+        if matches!(self.stage, Stage::Detached | Stage::Verified(_)) {
+            self.links.clear();
         }
         self.links.push_back((next, chain));
+    }
+
+    fn retain_latest(&mut self) {
+        if self.links.len() > 1 {
+            let latest = self.links.pop_back();
+            self.links = latest.into_iter().collect();
+        }
     }
 
     fn verified(&self, required: u64) -> Option<&Subscriber> {
@@ -166,7 +171,11 @@ impl Subscription {
             return Ok(true);
         }
         let prior = match std::mem::replace(&mut self.stage, Stage::Detached) {
-            Stage::Pairing(root) if self.pair(root.cursor())? => {
+            Stage::Pairing(root) => {
+                if !self.pair(root.cursor())? {
+                    return Err("catalog prefix predates requested witness".into());
+                }
+                self.retain_latest();
                 if root.cursor().next >= required {
                     self.stage = Stage::Verified(root);
                     return Ok(true);
@@ -176,10 +185,15 @@ impl Subscription {
                 Some(root)
             }
             Stage::Verified(root) => Some(root),
-            Stage::Detached | Stage::Pairing(_) => None,
+            Stage::Detached => None,
             Stage::Receiving => return Err("concurrent semantic requests".into()),
         };
-        self.request.try_send(prior).map_err(|_| "semantic reader unavailable")?;
+        // The publisher can be rebuilding a much older prefix. Wait once
+        // for the needed change and a prefix we can actually pair. Do not
+        // move this target on unrelated market traffic during the request.
+        let oldest = self.links.front().ok_or("missing catalog chain witness")?.0;
+        let at_least = required.max(oldest);
+        self.request.try_send((at_least, prior)).map_err(|_| "semantic reader unavailable")?;
         self.stage = Stage::Receiving;
         Ok(false)
     }
@@ -194,6 +208,7 @@ fn receive(
     path: &Path,
     connection: &mut Option<UnixStream>,
     epoch: [u8; 32],
+    at_least: u64,
     prior: Option<Snapshot>,
 ) -> Result<Snapshot, String> {
     let stream = match connection {
@@ -211,14 +226,19 @@ fn receive(
         }
     };
     let request = match &prior {
-        None => CatalogRequest::Factors { claims: Vec::new() },
-        Some(root) => CatalogRequest::FactorsSince { from: root.cursor() },
+        None => CatalogRequest::Factors { claims: Vec::new(), at_least },
+        Some(root) => CatalogRequest::FactorsSince { from: root.cursor(), at_least },
     };
     let mut encoded = Vec::new();
     request.encode(&mut encoded);
     write_frame(stream, &encoded).map_err(|e| e.to_string())?;
     let reply = frame::<CatalogReply>(stream)?;
     match (prior, &reply) {
+        (_, CatalogReply::Lowered { cursor, .. } | CatalogReply::Changes { to: cursor, .. })
+            if cursor.next < request.at_least() =>
+        {
+            Err("catalog reply short of requested coverage".into())
+        }
         (None, CatalogReply::Lowered { cursor, .. }) => {
             Subscriber::attach(&reply, epoch, cursor.next, cursor.chain).map(Box::new)
         }
@@ -250,7 +270,19 @@ pub(super) fn verify_recorded_catalog(
     let mut book = Book::new(desk::tape_bodies(blobs), desk::source_epoch(tape)?)?;
     let final_cut = tally.cut;
     assert!(tally.semantic_next > 1);
-    assert!(!tally.semantics_ready(final_cut)?);
+    // Ask at the opening receipt. The rest of the recorded evidence
+    // overtakes its reply while it is in flight.
+    let Meaning::Catalog(subscription) = &mut tally.meaning else {
+        return Err("expected a live subscription".into());
+    };
+    let latest = *subscription.links.back().ok_or("missing final witness")?;
+    let Followed::Step(first) = prefix.poll().map_err(|e| format!("{e:?}"))? else {
+        return Err("missing first catalog fixture receipt".into());
+    };
+    book.one.apply_transition(prefix.view(), &first.outcome.events)?;
+    subscription.observe(1, first.chain);
+    assert!(!subscription.ready(1, 1)?);
+    subscription.observe(latest.0, latest.1);
     let (mut stream, _) = socket.accept().map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
@@ -258,6 +290,7 @@ pub(super) fn verify_recorded_catalog(
     write_frame(&mut stream, &bytes).map_err(|e| e.to_string())?;
     for through in [1, final_cut] {
         let request = frame::<CatalogRequest>(&mut stream)?;
+        assert_eq!(request.at_least(), through);
         assert_eq!(matches!(request, CatalogRequest::FactorsSince { .. }), through == final_cut);
         while prefix.view().cut_u64() < through {
             let Followed::Step(applied) = prefix.poll().map_err(|e| format!("{e:?}"))? else {
@@ -284,6 +317,17 @@ pub(super) fn verify_recorded_catalog(
         let mut forged = candidate.cursor();
         forged.chain[0] ^= 1;
         assert!(subscription.pair(forged).is_err());
+        if through == 1 {
+            let cursor = candidate.cursor();
+            let witnesses = subscription.links.clone();
+            // A long decode must never dislodge its recorded anchor.
+            for offset in 1..=65_537 {
+                subscription.observe(final_cut + offset, latest.1);
+            }
+            assert!(subscription.pair(cursor)?);
+            assert!(subscription.pair(forged).is_err());
+            subscription.links = witnesses;
+        }
         assert_eq!(tally.semantics_ready(final_cut)?, through == final_cut);
         if through == 1 {
             assert!(tally.borrow_evidence(&[]).is_err());

@@ -264,9 +264,8 @@ fn serve(options: &Serve) -> Result<(), String> {
     }
 }
 
-/// The pin requests whose `at_least` the fold has not reached. Each is answered on the step that
-/// takes the receipt below it, so a pin never states the catalog short of the asker's own cut,
-/// and the asker waits on its reply rather than asking again.
+/// Wait for each fixed request bound independently. A recovering fold must
+/// not encode a full semantic root that already predates the reader's cut.
 #[derive(Default)]
 struct Held {
     asked: Vec<Asked>,
@@ -279,11 +278,9 @@ impl Held {
         let mut due = Vec::new();
         let waiting = std::mem::take(&mut self.asked);
         for ask in waiting.into_iter().filter(|ask| !ask.withdrawn()).chain(asked) {
-            if let CatalogRequest::Pin { at_least, .. } = &ask.request {
-                if *at_least > taken {
-                    self.asked.push(ask);
-                    continue;
-                }
+            if ask.request.at_least() > taken {
+                self.asked.push(ask);
+                continue;
             }
             due.push(ask);
         }
@@ -1104,12 +1101,12 @@ mod tests {
                 assert_eq!((next, digest), (records[slices].0 + 1, records[slices].1.last_chunk::<32>().copied().unwrap()));
                 match &mut subscriber {
                     None => {
-                        let request = CatalogRequest::Factors { claims: Vec::new() };
+                        let request = CatalogRequest::Factors { claims: Vec::new(), at_least: 1 };
                         let reply = receive(recovered.prepare(&request, next, digest)?())?;
                         subscriber = Some(reading::semantic::wire::Subscriber::attach(&reply, epoch, next, digest)?);
                     }
                     Some(prior) => {
-                        let request = CatalogRequest::FactorsSince { from: prior.cursor() };
+                        let request = CatalogRequest::FactorsSince { from: prior.cursor(), at_least: next };
                         let reply = receive(recovered.prepare(&request, next, digest)?())?;
                         prior.advance(&reply, next, digest)?;
                     }
@@ -1120,7 +1117,7 @@ mod tests {
             assert!(matches!(lapped.poll_transition(), Ok(Followed::Level)));
             assert_eq!(lapped.covered(), self.publisher.taken());
             assert_eq!(lapped.chain(), Some(self.publisher.chain()));
-            let all = CatalogRequest::Factors { claims: Vec::new() };
+            let all = CatalogRequest::Factors { claims: Vec::new(), at_least: 1 };
             let snapshot = |book: &mut factors::Book| -> Result<Vec<u8>, String> {
                 let reply = book.prepare(&all, self.publisher.taken(), self.publisher.chain())?();
                 let CatalogReply::Lowered { relation, .. } = reply else {
@@ -1177,7 +1174,7 @@ mod tests {
         fn restart(&mut self, repins: &mut Repins) -> Result<(), Box<dyn std::error::Error>> {
             self.store.flush()?;
             let next = self.publisher.taken();
-            let all = CatalogRequest::Factors { claims: Vec::new() };
+            let all = CatalogRequest::Factors { claims: Vec::new(), at_least: 1 };
             let before = self.book.prepare(&all, next, self.publisher.chain())?();
             self.publisher.ring(&self.ring, 64 << 20, 2, next)?;
             self.follower = reattach(&self.ring, self.follower.take_replica())?;
@@ -1477,6 +1474,30 @@ mod tests {
 
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn recovering_catalog_holds_each_semantic_request_until_its_own_cut() {
+        let mut clients = Vec::new();
+        let mut ask = |request| {
+            let (stream, client) = UnixStream::pair().expect("a waiting client");
+            clients.push(client);
+            let (reply_to, _reply) = mpsc::channel();
+            Asked { request, stream, reply_to }
+        };
+        let mut held = super::Held::default();
+        let from = view::custody::SemanticCursor {
+            epoch: [1; 32], next: 2, chain: [2; 32], revision: 1, continuation: [3; 32],
+        };
+        let root = ask(CatalogRequest::Factors { claims: Vec::new(), at_least: 12 });
+        let delta = ask(CatalogRequest::FactorsSince { from, at_least: 7 });
+        assert!(held.due([root, delta], 6).is_empty());
+        let due = held.due([], 7);
+        assert_eq!(due.len(), 1);
+        assert!(matches!(due[0].request, CatalogRequest::FactorsSince { .. }));
+        assert!(held.due([], 11).is_empty());
+        assert_eq!(held.due([], 12).len(), 1);
+        assert!(held.due([], 13).is_empty());
     }
 
     #[test]
