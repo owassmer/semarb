@@ -66,7 +66,9 @@ pub struct Bound {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub citation: Option<Citation>,
-    active: Vec<Arc<Bound>>,
+    // Polling a quiet publication shares one immutable index, including
+    // when a custody-only cut moves while no order evidence changed.
+    active: Arc<[Arc<Bound>]>,
     trained_through: Option<u64>,
 }
 
@@ -77,9 +79,10 @@ impl Snapshot {
         let invalid = self
             .trained_through
             .is_some_and(|cut| disputes.affects(cut));
-        self.active
+        let active = if invalid { &[] } else { &self.active[..] };
+        active
             .iter()
-            .filter(move |bound| !invalid && !disputes.disputed(&bound.support))
+            .filter(move |bound| !disputes.disputed(&bound.support))
     }
 
     pub fn applicable(&self, view: &Folded, now: u64, disputes: &Disputes) -> Vec<Arc<Bound>> {
@@ -654,6 +657,9 @@ impl Replay {
         if wanted.through > cut {
             return Err("joint replay would use a future evidence frontier".into());
         }
+        if self.current.citation == Some(wanted) {
+            return Ok(Some(&self.current));
+        }
         let mut head = Some(wanted.head);
         let mut steps = Vec::new();
         while head != self.current.citation.map(|c| c.head) {
@@ -717,7 +723,12 @@ impl Live {
         std::thread::Builder::new()
             .name("order-forecasts".into())
             .spawn(move || {
+                // The next request acknowledges replacement of the prior
+                // index. Retain a reference until then so destroying an
+                // entire expired cohort never falls to the decision loop.
+                let mut retired = None;
                 for cut in tasks {
+                    drop(retired.replace(reader.current.clone()));
                     let next = reader.poll(cut).cloned();
                     let failed = next.is_err();
                     if publish.send(next).is_err() || failed {
@@ -746,7 +757,13 @@ impl Live {
             let mut events = rustix::fs::inotify::Reader::new(&self.watch, &mut space);
             loop {
                 match events.next() {
-                    Ok(_) => self.dirty = true,
+                    // Wakes only request a scan. The worker reads every
+                    // complete record from its byte cursor, so a busy file
+                    // cannot keep this thread draining notifications.
+                    Ok(_) => {
+                        self.dirty = true;
+                        break;
+                    }
                     Err(rustix::io::Errno::AGAIN) => break,
                     Err(rustix::io::Errno::INTR) => continue,
                     Err(e) => return Err(reason(e)),
