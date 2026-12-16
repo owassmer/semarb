@@ -364,7 +364,7 @@ impl Head {
         let hash = Sha256::deserialize(&evidence).map_err(|_| malformed())?;
         let mut head = Self::load(input)?;
         head.evidence = hash;
-        head.public.restore();
+        head.public.restore()?;
         for (series, path) in &head.paths {
             head.commitment.path(series, path);
         }

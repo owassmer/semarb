@@ -196,6 +196,28 @@ struct Midpoint {
 
 type Book = (String, Key);
 
+type History = BTreeMap<u128, Option<Midpoint>>;
+
+/// Direct view of a moving book for all publishers. The version of the
+/// last price change selects the readers, while the latest restatement
+/// still determines receipt order and the exact midpoint they observe.
+#[derive(Clone)]
+struct Movement {
+    book: Book,
+    source: Source,
+    history: Arc<History>,
+}
+
+impl Movement {
+    fn new(book: &Book, history: &Arc<History>) -> Self {
+        Self {
+            book: book.clone(),
+            source: Source::Book(book.0.clone(), book.1.clone()),
+            history: history.clone(),
+        }
+    }
+}
+
 /// One midpoint per book vintage shared by all publisher cursors. The
 /// latest update index coalesces writes between observations. A vintage
 /// survives a later write only while a cursor can still read it.
@@ -203,11 +225,11 @@ type Book = (String, Key);
 struct Vintages {
     through: u128,
     readers: BTreeMap<u128, usize>,
-    history: BTreeMap<Book, BTreeMap<u128, Option<Midpoint>>>,
+    history: BTreeMap<Book, Arc<History>>,
     // A restatement changes provenance but cannot nominate a new return.
     // Index only books whose midpoint changed between publisher reads.
     movement: BTreeMap<Book, u128>,
-    moved: BTreeMap<u128, Book>,
+    moved: BTreeMap<u128, Movement>,
 }
 
 impl Vintages {
@@ -223,26 +245,35 @@ impl Vintages {
         for (&version, book) in updates.range(self.through + 1..) {
             let history = self.history.entry(book.clone()).or_default();
             let current = midpoint(&book.0, &book.1);
-            if let Some((_, previous)) = history.last_key_value() {
-                if previous.map(|p| p.value) != current.map(|p| p.value) {
-                    if let Some(old) = self.movement.insert(book.clone(), version) {
-                        self.moved.remove(&old);
-                    }
-                    self.moved.insert(version, book.clone());
-                }
+            let changed = history.last_key_value().is_some_and(|(_, previous)| {
+                previous.map(|p| p.value) != current.map(|p| p.value)
+            });
+            // Release this reader's index reference before mutating the
+            // history. A separately cloned reader keeps its own vintage.
+            let old = if changed {
+                self.movement.insert(book.clone(), version)
+            } else {
+                self.movement.get(book).copied()
+            };
+            if let Some(id) = old {
+                self.moved.remove(&id);
             }
+            let points = Arc::make_mut(history);
             let mut end = version;
             let mut expired = Vec::new();
-            for &start in history.keys().rev() {
+            for &start in points.keys().rev() {
                 if self.readers.range(start..end).next().is_none() {
                     expired.push(start);
                 }
                 end = start;
             }
             for start in expired {
-                history.remove(&start);
+                points.remove(&start);
             }
-            history.insert(version, current);
+            points.insert(version, current);
+            if let Some(id) = changed.then_some(version).or(old) {
+                self.moved.insert(id, Movement::new(book, history));
+            }
         }
         self.through = generation;
     }
@@ -637,7 +668,7 @@ impl Public {
                     .insert(entry.clone());
             }
         }
-        if self.catalog.price_books.contains(&entry) {
+        if previous.is_some() || self.catalog.price_books.contains(&entry) {
             return;
         }
         let cat = Arc::make_mut(&mut self.catalog);
@@ -839,7 +870,7 @@ impl Public {
         assert_eq!(self.rebuild_commitment().root(), self.commitment.root());
     }
 
-    pub(super) fn restore(&mut self) {
+    pub(super) fn restore(&mut self) -> std::io::Result<()> {
         self.commitment = self.rebuild_commitment();
         for (series, origin, key) in self.studies.keys().chain(self.coherence.keys()) {
             let book = (origin.clone(), key.clone());
@@ -857,11 +888,18 @@ impl Public {
                 .insert(series.clone());
         }
         for (book, &version) in &self.vintages.movement {
-            self.vintages.moved.insert(version, book.clone());
+            let history = self.vintages.history.get(book)
+                .ok_or_else(super::checkpoint::malformed)?;
+            if history.last_key_value().is_none_or(|(&last, _)| last < version)
+                || self.vintages.moved.insert(version, Movement::new(book, history)).is_some()
+            {
+                return Err(super::checkpoint::malformed());
+            }
         }
         for (book, &version) in &self.latest {
             self.updates.insert(version, book.clone());
         }
+        Ok(())
     }
 
     fn declared_books_for(
@@ -1133,36 +1171,50 @@ impl Public {
                     .vintages
                     .moved
                     .range(first_change..)
-                    .map(|(_, book)| (self.latest[book], book))
+                    .map(|(_, movement)| {
+                        let (&version, &point) =
+                            movement.history.last_key_value().expect("frozen book");
+                        (version, point, movement)
+                    })
                     .collect();
-                movements.sort_unstable_by_key(|(version, _)| *version);
+                movements.sort_unstable_by_key(|(version, ..)| *version);
                 // Existing studies must score even a flat return, an
                 // availability transition, or a newer equal-price cut.
                 for book in self.study_edits.remove(&series).into_iter().flatten() {
                     if !declared_set.contains(&book) {
                         let source = self.vintages.at(&book, self.generation);
-                        candidates.insert(book, Some((source, None)));
+                        candidates.insert(book, Some((source, false)));
                     }
                 }
-                for (_, pair) in movements {
-                    let source = self.vintages.at(pair, self.generation);
+                for (_, source, movement) in movements {
+                    let pair = &movement.book;
                     let before = prior.zip(prev_disc).and_then(|(a, (_, _, generation))| {
-                        self.vintages.at(pair, generation).map(|point| (point, a))
+                        movement.history.range(..=generation).next_back()
+                            .and_then(|(_, point)| point.map(|p| (p, a)))
                     });
                     let observation = responses.observe(
-                        &Source::Book(pair.0.clone(), pair.1.clone()),
+                        &movement.source,
                         source,
                         before,
                         || allocate(risk, &mut self.nominations),
                     );
-                    // observe issues trials only for a usable pair. The same
-                    // pair is required to nominate a coherence study below.
-                    if !matches!(observation, Ok(None)) {
+                    // An existing response slot already has a retirement
+                    // edge. A failed issue can still have created a slot.
+                    if matches!(observation, Ok(Some((_, false))) | Err(_)) {
                         self.readers.entry(pair.clone()).or_default().insert(series.clone());
                     }
-                    let previous = observation?;
-                    if !declared_set.contains(pair) {
-                        candidates.insert(pair.clone(), Some((source, previous)));
+                    // Existing studies already have a direct wake above.
+                    // Only an eligible return can nominate another one.
+                    if let (Some((previous, _)), Some(point), Some(r)) =
+                        (observation?, source, r_series)
+                    {
+                        // The response already proved both prices positive
+                        // and causal. Do the nomination test once, deferring
+                        // risk spending to the canonical candidate order.
+                        let error = (point.value / previous).ln() - r;
+                        if error * error < r * r && !declared_set.contains(pair) {
+                            candidates.insert(pair.clone(), Some((source, true)));
+                        }
                     }
                 }
                 self.vintages
@@ -1170,9 +1222,9 @@ impl Public {
                 responses.commit(&series, &mut self.commitment);
                 self.propagate(&series, anchor)?;
                 for ((origin, key), change) in candidates {
-                    let (source, previous) = match change {
+                    let (source, nominated) = match change {
                         Some(row) => row,
-                        None => (midpoint(&origin, &key), None),
+                        None => (midpoint(&origin, &key), false),
                     };
                     let coh_key = (series.clone(), origin, key);
                     let source = source
@@ -1209,36 +1261,27 @@ impl Public {
                         } else {
                             self.studies.insert(coh_key, coh);
                         }
-                    } else if let Some(t) = source {
+                    } else if let (true, Some(t)) = (nominated, source) {
                         let ratio = t.value / spot;
-                        let (Some(r), Some(pb)) = (r_series, previous) else {
-                            continue;
-                        };
-                        if pb <= 0.0 {
-                            continue;
-                        }
-                        let error = (t.value / pb).ln() - r;
-                        if error * error < r * r {
-                            let alpha = allocate(risk, &mut self.nominations)?;
-                            self.study_readers
-                                .entry((coh_key.1.clone(), coh_key.2.clone()))
-                                .or_default()
-                                .insert(series.clone());
-                            self.studies.insert(
-                                coh_key,
-                                Coherence {
-                                    alpha,
-                                    prefix: current_clock,
-                                    book: t.value,
-                                    available: true,
-                                    last_ms: at_ms,
-                                    cut: t.cut,
-                                    last_spot: spot,
-                                    last_ratio: ratio,
-                                    eproc: EProcess::default(),
-                                },
-                            );
-                        }
+                        let alpha = allocate(risk, &mut self.nominations)?;
+                        self.study_readers
+                            .entry((coh_key.1.clone(), coh_key.2.clone()))
+                            .or_default()
+                            .insert(series.clone());
+                        self.studies.insert(
+                            coh_key,
+                            Coherence {
+                                alpha,
+                                prefix: current_clock,
+                                book: t.value,
+                                available: true,
+                                last_ms: at_ms,
+                                cut: t.cut,
+                                last_spot: spot,
+                                last_ratio: ratio,
+                                eproc: EProcess::default(),
+                            },
+                        );
                     }
                 }
             }
@@ -1827,7 +1870,33 @@ mod tests {
             assert_eq!(public.vintages.moved.len(), 1);
         }
         assert_eq!(public.vintages.movement[&book], public.generation - 1);
+        // A newer unobserved receipt must survive checkpointing without
+        // replacing the last frozen midpoint or changing its provenance.
         let frozen = public.clone();
+        public.index_book(&origin, &key);
+        let mut bytes = Vec::new();
+        public.save(&mut bytes).unwrap();
+        let mut attached = Public::load(&mut bytes.as_slice()).unwrap();
+        attached.restore().unwrap();
+        let mut broken = Public::load(&mut bytes.as_slice()).unwrap();
+        broken.vintages.history.remove(&book);
+        assert!(broken.restore().is_err());
+        let observed = |state: &Public| {
+            let (&change, entry) = state.vintages.moved.first_key_value().unwrap();
+            assert_eq!(&entry.book, &book);
+            assert!(entry.source == Source::Book(origin.clone(), key.clone()));
+            let (&receipt, &point) = entry.history.last_key_value().unwrap();
+            assert_eq!(change, state.vintages.movement[&book]);
+            assert_eq!(point.map(|p| p.cut), state.vintages.at(&book, receipt).map(|p| p.cut));
+            (change, receipt, point.map(|p| p.cut))
+        };
+        assert_eq!(observed(&attached), observed(&frozen));
+        assert!(observed(&attached).1 < attached.latest[&book]);
+        for state in [&mut public, &mut attached] {
+            state.vintages.freeze(state.generation, &state.updates, &|_, _| None);
+            assert_eq!(observed(state), (state.generation, state.generation, None));
+        }
+        assert_eq!(observed(&frozen).2, Some(original.cut));
         for listing in [Some(&listing), None] {
             let mut live = frozen.clone();
             let mut active = anchors.clone();
@@ -1881,7 +1950,7 @@ mod tests {
             cut: 0,
             eproc: EProcess::default(),
         });
-        public.restore();
+        public.restore().unwrap();
         let mut checkpoint = Vec::new();
         for (i, row) in rows.iter().take(4).enumerate() {
             let public = &mut head.public;
