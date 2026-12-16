@@ -44,6 +44,19 @@ impl State {
         self.next
     }
 
+    /// Only the consumer of a verified sparse publication can certify the
+    /// intervening positions. A missing published step is a transport gap.
+    pub(super) fn cover(&mut self, prior_next: u64, through: u64) -> Result<(), String> {
+        if self.next != prior_next || through < prior_next {
+            return Err(format!(
+                "prediction at {} cannot cover {prior_next}..{through}",
+                self.next
+            ));
+        }
+        self.next = through;
+        Ok(())
+    }
+
     pub fn market_cursor(&self) -> Option<(u64, u64)> {
         self.market
     }

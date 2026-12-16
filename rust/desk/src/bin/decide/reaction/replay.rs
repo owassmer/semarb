@@ -76,7 +76,7 @@ impl Split {
                 }
                 // A stable read can precede the publication of its change.
                 // Defer that socket even if its run arrives after the last decision.
-                scheduled.extend(drain.reads.iter().map(|read| (read.receipt, read.stream_id)));
+                scheduled.extend(drain.reads.iter().map(|&market::Coordinate(_, receipt, stream)| (receipt, stream)));
                 let begin = cursor;
                 for market::Run(receipt, stream, count) in &drain.runs {
                     scheduled.insert((*receipt, *stream));
@@ -163,15 +163,11 @@ impl Split {
         if let Some(step) = self.publisher.take(env).map_err(|e| e.to_string())? {
             self.lane.apply(&step.step.transition);
             self.stage()?;
-            let Followed::Step(mut applied) = self.follower.poll().map_err(|e| format!("{e:?}"))?
+            let Followed::Step(applied) = self.follower.poll().map_err(|e| format!("{e:?}"))?
             else {
                 return Err(format!("missing exact publication at {}", env.seq.0));
             };
-            if tally.s1_deferred_mode {
-                tally.step_published(&mut applied, self.folded())?;
-            } else {
-                tally.step(&applied.receipt, self.folded(), &applied.outcome)?;
-            }
+            tally.step_published(&applied, self.folded())?;
         }
         Ok(self.publisher.chain())
     }
@@ -298,8 +294,8 @@ impl Split {
             for run in drain.runs {
                 self.deliver(run)?;
             }
-            for witness in drain.reads {
-                self.release(witness.receipt)?;
+            for market::Coordinate(_, receipt, _) in drain.reads {
+                self.release(receipt)?;
             }
             self.feed.drain(&mut self.follower, tally)?;
             if self.feed.source.position() != drain.end {

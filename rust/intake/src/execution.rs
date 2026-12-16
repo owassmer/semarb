@@ -11,11 +11,97 @@ pub struct Cited {
     pub cut: u64,
 }
 
+/// A generation advances within a funded scope. Neither an evidence cut
+/// nor the position of a decision in the WAL identifies this policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyId {
+    pub owner_epoch: u64,
+    pub generation: u64,
+    pub scope: [u8; 32],
+    pub digest: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExerciseId {
+    pub policy: PolicyId,
+    pub branch: u64,
+    pub slot: u64,
+    pub occurrence: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyOwner {
+    pub tape: [u8; 32],
+    pub epoch: u64,
+    pub run: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyBinding {
+    pub policy: PolicyId,
+    pub predecessors: Vec<PolicyId>,
+    pub owner: PolicyOwner,
+}
+
+impl PolicyBinding {
+    /// Today every activation is jointly certified against one bankroll.
+    /// No disjoint right or second occurrence can be inferred from a guard.
+    pub fn successor(owner: &PolicyOwner, previous: Option<PolicyId>, payload: [u8; 32]) -> Result<Self, &'static str> {
+        let owner_epoch = owner.epoch;
+        let mut scope = tape::sha256::Sha256::new();
+        scope.update(b"semarb:joint-bankroll:v1");
+        scope.update(&owner.tape);
+        let scope = scope.finalize();
+        let mut hash = tape::sha256::Sha256::new();
+        hash.update(b"semarb:policy:v1");
+        hash.update(&owner_epoch.to_le_bytes());
+        hash.update(&owner.run.to_le_bytes());
+        hash.update(&scope);
+        let generation = if let Some(parent) = previous {
+            if parent.owner_epoch != owner_epoch || parent.scope != scope {
+                return Err("foreign_policy_predecessor");
+            }
+            hash.update(&[1]);
+            hash.update(&parent.generation.to_le_bytes());
+            hash.update(&parent.digest);
+            parent.generation.checked_add(1).ok_or("policy_generation_overflow")?
+        } else {
+            hash.update(&[0]);
+            1
+        };
+        hash.update(&generation.to_le_bytes());
+        hash.update(&payload);
+        Ok(Self {
+            policy: PolicyId { owner_epoch, generation, scope, digest: hash.finalize() },
+            predecessors: previous.into_iter().collect(),
+            owner: owner.clone(),
+        })
+    }
+
+    pub fn verify(&self, payload: [u8; 32]) -> Result<(), &'static str> {
+        let expected = Self::successor(&self.owner, self.predecessors.first().copied(), payload)?;
+        if *self != expected {
+            return Err("policy_binding_mismatch");
+        }
+        Ok(())
+    }
+
+    pub fn one_shot(&self, branch: u64, slot: usize) -> Result<ExerciseId, &'static str> {
+        let slot = u64::try_from(slot).map_err(|_| "policy_slot_overflow")?;
+        Ok(ExerciseId { policy: self.policy, branch, slot, occurrence: 0 })
+    }
+}
+
 /// Custody has bound these complete alternatives to the durable decision
 /// at `seq`, using the exclusive custody prefix `through`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantReady {
+    pub binding: PolicyBinding,
     pub seq: u64,
     pub through: u64,
     pub orders: u64,

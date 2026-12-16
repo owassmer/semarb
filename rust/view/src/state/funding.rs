@@ -32,6 +32,23 @@ impl View {
         })
     }
 
+    /// A local witness for the interval between admission and intent commitment.
+    pub fn funding_revision(&self, origin: &str, account: &str) -> Option<FundingRevision> {
+        let pools = self.funding_pools();
+        let graph = &pools.groups[pools.group(origin, account)?];
+        pools.populated.get_or_init(|| ());
+        Some(graph.revision.0.get_or_init(|| FundingRevision(std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(true),
+        ))).clone())
+    }
+
+    /// Current collateral component, including the root and recourse-only
+    /// coordinates. A missing root has no component and fails check_funded.
+    pub fn funding_owners(&self, origin: &str, account: &str) -> impl Iterator<Item = &(String, String)> + Clone {
+        let pools = self.funding_pools();
+        pools.group(origin, account).into_iter().flat_map(|i| pools.groups[i].owners.iter())
+    }
+
     /// Accounts that may consume a common resource, including two
     /// dependents of a single backer. No transfer rights follow from
     /// membership. An unmarked intermediate account still joins a group.
@@ -262,8 +279,37 @@ struct FundingPools {
     populated: std::sync::OnceLock<()>,
 }
 
+/// Not serializable. A restarted ledger must derive its own funding proof.
+#[derive(Clone)]
+pub struct FundingRevision(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl FundingRevision {
+    pub fn current(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[derive(Default)]
+struct RevisionOwner(std::sync::OnceLock<FundingRevision>);
+
+impl Clone for RevisionOwner {
+    fn clone(&self) -> Self {
+        // A snapshot has an independent future, even at the same receipt.
+        Self::default()
+    }
+}
+
+impl Drop for RevisionOwner {
+    fn drop(&mut self) {
+        if let Some(revision) = self.0.get() {
+            revision.0.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 struct FundingGraph {
+    revision: RevisionOwner,
     has_recourse: bool,
     owners: std::sync::Arc<BTreeSet<Owner>>,
     keys: Vec<AccountKey>,
@@ -322,6 +368,7 @@ impl FundingGraph {
     }
 
     fn invalidate(&mut self) {
+        self.revision = RevisionOwner::default();
         for proof in self.components.values_mut() {
             proof.take();
         }
@@ -409,6 +456,7 @@ impl FundingIndex {
     pub(super) fn listing_changed(&mut self, code: &[u8]) {
         if self.shards.get().is_some_and(|index| index.dependencies.contains_key(code)) {
             self.shards.take();
+            self.clear();
         }
     }
 
@@ -424,7 +472,11 @@ impl FundingIndex {
             | Event::BookUpdates { .. }
             | Event::TradePrint { .. }
             | Event::StreamTick { .. }
-            | Event::ForecastIssued { .. } => return,
+            | Event::ForecastIssued { .. }
+            // settle_cash_law fences precisely the declaration's readers
+            // (including native-code aliases) and their clearing groups.
+            | Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. } => return,
             // Invitation membership and its terms affect the prepared quote,
             // but only a participant ticket can change an existing reserve.
             Event::RfqSignal { action: RfqAction::Created | RfqAction::Deleted, .. } => return,
@@ -442,8 +494,6 @@ impl FundingIndex {
             | Event::AccountLifecycle { .. }
             | Event::VenueTermDeclared(_)
             | Event::RfqSignal { .. }
-            | Event::ListingDeclared { .. }
-            | Event::AgreementTerms { .. }
             | Event::LifecycleSignal { .. }
             | Event::Determination { .. }
             | Event::SettlementFinalized { .. }
@@ -515,6 +565,15 @@ impl View {
         let pools = self.funding_pools();
         let index = pools.group(origin, account).ok_or("missing funding coordinate")?;
         Ok(&pools.groups[index])
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_basis(&self, key: &AccountKey) -> bool {
+        self.funding_index.pools.get().is_some_and(|pools| {
+            let Some(group) = pools.group(&key.0, &key.1) else { return false };
+            let graph = &pools.groups[group];
+            matches!(graph.keys.binary_search(key), Ok(index) if graph.cells[index].get().is_some())
+        })
     }
 
     pub(super) fn funding_basis(
@@ -730,6 +789,7 @@ impl View {
     }
 
     fn update_exposure(&mut self, reserve: &Reserve, adding: bool) {
+        self.funding_index.account_changed(&reserve.origin, &reserve.account);
         self.funding_index.order_coverage_changed();
         if let Some(listing) = &reserve.listing {
             if adding {

@@ -333,7 +333,7 @@ pub struct Menu {
     pub now: exact::instant::UtcInstant,
 }
 
-fn listing_active(view: &View, origin: &str, listing: &Agreement, now: &exact::instant::UtcInstant) -> bool {
+pub(super) fn listing_active(view: &View, origin: &str, listing: &Agreement, now: &exact::instant::UtcInstant) -> bool {
     if view.payout_fix(listing).is_some() {
         return false;
     }
@@ -2345,7 +2345,7 @@ mod tests {
         let opening = funds.pools[0].available_cash.clone();
         funds.pools[0].available_cash = opening.add(&Q::one());
         funds.pools[0].maintenance_floor = Q::one();
-        let adjusted = build(&mut state, &funds);
+        let mut adjusted = build(&mut state, &funds);
         assert!(Arc::ptr_eq(&account_version, state.funding.account(&book.origin, "account").unwrap()));
         assert!(first.menus[0].alternatives.identity().ptr_eq(&adjusted.menus[0].alternatives.identity()));
         assert!(Arc::ptr_eq(&first.menus[0].inventory, &adjusted.menus[0].inventory));
@@ -2358,6 +2358,16 @@ mod tests {
         assert!(repriced.problem.portfolio_a == rebuilt.problem.portfolio_a);
         assert!(repriced.problem.portfolio_b == rebuilt.problem.portfolio_b);
         assert!(repriced.problem.domain == rebuilt.problem.domain);
+        // A new inventory root preserving the selected segments keeps
+        // exposure. Equal capacities rebuilt under new segments do not.
+        adjusted.menus[0].inventory = Arc::new((*first.menus[0].inventory).clone());
+        let shared = bind(&adjusted, &funds);
+        assert!(repriced.shares_exposure(&shared));
+        adjusted.menus[0].inventory = cold.menus[0].inventory.clone();
+        let rebound = bind(&adjusted, &funds);
+        assert!(!repriced.shares_exposure(&rebound));
+        assert!(rebound.problem.portfolio_a == rebuilt.problem.portfolio_a);
+        assert!(rebound.problem.portfolio_b == rebuilt.problem.portfolio_b);
         assert_eq!(adjusted.menus[0].id, cold.menus[0].id);
         assert_eq!(adjusted.refusals, cold.refusals);
         funds.pools[0].maintenance_floor = Q::zero();

@@ -588,11 +588,22 @@ impl PortfolioInventory {
 
     /// A retired segment leaves a gap above its predecessor. The floor
     /// lookup alone does not establish membership in the current inventory.
+    fn segment_for_route(&self, id: u64) -> Option<&Arc<Segment>> {
+        let segment = self.segments.floor(&id.checked_sub(1)?)?;
+        segment.depth.route_capacity(id - segment.base)?;
+        Some(segment)
+    }
+
+    /// Groups routes only within this snapshot. Across snapshots the
+    /// immutable segment itself must survive, as checked by shares_route.
+    pub fn route_segment(&self, id: u64) -> Option<u64> {
+        self.segment_for_route(id).map(|segment| segment.base)
+    }
+
     pub fn shares_route(&self, other: &Self, id: u64) -> bool {
-        let Some(key) = id.checked_sub(1) else { return false };
-        let Some(segment) = self.segments.floor(&key) else { return false };
-        segment.depth.route_capacity(id - segment.base).is_some()
-            && other.segments.floor(&key).is_some_and(|next| Arc::ptr_eq(segment, next))
+        self.segment_for_route(id).is_some_and(|segment| {
+            other.segments.floor(&(id - 1)).is_some_and(|next| Arc::ptr_eq(segment, next))
+        })
     }
 
     pub fn route_capacity(&self, id: u64) -> Option<RouteCapacity> {

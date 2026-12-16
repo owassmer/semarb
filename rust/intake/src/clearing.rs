@@ -118,10 +118,14 @@ pub struct Correspondence {
 /// Both selector and independent custody use the same domain law. A
 /// correspondence identifies an account; it does not grant cash coverage.
 pub fn domain(view: &View, l: &AccountLedger) -> Result<Domain, String> {
-    let (origin, account) = (l.origin.as_str(), l.account.as_str());
     let at = view.current_utc().ok_or("no clock")?;
+    domain_at(view, l, &at)
+}
+
+pub fn domain_at(view: &View, l: &AccountLedger, at: &exact::instant::UtcInstant) -> Result<Domain, String> {
+    let (origin, account) = (l.origin.as_str(), l.account.as_str());
     let (term, spec) = view
-        .capital_environment_term(origin, &at)
+        .capital_environment_term(origin, at)
         .ok_or("no unique capital environment law")?;
     let law = view
         .retained_governing_source(term)

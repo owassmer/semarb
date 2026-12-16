@@ -3,12 +3,42 @@
 use super::{BankrollState, Compiler, Folded, Key, Q, scoped_key};
 use exact::instant::UtcInstant;
 use std::collections::{BTreeMap, BTreeSet};
-use view::{Listing, VenueTermRecord, VenueTermRule};
+use view::{Listing, Stamp, VenueTermRecord, VenueTermRule};
+use view::market::MarketClocks;
+use view::state::ScheduledTradingClose;
+use super::super::menu;
 
 type Unit = (String, Key);
 // Slot order preserves the original market traversal, including promotion
 // of the preceding bid when a later listing disappears.
-pub(super) type Bids = BTreeMap<Unit, BTreeMap<usize, Q>>;
+type Bids = BTreeMap<Unit, BTreeMap<usize, Q>>;
+pub(super) type Marks = BTreeMap<Unit, Q>;
+
+#[derive(Default)]
+struct Deadlines {
+    monotonic: Option<u64>,
+    utc: Option<u64>,
+}
+
+fn earliest(bound: &mut Option<u64>, ns: u64) {
+    if bound.is_none_or(|old| ns < old) {
+        *bound = Some(ns);
+    }
+}
+
+impl Deadlines {
+    fn boundary(&mut self, at: &UtcInstant, time: &UtcInstant) {
+        use exact::num::{Int, Sign};
+        if !at.starts_at_or_after(time) {
+            if let Int::Of { sign: Sign::Pos, mag } = time.ticks_ns() {
+                let ticks = mag.as_mag();
+                if ticks.limb_len() == 1 {
+                    earliest(&mut self.utc, ticks.limb_at(0));
+                }
+            }
+        }
+    }
+}
 
 #[derive(PartialEq, Eq)]
 struct Rule {
@@ -17,12 +47,18 @@ struct Rule {
     publications: Vec<Option<u64>>,
 }
 
-fn active_rules(view: &Folded) -> BTreeMap<String, Vec<Rule>> {
+fn active_rules(view: &Folded, at: &UtcInstant, deadlines: &mut Deadlines) -> BTreeMap<String, Vec<Rule>> {
     let mut rules = BTreeMap::<String, Vec<Rule>>::new();
-    let Some(at) = view.current_utc() else { return rules };
     for term in view.all_structural_venue_terms() {
+        if matches!(term.rule, VenueTermRule::ContractSpec(_) | VenueTermRule::TradingClose { .. }
+            | VenueTermRule::CapitalEnvironment(_))
+        {
+            for time in term.effective_from.iter().chain(&term.effective_until) {
+                deadlines.boundary(at, time);
+            }
+        }
         if matches!(term.rule, VenueTermRule::ContractSpec(_) | VenueTermRule::TradingClose { .. })
-            && view::terms::is_term_active_at(term, &at)
+            && view::terms::is_term_active_at(term, at)
         {
             rules.entry(term.origin.clone()).or_default().push(Rule {
                 records: view.venue_term_records(&term.origin, &term.id).to_vec(),
@@ -39,6 +75,8 @@ fn active_rules(view: &Folded) -> BTreeMap<String, Vec<Rule>> {
 struct Binding {
     dependencies: Vec<Key>,
     unit: Option<Unit>,
+    book: (String, Key),
+    close: ScheduledTradingClose,
 }
 
 /// Owned by one follower epoch. Discard on reattachment with the book index.
@@ -52,6 +90,8 @@ pub struct BankrollIndex {
     bindings: BTreeMap<usize, Binding>,
     readers: BTreeMap<Key, BTreeSet<usize>>,
     bids: Bids,
+    marks: Marks,
+    deadlines: Deadlines,
 }
 
 impl BankrollIndex {
@@ -60,17 +100,37 @@ impl BankrollIndex {
         self.pending.extend(changed);
     }
 
+    /// Earliest independent wakeups in monotonic and Unix nanoseconds.
+    pub fn next_deadline(&self) -> (Option<u64>, Option<u64>) {
+        (self.deadlines.monotonic, self.deadlines.utc)
+    }
+
     pub fn freeze(
         &mut self,
         view: &Folded,
         compiler: &mut Compiler,
         numeraire: Key,
+        issued: Stamp,
+        clocks: &MarketClocks,
+    ) -> Result<BankrollState, String> {
+        let now = view::terms::utc_from_wall_ns(issued.wall_ns);
+        self.freeze_at(view, compiler, numeraire, &now, issued.monotonic_ns, clocks)
+    }
+
+    pub(super) fn freeze_at(
+        &mut self,
+        view: &Folded,
+        compiler: &mut Compiler,
+        numeraire: Key,
         now: &UtcInstant,
+        monotonic: u64,
+        clocks: &MarketClocks,
     ) -> Result<BankrollState, String> {
         let origins = view.accounts().keys()
             .filter(|(_, _, asset)| *asset != numeraire)
             .map(|(origin, _, _)| origin.clone()).collect::<BTreeSet<_>>();
-        let rules = active_rules(view);
+        let mut deadlines = Deadlines::default();
+        let rules = active_rules(view, now, &mut deadlines);
         let changes = self.cut.and_then(|first| view.changed_declarations_since(first));
         let rebase = changes.is_none() || self.numeraire.as_ref() != Some(&numeraire);
         let mut rebind = BTreeSet::<usize>::new();
@@ -130,26 +190,30 @@ impl BankrollIndex {
                 continue;
             };
             if !self.bindings.contains_key(&slot) {
-                let mut dependencies: Vec<_> = view.agreement_lineage(&cell.listing)
-                    .iter().map(|a| scoped_key(a.id())).collect();
-                let unit = view.listing(&cell.listing).and_then(|listing| {
+                let book = (cell.origin.clone(), scoped_key(cell.listing.id()));
+                let mut dependencies = Vec::new();
+                let mut close = ScheduledTradingClose::Absent;
+                let unit = view.listing_with_lineage_at(&cell.listing, now).and_then(|(listing, lineage)| {
+                    dependencies = lineage;
+                    close = listing.scheduled_trading_close();
                     for param in &listing.params {
                         if let exact::schema::ParamValue::Source { source } = &param.value {
                             dependencies.push(scoped_key(source.id()));
                         }
                     }
-                    let Ok(Some(delivery)) = intake::forecast::delivery(view, &listing) else {
+                    let Ok(Some(delivery)) = intake::forecast::delivery_at(view, &listing, now) else {
                         return None;
                     };
                     (scoped_key(delivery.exchange.quote.id()) == numeraire)
                         .then(|| (cell.origin.clone(), scoped_key(delivery.exchange.base.id())))
                 });
+                dependencies.push(book.1.clone());
                 dependencies.sort_unstable();
                 dependencies.dedup();
                 for key in &dependencies {
                     self.readers.entry(key.clone()).or_default().insert(slot);
                 }
-                self.bindings.insert(slot, Binding { dependencies, unit });
+                self.bindings.insert(slot, Binding { dependencies, unit, book, close });
             }
             if let Some(unit) = &self.bindings[&slot].unit {
                 self.bids.entry(unit.clone()).or_default().insert(slot, level.price);
@@ -159,7 +223,49 @@ impl BankrollIndex {
         self.rules = rules;
         self.cut = Some(view.cut_u64());
         self.numeraire = Some(numeraire.clone());
-        BankrollState::with_marks(view, compiler, numeraire, now, &self.bids)
+        self.marks.clear();
+        // A socket heartbeat can refresh many books without a price change.
+        // Probe only the collateral units held and stop at the first live bid.
+        for (origin, _, asset) in view.accounts().keys() {
+            let unit = (origin.clone(), asset.clone());
+            let Some(rows) = self.bids.get(&unit) else { continue };
+            if self.marks.contains_key(&unit) {
+                continue;
+            }
+            for (slot, price) in rows.iter().rev() {
+                let binding = &self.bindings[slot];
+                let agreement = &view.market.cells()[*slot].listing;
+                if !menu::listing_active(view, origin, agreement, now) {
+                    continue;
+                }
+                match &binding.close {
+                    ScheduledTradingClose::Declared(end) => {
+                        if now.starts_at_or_after(end) {
+                            continue;
+                        }
+                        deadlines.boundary(now, end);
+                    }
+                    ScheduledTradingClose::Conflicting(_) => continue,
+                    ScheduledTradingClose::Absent => {}
+                }
+                if let Some(time) = view.lifecycle(origin, agreement).and_then(|r| r.effective_at.as_ref()) {
+                    deadlines.boundary(now, time);
+                }
+                let Some(observed) = clocks.observed(&binding.book) else { continue };
+                if observed > monotonic {
+                    earliest(&mut deadlines.monotonic, observed);
+                    continue;
+                }
+                if menu::current_at(observed, monotonic, true).is_err() {
+                    continue;
+                }
+                earliest(&mut deadlines.monotonic, observed + menu::validity_ns(true));
+                self.marks.insert(unit, price.clone());
+                break;
+            }
+        }
+        self.deadlines = deadlines;
+        BankrollState::with_marks(view, compiler, numeraire, now, &self.marks)
     }
 
     fn remove(&mut self, slot: usize) {
@@ -191,36 +297,45 @@ fn recorded_exchange_bid_tracks_wallet_arrival_and_retirement() {
     let base = delivery.exchange.base;
     let key = ("coinbase".to_owned(), scoped_key(base.id()));
     let stamp = view.last_stamp().unwrap();
-    let now = view.current_utc().unwrap();
     let mut index = BankrollIndex::default();
     let mut compiler = Compiler::default();
-    let mut check = |view: &mut Folded| {
+    let mut check = |view: &mut Folded, issued: Stamp| {
         index.observe(&view.market.take_changed_slots());
-        let live = index.freeze(view, &mut compiler, usd.clone(), &now).unwrap();
-        let cold = BankrollState::from_view(view, &mut compiler, usd.clone(), &now).unwrap();
+        let clocks = MarketClocks::at(&view.market, view.cut_u64());
+        let live = index.freeze(view, &mut compiler, usd.clone(), issued, &clocks).unwrap();
+        let mut rebuilt = BankrollIndex::default();
+        let cold = rebuilt.freeze(view, &mut compiler, usd.clone(), issued, &clocks).unwrap();
+        assert!(index.marks == rebuilt.marks);
+        assert_eq!(index.next_deadline(), rebuilt.next_deadline());
         assert!(live.same_funding(&cold) && live.excluded == cold.excluded);
-        index.bids.get(&key).and_then(|bids| bids.last_key_value()).map(|(_, q)| q.clone())
+        (index.marks.get(&key).cloned(), index.next_deadline().0)
     };
     let original = view.market.book("coinbase", &listing.agreement).unwrap().bids.first().unwrap();
-    check(view);
+    check(view, stamp);
     let cut = view.cut_u64();
     view.apply(cut, stamp, &view::Event::BalanceAttested {
         origin: "coinbase".into(), account: "account".into(), asset: base,
         total_cash: Some(Q::one()), available: Some(Q::one()), hold: Some(Q::zero()),
         net_liquidation: None, as_of: None, includes: None, params: Vec::new(),
     });
-    assert!(check(view) == Some(original.price.clone()));
+    assert!(check(view, stamp).0 == Some(original.price.clone()));
+    let expiry = check(view, stamp).1.expect("live bid has an expiry");
+    let before = Stamp { monotonic_ns: expiry - 1, ..stamp };
+    let expired = Stamp { monotonic_ns: expiry, ..stamp };
+    assert!(check(view, before).0 == Some(original.price.clone()));
+    assert!(check(view, expired).0.is_none());
+    assert!(check(view, expired).1.is_none());
     let snapshot = |price| view::Event::BookSnapshot {
         origin: "coinbase".into(), listing: listing.agreement.clone(),
         stream_id: 77, extent: exact::schema::BookExtent::Full, sequence: None,
         bids: vec![exact::schema::BookLevel { price, qty: original.qty.clone() }], asks: vec![],
     };
     view.market.retire_origin("coinbase");
-    assert!(check(view).is_none());
+    assert!(check(view, stamp).0.is_none());
     view.apply(cut + 1, stamp, &snapshot(Q::one()));
-    assert!(check(view) == Some(Q::one()));
+    assert!(check(view, stamp).0 == Some(Q::one()));
     view.apply(cut + 2, stamp, &snapshot(original.price.clone()));
-    assert!(check(view) == Some(original.price.clone()));
+    assert!(check(view, stamp).0 == Some(original.price.clone()));
 
     // A new governing dependency fences the mark until its body arrives.
     // Neither receipt publishes a new market cell.
@@ -236,7 +351,7 @@ fn recorded_exchange_bid_tracks_wallet_arrival_and_retirement() {
         }],
         legs: vec![],
     });
-    assert!(check(view).is_none());
+    assert!(check(view, stamp).0.is_none());
     view.apply(cut + 4, stamp, &body.into_event());
-    assert!(check(view) == Some(original.price));
+    assert!(check(view, stamp).0 == Some(original.price));
 }

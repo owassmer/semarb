@@ -3,18 +3,48 @@
 use reading::semantic::{egraph::ClauseId, live::SystemOne, publication::Publication, wire};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
     ops::Bound::{Excluded, Unbounded},
     sync::Arc,
 };
 use view::custody::{CatalogReply, CatalogRequest, SemanticCursor};
 
-pub(super) type Reply = Box<dyn FnOnce() -> CatalogReply + Send>;
+/// A frame: its byte count as a u32, little-endian, then its bytes.
+pub fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
+    let count = u32::try_from(bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a frame longer than a u32 counts"))?;
+    stream.write_all(&count.to_le_bytes())?;
+    stream.write_all(bytes)
+}
 
-pub(super) struct Book {
+/// The next frame, or none where the client closed the connection between frames.
+pub fn read_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
+    let mut count = [0u8; std::mem::size_of::<u32>()];
+    match stream.read_exact(&mut count) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let length = u32::from_le_bytes(count);
+    let count = usize::try_from(length)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a frame longer than this machine addresses"))?;
+    // A torn or invalid length must not allocate the advertised frame.
+    let mut bytes = Vec::new();
+    stream.take(u64::from(length)).read_to_end(&mut bytes)?;
+    if bytes.len() != count {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short catalog frame"));
+    }
+    Ok(Some(bytes))
+}
+
+pub type Reply = Box<dyn FnOnce() -> CatalogReply + Send>;
+
+pub struct Book {
     epoch: [u8; 32],
     generation: [u8; 32],
     chain: Option<[u8; 32]>,
-    pub(super) one: SystemOne,
+    pub one: SystemOne,
     kept: Publication,
     published: u64,
     // A clause last changed after a client's cut iff at least one of its
@@ -24,7 +54,7 @@ pub(super) struct Book {
 }
 
 impl Book {
-    pub(super) fn new(bodies: reading::corpus::Bodies, epoch: [u8; 32]) -> Result<Self, String> {
+    pub fn new(bodies: reading::corpus::Bodies, epoch: [u8; 32]) -> Result<Self, String> {
         use std::io::Read;
         let mut generation = [0; 32];
         std::fs::File::open("/dev/urandom")
@@ -59,11 +89,11 @@ impl Book {
     }
 
     #[cfg(test)]
-    pub(super) fn answer(&mut self, request: &CatalogRequest, cut: u64, chain: [u8; 32]) -> Result<CatalogReply, String> {
+    pub fn answer(&mut self, request: &CatalogRequest, cut: u64, chain: [u8; 32]) -> Result<CatalogReply, String> {
         Ok(self.prepare(request, cut, chain)?())
     }
 
-    pub(super) fn prepare(&mut self, request: &CatalogRequest, cut: u64, chain: [u8; 32]) -> Result<Reply, String> {
+    pub fn prepare(&mut self, request: &CatalogRequest, cut: u64, chain: [u8; 32]) -> Result<Reply, String> {
         if cut == 0 || (cut == self.published && self.chain != Some(chain)) {
             return Err("empty or conflicting semantic prefix".into());
         }
@@ -186,7 +216,7 @@ mod tests {
         frames.push((
             "kalshi".into(),
             "rest/markets".into(),
-            include_bytes!("../../../../reading/tests/fixtures/kalshi_kxhighny_markets_reply.json")
+            include_bytes!("../../reading/tests/fixtures/kalshi_kxhighny_markets_reply.json")
                 .to_vec(),
         ));
         for (index, (origin, channel, payload)) in frames.into_iter().enumerate() {
@@ -211,8 +241,8 @@ mod tests {
         writer.close("completed")?;
         let mut reader = TapeReader::open(&tape)?;
         let mut fold = intake::bus::Publisher::new(Fold::exact_with_blob_store(reader.blob_store()));
-        let epoch = desk::source_epoch(&tape)?;
-        let mut book = Book::new(desk::tape_bodies(reader.blob_store()), epoch)?;
+        let epoch = crate::source_epoch(&tape)?;
+        let mut book = Book::new(crate::tape_bodies(reader.blob_store()), epoch)?;
         let all = CatalogRequest::Factors { claims: Vec::new() };
         assert!(book.answer(&all, 0, fold.chain()).is_err());
         let mut attached = None;
@@ -227,7 +257,7 @@ mod tests {
             }
         }
         let mut subscriber = attached.ok_or("empty recording")?;
-        let mut restarted = Book::new(desk::tape_bodies(reader.blob_store()), epoch)?;
+        let mut restarted = Book::new(crate::tape_bodies(reader.blob_store()), epoch)?;
         let stale = CatalogRequest::FactorsSince { from: subscriber.cursor() };
         assert!(restarted.answer(&stale, fold.taken(), fold.chain()).is_err());
         let cut = fold.taken();

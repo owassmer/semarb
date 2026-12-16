@@ -19,7 +19,36 @@ pub(super) struct Drain {
     pub runs: Vec<Run>,
     // Cell reads may see a newer write than the changes feed. Identify
     // the contributing tape frames independently of physical slot numbers.
-    pub reads: Vec<intake::markets::CellWitness>,
+    pub reads: Vec<Coordinate>,
+    pub read_digest: String,
+}
+
+/// Physical slot, source receipt and stream. The digest commits the
+/// corresponding ordered logical reads, including duplicates.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub(super) struct Coordinate(pub u32, pub u64, pub u64);
+
+fn commit_reads(reads: &[intake::markets::CellWitness]) -> (Vec<Coordinate>, String) {
+    let mut hash = tape::sha256::Sha256::new();
+    hash.update(b"semarb:market:ordered-reads:v1");
+    let mut coordinates = Vec::with_capacity(reads.len());
+    for read in reads {
+        coordinates.push(Coordinate(read.slot, read.receipt, read.stream_id));
+        hash.update(&read.identity);
+        hash.update(&read.stream_id.to_le_bytes());
+        match read.epoch {
+            Some(epoch) => {
+                hash.update(&[1]);
+                hash.update(&epoch.to_le_bytes());
+            }
+            None => hash.update(&[0]),
+        }
+        hash.update(&read.sequence.to_le_bytes());
+        hash.update(&read.receipt.to_le_bytes());
+        hash.update(&read.monotonic_ns.to_le_bytes());
+        hash.update(&read.digest);
+    }
+    (coordinates, hex(&hash.finalize()))
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,14 +99,16 @@ pub(super) struct ReplaySlots {
 impl ReplaySlots {
     fn align(&mut self, actual: &mut [Drain], cited: &[Drain]) -> Result<(), String> {
         for (drain, expected) in actual.iter_mut().zip(cited) {
-            for (read, witness) in drain.reads.iter_mut().zip(&expected.reads) {
-                if read.identity != witness.identity
-                    || *self.recorded.entry(witness.slot).or_insert(read.slot) != read.slot
-                    || *self.local.entry(read.slot).or_insert(witness.slot) != witness.slot
+            if drain.read_digest != expected.read_digest {
+                return Err(format!("market cell revisions differ at {}", drain.end));
+            }
+            for (Coordinate(local, ..), Coordinate(recorded, ..)) in drain.reads.iter_mut().zip(&expected.reads) {
+                if *self.recorded.entry(*recorded).or_insert(*local) != *local
+                    || *self.local.entry(*local).or_insert(*recorded) != *recorded
                 {
                     return Err("inconsistent market cell mapping".into());
                 }
-                read.slot = witness.slot;
+                *local = *recorded;
             }
         }
         Ok(())
@@ -211,12 +242,14 @@ impl Feed {
             for witness in &overlaid.reads {
                 self.last_ns = self.last_ns.max(witness.monotonic_ns);
             }
+            let (reads, read_digest) = commit_reads(&overlaid.reads);
             tally.prediction.market(self.run, end)?;
             self.schedule.push(Drain {
                 cut: follower.view().cut_u64(),
                 end,
                 runs,
-                reads: overlaid.reads,
+                reads,
+                read_digest,
             });
         }
         Ok(changed)

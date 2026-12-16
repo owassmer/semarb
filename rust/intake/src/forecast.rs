@@ -310,13 +310,22 @@ pub fn contract_sources(
 }
 
 pub fn delivery(view: &View, listing: &Listing) -> Result<Option<Delivery>, String> {
-    let Some((term, spec)) = view.public_spec(listing)? else {
+    let at = view.current_utc().ok_or("public payout has no recorded time")?;
+    delivery_at(view, listing, &at)
+}
+
+pub fn delivery_at(
+    view: &View,
+    listing: &Listing,
+    at: &exact::instant::UtcInstant,
+) -> Result<Option<Delivery>, String> {
+    let Some((term, spec)) = view.public_spec_at(listing, at)? else {
         return Ok(None);
     };
     let Some(exchange) = spec.exchange(listing)? else {
         return Ok(None);
     };
-    view.check_contract_listing(listing)?;
+    view.check_contract_listing_at(listing, at)?;
     let mut records = listing
         .records
         .iter()
