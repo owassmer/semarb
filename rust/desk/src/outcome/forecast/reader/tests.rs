@@ -12,6 +12,7 @@ struct Fixture {
     path: PathBuf,
     model: Model,
     market: Subject,
+    book: view::Event,
     chain: Digest,
 }
 
@@ -48,6 +49,22 @@ impl Fixture {
             weights_sha256: tape::blob::sha256_bytes(raw.as_bytes()),
             prior_sha256: None,
         };
+        let level = |price: &str, size: &str| exact::schema::BookLevel {
+            price: number(market[price].as_str().unwrap()).unwrap(),
+            qty: number(market[size].as_str().unwrap()).unwrap(),
+        };
+        let book = view::Event::BookSnapshot {
+            origin: "kalshi".into(),
+            stream_id: 1,
+            listing: Agreement::of(Scoped::of(
+                b"kalshi market",
+                market["ticker"].as_str().unwrap().as_bytes(),
+            )),
+            extent: exact::schema::BookExtent::Top,
+            bids: vec![level("yes_bid_dollars", "yes_bid_size_fp")],
+            asks: vec![level("yes_ask_dollars", "yes_ask_size_fp")],
+            sequence: None,
+        };
         let market = Subject {
             action_id: chain,
             origin: "kalshi".into(),
@@ -71,6 +88,7 @@ impl Fixture {
             path,
             model,
             market,
+            book,
             chain,
         }
     }
@@ -331,6 +349,30 @@ fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String>
     let inherited = Disputes(BTreeMap::from([(claim.clone(), (0, n + 2))]));
     assert_eq!(before.supported(&inherited).count(), 0);
     assert_eq!(before.supported(&Disputes::default()).count(), 2);
+    // The recorded BTC quote has not changed. A clock crossing must
+    // wake the decision exactly at issue and exactly at expiry.
+    let mut view = Folded::default();
+    let at = |t| view::Stamp {
+        wall_ns: t,
+        monotonic_ns: t,
+    };
+    view.apply(1, at(1), &f.book);
+    view.view.advance(n + 2, at(n + 2));
+    let current = |view: &Folded, now, disputes: &Disputes| {
+        let (laws, next) = before.applicable(view, now, disputes);
+        (laws.len(), next)
+    };
+    let clean = Disputes::default();
+    let until = n + design.max_age_ns;
+    assert_eq!(current(&view, n - 1, &clean), (0, Some(n)));
+    assert_eq!(current(&view, n, &clean), (1, Some(n + 1)));
+    assert_eq!(current(&view, n + 1, &clean), (2, Some(until)));
+    assert_eq!(current(&view, n + 1, &localized), (1, Some(until + 1)));
+    assert_eq!(current(&view, n + 1, &inherited), (0, None));
+    assert_eq!(current(&view, until, &clean), (1, Some(until + 1)));
+    assert_eq!(current(&view, until + 1, &clean), (0, None));
+    view.apply(n + 3, at(n + 3), &f.book);
+    assert_eq!(current(&view, n + 3, &clean), (0, None));
     append(
         &mut w,
         &Publication::Retract {

@@ -864,11 +864,12 @@ fn prepare_at(
     // Read only the public questions matching this valuation. A vacuous
     // law has no authority and confers no sleeve attribution.
     let zstar_history = evidence.zstar_reads.and_then(|r| r.citation);
-    let zstar = match evidence.zstar_reads {
+    let (zstar, crossing) = match evidence.zstar_reads {
         Some(source) if evidence.sleeves.is_active(Sleeve::ZStarLatent) =>
             source.applicable(view, issued.monotonic_ns, evidence.disputes),
-        Some(_) | None => Vec::new(),
+        Some(_) | None => (Vec::new(), None),
     };
+    state.forecast_deadline.0 = state.forecast_deadline.0.into_iter().chain(crossing).min();
     let zstar_law_count: usize = zstar.iter().map(|b| b.constraints.laws.len()).sum();
     // Retained reward and adverse fills refer to the same exposure horizon.
     let t_rewards = Instant::now();

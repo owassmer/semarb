@@ -85,22 +85,39 @@ impl Snapshot {
             .filter(move |bound| !disputes.disputed(&bound.support))
     }
 
-    pub fn applicable(&self, view: &Folded, now: u64, disputes: &Disputes) -> Vec<Arc<Bound>> {
-        self.supported(disputes)
-            .filter(|bound| {
-                if bound.receipt >= view.cut_u64() || now < bound.issued || now >= bound.until {
-                    return false;
-                }
-                let subject = &bound.order;
-                let listing = Agreement::of(Scoped::of(&subject.listing.0, &subject.listing.1));
-                view.view.payout_fix(&listing).is_none()
-                    && view
-                        .market
-                        .book(&subject.origin, &listing)
-                        .is_some_and(|b| b.cut == bound.book)
-            })
-            .cloned()
-            .collect()
+    /// Changes of time alone can add or remove a matching order law.
+    /// Return the earliest monotonic crossing with this valuation's reads.
+    pub fn applicable(
+        &self,
+        view: &Folded,
+        now: u64,
+        disputes: &Disputes,
+    ) -> (Vec<Arc<Bound>>, Option<u64>) {
+        let mut next: Option<u64> = None;
+        let mut ready = Vec::new();
+        for bound in self.supported(disputes) {
+            if bound.receipt >= view.cut_u64() || now >= bound.until {
+                continue;
+            }
+            let subject = &bound.order;
+            let listing = Agreement::of(Scoped::of(&subject.listing.0, &subject.listing.1));
+            if view.view.payout_fix(&listing).is_some()
+                || view
+                    .market
+                    .book(&subject.origin, &listing)
+                    .is_none_or(|b| b.cut != bound.book)
+            {
+                continue;
+            }
+            let crossing = if now < bound.issued {
+                bound.issued
+            } else {
+                ready.push(Arc::clone(bound));
+                bound.until
+            };
+            next = Some(next.map_or(crossing, |known| known.min(crossing)));
+        }
+        (ready, next)
     }
 }
 
