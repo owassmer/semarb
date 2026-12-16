@@ -2116,7 +2116,7 @@ fn wrapped_reply_refuses_the_dispatch_origin_before_the_fold_and_on_replay() {
     let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
     let stop = StopSignal::new();
     let (fold, ledger) = spawn_custody(
-        writer.clone(), writer.tap(usize::MAX).expect("tap"), None, None,
+        writer.clone(), writer.tap(usize::MAX).expect("tap"), None, &crate::applier::Shared::detached(),
         Arc::new(crate::latency::LatencyRegistry::new()), stop.clone(),
     ).expect("applier");
     let run_id = tape::clock::now().wall_ns;
@@ -3844,7 +3844,7 @@ mod plane1_custody_drills {
             Arc::clone(&writer),
             writer.tap(usize::MAX).expect("tap"),
             None,
-            None,
+            &crate::applier::Shared::detached(),
             Arc::new(crate::latency::LatencyRegistry::new()),
             stop.clone(),
         )
@@ -4606,7 +4606,7 @@ mod plane1_custody_drills {
             Arc::clone(&writer),
             writer.tap(usize::MAX).expect("tap"),
             None,
-            None,
+            &crate::applier::Shared::detached(),
             Arc::new(crate::latency::LatencyRegistry::new()),
             stop.clone(),
         )
@@ -4794,7 +4794,7 @@ mod plane1_custody_drills {
         let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
         let stop = StopSignal::new();
         let (fold, ledger) = crate::applier::spawn_custody(
-            Arc::clone(&writer), writer.tap(usize::MAX).expect("tap"), None, None,
+            Arc::clone(&writer), writer.tap(usize::MAX).expect("tap"), None, &crate::applier::Shared::detached(),
             Arc::new(crate::latency::LatencyRegistry::new()), stop.clone(),
         ).expect("custody");
         writer.append_durable(Record::Began {
@@ -4916,9 +4916,9 @@ mod plane1_custody_drills {
             let stop = StopSignal::new();
             let running = crate::applier::spawn_run(
                 &writer, None, Some(&ops_cfg), run_id,
-                &Arc::new(crate::latency::LatencyRegistry::new()), &stop, true,
+                &Arc::new(crate::latency::LatencyRegistry::new()), &stop,
             ).expect("start both planes");
-            let (_fold_handle, ledger) = running.custody.expect("dedicated custody");
+            let (_fold_handle, ledger) = running.custody;
 
             writer
                 .append_durable(Record::Began {
@@ -5077,9 +5077,9 @@ mod plane1_custody_drills {
         let stop = StopSignal::new();
         let running = crate::applier::spawn_run(
             &writer, None, Some(&ops_cfg), run_id,
-            &Arc::new(crate::latency::LatencyRegistry::new()), &stop, true,
+            &Arc::new(crate::latency::LatencyRegistry::new()), &stop,
         ).expect("restart both planes");
-        let (fold_handle, ledger) = running.custody.expect("dedicated custody");
+        let (fold_handle, ledger) = running.custody;
         // The supervisor selects a role by the beginning of the kernel thread name.
         let plan = crate::pinning::Plan::parse("applier=0;custody=1;*=2").expect("thread roles");
         let exact = running.exact.0.thread().name().expect("exact thread");

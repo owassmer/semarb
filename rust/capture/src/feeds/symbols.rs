@@ -106,13 +106,34 @@ pub(crate) struct Demand {
     missing_listing: Option<String>,
 }
 
+/// Where custody's fold sends what RFQs ask of the sockets, with what acquisition has recorded:
+/// an RFQ on a listing no endpoint has declared in this run asks for its declaration.
+pub(crate) struct DemandFeed {
+    pub(crate) tx: mpsc::Sender<Demand>,
+    pub(crate) recorded: Arc<Mutex<crate::Recorded>>,
+}
+
+impl DemandFeed {
+    /// [`Demand::publish`] against custody's view, judged declared by what acquisition recorded.
+    pub(crate) fn publish(&self, view: &view::View, transition: &view::Transition) -> Result<(), &'static str> {
+        // A poisoned record says nothing is declared: the RFQ asks for its listing's declaration.
+        Demand::publish(&self.tx, view, transition, |listing| match self.recorded.lock() {
+            Ok(recorded) => recorded.holds_listing(listing),
+            Err(_) => false,
+        })
+    }
+}
+
 impl Demand {
     /// Read the state after the entire receipt, including inherited terms and
     /// deletions inferred from the completion of a venue's open invitation walk.
-    pub(crate) fn publish(
+    /// What each RFQ the transition states asks of the sockets: its legs' books, and whether
+    /// its own listing is one no endpoint has declared (`declared` says which are).
+    fn publish(
         tx: &mpsc::Sender<Self>,
         view: &view::View,
         transition: &view::Transition,
+        declared: impl Fn(&exact::name::Agreement) -> bool,
     ) -> Result<(), &'static str> {
         for event in transition.events() {
             let view::Event::RfqSignal { origin, rfq_id, .. } = event else { continue };
@@ -124,7 +145,7 @@ impl Demand {
                     // A restatement only updated the walk's membership stamp.
                     continue;
                 }
-                if view.listing(&open.listing).is_none() {
+                if !declared(&open.listing) {
                     if let Ok(code) = std::str::from_utf8(open.listing.id().code()) {
                         if !code.is_empty() && !code.as_bytes().contains(&b',') {
                             missing_listing = Some(code.to_owned());
@@ -698,7 +719,7 @@ mod tests {
                 ops: vec![Op::Apply { event: event.clone(), sequenced: false, sending_wall_ns: None }],
             };
             state.apply_transition(&transition);
-            Demand::publish(&send, &state.view, &transition).expect("queue");
+            Demand::publish(&send, &state.view, &transition, |listing| state.view.listing(listing).is_some()).expect("queue");
         }
         drop(send);
         let buses = BTreeMap::from([("kalshi".to_owned(), Arc::clone(bus))]);

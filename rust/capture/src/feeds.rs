@@ -288,7 +288,7 @@ mod discovery;
 mod symbols;
 use discovery::Discovery;
 pub use symbols::SymbolBus;
-pub(crate) use symbols::Demand;
+pub(crate) use symbols::{Demand, DemandFeed};
 
 /// Deterministic symbol ownership assignment for a WebSocket worker connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
