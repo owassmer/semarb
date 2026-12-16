@@ -962,6 +962,13 @@ fn prepare_at(
                 if let Some(completed) = decision.interrupted_after {
                     ev_obj["repricing_interrupted_after"] = json!(completed);
                 }
+                // No replacement was certified. Leave the existing policy on
+                // its original custody sequence, witnesses and absolute expiry.
+                if decision.timed_out && requests.is_empty() && record["acts"] == json!([])
+                    && Sleeve::ALL.iter().all(|&s| sleeves.is_active(s))
+                {
+                    record["retain_grant"] = json!(true);
+                }
                 record["evidence"] = ev_obj;
                 // Only shadow prices from binding portfolio rows price the capital here.
                 let mut capital: BTreeMap<String, String> = BTreeMap::new();
@@ -2139,20 +2146,22 @@ fn submitter_loop(
                 let mut preparation = None;
                 let mut unavailable = BTreeMap::new();
                 if let Ok(receipt) = &recorded {
-                    reactor.recorded(job.cut)?;
-                    if made.requests.is_empty() {
-                        published_ns = Some(tape::clock::now().monotonic_ns);
-                    } else {
-                        let ready = reactor.prepare_grant(
-                            receipt, &made.requests, made.plan.as_ref(), &decisions, &orders, job.timeout,
-                        );
-                        let ready = ready.map(|mut prepared| {
+                    if made.record.get("retain_grant") != Some(&Value::Bool(true)) {
+                        let publication = reactor.recorded(job.cut, receipt)?;
+                        if made.requests.is_empty() {
                             published_ns = Some(tape::clock::now().monotonic_ns);
-                            sent = prepared.collect(&reactor, &made.requests);
-                            unavailable = prepared.unavailable;
-                            prepared.ack
-                        });
-                        preparation = Some(ready);
+                        } else {
+                            let ready = reactor.prepare_grant(
+                                publication, &made.requests, made.plan.as_ref(), &decisions, &orders, job.timeout,
+                            );
+                            let ready = ready.map(|mut prepared| {
+                                published_ns = Some(tape::clock::now().monotonic_ns);
+                                sent = prepared.collect(&reactor, &made.requests);
+                                unavailable = prepared.unavailable;
+                                prepared.ack
+                            });
+                            preparation = Some(ready);
+                        }
                     }
                     recorded_ledger = Some((made.equity, made.at_ns));
                 }
@@ -2901,8 +2910,8 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     if !fields.is_empty() {
         return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
     }
-    // Every recorded decision: its cut and its bytes.
-    let mut recorded: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    // The WAL sequence orders distinct publications at one evidence prefix.
+    let mut recorded: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
         if let Record::EconomicDecision {
@@ -2911,19 +2920,23 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             payload,
         } = &env.record
         {
-            if *schema == ECONOMIC_INLINE_SCHEMA && recorded.insert(cut.0, payload.clone()).is_some() {
-                return Err(format!("duplicate decision at cut {}", cut.0));
+            if *schema == ECONOMIC_INLINE_SCHEMA {
+                if cut.0 > env.seq.0 {
+                    return Err("decision cites a future prefix".into());
+                }
+                recorded.insert((cut.0, env.seq.0), payload.clone());
             }
         }
     }
     // The evidence each cites: the cut it was read at, the gaps and deferred S1 schedules of the
     // tally that read it, and the digest of its counts. Each list only grows monotonically.
-    let mut cited: BTreeMap<u64, Cited> = BTreeMap::new();
+    let mut cited: BTreeMap<(u64, u64), Cited> = BTreeMap::new();
     let mut gaps: Vec<(u64, u64)> = Vec::new();
     let mut s1_deferred_mode = false;
     let mut all_s1_deferred: Vec<S1Batch> = Vec::new();
     let mut cited_seed: Option<Option<String>> = None;
-    for (cut, bytes) in &recorded {
+    for (&key, bytes) in &recorded {
+        let cut = &key.0;
         let record: Value =
             serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
         if record.get("menu_version").and_then(Value::as_u64) != Some(MENU_VERSION) {
@@ -3004,7 +3017,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             _ => return Err("conflicting interruption evidence".into()),
         };
         cited.insert(
-            *cut,
+            key,
             Cited {
                 at,
                 market: evidence.get("market").cloned(),
@@ -3023,18 +3036,18 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             .push(batch.clone());
     }
     let mut last_use = BTreeMap::new();
-    for (&cut, citation) in &cited {
-        last_use.insert(citation.at, cut);
+    for (&key, citation) in &cited {
+        last_use.insert(citation.at, key);
     }
     let mut split = None;
-    for (&cut, citation) in &cited {
+    for (&(cut, _), citation) in &cited {
         if let Some(market) = &citation.market {
             if citation.at != cut {
                 return Err(format!("independent market read without its ledger cut {cut}"));
             }
             let run = market["run"].as_u64().ok_or("missing market run")?;
             if split.is_none() {
-                let reads = cited.iter().filter_map(|(&cut, citation)| {
+                let reads = cited.iter().filter_map(|(&(cut, _), citation)| {
                     citation.market.as_ref().map(|read| (cut, read))
                 });
                 split = Some(reaction::replay::Split::open(&tape, run, reads)?);
@@ -3071,30 +3084,29 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if let Some(&gap) = gaps.iter().find(|(_, to)| *to == seq) {
             tally.gaps.push(gap);
         }
-        if let Some(replay) = split.as_mut() {
-            replay.drain_at(seq, &mut tally)?;
-            if let Some(market) = cited.get(&seq).and_then(|c| c.market.as_ref()) {
-                replay.advance(market, &mut tally)?;
-            }
-        }
-        let folded = match &split {
-            Some(replay) => replay.folded(),
-            None => fold.folded(),
-        };
-        if s1_deferred_mode {
-            if let Some(batches) = defer_at_cut.remove(&seq) {
-                for batch in &batches {
-                    tally.replay_s1_batch(&folded.view, batch)?;
+        let mut batches = defer_at_cut.remove(&seq).into_iter().flatten();
+        loop {
+            let next = pending.peek().filter(|(key, _)| key.0 == seq);
+            let citation = next.and_then(|(key, _)| cited.get(*key));
+            if let Some(replay) = split.as_mut() {
+                replay.drain_at(seq, &mut tally)?;
+                if let Some(market) = citation.and_then(|c| c.market.as_ref()) {
+                    replay.advance(market, &mut tally)?;
                 }
             }
-        }
-        if last_use.contains_key(&seq) {
-            read.insert(seq, tally.evidence()?);
-        }
-        while let Some((cut, bytes)) = pending.peek() {
-            if **cut != seq {
-                break;
+            let folded = match &split {
+                Some(replay) => replay.folded(),
+                None => fold.folded(),
+            };
+            while citation.is_none_or(|c| tally.s1_deferred.len() < c.s1_deferred.len()) {
+                let Some(batch) = batches.next() else { break };
+                tally.replay_s1_batch(&folded.view, &batch)?;
             }
+            if last_use.get(&seq).is_some_and(|key| key.0 > seq || next.is_some()) {
+                read.insert(seq, tally.evidence()?);
+            }
+            let Some((key, bytes)) = next else { break };
+            let cut = &key.0;
             let recorded: Value =
                 serde_json::from_slice(bytes).map_err(|e| format!("decision at {cut}: {e}"))?;
             let chain = chain_of(&recorded)?;
@@ -3108,7 +3120,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 s1_deferred: stated_deferred,
                 counts,
                 replay_after,
-            } = cited.get(*cut).ok_or("a decision without its evidence")?;
+            } = citation.ok_or("a decision without its evidence")?;
             let evidence = read.get(at).ok_or_else(|| {
                 format!("the evidence the decision at {cut} cites was never read")
             })?;
@@ -3159,7 +3171,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 ));
             }
             ledger.note(&made.equity, &made.at_ns);
-            if last_use.get(at) == Some(*cut) {
+            if last_use.get(at) == Some(*key) {
                 read.remove(at);
             }
             checked += 1;
@@ -3571,6 +3583,7 @@ mod tests {
         }
 
         // Advance the market socket beyond the funded custody cut, as live does.
+        let mut next_read = None;
         let split_read = if gap_mode.is_none() && !deferred_s1 {
             let cells = tape::shm::cells::Cells::create(&ring.with_extension("cells"), 1)
                 .map_err(|e| e.to_string())?;
@@ -3622,7 +3635,9 @@ mod tests {
             assert_eq!(read.schedule[0].runs, [market::Run(receipt, 7, 1)]);
             assert_eq!(read.schedule[1].runs, [market::Run(delayed.seq.0, 81, 1)]);
             feed.recorded()?;
-            assert!(feed.read(&mut follower, &mut tally)?.schedule.is_empty());
+            let later = feed.read(&mut follower, &mut tally)?;
+            assert!(later.schedule.is_empty());
+            next_read = Some(later);
             let mut bad = read.clone();
             bad.schedule[1].runs[0].2 += 1;
             let forged = json!(bad);
@@ -3725,6 +3740,20 @@ mod tests {
                 payload,
             })
             .map_err(|e| format!("append decision: {e}"))?;
+        if let Some(market) = next_read {
+            let mut following = Ledger::default();
+            following.note(&made.equity, &made.at_ns);
+            let mut read = evidence.as_ref();
+            read.market = Some(market);
+            let next = decide_at(follower.folded(), &mut compiler, read, &mut kinds,
+                chain, &following, 0, None, Some(0))?.ok_or("missing second generation")?;
+            assert_eq!(next.record["retain_grant"], true);
+            writer.append(Record::EconomicDecision {
+                cut: tape::record::Seq(cut),
+                schema: ECONOMIC_INLINE_SCHEMA,
+                payload: serde_json::to_vec(&next.record).map_err(|e| e.to_string())?,
+            }).map_err(|e| e.to_string())?;
+        }
         writer.flush().map_err(|e| format!("flush decision: {e}"))?;
         if gap_mode.is_none() && !tamper_digest && !deferred_s1 {
             // Start a raw bridge at a nonzero cursor. Make the funded answer

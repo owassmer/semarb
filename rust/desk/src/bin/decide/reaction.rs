@@ -50,6 +50,7 @@ mod tests;
 #[derive(Default, serde::Serialize)]
 struct Timing {
     newest_input_ns: u64,
+    crossing_ns: u64,
     triggered_ns: u64,
     encoded_ns: u64,
     ipc_begin_ns: u64,
@@ -57,6 +58,7 @@ struct Timing {
 }
 
 struct Dispatch {
+    seq: u64,
     timing: Timing,
     request: OrderRequest,
     slot: usize,
@@ -66,6 +68,7 @@ struct Dispatch {
 
 impl Dispatch {
     fn write(&mut self, seq: u64, deadline: u64, inputs: &[MarketRead]) {
+        self.seq = seq;
         self.timing.triggered_ns = clock::now().monotonic_ns;
         self.request.deadline_monotonic_ns = deadline;
         self.timing.newest_input_ns = GrantTrigger::bind(&mut self.bytes, seq, deadline, inputs);
@@ -163,6 +166,7 @@ impl Plan {
             let mut bytes = Vec::new();
             GrantTrigger::prepare(&mut bytes, slot, reads.len());
             dispatches[index].push(Some(Dispatch {
+                seq: 0,
                 request: request.clone(),
                 slot,
                 read_count: reads.len(),
@@ -226,11 +230,8 @@ struct Offers {
     failed: bool,
 }
 
-fn authorized(request: &OrderRequest, current: &AtomicU64) -> bool {
-    request
-        .decision
-        .as_ref()
-        .is_some_and(|d| d.cut == current.load(Ordering::Acquire))
+fn authorized(request: &OrderRequest, seq: u64, current: &AtomicU64) -> bool {
+    seq != 0 && seq == current.load(Ordering::Acquire)
         && clock::now().monotonic_ns < request.deadline_monotonic_ns
 }
 
@@ -256,10 +257,11 @@ impl Offers {
             activation.remaining -= 1;
             let (own, rest) = reads.split_at(packet.read_count);
             reads = rest;
+            packet.timing.crossing_ns = trigger.crossing_ns;
             packet.write(activation.seq, trigger.deadline_monotonic_ns, own);
             packet.timing.ipc_begin_ns = clock::now().monotonic_ns;
             let started = socket.start(std::mem::take(&mut packet.bytes), || {
-                authorized(&packet.request, current)
+                authorized(&packet.request, packet.seq, current)
             });
             if matches!(&started, Ok(frame) if frame.complete()) {
                 packet.timing.ipc_written_ns = Some(clock::now().monotonic_ns);
@@ -283,8 +285,7 @@ struct Work {
 
 impl Work {
     fn step(&mut self, generation: &AtomicU64, tx: &SyncSender<Attempt>) -> Result<bool, String> {
-        let current = generation.load(Ordering::Acquire);
-        if self.cut < current || clock::now().monotonic_ns >= self.last_expiry {
+        if clock::now().monotonic_ns >= self.last_expiry {
             return Ok(false);
         }
         if self.armed.is_none() {
@@ -294,9 +295,13 @@ impl Work {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        // Receive activation before reading its fence. The submitter may
+        // publish and send between any two instructions on this reader.
+        if self.armed.as_ref().is_some_and(|grant| grant.seq != generation.load(Ordering::Acquire)) {
+            return Ok(false);
+        }
         let offers = &mut self.offers;
         let activate = !self.enabled
-            && current == self.cut
             && self
                 .armed
                 .as_ref()
@@ -390,13 +395,14 @@ fn consume(plans: Receiver<Registration>, current: Arc<AtomicU64>, dispatch: Sen
 fn advance_write(
     attempt: &mut Result<Writing, WriteFailure>,
     order: &OrderRequest,
+    seq: u64,
     current: &AtomicU64,
 ) -> bool {
     let Ok(frame) = attempt else { return true };
     if frame.complete() {
         return true;
     }
-    match frame.advance(|| authorized(order, current)) {
+    match frame.advance(|| authorized(order, seq, current)) {
         Ok(()) => frame.complete(),
         Err(error) => {
             *attempt = Err(error);
@@ -424,7 +430,7 @@ fn next_write(
             }
             partial.pop_front()?
         };
-        if advance_write(&mut write, &packet.request, current) {
+        if advance_write(&mut write, &packet.request, packet.seq, current) {
             return Some((packet, write));
         }
         partial.push_back((packet, write));
@@ -449,7 +455,7 @@ impl Batch {
         while let Some((packet, start)) = next_write(&self.packets, &mut partial, current) {
             let request = packet.request;
             let mut timing = packet.timing;
-            let valid = || authorized(&request, current);
+            let valid = || authorized(&request, packet.seq, current);
             let sent = start.and_then(|frame| frame.finish(valid));
             tracker.trigger(&request, &timing);
             let id = request.client_order_id;
@@ -472,7 +478,7 @@ impl Batch {
     }
 }
 
-/// Advancing the cut disarms the former policy, including bytes awaiting IPC.
+/// Superseding a custody sequence disarms the former policy, including bytes awaiting IPC.
 /// The submitter connects off the reader core. A separate thread collects replies.
 pub(super) struct Handle {
     current: Arc<AtomicU64>,
@@ -559,14 +565,28 @@ impl Handle {
 
     /// Durable supersession revokes the previous grant even when preparing
     /// the replacement fails or the winning decision is to hold.
-    pub(super) fn recorded(&self, cut: u64) -> Result<(), String> {
+    pub(super) fn recorded(&self, cut: u64, receipt: &str) -> Result<Publication, String> {
+        let ("recorded", value) = receipt.split_once(':').ok_or("missing decision receipt")? else {
+            return Err("unexpected decision receipt".into());
+        };
+        let seq = value.parse::<u64>().map_err(|_| "invalid decision sequence")?;
+        if seq < cut {
+            return Err("receipt precedes the decision cut".into());
+        }
         self.current
             .try_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
-                (cut > previous).then_some(cut)
+                (seq > previous).then_some(seq)
             })
-            .map_err(|_| "conditional grant cut did not advance")?;
-        Ok(())
+            .map_err(|_| "conditional grant sequence did not advance")?;
+        Ok(Publication { cut, seq })
     }
+}
+
+/// The evidence prefix can be identical across successive custody grants.
+#[derive(Clone, Copy)]
+pub(super) struct Publication {
+    cut: u64,
+    seq: u64,
 }
 
 impl Drop for Handle {

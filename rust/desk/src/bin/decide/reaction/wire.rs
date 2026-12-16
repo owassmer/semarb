@@ -20,6 +20,7 @@ struct Leg {
     origin: String,
     deadline: u64,
     trigger: Option<(u64, u64)>,
+    crossing_ns: u64,
     intent: Option<(u64, String, u64)>,
     receipt: Option<transport::Receipt>,
 }
@@ -31,6 +32,7 @@ impl Leg {
         let receipt = self.receipt.as_ref()?;
         let end = receipt.write_end_monotonic_ns;
         (receipt.write_outcome == WriteOutcome::Flushed
+            && self.crossing_ns <= trigger
             && input <= trigger
             && trigger <= receipt.write_start_monotonic_ns)
             .then_some((end, end < self.deadline.min(*deadline)))
@@ -64,7 +66,7 @@ struct Conversion {
     run: u64,
     recording: Option<u64>,
     legs: BTreeMap<String, Leg>,
-    opportunities: BTreeMap<(u64, u64), Opportunity>,
+    opportunities: BTreeMap<([u8; 32], u64), Opportunity>,
     displaced: usize,
 }
 
@@ -120,13 +122,18 @@ impl Conversion {
         let mut dormant = 0;
         let mut emitted = 0;
         let mut latencies = Vec::new();
+        let mut crossings = Vec::new();
         for opportunity in self.opportunities.values() {
             let mut newest = None;
+            let mut crossing = None;
             let mut last = None;
             let mut complete = true;
             let mut timely = true;
             for id in &opportunity.ids {
                 let leg = &self.legs[id];
+                if leg.trigger.is_some() {
+                    complete &= *crossing.get_or_insert(leg.crossing_ns) == leg.crossing_ns;
+                }
                 newest = newest.max(leg.trigger.map(|t| t.0));
                 match leg.flushed() {
                     Some((end, valid)) => {
@@ -142,12 +149,17 @@ impl Conversion {
             }
             qualified += 1;
             if complete {
-                if let (Some(input), Some(end)) = (newest, last) {
+                if let (Some(input), Some(end), Some(start)) = (newest, last, crossing) {
+                    crossings.push(end - start);
                     emitted += usize::from(timely);
                     latencies.push(end - input);
                 }
             }
         }
+        crossings.sort_unstable();
+        let percentile = |permille: usize| {
+            (crossings.len() * permille).div_ceil(1000).checked_sub(1).map(|i| crossings[i])
+        };
         latencies.sort_unstable();
         let rank = (latencies.len() * 999).div_ceil(1000);
         let p999 = rank.checked_sub(1).map(|i| latencies[i]);
@@ -158,6 +170,10 @@ impl Conversion {
             "all_legs_flushed":latencies.len(),
             "intent_legs":self.legs.values().filter(|l| l.intent.is_some()).count(),
             "transport_legs":self.legs.values().filter(|l| l.receipt.is_some()).count(),
+            "crossing_to_last_flush_ns": {
+                "samples": crossings.len(), "p50": percentile(500), "p99": percentile(990),
+                "p999": percentile(999), "max": crossings.last(),
+            },
             "latest_input_to_last_flush_p999_ns":p999
         })
     }
@@ -165,12 +181,13 @@ impl Conversion {
 
 enum Event {
     Qualified {
-        entries: Vec<(u64, u64, String, Leg, bool)>,
+        entries: Vec<([u8; 32], u64, String, Leg, bool)>,
         displaced: usize,
     },
     Trigger {
         id: String,
         deadline: u64,
+        crossing: u64,
         input: u64,
         at: u64,
     },
@@ -198,10 +215,10 @@ impl Tracker {
                     match event {
                         Event::Qualified { entries, displaced } => {
                             state.displaced += displaced;
-                            for (cut, column, id, leg, future) in entries {
+                            for (menu, column, id, leg, future) in entries {
                                 let group = state
                                     .opportunities
-                                    .entry((cut, column))
+                                    .entry((menu, column))
                                     .or_insert_with(|| Opportunity {
                                         future,
                                         ids: Vec::new(),
@@ -213,11 +230,13 @@ impl Tracker {
                         Event::Trigger {
                             id,
                             deadline,
+                            crossing,
                             input,
                             at,
                         } => {
                             if let Some(leg) = state.legs.get_mut(&id) {
                                 leg.deadline = leg.deadline.min(deadline);
+                                leg.crossing_ns = crossing;
                                 leg.trigger = Some((input, at));
                             }
                         }
@@ -265,7 +284,7 @@ impl Tracker {
                     ..Leg::default()
                 };
                 Some((
-                    decision.cut,
+                    decision.menu,
                     decision.alternative,
                     order.client_order_id.clone(),
                     leg,
@@ -281,6 +300,7 @@ impl Tracker {
         self.send(Event::Trigger {
             id: request.client_order_id.clone(),
             deadline: request.deadline_monotonic_ns,
+            crossing: timing.crossing_ns,
             input: timing.newest_input_ns,
             at: timing.triggered_ns,
         });
@@ -349,7 +369,7 @@ mod tests {
         ] {
             state
                 .opportunities
-                .entry((1, column))
+                .entry(([1; 32], column))
                 .or_insert_with(|| Opportunity {
                     future: false,
                     ids: vec![],
@@ -362,6 +382,7 @@ mod tests {
                     origin: "test".into(),
                     deadline: 100,
                     trigger: Some((20, 30)),
+                    crossing_ns: if column == 0 { 10 } else { 15 },
                     ..Leg::default()
                 },
             );
@@ -412,6 +433,9 @@ mod tests {
         assert_eq!(summary["conversion"], "1/3");
         assert_eq!(summary["all_legs_flushed"], 2);
         assert_eq!(summary["latest_input_to_last_flush_p999_ns"], 60);
+        assert_eq!(summary["crossing_to_last_flush_ns"], json!({
+            "samples": 2, "p50": 65, "p99": 70, "p999": 70, "max": 70,
+        }));
         drop(reader);
         drop(writer);
         std::fs::remove_dir_all(path).unwrap();
