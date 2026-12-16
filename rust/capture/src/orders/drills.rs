@@ -4376,6 +4376,12 @@ mod plane1_custody_drills {
             assert!(matches!(slot.exercise(&shortened), Err("grant_witness_changed")));
             assert!(std::sync::Arc::ptr_eq(&bound, &slot.exercise(&trigger).unwrap()));
             slot.bind_full(&bound).expect("same full exercise");
+            let receipt = tape::record::Seq(bound.reads[0].cut - 1);
+            let mut evidence = vec![began.seq];
+            slot.pin_receipts(&bound.reads, &mut evidence).unwrap();
+            assert_eq!(evidence, [began.seq, receipt]);
+            slot.pin_receipts(&bound.reads, &mut evidence).unwrap();
+            assert_eq!(evidence, [began.seq, receipt]);
             let mut full = exercise.clone();
             full.request.deadline_monotonic_ns -= 1;
             other.clear();
@@ -4563,10 +4569,21 @@ mod plane1_custody_drills {
         let mut intent = None;
         let mut flush = None;
         while let Some(env) = tape.read_next().unwrap() {
-            if matches!(&env.record, Record::OrderIntent { client_order_id, .. }
-                if client_order_id == &order.client_order_id)
-            {
-                assert!(intent.replace(env.seq.0).is_none());
+            if let Record::OrderIntent { client_order_id, payload, .. } = &env.record {
+                if client_order_id == &order.client_order_id {
+                    assert!(intent.replace(env.seq.0).is_none());
+                    let mut meta: serde_json::Value = serde_json::from_slice(payload).unwrap();
+                    assert_eq!(meta["exercise_id"], json!(ready.binding.one_shot(0, 0).unwrap()));
+                    let grants = publication.grants.lock().unwrap();
+                    let verify = |row: &serde_json::Value| crate::orders::audit::check_intent_identity(&grants, client_order_id, row);
+                    assert_eq!(verify(&meta), Ok(()));
+                    meta["exercise_id"]["occurrence"] = json!(1);
+                    assert_eq!(verify(&meta), Err("decision_exercise_id_changed"));
+                    meta.as_object_mut().unwrap().remove("exercise_id");
+                    assert_eq!(verify(&meta), Err("invalid_exercise_id"));
+                    meta.as_object_mut().unwrap().remove("exercise_schema");
+                    assert_eq!(verify(&meta), Err("missing_or_foreign_exercise_schema"));
+                }
             }
             if matches!(&env.record, Record::Frame { origin, channel, .. }
                 if origin == "capture" && channel == intake::transport::CHANNEL)
@@ -4955,6 +4972,12 @@ mod plane1_custody_drills {
 
     #[test]
     fn custody_recovers_one_unanswered_debit_after_sigkill() {
+        for committed in [false, true] {
+            crash_at_intent(committed);
+        }
+    }
+
+    fn crash_at_intent(committed: bool) {
         use rustix::process::{getpid, kill_process, Signal};
         use std::os::unix::process::ExitStatusExt;
         let build = [0x5Au8; 32];
@@ -5094,6 +5117,10 @@ mod plane1_custody_drills {
                 let _ = wait.recv();
             }).expect("freeze applier");
             frozen.recv_timeout(Duration::from_secs(5)).expect("applier froze");
+            if std::env::var("SEMARB_TEST_COMMIT_INTENT").expect("crash boundary") == "false" {
+                kill_process(getpid(), Signal::KILL).expect("terminate before commit");
+                unreachable!("the process received SIGKILL");
+            }
             writer.append_durable(Record::OrderIntent {
                 origin: "kalshi".into(),
                 account: "drill".into(),
@@ -5116,6 +5143,7 @@ mod plane1_custody_drills {
                 "--nocapture",
             ])
             .env("SEMARB_TEST_CUSTODY_CRASH_DIR", &dir)
+            .env("SEMARB_TEST_COMMIT_INTENT", committed.to_string())
             .status()
             .expect("launch custody child");
         assert_eq!(child.signal(), Some(Signal::KILL.as_raw()));
@@ -5160,15 +5188,23 @@ mod plane1_custody_drills {
         assert!(matches!(reply, Err(tape::submission::Unrecorded::Refused(ref why))
             if why == "missing_client_order_id"), "gate reply: {reply:?}");
         assert!(ledger.restart().is_some(), "custody restored its own checkpoint");
-        let (cut, listings, reserves) = ledger
-            .now(|f| (f.view.cut_u64(), f.view.listings().len(), f.view.open_reserves().clone()))
-            .expect("custody gate answered after restart");
-        assert_eq!(reserves.len(), 1, "exactly one uncertain order");
-        let reserve = &reserves[&("kalshi".into(), "drill".into(), "interrupted".into())];
-        assert!(reserve.worst_debit == ratio(137, 100) && reserve.worst_loss == ratio(137, 100));
+        let (cut, listings) = ledger.now(move |folded| {
+            let view = &folded.view;
+            let key: view::ReserveKey = ("kalshi".into(), "drill".into(), "interrupted".into());
+            assert_eq!(view.has_client_order_id(&key.0, &key.1, &key.2), committed);
+            assert_eq!(view.submission_cut(&key).is_some(), committed);
+            assert_eq!(view.open_reserves().len(), usize::from(committed));
+            if committed {
+                let reserve = &view.open_reserves()[&key];
+                let pool = (key.0, key.1, view::scoped_key(reserve.asset.id()));
+                assert!(reserve.worst_debit == ratio(137, 100) && reserve.worst_loss == ratio(137, 100));
+                assert!(view.reserved_debit(&pool) == reserve.worst_debit);
+            }
+            (view.cut_u64(), view.listings().len())
+        }).expect("custody gate answered after restart");
         let recover_ms = t_recover.elapsed().as_millis();
         eprintln!(
-            "plane1_custody kill-9 restart recovery: {recover_ms} ms (cut={cut}, listings={listings})"
+            "plane1_custody kill-9 restart recovery: {recover_ms} ms (committed={committed}, cut={cut}, listings={listings})"
         );
         assert_eq!(listings, 0, "restarted custody must hold 0 unpinned burst listings");
         assert!(

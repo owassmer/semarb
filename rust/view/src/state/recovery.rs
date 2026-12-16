@@ -306,6 +306,38 @@ enum Disposition<'a> {
     DeletedTicket(&'a ReserveKey),
 }
 
+// A debit can be discharged while execution is still ahead of the
+// position journal. Both live and committed orders constrain a close.
+// None names a missing submission, which blocks the entire account.
+type CloseIndex = BTreeMap<(String, String, Option<Key>), BTreeSet<ReserveKey>>;
+
+fn index_close(index: &mut CloseIndex, key: &ReserveKey, submitted: Option<&(u64, Reserve)>, active: bool) {
+    let listing = match submitted {
+        Some((_, reserve)) => {
+            let Some(listing) = &reserve.listing else { return };
+            Some(scoped_key(listing.id()))
+        }
+        None => None,
+    };
+    let target = (key.0.clone(), key.1.clone(), listing);
+    if active {
+        index.entry(target).or_default().insert(key.clone());
+    } else if let Some(clients) = index.get_mut(&target) {
+        clients.remove(key);
+        if clients.is_empty() {
+            index.remove(&target);
+        }
+    }
+}
+
+impl Recoveries {
+    pub(super) fn close_changed(&mut self, key: &ReserveKey, active: bool) {
+        if let Some(index) = self.closes.get_mut() {
+            index_close(index, key, self.submitted.get(key), active);
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub(super) struct Recoveries {
     // An index by client, not a copy of the payment per client.
@@ -315,6 +347,7 @@ pub(super) struct Recoveries {
     // Derived from the two recorded cuts. The last change of each row
     // indexes the exact correction interval consumed by decision reports.
     changed: std::sync::OnceLock<BTreeSet<(u64, usize)>>,
+    closes: std::sync::OnceLock<CloseIndex>,
     submitted: BTreeMap<ReserveKey, (u64, Reserve)>,
     entries: BTreeMap<ReserveKey, (ReserveKey, [SourceVersion; 2])>,
     deleted_tickets: BTreeMap<ReserveKey, u64>,
@@ -487,6 +520,16 @@ impl View {
         resting
     }
 
+    pub(super) fn close_index(&self) -> &CloseIndex {
+        self.recoveries.closes.get_or_init(|| {
+            let mut index = CloseIndex::new();
+            for client in self.open_reserves.keys().chain(self.committed_filled_loss.keys()) {
+                index_close(&mut index, client, self.recoveries.submitted.get(client), true);
+            }
+            index
+        })
+    }
+
     /// Inventory available to a reduce-only instruction. A sell consumes
     /// positive inventory, a buy consumes negative inventory. Include every
     /// other instruction that can take that side of the same position, even
@@ -523,10 +566,13 @@ impl View {
             Side::Buy => signed.neg(),
         };
         let mut reserved: Vec<_> = pending.map(|value| Opt::Some { value }).collect();
-        for client in self.open_reserves.keys().chain(self.committed_filled_loss.keys()) {
-            if client.0 != origin || client.1 != account {
-                continue;
-            }
+        let closes = self.close_index();
+        let mut target = (origin.to_owned(), account.to_owned(), None);
+        if closes.contains_key(&target) {
+            return missing;
+        }
+        target.2 = Some(key);
+        for client in closes.get(&target).into_iter().flatten() {
             let Some((_, order)) = self.recoveries.submitted.get(client) else {
                 return missing;
             };
@@ -1190,13 +1236,9 @@ impl View {
             .get(key)
             .map(|i| &self.recoveries.history[*i])
     }
-    pub(super) fn track_submission(&mut self, key: &ReserveKey, at: u64) {
-        if let Some(reserve) = self.open_reserves.get(key) {
-            self.recoveries
-                .submitted
-                .entry(key.clone())
-                .or_insert((at, reserve.clone()));
-        }
+    pub(super) fn track_submission(&mut self, key: ReserveKey, reserve: Reserve, at: u64) {
+        self.recoveries.submitted.insert(key.clone(), (at, reserve.clone()));
+        self.put_reserve(key, reserve);
     }
     pub(super) fn has_submissions(&self, origin: &str, account: &str) -> bool {
         self.recoveries
@@ -1681,7 +1723,9 @@ impl View {
         for r in new {
             for key in &r.clients {
                 self.remove_reserve(key);
-                self.committed_filled_loss.remove(key);
+                if self.committed_filled_loss.remove(key).is_some() {
+                    self.recoveries.close_changed(key, false);
+                }
                 self.recoveries
                     .active
                     .insert(key.clone(), self.recoveries.history.len());
@@ -1736,4 +1780,4 @@ mod tests {
 // stated here stops the build at the statement that lacks it.
 crate::encoding::record!(ClaimCash { orders, trades, without_principal, without_matching_commission, discharges, postings });
 crate::encoding::record!(CapitalRelease { at, inventory, available, clients, cash, retracted_at, pool, listing, reserves });
-crate::encoding::record!(Recoveries { active, last_change, history, submitted, entries, deleted_tickets, disputed_tickets, quote_entries, exercises, limits, contradicted, held, held_filled; derived changed });
+crate::encoding::record!(Recoveries { active, last_change, history, submitted, entries, deleted_tickets, disputed_tickets, quote_entries, exercises, limits, contradicted, held, held_filled; derived changed, closes });

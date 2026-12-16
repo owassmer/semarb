@@ -47,6 +47,7 @@ struct Decision {
 /// supersession. The persistent custody ledger enforces uniqueness across decisions.
 #[derive(Default)]
 pub(crate) struct Grants {
+    pub(crate) rights: Option<Arc<crate::orders::prepare::Rights>>,
     // No writer or socket may keep a superseded publication alive.
     active: Arc<()>,
     pub(crate) seq: Option<u64>,
@@ -142,6 +143,23 @@ impl Grants {
         Ok(self.bindings.clone())
     }
 
+    /// A direct entry must have charged the exact publication that still
+    /// owns the collateral when its own intent becomes irrevocable.
+    pub(crate) fn check_direct(
+        &self,
+        id: &str,
+        charged: Option<&Arc<crate::orders::prepare::Rights>>,
+    ) -> Result<(), &'static str> {
+        if self.names(id) {
+            return Err("missing_decision_reference");
+        }
+        match (self.rights.as_ref(), charged) {
+            (None, None) => Ok(()),
+            (Some(active), Some(read)) if Arc::ptr_eq(active, read) => Ok(()),
+            (Some(_), Some(_) | None) | (None, Some(_)) => Err("grant_rights_changed_before_commit"),
+        }
+    }
+
     pub(crate) fn names(&self, id: &str) -> bool {
         self.bindings.entries.contains_key(id)
     }
@@ -197,6 +215,15 @@ impl Grants {
         }
         slot.check()?;
         self.spent[index] = true;
+        Ok(())
+    }
+
+    /// Replay derives this from the durable owner and every predecessor.
+    /// Check before classifying a recovered intent with a missing tape suffix.
+    pub(crate) fn check_identity(&self, client: &str, identity: ExerciseId) -> Result<(), &'static str> {
+        if self.bindings.exercise_id(client)? != identity {
+            return Err("decision_exercise_id_changed");
+        }
         Ok(())
     }
 
@@ -463,7 +490,30 @@ mod tests {
         };
         assert!(publication.record(&writer, hold(vec!["ungranted"]), &[]).is_err());
         assert_eq!(pending.strong_count(), 1, "a refusal cannot revoke an active decision");
+        let charged = Arc::new(crate::orders::prepare::Rights::default());
+        {
+            let mut active = publication.grants.lock().unwrap();
+            assert_eq!(active.check_direct("manual", None), Ok(()));
+            active.rights = Some(charged.clone());
+            assert_eq!(active.check_direct("manual", None), Err("grant_rights_changed_before_commit"));
+        }
+        let interrupted = Record::EconomicDecision {
+            cut: next.seq,
+            schema: ECONOMIC_INLINE_SCHEMA,
+            payload: serde_json::to_vec(&serde_json::json!({
+                "cut": next.seq.0, "chain": digest_hex(&published.chain),
+                "menu": digest_hex(&[0; 32]), "acts": [], "orders": [], "authorizations": [],
+                "retain_grant": true, "search_interrupted": true,
+                "evidence": {"search_budget_hit": true}, "sleeves": {"halted": []},
+                "chosen": null, "holding": null, "tier": null,
+            })).unwrap(),
+        };
+        publication.record(&writer, interrupted, &[began.seq]).expect("retain published rights");
+        let direct = || publication.grants.lock().unwrap().check_direct("manual", Some(&charged));
+        assert_eq!(direct(), Ok(()));
         publication.record(&writer, hold(Vec::new()), &[began.seq]).expect("publish hold");
+        assert_eq!(publication.grants.lock().unwrap().check_direct("manual", Some(&charged)),
+            Err("grant_rights_changed_before_commit"));
         assert_eq!(pending.strong_count(), 0, "superseded before the network write");
         writer.close("done").expect("close");
         std::fs::remove_dir_all(dir).expect("cleanup");

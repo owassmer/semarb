@@ -392,6 +392,9 @@ impl Auditor {
             Ok(meta) => meta,
             Err(_) => return Ok(finding(Verdict::Unrecorded)),
         };
+        if let Err(reason) = check_intent_identity(&self.grants, client_order_id, &meta) {
+            return Ok(finding(Verdict::Contradicted(reason.into())));
+        }
         let Some(recorded) = meta.get("admitted") else {
             return Ok(finding(Verdict::Unrecorded));
         };
@@ -485,8 +488,6 @@ impl Auditor {
                 Err(reason) => return Ok(finding(Verdict::Contradicted(reason))),
             };
             authorized = Some(exercise.request);
-        } else if meta.get("authorized_request").is_some() || self.grants.names(client_order_id) {
-            return Ok(finding(Verdict::Contradicted("missing decision citation".into())));
         }
         let temp_replay = if reading.cut < self.replay.next_seq().0 {
             let mut reader = match &self.archive {
@@ -699,4 +700,26 @@ impl Auditor {
 
 fn hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The recorded release routes older intents to their original verifier.
+pub(super) fn check_intent_identity(
+    grants: &crate::decisions::grants::Grants,
+    client: &str,
+    meta: &Value,
+) -> Result<(), &'static str> {
+    if meta.get("decision").is_some_and(|decision| !decision.is_null()) {
+        if meta.get("exercise_schema").and_then(Value::as_str) != Some(super::EXERCISE_SCHEMA) {
+            return Err("missing_or_foreign_exercise_schema");
+        }
+        let identity = serde_json::from_value(meta["exercise_id"].clone())
+            .map_err(|_| "invalid_exercise_id")?;
+        return grants.check_identity(client, identity);
+    }
+    if grants.names(client) || ["authorized_request", "exercise_schema", "exercise_id"].iter()
+        .any(|field| meta.get(*field).is_some())
+    {
+        return Err("missing decision citation");
+    }
+    Ok(())
 }
