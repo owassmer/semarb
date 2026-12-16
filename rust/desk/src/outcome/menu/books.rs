@@ -1010,6 +1010,19 @@ mod tests {
             params: Vec::new(),
             legs: Vec::new(),
         });
+        // Restating the same source with no new terms is a no-op.
+        advance(&mut state, &fold, &funds);
+        assert!(!fold.view().menu_changes_since(cut).unwrap().listings.contains(&key.1));
+        let same = state.solicited.take(&key).unwrap();
+        state.solicited.rows.insert(key.clone(), same);
+        let edited = fold.view().cut_u64();
+        fold.folded_mut().apply(edited, at, &Event::ListingDeclared {
+            listing: listing.agreement.clone(),
+            constituting_source: exact::name::Source::of(Scoped::of(b"source", b"revised product terms")),
+            params: Vec::new(),
+            legs: Vec::new(),
+        });
+        assert!(fold.view().menu_changes_since(edited).unwrap().listings.contains(&key.1));
         advance(&mut state, &fold, &funds);
         advance(&mut state, &fold, &funds);
         assert!(state.solicited.take(&key).is_none());
