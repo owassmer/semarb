@@ -4418,7 +4418,10 @@ mod plane1_custody_drills {
         assert!(ready.through > seq.0);
         // A valuation interruption must neither replace the prepared slot
         // nor change the sequence used for the following compact exercise.
-        let interrupted_cut = writer.next_seq();
+        // The standalone chain below reads the compressed tape. GrantReady
+        // can already be durable in custody while that archive trails it.
+        let interrupted_cut = writer.published_cut().expect("publish the activation to the tape");
+        assert_eq!(interrupted_cut, through);
         let interrupted_chain = publication.chain(&writer, interrupted_cut.0).unwrap();
         let mut interrupted = json!({
             "issuance": intake::execution::Issuance { cursor: publication.cursor.clone(), content: interrupted_chain },
