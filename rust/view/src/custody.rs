@@ -338,6 +338,18 @@ impl Pinned {
     }
 }
 
+/// A semantic publication on one exact source history. The prefix covers
+/// receipts strictly before next, including any sparse tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemanticCursor {
+    pub epoch: [u8; 32],
+    pub next: u64,
+    pub chain: [u8; 32],
+    pub revision: u64,
+    /// Opaque transport handle for resuming this publisher generation.
+    pub continuation: [u8; 32],
+}
+
 /// Request envelope for Plane 3's mode-`0600` `catalog` Unix socket.
 ///
 /// Framed with u32-LE length prefix and `view::encoding` after the server's forms handshake
@@ -365,9 +377,9 @@ pub enum CatalogRequest {
     Factors {
         claims: Vec<Agreement>,
     },
-    /// Request incremental changed-factor deltas since `cut`.
+    /// Request incremental changed-factor deltas since an attached publication.
     FactorsSince {
-        cut: u64,
+        from: SemanticCursor,
     },
 }
 
@@ -391,15 +403,18 @@ pub enum CatalogReply {
     /// Lowered System One relation (`reading::semantic::LoweredJointRelation`) at `cut`, tagged
     /// with the digest `form` of its `view::encoding::Forms` so mismatched builds fail closed.
     Lowered {
-        cut: u64,
+        cursor: SemanticCursor,
+        complete: bool,
+        digest: [u8; 32],
         form: [u8; 32],
         relation: Vec<u8>,
     },
     /// Incremental changed-factor delta across `(from, to]` (`removed` = encoded
     /// `BTreeSet<ClauseId>`, `replaced` = encoded replacement entries, tagged with `form`).
     Changes {
-        from: u64,
-        to: u64,
+        from: SemanticCursor,
+        to: SemanticCursor,
+        digest: [u8; 32],
         form: [u8; 32],
         removed: Vec<u8>,
         replaced: Vec<u8>,
@@ -446,18 +461,19 @@ record!(PinListing {
     catalog_cut,
     catalog_chain
 });
+record!(SemanticCursor { epoch, next, chain, revision, continuation });
 choice!(CatalogRequest {
     0 => Pin { origin, listing, at_least },
     1 => Search { issuer, kind, parent, open_at, expiring_before },
     2 => Factors { claims },
-    3 => FactorsSince { cut },
+    3 => FactorsSince { from },
 });
 choice!(CatalogReply {
     0 => Pinned(f0),
     1 => Unknown { why, cut },
     2 => Found { cut, listings, complete },
-    3 => Lowered { cut, form, relation },
-    4 => Changes { from, to, form, removed, replaced },
+    3 => Lowered { cursor, complete, digest, form, relation },
+    4 => Changes { from, to, digest, form, removed, replaced },
 });
 
 #[cfg(test)]
@@ -556,6 +572,7 @@ mod tests {
         let pin = valid_pin();
         assert_eq!(pin.validate(), Ok(()));
 
+        let cursor = SemanticCursor { epoch: [1; 32], next: 42, chain: [2; 32], revision: 7, continuation: [8; 32] };
         let reqs = [
             CatalogRequest::Pin {
                 origin: "kalshi".to_owned(),
@@ -572,7 +589,7 @@ mod tests {
             CatalogRequest::Factors {
                 claims: vec![pin.listing.clone()],
             },
-            CatalogRequest::FactorsSince { cut: 42 },
+            CatalogRequest::FactorsSince { from: cursor },
         ];
         for req in &reqs {
             let mut buf = Vec::new();
@@ -593,13 +610,16 @@ mod tests {
                 complete: vec!["kalshi".to_owned()],
             },
             CatalogReply::Lowered {
-                cut: 42,
+                cursor,
+                complete: true,
+                digest: [9; 32],
                 form: [3u8; 32],
                 relation: vec![1, 2, 3, 4],
             },
             CatalogReply::Changes {
-                from: 40,
-                to: 42,
+                from: SemanticCursor { next: 40, ..cursor },
+                to: cursor,
+                digest: [8; 32],
                 form: [3u8; 32],
                 removed: vec![5, 6],
                 replaced: vec![7, 8, 9],

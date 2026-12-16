@@ -4023,14 +4023,17 @@ mod plane1_custody_drills {
                 listings: Vec::new(),
                 complete: Vec::new(),
             },
-            CatalogRequest::Factors { .. } => CatalogReply::Lowered {
-                cut: 3,
+            CatalogRequest::Factors { claims } => CatalogReply::Lowered {
+                cursor: view::custody::SemanticCursor { epoch: [1; 32], next: 3, chain: [2; 32], revision: 0, continuation: [0; 32] },
+                complete: claims.is_empty(),
+                digest: [0; 32],
                 form: [0u8; 32],
                 relation: Vec::new(),
             },
-            CatalogRequest::FactorsSince { cut } => CatalogReply::Changes {
-                from: cut,
-                to: 3,
+            CatalogRequest::FactorsSince { from } => CatalogReply::Changes {
+                from,
+                to: view::custody::SemanticCursor { next: 3, ..from },
+                digest: [0; 32],
                 form: [0u8; 32],
                 removed: Vec::new(),
                 replaced: Vec::new(),

@@ -11,7 +11,7 @@ use std::{
     thread,
     time::Instant,
 };
-use view::custody::{CatalogReply, CatalogRequest};
+use view::custody::{CatalogReply, CatalogRequest, SemanticCursor};
 
 pub(super) fn start(ring: PathBuf, mut history: History) -> Result<mpsc::Sender<Asked>, String> {
     let (send, receive) = mpsc::channel();
@@ -53,7 +53,7 @@ fn follow(
 ) -> Result<(), String> {
     let identity = ring_identity(ring)?;
     let mut follower = attach(ring, &history.blobs)?;
-    let mut book = Book::new(desk::tape_bodies(history.blobs.clone()))?;
+    let mut book = Book::new(desk::tape_bodies(history.blobs.clone()), source_epoch(&history.tape)?)?;
     loop {
         let began = Instant::now();
         let mut idle = false;
@@ -98,7 +98,7 @@ fn follow(
                 continue;
             }
             let cut = follower.covered();
-            let reply = match book.answer(&asked.request, cut) {
+            let reply = match book.answer(&asked.request, cut, follower.chain().ok_or("unlinked semantic prefix")?) {
                 Ok(reply) => reply,
                 Err(why) => CatalogReply::Unknown { cut, why },
             };
@@ -107,7 +107,19 @@ fn follow(
     }
 }
 
+fn source_epoch(tape: &Path) -> Result<[u8; 32], String> {
+    let first = tape::store::TapeReader::open(tape)
+        .and_then(|mut reader| reader.read_next())
+        .map_err(|error| error.to_string())?
+        .ok_or("semantic tape has no genesis")?;
+    let bytes = tape::record::encode_envelope(&first).map_err(|error| error.to_string())?;
+    Ok(tape::blob::sha256_bytes(&bytes))
+}
+
 struct Book {
+    epoch: [u8; 32],
+    generation: [u8; 32],
+    chain: Option<[u8; 32]>,
     one: SystemOne,
     kept: Publication,
     published: u64,
@@ -118,10 +130,18 @@ struct Book {
 }
 
 impl Book {
-    fn new(bodies: reading::corpus::Bodies) -> Result<Self, String> {
+    fn new(bodies: reading::corpus::Bodies, epoch: [u8; 32]) -> Result<Self, String> {
+        use std::io::Read;
+        let mut generation = [0; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut generation))
+            .map_err(|error| format!("semantic publisher generation: {error}"))?;
         let mut one = SystemOne::new("decide")?.with_bodies(bodies);
         let kept = Publication::start(&mut one)?;
         Ok(Self {
+            epoch,
+            generation,
+            chain: None,
             one,
             kept,
             published: 0,
@@ -130,7 +150,29 @@ impl Book {
         })
     }
 
-    fn answer(&mut self, request: &CatalogRequest, cut: u64) -> Result<CatalogReply, String> {
+    // Fixed-width prefix witness. Keep no per-request history. Every client
+    // can resume independently until a publisher restart forces attachment.
+    fn cursor(&self, next: u64, chain: [u8; 32], revision: u64) -> SemanticCursor {
+        use sha2::{Digest, Sha256};
+        let continuation = Sha256::new()
+            .chain_update(self.generation)
+            .chain_update(self.epoch)
+            .chain_update(next.to_le_bytes())
+            .chain_update(chain)
+            .chain_update(revision.to_le_bytes())
+            .finalize().into();
+        SemanticCursor { epoch: self.epoch, next, chain, revision, continuation }
+    }
+
+    fn answer(&mut self, request: &CatalogRequest, cut: u64, chain: [u8; 32]) -> Result<CatalogReply, String> {
+        if cut == 0 || (cut == self.published && self.chain != Some(chain)) {
+            return Err("empty or conflicting semantic prefix".into());
+        }
+        if let CatalogRequest::FactorsSince { from } = request {
+            if from.next > self.published || *from != self.cursor(from.next, from.chain, from.revision) {
+                return Err("semantic predecessor unavailable, reattach Factors".into());
+            }
+        }
         if cut < self.published {
             return Err("semantic frontier regressed".into());
         }
@@ -148,7 +190,9 @@ impl Book {
                 self.by_cut.entry(cut).or_default().insert(clause);
             }
             self.published = cut;
+            self.chain = Some(chain);
         }
+        let cursor = self.cursor(cut, chain, self.by_cut.last_key_value().map_or(0, |(&at, _)| at));
         let form = wire::form();
         match request {
             CatalogRequest::Factors { claims } => {
@@ -158,31 +202,36 @@ impl Book {
                     let scope = self.one.factor_scope(claims)?;
                     wire::relation_bytes(&self.kept.project(&scope))
                 };
+                let complete = claims.is_empty();
+                let mut cursor = cursor;
+                if !complete {
+                    cursor.continuation = [0; 32];
+                }
                 Ok(CatalogReply::Lowered {
-                    cut,
+                    cursor,
+                    complete,
+                    digest: wire::publication_digest(None, &cursor, complete, &form, &[], &relation),
                     form,
                     relation,
                 })
             }
-            CatalogRequest::FactorsSince { cut: from } => {
-                if *from > cut {
-                    return Err(format!(
-                        "requested cut {from} is ahead of semantic cut {cut}"
-                    ));
-                }
+            CatalogRequest::FactorsSince { from } => {
                 let mut scope = self
                     .by_cut
-                    .range((Excluded(*from), Unbounded))
+                    .range((Excluded(from.next), Unbounded))
                     .flat_map(|(_, clauses)| clauses.iter().cloned())
                     .collect();
                 self.one.expand_scope(&mut scope);
                 let changed = self.kept.project(&scope);
+                let removed = wire::scope_bytes(&scope);
+                let replaced = wire::relation_bytes(&changed);
                 Ok(CatalogReply::Changes {
                     from: *from,
-                    to: cut,
+                    to: cursor,
+                    digest: wire::publication_digest(Some(from), &cursor, false, &form, &removed, &replaced),
                     form,
-                    removed: wire::scope_bytes(&scope),
-                    replaced: wire::relation_bytes(&changed),
+                    removed,
+                    replaced,
                 })
             }
             CatalogRequest::Pin { .. } | CatalogRequest::Search { .. } => {
@@ -196,7 +245,7 @@ impl Book {
 mod tests {
     use super::*;
     use intake::Fold;
-    use reading::semantic::wire::{relation_of, scope_of};
+    use reading::semantic::wire::{relation_of, Subscriber};
     use tape::{
         clock::Stamp,
         record::{Direction, Record},
@@ -248,45 +297,49 @@ mod tests {
         }
         writer.close("completed")?;
         let mut reader = TapeReader::open(&tape)?;
-        let mut fold = Fold::exact_with_blob_store(reader.blob_store());
-        let mut book = Book::new(desk::tape_bodies(reader.blob_store()))?;
+        let mut fold = intake::bus::Publisher::new(Fold::exact_with_blob_store(reader.blob_store()));
+        let epoch = source_epoch(&tape)?;
+        let mut book = Book::new(desk::tape_bodies(reader.blob_store()), epoch)?;
         let all = CatalogRequest::Factors { claims: Vec::new() };
-        let CatalogReply::Lowered {
-            relation,
-            form,
-            cut: from,
-        } = book.answer(&all, 0)?
-        else {
-            return Err("opening lowering".into());
-        };
-        let mut subscriber = Publication::attach(from, relation_of(&relation, &form)?);
+        assert!(book.answer(&all, 0, fold.chain()).is_err());
+        let mut attached = None;
         while let Some(env) = reader.read_next()? {
-            let step = fold.take(&env);
-            assert!(step.decode_error.is_none(), "{:?}", step.decode_error);
-            book.one
-                .apply_transition(fold.view(), step.transition.events())?;
+            if let Some(step) = fold.take(&env)? {
+                book.one.apply_transition(fold.view(), step.step.transition.events())?;
+            }
+            if attached.is_none() {
+                let reply = book.answer(&all, fold.taken(), fold.chain())?;
+                assert!(Subscriber::attach(&reply, epoch, fold.taken(), [7; 32]).is_err());
+                attached = Some(Subscriber::attach(&reply, epoch, fold.taken(), fold.chain())?);
+            }
         }
-        let cut = fold.view().cut_u64();
-        let CatalogReply::Changes {
-            to,
-            removed,
-            replaced,
-            form,
-            ..
-        } = book.answer(&CatalogRequest::FactorsSince { cut: from }, cut)?
-        else {
-            return Err("expected changes".into());
-        };
-        assert_eq!(to, cut);
-        subscriber.advance(from, to, &scope_of(&removed, &form)?, relation_of(&replaced, &form)?)?;
-        assert_eq!(subscriber.through(), cut);
-        let held = subscriber.snapshot();
+        let mut subscriber = attached.ok_or("empty recording")?;
+        let mut restarted = Book::new(desk::tape_bodies(reader.blob_store()), epoch)?;
+        let stale = CatalogRequest::FactorsSince { from: subscriber.cursor() };
+        assert!(restarted.answer(&stale, fold.taken(), fold.chain()).is_err());
+        let cut = fold.taken();
+        let chain = fold.chain();
+        let from = subscriber.cursor();
+        let request = CatalogRequest::FactorsSince { from };
+        let reply = book.answer(&request, cut, chain)?;
+        let mut corrupted = reply.clone();
+        if let CatalogReply::Changes { replaced, .. } = &mut corrupted {
+            replaced.push(0);
+        }
+        assert!(subscriber.advance(&corrupted, cut, chain).is_err());
+        assert_eq!(subscriber.cursor(), from);
+        subscriber.advance(&reply, cut, chain)?;
+        assert!(subscriber.advance(&reply, cut, chain).is_err());
+        let current = subscriber.cursor();
+        let repeat = book.answer(&CatalogRequest::FactorsSince { from: current }, cut, chain)?;
+        subscriber.advance(&repeat, cut, chain)?;
+        assert_eq!(subscriber.cursor(), current);
+        let held = subscriber.publication().snapshot();
         assert_eq!(held.claims.len(), 120);
         assert_eq!(held.credal_factors.len(), 40);
         assert!(wire::relation_bytes(held) == wire::relation_bytes(&book.one.lowered()?));
-        assert!(book
-            .answer(&CatalogRequest::FactorsSince { cut: cut + 1 }, cut)
-            .is_err());
+        let rival = SemanticCursor { chain: [9; 32], ..current };
+        assert!(book.answer(&CatalogRequest::FactorsSince { from: rival }, cut, chain).is_err());
         let first = fold
             .view()
             .resolved_listings()
@@ -296,14 +349,16 @@ mod tests {
             claims: vec![first.agreement],
         };
         let CatalogReply::Lowered {
-            cut: at,
+            cursor,
+            complete: false,
+            digest: _,
             relation,
             form,
-        } = book.answer(&ask, cut)?
+        } = book.answer(&ask, cut, chain)?
         else {
             return Err("missing contract component".into());
         };
-        assert_eq!(at, cut);
+        assert_eq!(cursor.next, cut);
         let component = relation_of(&relation, &form)?;
         assert_eq!(component.claims.len(), 6);
         std::fs::remove_dir_all(tape)?;

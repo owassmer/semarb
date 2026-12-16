@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use exact::schema::ParamValue;
+use view::custody::{CatalogReply, SemanticCursor};
 use view::encoding::{decode_all, malformed, Encoded, Form, Forms, Input, Malformed};
 use view::terms::{Fixing, Operator, PublishedSeries};
 use view::{encoded_choice, encoded_record};
@@ -324,6 +325,91 @@ fn same_form(stated: &[u8; 32]) -> Result<(), String> {
         Ok(())
     } else {
         Err("a lowering written in another form than this build's".into())
+    }
+}
+
+/// Digest the exact encoded rows and their source boundaries, with separate
+/// domains for complete snapshots, projections and replacements.
+pub fn publication_digest(
+    from: Option<&SemanticCursor>,
+    to: &SemanticCursor,
+    complete: bool,
+    schema: &[u8; 32],
+    removed: &[u8],
+    relation: &[u8],
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut header = Vec::new();
+    from.copied().encode(&mut header);
+    to.encode(&mut header);
+    complete.encode(&mut header);
+    let mut hash = Sha256::new();
+    hash.update(b"semarb/semantic/1");
+    hash.update(header);
+    hash.update(schema);
+    hash.update(u64::try_from(removed.len()).expect("a length").to_le_bytes());
+    hash.update(removed);
+    hash.update(relation);
+    hash.finalize().into()
+}
+
+/// An indexed valuation projection paired with the verified evidence prefix.
+pub struct Subscriber {
+    cursor: SemanticCursor,
+    publication: super::publication::Publication,
+}
+
+impl Subscriber {
+    pub fn cursor(&self) -> SemanticCursor {
+        self.cursor
+    }
+
+    pub fn publication(&self) -> &super::publication::Publication {
+        &self.publication
+    }
+
+    pub fn attach(
+        reply: &CatalogReply,
+        epoch: [u8; 32],
+        next: u64,
+        chain: [u8; 32],
+    ) -> Result<Self, String> {
+        let CatalogReply::Lowered { cursor, complete: true, digest, form, relation } = reply else {
+            return Err("expected complete semantic snapshot".into());
+        };
+        if next == 0 || (cursor.epoch, cursor.next, cursor.chain) != (epoch, next, chain)
+            || publication_digest(None, cursor, true, form, &[], relation) != *digest
+        {
+            return Err("semantic snapshot disagrees with evidence or digest".into());
+        }
+        Ok(Self {
+            cursor: *cursor,
+            publication: super::publication::Publication::attach(next, relation_of(relation, form)?),
+        })
+    }
+
+    pub fn advance(
+        &mut self,
+        reply: &CatalogReply,
+        next: u64,
+        chain: [u8; 32],
+    ) -> Result<(), String> {
+        let CatalogReply::Changes { from, to, digest, form, removed, replaced } = reply else {
+            return Err("expected semantic change".into());
+        };
+        if *from != self.cursor || to.epoch != from.epoch || to.next != next || to.chain != chain
+            || (from.next == next && from.chain != chain)
+            || publication_digest(Some(from), to, false, form, removed, replaced) != *digest
+        {
+            return Err("semantic continuation disagrees with evidence or digest".into());
+        }
+        let scope = scope_of(removed, form)?;
+        if to.revision < from.revision || (to.revision == from.revision) != scope.is_empty() {
+            return Err("semantic revision disagrees with withdrawals".into());
+        }
+        self.publication.advance(from.next, next, &scope, relation_of(replaced, form)?)?;
+        self.cursor = *to;
+        Ok(())
     }
 }
 
