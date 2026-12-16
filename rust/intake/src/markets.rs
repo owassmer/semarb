@@ -1215,6 +1215,32 @@ mod tests {
         publish(40, 70);
         assert_eq!(gaps(&mut live, &mut market), (false, Vec::new()));
         assert!(same_book(&market, &mut live, "kalshi", &a));
+        // Lapped in the middle of an overlay, after it took one publication: the
+        // publication taken stays recorded as taken, the gap starts at the first
+        // one it did not take, and the books are the cells' as they are now.
+        let before = live.position();
+        publish(41, 71);
+        publish(42, 72);
+        let mut stated = Vec::new();
+        let mut lapped = false;
+        let done = live.overlay(&mut market, |observed| {
+            if let Observed::Discontinuity { from, to, .. } = observed {
+                stated.push((from, to));
+            } else if !lapped && matches!(observed, Observed::Book { .. }) {
+                lapped = true;
+                for (receipt, bid) in (43..60).zip(73..) {
+                    publish(receipt, bid);
+                }
+            }
+        }).expect("a live reader lapped mid-overlay goes on");
+        let head = live.position();
+        assert!(lapped && done.reread);
+        assert_eq!(done.runs, [PublicationRun(41, 9, 1)]);
+        assert!(done.change_digest.is_some());
+        assert_eq!(stated, vec![(before + 1, head)]);
+        assert_eq!(head, Markets::open(&ring).expect("head").position());
+        assert!(same_book(&market, &mut live, "kalshi", &a));
+        assert_eq!(gaps(&mut live, &mut market), (false, Vec::new()));
         drop(cells);
         let _ = std::fs::remove_file(ring.with_extension("cells"));
         let _ = std::fs::remove_file(ring.with_extension("changes"));
