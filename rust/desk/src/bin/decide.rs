@@ -3670,7 +3670,14 @@ mod tests {
             assert_eq!(read.schedule.len(), 2);
             assert_eq!(read.schedule[0].runs, [market::Run(receipt, 7, 1)]);
             assert_eq!(read.schedule[1].runs, [market::Run(delayed.seq.0, 81, 1)]);
-            feed.recorded()?;
+            let mut slots = market::ReplaySlots::default();
+            let mut altered = read.clone();
+            altered.schedule[0].reads[0].digest[0] ^= 1;
+            assert!(feed.verify(&tally, &altered, &mut slots).is_err());
+            altered = read.clone();
+            altered.schedule[1].reads[0].slot = altered.schedule[0].reads[0].slot;
+            assert!(feed.verify(&tally, &altered, &mut slots).is_err());
+            feed.verify(&tally, &read, &mut slots)?;
             let expiry = now.monotonic_ns + validity_ns(true);
             let lifecycle = now.wall_ns + validity_ns(false);
             wake = ValuationWake::priced((Some(expiry), None), (Some(expiry + 1), Some(lifecycle)));
