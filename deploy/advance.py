@@ -161,36 +161,104 @@ def summarize(rows, start_ns, reactions=(), *, journal=None):
     return report
 
 
-def observe(host, verdict):
-    import hashlib
-    import subprocess
+def release_snapshot(desk, proc=Path("/proc")):
+    """Take the same role and process witnesses on both sides of verification."""
+    def identity(info):
+        return [info.st_dev, info.st_ino, info.st_ctime_ns]
 
-    desk = host["desk"]
-    root = Path(desk["root"])
-    current = Path(desk["current"]).resolve(strict=True)
-    if current.name != verdict["sha"]:
-        raise ValueError("release moved")
-    config = root / "config"
-    env = dict(line.split("=", 1) for line in (config / "capture.env").read_text().splitlines())
-    manifest = current / "binaries.sha256"
-    digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
-    if digest != env["SEMARB_RELEASE_SHA256"]:
-        raise ValueError("launcher manifest mismatch")
-    subprocess.run(["sha256sum", "-c", "--quiet", manifest], cwd=current, check=True)
-    services = {}
-    for service, binary in [("semarb-capture", "capture"), ("semarb-desk", "decide")]:
+    root = Path(desk["releases"]).resolve(strict=True)
+    result = {}
+    for binary, link, service in (("capture", "current", "semarb-capture"),
+                                  ("decide", "decide", "semarb-desk")):
+        path = Path(desk[link])
+        target = path.resolve(strict=True)
+        if (not path.is_symlink() or target.parent != root or len(target.name) != 40
+                or any(c not in "0123456789abcdef" for c in target.name)):
+            raise ValueError(f"invalid {binary} release link")
         raw = subprocess.check_output([
             "systemctl", "show", service, "-p", "MainPID", "-p", "NRestarts",
-            "-p", "ActiveEnterTimestamp", "-p", "ActiveState",
+            "-p", "ActiveEnterTimestamp", "-p", "ActiveState", "-p", "ExecMainStartTimestampMonotonic",
         ], text=True)
         fields = dict(line.split("=", 1) for line in raw.splitlines())
         pid = fields["MainPID"]
-        exe = Path("/proc") / pid / "exe"
-        if fields["ActiveState"] != "active" or not exe.samefile(current / binary):
-            raise ValueError(f"{service} is not executing {current / binary}")
-        if hashlib.sha256(exe.read_bytes()).hexdigest() != verdict["published_bins"][binary]["sha256"]:
+        if fields["ActiveState"] != "active" or not pid.isdecimal() or int(pid) == 0:
+            raise ValueError(f"inactive {service}")
+        exe = proc / pid / "exe"
+        if not exe.samefile(target / binary):
+            raise ValueError(f"{service} is not executing its staged {binary}")
+        result[binary] = dict(sha=target.name, service=service, unit=fields,
+                              link=identity(path.lstat()), directory=identity(target.stat()),
+                              manifest=identity((target / "binaries.sha256").lstat()),
+                              executable=identity(exe.stat()))
+    return result
+
+
+def gate_manifests(host, publications):
+    """Reproduce the staged bytes from the pinned sources and published binary hashes."""
+    import hashlib
+
+    result = {}
+    for sha, binaries in publications.items():
+        files = release_sources(host["gate"]["mirror"], sha, host["files"], host["trees"])
+        hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+        hashes.update(binaries)
+        lines = "".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes))
+        result[sha] = hashlib.sha256(lines.encode()).hexdigest()
+    return result
+
+
+def verify_releases(desk, env, snapshot, verdicts, proc=Path("/proc")):
+    import hashlib
+
+    checked = set()
+    for binary, role in snapshot.items():
+        sha = role["sha"]
+        target = Path(desk["releases"]) / sha
+        verdict = verdicts[sha]
+        digest = verdict["manifest"]
+        if binary == "capture" and digest != env["SEMARB_RELEASE_SHA256"]:
+            raise ValueError("launcher manifest mismatch")
+        if sha not in checked:
+            lines = (target / "binaries.sha256").read_bytes()
+            if hashlib.sha256(lines).hexdigest() != digest:
+                raise ValueError(f"{binary} manifest differs from the release gate")
+            names = {line.split("  ", 1)[1] for line in lines.decode().splitlines()}
+            found = set()
+            for item in target.rglob("*"):
+                if item.is_symlink() or not (item.is_dir() or item.is_file()):
+                    raise ValueError("unexpected release member")
+                if item.is_file():
+                    found.add(str(item.relative_to(target)))
+            if found != names | {"binaries.sha256"}:
+                raise ValueError("release membership differs from the manifest")
+            subprocess.run(["sha256sum", "-c", "--quiet", "-"], input=lines, cwd=target, check=True)
+            checked.add(sha)
+        process = proc / role["unit"]["MainPID"]
+        if hashlib.sha256((process / "exe").read_bytes()).hexdigest() != verdict["binaries"][binary]:
             raise ValueError(f"{binary} differs from the gate")
-        services[service] = fields
+        argv = (process / "cmdline").read_bytes().split(b"\0")
+        tape = env["SEMARB_TAPE"].encode()
+        if binary == "capture":
+            correct = argv[1:2] == [tape]
+        else:
+            correct = (argv[1:2] == [b"live"] and argv.count(b"--tape") == 1
+                       and argv[argv.index(b"--tape") + 1:][:1] == [tape])
+        if not correct:
+            raise ValueError(f"unexpected {binary} role or tape")
+
+
+def observe(host, snapshot, verdicts):
+    import hashlib
+
+    desk = host["desk"]
+    root = Path(desk["root"])
+    config = root / "config"
+    config_bytes = (config / "capture.env").read_bytes()
+    env = dict(line.split("=", 1) for line in config_bytes.decode().splitlines())
+    if release_snapshot(desk) != snapshot:
+        raise ValueError("release or process moved before verification")
+    verify_releases(desk, env, snapshot, verdicts)
+    services = {role["service"]: role["unit"] for role in snapshot.values()}
     starts = [datetime.strptime(s["ActiveEnterTimestamp"], "%a %Y-%m-%d %H:%M:%S UTC")
                 .replace(tzinfo=timezone.utc) for s in services.values()]
     began = max(starts)
@@ -205,7 +273,16 @@ def observe(host, verdict):
     if report["cuts"]:
         report["last_read_age_seconds"] = (datetime.now(timezone.utc).timestamp()
                                            - report["cuts"][-1]["read_ns"] / 1e9)
-    report.update(sha=current.name, manifest=digest, tape=env["SEMARB_TAPE"],
+    releases = {}
+    for (binary, role), start in zip(snapshot.items(), starts):
+        verdict = verdicts[role["sha"]]
+        releases[binary] = dict(sha=role["sha"], manifest=verdict["manifest"],
+                                gate_seconds=verdict["wall_ms"] / 1000,
+                                gate_to_start_seconds=(start - datetime.fromisoformat(
+                                    verdict["finished_utc"].replace("Z", "+00:00"))).total_seconds())
+    capture = releases["capture"]
+    verdict = verdicts[capture["sha"]]
+    report.update(sha=capture["sha"], manifest=capture["manifest"], releases=releases, tape=env["SEMARB_TAPE"],
                   units=services, observed_at=datetime.now(timezone.utc).isoformat(),
                   gate_seconds=verdict["wall_ms"] / 1000,
                   gate_to_start_seconds=(began - datetime.fromisoformat(
@@ -230,10 +307,8 @@ def observe(host, verdict):
         report["checkpoint_cut"] = state["source"]["cut"]
         report["checkpoint_pending_orders"] = len(state["sleeves"]["pending_orders"])
         report["checkpoint_open_lots"] = len(state["sleeves"]["open_lots"])
-    for service, fields in services.items():
-        now = subprocess.check_output(["systemctl", "show", service, "-p", "MainPID", "--value"], text=True)
-        if now.strip() != fields["MainPID"]:
-            raise ValueError(f"{service} restarted during verification")
+    if (release_snapshot(desk) != snapshot or (config / "capture.env").read_bytes() != config_bytes):
+        raise ValueError("release or process moved during verification")
     return report
 
 
@@ -245,23 +320,46 @@ print(subprocess.check_output(["git", "--git-dir", sys.argv[1], "rev-parse",
 """, host["gate"]["mirror"]).strip()
 
 
-def scoreboard(host, sha):
+def scoreboard(host, sha, *, promoted=False):
     import desk_health
     import execution
 
-    status = json.loads(release.ci("--status", "--release-gate", sha, "--json"))
-    if status["state"] != "done" or status["verdict"]["exit_code"]:
-        raise SystemExit("no passing release gate")
-    verdict = status["verdict"]
-    required = {key: verdict[key] for key in ("sha", "published_bins", "wall_ms", "finished_utc")}
+    probe = "from pathlib import Path\nimport sys, json, subprocess\n" + inspect.getsource(release_snapshot)
+    probe += "print(json.dumps(release_snapshot(json.loads(sys.argv[1]))))"
+    snapshot = json.loads(release.on_desk(host, probe, json.dumps(host["desk"])))
+    if snapshot["capture"]["sha"] != sha or (promoted and snapshot["decide"]["sha"] != sha):
+        raise SystemExit("release moved")
+    verdicts = {}
+    for revision in dict.fromkeys(role["sha"] for role in snapshot.values()):
+        status = json.loads(release.ci("--status", "--release-gate", revision, "--json"))
+        verdict = status.get("verdict") or {}
+        if (status.get("state") != "done" or verdict.get("sha") != revision
+                or verdict.get("mode") != "release-gate" or verdict.get("exit_code") != 0):
+            raise SystemExit(f"no passing release gate for {revision}")
+        binaries = {}
+        for binary in host["binaries"]:
+            name = binary["name"]
+            digest = verdict["published_bins"].get(name, {}).get("sha256", "")
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise SystemExit(f"missing release digest for {name}")
+            binaries[name] = digest
+        verdicts[revision] = dict(binaries=binaries, wall_ms=verdict["wall_ms"],
+                                  finished_utc=verdict["finished_utc"])
+    gate = "import sys, json\n" + inspect.getsource(release.release_sources) + inspect.getsource(gate_manifests)
+    gate += "print(json.dumps(gate_manifests(json.loads(sys.argv[1]), json.loads(sys.argv[2]))))"
+    publications = {key: value["binaries"] for key, value in verdicts.items()}
+    manifests = json.loads(release.on_gate(host, gate, json.dumps(host), json.dumps(publications)))
+    for key, value in verdicts.items():
+        value["manifest"] = manifests[key]
     code = """from datetime import datetime, timezone
 from fractions import Fraction
 """
     code += inspect.getsource(desk_health).split("def main():", 1)[0]
     code += inspect.getsource(execution) + "\n"
+    code += inspect.getsource(release_snapshot) + inspect.getsource(verify_releases)
     code += inspect.getsource(summarize) + inspect.getsource(observe)
-    code += "print(json.dumps(observe(json.loads(sys.argv[1]), json.loads(sys.argv[2]))))"
-    return json.loads(release.on_desk(host, code, json.dumps(host), json.dumps(required)))
+    code += "print(json.dumps(observe(*map(json.loads, sys.argv[1:]))))"
+    return json.loads(release.on_desk(host, code, json.dumps(host), json.dumps(snapshot), json.dumps(verdicts)))
 
 
 def live_commit(host):
@@ -288,7 +386,7 @@ def activate(host, live, sha):
 def verify(host, sha, wait, deadline):
     until = time.monotonic() + deadline
     while True:
-        report = scoreboard(host, sha)
+        report = scoreboard(host, sha, promoted=wait)
         print(json.dumps(report), flush=True)
         if report["recording_failures"] or not report["mandate_pinned"]:
             return False
