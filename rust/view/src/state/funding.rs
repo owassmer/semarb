@@ -822,11 +822,9 @@ impl View {
     }
 
     pub(super) fn put_reserve(&mut self, key: ReserveKey, reserve: Reserve) {
-        if reserve.original_debit.is_positive() && !self.held_order(&key)
-            && !self.liquidity_reservations.contains_key(&key)
-        {
-            // A missing record blocks every book under the live binding law.
-            self.bindings.depth_changed();
+        let missing = self.missing_reservation(&key, &reserve);
+        if missing {
+            self.bindings.depth_gap(&key, true);
         }
         if let Some(id) = &reserve.listing {
             self.bindings.book_changed(&key.0, id);
@@ -839,7 +837,10 @@ impl View {
             self.update_exposure(&old, false);
         } else {
             self.recoveries.close_changed(&key, true);
-            self.refresh_reservation(&key);
+        }
+        self.refresh_reservation(&key);
+        if !missing {
+            self.bindings.depth_gap(&key, false);
         }
     }
 
@@ -852,6 +853,9 @@ impl View {
         self.update_exposure(&removed, false);
         self.recoveries.close_changed(key, self.committed_filled_loss.contains_key(key));
         self.refresh_reservation(key);
+        if !self.liquidity_reservations.contains_key(key) {
+            self.bindings.depth_gap(key, false);
+        }
         Some(removed)
     }
 }

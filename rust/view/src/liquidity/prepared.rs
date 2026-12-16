@@ -65,6 +65,7 @@ pub struct PreparedBook {
     outstanding: BTreeMap<ReserveKey, RecordedLiquidityReservation>,
     resting: Vec<Resting>,
     validity: CustodyValidity,
+    integrity: Arc<crate::state::DepthIntegrity>,
     from: UtcInstant,
     until: Option<UtcInstant>,
 }
@@ -75,6 +76,11 @@ fn failure(error: ReservationBindingError) -> String {
 
 impl PreparedBook {
     pub fn bind(view: &View, origin: &str, listing: &Agreement, at: &UtcInstant) -> Result<Self, String> {
+        let index = view.reservation_index();
+        let integrity = view.depth_integrity();
+        if !integrity.complete() {
+            return Err("liquidity_binding_incomplete".into());
+        }
         check_records(view).map_err(failure)?;
         if view.is_in_maintenance(origin) {
             return Err("liquidity_origin_in_maintenance".into());
@@ -85,7 +91,6 @@ impl PreparedBook {
             Some(mirror) => mirror.canonical_listing,
             None => listing.clone(),
         };
-        let index = view.reservation_index();
         let mut names = BTreeMap::from([
             (scoped_key(listing.id()), listing.clone()),
             (scoped_key(authority.id()), authority.clone()),
@@ -170,28 +175,35 @@ impl PreparedBook {
                 }));
             }
             let row = &view.liquidity_reservations()[key];
-            if row.uses.iter().any(|usage| relevant(&usage.native.origin, &usage.native.listing)
-                || (usage.resource.origin == origin && usage.resource.canonical_listing == authority))
-            {
+            // Integrity is ledger-wide even though only relevant uses need
+            // rebinding against the exercise cell.
+            let mut affects_book = false;
+            for (i, usage) in row.uses.iter().enumerate() {
+                if let Some(reason) = usage.invalid_reason(key) {
+                    return Err(failure(ReservationBindingError {
+                        reservation: key.clone(), use_index: Some(i), reason,
+                    }));
+                }
+                affects_book |= relevant(&usage.native.origin, &usage.native.listing)
+                    || (usage.resource.origin == origin && usage.resource.canonical_listing == authority);
+            }
+            if affects_book {
                 outstanding.insert(key.clone(), row.clone());
-            } else {
-                // Even unrelated reservations must satisfy global record integrity.
-                bind_reservation_uses(key, row, &LiquidityInventory::default(), &mut Vec::new())
-                    .map_err(failure)?;
             }
         }
         Ok(Self {
             origin: origin.to_owned(), authority, candidates, consumed, outstanding,
-            resting, validity, from: at.clone(), until,
+            resting, validity, integrity, from: at.clone(), until,
         })
     }
 
     pub fn current(&self) -> bool {
-        self.validity.current()
+        self.integrity.complete() && self.validity.current()
     }
 
     /// Signal receipt-driven withdrawals. The clock still requires [`Self::valid_at`].
     pub fn on_invalidate(&self, dirty: &Arc<std::sync::atomic::AtomicBool>) {
+        self.integrity.on_retry(dirty);
         self.validity.on_invalidate(dirty);
     }
 

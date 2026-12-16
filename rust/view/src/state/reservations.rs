@@ -92,6 +92,11 @@ impl View {
             .map(|release| (release.at, !release.cash.trades.is_empty()))
     }
 
+    pub(crate) fn missing_reservation(&self, key: &ReserveKey, reserve: &Reserve) -> bool {
+        reserve.original_debit.is_positive() && !self.held_order(key)
+            && !self.liquidity_reservations.contains_key(key)
+    }
+
     pub(super) fn refresh_reservation(&mut self, key: &ReserveKey) {
         if self.reservation_index.get().is_some() {
             self.classify_reservation(key, self.release_evidence(key));
@@ -103,9 +108,8 @@ impl View {
             return;
         };
         let refused = row.definitively_refused(self, key);
-        if !refused && release.is_none() && (!self.open_reserves.contains_key(key)
-            || row.uses.iter().any(|usage| usage.invalid_reason(key).is_some()))
-        {
+        let outstanding = !refused && release.is_none();
+        if outstanding && row.uses.iter().any(|usage| usage.invalid_reason(key).is_some()) {
             self.bindings.depth_changed();
         }
         for usage in &row.uses {
@@ -115,6 +119,9 @@ impl View {
         if let Some(index) = self.reservation_index.get_mut() {
             index.classify(key, row, refused, release);
         }
+        // A closed reserve needs a disposition. Restore availability only
+        // after every affected native and shared book has been withdrawn.
+        self.bindings.depth_gap(key, outstanding && !self.open_reserves.contains_key(key));
     }
 
     /// An invitation is exclusive across accounts. Dispatch and reserve

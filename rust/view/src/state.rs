@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod funding;
 pub use funding::FundingRevision;
 mod readiness;
+pub(crate) use readiness::DepthIntegrity;
 mod reservations;
 pub use readiness::{CustodyBinding, CustodyValidity};
 mod orders;

@@ -1183,10 +1183,7 @@ fn check_records(view: &View) -> Result<(), ReservationBindingError> {
         // A reservation records the displayed depth an order the desk sends will take. An order
         // custody holds because the venue states it open rests: it takes none of that depth,
         // and no dispatch recorded a use for it.
-        if reserve.original_debit.is_positive()
-            && !view.held_order(key)
-            && !view.liquidity_reservations().contains_key(key)
-        {
+        if view.missing_reservation(key, reserve) {
             return Err(ReservationBindingError {
                 reservation: key.clone(),
                 use_index: None,
@@ -2011,6 +2008,88 @@ mod tests {
         assert!(consumed.exercise(&local.market, &at, &[]).unwrap().1.is_empty());
         folded.view.classify_reservation(&key, None);
         assert!(!consumed.current());
+    }
+
+    #[test]
+    fn incomplete_depth_blocks_all_books_but_withdraws_only_affected_aliases() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut folded = setup(true);
+        declare(&mut folded, "A", 21);
+        book(&mut folded, "A", 22, ("0.2", "4"), ("0.3", "8"));
+        let at = crate::terms::utc_from_wall_ns(stamp(100).wall_ns);
+        let bind = |f: &crate::Folded, name| PreparedBook::bind(f, "venue", &agreement(name), &at);
+        let independent = bind(&folded, "A").unwrap();
+        let related = bind(&folded, "X_YES").unwrap();
+        let dirty = Arc::new(AtomicBool::new(false));
+        independent.on_invalidate(&dirty);
+        let mut wal = folded.clone();
+        let key = reserve(&mut wal, &inventory(&folded));
+        let row = wal.liquidity_reservations()[&key].clone();
+        let submit = |f: &mut crate::Folded, k: &ReserveKey, cut| {
+            f.apply(cut, stamp(cut), &Event::OrderSubmitted {
+                client_order_id: k.2.clone(), origin: k.0.clone(), account: k.1.clone(),
+                asset: Asset::of(Scoped::of(b"asset", b"USD")),
+                worst_debit: q("1"), worst_loss: q("1"), order_intent: None, listing: None,
+                body_sha256: None, body_bytes: 0, governing_term_sources: Vec::new(),
+            });
+        };
+        let other = ("venue".to_owned(), "second".to_owned(), "order".to_owned());
+        submit(&mut folded, &key, 30);
+        submit(&mut folded, &other, 31);
+        assert!(independent.exercise(&folded.market, &at, &[]).is_err());
+        assert!(bind(&folded, "A").is_err());
+        folded.record_submission_rights(key.clone(), row.clone(), vec![]).unwrap();
+        assert!(!independent.current() && !dirty.load(Ordering::Acquire));
+        folded.apply(32, stamp(32), &Event::OrderDispatched {
+            origin: other.0.clone(), account: other.1.clone(), client_order_id: other.2.clone(),
+            outcome: DispatchOutcome::PreSendRefused,
+        });
+        assert!(dirty.swap(false, Ordering::AcqRel));
+        assert!(independent.current() && !related.current());
+        let (_, held) = independent.exercise(&folded.market, &at, &[]).unwrap();
+        assert!(held.is_empty());
+
+        // If no reader saw the gap, a complete unrelated WAL receipt requires
+        // neither reauthorization nor a retry. A conflicting replay never reopens.
+        let next = ("venue".to_owned(), "third".to_owned(), "order".to_owned());
+        submit(&mut folded, &next, 33);
+        folded.record_submission_rights(next, row.clone(), vec![]).unwrap();
+        assert!(independent.current() && !dirty.load(Ordering::Acquire));
+        // A recorded use without an open reserve blocks the ledger until
+        // closure evidence arrives, even when its book is unrelated.
+        let closed = ("venue".to_owned(), "fourth".to_owned(), "order".to_owned());
+        folded.record_liquidity_reservation(closed.clone(), row.clone()).unwrap();
+        assert!(bind(&folded, "A").is_err());
+        assert!(!independent.current());
+        folded.view.classify_reservation(&closed, Some((34, true)));
+        assert!(independent.current() && dirty.swap(false, Ordering::AcqRel));
+        let mut changed = row;
+        changed.uses[0].quantity = q("3");
+        assert!(folded.record_liquidity_reservation(key, changed).is_err());
+        assert!(!independent.current() && dirty.load(Ordering::Acquire));
+        assert!(bind(&folded, "A").is_err());
+    }
+
+    #[test]
+    fn malformed_rights_cannot_restore_an_unrelated_prepared_book() {
+        let mut folded = setup(true);
+        declare(&mut folded, "A", 21);
+        let at = crate::terms::utc_from_wall_ns(stamp(100).wall_ns);
+        let independent = PreparedBook::bind(&folded, "venue", &agreement("A"), &at).unwrap();
+        let mut wal = folded.clone();
+        let key = reserve(&mut wal, &inventory(&folded));
+        let mut row = wal.liquidity_reservations()[&key].clone();
+        row.uses[0].quantity = q("-1");
+        folded.apply(30, stamp(30), &Event::OrderSubmitted {
+            client_order_id: key.2.clone(), origin: key.0.clone(), account: key.1.clone(),
+            asset: Asset::of(Scoped::of(b"asset", b"USD")),
+            worst_debit: q("1"), worst_loss: q("1"), order_intent: None, listing: None,
+            body_sha256: None, body_bytes: 0, governing_term_sources: Vec::new(),
+        });
+        folded.record_liquidity_reservation(key, row).unwrap();
+        assert!(!independent.current());
+        assert!(PreparedBook::bind(&folded, "venue", &agreement("A"), &at).is_err());
+        assert!(PreparedBook::bind(&folded, "venue", &agreement("X_YES"), &at).is_err());
     }
 
     #[test]
