@@ -1,0 +1,112 @@
+//! A replacement writer starts from the last custody state. The named
+//! open venue and a halt spanning the restart both have a prior revision.
+use super::*;
+use tape::{
+    record::Direction,
+    shm::cells::{CellRead, CellsReader, NO_BOOK},
+    store::{TapeConfig, TapeWriter},
+};
+
+#[test]
+fn replacement_inherits_origin_revision_without_publishing_a_historical_change() {
+    let path = Scratch(std::env::temp_dir().join(format!(
+        "decide-marks-{}-{}", std::process::id(), tape::clock::now().monotonic_ns,
+    )));
+    let writer = TapeWriter::open(&path.0, TapeConfig::unbounded()).unwrap();
+    let mut rows = Vec::new();
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    // Recorded public replies, tapes 20261215T0735Z #259 and 20261215T194523Z
+    // #1302. Turn trading off in the middle writer, then resume.
+    let open = br#"{"exchange_active":true,"trading_active":true}"#;
+    let halted = br#"{"exchange_active":true,"trading_active":false}"#;
+    for (run_id, payload) in [(1, open.as_slice()), (2, halted.as_slice()), (3, open.as_slice())] {
+        rows.push(writer.append(Record::Began {
+            run_id, monotonic_clock: "test".into(), binary_sha256: [0; 32],
+        }).unwrap());
+        for frame in intake::provenance::load_source_bundle(&sources).unwrap().frames {
+            rows.push(writer.append(Record::Frame {
+                origin: frame.origin, channel: frame.channel, stream_id: 0,
+                account: String::new(), direction: Direction::In, kind: 200, payload: frame.payload,
+            }).unwrap());
+        }
+        rows.push(writer.append(Record::Frame {
+            origin: "kalshi-margin".into(), channel: "rest/margin_exchange_status".into(),
+            stream_id: run_id, account: String::new(), direction: Direction::In, kind: 200,
+            payload: payload.to_vec(),
+        }).unwrap());
+        rows.push(writer.append(Record::Stopped { reason: "restart".into() }).unwrap());
+    }
+    writer.flush().unwrap();
+    let mut tally = Tally::reconstruct(desk::tape_bodies(writer.blob_store())).unwrap();
+    let mut split = Split::open(&path.0, 3, std::iter::empty()).unwrap();
+    // A live attachment with no previous decision folds the joined
+    // ledger through the new writer before opening its first market.
+    let mut joined = Tally::reconstruct(desk::tape_bodies(writer.blob_store())).unwrap();
+    let mut publisher = Publishers::new(writer.blob_store());
+    let mut replica = Replica::new(&path.0, writer.blob_store());
+    let mut previous = None;
+    for (run, batch) in [1, 2, 3].into_iter().zip(rows.chunks_exact(rows.len() / 3)) {
+        let (stop, live) = batch.split_last().unwrap();
+        let (status, start) = live.split_last().unwrap();
+        let receipt = status.seq.0;
+        let mut bytes = Vec::new();
+        split.publisher.custody.fold().snapshot(&mut bytes).unwrap();
+        let mut restored = intake::Fold::resume(&bytes, Some(writer.blob_store())).unwrap();
+        let file = path.0.join(format!("control-{run}.cells"));
+        let cells = Arc::new(Cells::create(&file, run).unwrap());
+        for (name, state) in restored.view().origin_states() {
+            cells.origin(&name, state.epoch, state.in_maintenance).unwrap();
+        }
+        let mut control = ChangesReader::open_oldest(&file.with_extension("changes")).unwrap();
+        assert_eq!(control.reserved(), 0);
+        for env in start {
+            split.take(env, &mut tally).unwrap();
+            restored.take(env);
+        }
+        let mut reader = CellsReader::open(&split.overlay._scratch.0.join("publisher.cells")).unwrap();
+        assert_eq!(split.overlay.decoded.reserved(), 0);
+        assert_eq!(reader.named(), u32::from(run != 1));
+        let mut image = CellRead::default();
+        if let Some(old) = previous {
+            assert!(reader.read(0, &mut image));
+            assert_eq!((image.seq, image.epoch, image.flags & NO_BOOK != 0), (2, u64::from(run == 3), run == 3));
+            assert_eq!(split.deliver(market::Run(old, 0, 1)).unwrap_err(), "market receipt predates its writer");
+            assert_eq!(split.overlay.feed.source.position(), 0);
+        }
+        let step = restored.take(status);
+        intake::lane::CellMarks::custody(cells).apply_custody(restored.view(), &step.transition);
+        let mut observed = Vec::new();
+        assert!(control.next(&mut observed).unwrap());
+        assert_eq!(observed.len(), 1);
+        split.remaining.insert((receipt, 0), 1);
+        split.take(status, &mut tally).unwrap();
+        let pending = &split.pending[&(receipt, 0)][0];
+        assert_eq!(pending.0, observed[0].made);
+        assert_eq!(pending.1, [observed[0].change]);
+        assert!(reader.read(0, &mut image));
+        assert_eq!((image.seq, image.epoch, image.flags & NO_BOOK != 0),
+            (if run == 1 { 2 } else { 4 }, u64::from(run > 1), run == 2));
+        for env in live {
+            if let Some(rows) = publisher.take(env).unwrap() {
+                let applied = replica.apply(&rows).unwrap();
+                joined.step_published(&applied, replica.folded(), replica.heads()).unwrap();
+            }
+        }
+        assert_eq!(tally.prediction.market_cursor(), None);
+        if run == 3 {
+            let mut cold = Vec::new();
+            let mut expected = Vec::new();
+            tally.prediction.write_checkpoint(&mut cold).unwrap();
+            joined.prediction.write_checkpoint(&mut expected).unwrap();
+            assert!(cold == expected, "an unobserved writer changed the prediction checkpoint");
+            split.deliver(market::Run(receipt, 0, 1)).unwrap();
+            split.overlay.feed.drain(&mut split.follower, &mut tally).unwrap();
+            assert_eq!(tally.prediction.market_cursor(), Some((run, 1)));
+        }
+        let stop_rows = publisher.take(stop).unwrap().unwrap();
+        let applied = replica.apply(&stop_rows).unwrap();
+        joined.step_published(&applied, replica.folded(), replica.heads()).unwrap();
+        split.take(stop, &mut tally).unwrap();
+        previous = Some(receipt);
+    }
+}

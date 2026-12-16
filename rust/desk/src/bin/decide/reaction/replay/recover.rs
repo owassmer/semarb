@@ -139,7 +139,7 @@ pub(crate) fn recover(
                 .ok_or("missing replacement publisher")?;
             replay.take(&env, &mut rebuilt)?;
         }
-        if replay.began != Some(current.owner.run) || current.prior.is_some() {
+        if replay.began != Some((current.owner.epoch, current.owner.run)) || current.prior.is_some() {
             return Err("decision and replacement publisher disagree".into());
         }
         market::Feed::follow(ring, tape, 0)?
