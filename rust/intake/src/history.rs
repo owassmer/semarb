@@ -515,7 +515,14 @@ impl HistoryCompiler {
             account.clone(),
             native_channel.to_owned(),
         );
-        if self.pending.remove(&key).is_some() {
+        // A request for the very page the walk is waiting on, asked again after the first went
+        // unanswered, continues the walk: capture asks a recorded walk's lost page again (a
+        // throttle, a failing server, a dropped connection) rather than giving the walk up. Any
+        // other request while one is unanswered starts over, as a new walk does.
+        let asked_again = self.pending.get(&key).is_some_and(|pending| {
+            pending.walk_id == walk_id && pending.page == page && pending.cursor == cursor
+        });
+        if self.pending.remove(&key).is_some() && !asked_again {
             self.walks.remove(&key);
         }
         if page == 1 && cursor.is_none() {
