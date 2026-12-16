@@ -483,12 +483,12 @@ impl SessionPlane {
     }
 
     /// Whether this session's fold is of the exact state ([`crate::split`]): the custody and
-    /// catalog planes together, or the catalog's alone. Its market is the cells', held apart, and
-    /// no step it publishes keeps a market op, fresh or restarted.
+    /// catalog planes, separately or together. A shared outbound frame still updates the
+    /// decoder on each plane. Only the market publishes its book withdrawals.
     fn holds_market_apart(self) -> bool {
         match self {
-            Self::Exact | Self::Catalog => true,
-            Self::Every | Self::Custody | Self::Market => false,
+            Self::Exact | Self::Catalog | Self::Custody => true,
+            Self::Every | Self::Market => false,
         }
     }
 }
