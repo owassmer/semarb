@@ -1316,7 +1316,8 @@ impl MenuState {
                 "cut": view.cut_u64(), "warm": warm, "seconds": start.elapsed().as_secs_f64(),
                 "visited": cells.len(), "invalidated_slots": dirty.len(),
                 "recomputed": recomputed, "unchanged": index.books.len() - cells.len(),
-                "new_bindings": compiled,
+                "new_bindings": compiled, "invalidated_by": &state.invalidated.0,
+                "origins_invalidated": &state.invalidated.1,
             }));
         }
         Ok(())

@@ -359,6 +359,9 @@ pub struct MenuState {
     terms: BTreeMap<String, Vec<ApplicableTerm>>,
     cut: Option<u64>,
     accounts: BTreeSet<(String, String)>,
+    /// Why the last directory step invalidated the slots it did: slots by cause, and the
+    /// origins invalidated whole. Read by the profile line alone.
+    pub(super) invalidated: (BTreeMap<&'static str, usize>, BTreeSet<String>),
 }
 
 /// Delta against the previous successful menu compilation, even if several
@@ -655,6 +658,7 @@ impl MenuState {
         index: &BookIndex,
         at: view::Stamp,
     ) -> BTreeSet<usize> {
+        *self.invalidated.0.entry("books").or_default() += self.pending_books.len();
         let dirty = self.directory.advance(view, index, &self.pending_books, at);
         if self.pending.is_empty() {
             self.pending = std::mem::take(&mut self.pending_books);
@@ -758,7 +762,10 @@ impl MenuState {
             origins.insert(origin.clone());
         }
         self.recourse = recourse;
+        self.invalidated = Default::default();
         let mut invalid = std::mem::take(&mut self.retry);
+        self.invalidated.0.insert("retry", invalid.len());
+        let dirty_before = self.directory.dirty.len();
         // No previous directory means no dependency readers. The full
         // current book image seeds the first publication, just as after
         // restoration. Only a linked cut needs the intervening edits.
@@ -769,6 +776,8 @@ impl MenuState {
             for key in changes.lifecycle.iter().chain(&changes.listings) {
                 self.directory.dirty.extend(index.slots(key));
             }
+            self.invalidated.0.insert("changes", self.directory.dirty.len() - dirty_before);
+            let invalid_before = invalid.len();
             for key in changes
                 .listings
                 .iter()
@@ -810,11 +819,15 @@ impl MenuState {
             if !self.solicited.rows.is_empty() {
                 self.solicited.origins.extend(origins.iter().cloned());
             }
-            for origin in origins {
-                if let Some(slots) = self.directory.by_origin.get(&origin) {
+            self.invalidated.0.insert("readers", invalid.len() - invalid_before);
+            let invalid_before = invalid.len();
+            for origin in &origins {
+                if let Some(slots) = self.directory.by_origin.get(origin) {
                     invalid.extend(slots);
                 }
             }
+            self.invalidated.0.insert("origins", invalid.len() - invalid_before);
+            self.invalidated.1 = origins;
             for slot in invalid {
                 self.retire(&view.market, slot);
             }
@@ -829,11 +842,13 @@ impl MenuState {
         // Account membership changes above re-resolve clearing even for
         // previously unfunded books. A cash edit only changes the reachable
         // levels and funded quantities of books mapped to that account.
+        let dirty_before = self.directory.dirty.len();
         for key in self.funding.update(&bankroll.pools) {
             if let Some(slots) = self.by_account.get(&key) {
                 self.directory.dirty.extend(slots);
             }
         }
+        self.invalidated.0.insert("funding", self.directory.dirty.len() - dirty_before);
         self.accounts = accounts;
         self.terms = terms;
         self.cut = Some(view.cut_u64());

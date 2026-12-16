@@ -21,6 +21,7 @@ pub use clocks::{MarketClockIndex, MarketClocks};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, OnceLock};
 
 use exact::name::Agreement;
 use exact::num::{Cmp, Mag, PosMag, Q, Sign};
@@ -352,11 +353,14 @@ enum Levels {
 #[derive(Clone)]
 pub struct Ladder {
     levels: Levels,
+    /// Every level as exact figures, built by the first reader of the whole side after a change
+    /// and shared by every reader, and every copy, until the next change.
+    exact: OnceLock<Arc<[BookLevel]>>,
 }
 
 impl Default for Ladder {
     fn default() -> Self {
-        Self { levels: Levels::Scaled { price_scale: 0, qty_scale: 0, levels: Vec::new() } }
+        Self::of(Levels::Scaled { price_scale: 0, qty_scale: 0, levels: Vec::new() })
     }
 }
 
@@ -374,11 +378,35 @@ impl std::fmt::Debug for Ladder {
     }
 }
 
-/// Two ladders are equal where they state the same figures, whichever form each is in.
+/// Two ladders are equal where they state the same figures, whichever form each is in. Two
+/// decimal sides compare their whole numbers at the finer of their units, with no rational
+/// formed; a side with stated figures compares them exactly.
 impl PartialEq for Ladder {
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)
+        match (&self.levels, &other.levels) {
+            (
+                Levels::Scaled { price_scale: ours_p, qty_scale: ours_q, levels: ours },
+                Levels::Scaled { price_scale: theirs_p, qty_scale: theirs_q, levels: theirs },
+            ) => {
+                ours.len() == theirs.len()
+                    && ours.iter().zip(theirs).all(|(a, b)| {
+                        same_figure(a.price, *ours_p, b.price, *theirs_p) && same_figure(a.qty, *ours_q, b.qty, *theirs_q)
+                    })
+            }
+            (Levels::Scaled { .. } | Levels::Stated(_), Levels::Scaled { .. } | Levels::Stated(_)) => {
+                self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)
+            }
+        }
     }
+}
+
+/// Whether `a` units of 10^-`a_scale` and `b` units of 10^-`b_scale` are one figure: each widened
+/// to the finer unit. Both scales are at most [`FINEST`], so an `i64` widened by at most 10^18
+/// stays far inside `i128`.
+fn same_figure(a: i64, a_scale: u8, b: i64, b_scale: u8) -> bool {
+    let finest = a_scale.max(b_scale);
+    let widen = |units: i64, scale: u8| i128::from(units) * i128::from(POW10[usize::from(finest - scale)]);
+    widen(a, a_scale) == widen(b, b_scale)
 }
 
 impl Eq for Ladder {}
@@ -402,7 +430,7 @@ impl Ladder {
             levels.push(Units { price, qty });
             previous = Some(price);
         }
-        Some(Self { levels: Levels::Scaled { price_scale, qty_scale, levels } })
+        Some(Self::of(Levels::Scaled { price_scale, qty_scale, levels }))
     }
 
     /// The levels a venue states, in its order: each price's last positive statement stands.
@@ -419,7 +447,22 @@ impl Ladder {
                 Levels::Stated(levels)
             }
         };
-        Self { levels }
+        Self::of(levels)
+    }
+
+    fn of(levels: Levels) -> Self {
+        Self { levels, exact: OnceLock::new() }
+    }
+
+    /// Every level as exact figures, converted once per change of the side.
+    fn exact(&self) -> &[BookLevel] {
+        self.exact.get_or_init(|| match &self.levels {
+            Levels::Scaled { price_scale, qty_scale, levels } => levels
+                .iter()
+                .map(|l| BookLevel { price: q_at(l.price, *price_scale), qty: q_at(l.qty, *qty_scale) })
+                .collect(),
+            Levels::Stated(levels) => levels.as_slice().into(),
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -433,8 +476,12 @@ impl Ladder {
         self.len() == 0
     }
 
-    /// The level `i` places from the best, as the exact figures it states.
+    /// The level `i` places from the best, as the exact figures it states. A reader of a few
+    /// levels converts just those, unless a reader of the whole side already has.
     pub fn get(&self, i: usize) -> Option<BookLevel> {
+        if let Some(exact) = self.exact.get() {
+            return exact.get(i).cloned();
+        }
         match &self.levels {
             Levels::Scaled { price_scale, qty_scale, levels } => levels.get(i).map(|l| BookLevel {
                 price: q_at(l.price, *price_scale),
@@ -463,13 +510,14 @@ impl Ladder {
 
     /// Every level, best first, as the exact figures it states.
     pub fn iter(&self) -> impl Iterator<Item = BookLevel> + '_ {
-        (0..self.len()).filter_map(|i| self.get(i))
+        self.exact().iter().cloned()
     }
 
     /// One update: `false` where a level would go negative (the batch is bad). A figure outside
     /// the ladder's units widens them to hold it, and one no units hold moves the ladder to its
     /// stated form; the update is applied either way.
     fn update(&mut self, u: &LevelUpdate, descending: bool) -> bool {
+        self.exact = OnceLock::new();
         if let Levels::Scaled { price_scale, qty_scale, levels } = &mut self.levels {
             if let (Some(price), Some(qty)) = (Decimal64::of(&u.price), Decimal64::of(&u.qty)) {
                 let mut scales = (*price_scale, *qty_scale);
@@ -1672,6 +1720,38 @@ mod tests {
         update_stated(levels, u, descending)
     }
 
+    /// Two decimal ladders compare as whole numbers widened to the finer unit, and agree with
+    /// the exact comparison; a stated ladder compares exactly with a decimal one; and an update
+    /// clears the exact levels a whole-side reader built, so no reader sees the side before it.
+    #[test]
+    fn a_ladder_converts_once_per_change_and_compares_whole_numbers_at_the_finer_unit() {
+        for descending in [true, false] {
+            let fine = Ladder::from_units(&[(150, 2_000), (140, 1)], (2, 3), descending)
+                .or_else(|| Ladder::from_units(&[(140, 2_000), (150, 1)], (2, 3), descending))
+                .unwrap();
+            let coarse = Ladder::from_units(&fine.units().unwrap().2.map(|(p, q)| (p / 10, q)).collect::<Vec<_>>(), (1, 3), descending)
+                .unwrap();
+            let moved = Ladder::from_units(&fine.units().unwrap().2.map(|(p, q)| (p + 1, q)).collect::<Vec<_>>(), (2, 3), descending)
+                .unwrap();
+            assert!(fine == coarse && fine.iter().eq(coarse.iter()), "one figure at two scales");
+            assert!(fine != moved && !fine.iter().eq(moved.iter()), "a different price compared equal");
+            let stated = Ladder::from_wire(&fine.iter().collect::<Vec<_>>(), descending);
+            let stated = Ladder { levels: Levels::Stated(stated.iter().collect()), exact: OnceLock::new() };
+            assert!(stated == fine && fine == stated && stated != moved);
+            // A whole-side read, then an update: every later read states the update.
+            let mut ladder = fine.clone();
+            let before: Vec<_> = ladder.iter().collect();
+            assert!(ladder.exact.get().is_some());
+            let best = before[0].clone();
+            let update = LevelUpdate { side: Side::Buy, price: best.price.clone(), qty: Q::from_u64(7), op: LevelOp::SetLevel };
+            assert!(ladder.update(&update, descending));
+            assert!(ladder.exact.get().is_none(), "an update kept the converted levels");
+            let after: Vec<_> = ladder.iter().collect();
+            assert!(after[0] == BookLevel { price: best.price, qty: Q::from_u64(7) } && after[1] == before[1]);
+            assert!(ladder.get(0) == Some(after[0].clone()) && ladder != fine);
+        }
+    }
+
     #[test]
     fn a_ladder_holds_every_figure_exactly_whatever_form_it_takes() {
         let set = |price: Q, qty: Q| LevelUpdate { side: Side::Buy, price, qty, op: LevelOp::SetLevel };
@@ -2132,7 +2212,7 @@ crate::encoding::choice!(Levels {
     0 => Scaled { price_scale, qty_scale, levels },
     1 => Stated(f0),
 });
-crate::encoding::record!(Ladder { levels });
+crate::encoding::record!(Ladder { levels; derived exact });
 crate::encoding::record!(SocketBook { stream_id, base, changes, dropped, bids, asks, last_sequence, sequence_run, sending_wall_ns, epoch, updated_at, cut });
 crate::encoding::record!(Top { stream_id, bids, asks, sequence, epoch, updated_at, cut });
 crate::encoding::record!(Cell { origin, listing, book, alternates, top });
