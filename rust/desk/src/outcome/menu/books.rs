@@ -209,7 +209,7 @@ impl Courses {
     /// Each cell has one worker. Invalidations run before workers start.
     pub fn bind(
         &self,
-        view: &View,
+        resolver: &mut view::ListingResolver<'_>,
         origin: &str,
         agreement: &super::Agreement,
         bankroll: &super::BankrollState,
@@ -219,20 +219,22 @@ impl Courses {
         if let Some(binding) = self.0.get() {
             return Ok(binding);
         }
-        let listing = Arc::new(
-            view.listing(agreement)
-                .ok_or("book: no listing declaration")?,
-        );
+        let view = resolver.view();
+        // Resolve once at this immutable cut. Only the checked pair may
+        // skip the foreign-listing comparison in compile_tracking.
+        let (current, _) = reading::outcome::CurrentListing::from_batch(resolver, agreement)
+            .ok_or("book: no listing declaration")?;
+        let listing = current.listing();
         let eligible = bankroll
             .pools
             .iter()
             .filter(|p| p.origin == origin)
             .map(|p| p.account.as_str());
-        let accounts = intake::clearing::clearing_accounts(view, origin, &listing, at, eligible)
+        let accounts = intake::clearing::clearing_accounts(view, origin, listing, at, eligible)
             .map_err(|reason| format!("book: {reason}"));
         let resolve = |account: &str| -> Result<Course, String> {
             let (venue, lot, tick, units, admits_sell) =
-                Fold::venue_for(view, origin, &listing, Some(account), at)
+                Fold::venue_for(view, origin, listing, Some(account), at)
                     .map_err(|e| format!("book: venue terms: {e}"))?;
             let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
             Ok(Course {
@@ -254,7 +256,7 @@ impl Courses {
                 matches!(course, Ok(c) if matches!(&*c.venue, Venue::Claim(_)))
             };
             if courses.iter().any(|(_, course)| claim(course)) {
-                match compiler.compile_tracking(view, &listing, &mut |_| retry_body = true) {
+                match current.compile(compiler, &mut |_| retry_body = true) {
                     Ok(s) => settlement = Some(Arc::new(s)),
                     Err(reason) => {
                         for (_, course) in &mut courses {
@@ -269,6 +271,8 @@ impl Courses {
         });
         // Rejected routes read the same declarations and ancestors. Register
         // them so a new account, term or previously absent parent wakes them.
+        // Dependency traversal follows both parent declarations and
+        // parent listings, even when inheritance masks one of them.
         let mut readers: Vec<_> = view
             .agreement_lineage(agreement)
             .iter()
@@ -283,7 +287,7 @@ impl Courses {
         readers.sort();
         readers.dedup();
         Ok(self.0.get_or_init(|| Binding {
-            listing,
+            listing: Arc::new(current.into_listing()),
             accounts,
             retry_body,
             settlement,
@@ -322,7 +326,7 @@ pub struct MenuState {
     retry: BTreeSet<usize>,
     pub(super) funding: super::scope::Funding,
     terms: BTreeMap<String, Vec<ApplicableTerm>>,
-    cut: u64,
+    cut: Option<u64>,
     accounts: BTreeSet<(String, String)>,
 }
 
@@ -541,6 +545,7 @@ impl MenuState {
 
     pub(super) fn publish(&mut self, menus: &[super::Menu], issued: view::Stamp) -> Result<(), String> {
         let now = view::terms::utc_from_wall_ns(issued.wall_ns);
+        let cut = self.cut.ok_or("menu publication without a synchronized directory")?;
         let revision = self
             .delta
             .revision
@@ -554,7 +559,7 @@ impl MenuState {
         let mut displaced = BTreeMap::new();
         let mut incoming = Vec::new();
         for (scope, menu) in menus.iter().enumerate() {
-            if menu.cut != self.cut || menu.at != issued || menu.now != now {
+            if menu.cut != cut || menu.at != issued || menu.now != now {
                 self.lost_parent = true;
                 return Err("menu publication has inconsistent cut or clock".into());
             }
@@ -603,7 +608,7 @@ impl MenuState {
             parent: (self.delta.revision != 0 && !self.lost_parent).then_some(self.delta.cut),
             changed_series: std::mem::take(&mut self.pending_series),
             changed_listings: std::mem::take(&mut self.pending_listings),
-            cut: self.cut,
+            cut,
             revision,
             changed_slots: std::mem::take(&mut self.pending),
             changed_claims: changed,
@@ -717,7 +722,12 @@ impl MenuState {
         }
         self.recourse = recourse;
         let mut invalid = std::mem::take(&mut self.retry);
-        if let Some(changes) = view.menu_changes_since(self.cut) {
+        // No previous directory means no dependency readers. The full
+        // current book image seeds the first publication, just as after
+        // restoration. Only a linked cut needs the intervening edits.
+        if let Some((first, changes)) = self.cut.and_then(|first| {
+            view.menu_changes_since(first).map(|changes| (first, changes))
+        }) {
             self.pending_listings.extend(changes.listings.iter().cloned());
             for key in changes.lifecycle.iter().chain(&changes.listings) {
                 self.directory.dirty.extend(index.slots(key));
@@ -733,7 +743,7 @@ impl MenuState {
                 }
             }
             for (origin, account) in &accounts {
-                if view.account_terms_changed_since(origin, account, self.cut) {
+                if view.account_terms_changed_since(origin, account, first) {
                     origins.insert(origin.clone());
                 }
             }
@@ -782,7 +792,7 @@ impl MenuState {
         }
         self.accounts = accounts;
         self.terms = terms;
-        self.cut = view.cut_u64();
+        self.cut = Some(view.cut_u64());
         self.courses
             .resize_with(view.market.cells().len(), Courses::default);
         let removed: Vec<_> = self
@@ -811,6 +821,63 @@ mod tests {
     use view::{market::MarketClockIndex, Event, OriginState, Stamp};
 
     #[test]
+    fn initial_directory_skips_history_then_tracks_new_and_retired_listings() {
+        use crate::outcome::world::BankrollState;
+        use exact::name::Source;
+        let market = |frame: &[u8]| {
+            let row: serde_json::Value = serde_json::from_slice(frame).unwrap();
+            let code = row["payload"]["msg"]["market_ticker"].as_str().unwrap();
+            Agreement::of(Scoped::of(b"kalshi market", code.as_bytes()))
+        };
+        let old = market(include_bytes!(
+            "../../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
+        ));
+        let new = market(include_bytes!(
+            "../../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot.json"
+        ));
+        let declared = |listing| Event::ListingDeclared {
+            listing,
+            constituting_source: Source::of(Scoped::of(b"source", b"kalshi_markets")),
+            params: Vec::new(),
+            legs: Vec::new(),
+        };
+        let stamp = |ns| Stamp { wall_ns: ns, monotonic_ns: ns };
+        let mut view = view::Folded::default();
+        let mut state = MenuState::default();
+        let usd = (b"asset".to_vec(), b"USD".to_vec());
+        let funds = BankrollState::new(usd, vec![], vec![], vec![]).unwrap();
+        let publish = |state: &mut MenuState, view: &view::Folded| {
+            let at = view.last_stamp().unwrap();
+            let index = BookIndex::at(view);
+            state.advance(view, &funds, &view.current_utc().unwrap(), &index).unwrap();
+            state.changed_books(view, &index, at);
+            state.publish(&[], at).unwrap();
+        };
+        view.apply(0, stamp(1), &declared(old.clone()));
+        assert!(view.menu_changes_since(0).unwrap().listings.contains(&scoped_key(old.id())));
+        publish(&mut state, &view);
+        assert!(state.delta().parent.is_none());
+        assert!(state.delta().changed_listings.is_empty());
+        let parent = view.cut_u64();
+        view.apply(1, stamp(2), &Event::LifecycleSignal {
+            origin: "kalshi".into(),
+            target: old.clone(),
+            kind: view::LifecycleKind::Finalized,
+            detail: String::new(),
+            effective_at: None,
+        });
+        view.apply(2, stamp(3), &declared(new.clone()));
+        assert!(view.is_retired(&old) && view.holds_listing(&new));
+        publish(&mut state, &view);
+        assert_eq!(state.delta().parent, Some(parent));
+        assert_eq!(state.delta().changed_listings, BTreeSet::from([
+            scoped_key(old.id()), scoped_key(new.id()),
+        ]));
+        publish(&mut state, &view);
+        assert!(state.delta().changed_listings.is_empty());
+    }
+
+    #[test]
     fn refused_clearing_route_wakes_on_new_account_without_another_tick() {
         use crate::outcome::world::{BankrollState, PoolAccount};
         let (fold, _) = crate::markout::tests::coinbase_book();
@@ -829,7 +896,7 @@ mod tests {
         let dirty = state.changed_books(view, &books, fold.view().last_stamp().unwrap());
         assert!(dirty.contains(&slot));
         let binding = state.courses[slot].bind(
-            fold.view(), "coinbase", &listing.agreement, &funds, &now, &mut compiler,
+            &mut fold.view().listing_resolver(), "coinbase", &listing.agreement, &funds, &now, &mut compiler,
         ).unwrap();
         assert!(matches!(&binding.accounts, Err(reason) if reason == "book: no eligible clearing account"));
         state.register(&view.market, vec![slot]);
@@ -844,7 +911,7 @@ mod tests {
         state.advance(view, &funds, &now, &books).unwrap();
         assert!(!state.courses[slot].compiled());
         let rebound = state.courses[slot].bind(
-            fold.view(), "coinbase", &listing.agreement, &funds, &now, &mut compiler,
+            &mut fold.view().listing_resolver(), "coinbase", &listing.agreement, &funds, &now, &mut compiler,
         ).unwrap();
         let accounts = rebound.accounts.as_ref().unwrap();
         assert_eq!(accounts.len(), 1);
@@ -866,7 +933,7 @@ mod tests {
         Arc::make_mut(&mut menus[1].domain).claims[0].listing.1.push(1);
         let target = &menus[1].domain.claims[0];
         let key = (target.origin.clone(), target.listing.clone());
-        let mut state = MenuState { cut: menus[0].cut, ..MenuState::default() };
+        let mut state = MenuState { cut: Some(menus[0].cut), ..MenuState::default() };
         state.publish(menus, stamp).unwrap();
         assert_eq!(state.delta().positions(&key), &[(1, 0)]);
         state.publish(menus, stamp).unwrap();

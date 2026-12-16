@@ -43,20 +43,20 @@ pub struct Witness {
 
 /// The listing and cut obtained together in one lookup. Only this module
 /// can construct the pair. The view cannot advance while the pair is held.
-pub(crate) struct CurrentListing<'a> {
+pub struct CurrentListing<'a> {
     view: &'a View,
     listing: Listing,
 }
 
 impl<'a> CurrentListing<'a> {
-    pub(crate) fn resolve(
+    pub fn resolve(
         view: &'a View,
         agreement: &exact::name::Agreement,
     ) -> Option<(Self, Vec<Key>)> {
         Self::from_batch(&mut view.listing_resolver(), agreement)
     }
 
-    pub(crate) fn from_batch(
+    pub fn from_batch(
         resolver: &mut view::ListingResolver<'a>,
         agreement: &exact::name::Agreement,
     ) -> Option<(Self, Vec<Key>)> {
@@ -68,11 +68,15 @@ impl<'a> CurrentListing<'a> {
         self.view
     }
 
-    pub(crate) fn listing(&self) -> &Listing {
+    pub fn listing(&self) -> &Listing {
         &self.listing
     }
 
-    pub(crate) fn compile(
+    pub fn into_listing(self) -> Listing {
+        self.listing
+    }
+
+    pub fn compile(
         &self,
         compiler: &mut Compiler,
         retry: &mut dyn FnMut(&SourceVersion),

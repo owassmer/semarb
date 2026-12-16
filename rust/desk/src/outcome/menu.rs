@@ -618,7 +618,7 @@ fn can_spend(bankroll: &BankrollState, origin: &str, account: &str, asset: &Key)
 /// displayed route, including when fee schedules differ.
 #[allow(clippy::too_many_arguments)]
 fn live_books(
-    view: &View,
+    resolver: &mut view::ListingResolver<'_>,
     bankroll: &BankrollState,
     compiler: &mut Compiler,
     (origin, agreement): (&str, &Agreement),
@@ -627,10 +627,11 @@ fn live_books(
     (immediate, resting): (bool, bool),
     at: &exact::instant::UtcInstant,
 ) -> Result<Vec<Result<LiveBook, String>>, String> {
+    let view = resolver.view();
     if !listing_active(view, origin, agreement, at) {
         return Err("book: listing not open for trading".into());
     }
-    let binding = courses.bind(view, origin, agreement, bankroll, at, compiler)?;
+    let binding = courses.bind(resolver, origin, agreement, bankroll, at, compiler)?;
     let for_account = |(account, course): &(String, Result<books::Course, String>)| {
         let books::Course { venue, lot, tick, units, admits_sell, plans } = course.clone()?;
         let (admits_buy, admits_sell) = match &*venue {
@@ -1289,6 +1290,7 @@ impl Scoped {
             index.books.get_key_value(&(cell.origin.clone(), scoped_key(cell.listing.id())))
         }).collect();
         let build_books = |chunk: &[(&(String, Key), &books::IndexedBook)], compiler: &mut Compiler| {
+            let mut resolver = view.listing_resolver();
             let mut updates = Vec::with_capacity(chunk.len());
             let mut fresh = Vec::new();
             for &(name, entry) in chunk {
@@ -1331,7 +1333,7 @@ impl Scoped {
                     // attempted compilation can require an external body retry.
                     attempted = !state.courses[entry.slot].compiled();
                     let alternatives = match live_books(
-                        view, bankroll, compiler, (&cell.origin, &cell.listing),
+                        &mut resolver, bankroll, compiler, (&cell.origin, &cell.listing),
                         &state.courses[entry.slot], (bids, asks, &entry.levels), modes, &now,
                     ) {
                         Ok(books) => books,
@@ -1410,6 +1412,7 @@ impl Scoped {
         // even when no public book exists, once per clearing account.
         let mut by_listing = BTreeMap::<_, Vec<usize>>::new();
         let empty = view::market::Ladder::default();
+        let mut rfq_resolver = view.listing_resolver();
         for rfq in view.open_rfqs().values() {
             if !acting.contains(rfq.origin.as_str()) { continue; }
             let mut offer = || -> Result<(), String> {
@@ -1427,7 +1430,7 @@ impl Scoped {
                     (first..end).collect()
                 });
                 if indices.is_empty() {
-                    for book in live_books(view, bankroll, compiler, (&rfq.origin, &rfq.listing), &books::Courses::default(), (&empty, &empty, &OnceLock::new()), (false, false), &now)? {
+                    for book in live_books(&mut rfq_resolver, bankroll, compiler, (&rfq.origin, &rfq.listing), &books::Courses::default(), (&empty, &empty, &OnceLock::new()), (false, false), &now)? {
                         match book {
                             Ok(book) => {
                                 indices.push(markets.len());
