@@ -417,7 +417,7 @@ mod coverage {
             let btc_listing = fold.view().resolved_listing_by_code("coinbase", "BTC-USD").unwrap().agreement;
             let book = fold.folded().market.book("coinbase", &btc_listing).unwrap();
             let (stream_id, epoch) = (book.stream_id, book.epoch);
-            let (ask, bid) = (book.asks[0].clone(), book.bids[0].clone());
+            let (ask, bid) = (book.asks.first().unwrap(), book.bids.first().unwrap());
             let id = btc_listing.id();
             let quiet_listing = exact::name::Agreement::of(exact::name::Scoped::of(id.registry(), b"QUIET-USD"));
             let quiet = Transition {
