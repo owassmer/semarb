@@ -1640,7 +1640,7 @@ fn term_boundaries_pass_exactly_as_a_full_rescan_would() {
         seed ^= seed << 17;
         seed % bound
     };
-    let mut boundaries = super::Boundaries::new();
+    let mut boundaries = super::Boundaries::default();
     let mut rescanned: Vec<UtcInstant> = Vec::new();
     let mut now_ns = 1_000;
     for _ in 0..2_000 {
@@ -1649,7 +1649,7 @@ fn term_boundaries_pass_exactly_as_a_full_rescan_would() {
             let ts = at(now_ns + 1 + next(500), 1 + next(3));
             let now = at(now_ns, 1 + next(5));
             if now.strictly_before(&ts) {
-                super::note_boundary(&mut boundaries, &ts);
+                boundaries.note(&ts);
                 rescanned.push(ts);
             }
         }
@@ -1657,13 +1657,20 @@ fn term_boundaries_pass_exactly_as_a_full_rescan_would() {
         let now = at(now_ns, 1 + next(5));
         let before = rescanned.len();
         rescanned.retain(|ts| now.strictly_before(ts));
-        let passed = super::pass_boundaries(&mut boundaries, &now);
+        let passed = boundaries.pass(&now);
         assert_eq!(passed, rescanned.len() != before, "at {now_ns}");
-        assert!(boundaries.values().all(|ts| now.strictly_before(ts)));
+        assert!(boundaries.0.values().all(|ts| now.strictly_before(ts)));
         let mut starts: Vec<_> = rescanned.iter().map(|ts| super::BoundaryStart(ts.ticks_ns().clone())).collect();
         starts.sort();
         starts.dedup();
-        assert!(starts.into_iter().eq(boundaries.keys().cloned()), "at {now_ns}");
+        assert!(starts.into_iter().eq(boundaries.0.keys().cloned()), "at {now_ns}");
     }
     assert!(!rescanned.is_empty() || boundaries.is_empty());
+    // A checkpoint stores the boundaries as the list of instants it always
+    // was, and restores the same set.
+    use crate::outcome::observation::checkpoint::Store;
+    let mut bytes = Vec::new();
+    boundaries.save(&mut bytes).expect("save");
+    let restored = super::Boundaries::load(&mut bytes.as_slice()).expect("load");
+    assert!(restored.0.keys().eq(boundaries.0.keys()));
 }

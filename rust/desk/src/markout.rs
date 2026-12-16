@@ -919,27 +919,50 @@ impl PartialOrd for BoundaryStart {
     }
 }
 
-type Boundaries = BTreeMap<BoundaryStart, exact::instant::UtcInstant>;
+/// Future instants at which some effective terms change, once each, by start.
+#[derive(Clone, Default)]
+struct Boundaries(BTreeMap<BoundaryStart, exact::instant::UtcInstant>);
 
-/// Note a future term boundary once, by where it starts.
-fn note_boundary(boundaries: &mut Boundaries, ts: &exact::instant::UtcInstant) {
-    boundaries
-        .entry(BoundaryStart(ts.ticks_ns().clone()))
-        .or_insert_with(|| ts.clone());
+impl Boundaries {
+    /// Note a future term boundary once, by where it starts.
+    fn note(&mut self, ts: &exact::instant::UtcInstant) {
+        self.0
+            .entry(BoundaryStart(ts.ticks_ns().clone()))
+            .or_insert_with(|| ts.clone());
+    }
+
+    /// Drop every boundary `now` has passed, visiting only those, and say
+    /// whether there was any.
+    fn pass(&mut self, now: &exact::instant::UtcInstant) -> bool {
+        let mut passed = false;
+        while let Some(first) = self.0.first_entry() {
+            if now.strictly_before(first.get()) {
+                break;
+            }
+            first.remove();
+            passed = true;
+        }
+        passed
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
-/// Drop every boundary `now` has passed, visiting only those, and say
-/// whether there was any.
-fn pass_boundaries(boundaries: &mut Boundaries, now: &exact::instant::UtcInstant) -> bool {
-    let mut passed = false;
-    while let Some(first) = boundaries.first_entry() {
-        if now.strictly_before(first.get()) {
-            break;
-        }
-        first.remove();
-        passed = true;
+/// Stored as the instants in start order, as the list of boundaries was.
+impl crate::outcome::observation::checkpoint::Store for Boundaries {
+    fn save(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        let instants: Vec<exact::instant::UtcInstant> = self.0.values().cloned().collect();
+        instants.save(out)
     }
-    passed
+    fn load(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut boundaries = Self::default();
+        for ts in Vec::<exact::instant::UtcInstant>::load(input)? {
+            boundaries.note(&ts);
+        }
+        Ok(boundaries)
+    }
 }
 
 pub struct Fold {
@@ -1038,7 +1061,7 @@ impl Fold {
             global_terms_epoch: 0,
             origin_terms_epoch: BTreeMap::new(),
             agreement_epoch: BTreeMap::new(),
-            term_boundaries: BTreeMap::new(),
+            term_boundaries: Boundaries::default(),
             cited_term_sources: BTreeSet::new(),
             last_account_terms: BTreeMap::new(),
             last_maintenance: BTreeMap::new(),
@@ -1580,7 +1603,7 @@ impl Fold {
         let now_utc = view.current_utc();
         let mut note_boundary = |ts: &exact::instant::UtcInstant| {
             if now_utc.as_ref().is_none_or(|now| now.strictly_before(ts)) {
-                note_boundary(&mut self.term_boundaries, ts);
+                self.term_boundaries.note(ts);
             }
         };
         match op {
@@ -2398,7 +2421,7 @@ impl Fold {
         // almost every receipt, however many listings state future terms.
         if !self.term_boundaries.is_empty() {
             if let Some(now_utc) = view.current_utc() {
-                if pass_boundaries(&mut self.term_boundaries, &now_utc) {
+                if self.term_boundaries.pass(&now_utc) {
                     self.global_terms_epoch += 1;
                 }
             }
