@@ -34,7 +34,7 @@ pub use market::{
 pub use transition::{Act, DecisionRef, Exercise, GuardSource, MarketRead, Op, OrderRequest, QuoteGuard, Transition};
 pub use state::{
     AccountKey, AccountLedger, AccountTermKey, AcquisitionGapSummary, AcquisitionObligation,
-    ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing,
+    ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing, ListingResolver,
     NormativeConflict, ObligationKey, ObligationKind, OfficialReleaseState, OrderRecord, PayoutFix,
     PoolCause, PositionKey, PositionRecord, PostingRecord, ReleaseKey, ReleaseRevision, Reserve,
     ReserveKey, Unexplained, held_order_client_key,

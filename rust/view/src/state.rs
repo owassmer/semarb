@@ -1865,6 +1865,41 @@ impl MergedRecords {
     }
 }
 
+/// A batch of resolutions from one immutable view. A parent walk is valid
+/// only inside this borrow, even when another cut has identical listing keys.
+pub struct ListingResolver<'a> {
+    view: &'a View,
+    walks: ParentWalks<'a>,
+}
+
+impl<'a> ListingResolver<'a> {
+    pub fn view(&self) -> &'a View {
+        self.view
+    }
+
+    pub fn listing_with_lineage(&mut self, agreement: &Agreement) -> Option<(Listing, Vec<Key>)> {
+        let raw = self.view.listings.get(&scoped_key(agreement.id()))?;
+        Some(self.view.resolve_using(raw, self.view.current_utc().as_ref(), Some(&mut self.walks)))
+    }
+}
+
+type ParentWalks<'a> = std::collections::HashMap<stored::Name, ParentWalk<'a>>;
+
+/// A parent can be common to thousands of different combinations. Only
+/// cache its own contribution, before applying any nearer field masks.
+/// In particular a missing parent, a listing and an agreement are distinct.
+struct ParentWalk<'a> {
+    key: Key,
+    source: Option<ParentSource<'a>>,
+}
+
+struct ParentSource<'a> {
+    params: &'a [stored::StoredParam],
+    records: &'a [Mag],
+    agreement: bool,
+    decoded: Vec<std::cell::OnceCell<Param>>,
+}
+
 /// Params merged in order, as [`View::inherit`] gathers them, with the positions of each
 /// quantity's params indexed: a merge's test looks at the params of the quantity it adds alone,
 /// where a scan of the list made it quadratic in a listing's params.
@@ -1891,11 +1926,6 @@ impl MergedParams {
         self.at
             .get(&param.quantity)
             .is_some_and(|positions| positions.iter().any(|position| self.list.get(*position) == Some(param)))
-    }
-
-    /// Whether any param of `quantity` is held.
-    fn holds_quantity(&self, quantity: stored::Name) -> bool {
-        self.at.contains_key(&quantity)
     }
 
     fn push(&mut self, param: stored::StoredParam) {
@@ -3970,6 +4000,35 @@ impl View {
         params: Vec<stored::StoredParam>,
         records: Vec<Mag>,
     ) -> (Vec<stored::StoredParam>, Vec<Mag>, Vec<ObligationKind>, Vec<Key>) {
+        self.inherit_using(native_key, params, records, None, |p, _| p.clone())
+    }
+
+    fn parent_of(&self, name: stored::Name, shared: bool) -> ParentWalk<'_> {
+        let key = self.names.key(name);
+        let held = if let Some(entry) = self.agreements.get(&key) {
+            Some((entry.params.as_slice(), entry.records.as_slice(), true))
+        } else {
+            self.listings.get(&key).map(|entry| (entry.params.as_slice(), entry.records.as_slice(), false))
+        };
+        let source = held.map(|(params, records, agreement)| ParentSource {
+            params, records, agreement,
+            decoded: if shared {
+                vec![std::cell::OnceCell::new(); params.len()]
+            } else {
+                Vec::new()
+            },
+        });
+        ParentWalk { key, source }
+    }
+
+    fn inherit_using<'a, T>(
+        &'a self,
+        native_key: Key,
+        params: Vec<stored::StoredParam>,
+        records: Vec<Mag>,
+        mut cache: Option<&mut ParentWalks<'a>>,
+        project: impl Fn(&stored::StoredParam, Option<&std::cell::OnceCell<Param>>) -> T,
+    ) -> (Vec<T>, Vec<Mag>, Vec<ObligationKind>, Vec<Key>) {
         let mut params = MergedParams::of(params);
         let mut records = MergedRecords::of(records);
         let mut obligations: Vec<ObligationKind> = Vec::new();
@@ -3989,59 +4048,61 @@ impl View {
                 queue.push_back(*agreement);
             }
         }
-        let close_time = self.names.find(b"close time");
-        // Names interns each registry and code by complete byte equality. Mark parents
-        // by those numbers, retaining FIFO discovery order in the returned lineage.
-        let mut seen = BTreeSet::new();
+        let mut out: Vec<T> = params.iter().map(|p| project(p, None)).collect();
         let mut visited: Vec<Key> = vec![native_key];
+        if queue.is_empty() {
+            return (out, records.list, obligations, visited);
+        }
+        let close_time = self.names.find(b"close time");
+        let mut held: std::collections::HashSet<_> = params.at.keys().copied().collect();
+        let mut seen = std::collections::HashSet::new();
         while let Some(parent) = queue.pop_front() {
+            // Names interns both components by exact byte equality. The root
+            // and the FIFO visited set belong to this listing alone.
             if !seen.insert(parent) {
                 continue;
             }
-            let pk = self.names.key(parent);
-            if visited.first() == Some(&pk) {
+            let local;
+            let walk = match cache.as_deref_mut() {
+                Some(walks) => &*walks.entry(parent).or_insert_with(|| self.parent_of(parent, true)),
+                None => {
+                    local = self.parent_of(parent, false);
+                    &local
+                }
+            };
+            if visited.first() == Some(&walk.key) {
                 continue;
             }
-            visited.push(pk.clone());
-            if let Some(entry) = self.agreements.get(&pk) {
-                for r in &entry.records {
-                    records.push(r);
-                }
-                for p in &entry.params {
-                    if let stored::Value::Agreement(agreement) = &p.value {
-                        queue.push_back(*agreement);
-                    }
-                    // A parent's term gives way to any nearer one of its quantity, except a close
-                    // time, of which every distinct one is kept.
-                    let held = if Some(p.quantity.code) == close_time {
-                        params.holds(p)
-                    } else {
-                        params.holds_quantity(p.quantity)
-                    };
-                    if !held {
-                        params.push(p.clone());
-                    }
-                }
-            } else if let Some(parent_listing) = self.listings.get(&pk) {
-                for r in &parent_listing.records {
-                    records.push(r);
-                }
-                for p in &parent_listing.params {
-                    if let stored::Value::Agreement(agreement) = &p.value {
-                        queue.push_back(*agreement);
-                    }
-                    if !params.holds_quantity(p.quantity) {
-                        params.push(p.clone());
-                    }
-                }
-            } else {
-                // Each missing agreement is visited once, even through repeated links.
+            visited.push(walk.key.clone());
+            let Some(source) = &walk.source else {
                 obligations.push(ObligationKind::ParentAgreementMissing {
                     agreement: Agreement::of(self.names.scoped(parent)),
                 });
+                continue;
+            };
+            for r in source.records {
+                records.push(r);
+            }
+            for (index, p) in source.params.iter().enumerate() {
+                // Traverse even a link shadowed by an earlier quantity.
+                if let stored::Value::Agreement(agreement) = &p.value {
+                    queue.push_back(*agreement);
+                }
+                let first = held.insert(p.quantity);
+                if Some(p.quantity.code) == close_time {
+                    // Only agreement parents can add a distinct close time.
+                    // Keep closes from listing parents for later equality checks.
+                    if !first && (!source.agreement || params.holds(p)) {
+                        continue;
+                    }
+                    params.push(p.clone());
+                } else if !first {
+                    continue;
+                }
+                out.push(project(p, source.decoded.get(index)));
             }
         }
-        (params.list, records.list, obligations, visited)
+        (out, records.list, obligations, visited)
     }
 
     /// Every agreement key visited by [`Self::inherit`] starting from `agreement`: the agreement
@@ -4100,15 +4161,26 @@ impl View {
     }
 
     fn resolve_with_lineage(&self, raw: &stored::StoredListing, at: Option<&UtcInstant>) -> (Listing, Vec<Key>) {
-        let (params, records, mut obligations, lineage) = self.inherit(
+        self.resolve_using(raw, at, None)
+    }
+
+    fn resolve_using<'a>(
+        &'a self, raw: &stored::StoredListing, at: Option<&UtcInstant>, walks: Option<&mut ParentWalks<'a>>,
+    ) -> (Listing, Vec<Key>) {
+        let (params, records, mut obligations, lineage) = self.inherit_using(
             self.names.key(raw.agreement),
             raw.params.clone(),
             raw.records.clone(),
+            walks,
+            |p, cached| match cached {
+                Some(slot) => slot.get_or_init(|| self.names.param(p)).clone(),
+                None => self.names.param(p),
+            },
         );
         let mut out = Listing {
             agreement: Agreement::of(self.names.scoped(raw.agreement)),
             constituting_source: Source::of(self.names.scoped(raw.constituting_source)),
-            params: params.iter().map(|p| self.names.param(p)).collect(),
+            params,
             legs: raw.legs.iter().map(|l| self.names.leg(l)).collect(),
             records,
             obligations: Vec::new(),
@@ -4235,6 +4307,11 @@ impl View {
 
     pub(crate) fn has_listing_key(&self, key: &Key) -> bool {
         self.listings.contains_key(key)
+    }
+
+    /// Reuse parent walks across sibling listings at this immutable cut.
+    pub fn listing_resolver(&self) -> ListingResolver<'_> {
+        ListingResolver { view: self, walks: ParentWalks::new() }
     }
 
     /// Resolve the listing and its exact read set in one traversal. Includes
@@ -11137,6 +11214,53 @@ mod tests {
             "a listing's parent listing's terms are inherited"
         );
         assert!(view.holds_listing(&mkt("T78")) && !view.holds_listing(&event), "holds_listing is listing() being Some");
+
+        let compare = |view: &View| {
+            let mut resolver = view.listing_resolver();
+            for code in ["T70", "T72", "T74", "T76", "T78", "T80", "T82", "T78", "T74"] {
+                let agreement = mkt(code);
+                let batch = resolver.listing_with_lineage(&agreement);
+                let Some(raw) = view.listings.get(&scoped_key(agreement.id())) else {
+                    assert!(batch.is_none());
+                    continue;
+                };
+                let (listing, lineage) = batch.expect("present listing");
+                let (cold, order) = view.listing_with_lineage(&agreement).expect("cold listing");
+                let (params, records, missing) = inherit_by_scan(
+                    view, scoped_key(agreement.id()), raw.params.clone(), raw.records.clone(),
+                );
+                assert!(listing.params == params.iter().map(|p| view.names.param(p)).collect::<Vec<_>>());
+                assert!(listing.records == records && listing.obligations == missing);
+                assert!(listing.params == cold.params && listing.records == cold.records);
+                assert!(listing.obligations == cold.obligations && listing.legs == cold.legs);
+                assert!(listing.agreement == cold.agreement && listing.constituting_source == cold.constituting_source);
+                assert_eq!(lineage, order);
+            }
+            let shared = resolver.walks.values().find(|walk| walk.key == scoped_key(event.id()))
+                .and_then(|walk| walk.source.as_ref()).expect("shared event terms");
+            assert!(shared.decoded.iter().any(|cell| cell.get().is_some()));
+        };
+        // Equal quantity sets and unequal close times must not mask each
+        // other's distinct inherited closes. The second root later forms a cycle.
+        for (code, close) in [("T80", true), ("T82", false)] {
+            declare(&mut folded, &mut apply, code, vec![
+                parent("event", &event), flag(term("close time"), close),
+            ]);
+        }
+        compare(&folded.view);
+        apply(&mut folded, Event::AgreementTerms {
+            agreement: event.clone(),
+            params: vec![flag(term("amendment"), true), parent("cycle", &mkt("T74"))],
+        });
+        compare(&folded.view);
+        apply(&mut folded, Event::SettlementFinalized { listing: mkt("T70") });
+        apply(&mut folded, Event::AgreementTerms {
+            agreement: event.clone(), params: vec![flag(term("amendment"), false)],
+        });
+        assert!(folded.view.is_retired(&mkt("T70")));
+        compare(&folded.view);
+        let listing = folded.view.listing_resolver().listing_with_lineage(&mkt("T78")).expect("child").0;
+        assert!(listing.obligations.contains(&ObligationKind::ParentAgreementMissing { agreement: mkt("T70") }));
     }
 
     #[test]

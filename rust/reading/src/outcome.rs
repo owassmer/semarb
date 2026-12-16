@@ -53,8 +53,15 @@ impl<'a> CurrentListing<'a> {
         view: &'a View,
         agreement: &exact::name::Agreement,
     ) -> Option<(Self, Vec<Key>)> {
-        let (listing, lineage) = view.listing_with_lineage(agreement)?;
-        Some((Self { view, listing }, lineage))
+        Self::from_batch(&mut view.listing_resolver(), agreement)
+    }
+
+    pub(crate) fn from_batch(
+        resolver: &mut view::ListingResolver<'a>,
+        agreement: &exact::name::Agreement,
+    ) -> Option<(Self, Vec<Key>)> {
+        let (listing, lineage) = resolver.listing_with_lineage(agreement)?;
+        Some((Self { view: resolver.view(), listing }, lineage))
     }
 
     pub(crate) fn view(&self) -> &View {
