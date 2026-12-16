@@ -622,12 +622,29 @@ fn dyadic(value: f64) -> Option<Q> {
     };
     // classified(wire_fact): bias plus explicit significand bits.
     let shift: usize = 1023 + 52;
-    let power = exponent.max(1);
-    let numerator =
-        Mag::from_u64(significand).mul(&crate::qmath::mag_pow2(power.max(shift) - shift));
-    let denominator =
-        exact::num::PosMag::from_mag(crate::qmath::mag_pow2(power.max(shift) - power))?;
-    Some(Q::from_ratio(Sign::Pos, numerator, denominator))
+    // Cancel exact powers of two before constructing the rational. Whole
+    // lots are common in funding blocks and need no Euclidean reduction.
+    let cancelled = significand.trailing_zeros();
+    let odd = significand >> cancelled;
+    let power = exponent.max(1) + usize::try_from(cancelled).expect("significand width");
+    let result = if power >= shift {
+        let numerator = Mag::from_u64(odd).mul(&crate::qmath::mag_pow2(power - shift));
+        Q::Of {
+            sign: Sign::Pos,
+            size: exact::num::PosQ::whole(exact::num::PosMag::from_mag(numerator)?),
+        }
+    } else {
+        let denominator = exact::num::PosMag::from_mag(crate::qmath::mag_pow2(shift - power))?;
+        Q::from_u64_ratio(Sign::Pos, odd, denominator)
+    };
+    #[cfg(test)]
+    {
+        let original = exponent.max(1);
+        let numerator = Mag::from_u64(significand).mul(&crate::qmath::mag_pow2(original.max(shift) - shift));
+        let denominator = exact::num::PosMag::from_mag(crate::qmath::mag_pow2(original.max(shift) - original))?;
+        assert!(result == Q::from_ratio(Sign::Pos, numerator, denominator));
+    }
+    Some(result)
 }
 
 /// Only for optional component elimination. A nonzero estimate merely
@@ -734,6 +751,17 @@ fn solve_face(mut equations: Equations, out: &mut [Q]) -> Result<bool> {
 mod column_tests {
     use super::*;
     use exact::sparse::SparseCoefficient;
+
+    #[test]
+    fn dyadic_normalization_matches_cold_at_binary64_boundaries() {
+        for value in [f64::from_bits(1), f64::MIN_POSITIVE, 0.375, 1.0, 1.0 + f64::EPSILON, 47_054.0, f64::MAX] {
+            assert!(dyadic(value).unwrap().is_positive());
+        }
+        assert!(dyadic(-0.0).unwrap().is_zero());
+        for invalid in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(dyadic(invalid).is_none());
+        }
+    }
 
     #[test]
     fn exact_column_reuse_matches_cold_at_a_price_switch_and_the_last_column() {

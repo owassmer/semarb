@@ -38,6 +38,8 @@ struct Block {
     materialized: bool,
     failed: bool,
     last: Option<(Vec<Q>, Vec<Q>)>,
+    reduced: Option<Q>,
+    unchanged: usize,
 }
 
 #[derive(Default)]
@@ -134,6 +136,8 @@ fn partition(a: &SparseMatrix, b: &[Q], c: &[Q], n: usize, resources: usize) -> 
                 materialized: false,
                 failed: false,
                 last: None,
+                reduced: None,
+                unchanged: 0,
             }
         })
         .collect();
@@ -168,6 +172,9 @@ impl Block {
     fn price(&mut self, prices: &[Q], pivots: &mut usize, old: Option<&PathPrices>) -> Result<bool> {
         let mut cost = self.cost.clone();
         for link in &self.links {
+            if prices[link.row].is_zero() {
+                continue;
+            }
             let change = prices[link.row].mul(&link.value);
             cost[link.column] = cost[link.column].sub(&change);
         }
@@ -260,6 +267,7 @@ pub(super) fn solve(
     let paths = support::Previous::take(&PATHS, blocks.len());
     let m = shared.len();
     let mut prices = vec![Q::zero(); m + blocks.len()];
+    let mut changed = vec![true; m];
     let mut proposals = Vec::new();
     let mut weights = Vec::new();
     let mut pivots = 0;
@@ -278,7 +286,18 @@ pub(super) fn solve(
         let price_one = |id: usize, block: &mut Block, prices: &[Q], local_pivots: &mut usize| -> Result<Option<Proposal>> {
             check_deadline()?;
             let slot = paths.slots[id].lock().expect("exclusive funding block");
-            if !block.price(prices, local_pivots, slot.as_ref())? {
+            // Convexity prices change the admission threshold only. A block
+            // reads no shared prices outside the rows named by its links.
+            let covered = block.reduced.is_some() && !block.links.iter().any(|link| changed[link.row]);
+            #[cfg(test)]
+            if covered {
+                let mut cold = block.cost.clone();
+                for link in &block.links {
+                    cold[link.column] = cold[link.column].sub(&prices[link.row].mul(&link.value));
+                }
+                assert!(block.last.as_ref().is_some_and(|(cost, _)| *cost == cold));
+            }
+            if !covered && !block.price(prices, local_pivots, slot.as_ref())? {
                 if profile {
                     eprintln!("funding: unresolved block {id} with {} rows in round {rounds}", block.rows.len());
                 }
@@ -286,11 +305,19 @@ pub(super) fn solve(
                 // eligible for exact certification. A missing face never
                 // serves as a supporting law for hold.
                 block.last = None;
+                block.reduced = None;
                 return Ok(None);
             }
             let (cost, quantities) = block.last.as_ref().expect("priced block");
-            let reduced = q_dot(&cost[..quantities.len()], quantities)?;
-            if q_lt(&reduced, &prices[m + id]) {
+            if covered {
+                block.unchanged += 1;
+            } else {
+                block.reduced = Some(q_dot(&cost[..quantities.len()], quantities)?);
+            }
+            let reduced = block.reduced.as_ref().expect("priced objective");
+            #[cfg(test)]
+            assert!(*reduced == q_dot(&cost[..quantities.len()], quantities)?);
+            if q_lt(reduced, &prices[m + id]) {
                 let primal = quantities.clone();
                 let mut usage = vec![Q::zero(); m];
                 for link in &block.links {
@@ -378,6 +405,9 @@ pub(super) fn solve(
             }
         };
         master_pivots += face.pivots;
+        for (j, dirty) in changed.iter_mut().enumerate() {
+            *dirty = prices[j] != face.dual[j];
+        }
         prices[..m].clone_from_slice(&face.dual[..m]);
         for (id, row) in convexity.into_iter().enumerate() {
             if let Some(r) = row {
@@ -436,7 +466,8 @@ pub(super) fn solve(
         let reused = blocks.iter().map(|b| b.cached).sum::<usize>();
         let count = blocks.iter().map(|b| b.history.len()).sum::<usize>();
         let bases = blocks.iter().filter(|b| b.prefix != 0).count();
-        eprintln!("funding_work bases_reused={bases} blocks={} visited={} reused={reused} recomputed={} pivots={pivots}",
+        let unchanged = blocks.iter().map(|b| b.unchanged).sum::<usize>();
+        eprintln!("funding_work bases_reused={bases} blocks={} visited={} reused={reused} recomputed={} pivots={pivots} unchanged_prices={unchanged}",
             blocks.len(), blocks.len() * rounds, count - reused);
     }
     for (block, slot) in blocks.into_iter().zip(&paths.slots) {
