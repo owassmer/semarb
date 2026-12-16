@@ -654,6 +654,7 @@ type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 
 #[derive(Default)]
 struct EconomicState {
+    forecast_deadline: (Option<u64>, Option<u64>),
     bankroll: desk::outcome::world::BankrollIndex,
     system_laws: desk::outcome::credal::SystemLaws,
     funding: Arc<desk::outcome::joint::FundingState>,
@@ -719,6 +720,7 @@ fn prepare_at(
     } = evidence.obs.laws_incremental(
         lowered, &scoped, issued, kinds, view, state.menus.delta(), evidence.semantic_delta,
     )?;
+    state.forecast_deadline = forecast_delta.next_deadline();
     for (reason, n) in obs_refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
@@ -2398,10 +2400,12 @@ impl ValuationWake {
             || self.wall.is_some_and(|ns| now.wall_ns >= ns)
     }
 
-    fn priced(&mut self, (monotonic, wall): (Option<u64>, Option<u64>)) {
-        self.pending = false;
-        self.monotonic = monotonic;
-        self.wall = wall;
+    fn priced(menu: (Option<u64>, Option<u64>), forecast: (Option<u64>, Option<u64>)) -> Self {
+        Self {
+            pending: false,
+            monotonic: menu.0.into_iter().chain(forecast.0).min(),
+            wall: menu.1.into_iter().chain(forecast.1).min(),
+        }
     }
 }
 
@@ -2673,7 +2677,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             wake = ValuationWake::default();
             match prepared {
                 Ok(Some(work)) => {
-                    wake.priced(economic.menus.next_deadline());
+                    wake = ValuationWake::priced(economic.menus.next_deadline(), economic.forecast_deadline);
                     schedule
                         .send(work)
                         .map_err(|_| "portfolio worker stopped")?;
@@ -3628,10 +3632,12 @@ mod tests {
             feed.recorded()?;
             let expiry = now.monotonic_ns + validity_ns(true);
             let lifecycle = now.wall_ns + validity_ns(false);
-            wake.priced((Some(expiry), Some(lifecycle)));
+            wake = ValuationWake::priced((Some(expiry), None), (Some(expiry + 1), Some(lifecycle)));
             assert!(!wake.due(now));
             assert!(wake.due(clock::Stamp { monotonic_ns: expiry, ..now }));
             assert!(wake.due(clock::Stamp { wall_ns: lifecycle, ..now }));
+            wake = ValuationWake::priced((Some(expiry), Some(lifecycle)), (Some(expiry - 1), None));
+            assert!(wake.due(clock::Stamp { monotonic_ns: expiry - 1, ..now }));
             assert!(feed.read(&mut follower, &mut tally)?.schedule.is_empty());
             let mut bad = read.clone();
             bad.schedule[1].runs[0].2 += 1;
