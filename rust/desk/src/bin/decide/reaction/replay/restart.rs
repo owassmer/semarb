@@ -244,6 +244,17 @@ fn overlapping_sockets_keep_the_intervening_run_and_the_read_ahead_book() {
     assert_eq!(first_read.runs, start.runs);
     assert_eq!(first_read.reads.len(), 1);
     assert_eq!(first_read.reads[0].receipt, ahead);
+    let slot = first_read.reads[0].slot;
+    let mut image = CellRead::default();
+    assert!(source.cells().read(slot, &mut image));
+    let ring = split.overlay._scratch.0.join("publisher.ring");
+    for invalid in [Vec::new(), vec![(slot, image.clone()), (slot, image.clone())]] {
+        let mut invalid_reader = intake::markets::Markets::open_oldest(&ring).unwrap();
+        invalid_reader.replay_books(invalid).unwrap();
+        assert!(invalid_reader.overlay(&mut view::Market::default(), |_| {}).is_err());
+        // Failed overlays consume their image, too.
+        invalid_reader.replay_books(Vec::new()).unwrap();
+    }
     split.replay_drain(&finish).unwrap();
     let source = &mut split.overlay.feed.source;
     let second_read = source.overlay(split.follower.market_mut(), |_| {}).unwrap();

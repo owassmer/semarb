@@ -12,6 +12,7 @@ pub(super) struct Witnesses {
     positions: BTreeMap<Key, usize>,
     staged: VecDeque<Publication>,
     next: usize,
+    attached: bool,
     wanted: BTreeMap<Key, usize>,
     held: BTreeMap<Key, BTreeMap<u32, CellRead>>,
     local: BTreeMap<u32, u32>,
@@ -33,6 +34,7 @@ impl Witnesses {
         if !self.staged.is_empty() {
             return Err("undelivered market publication at writer boundary".into());
         }
+        self.attached = false;
         self.local.clear();
         self.recorded.clear();
         self.held.clear();
@@ -54,33 +56,71 @@ impl Witnesses {
                 return Err("unordered or repeated market read".into());
             }
             last = Some(slot);
-            groups.entry((receipt, stream)).or_default().push(slot);
             if let Some(local) = self.local.get(&slot) {
-                changed.remove(local);
+                if !changed.remove(local) {
+                    return Err(format!("read of unchanged book {slot}"));
+                }
+            } else {
+                groups.entry((receipt, stream)).or_default().push(slot);
             }
         }
-        // A snapshot can publish many books at one receipt. Resolve
-        // singletons and later revisions before their shared snapshot.
-        let mut groups: Vec<_> = groups.into_iter().collect();
-        groups.sort_unstable_by_key(|(key, _)| self.held.get(key).map(BTreeMap::len));
-        for (key, slots) in groups {
-            let images = self.held.get(&key).ok_or_else(|| format!("no cell for {key:?}"))?;
-            let mut candidates = images.keys().copied().filter(|slot| changed.contains(slot));
-            let mut added = Vec::new();
-            for recorded in slots {
-                if self.local.contains_key(&recorded) {
+        // A replacement socket can publish nearly all books from a
+        // previous snapshot at one receipt. A book appears in several
+        // snapshots but is read from only one. Eliminate fully determined
+        // groups before binding the remaining books of an older socket.
+        while !groups.is_empty() {
+            let prior = groups.len();
+            let mut later = BTreeMap::new();
+            for (key, slots) in groups {
+                let images = self.held.get(&key).ok_or_else(|| format!("no cell for {key:?}"))?;
+                let candidates: Vec<_> = images.keys().copied()
+                    .filter(|slot| changed.contains(slot)).collect();
+                if candidates.len() < slots.len() {
+                    return Err(format!("{} candidates for {} at {key:?}", candidates.len(), slots.len()));
+                }
+                if candidates.len() != slots.len() {
+                    later.insert(key, slots);
                     continue;
                 }
-                let local = candidates.next().ok_or_else(|| format!("no slot for {recorded} at {key:?} images={} remaining={}",images.len(),changed.len()))?;
-                if self.recorded.insert(local, recorded).is_some() {
-                    return Err(format!("changed replay identity {local} at {key:?}"));
+                for (recorded, local) in slots.into_iter().zip(candidates) {
+                    if self.recorded.insert(local, recorded).is_some() {
+                        return Err(format!("changed replay identity {local} at {key:?}"));
+                    }
+                    self.local.insert(recorded, local);
+                    changed.remove(&local);
                 }
-                self.local.insert(recorded, local);
-                added.push(local);
             }
-            for local in added {
-                changed.remove(&local);
+            if prior == later.len() {
+                // A socket revises several books together. The copy can
+                // straddle a later revision of that same group. Bind the
+                // union by descriptor order, then select each revision.
+                let mut rosters = BTreeMap::<Vec<u32>, Vec<Key>>::new();
+                for &key in later.keys() {
+                    let roster = self.held[&key].keys().copied()
+                        .filter(|slot| changed.contains(slot)).collect();
+                    rosters.entry(roster).or_default().push(key);
+                }
+                for (roster, keys) in rosters {
+                    let mut slots: Vec<_> = keys.iter().flat_map(|key| &later[key]).copied().collect();
+                    if slots.len() != roster.len() {
+                        continue;
+                    }
+                    slots.sort_unstable();
+                    for (recorded, local) in slots.into_iter().zip(roster) {
+                        if !changed.remove(&local) || self.recorded.insert(local, recorded).is_some() {
+                            return Err("inconsistent replay book roster".into());
+                        }
+                        self.local.insert(recorded, local);
+                    }
+                    for key in keys {
+                        later.remove(&key);
+                    }
+                }
+                if prior == later.len() {
+                    return Err(format!("ambiguous replay ownership for {} slots", changed.len()));
+                }
             }
+            groups = later;
         }
         if !changed.is_empty() {
             return Err(format!("{} unmatched market slots", changed.len()));
@@ -89,7 +129,7 @@ impl Witnesses {
         for &market::Coordinate(slot, receipt, stream) in reads {
             let key = (receipt, stream);
             let local = self.local[&slot];
-            let image = self.held[&key].get(&local)
+            let image = self.held.get(&key).and_then(|images| images.get(&local))
                 .ok_or_else(|| format!("no revision for {slot}/{local} at {key:?}"))?;
             result.push((local, image.clone()));
             let remaining = self.wanted.get_mut(&key).ok_or("unplanned market read")?;
@@ -134,12 +174,17 @@ impl Split {
                 if let Change::Book { slot, .. } = change {
                     changed.insert(*slot);
                 } else if let Change::Ended { slot } = change {
-                    if self.overlay.feed.source.position() != 0 { changed.remove(slot); }
+                    // The initial full read also observes withdrawn books.
+                    if self.witness.attached {
+                        changed.remove(slot);
+                    }
                 }
             }
             self.overlay.ordered.publish_images(made, &changes, &mut images).map_err(|e| e.to_string())?;
         }
         let images = self.witness.images(&drain.reads, changed)?;
-        self.overlay.feed.source.replay_books(images).map_err(|e| e.to_string())
+        self.overlay.feed.source.replay_books(images).map_err(|e| e.to_string())?;
+        self.witness.attached = true;
+        Ok(())
     }
 }
