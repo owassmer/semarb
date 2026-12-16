@@ -18,6 +18,8 @@ use tape::{
     },
 };
 
+#[path = "replay/marks.rs"]
+mod marks;
 #[path = "replay/recover.rs"]
 mod recover;
 pub(crate) use recover::recover;
@@ -113,13 +115,14 @@ struct Overlay {
     decoded: ChangesReader,
     ordered: ChangesWriter,
     sockets: Replay,
+    marks: marks::Marks,
     feed: market::Feed,
     slots: market::ReplaySlots,
     _scratch: Scratch,
 }
 
 impl Overlay {
-    fn open(publisher: &Publishers, lane: &intake::lane::MarketLane, run: u64, entries: usize) -> Result<Self, String> {
+    fn open(publisher: &Publishers, run: u64, entries: usize) -> Result<Self, String> {
         let path = std::env::temp_dir().join(format!(
             "decide-replay-{}-{}",
             std::process::id(),
@@ -147,10 +150,10 @@ impl Overlay {
         std::fs::rename(&changes, ring.with_extension("decoded")).map_err(|e| e.to_string())?;
         let ordered = ChangesWriter::create(&changes, entries, run).map_err(|e| e.to_string())?;
         let sockets = Replay::new(Arc::clone(&cells), Arc::clone(publisher.catalog.codecs()));
-        lane.publish_cells(cells);
+        let marks = marks::Marks::new(publisher, cells);
         let feed = market::Feed::open(&ring)?;
         Ok(Self {
-            decoded, ordered, sockets, feed, slots: market::ReplaySlots::default(), _scratch: scratch,
+            decoded, ordered, sockets, marks, feed, slots: market::ReplaySlots::default(), _scratch: scratch,
         })
     }
 }
@@ -248,7 +251,7 @@ impl Split {
         let reader = TapeReader::open(tape).map_err(|e| e.to_string())?;
         let mut publisher = Publishers::new(reader.blob_store());
         let lane = publisher.catalog.hand_market_to_lane();
-        let overlay = Overlay::open(&publisher, &lane, run, entries)?;
+        let overlay = Overlay::open(&publisher, run, entries)?;
         // The follower drains after every publication. Size for one complete step.
         let capacity = u64::try_from(tape::record::MAX_ENVELOPE_BYTES)
             .map_err(|_| "envelope size overflow")?
@@ -297,7 +300,7 @@ impl Split {
                 }
                 self.publisher.catalog.take_market_back();
                 self.lane = self.publisher.catalog.hand_market_to_lane();
-                self.overlay = Overlay::open(&self.publisher, &self.lane, *run_id, self.entries)?;
+                self.overlay = Overlay::open(&self.publisher, *run_id, self.entries)?;
                 let _ = self.follower.market_mut().retire_all();
                 tally.reset_market = true;
                 self.pending.clear();
@@ -382,6 +385,8 @@ impl Split {
                 return Err("market run differs from recording".into());
             }
         }
+        self.overlay.marks.decode(&env, self.remaining.contains_key(&(env.seq.0, 0)))?;
+        self.stage()?;
         if let Record::Frame {
             stream_id,
             origin,
@@ -401,12 +406,16 @@ impl Split {
         self.stage()
     }
 
-    fn release(&mut self, receipt: u64) -> Result<(), String> {
+    fn release(&mut self, receipt: u64, stream: u64) -> Result<(), String> {
         if self.began.is_some_and(|(epoch, _)| receipt < epoch) {
             return Err("market receipt predates its writer".into());
         }
         while self.reader.next_seq().0 <= receipt {
             self.decode()?;
+        }
+        if stream == 0 {
+            self.overlay.marks.release(receipt)?;
+            self.stage()?;
         }
         let Some(env) = self.deferred.get(&receipt) else {
             return Ok(());
@@ -440,11 +449,17 @@ impl Split {
     fn deliver(&mut self, run: market::Run) -> Result<(), String> {
         let market::Run(receipt, stream, count) = run;
         let key = (receipt, stream);
-        self.release(receipt)?;
+        self.release(receipt, stream)?;
         // Closing a socket can issue another publication stamped with its
         // previous receipt. Consume the matching runs in decoder order.
         while !self.pending.contains_key(&key) {
-            self.decode()?;
+            if stream == 0 {
+                return Err(format!("missing authority mark at receipt {receipt}, expected width {count}"));
+            }
+            self.decode().map_err(|why| {
+                format!("{why} looking for receipt {receipt} stream {stream} width {count} at tape prefix {}",
+                        self.reader.next_seq().0)
+            })?;
         }
         let runs = self.pending.get_mut(&key).ok_or("missing market run")?;
         let (made, changes, mut images) = runs.pop_front().ok_or("consumed market run")?;
@@ -473,8 +488,8 @@ impl Split {
             for run in drain.runs {
                 self.deliver(run)?;
             }
-            for market::Coordinate(_, receipt, _) in drain.reads {
-                self.release(receipt)?;
+            for market::Coordinate(_, receipt, stream) in drain.reads {
+                self.release(receipt, stream)?;
             }
             self.overlay.feed.drain(&mut self.follower, tally)?;
             if self.overlay.feed.source.position() != drain.end {
@@ -532,7 +547,7 @@ fn a_new_writer_retires_the_old_book_and_restarts_the_market_cursor() {
             early.take(env, &mut previous).unwrap();
         }
         assert_eq!(
-            early.release(rows.last().unwrap().seq.0).unwrap_err(),
+            early.release(rows.last().unwrap().seq.0, 81).unwrap_err(),
             "market run differs from recording"
         );
     }

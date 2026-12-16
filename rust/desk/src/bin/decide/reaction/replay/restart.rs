@@ -79,11 +79,19 @@ fn replacement_inherits_origin_revision_without_publishing_a_historical_change()
         assert!(control.next(&mut observed).unwrap());
         assert_eq!(observed.len(), 1);
         split.remaining.insert((receipt, 0), 1);
+        let ledger = split.follower.heads();
+        split.release(receipt, 0).unwrap();
+        assert_eq!(split.follower.heads(), ledger, "a market delivery advanced the ledger");
         split.take(status, &mut tally).unwrap();
         let pending = &split.pending[&(receipt, 0)][0];
         assert_eq!(pending.0, observed[0].made);
-        assert_eq!(pending.1, [observed[0].change]);
-        assert!(reader.read(0, &mut image));
+        // Replaying earlier socket frames can intern unrelated names. Compare
+        // the same logical origin and its exact revision, as the feed does.
+        let Change::Origin { slot, cell_seq, halted } = observed[0].change else { panic!("missing control origin") };
+        let name = CellsReader::open(&file).unwrap().book_name(slot).unwrap();
+        let slot = reader.slot(&name.origin, b"", b"").unwrap();
+        assert_eq!(pending.1, [Change::Origin { slot, cell_seq, halted }]);
+        assert!(reader.read(slot, &mut image));
         assert_eq!((image.seq, image.epoch, image.flags & NO_BOOK != 0),
             (if run == 1 { 2 } else { 4 }, u64::from(run > 1), run == 2));
         for env in live {
@@ -152,8 +160,7 @@ fn only_finality_survives_a_relisted_socket_after_restart() {
         for catalog in [cold, restored] {
             let mut publishers = Publishers::new(writer.blob_store());
             publishers.catalog = intake::bus::Publisher::new(catalog);
-            let lane = publishers.catalog.hand_market_to_lane();
-            let mut overlay = Overlay::open(&publishers, &lane, 1, 16).unwrap();
+            let mut overlay = Overlay::open(&publishers, 1, 16).unwrap();
             let mut reader = CellsReader::open(&overlay._scratch.0.join("publisher.cells")).unwrap();
             assert_eq!(reader.named(), 0);
             assert_eq!(overlay.decoded.reserved(), 0);
