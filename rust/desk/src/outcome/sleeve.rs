@@ -579,6 +579,9 @@ impl SleeveLedger {
                     for order in self.policy.remove(client_order_id).expect("matched policy") {
                         self.register_order(order.leg);
                     }
+                    if self.policy.is_empty() && self.serving.as_ref().is_some_and(|s| s.unattributed.is_empty()) {
+                        self.serving = None;
+                    }
                 }
                 Event::OrderState {
                     origin,
