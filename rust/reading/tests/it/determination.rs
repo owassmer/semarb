@@ -760,7 +760,7 @@ fn a_listing_reads_the_governing_pages_its_constituting_document_and_its_codes_r
     let scan: Vec<String> = index
         .brute_force_route(&RouteQuery::text("XSP"))?
         .into_iter()
-        .map(|c| c.layer)
+        .map(|c| String::from(c.layer))
         .collect();
     assert!(!routed.is_empty());
     assert_eq!(routed, scan);

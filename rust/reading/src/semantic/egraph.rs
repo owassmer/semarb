@@ -38,15 +38,162 @@ use crate::semantic::determination::{port_name, ports, Port};
 use crate::semantic::graph::ByteSpan;
 use crate::source_text::address;
 
+/// The digest of the text a span or clause lies in, held once: every layer with the same text is
+/// one shared allocation. Two keys of one text compare equal by pointer before any byte is read,
+/// and a key clones without allocating. Order, equality, hashing, formatting and encoding are the
+/// text's, exactly as a `String`'s, so every map keyed by it iterates as it did by the text.
+#[derive(Clone)]
+pub struct Layer(std::sync::Arc<str>);
+
+impl Layer {
+    /// The one shared copy of `text`.
+    pub fn new(text: &str) -> Layer {
+        static HELD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<std::sync::Arc<str>>>> =
+            std::sync::OnceLock::new();
+        let mut held = HELD.get_or_init(Default::default).lock().expect("the layer table: nothing panics while holding it");
+        if let Some(found) = held.get(text) {
+            return Layer(std::sync::Arc::clone(found));
+        }
+        let fresh: std::sync::Arc<str> = std::sync::Arc::from(text);
+        held.insert(std::sync::Arc::clone(&fresh));
+        Layer(fresh)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq for Layer {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Eq for Layer {}
+
+impl PartialOrd for Layer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Layer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if std::sync::Arc::ptr_eq(&self.0, &other.0) {
+            return std::cmp::Ordering::Equal;
+        }
+        self.0.cmp(&other.0)
+    }
+}
+
+impl std::hash::Hash for Layer {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl std::fmt::Debug for Layer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl std::fmt::Display for Layer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl std::ops::Deref for Layer {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for Layer {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for Layer {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Layer {
+    fn from(text: &str) -> Layer {
+        Layer::new(text)
+    }
+}
+
+impl From<String> for Layer {
+    fn from(text: String) -> Layer {
+        Layer::new(&text)
+    }
+}
+
+impl From<&String> for Layer {
+    fn from(text: &String) -> Layer {
+        Layer::new(text)
+    }
+}
+
+impl From<&Layer> for String {
+    fn from(layer: &Layer) -> String {
+        layer.as_str().to_owned()
+    }
+}
+
+impl From<Layer> for String {
+    fn from(layer: Layer) -> String {
+        layer.as_str().to_owned()
+    }
+}
+
+impl PartialEq<str> for Layer {
+    fn eq(&self, other: &str) -> bool {
+        *self.0 == *other
+    }
+}
+
+impl PartialEq<&str> for Layer {
+    fn eq(&self, other: &&str) -> bool {
+        *self.0 == **other
+    }
+}
+
+impl PartialEq<String> for Layer {
+    fn eq(&self, other: &String) -> bool {
+        *self.0 == **other
+    }
+}
+
+impl PartialEq<Layer> for String {
+    fn eq(&self, other: &Layer) -> bool {
+        **self == *other.0
+    }
+}
+
+impl PartialEq<Layer> for str {
+    fn eq(&self, other: &Layer) -> bool {
+        *self == *other.0
+    }
+}
+
 /// Content-addressed verbatim span identifying a world coordinate with zero invented symbols.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CoordSpan {
-    pub layer: String,
+    pub layer: Layer,
     pub bytes: ByteSpan,
 }
 
 impl CoordSpan {
-    pub fn new(layer: String, bytes: ByteSpan) -> Result<Self, String> {
+    pub fn new(layer: impl Into<Layer>, bytes: ByteSpan) -> Result<Self, String> {
+        let layer = layer.into();
         if layer.is_empty() {
             return Err("empty layer digest in CoordSpan".into());
         }
@@ -57,12 +204,13 @@ impl CoordSpan {
 /// Content-addressed identity of one governing or factual clause (`O(|ΔD|)` DBSP unit).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClauseId {
-    pub layer: String,
+    pub layer: Layer,
     pub bytes: ByteSpan,
 }
 
 impl ClauseId {
-    pub fn new(layer: String, bytes: ByteSpan) -> Result<Self, String> {
+    pub fn new(layer: impl Into<Layer>, bytes: ByteSpan) -> Result<Self, String> {
+        let layer = layer.into();
         if layer.is_empty() {
             return Err("empty layer digest in ClauseId".into());
         }
@@ -2300,7 +2448,7 @@ impl CredalEGraph {
                 // Claims whose texts are one verbatim span read one observation by that text.
                 None => vec![WallAuthority::Compiled {
                     compiler: VERBATIM.into(),
-                    evidence: vec![root.layer.clone()],
+                    evidence: vec![String::from(&root.layer)],
                 }],
             };
             let authorities = bases(members, formed_by);
@@ -2446,11 +2594,11 @@ mod tests {
     }
 
     fn span(layer: &str, start: usize, end: usize) -> CoordSpan {
-        CoordSpan::new(layer.into(), ByteSpan::new(start, end).unwrap()).unwrap()
+        CoordSpan::new(layer, ByteSpan::new(start, end).unwrap()).unwrap()
     }
 
     fn clause(layer: &str, start: usize, end: usize) -> ClauseId {
-        ClauseId::new(layer.into(), ByteSpan::new(start, end).unwrap()).unwrap()
+        ClauseId::new(layer, ByteSpan::new(start, end).unwrap()).unwrap()
     }
 
     fn simple_graph(amount_str: &str) -> Graph {

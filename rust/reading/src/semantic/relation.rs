@@ -467,7 +467,7 @@ pub fn relation(
                     right: l.underlying(),
                     authority: WallAuthority::Compiled {
                         compiler: version.to_owned(),
-                        evidence: vec![anchor.clause.layer.clone(), l.clause.layer.clone()],
+                        evidence: vec![String::from(&anchor.clause.layer), String::from(&l.clause.layer)],
                     },
                 },
             });

@@ -206,7 +206,8 @@ impl Encoded for ByteSpan {
 /// A coordinate's span, read back through [`CoordSpan::new`]: a span of no layer is refused.
 impl Encoded for CoordSpan {
     fn encode(&self, out: &mut Vec<u8>) {
-        self.layer.encode(out);
+        // Exactly the bytes the text encodes to as a String, so the wire is unchanged.
+        String::from(&self.layer).encode(out);
         self.bytes.encode(out);
     }
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
@@ -225,7 +226,8 @@ impl Encoded for CoordSpan {
 /// A clause's span, read back through [`ClauseId::new`]: a clause of no layer is refused.
 impl Encoded for ClauseId {
     fn encode(&self, out: &mut Vec<u8>) {
-        self.layer.encode(out);
+        // Exactly the bytes the text encodes to as a String, so the wire is unchanged.
+        String::from(&self.layer).encode(out);
         self.bytes.encode(out);
     }
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
