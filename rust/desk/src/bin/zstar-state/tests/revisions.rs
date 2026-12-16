@@ -21,7 +21,11 @@ fn markets(tape: &Path) -> Test<(u64, String)> {
     claim["result"] = Value::from("yes");
     claim["settlement_value_dollars"] = Value::from("1.0000");
     let first = u64::try_from(frames.len())?;
+    // The settled page itself states the listings, so its lessons first train
+    // one receipt later. A second repeat leaves a cut between that and the
+    // dispute, where a checkpoint can stop before the correction.
     for page in [
+        original.to_vec(),
         original.to_vec(),
         original.to_vec(),
         serde_json::to_vec(&altered)?,
@@ -114,7 +118,7 @@ fn claim_withdrawal_preserves_the_other_lessons_of_the_same_receipt() -> Test<()
             let affected = withdrawn.as_ref().ok_or("bracket taught no lesson")?;
             assert_eq!(
                 intake.view().payout_fixes()[affected].disputed,
-                at >= first + 2
+                at >= first + 3
             );
             assert!(claims
                 .iter()
@@ -138,21 +142,25 @@ fn claim_withdrawal_preserves_the_other_lessons_of_the_same_receipt() -> Test<()
     let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
     let set_path = root.join("set");
     let mut write = options(&root, &reader, "write", first);
+    write.end = Some(first + 4);
     write.reads = None;
     write.rows = Some((set_path.clone(), 1));
     replay::run(write)?;
     let set = dataset::Reader::open(&set_path)?;
     assert_eq!(lesson_ids(&set, first + 1)?, complete);
-    assert_eq!(lesson_ids(&set, first + 2)?, kept);
+    assert_eq!(lesson_ids(&set, first + 2)?, complete);
     assert_eq!(lesson_ids(&set, first + 3)?, kept);
-    assert!(set.revises(first + 1, first + 2));
+    assert_eq!(lesson_ids(&set, first + 4)?, kept);
+    assert!(!set.revises(first + 1, first + 2));
+    assert!(set.revises(first + 1, first + 3));
     let report: Value = serde_json::from_slice(&fs::read(root.join("write.json"))?)?;
     assert_eq!(report["lessons"], serde_json::to_value(&cold)?);
     assert_eq!(report["withdrawn_claims"], 1);
     assert_eq!(report["withdrawn_rows"], set.withdrawals()?);
     assert_eq!(report["withdrawn_targets"], set.withdrawals()?);
     let mut train = options(&root, &reader, "train", first);
-    train.through = Some(first + 2);
+    train.through = Some(first + 3);
+    train.end = Some(first + 4);
     train.batch = 1024;
     let architecture = train.architecture;
     let rates = train.rates;
@@ -188,14 +196,15 @@ fn claim_withdrawal_preserves_the_other_lessons_of_the_same_receipt() -> Test<()
         Ok(serde_json::from_slice(&fs::read(report)?)?)
     };
     let prefix = fit_segment("prefix", 1, None)?;
-    assert_eq!(set.boundary(0)?.through, first);
-    assert_eq!(prefix["trained_through"], first);
+    // Lessons stated at the settlement receipt train strictly after it.
+    assert_eq!(set.boundary(0)?.through, first + 1);
+    assert_eq!(prefix["trained_through"], first + 1);
     assert_eq!(prefix["training_examples"], complete.len());
-    assert_eq!(prefix["model_invalidated_at"], first + 2);
+    assert_eq!(prefix["model_invalidated_at"], first + 3);
 
     // Examples inherit a checkpoint's recall, filters and coder even
     // when the optimizer starts fresh. Check both sides of the dispute.
-    for (name, end, corrected) in [("before", first + 1, false), ("after", first + 3, true)] {
+    for (name, end, corrected) in [("before", first + 2, false), ("after", first + 4, true)] {
         let path = root.join(name);
         let mut recode = options(&root, &reader, name, first);
         recode.reads = None;
@@ -206,7 +215,7 @@ fn claim_withdrawal_preserves_the_other_lessons_of_the_same_receipt() -> Test<()
         let coded = dataset::Reader::open(&path)?;
         let status: Value = serde_json::from_slice(&fs::read(root.join(format!("{name}.json")))?)?;
         if corrected {
-            assert_eq!(status["recoded_after_withdrawal_at"], first + 2);
+            assert_eq!(status["recoded_after_withdrawal_at"], first + 3);
             assert_eq!(coded.origin(), set.origin());
             assert_eq!(lesson_ids(&coded, end)?, kept);
             // Every sealed example and the completion statement must
@@ -220,7 +229,7 @@ fn claim_withdrawal_preserves_the_other_lessons_of_the_same_receipt() -> Test<()
             }
         } else {
             assert!(status["recoded_after_withdrawal_at"].is_null());
-            assert_eq!(coded.origin().through, Some(first));
+            assert_eq!(coded.origin().through, Some(first + 1));
             assert_eq!(
                 serde_json::to_value(coded.origin().checkpoint)?,
                 prefix["checkpoint_sha256"]
@@ -233,7 +242,7 @@ fn claim_withdrawal_preserves_the_other_lessons_of_the_same_receipt() -> Test<()
         set.extent().segments,
         Some(root.join("prefix.pack")),
     )?;
-    assert_eq!(refit["fit"]["retrained_after_withdrawal"], first);
+    assert_eq!(refit["fit"]["retrained_after_withdrawal"], first + 1);
     assert_eq!(refit["refit_after_withdrawal"], true);
     assert!(refit["model_invalidated_at"].is_null());
     assert_eq!(refit["steps"], 1);

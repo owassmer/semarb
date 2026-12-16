@@ -60,7 +60,7 @@ impl Fixture {
                 b"kalshi market",
                 market["ticker"].as_str().unwrap().as_bytes(),
             )),
-            extent: exact::schema::BookExtent::Top,
+            extent: exact::schema::BookExtent::Full,
             bids: vec![level("yes_bid_dollars", "yes_bid_size_fp")],
             asks: vec![level("yes_ask_dollars", "yes_ask_size_fp")],
             sequence: None,
