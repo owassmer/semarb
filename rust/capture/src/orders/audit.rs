@@ -88,7 +88,7 @@ pub struct Finding {
 pub struct Auditor {
     scan: TapeReader,
     build: Option<[u8; 32]>,
-    owner: Option<intake::execution::PolicyOwner>,
+    cursor: Option<intake::execution::PolicyCursor>,
     tape_digest: Option<[u8; 32]>,
     releases: Releases,
     replay: TapeReader,
@@ -146,7 +146,7 @@ impl Auditor {
         Ok(Self {
             scan: open()?,
             build: None,
-            owner: None,
+            cursor: None,
             tape_digest: None,
             releases: Releases::Single,
             replay: open()?,
@@ -231,9 +231,9 @@ impl Auditor {
                     Some(original) => original,
                     None => env.seq,
                 };
-                self.owner = Some(intake::execution::PolicyOwner {
+                self.cursor = Some(intake::execution::PolicyCursor::new(intake::execution::PolicyOwner {
                     run: *run_id, epoch: began.0, tape: self.tape_digest.ok_or("missing_tape_identity")?,
-                });
+                }));
                 self.grants = crate::decisions::grants::Grants::default();
             }
             if matches!(env.record, Record::Began { .. } | Record::OrderOutcome { .. }) {
@@ -263,10 +263,14 @@ impl Auditor {
             match &env.record {
                 Record::EconomicDecision { payload, .. } => {
                     use crate::decisions::grants::PublicationChange;
-                    match PublicationChange::read(&env.record)? {
+                    let digest = tape::blob::sha256_bytes(payload);
+                    let cursor = self.cursor.as_ref().ok_or("decision_before_run")?;
+                    let change = PublicationChange::read(&env.record, cursor, digest)?;
+                    let retain = matches!(change, PublicationChange::Retain { .. });
+                    match change {
+                        PublicationChange::Retry(_) => return Err("duplicate durable issuance".into()),
                         PublicationChange::Replace(mut grants) => {
-                            let owner = self.owner.as_ref().ok_or("decision_before_run")?;
-                            grants.bind(owner, &self.grants, tape::blob::sha256_bytes(payload))?;
+                            grants.bind(&cursor.owner, &self.grants, digest)?;
                             self.grants = grants;
                         }
                         PublicationChange::Retain { cut, chain } => {
@@ -275,6 +279,11 @@ impl Auditor {
                             }
                         }
                     }
+                    let seq = match self.scan.custody_original_seq(env.seq).map_err(|e| e.to_string())? {
+                        Some(original) => original,
+                        None => env.seq,
+                    };
+                    self.cursor.as_mut().ok_or("decision_before_run")?.commit(seq.0, digest, retain)?;
                 }
                 Record::OrderOutcome {
                     origin,

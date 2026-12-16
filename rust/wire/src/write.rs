@@ -11,6 +11,23 @@ pub struct WriteAttempt {
     pub flushed: bool,
 }
 
+/// The exact prefix accepted by TCP for an attempted transport write.
+/// Kernel software TX and raw device clocks are different time domains.
+#[derive(Clone, Copy, Debug)]
+pub struct Transmission {
+    pub connection: u64,
+    pub first: u64,
+    pub last: u64,
+    pub software_wall_ns: Option<u64>,
+    pub hardware_raw_ns: Option<u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct Times {
+    pub software: std::sync::OnceLock<u64>,
+    pub hardware: std::sync::OnceLock<u64>,
+}
+
 /// Per request. Capture supplies the same continuous clock and absolute deadline as
 /// the durable intent. Instant alone may exclude a host suspend.
 pub struct WriteProbe {
@@ -18,6 +35,7 @@ pub struct WriteProbe {
     deadline_ns: u64,
     pub(crate) deadline: Instant,
     attempt: Option<WriteAttempt>,
+    pub(crate) tx: Option<(Transmission, std::sync::Arc<Times>)>,
     preflight: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
 }
 
@@ -28,6 +46,7 @@ impl WriteProbe {
             deadline_ns,
             deadline,
             attempt: None,
+            tx: None,
             preflight: None,
         }
     }
@@ -41,6 +60,15 @@ impl WriteProbe {
     /// None means no call to write_all. A failed call can still be a partial write.
     pub fn attempt(&self) -> Option<WriteAttempt> {
         self.attempt
+    }
+
+    /// Read once on the completion lane. Missing timestamps stay missing.
+    pub fn transmission(&self) -> Option<Transmission> {
+        self.tx.as_ref().map(|(tx, times)| Transmission {
+            software_wall_ns: times.software.get().copied(),
+            hardware_raw_ns: times.hardware.get().copied(),
+            ..*tx
+        })
     }
 
     pub(crate) fn send(

@@ -2409,11 +2409,16 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     canonical.deadline_monotonic_ns = 0;
     let mut bytes = Vec::new();
     canonical.encode(&mut bytes);
+    let decisions = Submitter::decisions(&dir);
+    let cursor: intake::execution::PolicyCursor = serde_json::from_str(
+        &decisions.send(br#"{"kind":"policy_cursor"}"#).expect("policy cursor")
+    ).unwrap();
     let decision = |published: [u8; 32]| json!({
         "kind": "economic_decision", "schema": tape::record::ECONOMIC_INLINE_SCHEMA,
         "cut": decided_at, "evidence_seqs": [], "decision": {
             "cut": decided_at, "menu": tape::blob::digest_hex(&menu),
             "chain": tape::blob::digest_hex(&published), "acts": [{"column": 0}],
+            "issuance": intake::execution::Issuance { cursor: cursor.clone(), content: tape::blob::sha256_bytes(&bytes) },
             "orders": ["decided"], "authorizations": [{
                 "cut": decided_at, "menu": menu, "alternative": 0, "chain": published,
                 "pin": decided.pin_target(),
@@ -2423,7 +2428,6 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         }
     }).to_string();
     assert_eq!(send(&decided).expect_err("no publication").to_string(), "submission refused: unrecorded_decision_order");
-    let decisions = Submitter::decisions(&dir);
     let mut elsewhere = chain;
     elsewhere[0] ^= 1;
     assert_eq!(decisions.send(decision(elsewhere).as_bytes()).expect_err("foreign chain").to_string(), "submission refused: decision_chain_mismatch");
@@ -4240,6 +4244,9 @@ mod plane1_custody_drills {
             view::Exercise { request, reads: Vec::new() }.encode(&mut bytes);
             siblings.push(bytes);
         }
+        grant["issuance"] = json!(intake::execution::Issuance {
+            cursor: publication.cursor.clone(), content: tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap()),
+        });
         let seq = publication.record(&writer, Record::EconomicDecision {
             cut: tape::record::Seq(cut), schema: tape::record::ECONOMIC_INLINE_SCHEMA,
             payload: serde_json::to_vec(&grant).expect("grant bytes"),
@@ -4308,6 +4315,7 @@ mod plane1_custody_drills {
         let interrupted_cut = writer.next_seq();
         let interrupted_chain = publication.chain(&writer, interrupted_cut.0).unwrap();
         let mut interrupted = json!({
+            "issuance": intake::execution::Issuance { cursor: publication.cursor.clone(), content: interrupted_chain },
             "cut": interrupted_cut.0, "menu": tape::blob::digest_hex(&menu),
             "chain": tape::blob::digest_hex(&interrupted_chain),
             "acts": [], "orders": [], "authorizations": [], "retain_grant": true,
@@ -4593,6 +4601,13 @@ mod plane1_custody_drills {
                     assert_eq!(Some(receipt.intent_seq), intent);
                     assert_eq!(receipt.run_id, run_id);
                     assert_eq!(receipt.write_outcome, intake::transport::WriteOutcome::Flushed);
+                    #[cfg(target_os = "linux")]
+                    {
+                        let tx = receipt.transmission.as_ref().expect("tracked order connection");
+                        assert!(tx.last >= tx.first);
+                        assert!(tx.software_wall_ns.is_some(), "missing final TCP byte stamp");
+                        assert_eq!(tx.hardware_raw_ns, None, "loopback has no NIC clock");
+                    }
                     assert!(trigger_ns <= receipt.write_start_monotonic_ns);
                     assert!(receipt.write_end_monotonic_ns < order.deadline_monotonic_ns);
                     assert!(flush.replace(receipt.write_end_monotonic_ns).is_none());

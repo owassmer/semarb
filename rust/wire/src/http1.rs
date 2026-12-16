@@ -96,6 +96,10 @@ impl HttpConnection {
         })
     }
 
+    pub fn track_order_transmission(&mut self) {
+        self.tls.sock.track_orders();
+    }
+
     /// Whether this HTTP/1.1 connection completed its last exchange cleanly without closing and
     /// has zero leftover bytes in its read buffer.
     pub fn is_reusable(&self) -> bool {
@@ -330,7 +334,9 @@ impl HttpConnection {
 
         let (attempted, write) = match probe {
             Some(p) => {
+                let first = self.tls.sock.sent();
                 let result = p.send(&mut self.tls, &self.req_buf, stop);
+                self.tls.sock.track_write(first, p);
                 (p.attempt().is_some(), result)
             }
             None => (

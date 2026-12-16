@@ -557,9 +557,12 @@ fn save_seed_evidence(path: &Path, seed: &SeedEvidence) -> Result<(), String> {
         .map_err(|e| format!("rename seed {} -> {}: {e}", tmp.display(), path.display()))
 }
 
+use intake::execution::{Issuance, PolicyCursor};
+
 /// Borrowed view of `Evidence` so `live()` and `shadow()` decide with zero deep-clones of
 /// `LoweredJointRelation` (40k+ factors), `Fills`, and `Rewards`.
 struct EvidenceRef<'a> {
+    cursor: Option<PolicyCursor>,
     selection_limit: Option<usize>,
     interrupted_branches: Vec<usize>,
     repriced_branches: BTreeMap<usize, usize>,
@@ -583,6 +586,7 @@ struct EvidenceRef<'a> {
 impl Evidence {
     fn as_ref(&self) -> EvidenceRef<'_> {
         EvidenceRef {
+            cursor: None,
             selection_limit: None,
             interrupted_branches: Vec::new(),
             repriced_branches: BTreeMap::new(),
@@ -828,6 +832,7 @@ fn prepare_at(
     active_only = active_only.with(reward_laws);
 
     let admissions = Arc::clone(&state.admissions);
+    let cursor = evidence.cursor;
     let selection_limit = evidence.selection_limit;
     let interrupted_branches = evidence.interrupted_branches;
     let repriced_branches = evidence.repriced_branches;
@@ -914,7 +919,7 @@ fn prepare_at(
                 dependencies: &dependencies,
                 issued, menu, chain, cut, deadline_monotonic_ns,
             }, |bundle| {
-                let conditional::Bundle { priced, mut requests, sleeve_orders, branches, acts, active, interrupted, repriced, selection_limit, displaced } = bundle;
+                let conditional::Bundle { priced, mut requests, mut sleeve_orders, mut branches, acts, active, interrupted, repriced, selection_limit, displaced } = bundle;
                 let Priced { joint, decision, rates: priced, searches } = priced;
                 let t2 = Instant::now();
                 let t3 = t2;
@@ -933,6 +938,9 @@ fn prepare_at(
                     "semantic_revision_claims": semantic_revision_claims,
                     "semantic_lowered_claims": semantic_lowered_claims,
                 });
+                let issuance = cursor.map(|cursor| issue(
+                    cursor, menu, issued, &mut requests, &mut sleeve_orders, &mut branches,
+                )).transpose()?;
                 let authorizations =
                     authorize_requests(&mut requests, |request| times.observed(request, issued_at))?;
                 let mut record = record(
@@ -954,6 +962,9 @@ fn prepare_at(
                 if !branches.is_empty() {
                     record["branches"] = Value::Array(branches);
                     record["acts"].as_array_mut().ok_or("missing decision acts")?.extend(acts);
+                }
+                if let Some(issuance) = issuance {
+                    record["issuance"] = json!(issuance);
                 }
                 record["authorizations"] = Value::Array(authorizations);
                 if !sleeve_orders.is_empty() {
@@ -1876,6 +1887,7 @@ impl Tally {
         let census = Self::census(census);
         let lowered = publication.snapshot();
         Ok(EvidenceRef {
+            cursor: None,
             selection_limit: None,
             interrupted_branches: Vec::new(),
             repriced_branches: BTreeMap::new(),
@@ -2013,7 +2025,13 @@ impl Portfolio {
     }
 }
 
+fn policy_cursor(lane: &Submitter) -> Result<PolicyCursor, String> {
+    let reply = lane.send(br#"{"kind":"policy_cursor"}"#).map_err(|e| e.to_string())?;
+    serde_json::from_str(&reply).map_err(|e| format!("invalid custody cursor: {e}"))
+}
+
 struct SubmitterSlot {
+    cursor: PolicyCursor,
     pending: Option<SubmitJob>,
     idle: bool,
     recorded_ledger: Option<(AccountEquity, Q, String)>,
@@ -2053,13 +2071,27 @@ fn submitter_loop(
         };
         let _publication = handoff::publishing(&tape)?;
         let mut recorded_ledger = None;
+        let mut updated = None;
         match job.made {
             Ok(made) => {
                 let (request, payload) = lane_request(job.cut, &made.record)?;
                 let recording_started = tape::clock::now().monotonic_ns;
-                let recorded = decisions
+                let mut recorded = decisions
                     .send_within(&request, job.timeout)
                     .map_err(|e| e.to_string());
+                let mut cursor = slot.0.lock().map_err(|_| "submitter lock poisoned")?.cursor.clone();
+                let retained = made.record.get("retain_grant") == Some(&Value::Bool(true));
+                if let Ok(reply) = &recorded {
+                    let seq = reaction::receipt_seq(job.cut, reply)?;
+                    cursor.commit(seq, payload, retained)?;
+                } else {
+                    let actual = policy_cursor(&decisions)?;
+                    if let Some(seq) = actual.compare(&cursor, payload)? {
+                        recorded = Ok(format!("recorded:{seq}"));
+                    }
+                    cursor = actual;
+                }
+                updated = Some(cursor);
                 let recording_finished = tape::clock::now().monotonic_ns;
                 let mut sent = Vec::new();
                 let mut published_ns = None;
@@ -2113,6 +2145,9 @@ fn submitter_loop(
         };
         let (lock, _) = &*slot;
         let mut guard = lock.lock().map_err(|_| "the submitter lock is poisoned")?;
+        if let Some(cursor) = updated {
+            guard.cursor = cursor;
+        }
         if let Some(noted) = recorded {
             guard.recorded_ledger = Some(noted);
         }
@@ -2300,6 +2335,53 @@ impl InputTimes {
     }
 }
 
+/// Local column/leg names exist only while solving. Commit the complete
+/// ordered economic requests before deriving any native idempotency keys.
+fn issue(
+    cursor: PolicyCursor,
+    menu: [u8; 32],
+    issued: view::Stamp,
+    requests: &mut [OrderRequest],
+    attribution: &mut [SleeveOrderRecord],
+    branches: &mut [Value],
+) -> Result<Issuance, String> {
+    let mut content = Sha256::new()
+        .chain_update(b"semarb:issuance:v1")
+        .chain_update(menu)
+        .chain_update(issued.wall_ns.to_le_bytes())
+        .chain_update(issued.monotonic_ns.to_le_bytes());
+    let mut encoded = Vec::new();
+    for request in requests.iter() {
+        encoded.clear();
+        request.encode(&mut encoded);
+        content.update(Sha256::digest(&encoded));
+    }
+    let issuance = Issuance { cursor, content: content.finalize().into() };
+    let namespace = Sha256::digest(serde_json::to_vec(&issuance).map_err(|e| e.to_string())?);
+    let mut ids = BTreeMap::new();
+    for request in requests {
+        let digest = Sha256::new().chain_update(namespace)
+            .chain_update(request.client_order_id.as_bytes()).finalize();
+        let id = hex(&digest[..16]);
+        let local = std::mem::replace(&mut request.client_order_id, id.clone());
+        if ids.insert(local, id).is_some() {
+            return Err("duplicate order in funded issuance".into());
+        }
+    }
+    for leg in attribution {
+        leg.client_order_id = ids.get(&leg.client_order_id).ok_or("missing attributed order")?.clone();
+    }
+    for branch in branches {
+        if let Some(orders) = branch.get_mut("orders").and_then(Value::as_array_mut) {
+            for order in orders {
+                let id = ids.get(order.as_str().ok_or("invalid branch order")?).ok_or("missing branch order")?;
+                *order = Value::String(id.clone());
+            }
+        }
+    }
+    Ok(issuance)
+}
+
 /// Bind the canonical bytes and a separate, nonrenewable expiry to the action.
 fn authorize_requests(
     requests: &mut [OrderRequest],
@@ -2417,6 +2499,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     }
     let slot = Arc::new((
         Mutex::new(SubmitterSlot {
+            cursor: policy_cursor(&Submitter::decisions(&tape))?,
             pending: None,
             idle: true,
             recorded_ledger: None,
@@ -2513,7 +2596,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
         }
         let terminal = until == Some(tally.cut);
-        let submitter_idle = {
+        let (submitter_idle, cursor) = {
             let mut guard = lock.lock().map_err(|_| "the submitter lock is poisoned")?;
             if let Some(reason) = &guard.stopped {
                 return Err(format!("the submitter stopped: {reason}"));
@@ -2523,7 +2606,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 ledger.note(&equity, &at_ns);
                 attachment.acknowledge(digest);
             }
-            guard.idle && guard.pending.is_none()
+            (guard.idle && guard.pending.is_none(), guard.cursor.clone())
         };
         if tally.checkpoint.is_some() {
             if terminal {
@@ -2599,6 +2682,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             snapshot.refresh(&follower.folded().market, &mut market.source, &frozen_books.clocks, &changed)?;
             let refresh = refreshing.elapsed();
             let prepared = tally.borrow_evidence(zstar_reads).and_then(|mut evidence| {
+                evidence.cursor = Some(cursor);
                 evidence.market = Some(read);
                 prepare_at(
                     follower.folded(),
@@ -2860,20 +2944,45 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     }
     // The WAL sequence orders distinct publications at one evidence prefix.
     let mut recorded: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
+    let mut cursor = None;
+    let mut source = None;
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
+        if source.is_none() {
+            source = Some(tape::blob::sha256_bytes(&tape::record::encode_envelope(&env).map_err(|e| e.to_string())?));
+        }
+        if let Record::Began { run_id, .. } = &env.record {
+            cursor = Some(PolicyCursor::new(intake::execution::PolicyOwner {
+                tape: source.ok_or("missing source epoch")?, epoch: env.seq.0, run: *run_id,
+            }));
+        }
         if let Record::EconomicDecision {
             cut,
             schema,
             payload,
         } = &env.record
         {
+            let current = cursor.as_mut().ok_or("decision before run")?;
+            let digest = tape::blob::sha256_bytes(payload);
+            let mut retain = false;
             if *schema == ECONOMIC_INLINE_SCHEMA {
                 if cut.0 > env.seq.0 {
                     return Err("decision cites a future prefix".into());
                 }
+                #[derive(serde::Deserialize)]
+                struct Header {
+                    issuance: Issuance,
+                    #[serde(default)]
+                    retain_grant: bool,
+                }
+                let header: Header = serde_json::from_slice(payload).map_err(|e| format!("issuance at {}: {e}", env.seq.0))?;
+                if header.issuance.cursor != *current {
+                    return Err("decision issuance lineage mismatch".into());
+                }
+                retain = header.retain_grant;
                 recorded.insert((cut.0, env.seq.0), payload.clone());
             }
+            current.commit(env.seq.0, digest, retain)?;
         }
     }
     // The last affecting semantic receipt and the count digest are checked independently.
@@ -3053,6 +3162,8 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 ));
             }
             let mut priced_evidence = evidence.as_ref();
+            priced_evidence.cursor = Some(serde_json::from_value(recorded["issuance"]["cursor"].clone())
+                .map_err(|e| format!("invalid issuance cursor: {e}"))?);
             priced_evidence.selection_limit = recorded["evidence"].get("selection_limit")
                 .map(|n| serde_json::from_value(n.clone())).transpose().map_err(|e| e.to_string())?;
             if let Some(repriced) = recorded["evidence"].get("repriced_branches") {
@@ -3625,7 +3736,14 @@ mod tests {
         let mut kinds = BTreeMap::new();
         let ledger = Ledger::default();
         let cut = follower.view().cut_u64();
+        let first = TapeReader::open(dir).map_err(|e| e.to_string())?
+            .read_next().map_err(|e| e.to_string())?.ok_or("missing initial envelope")?;
+        let mut cursor = PolicyCursor::new(intake::execution::PolicyOwner {
+            tape: tape::blob::sha256_bytes(&tape::record::encode_envelope(&first).map_err(|e| e.to_string())?),
+            epoch: first.seq.0, run: 1,
+        });
         let mut live = evidence.as_ref();
+        live.cursor = Some(cursor.clone());
         live.market = split_read;
         if let Some(read) = &live.market {
             let custody = follower.view().last_stamp().expect("custody receipt");
@@ -3735,7 +3853,8 @@ mod tests {
             }
         }
         let payload = serde_json::to_vec(&made.record).map_err(|e| e.to_string())?;
-        writer
+        let digest = tape::blob::sha256_bytes(&payload);
+        let published = writer
             .append(Record::EconomicDecision {
                 cut: tape::record::Seq(cut),
                 schema: ECONOMIC_INLINE_SCHEMA,
@@ -3746,6 +3865,8 @@ mod tests {
             let mut following = Ledger::default();
             following.note(&made.equity, &made.at_ns);
             let mut read = evidence.as_ref();
+            cursor.commit(published.seq.0, digest, made.record["retain_grant"] == Value::Bool(true))?;
+            read.cursor = Some(cursor);
             read.market = Some(market);
             let next = decide_at(follower.folded(), &mut compiler, read, &mut kinds,
                 chain, &following, 0, None, Some(0))?.ok_or("missing second generation")?;
@@ -4542,6 +4663,33 @@ mod tests {
         for (order, expected) in split.requests.iter().zip([10, 15]) {
             assert!(matches!(&order.act, Act::Enter { quantity, .. } if *quantity == Q::from_u64(expected)));
         }
+        // The same funded portfolio can be reissued on the same evidence.
+        // A retry preserves every client key, while even an intervening
+        // retention with no new rights must distinguish a later issuance.
+        let mut cursor = PolicyCursor::new(intake::execution::PolicyOwner {
+            tape: [1; 32], epoch: 0, run: 1,
+        });
+        let issue_portfolio = |cursor| {
+            let mut orders = split.requests.clone();
+            let mut legs = split.sleeve_orders.clone();
+            let mut branches = split.branches.clone();
+            let issuance = issue(cursor, [0; 32], stamp, &mut orders, &mut legs, &mut branches).unwrap();
+            for order in &orders {
+                assert!(legs.iter().any(|leg| leg.client_order_id == order.client_order_id));
+                assert!(branches.iter().any(|branch| branch["orders"].as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == &order.client_order_id))));
+            }
+            (issuance, orders)
+        };
+        let (first, original) = issue_portfolio(cursor.clone());
+        let (retry, repeated) = issue_portfolio(cursor.clone());
+        assert_eq!(first, retry);
+        assert!(original == repeated);
+        cursor.commit(1, [8; 32], true).unwrap();
+        let (later, replacement) = issue_portfolio(cursor);
+        assert_eq!(first.content, later.content);
+        assert!(original.iter().all(|a| replacement.iter().all(|b| a.client_order_id != b.client_order_id)));
+
         // A valid first leg cannot make a rejected bundle executable.
         let offers = &mut scoped.menus[0].alternatives;
         let other = offers.pop().unwrap();

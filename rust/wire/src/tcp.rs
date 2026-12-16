@@ -1,8 +1,8 @@
 //! What the kernel knows about a TCP connection this process holds.
 //!
 //! Reading it is `getsockopt(TCP_INFO)`, which fills a struct the kernel defines and which no
-//! safe wrapper in this workspace's dependencies exposes. That one call is the only item of
-//! this crate that is not safe Rust.
+//! safe wrapper in this workspace's dependencies exposes. Timestamping similarly uses
+//! the socket control-message ABI.
 #![allow(unsafe_code)]
 
 /// The kernel's estimate of a connection's round trip, made from the acknowledgements of what
@@ -253,6 +253,9 @@ pub fn read_order_socket_tuning(
     })
 }
 
+#[cfg(target_os = "linux")]
+mod transmit;
+
 /// Whether a [`Stamped`] stream on this host carries the kernel's receive times.
 pub const KERNEL_STAMPS: bool = cfg!(target_os = "linux");
 
@@ -263,6 +266,8 @@ pub const KERNEL_STAMPS: bool = cfg!(target_os = "linux");
 /// hands that time back with the bytes: [`Stamped::arrived_wall_ns`] is the kernel's wall-clock
 /// time for the last byte the most recent read returned.
 pub struct Stamped {
+    #[cfg(target_os = "linux")]
+    tx: Option<transmit::Cursor>,
     stream: std::net::TcpStream,
     arrived_wall_ns: Option<u64>,
 }
@@ -290,9 +295,39 @@ impl Stamped {
             }
         }
         Ok(Stamped {
+            #[cfg(target_os = "linux")]
+            tx: None,
             stream,
             arrived_wall_ns: None,
         })
+    }
+
+    /// Order sockets opt in after handshaking. Market sockets never request
+    /// TX notifications and keep their existing receive clock.
+    pub(crate) fn track_orders(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.tx.is_none() {
+            match transmit::Cursor::open(&self.stream) {
+                Ok(cursor) => self.tx = Some(cursor),
+                Err(error) => eprintln!("order TCP timestamp setup failed: {error}"),
+            }
+        }
+    }
+
+    pub(crate) fn sent(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        return self.tx.as_ref().map(|cursor| cursor.sent);
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    pub(crate) fn track_write(&mut self, first: Option<u64>, probe: &mut crate::write::WriteProbe) {
+        #[cfg(target_os = "linux")]
+        if let (Some(cursor), Some(first)) = (&mut self.tx, first) {
+            cursor.bind(first, probe);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (first, probe);
     }
 
     /// The stream itself, for its options.
@@ -316,7 +351,13 @@ impl std::os::fd::AsFd for Stamped {
 
 impl std::io::Write for Stamped {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.stream.write(bytes)
+        let n = self.stream.write(bytes)?;
+        #[cfg(target_os = "linux")]
+        if let Some(cursor) = &mut self.tx {
+            cursor.sent = cursor.sent.checked_add(u64::try_from(n).expect("socket write count fits"))
+                .expect("a single TCP session cannot transport 2^64 bytes");
+        }
+        Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.stream.flush()
@@ -337,6 +378,9 @@ impl std::io::Read for Stamped {
         use std::mem::{size_of_val, MaybeUninit};
         use std::os::fd::AsRawFd;
 
+        if let Some(cursor) = &mut self.tx {
+            cursor.collect(&self.stream)?;
+        }
         let mut part = libc::iovec {
             iov_base: into.as_mut_ptr().cast(),
             iov_len: into.len(),
@@ -409,6 +453,52 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("after the epoch");
         u64::try_from(now.as_nanos()).expect("fits")
+    }
+
+    #[test]
+    fn order_byte_ids_survive_handshake_and_do_not_change_receive_time() {
+        use crate::write::WriteProbe;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+        let frame = include_bytes!("../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut client = Stamped::new(listener.accept().unwrap().0).unwrap();
+        client.write_all(b"handshake").unwrap();
+        let mut handshake = [0; 9];
+        peer.read_exact(&mut handshake).unwrap();
+        peer.write_all(frame).unwrap();
+        let mut copied = vec![0; frame.len()];
+        client.read_exact(&mut copied[..1]).unwrap();
+        let before = client.arrived_wall_ns().unwrap();
+        client.track_orders();
+        client.read_exact(&mut copied[1..]).unwrap();
+        assert_eq!(client.arrived_wall_ns(), Some(before));
+        assert_eq!(copied, frame);
+        let mut end = 0;
+        let mut attempts = Vec::new();
+        for payload in [frame.as_slice(), &frame[..1], &frame[1..]] {
+            let mut probe = WriteProbe::new(wall_ns, u64::MAX, Instant::now() + std::time::Duration::from_secs(5));
+            let first = client.sent();
+            probe.send(&mut client, payload, &AtomicBool::new(false)).unwrap();
+            client.track_write(first, &mut probe);
+            let mut received = vec![0; payload.len()];
+            peer.read_exact(&mut received).unwrap();
+            assert_eq!(received, payload);
+            peer.write_all(b"x").unwrap();
+            client.read_exact(&mut copied[..1]).unwrap();
+            let tx = probe.transmission().unwrap();
+            assert_eq!(tx.first, end);
+            end += u64::try_from(payload.len()).unwrap();
+            assert_eq!(tx.last, end - 1);
+            assert!(tx.software_wall_ns.unwrap() >= probe.attempt().unwrap().start_ns);
+            assert!(tx.software_wall_ns <= client.arrived_wall_ns());
+            assert!(tx.hardware_raw_ns.is_none());
+            attempts.push((probe, tx.software_wall_ns));
+        }
+        for (probe, stamp) in attempts {
+            assert_eq!(probe.transmission().unwrap().software_wall_ns, stamp);
+        }
     }
 
     #[test]

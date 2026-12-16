@@ -151,7 +151,8 @@ impl Connector {
                             Ok(())
                         },
                     )
-                    .and_then(|c| {
+                    .and_then(|mut c| {
+                        c.track_order_transmission();
                         guard
                             .map(|g| (c, g))
                             .ok_or_else(|| io::Error::other("no shutdown handle"))

@@ -555,6 +555,7 @@ fn coherent_updates_tighten_deadline_and_offer_once() {
         version: r.certificate,
         cut: 1,
         observed_ns: 10,
+        observed_wall_ns: 110,
         value: Some(1),
     };
     let mut reactor = Reactor::compile(vec![r]).expect("publish");
@@ -648,6 +649,7 @@ fn modified_orders_old_epochs_and_stale_or_reordered_data_cannot_fire() {
         version: region().certificate,
         cut: 2,
         observed_ns: 10,
+        observed_wall_ns: 110,
         value: Some(1),
     };
     for bad in [
@@ -733,6 +735,7 @@ fn activation_tracks_reversals_and_clock_boundaries_without_a_new_tick() {
             version: policy.certificate,
             cut: 1,
             observed_ns: 10,
+            observed_wall_ns: 110,
             value: Some(1),
         };
         let mut reactor = Reactor::compile(vec![policy]).unwrap();
@@ -786,6 +789,7 @@ fn retiring_one_dependency_preserves_independently_funded_regions() {
         version: sibling.certificate,
         cut: 1,
         observed_ns: 10,
+        observed_wall_ns: 110,
         value: Some(1),
     };
     let mut reactor = Reactor::compile(vec![region(), sibling]).unwrap();
@@ -818,6 +822,7 @@ fn a_gap_before_acknowledgement_revokes_pending_crossings_permanently() {
         version: region().certificate,
         cut: 1,
         observed_ns: 10,
+        observed_wall_ns: 110,
         value: Some(1),
     };
     reactor

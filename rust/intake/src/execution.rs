@@ -47,6 +47,75 @@ pub struct PolicyBinding {
     pub owner: PolicyOwner,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuanceReceipt {
+    pub seq: u64,
+    pub digest: [u8; 32],
+    pub policy: Option<PolicyId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyCursor {
+    pub owner: PolicyOwner,
+    pub next_ordinal: u64,
+    pub prior: Option<IssuanceReceipt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Issuance {
+    pub cursor: PolicyCursor,
+    pub content: [u8; 32],
+}
+
+impl PolicyCursor {
+    pub fn new(owner: PolicyOwner) -> Self {
+        Self { owner, next_ordinal: 1, prior: None }
+    }
+
+    pub fn policy(&self) -> Option<PolicyId> {
+        self.prior.as_ref().and_then(|receipt| receipt.policy)
+    }
+
+    /// A retained interruption advances the issuance sequence but preserves
+    /// the previous rights, including their original expiry and spent slots.
+    pub fn commit(&mut self, seq: u64, digest: [u8; 32], retain: bool) -> Result<(), &'static str> {
+        if seq <= self.owner.epoch || self.prior.as_ref().is_some_and(|r| seq <= r.seq) {
+            return Err("non_monotone_issuance_receipt");
+        }
+        let policy = if retain {
+            self.policy()
+        } else {
+            Some(PolicyBinding::successor(&self.owner, self.policy(), digest)?.policy)
+        };
+        self.next_ordinal = self.next_ordinal.checked_add(1).ok_or("issuance_overflow")?;
+        self.prior = Some(IssuanceReceipt { seq, digest, policy });
+        Ok(())
+    }
+
+    /// Only the immediately preceding exact submission can recover a lost
+    /// acknowledgement. The payload digest includes its complete cursor.
+    pub fn compare(&self, proposed: &Self, digest: [u8; 32]) -> Result<Option<u64>, &'static str> {
+        if self == proposed {
+            if self.next_ordinal == u64::MAX {
+                return Err("issuance_overflow");
+            }
+            return Ok(None);
+        }
+        if let Some(last) = &self.prior {
+            if self.owner == proposed.owner
+                && proposed.next_ordinal.checked_add(1) == Some(self.next_ordinal)
+                && digest == last.digest
+            {
+                return Ok(Some(last.seq));
+            }
+        }
+        Err("stale_or_conflicting_issuance")
+    }
+}
+
 impl PolicyBinding {
     /// Today every activation is jointly certified against one bankroll.
     /// No disjoint right or second occurrence can be inferred from a guard.
