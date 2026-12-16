@@ -3990,10 +3990,16 @@ impl View {
             }
         }
         let close_time = self.names.find(b"close time");
+        // Names interns each registry and code by complete byte equality. Mark parents
+        // by those numbers, retaining FIFO discovery order in the returned lineage.
+        let mut seen = BTreeSet::new();
         let mut visited: Vec<Key> = vec![native_key];
         while let Some(parent) = queue.pop_front() {
+            if !seen.insert(parent) {
+                continue;
+            }
             let pk = self.names.key(parent);
-            if visited.iter().any(|k| k == &pk) {
+            if visited.first() == Some(&pk) {
                 continue;
             }
             visited.push(pk.clone());
@@ -4029,12 +4035,10 @@ impl View {
                     }
                 }
             } else {
-                let ob = ObligationKind::ParentAgreementMissing {
+                // Each missing agreement is visited once, even through repeated links.
+                obligations.push(ObligationKind::ParentAgreementMissing {
                     agreement: Agreement::of(self.names.scoped(parent)),
-                };
-                if !obligations.contains(&ob) {
-                    obligations.push(ob);
-                }
+                });
             }
         }
         (params.list, records.list, obligations, visited)
@@ -11086,7 +11090,13 @@ mod tests {
             }
         }
         // A listing whose parent is a listing.
-        declare(&mut folded, &mut apply, "T78", vec![parent("market", &mkt("T70")), flag(term("rule"), false)]);
+        declare(&mut folded, &mut apply, "T78", vec![
+            parent("market", &mkt("T70")),
+            parent("market", &mkt("T78")), // cycle to the native key
+            parent("other", &mkt("T70")),
+            parent("event", &Agreement::of(Scoped::of(b"kalshi event", mkt("T70").id().code()))),
+            flag(term("rule"), false),
+        ]);
 
         let view = &folded.view;
         let mut resolved = 0;
