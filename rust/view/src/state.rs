@@ -4454,6 +4454,60 @@ impl View {
 
     /// How much the state holds, map by map: each map's entries, and for the maps whose entries
     /// grow with every update, what they hold in all. For finding what grows the state.
+    /// The bytes each part of the state encodes to: what a checkpoint of it holds, part by part.
+    pub fn encoded_sizes(&self) -> Vec<(&'static str, u64)> {
+        fn size(value: &impl crate::encoding::Encoded) -> u64 {
+            let mut bytes = Vec::new();
+            value.encode(&mut bytes);
+            u64::try_from(bytes.len()).expect("a length fits u64")
+        }
+        vec![
+            ("declared", size(&self.declared)),
+            ("decision_receipt", size(&self.decision_receipt)),
+            ("last_stamp", size(&self.last_stamp)),
+            ("names", size(&self.names)),
+            ("listings", size(&self.listings)),
+            ("listing_codes", size(&self.listing_codes)),
+            ("agreements", size(&self.agreements)),
+            ("account_terms", size(&self.account_terms)),
+            ("keeper_reports", size(&self.keeper_reports)),
+            ("account_lifecycles", size(&self.account_lifecycles)),
+            ("venue_terms", size(&self.venue_terms)),
+            ("structural_venue_terms", size(&self.structural_venue_terms)),
+            ("venue_term_records", size(&self.venue_term_records)),
+            ("rfqs", size(&self.rfqs)),
+            ("quotes", size(&self.quotes)),
+            ("liquidity_reservations", size(&self.liquidity_reservations)),
+            ("liquidity_reservation_conflicts", size(&self.liquidity_reservation_conflicts)),
+            ("liquidity_dispatches", size(&self.liquidity_dispatches)),
+            ("origin_epoch", size(&self.origin_epoch)),
+            ("maintenance_active", size(&self.maintenance_active)),
+            ("payout_fixes", size(&self.payout_fixes)),
+            ("official_releases", size(&self.official_releases)),
+            ("observations", size(&self.observations)),
+            ("lifecycle_signals", size(&self.lifecycle_signals)),
+            ("clock_truths", size(&self.clock_truths)),
+            ("accounts", size(&self.accounts)),
+            ("account_positions", size(&self.account_positions)),
+            ("source_lineages", size(&self.source_lineages)),
+            ("account_evidence_lineages", size(&self.account_evidence_lineages)),
+            ("word", size(&self.word)),
+            ("open_reserves", size(&self.open_reserves)),
+            ("order_posting_closures", size(&self.order_posting_closures)),
+            ("recoveries", size(&self.recoveries)),
+            ("order_id_to_client", size(&self.order_id_to_client)),
+            ("order_addresses", size(&self.order_addresses)),
+            ("released_zero_fill_reserves", size(&self.released_zero_fill_reserves)),
+            ("committed_filled_loss", size(&self.committed_filled_loss)),
+            ("forecasts", size(&self.forecasts)),
+            ("history_revisions", size(&self.history_revisions)),
+            ("account_changes", size(&self.account_changes)),
+            ("retirement", size(&self.retirement)),
+            ("pinned", size(&self.pinned)),
+            ("open_sets", size(&self.open_sets)),
+        ]
+    }
+
     pub fn census(&self) -> Vec<(&'static str, u64)> {
         fn n(len: usize) -> u64 {
             u64::try_from(len).expect("a count fits u64")
