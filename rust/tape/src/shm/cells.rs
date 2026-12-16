@@ -1181,6 +1181,40 @@ impl CellsReader {
         sequence == 0 || (!halted && epoch == book_epoch)
     }
 
+    /// Apply the descriptor's visibility at the moment a replay decoder
+    /// pins a book. Never copy a newer ladder or replace the pin's stamps.
+    /// A terminal mark may predate the slot and have no change of its own.
+    pub fn mask_book(&mut self, slot: u32, image: &mut CellRead) -> io::Result<()> {
+        if !self.current() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "market writer changed before pin"));
+        }
+        if u64::from(slot) >= self.known {
+            self.refresh();
+        }
+        if u64::from(slot) >= self.known || image.seq == 0 || image.seq & 1 != 0 {
+            return Err(invalid("invalid replay book pin"));
+        }
+        let index = usize::try_from(slot).expect("u32 fits usize");
+        let at = (index % SLOTS_PER_SEGMENT) * DESC;
+        let desc = segment_of(&mut self.slots, &self.base, 'd', index / SLOTS_PER_SEGMENT)
+            .ok_or_else(|| invalid("missing replay book descriptor"))?;
+        let owner = desc.atomic_u64(at + D_ORIGIN).load(Ordering::Relaxed)
+            .checked_sub(1).ok_or_else(|| invalid("not a book descriptor"))?;
+        if owner >= u64::from(slot) || image.seq > desc.atomic_u64(at + D_SEQ).load(Ordering::Acquire) {
+            return Err(invalid("unpublished replay book or origin"));
+        }
+        let ended = desc.atomic_u64(at + D_ENDED).load(Ordering::Acquire) != 0;
+        if ended || !self.origin_permits(usize::try_from(owner).expect("u32 fits usize"), image.epoch) {
+            image.flags |= NO_BOOK;
+            image.bids.clear();
+            image.asks.clear();
+        }
+        if !self.current() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "market writer changed during pin"));
+        }
+        Ok(())
+    }
+
     /// Copy `slot`'s state into `out`, consistent as of one publication, with every level of
     /// it. A book that has ended, or whose origin is halted, reads as no book. `false` when no
     /// writer has published the slot yet.

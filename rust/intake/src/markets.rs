@@ -30,6 +30,9 @@ pub struct Markets {
     ordered: Ordered,
     journal: Option<Journal>,
     replay: Option<Vec<(u32, CellRead)>>,
+    // The socket decoder can be several drains ahead. Advance this copy of
+    // the origin marks only when their publications actually reach replay.
+    replay_origins: Option<Box<view::Lane>>,
     /// Whether [`Markets::overlay`] has read every cell into its market since this run's files
     /// were opened or the feed last gapped.
     whole: bool,
@@ -410,6 +413,7 @@ impl Markets {
             ordered: Ordered::default(),
             journal: None,
             replay: None,
+            replay_origins: None,
             whole: false,
             changed: BTreeSet::new(),
             read: CellRead::default(),
@@ -478,11 +482,23 @@ impl Markets {
         Ok(true)
     }
 
+    /// Install the exclusive predecessor's origin states before replay.
+    /// Descriptor-only ends and marks are checked when each image is pinned.
+    pub fn seed_replay(&mut self, custody: &view::View) -> io::Result<()> {
+        if self.journal.is_some() || self.whole || self.replay_origins.is_some()
+            || self.replay.is_some() || self.changes.position() != 0 || !self.cells.current()
+        {
+            return Err(io::Error::other("replay seed requires a fresh market reader"));
+        }
+        self.replay_origins = Some(Box::new(view::Lane::of(view::Market::default(), custody)));
+        Ok(())
+    }
+
     /// Replay only: pin one exact image for each book in the next
     /// overlay. The decoder may already be ahead of an earlier cell read.
     /// Ordered live readers always take their own cell reads.
     pub fn replay_books(&mut self, images: Vec<(u32, CellRead)>) -> io::Result<()> {
-        if self.journal.is_some() || self.replay.is_some() || !self.cells.current() {
+        if self.journal.is_some() || self.replay_origins.is_none() || self.replay.is_some() || !self.cells.current() {
             return Err(io::Error::other("not a fresh replay overlay"));
         }
         self.replay = Some(images);
@@ -573,7 +589,8 @@ impl Markets {
                     let (origin, listing) = self.named(slot).ok_or_else(|| io::Error::other("unnamed replay book"))?;
                     self.revisions.remove(&slot);
                     self.read = image;
-                    if market.is_retired(&listing) {
+                    let state = self.replay_origins.as_ref().ok_or_else(|| io::Error::other("missing replay seed"))?.origin(&origin);
+                    if market.is_retired(&listing) || state.in_maintenance || self.read.epoch != state.epoch {
                         self.read.flags |= tape::shm::cells::NO_BOOK;
                         self.read.bids.clear();
                         self.read.asks.clear();
@@ -671,6 +688,16 @@ impl Markets {
                 Change::Origin { slot, halted, .. } => {
                     let name = self.cells.book_name(slot).ok_or_else(|| invalid_change(change, "origin"))?;
                     hash.update(&descriptor(run, &[b"origin", name.origin.as_bytes()]));
+                    if let Some(origins) = &mut self.replay_origins {
+                        origins.apply_op(change.made.receipt, view::Stamp {
+                            wall_ns: change.made.wall_ns,
+                            monotonic_ns: change.made.monotonic_ns,
+                        }, &view::Op::Apply {
+                            event: view::Event::Maintenance { origin: name.origin.clone(), active: halted },
+                            sequenced: false,
+                            sending_wall_ns: None,
+                        });
+                    }
                     if halted {
                         self.revisions.retain(|key, _| {
                             self.named.get(key).is_none_or(|(origin, _)| origin.as_ref() != name.origin)
