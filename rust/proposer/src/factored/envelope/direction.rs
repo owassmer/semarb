@@ -232,7 +232,9 @@ pub(super) fn incumbent(
     let native = cost.len();
     let (matrix, rhs, cost) = matrix.standard(cost);
     let Some(solution) = funding::solve(&matrix, &rhs, &cost, native, resources.old.len())? else {
-        let Some(witness) = support::adverse(d, hold, upper)? else {
+        let Some(witness) = support::residual(
+            parts, scopes.old, local, &cols.select(hold), &cols.select(upper),
+        )? else {
             return Ok(None);
         };
         return stationary(p, hold, upper, terms, witness);
@@ -249,7 +251,7 @@ pub(super) fn incumbent(
         let projected = support::fill_orientations(&local)
             .map(|ends| {
                 let law = support::reconstruct(&local, &events, &solution.dual, &ends)?;
-                support::restore(parts, scopes.old, law)
+                support::restore(parts.clone(), scopes.old.clone(), law)
             })
             .transpose()?;
         // Dual prices already encode a candidate least-favorable law.
@@ -268,7 +270,9 @@ pub(super) fn incumbent(
                 return Ok(Some(checked));
             }
         }
-        let Some(witness) = support::adverse(d, hold, upper)? else {
+        let Some(witness) = support::residual(
+            parts, scopes.old, local, &cols.select(hold), &cols.select(upper),
+        )? else {
             return Ok(None);
         };
         return stationary(p, hold, upper, terms, witness);
