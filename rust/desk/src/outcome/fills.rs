@@ -132,7 +132,7 @@ pub struct Fills {
     pub unmeasured: u64,
 }
 
-fn through(buy: bool, limit: &Q, bid: Option<&Q>, ask: Option<&Q>) -> Option<String> {
+pub(super) fn through(buy: bool, limit: &Q, bid: Option<&Q>, ask: Option<&Q>) -> Option<String> {
     if buy {
         ask.map(|ask| format_ratio(&limit.sub(ask)))
     } else {
@@ -140,7 +140,7 @@ fn through(buy: bool, limit: &Q, bid: Option<&Q>, ask: Option<&Q>) -> Option<Str
     }
 }
 
-fn spread(bid: Option<&Q>, ask: Option<&Q>) -> Option<String> {
+pub(super) fn spread(bid: Option<&Q>, ask: Option<&Q>) -> Option<String> {
     match (bid, ask) {
         (Some(bid), Some(ask)) => Some(format_ratio(&ask.sub(bid))),
         (Some(_), None) | (None, Some(_)) | (None, None) => None,

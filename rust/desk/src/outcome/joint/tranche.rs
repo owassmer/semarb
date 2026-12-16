@@ -148,6 +148,7 @@ pub(in crate::outcome) fn offer(
     menus: &mut [Menu],
     bankroll: &BankrollState,
     refusals: &mut BTreeMap<String, u64>,
+    admits: impl Fn(&Leg) -> bool,
 ) -> Result<(), String> {
     let mut standing = Vec::new();
     let mut visited = 0;
@@ -175,7 +176,16 @@ pub(in crate::outcome) fn offer(
         for &id in menu.alternatives.baskets() {
             visited += 1;
             match first(&cash, menu, &menu.alternatives[id]) {
-                Ok(Some(a)) => extra.push(a),
+                Ok(Some(a)) => {
+                    let (unit, _) = super::unit_of(&a.legs, &a.lots)?;
+                    if a.legs.iter().chain(&unit).all(&admits) {
+                        extra.push(a);
+                    } else {
+                        *refusals
+                            .entry("tranche: native lot or order conditions".into())
+                            .or_default() += 1;
+                    }
+                }
                 Ok(None) => {}
                 Err(e) => *refusals.entry(format!("tranche: {e}")).or_default() += 1,
             }
@@ -205,7 +215,7 @@ pub(in crate::outcome) fn offer(
 mod tests {
     use super::*;
     use crate::outcome::{
-        menu::{ActKind, RouteLadder},
+        menu::{ActKind, MenuState, RouteLadder},
         tests::{decision::one_take, eth_market},
     };
     use exact::{
@@ -254,6 +264,7 @@ mod tests {
             menu.at,
             None,
         );
+        let state = MenuState::recorded_market(&folded, &listing, &bankroll);
         let inventory = LiquidityInventory::at(&folded, &menu.now);
         let route = |side, price| {
             inventory
@@ -273,7 +284,7 @@ mod tests {
         sell.limit = bid;
         let source = Alternative::orders(
             ActKind::CoupledBasket,
-            vec![buy, sell],
+            vec![buy.in_account("control"), sell.in_account("control")],
             vec![lot.clone(), lot.clone()],
             vec![
                 RouteLadder::single(ask_id, offered.clone()),
@@ -321,7 +332,13 @@ mod tests {
                 }]);
             }
             let mut refusals = BTreeMap::new();
-            offer(std::slice::from_mut(&mut next), &funds, &mut refusals).unwrap();
+            offer(
+                std::slice::from_mut(&mut next),
+                &funds,
+                &mut refusals,
+                |leg| state.admits_take(leg),
+            )
+            .unwrap();
             assert!(refusals.is_empty());
             next
         };
@@ -337,5 +354,6 @@ mod tests {
         assert!(partial.alternatives[2].legs[0].quantity == lot.to_q());
         assert_eq!(read(Q::zero(), Q::zero()).alternatives.len(), 2);
         assert_eq!(read(full, Q::zero()).alternatives.len(), 2);
+        state.check_dispatch(&scoped, &bankroll);
     }
 }

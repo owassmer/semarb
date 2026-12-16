@@ -29,6 +29,22 @@ pub(super) struct Depth {
     representatives: Box<[u64]>,
 }
 
+impl super::Joint {
+    /// Include the entire selected portfolio and all prior reservations
+    /// when asking whether a reverse walk is executable on this cut.
+    pub(in crate::outcome) fn covers_reverse(
+        &self, decision: &super::Decision, inventory: &PortfolioInventory, reverse: &[RouteUse],
+    ) -> Result<bool, String> {
+        let units = decision.changed.iter().map(|&i| (i, decision.units[i].clone())).collect();
+        let armed = self.depth.with_armed(&units)?;
+        let (resources, routes) = capacities(inventory, &armed, reverse).map_err(|e| e.to_string())?;
+        Ok(matches!(
+            check_shared_liquidity(&resources, &routes, &armed, reverse),
+            Verdict::Established { .. }
+        ))
+    }
+}
+
 fn invalid(reason: &str) -> ProposerError {
     ProposerError::InvalidInput(reason.to_owned())
 }

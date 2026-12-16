@@ -857,3 +857,37 @@ fn out_of_band_at_issuance_expires_without_a_second_crossing() {
     reactor.apply(&[sample], 101, |_| panic!()).unwrap();
     assert_eq!(reactor.state(0), Some(State::Expired));
 }
+
+#[test]
+fn earlier_guard_deadline_dispatches_first_with_original_slots() {
+    for prepared in [false, true] {
+        let mut urgent = region();
+        urgent.orders[0].0.client_order_id.push_str("-urgent");
+        urgent.orders[0].1 = Authorization::new(&urgent.orders[0].0, 100).unwrap();
+        urgent.conditions[0].max_age_ns = 2;
+        let sample = Change {
+            key: 1,
+            generation: 7,
+            version: urgent.certificate,
+            cut: 1,
+            observed_ns: 10,
+            observed_wall_ns: 110,
+            value: Some(1),
+        };
+        let urgent_id = urgent.orders[0].0.client_order_id.clone();
+        let mut reactor = Reactor::compile(vec![region(), urgent]).unwrap();
+        if prepared {
+            reactor.prepare();
+        }
+        let mut offered = Vec::new();
+        let mut record = |t: Trigger<'_>| {
+            assert_eq!(t.region == 1, t.orders[0].0.client_order_id == urgent_id);
+            offered.push((t.region, t.deadline_monotonic_ns));
+        };
+        reactor.apply(&[sample, Change { key: 2, ..sample }], 10, &mut record).unwrap();
+        if prepared {
+            reactor.authorize(11, record).unwrap();
+        }
+        assert_eq!(offered, [(1, 12), (0, 22)]);
+    }
+}

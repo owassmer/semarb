@@ -288,7 +288,32 @@ impl Reactor {
                 break;
             }
             self.wake.set(index, (u64::MAX, usize::MAX));
-            self.plans[index].evaluate(now, emit);
+            if !self.plans[index].dirty {
+                self.dirty.push(index);
+            }
+        }
+        // One ready set per atomic update, including simultaneous timer
+        // crossings. Original region indices still bind the prepared sockets.
+        self.dirty.retain(|&idx| {
+            let plan = &mut self.plans[idx];
+            plan.dirty = false;
+            let start = plan.region.valid_from_ns;
+            if self.publication == Publication::Active && now >= start {
+                return plan.state == State::Armed && plan.deadlines.first() > now;
+            }
+            if plan.state == State::Armed && plan.deadlines.first() > start.max(now) {
+                self.wake.set(idx, (start, idx));
+            } else {
+                self.wake.set(idx, (u64::MAX, usize::MAX));
+            }
+            false
+        });
+        self.dirty.sort_unstable_by_key(|&idx| {
+            let plan = &self.plans[idx];
+            (plan.expiry.min(plan.deadlines.first()), idx)
+        });
+        for idx in self.dirty.drain(..) {
+            self.plans[idx].evaluate(now, emit);
         }
     }
 
@@ -409,18 +434,6 @@ impl Reactor {
                     plan.dirty = true;
                     self.dirty.push(idx);
                 }
-            }
-        }
-        for idx in self.dirty.drain(..) {
-            let plan = &mut self.plans[idx];
-            plan.dirty = false;
-            let start = plan.region.valid_from_ns;
-            if self.publication == Publication::Active && now_ns >= start {
-                plan.evaluate(now_ns, &mut emit);
-            } else if plan.state == State::Armed && plan.deadlines.first() > start.max(now_ns) {
-                self.wake.set(idx, (start, idx));
-            } else {
-                self.wake.set(idx, (u64::MAX, usize::MAX));
             }
         }
         self.activate(now_ns, &mut emit);

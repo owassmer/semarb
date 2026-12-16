@@ -805,6 +805,7 @@ fn prepare_at(
         },
     );
     state.inputs.finish(&times.makers);
+    times.dispatch = state.menus.dispatch_order(&scoped, fills);
     let menu = menu_digest(&scoped);
     let obs_law_count = forecast_delta.law_count();
     if let Some((snapshot, _)) = reaction {
@@ -1338,7 +1339,8 @@ fn requests_with_sleeves(
     sleeve_of: &dyn Fn(&Column) -> Sleeve,
     branch: Option<&desk::outcome::observation::ConditionalLaw>,
 ) -> Result<(Vec<OrderRequest>, Vec<SleeveOrderRecord>), String> {
-    let (send, cancel) = orders(joint, decision)?;
+    let (mut send, cancel) = orders(joint, decision)?;
+    times.dispatch.prioritize(&mut send, joint, decision, bankroll, branch.is_some());
     let pred_return = decision_predicted_return(joint, decision);
     let id = |column: usize, leg: usize| {
         let mut h = Sha256::new();
@@ -2330,6 +2332,7 @@ struct InputTimes {
     conditional_only: std::collections::BTreeSet<(String, Key, bool)>,
     clocks: Arc<view::market::MarketClocks>,
     makers: inputs::Touches,
+    dispatch: desk::outcome::menu::DispatchOrder,
 }
 
 struct InputContext<'a> {
@@ -2348,7 +2351,7 @@ impl InputTimes {
     }
 
     fn from_clocks(clocks: Arc<view::market::MarketClocks>) -> Self {
-        Self { latest: None, horizons: [None; 2], clocks, makers: Arc::default(), conditional_only: Default::default() }
+        Self { latest: None, horizons: [None; 2], clocks, makers: Arc::default(), dispatch: Default::default(), conditional_only: Default::default() }
     }
 
     fn book(&self, origin: &str, listing: &Agreement) -> Result<u64, String> {

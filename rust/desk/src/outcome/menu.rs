@@ -38,6 +38,8 @@ pub(super) mod cover;
 pub use admission::AdmissionDelta;
 mod books;
 mod directory;
+mod dispatch;
+pub use dispatch::DispatchOrder;
 mod plan;
 mod scope;
 mod layout;
@@ -1508,7 +1510,7 @@ impl Scoped {
         drop(markets);
         // Structural scope reuse cannot retain a prior cut's buying power
         // or outstanding reservations. Price any smaller tranche as its own act.
-        super::joint::tranche::offer(&mut menus, bankroll, &mut refusals)?;
+        super::joint::tranche::offer(&mut menus, bankroll, &mut refusals, |leg| state.admits_take(leg))?;
         state.publish(&menus, at)?;
         state.worlds.retain_live()?;
         lap("scopes", &mut timing);
