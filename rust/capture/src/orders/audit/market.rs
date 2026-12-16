@@ -1,5 +1,8 @@
 //! Reproduce exercise prices from their source receipts, without a live
 //! catalog or cells file. Walk each increasing prefix once, in cut order.
+#[cfg(test)]
+mod tests;
+
 use std::path::Path;
 
 use exact::num::Q;
@@ -16,6 +19,7 @@ pub(super) struct Replay(Option<Box<Cursor>>);
 struct Cursor {
     reader: TapeReader,
     fold: Fold,
+    endings: intake::lane::ListingEnds,
     run: Option<u64>,
     stream: Option<u64>,
 }
@@ -34,6 +38,7 @@ impl Replay {
                 None => TapeReader::open(dir),
             }.map_err(|err| format!("open market replay at {cut}: {err}"))?;
             self.0 = Some(Box::new(Cursor {
+                endings: intake::lane::ListingEnds::default(),
                 reader, fold: Fold::with_blob_store(blobs.clone()).for_plane(codec::Plane::Market), run: None, stream: None,
             }));
         }
@@ -52,6 +57,12 @@ impl Replay {
                 None
             };
             cursor.fold.take(&env);
+            // Finality may be stated only on the catalog plane. Apply it
+            // at this receipt, across runs, even for an as-yet unseen book.
+            for (registry, code) in cursor.endings.take(&env) {
+                let listing = exact::name::Agreement::of(exact::name::Scoped::of(&registry, &code));
+                cursor.fold.folded_mut().market.retire_ended_listing(&listing);
+            }
         }
         Ok(cursor)
     }
