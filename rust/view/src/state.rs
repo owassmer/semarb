@@ -3739,12 +3739,18 @@ impl View {
         &self,
         listing: &Listing,
     ) -> Result<Option<(&VenueTermRecord, &ContractSpecRule)>, String> {
+        let at = self.current_utc().ok_or("public payout has no recorded time")?;
+        self.public_spec_at(listing, &at)
+    }
+
+    pub fn public_spec_at(
+        &self,
+        listing: &Listing,
+        at: &UtcInstant,
+    ) -> Result<Option<(&VenueTermRecord, &ContractSpecRule)>, String> {
         let code = String::from_utf8_lossy(listing.agreement.id().code());
         let context = build_term_context(&code, Some(listing), &[]);
-        let at = self
-            .current_utc()
-            .ok_or("public payout has no recorded time")?;
-        self.select_contract(listing, &context, &at)
+        self.select_contract(listing, &context, at)
             .map_err(str::to_owned)
     }
 
@@ -3828,12 +3834,11 @@ impl View {
     /// Resolve the contract's published fields at read time. A source
     /// withdrawal or specification correction therefore reaches existing
     /// listings without waiting for a second catalogue download.
-    fn bind_contract_fields(&self, listing: &mut Listing) {
-        let Some(at) = self.current_utc() else { return };
+    fn bind_contract_fields(&self, listing: &mut Listing, at: &UtcInstant) {
         let code = String::from_utf8_lossy(listing.agreement.id().code());
         let context = build_term_context(&code, Some(listing), &[]);
-        self.bind_product_clocks(listing, &context, &at);
-        let Ok(Some((term, spec))) = self.select_contract(listing, &context, &at) else {
+        self.bind_product_clocks(listing, &context, at);
+        let Ok(Some((term, spec))) = self.select_contract(listing, &context, at) else {
             return;
         };
         if spec.settlement_currency.is_none()
@@ -4034,10 +4039,10 @@ impl View {
     /// stated parents by FIFO BFS. Same-agreement disagreements remain visible; only parent
     /// inheritance follows listing -> direct parent -> grandparent precedence.
     fn resolved_listing(&self, raw: &stored::StoredListing) -> Listing {
-        self.resolve_with_lineage(raw).0
+        self.resolve_with_lineage(raw, self.current_utc().as_ref()).0
     }
 
-    fn resolve_with_lineage(&self, raw: &stored::StoredListing) -> (Listing, Vec<Key>) {
+    fn resolve_with_lineage(&self, raw: &stored::StoredListing, at: Option<&UtcInstant>) -> (Listing, Vec<Key>) {
         let (params, records, mut obligations, lineage) = self.inherit(
             self.names.key(raw.agreement),
             raw.params.clone(),
@@ -4052,7 +4057,9 @@ impl View {
             obligations: Vec::new(),
         };
 
-        self.bind_contract_fields(&mut out);
+        if let Some(at) = at {
+            self.bind_contract_fields(&mut out, at);
+        }
         // Identify every referenced external governing source whose version or body is missing.
         for p in &out.params {
             if let ParamValue::Source { source } = &p.value {
@@ -4176,7 +4183,15 @@ impl View {
     /// Resolve the listing and its exact read set in one traversal. Includes
     /// absent parents and references whose fields nearer terms supersede.
     pub fn listing_with_lineage(&self, agreement: &Agreement) -> Option<(Listing, Vec<Key>)> {
-        self.listings.get(&scoped_key(agreement.id())).map(|raw| self.resolve_with_lineage(raw))
+        self.listings.get(&scoped_key(agreement.id())).map(|raw| self.resolve_with_lineage(raw, self.current_utc().as_ref()))
+    }
+
+    pub fn listing_with_lineage_at(&self, agreement: &Agreement, at: &UtcInstant) -> Option<(Listing, Vec<Key>)> {
+        self.listings.get(&scoped_key(agreement.id())).map(|raw| self.resolve_with_lineage(raw, Some(at)))
+    }
+
+    pub fn listing_at(&self, agreement: &Agreement, at: &UtcInstant) -> Option<Listing> {
+        self.listing_with_lineage_at(agreement, at).map(|(listing, _)| listing)
     }
 
     pub fn listing(&self, agreement: &Agreement) -> Option<Listing> {

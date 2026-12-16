@@ -333,7 +333,7 @@ pub struct Menu {
     pub now: exact::instant::UtcInstant,
 }
 
-fn listing_active(view: &View, origin: &str, listing: &Agreement, now: &exact::instant::UtcInstant) -> bool {
+pub(super) fn listing_active(view: &View, origin: &str, listing: &Agreement, now: &exact::instant::UtcInstant) -> bool {
     if view.payout_fix(listing).is_some() {
         return false;
     }

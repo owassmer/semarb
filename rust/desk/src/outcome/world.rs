@@ -699,9 +699,10 @@ fn funded_pool(
     view: &view::View,
     ledger: &view::state::AccountLedger,
     numeraire: &Key,
-    spot_marks: &marks::Bids,
+    spot_marks: &marks::Marks,
+    now: &exact::instant::UtcInstant,
 ) -> Result<(PoolAccount, Q), String> {
-    let domain = intake::clearing::domain(view, ledger)
+    let domain = intake::clearing::domain_at(view, ledger, now)
         .map_err(|reason| format!("clearing domain: {reason}"))?;
     if domain.environment != "production" {
         return Err(format!("clearing environment {}", domain.environment));
@@ -733,7 +734,6 @@ fn funded_pool(
         Q::one()
     } else {
         spot_marks.get(&(ledger.origin.clone(), asset.clone()))
-            .and_then(|rows| rows.last_key_value().map(|(_, price)| price))
             .ok_or("no executable bid in the numeraire")?.clone()
     };
     Ok((PoolAccount {
@@ -790,7 +790,9 @@ impl BankrollState {
         numeraire: Key,
         now: &exact::instant::UtcInstant,
     ) -> Result<Self, String> {
-        BankrollIndex::default().freeze(view, compiler, numeraire, now)
+        let clocks = view::market::MarketClocks::at(&view.market, view.cut_u64());
+        let stamp = view.last_stamp().ok_or("bankroll without a receipt stamp")?;
+        BankrollIndex::default().freeze_at(view, compiler, numeraire, now, stamp.monotonic_ns, &clocks)
     }
 
     fn with_marks(
@@ -798,7 +800,7 @@ impl BankrollState {
         compiler: &mut Compiler,
         numeraire: Key,
         now: &exact::instant::UtcInstant,
-        spot_marks: &marks::Bids,
+        spot_marks: &marks::Marks,
     ) -> Result<Self, String> {
         let mut pools = Vec::new();
         let mut holdings = Vec::new();
@@ -808,7 +810,7 @@ impl BankrollState {
         let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
 
         for (key, ledger) in view.accounts() {
-            match funded_pool(view, ledger, &numeraire, spot_marks) {
+            match funded_pool(view, ledger, &numeraire, spot_marks, now) {
                 Ok((pool, owned)) => {
                     cash_limits.insert(key.clone(), owned);
                     pools.push(pool);
