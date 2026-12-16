@@ -1318,3 +1318,78 @@ fn order_evidence_withdraws_only_the_connected_funding_proof() {
     assert_eq!(map["1"], "11");
     assert!(check(&fold).current());
 }
+
+/// A cash ledger opened by a sourced statement at `opening_ns`, after custody began at
+/// `T0 + 2 s`, with its positions' inventory stated: its pool holds unless a claim withholds it.
+fn opened_with_claim(measured: bool, claim_cut: u64, effective_ns: Option<u64>) -> Folded {
+    let mut view = view::Folded::default();
+    if measured {
+        measured_clock(&mut view, 1, T0);
+    }
+    custody(&mut view, 2, T0 + 2 * SECOND);
+    position_fact(&mut view, 3, PositionFact::Inventory { attestations: vec![] });
+    view.apply(4, at(T0 + 4 * SECOND), &coverage_source().into_event());
+    fact_at(&mut view, 4, AccountFact::AttestationSource { source: coverage_source().version().clone() });
+    stated(&mut view, 4, T0 + 4 * SECOND, "131.0366");
+    // A position resolution states no cash: it is applied only once the fills behind it are
+    // read. None are here, so the claim stays unapplied.
+    view.apply(
+        claim_cut,
+        at(T0 + claim_cut * SECOND),
+        &Event::AccountEvidence {
+            origin: "control".to_owned(),
+            account: "account".to_owned(),
+            asset: usd(),
+            fact: AccountFact::SettlementClaim(Box::new(view::SettlementClaimInput {
+                occurrence_id: 501,
+                record_id: "resolution".to_owned(),
+                posting_id: "res:resolved".to_owned(),
+                listing: Agreement::of(Scoped::of(b"control market", b"resolved")),
+                before_quantity: Q::from_u64(3),
+                after_quantity: Q::zero(),
+                yes_payout: Q::one(),
+                no_payout: Q::zero(),
+                resolution_side: "POSITION_RESOLUTION_SIDE_LONG".to_owned(),
+                effective_at: effective_ns.map(view::terms::utc_from_wall_ns),
+                stated_cash_amount: None,
+            })),
+        },
+    );
+    let ledger = view.account("control", "account", &usd()).expect("cash ledger");
+    assert!(ledger.settlement_claims["res:resolved"].applied_cash.is_none());
+    view
+}
+
+fn withheld_by_claim(view: &View) -> bool {
+    matches!(view.pool_cause("control", "account", &usd()), Some(view::PoolCause::SettlementUnapplied))
+}
+
+/// A venue's history is read after its balances, so a settlement from before custody began
+/// arrives after the opening. The opening already reflects it: it is no condition of the
+/// account, and the balance is fundable from the opening on, without waiting for the fills that
+/// would rebuild its cash (ACCEPTANCE B2). A settlement the opening does not reflect (booked
+/// after its receipt), or that nothing places (booked between custody's start and the opening's
+/// receipt, stated with no instant, or read with no measured clock), still withholds the pool
+/// until its cash is applied.
+#[test]
+fn a_settlement_the_opening_reflects_never_withholds_the_pool_however_late_it_arrives() {
+    let history = opened_with_claim(true, 9, Some(T0 - 3600 * SECOND));
+    assert_eq!(opening(&history), Some(4));
+    assert!(history.pool_cause("control", "account", &usd()).is_none());
+    assert!(matches!(history.check_account_conservation("control", "account"), Verdict::Established { .. }));
+    assert!(matches!(history.check_funded("control", "account", &usd(), &q("131.0366")),
+        Funded::Admits { left } if left.is_zero()));
+    // Received at or before the opening: within it whatever it states, as before.
+    assert!(opened_with_claim(true, 4, Some(T0 + 60 * SECOND)).pool_cause("control", "account", &usd()).is_none());
+
+    let after = opened_with_claim(true, 9, Some(T0 + 6 * SECOND));
+    assert_eq!(opening(&after), Some(4));
+    assert!(withheld_by_claim(&after));
+    assert!(matches!(
+        after.check_account_conservation("control", "account"),
+        Verdict::Rejected { reason: RejectReason::PostingTermMissing }
+    ));
+    assert!(withheld_by_claim(&opened_with_claim(true, 9, Some(T0 + 2 * SECOND + SECOND / 2))));
+    assert!(withheld_by_claim(&opened_with_claim(true, 9, None)));
+    assert!(withheld_by_claim(&opened_with_claim(false, 9, Some(T0 - 3600 * SECOND))));
+}

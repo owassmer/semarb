@@ -6333,7 +6333,7 @@ impl View {
                                 .iter()
                                 .all(|(id, _)| law.posting_linked(self, ledger, id, clock));
                         if ok {
-                            law.refresh_unapplied_claims(ledger);
+                            law.refresh_unapplied_claims(ledger, clock);
                             if let Brought::Fill { trade, order } = &brought {
                                 law.refresh_trade(self, ledger, trade);
                                 law.refresh_order(self, ledger, order);
@@ -6342,7 +6342,7 @@ impl View {
                         ok
                     } else {
                         match &brought {
-                            Brought::Statement => law.statement_received(ledger, cut),
+                            Brought::Statement => law.statement_received(ledger, cut, clock),
                             Brought::Posting(id) => law.posting_received(self, ledger, id, clock),
                             Brought::Link(id) => law.posting_linked(self, ledger, id, clock),
                             Brought::SeparateCommission { trade, posting } => {
@@ -6364,7 +6364,7 @@ impl View {
                             }
                             Brought::SettlementClaim => {
                                 law.seen = law::Seen::of(ledger);
-                                law.refresh_unapplied_claims(ledger);
+                                law.refresh_unapplied_claims(ledger, clock);
                                 true
                             }
                             Brought::Fill { trade, order } => {
