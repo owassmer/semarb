@@ -3837,6 +3837,26 @@ mod plane1_custody_drills {
 
     #[test]
     fn unpinned_enter_pins_via_catalog_admits_on_as_custody_and_shm_cells_guard_cancels_and_audits_supported() {
+        paired_execution(Timing::Frozen);
+    }
+
+    #[test]
+    fn paired_execution_after_take_and_ack_have_folded() {
+        paired_execution(Timing::Folded);
+    }
+
+    #[test]
+    fn paired_execution_after_take_with_contended_renewal() {
+        paired_execution(Timing::Contended);
+    }
+
+    enum Timing {
+        Frozen,
+        Folded,
+        Contended,
+    }
+
+    fn paired_execution(timing: Timing) {
         let dir = scratch("plane1-e2e");
         let _ = fs::remove_dir_all(&dir);
         let (cfg, listener, server_cfg) = seed(&dir);
@@ -4058,6 +4078,10 @@ mod plane1_custody_drills {
         let chain = publication.chain(&writer, cut).expect("decision cut");
 
         // Loopback TLS venue server accepting enters + DELETE guard cancels.
+        // The drill controls whether the first response precedes the second trigger.
+        let (take_seen, on_wire) = mpsc::channel();
+        let (release_take, held) = mpsc::channel();
+        let held = Arc::new(std::sync::Mutex::new(held));
         let (handshake_tx, handshake_rx) = mpsc::channel();
         let (server_lifetime, shutdown) = mpsc::channel::<()>();
         let (cancel_tx, cancel_rx) = mpsc::channel::<(String, Instant)>();
@@ -4076,6 +4100,8 @@ mod plane1_custody_drills {
                 let server_cfg = Arc::clone(&server_cfg);
                 let cancel_tx = cancel_tx.clone();
                 let handshake_tx = handshake_tx.clone();
+                let take_seen = take_seen.clone();
+                let held = Arc::clone(&held);
                 thread::spawn(move || {
                     stream.set_nonblocking(false).expect("blocking");
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -4113,6 +4139,11 @@ mod plane1_custody_drills {
                             Some(s) => s.to_owned(),
                             None => "ord".to_owned(),
                         };
+                        if cid == "p1-take-1" {
+                            take_seen.send(()).unwrap();
+                            held.lock().unwrap().recv_timeout(Duration::from_secs(10))
+                                .expect("rest must arrive before the take ACK");
+                        }
                         let oid = format!("exch-{cid}");
                         let payload = json!({
                             "order_id": oid,
@@ -4244,6 +4275,34 @@ mod plane1_custody_drills {
             view::Exercise { request, reads: Vec::new() }.encode(&mut bytes);
             siblings.push(bytes);
         }
+        let mut rest_req = OrderRequest {
+            client_order_id: "p1-rest-1".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: None,
+            act: Act::Enter {
+                listing: kxka.clone(),
+                intent: OrderIntent::BuyLong,
+                quantity: ratio(2, 1),
+                limit: ratio(48, 100),
+                immediate: false,
+                post_only: true,
+            },
+            deadline_monotonic_ns: 0,
+            decision: Some(view::DecisionRef { menu, chain, alternative: 2, cut }),
+            guards: Vec::new(),
+        };
+        grant["acts"].as_array_mut().unwrap().push(json!({"column": 2}));
+        grant["orders"].as_array_mut().unwrap().push(json!(rest_req.client_order_id));
+        grant["authorizations"].as_array_mut().unwrap().push(json!({
+            "cut": cut, "menu": menu, "chain": chain, "alternative": 2,
+            "client_order_id": rest_req.client_order_id, "pin": rest_req.pin_target(),
+            "request_sha256": tape::blob::sha256_bytes(&encode_order_req(&rest_req)),
+            "expires_monotonic_ns": order.deadline_monotonic_ns,
+        }));
+        let mut rest_template = Vec::new();
+        view::Exercise { request: rest_req.clone(), reads: Vec::new() }.encode(&mut rest_template);
+        siblings.push(rest_template);
+        rest_req.deadline_monotonic_ns = order.deadline_monotonic_ns;
         grant["issuance"] = json!(intake::execution::Issuance {
             cursor: publication.cursor.clone(), content: tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap()),
         });
@@ -4279,7 +4338,7 @@ mod plane1_custody_drills {
         assert!(handshake_rx.try_recv().is_err());
         requests.swap(1, 2);
         let ready = preparation.prepare(&writer, &publication.grants, prepare(requests)).unwrap();
-        assert_eq!(ready.orders, 3);
+        assert_eq!(ready.orders, 4);
         let digest = tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap());
         ready.binding.verify(digest).unwrap();
         let first = ready.binding.policy;
@@ -4298,7 +4357,7 @@ mod plane1_custody_drills {
         let mut restarted = owner.clone();
         restarted.epoch += 1;
         assert!(intake::execution::PolicyBinding::successor(&restarted, Some(first), digest).is_err());
-        // All three authenticated templates start warming before pin checks.
+        // All four authenticated templates start warming before pin checks.
         // Even a failed sibling cannot consume the separate cancellation reserve.
         for _ in 0..2 {
             handshake_rx.recv_timeout(Duration::from_secs(5)).expect("grant TLS fanout");
@@ -4308,7 +4367,7 @@ mod plane1_custody_drills {
         for index in [1, 2] {
             assert!(matches!(publication.grants.lock().unwrap().slot(seq.0, index), Err("grant_not_prepared")));
         }
-        assert_eq!(ready.ready, vec![order.client_order_id.clone()]);
+        assert_eq!(ready.ready, vec![order.client_order_id.clone(), rest_req.client_order_id.clone()]);
         assert!(ready.through > seq.0);
         // A valuation interruption must neither replace the prepared slot
         // nor change the sequence used for the following compact exercise.
@@ -4415,40 +4474,70 @@ mod plane1_custody_drills {
                 "submission refused: grant_witness_changed"
             );
         }
+        let original = publication.grants.lock().unwrap().slot(seq.0, 3).unwrap().clone();
+        let (entered, frozen) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let blocked = ledger.ask(tape::record::Seq(0), move |_| {
+            entered.send(()).unwrap();
+            paused.recv_timeout(Duration::from_secs(10)).expect("trigger blocked behind custody");
+        }).unwrap();
+        frozen.recv_timeout(Duration::from_secs(5)).expect("custody paused");
         let socket = submitter.prepare().expect("connect the prepared slot");
         let trigger_ns = clock::now().monotonic_ns;
-        let take_ack = socket.start(bytes, || clock::now().monotonic_ns < order.deadline_monotonic_ns)
+        let take_reply = socket.start(bytes, || clock::now().monotonic_ns < order.deadline_monotonic_ns)
             .and_then(|frame| frame.finish(|| clock::now().monotonic_ns < order.deadline_monotonic_ns))
-            .expect("submit prepared trigger")
-            .finish().expect("admit against the prebound listing and market");
-        assert!(!take_ack.is_empty(), "take ack: {take_ack:?}");
-        // Dispatch appends the ACK before replying. Fold that committed prefix
-        // before the resting order samples funding on the same account.
-        assert!(ledger
-            .committed(|f| f.view.has_client_order_id("kalshi", "drill-key", "p1-take-1"))
-            .expect("fold custody through the take acknowledgment"));
-
-        // B. Resting post_only order on KXKA (zero book read) + GuardBreach cancel (< 5 ms).
-        let rest_req = OrderRequest {
-            client_order_id: "p1-rest-1".to_owned(),
-            origin: "kalshi".to_owned(),
-            account: None,
-            act: Act::Enter {
-                listing: kxka.clone(),
-                intent: OrderIntent::BuyLong,
-                quantity: ratio(2, 1),
-                limit: ratio(48, 100),
-                immediate: false,
-                post_only: true,
-            },
-            deadline_monotonic_ns: deadline(),
-            decision: None,
-            guards: Vec::new(),
+            .expect("submit prepared trigger");
+        on_wire.recv_timeout(Duration::from_secs(5)).expect("take reached venue while custody paused");
+        let complete_take = || {
+            resume.send(()).unwrap();
+            blocked.wait().unwrap();
+            release_take.send(()).unwrap();
+            let ack = take_reply.finish().expect("admit against the prebound listing and market");
+            assert!(!ack.is_empty(), "take ack: {ack:?}");
         };
-        let rest_ack = submitter
-            .send(&encode_order_req(&rest_req))
-            .expect("resting post_only order must admit");
-        assert!(!rest_ack.is_empty(), "rest ack: {rest_ack:?}");
+        let rest = || {
+            let ack = submitter.send(&encode_order_req(&rest_req))
+                .expect("resting post_only order must admit");
+            assert!(!ack.is_empty(), "rest ack: {ack:?}");
+        };
+        if !matches!(timing, Timing::Frozen) {
+            let held = matches!(timing, Timing::Contended).then(|| publication.grants.lock().unwrap());
+            complete_take();
+            // The client ID alone is present at intent. Read through the
+            // committed ACK and bound the wait even if a retry starves WAL.
+            let through = writer.committed_next();
+            let (folded, reached) = mpsc::channel();
+            let read = ledger.ask(through, move |f| {
+                folded.send(f.view.cut_u64()).unwrap();
+                f.view.has_client_order_id("kalshi", "drill-key", "p1-take-1")
+            }).unwrap();
+            assert!(reached.recv_timeout(Duration::from_secs(5)).expect("ACK fold starved") >= through.0);
+            assert!(read.wait().unwrap());
+            if let Some(guard) = held {
+                assert!(Arc::ptr_eq(&original, guard.slot(seq.0, 3).unwrap()));
+                assert!(original.check().is_err());
+                drop(guard);
+                // No ledger read or publication to wake custody after unlocking.
+                let until = Instant::now() + Duration::from_secs(5);
+                loop {
+                    thread::yield_now();
+                    let current = publication.grants.lock().unwrap();
+                    if !Arc::ptr_eq(&original, current.slot(seq.0, 3).unwrap()) {
+                        break;
+                    }
+                    assert!(Instant::now() < until, "no retry after grant lock contention");
+                }
+            }
+            let refreshed = publication.grants.lock().unwrap().slot(seq.0, 3).unwrap().clone();
+            assert!(!Arc::ptr_eq(&original, &refreshed), "first debit must revise this shared pool");
+            assert!(original.check().is_err());
+            refreshed.check().expect("remaining sibling is independently funded");
+            rest();
+        } else {
+            // No custody progress and no venue response before the second exercise.
+            rest();
+            complete_take();
+        }
 
         let t0 = Instant::now();
         guard_tx
@@ -5448,6 +5537,43 @@ mod order_fast_path_drills {
         let fast_admitted =
             admit_prepared_with_overlay_and_cell(&folded, &[], &prep, &local, None)
                 .expect("direct-byte admit");
+
+        // The very same debit must constrain its sibling on either side
+        // of custody's WAL cut. Leave less than two such debits available.
+        let mut replica = folded.clone();
+        let account = &fast_admitted.account;
+        let unit = exact::name::Asset::of(Scoped::of(b"asset", prep.asset.as_bytes()));
+        let cut = replica.view.cut_u64();
+        let prior = replica.view.funding_revision("kalshi", account).unwrap();
+        let balance = Q::from_u64(100);
+        let debit = fast_admitted.effective_debit.clone();
+        let mut sibling = crate::orders::PendingIntent {
+            seq: cut, origin: "kalshi".into(), account: account.clone(),
+            client_order_id: "independent".into(), asset: unit.clone(),
+            worst_debit: balance.clone(), listing_code: None, position: None, liquidity: None,
+            released: false, acted: false,
+        };
+        let check = |v: &view::Folded, other: &crate::orders::PendingIntent| {
+            admit_prepared_with_overlay_and_cell(v, std::slice::from_ref(other), &prep, &local, None)
+                .map(|admitted| v.view.funding_revision("kalshi", &admitted.account).unwrap())
+        };
+        assert!(matches!(check(&replica, &sibling), Err(err) if err.reason == "insufficient_buying_power"));
+        sibling.worst_debit = balance.sub(&debit);
+        assert!(check(&replica, &sibling).unwrap().current());
+        let stamp = view::Stamp { wall_ns: now.wall_ns, monotonic_ns: now.monotonic_ns };
+        let submit = |client: &str, amount: Q| view::Event::OrderSubmitted {
+            origin: "kalshi".into(), account: account.clone(), client_order_id: client.into(),
+            asset: unit.clone(), worst_debit: amount.clone(), worst_loss: amount,
+            order_intent: None, listing: None, body_sha256: None, body_bytes: 0,
+            governing_term_sources: Vec::new(),
+        };
+        replica.apply(cut + 1, stamp, &submit("independent", sibling.worst_debit.clone()));
+        assert!(!prior.current());
+        let renewed = check(&replica, &sibling).expect("charge the folded intent once");
+        assert!(renewed.current());
+        replica.apply(cut + 2, stamp, &submit("last-unit", debit));
+        assert!(!renewed.current(), "a second commitment must close the refreshed fence");
+        assert!(matches!(check(&replica, &sibling), Err(err) if err.reason == "insufficient_buying_power"));
 
         assert_eq!(fast_admitted.method, legacy_admitted.method);
         assert_eq!(fast_admitted.target, legacy_admitted.target);

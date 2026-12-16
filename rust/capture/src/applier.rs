@@ -360,6 +360,8 @@ struct Started {
 /// The world state the fold holds, for a reader on another thread of this process.
 #[derive(Clone)]
 pub struct Ledger {
+    pub(crate) reservations: Arc<OnceLock<crate::decisions::grants::Shared>>,
+    pub(crate) dirty: Arc<AtomicBool>,
     pub(crate) demand: Arc<OnceLock<mpsc::Sender<crate::feeds::Demand>>>,
     reads: mpsc::Sender<Read>,
     nudge: Nudge,
@@ -873,6 +875,8 @@ fn launch(
         Applier::Custody => ("custody-applier", exact.and_then(|ledger| ledger.cells.clone())),
     };
     let ledger = Ledger {
+        reservations: Arc::default(),
+        dirty: Arc::default(),
         demand: Arc::new(OnceLock::new()),
         reads,
         nudge: tap.nudger(),
@@ -953,7 +957,7 @@ fn apply(
         ),
         Applier::Custody => follow_custody(
             &mut publisher, writer, tap, &asked, lag, &ledger.undecoded, steps, marks,
-            ledger.cells.map(CellMarks::custody), stop,
+            ledger.cells.clone().map(CellMarks::custody), &ledger, stop,
         ),
     };
     drop(asked);
@@ -974,10 +978,23 @@ fn follow_custody(
     mut store: Option<StoreFeed>,
     mut marks: Option<Marks>,
     mut origins: Option<CellMarks>,
+    ledger: &Ledger,
     stop: &StopSignal,
 ) -> Result<(), String> {
     let mut waiting: Vec<Read> = Vec::new();
+    let retry = std::cell::Cell::new(false);
     let answer_custody = |waiting: &mut Vec<Read>, publisher: &Publisher| {
+        retry.set(false);
+        // Only a dependency change schedules a proof refresh.
+        if ledger.dirty.swap(false, Ordering::AcqRel) {
+            if let Some(grants) = ledger.reservations.get() {
+                if !crate::orders::prepare::reconcile(publisher.folded(), grants, &ledger.dirty) {
+                    // Coalesce contention into the next wake, even on a quiet tape.
+                    ledger.dirty.store(true, Ordering::Release);
+                    retry.set(true);
+                }
+            }
+        }
         let taken = publisher.taken();
         if waiting.iter().all(|read| read.through > taken) {
             return;
@@ -1073,7 +1090,20 @@ fn follow_custody(
 
     // 2. Follow live receipts from `tap` (reading from disk on `Taken::Spilled` and rejoining).
     while !stop.is_stopped() {
-        match tap.take() {
+        // Real nudges precede receipts. A self-nudge on every failed lock
+        // would starve the very WAL entries a waiting reader needs.
+        let taken = if retry.get() {
+            let Some(taken) = tap.try_take() else {
+                thread::yield_now();
+                waiting.extend(asked.try_iter());
+                answer_custody(&mut waiting, publisher);
+                continue;
+            };
+            taken
+        } else {
+            tap.take()
+        };
+        match taken {
             Taken::Receipt(env) => {
                 apply_one(&env, true, publisher)?;
                 waiting.extend(asked.try_iter());

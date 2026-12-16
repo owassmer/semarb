@@ -222,7 +222,7 @@ pub fn admit_wire_liquidity_from_cell_decoded(
         view,
         &local_market,
         at,
-        std::iter::once((origin.to_owned(), listing.agreement)).chain(extra.iter().flat_map(
+        std::iter::once((origin.to_owned(), listing.agreement.clone())).chain(extra.iter().flat_map(
             |(_, r)| {
                 r.uses
                     .iter()
@@ -232,8 +232,83 @@ pub fn admit_wire_liquidity_from_cell_decoded(
     );
     let held = reserved_uses_with_extra(view, &inventory, extra)
         .map_err(|e| format!("liquidity_reservation_binding:{e:?}"))?;
-    let (proposed, mut result) = project_decoded(folded, &inventory, origin, wire)?;
-    match check_inventory_uses(&inventory.resources, &inventory.routes, &held, &proposed) {
+    check_cell(view.cut_u64(), &listing.agreement, &inventory, &held, origin, wire, slot, cell)
+}
+
+/// Frozen routing evidence for one native order. Market depth and local
+/// commitments are supplied only at exercise. No custody mailbox is read.
+pub struct PreparedBook {
+    origin: String,
+    listing: Agreement,
+    cut: u64,
+    epoch: u64,
+    book: view::liquidity::PreparedBook,
+}
+
+impl PreparedBook {
+    pub fn bind(
+        folded: &view::Folded,
+        origin: &str,
+        wire: &DecodedOrderWire,
+        at: &UtcInstant,
+    ) -> Result<Self, String> {
+        let state = folded.view.origin_state(origin);
+        if state.in_maintenance {
+            return Err("liquidity_origin_in_maintenance".into());
+        }
+        let listing = folded.view.resolved_listing_by_code(origin, &wire.listing_code)
+            .ok_or("liquidity_listing_unestablished")?.agreement;
+        let book = view::liquidity::PreparedBook::bind(&folded.view, origin, &listing, at)?;
+        Ok(Self {
+            origin: origin.to_owned(), listing, cut: folded.view.cut_u64(), epoch: state.epoch, book,
+        })
+    }
+
+    pub fn current(&self) -> bool {
+        self.book.current()
+    }
+
+    pub fn on_invalidate(&self, dirty: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.book.on_invalidate(dirty);
+    }
+
+    pub fn valid_at(&self, at: &UtcInstant) -> bool {
+        self.book.valid_at(at)
+    }
+
+    pub fn exercise(
+        &self,
+        wire: &DecodedOrderWire,
+        slot: u32,
+        cell: &CellRead,
+        at: &UtcInstant,
+        extra: &[(view::ReserveKey, &RecordedLiquidityReservation)],
+    ) -> Result<(CheckedLiquidity, Option<CellWitness>), String> {
+        if !self.current() || self.listing.id().code() != wire.listing_code.as_bytes() {
+            return Err("liquidity_binding_changed".into());
+        }
+        if cell.epoch != self.epoch {
+            return Err("liquidity_cell_stale_epoch".into());
+        }
+        let market = cell_read_to_market(&self.origin, &self.listing, cell)?;
+        let (inventory, held) = self.book.exercise(&market, at, extra)?;
+        check_cell(self.cut, &self.listing, &inventory, &held, &self.origin, wire, slot, cell)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_cell(
+    cut: u64,
+    listing: &Agreement,
+    inventory: &view::liquidity::LiquidityInventory,
+    held: &[RouteUse],
+    origin: &str,
+    wire: &DecodedOrderWire,
+    slot: u32,
+    cell: &CellRead,
+) -> Result<(CheckedLiquidity, Option<CellWitness>), String> {
+    let (proposed, mut result) = project_decoded(cut, listing, inventory, origin, wire)?;
+    match check_inventory_uses(&inventory.resources, &inventory.routes, held, &proposed) {
         Verdict::Established { .. } => {}
         Verdict::Refuted { .. } => return Err("liquidity_capacity_exceeded".to_owned()),
         Verdict::Rejected { .. } => return Err("liquidity_inventory_rejected".to_owned()),
@@ -255,6 +330,7 @@ pub fn admit_wire_liquidity_from_cell_decoded(
     ))
 }
 
+#[derive(Clone)]
 pub struct CheckedLiquidity {
     pub reservation: RecordedLiquidityReservation,
     pub evidence_seqs: Vec<Seq>,
@@ -316,7 +392,7 @@ pub fn admit_wire_liquidity_with_overlay_decoded(
     let inventory = view::liquidity::LiquidityInventory::for_orders(
         folded,
         at,
-        std::iter::once((origin.to_owned(), listing.agreement)).chain(extra.iter().flat_map(
+        std::iter::once((origin.to_owned(), listing.agreement.clone())).chain(extra.iter().flat_map(
             |(_, r)| {
                 r.uses
                     .iter()
@@ -326,7 +402,7 @@ pub fn admit_wire_liquidity_with_overlay_decoded(
     );
     let held = reserved_uses_with_extra(view, &inventory, extra)
         .map_err(|e| format!("liquidity_reservation_binding:{e:?}"))?;
-    let (proposed, result) = project_decoded(folded, &inventory, origin, wire)?;
+    let (proposed, result) = project_decoded(view.cut_u64(), &listing.agreement, &inventory, origin, wire)?;
     match check_inventory_uses(&inventory.resources, &inventory.routes, &held, &proposed) {
         Verdict::Established { .. } => {}
         Verdict::Refuted { .. } => return Err("liquidity_capacity_exceeded".to_owned()),
@@ -344,15 +420,12 @@ impl CheckedLiquidity {
 /// Bind the native wire to the exact depth that would be consumed. The
 /// callers independently verify it as proposed or already reserved, never both.
 fn project_decoded(
-    folded: &view::Folded,
+    cut: u64,
+    listing: &Agreement,
     inventory: &view::liquidity::LiquidityInventory,
     origin: &str,
     wire: &DecodedOrderWire,
 ) -> Result<(Vec<RouteUse>, CheckedLiquidity), String> {
-    let view = &folded.view;
-    let listing = view
-        .resolved_listing_by_code(origin, &wire.listing_code)
-        .ok_or("liquidity_listing_unestablished")?;
     if wire.post_only {
         // A post-only order may only rest passively (the venue refuses it if it would cross the
         // spread), so it consumes no displayed liquidity and requires no market book read.
@@ -361,7 +434,7 @@ fn project_decoded(
             CheckedLiquidity {
                 reservation: RecordedLiquidityReservation {
                     solicitation: None,
-                    cut: view.cut_u64(),
+                    cut,
                     uses: Vec::new(),
                 },
                 evidence_seqs: Vec::new(),
@@ -369,7 +442,7 @@ fn project_decoded(
         ));
     }
     let mut routes: Vec<_> = inventory
-        .routes_for(origin, &listing.agreement)
+        .routes_for(origin, listing)
         .filter(|r| r.key.side == wire.side)
         .collect();
     routes.sort_by(|a, b| {
@@ -384,13 +457,13 @@ fn project_decoded(
         }
     });
     // A known empty native side is different from missing source coverage or a retired book.
-    if !inventory.has_native_book(origin, &listing.agreement) {
+    if !inventory.has_native_book(origin, listing) {
         return Err("liquidity_authoritative_book_unestablished".to_owned());
     }
     if inventory
         .obligations
         .iter()
-        .any(|gap| gap.origin == origin && gap.listing == listing.agreement)
+        .any(|gap| gap.origin == origin && &gap.listing == listing)
     {
         return Err("liquidity_source_obligation".to_owned());
     }
@@ -476,7 +549,7 @@ fn project_decoded(
     // The reservation cites all liquidity observations it consumes. A socket
     // can have passed the ledger when it supplied those prices. Its evidence
     // ends at the exclusive receipt frontier, independently of the decision.
-    let mut cut = view.cut_u64();
+    let mut cut = cut;
     for used in &recorded {
         let through = used.observation.cut.checked_add(1)
             .ok_or("liquidity_record_sequence_overflow")?;
