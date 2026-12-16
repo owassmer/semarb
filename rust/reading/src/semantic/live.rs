@@ -1367,6 +1367,9 @@ struct Readers {
 
 /// System One's fold: the hypergraph of every listing's reading, kept current per receipt.
 pub struct SystemOne {
+    pub(super) receipts: usize,
+    pub(super) declarations: super::egraph::Work,
+    pub(super) construction_search: super::egraph::Work,
     version: String,
     graph: CredalEGraph,
     term_clock: TermClock,
@@ -1411,6 +1414,9 @@ pub struct SystemOne {
     /// stated two values.
     counts: BTreeMap<(String, String), (u64, u64)>,
     changed_trials: BTreeSet<String>,
+    // A learned fixing is stated beside the graph. Its authority can
+    // change even when a lone claim has no unification edge to update.
+    changed_terms: BTreeSet<ClaimKey>,
     changed_parents: BTreeSet<(String, String)>,
     changed_pools: BTreeSet<String>,
     /// Under each (issuer, agreement): how many of its listings are settled, and how many stated
@@ -1622,6 +1628,9 @@ impl SystemOne {
         }
         Ok(Self {
             version: version.to_owned(),
+            receipts: 0,
+            declarations: Default::default(),
+            construction_search: Default::default(),
             term_clock: TermClock::default(),
             scope_index: BTreeMap::new(),
             graph: CredalEGraph::default(),
@@ -1648,6 +1657,7 @@ impl SystemOne {
             anchors: BTreeMap::new(),
             counts: BTreeMap::new(),
             changed_trials: BTreeSet::new(),
+            changed_terms: BTreeSet::new(),
             changed_parents: BTreeSet::new(),
             changed_pools: BTreeSet::new(),
             stated_under: BTreeMap::new(),
@@ -1866,14 +1876,26 @@ impl SystemOne {
     pub fn track_changes(&mut self) {
         self.graph.track_changes();
         self.changed_trials.clear();
+        self.changed_terms.clear();
         self.changed_parents.clear();
         self.changed_pools.clear();
     }
 
     /// A changed count leaves the feasible rows intact. The indexed
     /// publication can update those authorities without re-solving rows.
-    pub(super) fn take_publication(&mut self) -> Result<super::publication::Patch, String> {
+    pub(super) fn take_publication(
+        &mut self,
+        previous: &super::publication::Delta,
+    ) -> Result<super::publication::Patch, String> {
         let mut scope = self.graph.take_changed();
+        for claim in std::mem::take(&mut self.changed_terms) {
+            let key = (claim.registry.as_bytes().to_vec(), claim.code.as_bytes().to_vec());
+            for row in previous.readings(&key) {
+                if !scope.contains(&row.clause) && row.observation_term != self.observation_term(&claim) {
+                    scope.insert(row.clause.clone());
+                }
+            }
+        }
         self.graph.connected(&mut scope);
         let replacement = match self.lower_changed(&scope) {
             Ok(rows) => rows,
@@ -1909,6 +1931,11 @@ impl SystemOne {
     /// the take, on the claims and factors it restates.
     pub fn take_changed(&mut self) -> Result<(BTreeSet<ClauseId>, LoweredJointRelation), String> {
         let mut scope = BTreeSet::new();
+        for claim in std::mem::take(&mut self.changed_terms) {
+            if let Some(listed) = self.listings.get(&claim) {
+                scope.insert(listed.read.clause()?);
+            }
+        }
         for name in std::mem::take(&mut self.changed_trials) {
             if let Some(c) = self.constructions.get(&name) {
                 for member in &c.members {
@@ -1996,6 +2023,7 @@ impl SystemOne {
         view: &View,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> Result<(), String> {
+        self.receipts += 1;
         self.batch(|one| one.fold_receipt(view, events))
     }
 
@@ -2120,6 +2148,9 @@ impl SystemOne {
         {
             if let Some(cut) = view.cut_u64().checked_sub(1) {
                 if !view.declaration_changed_at(event, cut) {
+                    self.declarations.visited += 1;
+                    self.declarations.unchanged += 1;
+                    self.declarations.reused += 1;
                     return Ok(());
                 }
             }
@@ -2412,6 +2443,7 @@ impl SystemOne {
                 return Err(format!("a listing whose name is not UTF-8: {why:?}"));
             }
         };
+        self.declarations.visited += 1;
         // The listing as the view holds it, made once: read here, and restated with it below.
         let (held, lineage) = match view.listing_with_lineage(agreement) {
             Some((listing, lineage)) => (Some(listing), lineage),
@@ -2441,6 +2473,7 @@ impl SystemOne {
                 None
             }
         };
+        self.declarations.recomputed += 1;
         let mut hidden = BTreeSet::new();
         for ancestor in lineage.into_iter().skip(1) {
             if fresh.as_ref().is_some_and(|read| read.parents.iter().any(|(registry, code)| {
@@ -2468,6 +2501,7 @@ impl SystemOne {
         }
         if let Some(previous) = self.listings.get(&claim) {
             if Some(&previous.read) == fresh.as_ref() {
+                self.declarations.unchanged += 1;
                 if publication_changed {
                     let same = fresh.map(|read| (read, previous.written.clone()));
                     return self.restate_listing(view, agreement, &claim, same, held);
@@ -2475,6 +2509,7 @@ impl SystemOne {
                 return Ok(());
             }
         }
+        self.declarations.invalidated += usize::from(self.listings.contains_key(&claim));
         // The family learns what this listing declares, in place of what it declared before.
         let mut moved: Vec<(String, Vec<(String, String)>)> = Vec::new();
         if let Some(previous) = self.listings.get(&claim) {
@@ -3189,6 +3224,8 @@ impl SystemOne {
         let Some(c) = self.constructions.get_mut(construction) else {
             return Ok(touched);
         };
+        self.construction_search.visited += 1;
+        self.construction_search.recomputed += 1;
         let before: Vec<Program> = c.programs().to_vec();
         c.space = None;
         c.unexplained = None;
@@ -3235,6 +3272,11 @@ impl SystemOne {
             Some(c) => c.programs().to_vec(),
             None => Vec::new(),
         };
+        if before == now {
+            self.construction_search.unchanged += 1;
+        } else {
+            self.construction_search.invalidated += usize::from(!before.is_empty());
+        }
         let changed = self.pool_shift(&pool, &before, &now);
         touched.extend(self.tick_zero_clauses_reading(&pool, &changed)?);
         Ok(touched)
@@ -3556,6 +3598,9 @@ impl SystemOne {
         for claim in self.observed.settle() {
             if let Some(l) = self.listings.get(&claim) {
                 settled.insert(l.read.clause()?);
+                if self.graph.tracking && l.binding.fixing.is_none() {
+                    self.changed_terms.insert(claim);
+                }
             }
         }
         // Re-index changed keys before emitting any edges. Otherwise the

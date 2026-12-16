@@ -1,7 +1,7 @@
 //! Reverse incidence for the decision snapshot. The vectors remain dense for
 //! consumers. Removing a row moves at most one survivor and fixes its indices.
 use super::{
-    egraph::WallAuthority,
+    egraph::{WallAuthority, Work},
     egraph::{
         Allowed, ClaimKey, ClauseId, CoordSpan, JointFactor, LoweredClaim, LoweredJointRelation,
         LoweredReading,
@@ -34,18 +34,40 @@ fn remove<K: Ord, V: Ord>(map: &mut BTreeMap<K, BTreeSet<V>>, key: &K, value: &V
     }
 }
 
-fn patch<T, K: Ord>(
+fn patch<T: PartialEq, K: Ord>(
     index: &mut Rows<K>,
     rows: &mut Vec<T>,
     keys: &BTreeSet<K>,
-    incoming: Vec<T>,
+    mut incoming: Vec<T>,
     owners: impl Fn(&T) -> Vec<K>,
     mut count: impl FnMut(&T, bool),
+    work: &mut Work,
 ) {
-    let gone: BTreeSet<_> = keys
+    let mut gone: BTreeSet<_> = keys
         .iter()
         .flat_map(|k| index.get(k).into_iter().flatten().copied())
         .collect();
+    // One affected component may contain many identical surviving rows.
+    // Keep those slots and their incidence lists. Match at most one old
+    // row per occurrence, preserving multiplicity as well as every field.
+    let before = gone.len();
+    if !gone.is_empty() {
+        incoming.retain(|row| {
+            let existing = owners(row).iter().filter_map(|owner| index.get(owner)).min_by_key(|slots| slots.len())
+                .and_then(|slots| slots.iter().find(|slot| gone.contains(*slot) && rows[**slot] == *row));
+            if let Some(slot) = existing {
+                gone.remove(slot);
+                return false;
+            }
+            true
+        });
+    }
+    let reused = before - gone.len();
+    work.visited += before + incoming.len();
+    work.reused += reused;
+    work.unchanged += reused;
+    work.invalidated += gone.len();
+    work.recomputed += incoming.len();
     for slot in gone.into_iter().rev() {
         let old = rows.swap_remove(slot);
         count(&old, false);
@@ -115,6 +137,16 @@ pub(super) struct Patch {
     pub scope: BTreeSet<ClauseId>,
     pub replacement: LoweredJointRelation,
     pub counts: BTreeMap<String, (u64, u64)>,
+}
+
+impl Work {
+    fn reweight(&mut self, moved: bool) {
+        self.visited += 1;
+        self.invalidated += usize::from(moved);
+        self.recomputed += usize::from(moved);
+        self.reused += usize::from(!moved);
+        self.unchanged += usize::from(!moved);
+    }
 }
 
 fn refresh(authority: &mut WallAuthority, counts: &BTreeMap<String, (u64, u64)>) -> bool {
@@ -214,6 +246,8 @@ impl Delta {
 /// A single writer publishes immutable cuts to concurrent readers.
 #[derive(Default)]
 pub struct Publication {
+    producer: Option<Production>,
+    rows: Work,
     // Receipt coverage advances even when semantic identity does not.
     through: u64,
     totals: Totals,
@@ -226,9 +260,45 @@ pub struct Publication {
     classes: BTreeMap<String, BTreeSet<CoordSpan>>,
 }
 
+struct Production {
+    receipts: usize,
+    declarations: Work,
+    constructions: Work,
+    clauses: Work,
+    factors: Work,
+}
+
+impl Production {
+    fn at(one: &SystemOne) -> Self {
+        Self {
+            receipts: one.receipts,
+            declarations: one.declarations,
+            constructions: one.construction_search,
+            clauses: one.graph().clause_work,
+            factors: one.graph().factor_work.get(),
+        }
+    }
+}
+
 impl Publication {
+    /// Cumulative work through the last successful publication. Difference
+    /// consecutive samples on the same writer for the work between cuts.
+    /// A wire subscriber reports its own projection only. Diagnostics never
+    /// enter evidence, the decision census, or the publication digest.
+    pub fn profile(&self) -> serde_json::Value {
+        let producer = self.producer.as_ref().map(|p| serde_json::json!({
+            "receipts": p.receipts,
+            "declarations": p.declarations.report(),
+            "construction_rebuilds": p.constructions.report(),
+            "clauses": p.clauses.report(),
+            "factor_rows": p.factors.report(),
+        }));
+        serde_json::json!({ "producer": producer, "projection_rows": self.rows.report() })
+    }
+
     pub fn start(one: &mut SystemOne) -> Result<Self, String> {
-        let publication = Self::attach(0, 0, one.lowered()?)?;
+        let mut publication = Self::attach(0, 0, one.lowered()?)?;
+        publication.producer = Some(Production::at(one));
         one.track_changes();
         Ok(publication)
     }
@@ -376,7 +446,7 @@ impl Publication {
             mut scope,
             replacement,
             counts,
-        } = one.take_publication()?;
+        } = one.take_publication(&self.delta)?;
         if !scope.is_empty()
             || counts.keys().any(|kind| {
                 let owner = Owner::Authority(kind.clone());
@@ -393,6 +463,7 @@ impl Publication {
                 self.reweight(&mut scope, &counts);
             }
         }
+        self.producer = Some(Production::at(one));
         Ok(scope)
     }
 
@@ -404,11 +475,12 @@ impl Publication {
             let key = Owner::Authority(kind.clone());
             for &slot in delta.claims.get(&key).into_iter().flatten() {
                 let claim = &mut kept.claims[slot];
-                if claim
+                let moved = claim
                     .basis
                     .as_mut()
-                    .is_some_and(|basis| refresh(basis, counts))
-                {
+                    .is_some_and(|basis| refresh(basis, counts));
+                self.rows.reweight(moved);
+                if moved {
                     scope.insert(claim.clause.clone());
                     changed.insert(claim.claim.clone());
                 }
@@ -423,6 +495,7 @@ impl Publication {
                     for authority in &mut factor.authorities {
                         moved |= refresh(authority, counts);
                     }
+                    self.rows.reweight(moved);
                     if moved {
                         changed.extend(factor.claims.iter().cloned());
                         scope.extend(factor.declared_by.iter().cloned());
@@ -486,7 +559,17 @@ impl Publication {
                     adjust(&mut self.totals.competing, 1, add);
                 }
             },
+            &mut self.rows,
         );
+        // Removing one reading can leave another for the same claim in
+        // its original slot, with no insertion to refresh this lookup.
+        for key in changed.iter() {
+            if !self.clauses.contains_key(key) {
+                if let Some(slot) = delta.claims.get(&Owner::Listing(listing_key(key))).and_then(|slots| slots.iter().find(|slot| &kept.claims[**slot].claim == key)) {
+                    self.clauses.insert(key.clone(), kept.claims[*slot].clause.clone());
+                }
+            }
+        }
         patch(
             &mut delta.factors,
             &mut kept.factors,
@@ -497,6 +580,7 @@ impl Publication {
                 changed.extend(factor.claims.iter().cloned());
                 count_rows(&mut self.totals.factor_rows, factor, add);
             },
+            &mut self.rows,
         );
         patch(
             &mut delta.credal_factors,
@@ -508,6 +592,7 @@ impl Publication {
                 changed.extend(factor.claims.iter().cloned());
                 count_rows(&mut self.totals.credal_factor_rows, factor, add);
             },
+            &mut self.rows,
         );
         patch(
             &mut self.walls,
@@ -516,6 +601,7 @@ impl Publication {
             incoming.walls,
             |w| vec![w.clause.clone()],
             |_, _| {},
+            &mut self.rows,
         );
         patch(
             &mut self.credal_walls,
@@ -524,6 +610,7 @@ impl Publication {
             incoming.credal_walls,
             |w| vec![w.clause.clone()],
             |_, _| {},
+            &mut self.rows,
         );
         patch(
             &mut self.programs,
@@ -532,6 +619,7 @@ impl Publication {
             incoming.normative_programs,
             |(id, _, _)| vec![id.clone()],
             |_, _| {},
+            &mut self.rows,
         );
         let layers = scope.iter().map(|c| String::from(&c.layer)).collect();
         patch(
@@ -548,6 +636,7 @@ impl Publication {
                     self.totals.unlowered.remove(&key);
                 }
             },
+            &mut self.rows,
         );
         for layer in layers {
             for root in self.classes.remove(&layer).into_iter().flatten() {

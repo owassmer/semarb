@@ -359,9 +359,15 @@ fn repeated_and_extended_market_pages_match_cold_reconstruction() -> Result<(), 
         assert!(canonical(kept.snapshot().as_ref().clone()) == canonical(rebuilt));
         assert_eq!(digest, cold.graph().canonical_digest()?);
         let held = kept.snapshot().clone();
+        let before = kept.profile();
         frame(&mut view, &mut one, "kalshi", "rest/markets", &body);
         assert!(kept.update(&mut one)?.is_empty());
         assert!(std::sync::Arc::ptr_eq(&held, kept.snapshot()));
+        let after = kept.profile();
+        assert_eq!(before["projection_rows"], after["projection_rows"]);
+        assert_eq!(before["producer"]["factor_rows"], after["producer"]["factor_rows"]);
+        let skipped = |p: &Value| p["producer"]["declarations"]["reused"].as_u64().unwrap();
+        assert!(skipped(&after) > skipped(&before));
         assert_eq!(one.graph().canonical_digest()?, digest);
     }
     Ok(())
@@ -1954,8 +1960,38 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
     let mut step = |view: &mut view::Folded, one: &mut SystemOne, kept: &mut reading::semantic::publication::Publication, body: Vec<u8>| {
         frame(view, one, "kalshi", "rest/markets", &body);
         check_decision_counts(one);
+        // A scope may contain an unchanged sibling. Independently compare
+        // all its readings and incident factors, retaining each multiplicity
+        // and distinguishing a certified factor from a credal one.
+        let incidence = |relation: &LoweredJointRelation| {
+            use view::encoding::Encoded;
+            let mut by_claim = BTreeMap::<_, Vec<Vec<u8>>>::new();
+            for row in &relation.claims {
+                let mut bytes = vec![0];
+                row.encode(&mut bytes);
+                by_claim.entry(row.claim.clone()).or_default().push(bytes);
+            }
+            for (tag, factors) in [(1, &relation.factors), (2, &relation.credal_factors)] {
+                for factor in factors {
+                    let mut bytes = vec![tag];
+                    factor.encode(&mut bytes);
+                    for claim in &factor.claims {
+                        by_claim.entry(claim.clone()).or_default().push(bytes.clone());
+                    }
+                }
+            }
+            for rows in by_claim.values_mut() {
+                rows.sort_unstable();
+            }
+            by_claim
+        };
         let prior = kept.delta().revision;
+        let before = incidence(kept.snapshot());
         let scope = kept.update(one).expect("the frame's changes");
+        let after = incidence(kept.snapshot());
+        let affected: BTreeSet<_> = before.keys().chain(after.keys())
+            .filter(|key| before.get(*key) != after.get(*key)).cloned().collect();
+        assert_eq!(kept.delta().changed_claims, affected);
         assert_eq!(kept.delta().parent, Some(prior));
         assert_eq!(kept.delta().revision, prior + 1);
         let mut totals = BTreeMap::new();
@@ -1973,9 +2009,6 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
             }
             let key = (claim.claim.registry.as_bytes().to_vec(), claim.claim.code.as_bytes().to_vec());
             assert!(kept.delta().readings(&key).any(|row| std::ptr::eq(row, claim)));
-            if scope.contains(&claim.clause) {
-                assert!(kept.delta().changed_claims.contains(&claim.claim));
-            }
         }
         let current = kept.snapshot();
         let all = || current.factors.iter().chain(&current.credal_factors);
@@ -2072,9 +2105,12 @@ fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart
             let series = serde_json::to_vec(&fixture["series"]).expect("the series reply");
             frame(&mut view, &mut one, "kalshi", "rest/series", &series);
         }
+        let mut kept = reading::semantic::publication::Publication::start(&mut one).unwrap();
         for fixture in &fixtures {
             let event = serde_json::to_vec(&fixture["events_settled"]).expect("the event reply");
             frame(&mut view, &mut one, "kalshi", "rest/events_settled", &event);
+            kept.update(&mut one).unwrap();
+            same_relation(kept.snapshot(), &one.lowered().unwrap()).unwrap();
         }
         one
     };

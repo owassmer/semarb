@@ -943,7 +943,7 @@ pub struct LoweredWall {
 
 /// One claim's reading as lowered: collapsed to one program where every admissible world shows
 /// its alternatives equal, or kept whole with the world that separates two of them.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum LoweredReading {
     Collapsed {
         program: Program,
@@ -956,7 +956,7 @@ pub enum LoweredReading {
 
 /// One claim as the desk reads it: its reading, the certified class of the observation it pays
 /// on (its programs' `underlying`), and what its own texts write in each slot (`slot{k}`).
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LoweredClaim {
     pub claim: ClaimKey,
     pub clause: ClauseId,
@@ -980,7 +980,7 @@ pub struct LoweredClaim {
 /// The joint resolutions a set of claims admits, and what establishes it. Certified authorities
 /// put it in `Γ`; a factor resting on an inferred unification or wall is in `K`, with the counts
 /// its bound is stated from.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct JointFactor {
     /// The clause that declares it, for a factor a declaration states over claims; none for a
     /// factor the claims on one observation yield, which their own clauses state together.
@@ -1444,6 +1444,26 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
 type EdgeKey = (ClauseId, String);
 type ClauseBatch = Vec<(ClauseId, Vec<HyperEdge>)>;
 
+/// Cumulative counts by kind of object. New objects require computation but
+/// invalidate no predecessor. Unchanged includes both reuse and equal results.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Work {
+    pub visited: usize,
+    pub invalidated: usize,
+    pub recomputed: usize,
+    pub unchanged: usize,
+    pub reused: usize,
+}
+
+impl Work {
+    pub fn report(self) -> serde_json::Value {
+        serde_json::json!({
+            "visited": self.visited, "invalidated": self.invalidated,
+            "recomputed": self.recomputed, "unchanged": self.unchanged, "reused": self.reused,
+        })
+    }
+}
+
 /// Provenance-stratified, incrementally maintained Credal E-Graph (`O(|ΔD|)`).
 ///
 /// Beside the clauses it keeps, for every coordinate span, the edges that touch it, and the
@@ -1451,6 +1471,8 @@ type ClauseBatch = Vec<(ClauseId, Vec<HyperEdge>)>;
 /// Only removing a unification requires rebuilding the class that may have split.
 #[derive(Clone, Default)]
 pub struct CredalEGraph {
+    pub(super) clause_work: Work,
+    pub(super) factor_work: std::cell::Cell<Work>,
     clauses: BTreeMap<ClauseId, Vec<HyperEdge>>,
     touching: BTreeMap<CoordSpan, BTreeSet<EdgeKey>>,
     /// The classes certified unifications form, each counting the certified unifications inside
@@ -1477,16 +1499,44 @@ pub struct CredalEGraph {
     changed_seeds: BTreeSet<CoordSpan>,
     /// Whether anyone takes the changes: recorded only from the first take on, so a graph whose
     /// changes nobody takes keeps no second copy of what they touched.
-    tracking: bool,
+    pub(super) tracking: bool,
 }
 
-/// The claims of one factor, in order, each with its clause and that clause's revision.
-type RowsKey = Vec<(ClauseId, u64, ClaimKey)>;
+/// Factor membership and order determine where to look. A different
+/// authority or clause revision alone does not change the feasible rows.
+type RowsKey = Vec<(ClauseId, ClaimKey, String)>;
+type FactorRows = BTreeMap<RowsKey, std::sync::Arc<CertifiedRows>>;
 
-/// A closed component contains every member of each of its factors, including
-/// the first. Use that clause to locate a bucket, and the entire ordered key
-/// to decide whether the rows are reusable.
-type FactorRows = BTreeMap<RowsKey, std::sync::Arc<Result<Allowed, Unlowered>>>;
+struct CertifiedRows {
+    inputs: Vec<RowInput>,
+    result: Result<Allowed, Unlowered>,
+}
+
+// Exactly the dependencies of factor_over. Recheck bindings even when
+// the reading clause is unchanged: a separate clause can state a slot.
+struct RowInput {
+    revision: u64,
+    fixed: Bindings,
+    slots: usize,
+    construction: Option<String>,
+    programs: Vec<Program>,
+}
+
+fn row_programs(claim: &LoweredClaim) -> &[Program] {
+    match (&claim.construction, &claim.reading) {
+        (None, LoweredReading::Collapsed { program }) => std::slice::from_ref(program),
+        _ => &claim.programs,
+    }
+}
+
+impl RowInput {
+    fn matches(&self, claim: &LoweredClaim, revision: u64) -> bool {
+        self.fixed == claim.fixed && (self.revision == revision || (
+            self.slots == claim.slots && self.construction == claim.construction
+                && self.programs == row_programs(claim)
+        ))
+    }
+}
 
 fn hash_mag(h: &mut Sha256, m: &Mag) {
     let n = m.limb_len();
@@ -1992,6 +2042,7 @@ impl CredalEGraph {
         // copied out to compare.
         let mut changed: Vec<(ClauseId, Vec<HyperEdge>)> = Vec::new();
         let mut stated = BTreeSet::new();
+        let mut work = self.clause_work;
         for (clause, mut edges) in deltas {
             if !stated.insert(clause.clone()) {
                 return Err("a clause stated twice in one delta".into());
@@ -2009,11 +2060,17 @@ impl CredalEGraph {
                 Some(old) => *old == edges,
                 None => edges.is_empty(),
             };
-            if !same {
+            work.visited += 1;
+            work.recomputed += 1;
+            if same {
+                work.unchanged += 1;
+            } else {
+                work.invalidated += usize::from(self.clauses.contains_key(&clause));
                 changed.push((clause, edges));
             }
         }
         if changed.is_empty() {
+            self.clause_work = work;
             return Ok(());
         }
         let mut seeds = BTreeSet::new();
@@ -2039,6 +2096,7 @@ impl CredalEGraph {
             self.exchange(previous);
             return Err(why);
         }
+        self.clause_work = work;
         // Publish revision keys only after the entire batch passes. A rejected
         // replacement must leave existing cached factor rows addressable.
         for (clause, _) in previous {
@@ -2617,35 +2675,49 @@ impl CredalEGraph {
             }
             authorities
         };
-        // The rows of a set of claims are a function of the clauses that state them. Where no
-        // domain or binding is given from outside, a set whose clauses stand as they did at the
-        // last lowering keeps the rows found then; the rest are searched, and only this
-        // lowering's sets are kept.
+        // Outer domains and bindings are one-off queries, never published.
         let keep = domain.is_empty() && fixed.is_empty();
         let mut kept: BTreeMap<ClauseId, FactorRows> = BTreeMap::new();
+        let mut work = self.factor_work.get();
         let mut rows_of = |claims: &[LoweredClaim], members: &[usize]| -> Result<Result<Allowed, Unlowered>, String> {
             if !keep {
                 return factor_over(claims, members);
             }
-            let mut key: RowsKey = Vec::with_capacity(members.len());
+            work.visited += 1;
+            let mut key = RowsKey::with_capacity(members.len());
             for &i in members {
                 let c = claims.get(i).ok_or("a claim index past the claims")?;
-                let revision = self.revisions.get(&c.clause).copied().ok_or("a claim of no clause")?;
-                key.push((c.clause.clone(), revision, c.claim.clone()));
+                key.push((c.clause.clone(), c.claim.clone(), c.edge.clone()));
             }
             let (owner, _, _) = key.first().ok_or("a factor without claims")?;
             let rows = kept.entry(owner.clone()).or_default();
-            if let Some(found) = rows.get(&key) {
-                return Ok(found.as_ref().clone());
+            let cached = rows.get(&key).cloned().or_else(|| {
+                self.lowered_rows.borrow().get(owner).and_then(|bucket| bucket.get(&key)).cloned()
+            });
+            if let Some(found) = &cached {
+                if found.inputs.iter().zip(members).all(|(input, &i)| {
+                    let c = &claims[i];
+                    input.matches(c, self.revisions[&c.clause])
+                }) {
+                    work.reused += 1;
+                    work.unchanged += 1;
+                    rows.insert(key, found.clone());
+                    return Ok(found.result.clone());
+                }
+                work.invalidated += 1;
             }
-            let cached = self.lowered_rows.borrow().get(owner)
-                .and_then(|bucket| bucket.get(&key)).cloned();
-            let found = match cached {
-                Some(found) => found,
-                None => std::sync::Arc::new(factor_over(claims, members)?),
-            };
-            let result = found.as_ref().clone();
-            rows.insert(key, found);
+            let result = factor_over(claims, members)?;
+            work.recomputed += 1;
+            work.unchanged += usize::from(cached.is_some_and(|old| old.result == result));
+            let inputs = members.iter().map(|&i| {
+                let c = &claims[i];
+                RowInput {
+                    revision: self.revisions[&c.clause],
+                    fixed: c.fixed.clone(), slots: c.slots,
+                    construction: c.construction.clone(), programs: row_programs(c).to_vec(),
+                }
+            }).collect();
+            rows.insert(key, std::sync::Arc::new(CertifiedRows { inputs, result: result.clone() }));
             Ok(result)
         };
         let mut certified_factors = Vec::new();
@@ -2689,6 +2761,15 @@ impl CredalEGraph {
         for (a, b, _) in &inferred {
             joined.unify(a, b);
         }
+        // File authorities once by the completed partition, preserving their
+        // exact first-appearance order within each connected component.
+        let mut authorities_by_root = BTreeMap::<CoordSpan, Vec<WallAuthority>>::new();
+        for (left, _, authority) in inferred {
+            let list = authorities_by_root.entry(joined.find(&left)).or_default();
+            if !list.contains(&authority) {
+                list.push(authority);
+            }
+        }
         for (root, members) in joined.classes() {
             let idx: Vec<usize> = members
                 .iter()
@@ -2698,12 +2779,7 @@ impl CredalEGraph {
             if members.len() < 2 || idx.len() < 2 {
                 continue;
             }
-            let mut joined_by: Vec<WallAuthority> = Vec::new();
-            for (a, _, authority) in &inferred {
-                if joined.find(a) == root && !joined_by.contains(authority) {
-                    joined_by.push(authority.clone());
-                }
-            }
+            let joined_by = authorities_by_root.remove(&root).ok_or("a joined class without authority")?;
             let authorities = bases(&idx, joined_by);
             match rows_of(&out.claims, &idx)? {
                 Ok(allowed) => out.credal_factors.push(JointFactor {
@@ -2717,6 +2793,7 @@ impl CredalEGraph {
             }
         }
         if keep {
+            self.factor_work.set(work);
             // Commit only after every factor lowered. A withdrawn final member
             // leaves an empty bucket, so remove its old rows even without a replacement.
             let mut cache = self.lowered_rows.borrow_mut();
@@ -3571,6 +3648,60 @@ mod tests {
         assert!(graph.lower_changed(&scope).unwrap().factors.is_empty());
         assert_eq!(graph.lowered_rows.borrow().len(), 1);
         assert!(Arc::ptr_eq(&unchanged, &cached(&graph, "c")));
+    }
+
+    #[test]
+    fn factor_proof_survives_new_authority_but_checks_other_clauses_bindings() {
+        let mut graph = CredalEGraph::default();
+        let shared = span("series", 0, 9);
+        let a = span("a", 10, 12);
+        let b = span("b", 10, 12);
+        let mut first = reading("a", &shared, &a);
+        let second = reading("b", &shared, &b);
+        let values = |value| vec![writes("a", &a, "52"), writes("b", &b, value)];
+        let state = |first: &HyperEdge, value| vec![
+            (clause("a", 0, 60), vec![first.clone()]),
+            (clause("b", 0, 60), vec![second.clone()]),
+            (clause("writer", 0, 60), values(value)),
+        ];
+        let cached = |g: &CredalEGraph| {
+            g.lowered_rows.borrow()[&clause("a", 0, 60)].values().next().unwrap().clone()
+        };
+        let update = |g: &mut CredalEGraph| {
+            let mut scope = g.take_changed();
+            g.connected(&mut scope);
+            g.lower_changed(&scope).unwrap()
+        };
+        graph.apply_clause_deltas(state(&first, "53")).unwrap();
+        let original = graph.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert_eq!(rows_of(&original.factors[0].allowed).len(), 3);
+        let proof = cached(&graph);
+        graph.track_changes();
+        if let HyperEdgeKind::NormativeReading { basis, .. } = &mut first.kind {
+            *basis = Some(WallAuthority::Inferred {
+                reader_version: "revised".into(),
+                kind: "induced".into(),
+                pairs: 68,
+                disagreements: 0,
+            });
+        }
+        graph.apply_clause_delta(clause("a", 0, 60), vec![first.clone()]).unwrap();
+        let reclassified = update(&mut graph);
+        assert!(reclassified.factors.is_empty());
+        assert!(original.factors[0].allowed == reclassified.credal_factors[0].allowed);
+        assert!(Arc::ptr_eq(&proof, &cached(&graph)));
+        assert_eq!(graph.factor_work.get().reused, 1);
+        assert_eq!(graph.factor_work.get().recomputed, 1);
+        graph.apply_clause_delta(clause("writer", 0, 60), values("52")).unwrap();
+        let revised = update(&mut graph);
+        assert_eq!(rows_of(&revised.credal_factors[0].allowed).len(), 2);
+        assert!(!Arc::ptr_eq(&proof, &cached(&graph)));
+        assert_eq!(graph.factor_work.get().invalidated, 1);
+        assert_eq!(graph.factor_work.get().recomputed, 2);
+        let mut cold = CredalEGraph::default();
+        cold.apply_clause_deltas(state(&first, "52")).unwrap();
+        let rebuilt = cold.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert!(revised.credal_factors == rebuilt.credal_factors);
     }
 
     /// Two strikes on one observation admit exactly the rows of an implication: the higher
