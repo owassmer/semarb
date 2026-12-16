@@ -5,6 +5,7 @@ use crate::sparse_portfolio::numerical::Dictionary;
 use exact::sparse::check_sparse_lp;
 
 mod frontier;
+pub(super) use frontier::bounded;
 
 use std::sync::{Arc, Mutex};
 

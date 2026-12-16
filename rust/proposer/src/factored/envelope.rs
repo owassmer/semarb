@@ -877,7 +877,16 @@ fn maximize(p: &FactoredProblem, gradient: &[Q], upper: &[Q]) -> Result<(Vec<Q>,
     let (matrix, b, cost) = reduced.standard(cost);
     let lp = match crate::sparse_portfolio::numerical::checked_face(&matrix, &b, &cost, k, false)? {
         Some(face) => face,
-        None => GrowingMaster::default().solve(&matrix, &b, &cost, k)?,
+        None => {
+            let frontier = funding::bounded(&matrix, &b, &cost)?;
+            if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
+                eprintln!("tangent columns={k} rows={} frontier={}", matrix.rows, frontier.is_some());
+            }
+            match frontier {
+                Some(face) => face,
+                None => GrowingMaster::default().solve(&matrix, &b, &cost, k)?,
+            }
+        }
     };
     let mut proposal = vec![Q::zero(); d.columns];
     for (i, &orig) in cols.old.iter().enumerate() {

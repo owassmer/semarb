@@ -128,9 +128,140 @@ pub(super) fn solve(
     Ok(Some(SparseSolution { primal, dual, objective: checked.primal_objective, pivots: 0 }))
 }
 
+/// Price a bounded tangent with at most one shared draw per column.
+/// Each unary row competes to own the tightest cap. A fraction of that
+/// cap is a unit-weight offer in the same convexity master as funding.
+/// Restore prices to the original rows and check the full LP including
+/// every discarded (weaker) cap before returning an optimum.
+pub(in crate::factored::envelope) fn bounded(
+    a: &SparseMatrix, b: &[Q], c: &[Q],
+) -> Result<Option<SparseSolution>> {
+    let n = a.columns - a.rows;
+    if b.iter().any(Q::is_negative) {
+        return Ok(None);
+    }
+    let mut counts = vec![0usize; a.rows];
+    for e in &a.coefficients {
+        if e.column < n {
+            counts[e.row] += 1;
+        }
+    }
+    let mut master = Rows::default();
+    let mut shared = vec![None; a.rows];
+    for (i, &count) in counts.iter().enumerate() {
+        if count > 1 {
+            shared[i] = Some(master.push(b[i].clone()));
+        }
+    }
+    let resources = master.rhs.len();
+    let mut cap = vec![None; n];
+    let mut draw = vec![None; n];
+    for e in &a.coefficients {
+        let j = e.column;
+        if j >= n {
+            continue;
+        }
+        if let Some(i) = shared[e.row] {
+            if draw[j].replace((i, &e.value)).is_some() {
+                return Ok(None);
+            }
+        } else if e.value.is_positive() {
+            let limit = q_div(&b[e.row], &e.value)?;
+            if cap[j].as_ref().is_none_or(|(old, _)| q_lt(&limit, old)) {
+                cap[j] = Some((limit, e));
+            }
+        }
+    }
+    let Some(caps) = cap.into_iter().collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    let mut cost = Vec::with_capacity(n);
+    for (j, (limit, _)) in caps.iter().enumerate() {
+        check_deadline()?;
+        if let Some((i, value)) = draw[j] {
+            master.add(i, j, value.mul(limit));
+        }
+        let row = master.push(Q::one());
+        master.add(row, j, Q::one());
+        cost.push(c[j].mul(limit));
+    }
+    let (matrix, rhs, cost) = master.standard(cost);
+    let Some(face) = solve(&matrix, &rhs, &cost, resources)? else {
+        return Ok(None);
+    };
+    let mut primal = vec![Q::zero(); a.columns];
+    let mut dual = vec![Q::zero(); a.rows];
+    for (i, index) in shared.into_iter().enumerate() {
+        if let Some(r) = index {
+            dual[i] = face.dual[r].clone();
+        }
+    }
+    for (j, (limit, owner)) in caps.into_iter().enumerate() {
+        primal[j] = face.primal[j].mul(&limit);
+        // Recover the price even for a zero cap, where dividing the
+        // unit-weight price by the maximum possible draw is undefined.
+        let reduced = match draw[j] {
+            Some((i, value)) => c[j].sub(&face.dual[i].mul(value)),
+            None => c[j].clone(),
+        };
+        if reduced.is_negative() {
+            dual[owner.row] = q_div(&reduced, &owner.value)?;
+        }
+    }
+    primal[n..].clone_from_slice(b);
+    for e in &a.coefficients {
+        if e.column < n {
+            primal[n + e.row] = primal[n + e.row].sub(&e.value.mul(&primal[e.column]));
+        }
+    }
+    let checked = verdict_to_result(check_sparse_lp(a, b, c, &primal, &dual))?;
+    if !checked.gap.is_zero() || checked.primal_objective != face.objective {
+        return Err(invalid("bounded tangent certificate disagrees with frontier"));
+    }
+    Ok(Some(SparseSolution { primal, dual, objective: checked.primal_objective, pivots: 0 }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tangent_restores_tight_caps_and_signed_draws_before_certifying() {
+        let one = Q::one();
+        let two = Q::from_u64(2);
+        let three = Q::from_u64(3);
+        let mut rows = Rows::default();
+        // Freeing one unit adds two to the first budget. A second,
+        // tighter cap consumes two at a time on the highest-return leg.
+        let first = rows.push(three.clone());
+        let second = rows.push(one.clone());
+        rows.add(first, 0, two.neg());
+        rows.add(first, 1, two.clone());
+        rows.add(first, 2, two.clone());
+        rows.add(second, 3, two.clone());
+        rows.add(second, 4, one.clone());
+        let tight = rows.push(three.clone());
+        rows.add(tight, 1, two.clone());
+        for (j, limit) in [one.clone(), three.clone(), three.clone(),
+                           two.clone(), Q::zero(), two.clone()].into_iter().enumerate() {
+            let row = rows.push(limit);
+            rows.add(row, j, one.clone());
+        }
+        let cost = vec![one.clone(), Q::from_u64(5).neg(), two.neg(),
+                        two.neg(), three.neg(), one.neg()];
+        let (mut a, b, c) = rows.standard(cost);
+        let face = bounded(&a, &b, &c).unwrap().unwrap();
+        let direct = GrowingMaster::default().solve(&a, &b, &c, 6).unwrap();
+        assert!(face.objective == direct.objective);
+        assert!(face.primal[0] == one && face.primal[2] == one);
+        assert!(face.primal[1] == q_div(&three, &two).unwrap());
+        assert!(face.primal[3] == q_div(&one, &two).unwrap());
+        assert!(face.primal[4].is_zero() && face.primal[5] == two);
+        assert!(face.dual[tight].is_negative());
+        // An additional shared incidence couples the two budgets.
+        a.coefficients.insert(3, SparseCoefficient { row: first, column: 3, value: one });
+        assert!(bounded(&a, &b, &c).unwrap().is_none());
+    }
 
     #[test]
     fn credits_fractional_draws_and_cross_resource_links() {
