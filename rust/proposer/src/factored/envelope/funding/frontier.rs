@@ -5,7 +5,8 @@
 //! A credit is a negative draw, so start at the leftmost vertex even
 //! when that vertex costs money. Multi-resource blocks need the joint LP.
 use super::*;
-use crate::qmath::q_cmp;
+use crate::qmath::{cmp_to_ordering, q_cmp};
+use exact::num::{Int, Sign};
 use std::collections::BTreeMap;
 
 struct Vertex {
@@ -14,11 +15,42 @@ struct Vertex {
     cost: Q,
 }
 
+// Only the marginal edge contributes a resource price. Order the other
+// slopes by exact cross products without reducing each quotient to lowest
+// terms. Widths are strictly positive after equal draws have been merged.
+struct Slope {
+    numer: Int,
+    denom: PosMag,
+}
+
+impl Slope {
+    fn of(rise: Q, width: &Q) -> Result<Self> {
+        let Q::Of { sign: Sign::Pos, size: run } = width else {
+            return Err(invalid("nonpositive funding edge width"));
+        };
+        Ok(match rise {
+            Q::Zero => Self { numer: Int::Zero, denom: PosMag::one() },
+            Q::Of { sign, size } => Self {
+                numer: Int::Of { sign, mag: size.numer().mul(run.denom()) },
+                denom: size.denom().mul(run.numer()),
+            },
+        })
+    }
+
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let scale = |x: &Int, k: &PosMag| match x {
+            Int::Zero => Int::Zero,
+            Int::Of { sign, mag } => Int::Of { sign: *sign, mag: mag.mul(k) },
+        };
+        cmp_to_ordering(scale(&self.numer, &other.denom).compare(&scale(&other.numer, &self.denom)))
+    }
+}
+
 struct Edge {
     from: usize,
     to: usize,
     width: Q,
-    slope: Q,
+    slope: Slope,
 }
 
 fn hull(mut vertices: Vec<Vertex>) -> Result<(Vertex, Vec<Edge>)> {
@@ -29,8 +61,8 @@ fn hull(mut vertices: Vec<Vertex>) -> Result<(Vertex, Vec<Edge>)> {
     for point in vertices {
         while let Some(last) = chain.last() {
             let width = point.draw.sub(&last.draw);
-            let slope = q_div(&point.cost.sub(&last.cost), &width)?;
-            if edges.last().is_none_or(|edge| q_lt(&edge.slope, &slope)) {
+            let slope = Slope::of(point.cost.sub(&last.cost), &width)?;
+            if edges.last().is_none_or(|edge| edge.slope.cmp(&slope).is_lt()) {
                 edges.push(Edge { from: last.column, to: point.column, width, slope });
                 break;
             }
@@ -55,6 +87,7 @@ fn select<'a>(
     b: &[Q],
     c: &[Q],
     resources: usize,
+    caps: Option<&[(Q, &SparseCoefficient)]>,
 ) -> Result<Option<Selection<'a>>> {
     let native = a.columns - a.rows;
     let mut draw = vec![None; native];
@@ -87,9 +120,30 @@ fn select<'a>(
     let mut primal = vec![Q::zero(); a.columns];
     for (row, (resource, mut offers)) in groups {
         check_deadline()?;
+        // A bounded column has just one nonzero offer. Multiplying both
+        // coordinates by its cap changes only the width, never the slope.
+        let scale = if let Some(caps) = caps {
+            let [offer] = offers.as_slice() else {
+                return Err(invalid("multiple offers for one tangent cap"));
+            };
+            let limit = &caps[offer.column].0;
+            if limit.is_zero() {
+                primal[native + row] = Q::one();
+                continue;
+            }
+            Some(limit)
+        } else {
+            None
+        };
         // The convexity slack itself is the zero offer.
         offers.push(Vertex { column: native + row, draw: Q::zero(), cost: Q::zero() });
-        let (start, edges) = hull(offers)?;
+        let (mut start, mut edges) = hull(offers)?;
+        if let Some(limit) = scale {
+            start.draw = start.draw.mul(limit);
+            for edge in &mut edges {
+                edge.width = edge.width.mul(limit);
+            }
+        }
         primal[start.column] = Q::one();
         if let Some(i) = resource {
             remaining[i] = remaining[i].sub(&start.draw);
@@ -99,18 +153,18 @@ fn select<'a>(
     let mut dual = vec![Q::zero(); a.rows];
     for (resource, mut edges) in markets {
         check_deadline()?;
-        edges.sort_by(|a, b| q_cmp(&a.slope, &b.slope));
+        edges.sort_by(|a, b| a.slope.cmp(&b.slope));
         let cash = &mut remaining[resource];
         for edge in edges {
-            if !edge.slope.is_negative() {
+            let Int::Of { sign: Sign::Neg, mag } = edge.slope.numer else {
                 break;
-            }
+            };
             if q_lt(cash, &edge.width) {
                 let fraction = q_div(cash, &edge.width)?;
                 primal[edge.from] = Q::one().sub(&fraction);
                 primal[edge.to] = fraction;
                 *cash = Q::zero();
-                dual[resource] = edge.slope;
+                dual[resource] = PosQ::of(mag, edge.slope.denom).to_q().neg();
                 break;
             }
             primal[edge.from] = Q::zero();
@@ -128,7 +182,7 @@ pub(super) fn solve(
     c: &[Q],
     resources: usize,
 ) -> Result<Option<SparseSolution>> {
-    let Some(Selection { draw, primal, mut dual }) = select(a, b, c, resources)? else {
+    let Some(Selection { draw, primal, mut dual }) = select(a, b, c, resources, None)? else {
         return Ok(None);
     };
     let native = a.columns - a.rows;
@@ -196,18 +250,16 @@ pub(in crate::factored::envelope) fn bounded(
     let Some(caps) = cap.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
-    let mut cost = Vec::with_capacity(n);
-    for (j, (limit, _)) in caps.iter().enumerate() {
+    for (j, debit) in draw.iter().enumerate() {
         check_deadline()?;
-        if let Some((i, value)) = draw[j] {
-            master.add(i, j, value.mul(limit));
+        if let Some((i, value)) = *debit {
+            master.add(i, j, value.clone());
         }
         let row = master.push(Q::one());
         master.add(row, j, Q::one());
-        cost.push(c[j].mul(limit));
     }
-    let (matrix, rhs, cost) = master.standard(cost);
-    let Some(face) = select(&matrix, &rhs, &cost, resources)? else {
+    let (matrix, rhs, cost) = master.standard(c[..n].to_vec());
+    let Some(face) = select(&matrix, &rhs, &cost, resources, Some(&caps))? else {
         return Ok(None);
     };
     let mut primal = vec![Q::zero(); a.columns];
@@ -219,6 +271,11 @@ pub(in crate::factored::envelope) fn bounded(
     }
     for (j, (limit, owner)) in caps.into_iter().enumerate() {
         primal[j] = face.primal[j].mul(&limit);
+        // A slack cap must have zero price. The original sparse check
+        // still certifies every column against all its resource costs.
+        if primal[j] != limit {
+            continue;
+        }
         // Recover the price even for a zero cap, where dividing the
         // unit-weight price by the maximum possible draw is undefined.
         let reduced = match draw[j] {
@@ -245,6 +302,26 @@ pub(in crate::factored::envelope) fn bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_order_agrees_with_reduced_ratios_including_equal_slopes() {
+        let half = q_div(&Q::one(), &Q::from_u64(2)).unwrap();
+        let tiny = q_div(&Q::one(), &Q::from_u64(u64::MAX)).unwrap();
+        let rises = [tiny.neg(), Q::one().neg(), half.neg(), Q::zero(), half.clone(), Q::one(), tiny.clone()];
+        let widths = [tiny, half, Q::one(), Q::from_u64(2)];
+        let mut cases = Vec::new();
+        for rise in rises {
+            for width in &widths {
+                cases.push((Slope::of(rise.clone(), width).unwrap(), q_div(&rise, width).unwrap()));
+            }
+        }
+        for (left, a) in &cases {
+            for (right, b) in &cases {
+                assert_eq!(left.cmp(right), q_cmp(a, b));
+            }
+        }
+        assert!(Slope::of(Q::one(), &Q::zero()).is_err());
+    }
 
     #[test]
     fn tangent_restores_tight_caps_and_signed_draws_before_certifying() {
