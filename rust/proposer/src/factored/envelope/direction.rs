@@ -461,9 +461,13 @@ fn certify(
     upper: &[Q],
     terms: u64,
     law: &Support,
-    change: Direction,
+    mut change: Direction,
 ) -> Result<Option<(WorstCase, Allocation)>> {
     let d = &p.domain;
+    let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+    let start = std::time::Instant::now();
+    let before = change.multipliers.iter().filter(|v| !v.is_zero()).count();
+    support::restrict_prices(d, hold, &change.units, &mut change.multipliers);
     let trial = Trial::project(d, hold, &change)?;
     let local_hold;
     let (domain, held, mut units, multipliers) = match &trial {
@@ -478,6 +482,11 @@ fn certify(
         }
         None => (d.as_ref(), hold, change.units, change.multipliers),
     };
+    if profile {
+        eprintln!("direction_trial nonzero={} prices_before={before} retained={} columns={} terms={}",
+            units.iter().filter(|v| !v.is_zero()).count(), multipliers.iter().filter(|x| !x.is_zero()).count(),
+            domain.columns, domain.scopes.iter().map(|s| s.terms.len()).sum::<usize>());
+    }
     let marginal = change.marginal;
     let (held_low, held_high) = wealth_range(domain, held);
     let mut scale = Q::one();
@@ -489,12 +498,25 @@ fn certify(
             // The secant from the incumbent to a win discounts that win;
             // a loss is charged at the steeper left derivative. A dual
             // that overstates either term fails the original separation.
+            // Enclose proposed secants on the tangent grid. All quantities,
+            // cash flows and the check of actual wealth coverage remain exact.
+            let precision = u32::try_from(terms).map_err(|_| invalid("direction precision"))?.checked_mul(2)
+                .ok_or_else(|| invalid("direction precision overflow"))?;
+            let mut grid = super::super::two_to(precision);
+            let lo = loop {
+                let lower = crate::qmath::q_floor_on_grid(&lo, &grid);
+                if lower.is_positive() { break lower }
+                grid = grid.mul(&grid);
+            };
+            let floor = |v: &Q| crate::qmath::q_floor_on_grid(v, &grid);
+            let ceil = |v: &Q| floor(&v.neg()).neg();
+            let hi = ceil(&hi);
             let factor = q_div(&scale, &hi)?;
             let target = marginal.mul(&factor);
             let mut knots = vec![
                 lo.clone(),
-                held_low.max(&lo).min(&hi),
-                held_high.max(&lo).min(&hi),
+                floor(&held_low).max(&lo).min(&hi),
+                ceil(&held_high).max(&lo).min(&hi),
                 hi.clone(),
             ];
             knots.dedup();
@@ -519,7 +541,13 @@ fn certify(
             };
             loop {
                 check_deadline()?;
+                if profile {
+                    eprintln!("certifying pieces={} seconds={}", dual.breakpoints.len() - 1, start.elapsed().as_secs_f64());
+                }
                 let gain = verdict_to_result(same_law_lower(domain, &units, held, &dual))?;
+                if profile {
+                    eprintln!("certified positive={} seconds={}", gain.is_positive(), start.elapsed().as_secs_f64());
+                }
                 if gain.is_positive() {
                     let restored;
                     let proposed = if let Some(t) = &trial {

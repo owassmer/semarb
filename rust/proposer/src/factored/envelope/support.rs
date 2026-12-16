@@ -135,6 +135,25 @@ fn components(d: &FactoredDomain, funding: Option<&SparseMatrix>) -> Vec<Compone
     groups.into_values().collect()
 }
 
+// A feasible marginal on a disconnected component with constant wealth
+// bounds the dual contribution there by zero. Setting its prices to zero
+// attains that bound. Keep each whole joint predicate and all held risk.
+pub(super) fn restrict_prices(d: &FactoredDomain, hold: &[Q], units: &[Q], multipliers: &mut [Q]) {
+    for group in components(d, None) {
+        let exposed = group.scopes.iter().any(|&s| {
+            let scope = &d.scopes[s];
+            scope.base.iter().any(|x| !x.is_zero())
+                || scope.continuation.iter().any(|x| !x.is_zero())
+                || scope.legs.iter().any(|leg| !hold[leg.column].is_zero() || !units[leg.column].is_zero())
+        });
+        if !exposed {
+            for row in group.rows {
+                multipliers[row] = Q::zero();
+            }
+        }
+    }
+}
+
 impl Component {
     fn domain(&self, d: &FactoredDomain) -> FactoredDomain {
         let row = |r| {

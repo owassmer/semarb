@@ -193,12 +193,24 @@ impl Block {
 
 /// Only a stationary result uses duals. Positive proposals must pass
 /// exact same-law separation and funding checks after integer rounding.
+#[derive(Clone)]
 pub(super) struct DirectionPrice {
     pub primal: Vec<Q>,
     pub dual: Vec<Q>,
     pub objective: Q,
     pub pivots: usize,
 }
+
+struct JointPrice {
+    a: SparseMatrix,
+    b: Vec<Q>,
+    c: Vec<Q>,
+    native: usize,
+    resources: usize,
+    price: DirectionPrice,
+}
+
+static JOINT: Mutex<Option<std::sync::Arc<JointPrice>>> = Mutex::new(None);
 
 pub(super) fn solve(
     a: &SparseMatrix,
@@ -208,6 +220,21 @@ pub(super) fn solve(
     resources: usize,
 ) -> Result<Option<DirectionPrice>> {
     let start = std::time::Instant::now();
+    check_deadline()?;
+    let prior = match JOINT.try_lock() {
+        Ok(saved) => saved.clone(),
+        Err(_) => None,
+    };
+    if let Some(saved) = prior.filter(|old| old.native == n && old.resources == resources
+        && old.b == b && old.c == c && old.a == *a)
+    {
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!("funding_work joint_reused=1 blocks_visited=0 recomputed=0 pivots=0");
+        }
+        let mut price = saved.price.clone();
+        price.pivots = 0;
+        return Ok(Some(price));
+    }
     let Partition { shared, mut blocks } = partition(a, b, c, n, resources);
     let paths = support::Previous::take(&PATHS, blocks.len());
     let m = shared.len();
@@ -397,12 +424,15 @@ pub(super) fn solve(
             });
         }
     }
-    Ok(Some(DirectionPrice {
-        primal,
-        dual,
-        objective,
-        pivots: pivots + master_pivots,
-    }))
+    let price = DirectionPrice { primal, dual, objective, pivots: pivots + master_pivots };
+    let saved = std::sync::Arc::new(JointPrice {
+        a: a.clone(), b: b.to_vec(), c: c.to_vec(), native: n, resources, price: price.clone(),
+    });
+    let _old = match JOINT.try_lock() {
+        Ok(mut slot) => slot.replace(saved),
+        Err(_) => None,
+    };
+    Ok(Some(price))
 }
 
 #[cfg(test)]
