@@ -298,3 +298,67 @@ fn a_sparse_checkpoint_is_due_by_receipts_and_restarts_at_its_step() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// A sparse plane opens at a frontier its store proves complete, not at its last step: the
+/// carried checkpoint states the frontier, and the plane opens through the last step before
+/// it, whatever receipts without a step lie between. Before every kept checkpoint, or at
+/// receipt 0, there is nothing to open.
+#[test]
+fn a_sparse_plane_opens_through_the_frontier_its_store_proves() {
+    use intake::{bus::Publisher, lifecycle, ops};
+    use std::num::NonZeroU64;
+    use tape::record::{Direction, Record, Seq};
+    let (payload, _) = open_book();
+    let event = codec::declared_frame("polymarket-us", "ws/markets", "", 303, &payload).unwrap()
+        .into_iter().find(|event| matches!(event, view::Event::LifecycleSignal { .. })).unwrap();
+    for keep in [ops::Keep::Every, ops::Keep::Newest] {
+        let dir = std::env::temp_dir().join(format!("sparse-frontier-{}-{}", std::process::id(), tape::clock::now().monotonic_ns));
+        let mut store = ops::Store::open_dir(&dir, 0).unwrap();
+        store.keep(keep);
+        let mut publisher = Publisher::new(Fold::declared().unwrap().for_plane(Plane::Catalog));
+        let every = NonZeroU64::new(10).unwrap();
+        assert_eq!(ops::covered(&dir).unwrap(), None);
+        let mut chains = std::collections::BTreeMap::new();
+        for seq in 0..20 {
+            let record = if seq == 2 || seq == 11 {
+                lifecycle::encode_record(303, seq - 1, &event)
+            } else {
+                Record::Frame {
+                    stream_id: 303, origin: "polymarket-us".into(), channel: "ws/markets".into(),
+                    account: String::new(), direction: Direction::In, kind: 1, payload: payload.clone(),
+                }
+            };
+            let env = Envelope { seq: Seq(seq), stamp: tape::clock::Stamp { wall_ns: seq, monotonic_ns: seq }, record };
+            if let Some(step) = publisher.take(&env).unwrap() {
+                let count = ops::Counted::of(publisher.fold().count(), &step.step.receipt);
+                store.append(&step, count).unwrap();
+                chains.insert(seq, publisher.chain());
+            }
+            if publisher.taken().is_multiple_of(every.get()) {
+                let mut carried = Vec::new();
+                publisher.fold().carried(&mut carried).unwrap();
+                store.carry_through(&publisher.chain(), &carried, publisher.taken()).unwrap();
+                ops::advance(&dir, None, every, keep, &mut |_| {}).unwrap();
+                assert_eq!(ops::covered(&dir).unwrap(), Some(publisher.taken()));
+            }
+        }
+        // Proved through 20, last step 11: opened through 11, linked to its chain.
+        let opened = ops::open_through(&dir, None, 20).unwrap().expect("a checkpoint before 20");
+        assert_eq!(opened.replica.next(), 12);
+        assert_eq!(opened.replica.chain(), Some(chains[&11]));
+        // A frontier just past a step opens through that step and no further.
+        let opened = ops::open_through(&dir, None, 12).unwrap().expect("a checkpoint before 12");
+        assert_eq!((opened.replica.next(), opened.replica.chain()), (12, Some(chains[&11])));
+        // Between the two steps: only a store that kept the older checkpoint can open there.
+        match keep {
+            ops::Keep::Every => {
+                let opened = ops::open_through(&dir, None, 11).unwrap().expect("the checkpoint at 2");
+                assert_eq!((opened.replica.next(), opened.replica.chain()), (3, Some(chains[&2])));
+            }
+            ops::Keep::Newest => assert!(ops::open_through(&dir, None, 11).unwrap().is_none()),
+        }
+        assert!(ops::open_through(&dir, None, 0).unwrap().is_none());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

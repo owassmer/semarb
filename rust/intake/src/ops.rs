@@ -1654,6 +1654,43 @@ pub fn open_at(dir: &Path, blobs: Option<BlobStore>, at: u64, paired: Option<&[u
     Ok(Some(Opened { replica, checkpoint, steps }))
 }
 
+/// The exclusive receipt frontier the store `dir` proves complete: its newest carried
+/// checkpoint's, before which the publisher passed every receipt and stored every step it
+/// published. A plane's last step can be far before it. `None` for a store with no carried
+/// checkpoint.
+pub fn covered(dir: &Path) -> Result<Option<u64>, RestoreError> {
+    let Some((_, path)) = carried_checkpoints(dir)?.into_iter().last() else {
+        return Ok(None);
+    };
+    let (checkpoint, _, _) = read_checkpoint(&path)?;
+    Ok(Some(checkpoint.mark.through))
+}
+
+/// The publisher's history through every receipt before `frontier`, from the store `dir`: its
+/// newest checkpoint before the frontier, carried through each stored step before it. Unlike
+/// [`open_at`], no step need sit just before the frontier, so two sparse planes open at one
+/// frontier each proves complete ([`covered`]), and the slower store cannot leave a step unread.
+/// `None` where the store holds no checkpoint before the frontier.
+pub fn open_through(dir: &Path, blobs: Option<BlobStore>, frontier: u64) -> Result<Option<Opened>, RestoreError> {
+    let Some(at) = frontier.checked_sub(1) else {
+        return Ok(None);
+    };
+    let Some((checkpoint, _)) = checkpoints(dir)?.into_iter().rev().find(|(cut, _)| *cut <= at) else {
+        return Ok(None);
+    };
+    // The last step before the frontier: open_at carries the replica to exactly that step.
+    let mut last = checkpoint;
+    let mut records = Records::open_from(dir, "ledger", checkpoint)?;
+    while let Some((bytes, _)) = records.next_record()? {
+        let cut = ledger_cut(&bytes).map_err(|err| invalid(format!("a ledger record: {err}")))?;
+        if cut >= frontier {
+            break;
+        }
+        last = last.max(cut);
+    }
+    open_at(dir, blobs, last, None)
+}
+
 /// The receipt of the last whole record of the store `dir`'s ledger stream: one less than the
 /// receipts it holds. `None` for a store that holds none.
 fn stored_end(dir: &Path) -> io::Result<Option<u64>> {
