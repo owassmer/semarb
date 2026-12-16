@@ -758,6 +758,24 @@ impl EconomicState {
     }
 }
 
+/// A refused order input names its venue, what carries its clock (the book's
+/// capture connection, the book's own stamp, or a quote) and how long that
+/// clock had been quiet at the read, in whole-second powers of two. The
+/// funnel then tells a quiet book on a live connection from a dead one.
+fn input_refusal(why: String, origin: &str, carrier: &str, quiet_ns: Option<u64>) -> String {
+    let quiet = match quiet_ns {
+        Some(ns) => {
+            let secs = Duration::from_nanos(ns).as_secs();
+            match 1u64.checked_shl(u64::BITS - secs.leading_zeros()) {
+                Some(bound) => format!("quiet under {bound} s"),
+                None => format!("quiet {secs} s"),
+            }
+        }
+        None => "no clock".to_owned(),
+    };
+    format!("{why} at {origin}, {carrier}, {quiet}")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_at(
     view: &Folded,
@@ -861,8 +879,19 @@ fn prepare_at(
         &mut scoped,
         |leg| {
             let key = (leg.origin.clone(), leg.listing.clone());
-            let mut check = |observed| {
-                times.require_current(&context, &key, observed, leg)?;
+            let mut check = |observed: Option<u64>| {
+                times.require_current(&context, &key, observed, leg).map_err(|why| {
+                    let carrier = match (&leg.quote, books.clocks.continuity(&key)) {
+                        (Some(_), _) => "quote",
+                        (None, Some(_)) => "connection",
+                        (None, None) => "own stamp",
+                    };
+                    let quiet = match observed {
+                        Some(ns) => issued.monotonic_ns.checked_sub(ns),
+                        None => None,
+                    };
+                    input_refusal(why, &key.0, carrier, quiet)
+                })?;
                 let slot = next_slot;
                 next_slot += 1;
                 Ok(slot)
@@ -5384,6 +5413,33 @@ mod tests {
             assert!(current_at(observed, observed - 1, immediate).is_err());
             assert!(current_at(u64::MAX, u64::MAX, immediate).is_err());
         }
+    }
+
+    /// An expired input's refusal names its venue, its clock's carrier and how long the clock
+    /// was quiet, at the window boundary and far past it, and states a missing clock as such.
+    #[test]
+    fn an_expired_input_names_its_venue_carrier_and_quiet_time() {
+        let why = || "order evidence expired at decision cut".to_owned();
+        let window = validity_ns(true);
+        let expired = current_at(0, window, true).expect_err("the window's end is expired");
+        assert_eq!(expired, why());
+        assert_eq!(
+            input_refusal(expired, "kalshi", "connection", Some(window)),
+            "order evidence expired at decision cut at kalshi, connection, quiet under 4 s",
+        );
+        assert_eq!(
+            input_refusal(why(), "polymarket-us", "own stamp", Some(window * 300)),
+            "order evidence expired at decision cut at polymarket-us, own stamp, quiet under 1024 s",
+        );
+        assert_eq!(
+            input_refusal(why(), "kalshi", "connection", Some(window - 1)),
+            "order evidence expired at decision cut at kalshi, connection, quiet under 2 s",
+        );
+        assert_eq!(input_refusal(why(), "kalshi", "quote", None), "order evidence expired at decision cut at kalshi, quote, no clock");
+        assert_eq!(
+            input_refusal(why(), "kalshi", "connection", Some(u64::MAX)),
+            "order evidence expired at decision cut at kalshi, connection, quiet under 34359738368 s",
+        );
     }
 
     #[test]
