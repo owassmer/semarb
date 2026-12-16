@@ -579,10 +579,6 @@ impl Ledger {
         self.at(self.writer.committed_next(), read)
     }
 
-    pub(crate) fn restoring(&self) -> bool {
-        self.started.get().is_none()
-    }
-
     /// Where the fold started from its ops store, when it did: `None` for a fold that read the
     /// tape from its first record or while the store is still opening.
     pub fn restart(&self) -> Option<Restart> {

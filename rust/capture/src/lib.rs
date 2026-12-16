@@ -424,7 +424,12 @@ fn receipt_stamp(drained: clock::Stamp, arrived_wall_ns: Option<u64>) -> (clock:
 pub struct AsyncTapeSink {
     writer: Arc<TapeWriter>,
     latency: Arc<latency::LatencyRegistry>,
-    ledger: applier::Ledger,
+    /// The market's cells, which the sockets write, where this run publishes them.
+    cells: Option<Arc<tape::shm::cells::Cells>>,
+    /// The guards the sockets check each frame against.
+    guards: Arc<intake::guards::GuardBook>,
+    /// What each catalog endpoint has recorded in this run ([`Self::page_is_news`]).
+    recorded: Mutex<Recorded>,
     /// The reader bindings of the source bundle this run loaded and records onto its tape: how
     /// every frame this sink takes is read.
     codecs: Arc<codec::Codecs>,
@@ -434,14 +439,35 @@ pub struct AsyncTapeSink {
     /// writes its own ([`Self::sequence_with_own_cells`]).
     market: Mutex<MarketWriters>,
 }
+/// What each catalog endpoint (origin, channel, account) last recorded in this run, entity by
+/// entity: the digest of each standing declaration on the pages it recorded. Acquisition keeps it
+/// from what it records, so what it records never depends on how far a fold has got. It starts
+/// empty with the run, so a run's first walk of each endpoint is recorded whole.
+type Recorded = std::collections::HashMap<(String, String, String), std::collections::HashMap<Vec<u8>, [u8; 32]>>;
 type MarketWriters = std::collections::HashMap<
     (String, u64, String),
     Arc<Mutex<intake::book_cells::SocketCells>>,
 >;
 
 impl AsyncTapeSink {
-    pub fn spawn(writer:Arc<TapeWriter>,latency:Arc<latency::LatencyRegistry>,ledger:applier::Ledger,codecs:Arc<codec::Codecs>,stop:StopSignal)->Result<(Arc<Self>, JoinHandle<()>),String>{
-        let sink=Arc::new(Self{writer,latency,ledger,codecs,stop,market:Mutex::new(std::collections::HashMap::new())});
+    pub fn spawn(
+        writer: Arc<TapeWriter>,
+        latency: Arc<latency::LatencyRegistry>,
+        cells: Option<Arc<tape::shm::cells::Cells>>,
+        guards: Arc<intake::guards::GuardBook>,
+        codecs: Arc<codec::Codecs>,
+        stop: StopSignal,
+    ) -> Result<(Arc<Self>, JoinHandle<()>), String> {
+        let sink = Arc::new(Self {
+            writer,
+            latency,
+            cells,
+            guards,
+            recorded: Mutex::new(std::collections::HashMap::new()),
+            codecs,
+            stop,
+            market: Mutex::new(std::collections::HashMap::new()),
+        });
         let weak=Arc::downgrade(&sink);
         // Also propagate asynchronous archive failures during a quiet market.
         let monitor=thread::Builder::new().name("archive-health".into()).spawn(move||{
@@ -458,25 +484,24 @@ impl AsyncTapeSink {
     pub fn codecs(&self) -> &Arc<codec::Codecs> {
         &self.codecs
     }
-    /// Whether a page of a catalog endpoint says anything the one world state has not already
-    /// been told, as of everything sequenced before this call. The state answers, so the answer
-    /// is the same after a restart, and nothing here remembers pages. A page that cannot be
-    /// judged (it is not all declarations, or the fold has ended) is news.
-    pub(crate) fn page_is_news(&self,origin:&str,channel:&str,account:&str,stream_id:u64,body:&[u8])->bool {
-        if self.ledger.restoring() {
+    /// Whether a page of a catalog endpoint states anything that endpoint has not recorded in this
+    /// run: a declaration of an entity it has not recorded, or one that differs from the last it
+    /// recorded. A page that does is news, and what it states becomes what the endpoint last
+    /// recorded, so the caller records every page this calls news or stops. A page that cannot be
+    /// judged (it is not all standing declarations) is news and changes nothing here. The answer
+    /// depends only on what this run has recorded, never on how far a fold has got: a fold that
+    /// is behind used to make every page news, and so made the tape it was behind on longer.
+    pub(crate) fn page_is_news(&self, origin: &str, channel: &str, account: &str, stream_id: u64, body: &[u8]) -> bool {
+        let Some(declared) = feeds::page_declarations(&self.codecs, origin, channel, account, stream_id, body) else {
             return true;
+        };
+        let mut recorded = self.recorded.lock().expect("recorded declarations poisoned");
+        let endpoint = recorded.entry((origin.to_owned(), channel.to_owned(), account.to_owned())).or_default();
+        if declared.iter().all(|(entity, digest)| endpoint.get(entity) == Some(digest)) {
+            return false;
         }
-        let Some(declared)=feeds::page_declarations(&self.codecs,origin,channel,account,stream_id,body) else {return true;};
-        // The view as the fold holds it, without waiting for the fold to reach the head and
-        // without the market lane: a page the fold has not reached yet is recorded once more,
-        // which costs bytes, where waiting would hold the crawl behind the fold.
-        let told=self.ledger.view_as_folded(move |view| {
-            declared.iter().all(|(entity,digest)| view.last_declared(entity)==Some(digest))
-        });
-        match told {
-            Ok(all)=>!all,
-            Err(applier::Ended)=>true,
-        }
+        endpoint.extend(declared);
+        true
     }
     /// The registry capture's latency report is drawn from.
     pub(crate) fn latency(&self)->&Arc<latency::LatencyRegistry>{&self.latency}
@@ -525,7 +550,7 @@ impl AsyncTapeSink {
         let Record::Frame { origin, channel, account, stream_id, direction, payload, .. } = &receipt.record else {
             return;
         };
-        if self.ledger.cells().is_none() || self.codecs.capture_record(origin, channel).is_some() {
+        if self.cells.is_none() || self.codecs.capture_record(origin, channel).is_some() {
             return;
         }
         let socket = {
@@ -583,9 +608,13 @@ impl AsyncTapeSink {
         Some(receipt)
     }
     /// The books' cells in shared memory, which each socket that holds a book writes.
-    pub(crate) fn cells(&self)->Option<&Arc<tape::shm::cells::Cells>>{self.ledger.cells()}
+    pub(crate) fn cells(&self) -> Option<&Arc<tape::shm::cells::Cells>> {
+        self.cells.as_ref()
+    }
     /// The resting orders' guards, checked where each guarded book is written.
-    pub(crate) fn guards(&self)->&Arc<intake::guards::GuardBook>{self.ledger.guards()}
+    pub(crate) fn guards(&self) -> &Arc<intake::guards::GuardBook> {
+        &self.guards
+    }
 }
 
 /// Elevate process soft `RLIMIT_NOFILE` from legacy OS defaults (e.g. macOS 256) to physical OS
@@ -754,7 +783,8 @@ fn run_with(
     let (tape_sink, sink_handle) = AsyncTapeSink::spawn(
         Arc::clone(&writer),
         Arc::clone(&latency_registry),
-        ledger.clone(),
+        ledger.cells().cloned(),
+        Arc::clone(ledger.guards()),
         codecs,
         stop.clone(),
     )?;
@@ -1930,5 +1960,66 @@ mod nofile_tests {
             soft >= 1024,
             "expected RLIMIT_NOFILE soft limit >= 1024 for multi-venue capture, got {soft}"
         );
+    }
+}
+
+#[cfg(test)]
+mod page_news_tests {
+    use super::*;
+    use tape::store::TapeConfig;
+
+    fn scratch(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("sa-cap-page-news-{label}-{}", std::process::id()))
+    }
+
+    /// A Kalshi REST markets page as the venue sent it, and the same page with one market's
+    /// declaration changed.
+    fn pages() -> (Vec<u8>, Vec<u8>) {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../rows/evidence/fixtures/kalshi/rest_market_catalog.json")).unwrap();
+        let page = fixture["payload"].clone();
+        let mut changed = page.clone();
+        let title = changed["markets"][0]["title"].as_str().unwrap().to_owned();
+        changed["markets"][0]["title"] = serde_json::Value::String(format!("{title} (amended)"));
+        (serde_json::to_vec(&page).unwrap(), serde_json::to_vec(&changed).unwrap())
+    }
+
+    /// What a catalog endpoint records depends only on what this run has recorded from it: no
+    /// fold exists here. A page is news the first time, not when restated, news again when one
+    /// declaration differs from what the endpoint last recorded (including a change back), and
+    /// always news where it cannot be judged. Each endpoint keeps its own record.
+    #[test]
+    fn a_page_is_news_exactly_when_it_differs_from_what_its_endpoint_last_recorded() {
+        let dir = scratch("dedup");
+        let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).unwrap());
+        let codecs = codec::declared().unwrap();
+        let stop = StopSignal::new();
+        let (sink, monitor) = AsyncTapeSink::spawn(
+            Arc::clone(&writer),
+            Arc::new(latency::LatencyRegistry::new()),
+            None,
+            intake::guards::GuardBook::new().0,
+            Arc::clone(&codecs),
+            stop.clone(),
+        )
+        .unwrap();
+        let (page, changed) = pages();
+        let judged = feeds::page_declarations(&codecs, "kalshi", "rest/markets", "", 1, &page).unwrap();
+        assert!(!judged.is_empty(), "the page states declarations, so the rule is exercised");
+        let news = |body: &[u8], account: &str| sink.page_is_news("kalshi", "rest/markets", account, 1, body);
+
+        assert!(news(&page, ""), "first time this endpoint records these declarations");
+        assert!(!news(&page, ""), "a restatement of what the endpoint last recorded");
+        assert!(news(&changed, ""), "one declaration differs");
+        assert!(!news(&changed, ""), "the changed page restated");
+        assert!(news(&page, ""), "a change back differs from what the endpoint last recorded");
+        assert!(news(&page, "another"), "another endpoint keeps its own record");
+        assert!(news(b"not a page", ""), "a page that cannot be judged is recorded");
+        assert!(!news(&page, ""), "an unjudgeable page changes nothing recorded");
+
+        stop.trigger("test done");
+        monitor.join().unwrap();
+        let _ = writer.close("test done");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
