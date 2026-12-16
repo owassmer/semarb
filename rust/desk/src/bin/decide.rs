@@ -2871,8 +2871,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             std::thread::yield_now();
             continue;
         }
-        // The seed covers an exclusive position in one recording. Continue
-        // at that receipt even if the publisher has wrapped since the save.
+        // The seed covers an exclusive position in one recording. Attach to
+        // the cells as they are now and state what was published after it.
         let market = match &mut market {
             Some(feed) => feed,
             None => {
@@ -2885,7 +2885,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     }
                     None => 0,
                 };
-                market.insert(market::Feed::follow(&ring, &tape, start)?)
+                market.insert(market::Feed::live(&ring, run, start)?)
             }
         };
         if market.source.run() != follower.writer() {

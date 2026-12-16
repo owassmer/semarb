@@ -578,7 +578,28 @@ impl Markets {
         let bound = self.changes.reserved();
         while self.changes.position() < bound {
             let from = self.changes.position();
-            if !self.ordered.next(&mut self.changes, self.journal.as_mut())? {
+            let found = match self.ordered.next(&mut self.changes, self.journal.as_mut()) {
+                Ok(found) => found,
+                // A live reader keeps no journal and never repairs from disk. The feed
+                // overwrote what it had not taken: it says so, goes on from the newest
+                // change, and reads every cell as it is now.
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+                    && self.journal.is_none() && replay.is_none() =>
+                {
+                    self.ordered = Ordered::default();
+                    self.changes = ChangesReader::open(&self.ring.with_extension("changes"))?;
+                    if self.changes.run() != self.run {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "capture restarted during overlay"));
+                    }
+                    let to = self.changes.position();
+                    each(Observed::Discontinuity { run: self.run, from, to });
+                    prefix = self.invalidate(market);
+                    done.reread = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            if !found {
                 break;
             }
             let made = self.ordered.entries.first().ok_or_else(|| {
@@ -1145,6 +1166,60 @@ mod tests {
         }
     }
 
+    /// A live reader keeps no journal. When the feed overwrites changes it had not taken, its next
+    /// overlay states exactly the positions it missed, goes on from the newest change and holds
+    /// every book as its cell does now: no error, and nothing read from disk.
+    #[test]
+    fn a_lapped_live_reader_states_its_gap_and_reads_the_cells_as_they_are() {
+        let ring = std::env::temp_dir().join(format!("semarb-lapped-test-{}.ring", std::process::id()));
+        let cells = Cells::with_change_capacity(&ring.with_extension("cells"), 3, 4).expect("cells");
+        let a = Agreement::of(Scoped::of(b"kalshi market", b"KXA"));
+        let slot = cells.slot("kalshi", a.id().registry(), a.id().code()).expect("slot");
+        let publish = |receipt: u64, bid: i64| {
+            let bids = [(bid, 10)];
+            let image = CellBook {
+                book_sequence: receipt, receipt, epoch: 1, wall_ns: receipt * 1_000, monotonic_ns: receipt,
+                stream_id: 9, bid_scales: (2, 0), ask_scales: (2, 0), flags: 0, bids: &bids, asks: &[(90, 1)],
+            };
+            let made = Made { receipt, stream_id: 9, wall_ns: receipt * 1_000, monotonic_ns: receipt };
+            let seq = cells.write(slot, &image).expect("write");
+            cells.changes().publish_book(made, slot, seq, &image).expect("publish");
+        };
+        let gaps = |live: &mut Markets, market: &mut view::Market| {
+            let mut stated = Vec::new();
+            let done = live.overlay(market, |observed| {
+                if let Observed::Discontinuity { from, to, .. } = observed {
+                    stated.push((from, to));
+                }
+            }).expect("a live reader goes on");
+            (done.reread, stated)
+        };
+        publish(10, 40);
+        let mut live = Markets::open(&ring).expect("open");
+        let mut market = view::Market::default();
+        gaps(&mut live, &mut market);
+        // Taken in order while the feed still holds them: no discontinuity.
+        publish(11, 41);
+        assert_eq!(gaps(&mut live, &mut market), (false, Vec::new()));
+        let covered = live.position();
+        // Lap the four-entry feed several times over.
+        for (receipt, bid) in (12..40).zip(42..) {
+            publish(receipt, bid);
+        }
+        let head = Markets::open(&ring).expect("head").position();
+        assert!(head > covered + 4);
+        assert_eq!(gaps(&mut live, &mut market), (true, vec![(covered, head)]));
+        assert_eq!(live.position(), head);
+        assert!(same_book(&market, &mut live, "kalshi", &a));
+        // From the head on it takes changes in order again.
+        publish(40, 70);
+        assert_eq!(gaps(&mut live, &mut market), (false, Vec::new()));
+        assert!(same_book(&market, &mut live, "kalshi", &a));
+        drop(cells);
+        let _ = std::fs::remove_file(ring.with_extension("cells"));
+        let _ = std::fs::remove_file(ring.with_extension("changes"));
+    }
+
     /// A consumer that already covers part of a run attaches to the live cells and is told exactly
     /// what it missed: nothing when no change was published since its position, the changes
     /// after it otherwise. Another run's position, or one past the newest change, is refused.
@@ -1425,8 +1500,17 @@ mod tests {
             };
             assert!(markets.tick(&entry).as_ref() == Some(tick));
         }
-        assert!(unattached.overlay(&mut view::Market::default(), |_| {}).is_err());
-        assert_eq!(unattached.position(), 0);
+        // A live reader keeps no journal: it states the overwritten changes as
+        // missed, goes on from the newest one and reads every cell, never the archive.
+        let mut missed = Vec::new();
+        let snapped = unattached.overlay(&mut view::Market::default(), |observed| {
+            if let Observed::Discontinuity { from, to, .. } = observed {
+                missed.push((from, to));
+            }
+        }).expect("a lapped live reader goes on");
+        let head = unattached.position();
+        assert!(snapped.reread && head > 0);
+        assert_eq!(missed.last(), Some(&(0, head)));
 
         // Overwrite the publication during the consumer callback, as
         // happens when the writer laps a busy pricing reader.

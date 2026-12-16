@@ -229,6 +229,16 @@ impl Feed {
         Ok(Self::from_source(source))
     }
 
+    /// The live market: the cells as they are now. Its first overlay states
+    /// what was published after `start` that this reader did not see, and
+    /// reads every cell. A gap later on is stated the same way. Recorded
+    /// market history is never read on the live path.
+    pub(super) fn live(ring: &Path, run: u64, start: u64) -> Result<Self, String> {
+        let source = Markets::open_after(ring, run, start)
+            .map_err(|e| format!("live market after {run}/{start}: {e}"))?;
+        Ok(Self::from_source(source))
+    }
+
     pub(super) fn follow(ring: &Path, tape: &Path, start: u64) -> Result<Self, String> {
         let source = Markets::ordered(ring, tape, start).map_err(|e| format!("ordered market changes: {e:?}"))?;
         Ok(Self::from_source(source))
