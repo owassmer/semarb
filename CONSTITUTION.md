@@ -1,6 +1,6 @@
 # SemArb Constitution
 
-**Draft for Owen's approval.** [PLAN.md](PLAN.md) governs. Approval of this specification and permission to implement it are separate decisions.
+**Approved by Owen on 2026-12-16 at 00:05:59 UTC.** [PLAN.md](PLAN.md) governs the operating architecture. This constitution binds the mathematical realization, interfaces and jurisdictions. The team owns [agreed amendments](AGENTS.md#changing-the-constitution). Approval and permission to implement remain separate decisions.
 
 SemArb compounds one reconciled bankroll **at least 100× repeatedly**, as a floor within an unbounded multiscale trajectory. The desk observes the unrestricted global information universe to act on every legally executable opportunity, including those arising from instruments, media, sources and clearing regimes that have yet to appear. Deploy the full venue-reported balances subject to actual authority and solvency. Measure the result in reconciled after-cost cash, time and released principal.
 
@@ -287,7 +287,7 @@ The authoritative clause establishes the joint payout diagram. The public model 
 
 ## 10. Decisions recovered and limits of the construction
 
-These anchors identify design decisions, including plans that never entered a live binary. Their implementation status conveys no authority. The equations, initial model dimensions, machine placement, storage format and inherited promise rule above are the design choices of this draft where earlier plans left a choice.
+These anchors identify design decisions, including plans that never entered a live binary. Their implementation status conveys no authority. The equations, initial model dimensions, machine placement, storage format and inherited promise rule above are the design choices of this constitution where earlier plans left a choice.
 
 | Record | Consequence |
 |---|---|
@@ -303,7 +303,7 @@ The behavioral quotient is the semantic minimum. No computable finite canonical 
 
 ---
 
-# Binding definitions and conformance clauses upon approval
+# Binding definitions and conformance clauses
 
 ## I. Mandate and economic objective
 
