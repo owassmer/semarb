@@ -41,6 +41,10 @@ impl Anchor {
 
 #[derive(Clone, Default)]
 pub(super) struct Responses {
+    // Resolve the full identity once per movement across all horizons.
+    // Slots are private to this response history and never persisted.
+    slots: BTreeMap<Arc<Source>, usize>,
+    next_slot: usize,
     horizons: BTreeMap<i64, Horizon>,
     anchor: Option<Anchor>,
     first_ms: Option<i64>,
@@ -48,8 +52,8 @@ pub(super) struct Responses {
 
 #[derive(Clone, Default)]
 struct Horizon {
-    fits: BTreeMap<Arc<Source>, Fit>,
-    pending: BTreeMap<i64, BTreeMap<Arc<Source>, Trial>>,
+    fits: BTreeMap<usize, Fit>,
+    pending: BTreeMap<i64, BTreeMap<usize, Trial>>,
     live: BTreeMap<Source, Prediction>,
     own: Option<f64>,
 }
@@ -130,6 +134,8 @@ impl Horizon {
             // All trials due together share the same label, even when
             // different publishers issued at different subsecond cuts.
             let label = Self::label(path, first, last);
+            // Each score updates only its own fit. This traversal neither
+            // allocates risk nor reduces floating values across sources.
             for (source, trial) in trials {
                 let fit = self.fits.get_mut(&source).expect("issued response fit");
                 debug_assert_eq!(fit.due, Some(last));
@@ -167,14 +173,14 @@ impl Horizon {
 
     fn issue(
         &mut self,
-        source: &Arc<Source>,
+        (slot, source): (usize, &Source),
         input: Midpoint,
         change: f64,
         anchor: Anchor,
         last: i64,
         allocate: &mut impl FnMut() -> Result<f64, String>,
     ) -> Result<(), String> {
-        let fit = match self.fits.entry(source.clone()) {
+        let fit = match self.fits.entry(slot) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => e.insert(Fit {
                 alpha: allocate()?,
@@ -196,7 +202,7 @@ impl Horizon {
         } else {
             None
         };
-        let benchmark = if **source == Source::Publication {
+        let benchmark = if *source == Source::Publication {
             self.own = forecast;
             None
         } else {
@@ -210,7 +216,7 @@ impl Horizon {
         if let (Some(movement), Some(evidence)) = (forecast, promoted) {
             let leverage = change * change / fit.xx;
             self.live.insert(
-                source.as_ref().clone(),
+                source.clone(),
                 Prediction {
                     source: input,
                     reference_ms: anchor.at_ms,
@@ -227,7 +233,7 @@ impl Horizon {
         if fit.due.is_none() {
             fit.due = Some(last);
             self.pending.entry(last).or_default().insert(
-                source.clone(),
+                slot,
                 Trial {
                     through_cut: input.cut.max(anchor.cut),
                     through: Stamp {
@@ -246,6 +252,16 @@ impl Horizon {
 }
 
 impl Responses {
+    fn slot(&mut self, source: &Source) -> usize {
+        if let Some(&slot) = self.slots.get(source) {
+            return slot;
+        }
+        let slot = self.next_slot;
+        self.next_slot = slot.checked_add(1).expect("response slot overflow");
+        self.slots.insert(Arc::new(source.clone()), slot);
+        slot
+    }
+
     pub fn resolve(
         &mut self,
         series: &Series,
@@ -315,12 +331,13 @@ impl Responses {
         let history = anchor
             .at_ms
             .abs_diff(self.first_ms.expect("anchored response history"));
-        let source = Arc::new(source.clone());
+        let mut slot = None;
         let mut horizon = NEXT;
         while let Some((first, last)) = block(anchor.at_ms, horizon) {
             if i128::from(first) * 1_000_000 > i128::from(input.wall_ns.max(anchor.stamp.wall_ns)) {
+                let id = *slot.get_or_insert_with(|| self.slot(source));
                 self.horizons.entry(horizon).or_default().issue(
-                    &source,
+                    (id, source),
                     input,
                     change,
                     anchor,
@@ -384,14 +401,17 @@ impl Responses {
         source: &Source,
         commitment: &mut Commitment,
     ) -> bool {
+        let Some(slot) = self.slots.remove(source) else {
+            return false;
+        };
         let mut changed = false;
         for (&h, state) in &mut self.horizons {
-            let Some(fit) = state.fits.remove(source) else {
+            let Some(fit) = state.fits.remove(&slot) else {
                 continue;
             };
             if let Some(last) = fit.due {
                 let trials = state.pending.get_mut(&last).expect("issued horizon");
-                trials.remove(source).expect("pending response");
+                trials.remove(&slot).expect("pending response");
                 if trials.is_empty() {
                     state.pending.remove(&last);
                 }
@@ -618,11 +638,6 @@ record!(Anchor {
     at_ms,
     spot
 });
-record!(Responses {
-    horizons,
-    anchor,
-    first_ms
-});
 record!(Trial {
     through_cut,
     through,
@@ -681,40 +696,63 @@ impl Store for Source {
     }
 }
 
-// Write each source once with its unresolved trial. The deadline queue
-// is a derived index and shares the fit's key again on attachment.
-impl Store for Horizon {
+// Preserve the original horizon and source ordering, independent of
+// discovery order. Attachment reconstructs both derived indexes.
+impl Store for Responses {
     fn save(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
-        self.fits.len().save(out)?;
-        for (source, fit) in &self.fits {
-            source.save(out)?;
-            fit.save(out)?;
-            if let Some(last) = fit.due {
-                self.pending[&last][source].save(out)?;
+        self.horizons.len().save(out)?;
+        for (h, state) in &self.horizons {
+            h.save(out)?;
+            state.fits.len().save(out)?;
+            for (source, slot) in &self.slots {
+                let Some(fit) = state.fits.get(slot) else {
+                    continue;
+                };
+                source.save(out)?;
+                fit.save(out)?;
+                if let Some(last) = fit.due {
+                    state.pending[&last][slot].save(out)?;
+                }
             }
+            state.live.save(out)?;
+            state.own.save(out)?;
         }
-        self.live.save(out)?;
-        self.own.save(out)
+        self.anchor.save(out)?;
+        self.first_ms.save(out)
     }
     fn load(input: &mut impl std::io::Read) -> std::io::Result<Self> {
-        let mut state = Self::default();
+        let mut responses = Self::default();
         for _ in 0..usize::load(input)? {
-            let source = Arc::<Source>::load(input)?;
-            let fit = Fit::load(input)?;
-            if let Some(last) = fit.due {
-                state
-                    .pending
-                    .entry(last)
-                    .or_default()
-                    .insert(source.clone(), Trial::load(input)?);
-            }
-            if state.fits.insert(source, fit).is_some() {
+            let h = i64::load(input)?;
+            if responses
+                .horizons
+                .last_key_value()
+                .is_some_and(|(&prior, _)| prior >= h)
+            {
                 return Err(malformed());
             }
+            let mut state = Horizon::default();
+            for _ in 0..usize::load(input)? {
+                let slot = responses.slot(&Source::load(input)?);
+                let fit = Fit::load(input)?;
+                if let Some(last) = fit.due {
+                    state
+                        .pending
+                        .entry(last)
+                        .or_default()
+                        .insert(slot, Trial::load(input)?);
+                }
+                if state.fits.insert(slot, fit).is_some() {
+                    return Err(malformed());
+                }
+            }
+            state.live = BTreeMap::load(input)?;
+            state.own = Option::load(input)?;
+            responses.horizons.insert(h, state);
         }
-        state.live = BTreeMap::load(input)?;
-        state.own = Option::load(input)?;
-        Ok(state)
+        responses.anchor = Option::load(input)?;
+        responses.first_ms = Option::load(input)?;
+        Ok(responses)
     }
 }
 
@@ -741,11 +779,11 @@ mod tests {
         };
         let mut path = Path::default();
         let mut state = Horizon::default();
-        let own = Arc::new(Source::Publication);
-        let other = Arc::new(Source::Stream(Series {
+        let own = Source::Publication;
+        let other = Source::Stream(Series {
             publisher: (b"publisher".to_vec(), b"control".to_vec()),
             id: b"opaque".to_vec(),
-        }));
+        });
         for i in 0..=5 {
             let now = anchor(i);
             path.note(now.at_ms, &rows[i].value);
@@ -754,37 +792,36 @@ mod tests {
                 let end = block(now.at_ms, 4).unwrap().1;
                 let change = now.spot.ln() - q_f64(&tape[i].value).ln();
                 state
-                    .issue(&own, now.point(), change, now, end, &mut || Ok(0.01))
+                    .issue((0, &own), now.point(), change, now, end, &mut || Ok(0.01))
                     .unwrap();
                 if i == 1 {
                     state
-                        .issue(&other, now.point(), change, now, end, &mut || Ok(0.01))
+                        .issue((1, &other), now.point(), change, now, end, &mut || Ok(0.01))
                         .unwrap();
                     assert_eq!(state.pending.len(), 2);
-                    let Source::Stream(series) = other.as_ref() else {
+                    let Source::Stream(series) = &other else {
                         unreachable!()
                     };
                     let mut retired = Responses::default();
+                    assert_eq!(retired.slot(&own), 0);
+                    assert_eq!(retired.slot(&other), 1);
                     retired.horizons.insert(4, state.clone());
                     let mut commitment = Commitment::default();
                     retired.retire(series, &other, &mut commitment);
                     let kept = &retired.horizons[&4];
                     assert_eq!(kept.pending.len(), 1);
-                    assert!(kept.fits.contains_key(&own));
-                    assert!(!kept.fits.contains_key(&other));
-                    assert!(kept
-                        .pending
-                        .values()
-                        .all(|trials| trials.contains_key(&own)));
+                    assert!(kept.fits.contains_key(&0));
+                    assert!(!kept.fits.contains_key(&1));
+                    assert!(kept.pending.values().all(|trials| trials.contains_key(&0)));
                 }
             }
             if i == 4 {
-                assert!(state.fits[&own].due.is_none() && state.fits[&other].due.is_some());
+                assert!(state.fits[&0].due.is_none() && state.fits[&1].due.is_some());
                 assert_eq!(state.pending.len(), 1);
             }
         }
         assert!(state.pending.is_empty());
-        assert!(state.fits[&other].due.is_none());
+        assert!(state.fits[&1].due.is_none());
         let mut sparse = Path::default();
         sparse.note(anchor(3).at_ms, &rows[3].value);
         let first = anchor(3).at_ms;
@@ -797,5 +834,92 @@ mod tests {
         );
         sparse.note(last, &rows[4].value.add(&exact::num::Q::one()));
         assert!(Horizon::label(&sparse, first, last).is_none());
+    }
+
+    #[test]
+    fn response_checkpoint_preserves_source_order_after_retirement() {
+        let tape = rows();
+        let series = Series {
+            publisher: (b"kalshi".to_vec(), b"cfbenchmarks_value".to_vec()),
+            id: b"BRTI".to_vec(),
+        };
+        // Delayed copies of the recorded path with distinct controlled
+        // identities. Issue in reverse order to exercise reattachment.
+        let sources: Vec<_> = (0..128)
+            .rev()
+            .map(|i| {
+                Source::Book(
+                    "kalshi".into(),
+                    (b"BRTI".to_vec(), format!("delayed-{i:04}").into_bytes()),
+                )
+            })
+            .collect();
+        let now = |i: usize| {
+            let cut = u64::try_from(i + 1).unwrap();
+            Anchor {
+                cut,
+                stamp: Stamp {
+                    wall_ns: cut * 1_000_000_000,
+                    monotonic_ns: cut,
+                },
+                at_ms: i64::try_from(cut).unwrap() * SECOND,
+                spot: q_f64(&tape[i].value),
+            }
+        };
+        let run = |reattach| {
+            let mut path = Path::default();
+            let mut state = Responses::default();
+            let mut commitment = Commitment::default();
+            let mut nominations = 0;
+            let mut digest = Sha256::new();
+            for (i, row) in tape.iter().enumerate().skip(1).take(256) {
+                let anchor = now(i);
+                path.note(anchor.at_ms, &row.value);
+                let previous = state.resolve(&series, anchor, &path, &mut commitment);
+                if let Some(before) = previous {
+                    state
+                        .observe(
+                            &Source::Publication,
+                            Some(anchor.point()),
+                            Some((before.point(), before)),
+                            || allocate(0.01, &mut nominations),
+                        )
+                        .unwrap();
+                    let delayed = now(i - 2).point();
+                    for source in &sources {
+                        state
+                            .observe(
+                                source,
+                                Some(before.point()),
+                                Some((delayed, before)),
+                                || allocate(0.01, &mut nominations),
+                            )
+                            .unwrap();
+                    }
+                }
+                state.commit(&series, &mut commitment);
+                if i == 121 {
+                    state.retire(&series, &sources[1], &mut commitment);
+                }
+                digest.update(commitment.root());
+                if matches!(i, 121 | 256) {
+                    let mut bytes = Vec::new();
+                    state.save(&mut bytes).unwrap();
+                    digest.update(&bytes);
+                    if reattach && i == 121 {
+                        // The first attachment rebuilds slots in source order
+                        // with one pending source retired. Compare the entire
+                        // continuation including its renominated replacement.
+                        let old_slot = state.slots[&sources[0]];
+                        state = Responses::load(&mut bytes.as_slice()).unwrap();
+                        assert_ne!(old_slot, state.slots[&sources[0]]);
+                        assert!(!state.slots.contains_key(&sources[1]));
+                    }
+                }
+            }
+            digest.update(nominations.to_le_bytes());
+            digest.finalize()
+        };
+        assert_eq!(run(false), run(true));
     }
 }
