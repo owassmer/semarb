@@ -38,15 +38,162 @@ use crate::semantic::determination::{port_name, ports, Port};
 use crate::semantic::graph::ByteSpan;
 use crate::source_text::address;
 
+/// The digest of the text a span or clause lies in, held once: every layer with the same text is
+/// one shared allocation. Two keys of one text compare equal by pointer before any byte is read,
+/// and a key clones without allocating. Order, equality, hashing, formatting and encoding are the
+/// text's, exactly as a `String`'s, so every map keyed by it iterates as it did by the text.
+#[derive(Clone)]
+pub struct Layer(std::sync::Arc<str>);
+
+impl Layer {
+    /// The one shared copy of `text`.
+    pub fn new(text: &str) -> Layer {
+        static HELD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<std::sync::Arc<str>>>> =
+            std::sync::OnceLock::new();
+        let mut held = HELD.get_or_init(Default::default).lock().expect("the layer table: nothing panics while holding it");
+        if let Some(found) = held.get(text) {
+            return Layer(std::sync::Arc::clone(found));
+        }
+        let fresh: std::sync::Arc<str> = std::sync::Arc::from(text);
+        held.insert(std::sync::Arc::clone(&fresh));
+        Layer(fresh)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq for Layer {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Eq for Layer {}
+
+impl PartialOrd for Layer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Layer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if std::sync::Arc::ptr_eq(&self.0, &other.0) {
+            return std::cmp::Ordering::Equal;
+        }
+        self.0.cmp(&other.0)
+    }
+}
+
+impl std::hash::Hash for Layer {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl std::fmt::Debug for Layer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl std::fmt::Display for Layer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl std::ops::Deref for Layer {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for Layer {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for Layer {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Layer {
+    fn from(text: &str) -> Layer {
+        Layer::new(text)
+    }
+}
+
+impl From<String> for Layer {
+    fn from(text: String) -> Layer {
+        Layer::new(&text)
+    }
+}
+
+impl From<&String> for Layer {
+    fn from(text: &String) -> Layer {
+        Layer::new(text)
+    }
+}
+
+impl From<&Layer> for String {
+    fn from(layer: &Layer) -> String {
+        layer.as_str().to_owned()
+    }
+}
+
+impl From<Layer> for String {
+    fn from(layer: Layer) -> String {
+        layer.as_str().to_owned()
+    }
+}
+
+impl PartialEq<str> for Layer {
+    fn eq(&self, other: &str) -> bool {
+        *self.0 == *other
+    }
+}
+
+impl PartialEq<&str> for Layer {
+    fn eq(&self, other: &&str) -> bool {
+        *self.0 == **other
+    }
+}
+
+impl PartialEq<String> for Layer {
+    fn eq(&self, other: &String) -> bool {
+        *self.0 == **other
+    }
+}
+
+impl PartialEq<Layer> for String {
+    fn eq(&self, other: &Layer) -> bool {
+        **self == *other.0
+    }
+}
+
+impl PartialEq<Layer> for str {
+    fn eq(&self, other: &Layer) -> bool {
+        *self == *other.0
+    }
+}
+
 /// Content-addressed verbatim span identifying a world coordinate with zero invented symbols.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CoordSpan {
-    pub layer: String,
+    pub layer: Layer,
     pub bytes: ByteSpan,
 }
 
 impl CoordSpan {
-    pub fn new(layer: String, bytes: ByteSpan) -> Result<Self, String> {
+    pub fn new(layer: impl Into<Layer>, bytes: ByteSpan) -> Result<Self, String> {
+        let layer = layer.into();
         if layer.is_empty() {
             return Err("empty layer digest in CoordSpan".into());
         }
@@ -57,12 +204,13 @@ impl CoordSpan {
 /// Content-addressed identity of one governing or factual clause (`O(|ΔD|)` DBSP unit).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClauseId {
-    pub layer: String,
+    pub layer: Layer,
     pub bytes: ByteSpan,
 }
 
 impl ClauseId {
-    pub fn new(layer: String, bytes: ByteSpan) -> Result<Self, String> {
+    pub fn new(layer: impl Into<Layer>, bytes: ByteSpan) -> Result<Self, String> {
+        let layer = layer.into();
         if layer.is_empty() {
             return Err("empty layer digest in ClauseId".into());
         }
@@ -602,48 +750,180 @@ pub fn collapse_if_lossless(
 
 /// Gauge-free canonical union-find over verbatim `CoordSpan`s.
 /// Representative of every equivalence class is strictly the lexicographically smallest span,
-/// guaranteeing exact arrival-order invariance.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// guaranteeing exact arrival-order invariance: two class sets are equal when they partition the
+/// same spans the same way, however their unions arrived.
+///
+/// Classes join by size, so a span is a few steps from its class's root and a join costs the
+/// same whatever the size of the classes it joins. Each class lists its members (a ring through
+/// them) and counts, by stratum, the unifications that formed it and the edges reading it: the
+/// non-interference of a class is read from its two counts, never by walking it. A class is split
+/// only by resetting its members and joining them again by the unifications that remain.
+#[derive(Clone, Default)]
 pub struct CoordClasses {
-    parent: BTreeMap<CoordSpan, CoordSpan>,
+    node: std::collections::HashMap<CoordSpan, usize>,
+    /// By node: its span, while the span is registered.
+    span: Vec<CoordSpan>,
+    parent: Vec<usize>,
+    /// By root: how many members its class has.
+    size: Vec<usize>,
+    /// By root: the node of its class's least span, the class's canonical name.
+    least: Vec<usize>,
+    /// The ring through a class's members.
+    next: Vec<usize>,
+    /// By root: the unifications inside its class, by stratum rank.
+    unified: Vec<[usize; STRATA]>,
+    /// By root: each edge reading its class's coordinates, once per coordinate, by stratum rank.
+    readers: Vec<[usize; STRATA]>,
+    /// Nodes of spans no longer registered, to be reused.
+    free: Vec<usize>,
+}
+
+impl PartialEq for CoordClasses {
+    fn eq(&self, other: &Self) -> bool {
+        self.classes() == other.classes()
+    }
+}
+
+impl Eq for CoordClasses {}
+
+impl std::fmt::Debug for CoordClasses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.classes()).finish()
+    }
 }
 
 impl CoordClasses {
-    pub fn register(&mut self, span: &CoordSpan) {
-        self.parent
-            .entry(span.clone())
-            .or_insert_with(|| span.clone());
-    }
-
-    pub fn find(&self, span: &CoordSpan) -> CoordSpan {
-        let mut cur = span.clone();
-        while let Some(p) = self.parent.get(&cur) {
-            if p == &cur {
-                break;
-            }
-            cur = p.clone();
+    fn root(&self, mut at: usize) -> usize {
+        while self.parent[at] != at {
+            at = self.parent[at];
         }
-        cur
+        at
     }
 
-    pub fn unify(&mut self, a: &CoordSpan, b: &CoordSpan) -> CoordSpan {
-        self.register(a);
-        self.register(b);
-        let ra = self.find(a);
-        let rb = self.find(b);
+    fn root_mut(&mut self, mut at: usize) -> usize {
+        while self.parent[at] != at {
+            self.parent[at] = self.parent[self.parent[at]];
+            at = self.parent[at];
+        }
+        at
+    }
+
+    /// A node to stand alone in a class of its own, counting nothing.
+    fn reset(&mut self, at: usize) {
+        self.parent[at] = at;
+        self.size[at] = 1;
+        self.least[at] = at;
+        self.next[at] = at;
+        self.unified[at] = [0; STRATA];
+        self.readers[at] = [0; STRATA];
+    }
+
+    /// The node of `span`, registered alone in a class of its own where it was not registered.
+    fn node_of(&mut self, span: &CoordSpan) -> usize {
+        if let Some(&at) = self.node.get(span) {
+            return at;
+        }
+        let at = match self.free.pop() {
+            Some(at) => {
+                self.span[at] = span.clone();
+                at
+            }
+            None => {
+                self.span.push(span.clone());
+                self.parent.push(0);
+                self.size.push(0);
+                self.least.push(0);
+                self.next.push(0);
+                self.unified.push([0; STRATA]);
+                self.readers.push([0; STRATA]);
+                self.span.len() - 1
+            }
+        };
+        self.reset(at);
+        self.node.insert(span.clone(), at);
+        at
+    }
+
+    /// The root of a registered span's class.
+    fn root_of(&mut self, span: &CoordSpan) -> Option<usize> {
+        let at = *self.node.get(span)?;
+        Some(self.root_mut(at))
+    }
+
+    /// Join the classes of two nodes: their members, their counts and the lesser of their names.
+    fn join(&mut self, a: usize, b: usize) -> usize {
+        let (ra, rb) = (self.root_mut(a), self.root_mut(b));
         if ra == rb {
             return ra;
         }
-        let (root, child) = if ra < rb { (ra, rb) } else { (rb, ra) };
-        self.parent.insert(child, root.clone());
-        root
+        let (big, small) = if self.size[ra] >= self.size[rb] { (ra, rb) } else { (rb, ra) };
+        self.parent[small] = big;
+        self.size[big] += self.size[small];
+        if self.span[self.least[small]] < self.span[self.least[big]] {
+            self.least[big] = self.least[small];
+        }
+        // Two rings become one by exchanging the successors of one member of each.
+        self.next.swap(big, small);
+        for rank in 0..STRATA {
+            self.unified[big][rank] += self.unified[small][rank];
+            self.readers[big][rank] += self.readers[small][rank];
+        }
+        big
+    }
+
+    /// Every member of a root's class.
+    fn members(&self, root: usize) -> Vec<usize> {
+        let mut out = vec![root];
+        let mut at = self.next[root];
+        while at != root {
+            out.push(at);
+            at = self.next[at];
+        }
+        out
+    }
+
+    /// Unregister a span standing alone in a class of its own that counts nothing.
+    fn forget(&mut self, span: &CoordSpan) {
+        let Some(&at) = self.node.get(span) else {
+            return;
+        };
+        if self.parent[at] != at || self.size[at] != 1 {
+            return;
+        }
+        self.node.remove(span);
+        self.free.push(at);
+    }
+
+    /// Whether some unification forming a root's class lies at a stratum above some edge reading
+    /// it: the edge would depend on a stratum above its own.
+    fn violated(&self, root: usize) -> bool {
+        let unified = &self.unified[root];
+        let readers = &self.readers[root];
+        (0..STRATA).any(|u| unified[u] > 0 && (0..STRATA).any(|r| readers[r] > 0 && BY_RANK[u] > BY_RANK[r]))
+    }
+
+    pub fn register(&mut self, span: &CoordSpan) {
+        self.node_of(span);
+    }
+
+    pub fn find(&self, span: &CoordSpan) -> CoordSpan {
+        match self.node.get(span) {
+            Some(&at) => self.span[self.least[self.root(at)]].clone(),
+            None => span.clone(),
+        }
+    }
+
+    pub fn unify(&mut self, a: &CoordSpan, b: &CoordSpan) -> CoordSpan {
+        let (a, b) = (self.node_of(a), self.node_of(b));
+        let root = self.join(a, b);
+        self.span[self.least[root]].clone()
     }
 
     /// Return every canonical coordinate class sorted deterministically.
     pub fn classes(&self) -> BTreeMap<CoordSpan, BTreeSet<CoordSpan>> {
         let mut out = BTreeMap::<CoordSpan, BTreeSet<CoordSpan>>::new();
-        for span in self.parent.keys() {
-            let root = self.find(span);
+        for (span, &at) in &self.node {
+            let root = self.span[self.least[self.root(at)]].clone();
             out.entry(root).or_default().insert(span.clone());
         }
         out
@@ -1162,18 +1442,23 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
 
 /// Where an edge lives: its clause and its id.
 type EdgeKey = (ClauseId, String);
+type ClauseBatch = Vec<(ClauseId, Vec<HyperEdge>)>;
 
 /// Provenance-stratified, incrementally maintained Credal E-Graph (`O(|ΔD|)`).
 ///
 /// Beside the clauses it keeps, for every coordinate span, the edges that touch it, and the
-/// venue-enforced coordinate classes. A delta touches only the components of the spans its
-/// edges touch: their classes are rebuilt from the unifications inside them, and every edge in
-/// them is checked for what it depends on. Nothing outside those components is read.
+/// certified and complete coordinate partitions. Joins maintain provenance counts at each root.
+/// Only removing a unification requires rebuilding the class that may have split.
 #[derive(Clone, Default)]
 pub struct CredalEGraph {
     clauses: BTreeMap<ClauseId, Vec<HyperEdge>>,
     touching: BTreeMap<CoordSpan, BTreeSet<EdgeKey>>,
+    /// The classes certified unifications form, each counting the certified unifications inside
+    /// it and the certified edges reading it.
     venue: CoordClasses,
+    /// The components every unification forms, each counting every unification inside it and
+    /// the uncertified edges reading it.
+    joined: CoordClasses,
     /// Each clause's place in the order its edges last changed: no part of what the graph
     /// states, only what a lowering already made of a clause may be kept by.
     revisions: BTreeMap<ClauseId, u64>,
@@ -1185,6 +1470,11 @@ pub struct CredalEGraph {
     /// the components those changes touched, before and after.
     changed_clauses: BTreeSet<ClauseId>,
     changed_spans: BTreeSet<CoordSpan>,
+    /// Since the last take: the spans the changed edges touch, each standing for its whole
+    /// component as it stands at the take. A component only grows by a change touching it, and
+    /// what a split leaves is in `changed_spans`, so these name exactly the spans of every
+    /// component a change touched, before and after.
+    changed_seeds: BTreeSet<CoordSpan>,
     /// Whether anyone takes the changes: recorded only from the first take on, so a graph whose
     /// changes nobody takes keeps no second copy of what they touched.
     tracking: bool,
@@ -1485,15 +1775,6 @@ fn update_span_hash(h: &mut Sha256, span: &CoordSpan) {
     h.update(span.bytes.end.to_le_bytes());
 }
 
-/// One component's spans partitioned by its unifications (all of them, or the certified ones
-/// alone), each part with how many of its unifications are stated at each stratum.
-struct Parts {
-    certified_only: bool,
-    part: BTreeMap<CoordSpan, usize>,
-    /// By part: the count of its unifications at each stratum, lowest first.
-    strata: Vec<[usize; STRATA]>,
-}
-
 // classified(wire_fact): the five strata of `Stratum`
 /// How many strata there are.
 const STRATA: usize = 5;
@@ -1519,93 +1800,92 @@ fn rank(stratum: Stratum) -> usize {
     }
 }
 
-impl Parts {
-    fn of(
-        graph: &CredalEGraph,
-        spans: &BTreeSet<CoordSpan>,
-        unifications: &BTreeSet<EdgeKey>,
-        certified_only: bool,
-    ) -> Self {
-        let index: BTreeMap<&CoordSpan, usize> = spans.iter().enumerate().map(|(i, s)| (s, i)).collect();
-        let mut parent: Vec<usize> = (0..spans.len()).collect();
-        fn root(parent: &mut [usize], mut i: usize) -> usize {
-            while parent[i] != i {
-                parent[i] = parent[parent[i]];
-                i = parent[i];
-            }
-            i
-        }
-        let mut joins: Vec<(usize, Stratum)> = Vec::new();
-        for key in unifications {
-            let Some(edge) = graph.edge(key) else {
-                continue;
-            };
-            let HyperEdgeKind::CoordinateUnify {
-                left,
-                right,
-                authority,
-            } = &edge.kind
-            else {
-                continue;
-            };
-            if certified_only && !authority.certified() {
-                continue;
-            }
-            let (Some(&a), Some(&b)) = (index.get(left), index.get(right)) else {
-                continue;
-            };
-            let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
-            parent[ra] = rb;
-            joins.push((a, edge.stratum));
-        }
-        let mut strata = vec![[0usize; STRATA]; spans.len()];
-        for (at, stratum) in joins {
-            let r = root(&mut parent, at);
-            strata[r][rank(stratum)] += 1;
-        }
-        let part = spans
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.clone(), root(&mut parent, i)))
-            .collect();
-        Self {
-            certified_only,
-            part,
-            strata,
+/// Whether an edge's authority is certified: a certified unification forms the venue classes as
+/// well as the components, and a certified unification or wall reads the venue classes. Every
+/// other edge that reads classes reads the components every unification forms.
+fn certified_authority(edge: &HyperEdge) -> bool {
+    match &edge.kind {
+        HyperEdgeKind::CoordinateUnify { authority, .. }
+        | HyperEdgeKind::SemanticWall { authority, .. } => authority.certified(),
+        HyperEdgeKind::FactualObservation { .. }
+        | HyperEdgeKind::NormativeBranch { .. }
+        | HyperEdgeKind::NormativeReading { .. }
+        | HyperEdgeKind::ResolutionFactor { .. } => false,
+    }
+}
+
+/// Whether `edges`, ordered by id, hold `edge` exactly.
+fn holds(edges: &[HyperEdge], edge: &HyperEdge) -> bool {
+    match edges.binary_search_by(|e| e.id.cmp(&edge.id)) {
+        Ok(at) => edges[at] == *edge,
+        Err(_) => false,
+    }
+}
+
+/// The edge a key names, among `clauses`.
+fn edge_in<'a>(clauses: &'a BTreeMap<ClauseId, Vec<HyperEdge>>, key: &EdgeKey) -> Option<&'a HyperEdge> {
+    let edges = clauses.get(&key.0)?;
+    match edges.binary_search_by(|edge| edge.id.cmp(&key.1)) {
+        Ok(at) => edges.get(at),
+        Err(_) => None,
+    }
+}
+
+/// Count an edge into the classes (`add`) or out of them. A unification is counted in the
+/// component it forms and, certified, in the venue class it forms; an edge reading classes is
+/// counted once per coordinate in the classes it reads. A unification counted out may have
+/// disconnected its class: a span of it is named in `split`, with whether the class is the
+/// venue's.
+fn count(
+    joined: &mut CoordClasses,
+    venue: &mut CoordClasses,
+    edge: &HyperEdge,
+    add: bool,
+    split: &mut Vec<(bool, CoordSpan)>,
+) {
+    let certified = certified_authority(edge);
+    let rank = rank(edge.stratum);
+    let mut coords = edge.touched_coords();
+    coords.sort();
+    coords.dedup();
+    if add {
+        for c in &coords {
+            joined.node_of(c);
+            venue.node_of(c);
         }
     }
-
-    /// A stratum above the edge's own among the unifications of the parts its coordinates lie
-    /// in, the edge itself left out where `counted` says it is one of them.
-    fn above(&self, edge: &HyperEdge, counted: bool) -> Option<Stratum> {
-        let roots: BTreeSet<usize> = edge
-            .touched_coords()
-            .into_iter()
-            .filter_map(|c| self.part.get(c).copied())
-            .collect();
-        let mut total = [0usize; STRATA];
-        for r in roots {
-            for (sum, n) in total.iter_mut().zip(&self.strata[r]) {
-                *sum += n;
+    if let HyperEdgeKind::CoordinateUnify { left, right, .. } = &edge.kind {
+        for (of, classes) in [(false, &mut *joined), (true, &mut *venue)] {
+            if of && !certified {
+                continue;
+            }
+            if add {
+                let (a, b) = (classes.node_of(left), classes.node_of(right));
+                let root = classes.join(a, b);
+                classes.unified[root][rank] += 1;
+            } else if let Some(root) = classes.root_of(left) {
+                classes.unified[root][rank] -= 1;
+                split.push((of, left.clone()));
             }
         }
-        if counted && total[rank(edge.stratum)] > 0 {
-            total[rank(edge.stratum)] -= 1;
+    }
+    if edge.reads_classes() {
+        let classes = if certified { venue } else { joined };
+        for c in coords {
+            if let Some(root) = classes.root_of(c) {
+                if add {
+                    classes.readers[root][rank] += 1;
+                } else {
+                    classes.readers[root][rank] -= 1;
+                }
+            }
         }
-        BY_RANK
-            .into_iter()
-            .zip(total)
-            .find(|(stratum, n)| *n > 0 && *stratum > edge.stratum)
-            .map(|(stratum, _)| stratum)
     }
 }
 
 impl CredalEGraph {
     fn edge(&self, key: &EdgeKey) -> Option<&HyperEdge> {
-        self.clauses
-            .get(&key.0)?
-            .iter()
-            .find(|e| e.id == key.1)
+        edge_in(&self.clauses, key)
     }
 
     /// The spans connected to `seeds` through unifications of any authority, and the
@@ -1682,66 +1962,11 @@ impl CredalEGraph {
             .collect()
     }
 
-    fn index(&mut self, clause: &ClauseId, edges: &[HyperEdge]) {
-        for edge in edges {
-            for c in edge.touched_coords() {
-                self.touching
-                    .entry(c.clone())
-                    .or_default()
-                    .insert((clause.clone(), edge.id.clone()));
-            }
-        }
-    }
-
-    fn unindex(&mut self, clause: &ClauseId, edges: &[HyperEdge]) {
-        for edge in edges {
-            for c in edge.touched_coords() {
-                if let Some(keys) = self.touching.get_mut(c) {
-                    keys.remove(&(clause.clone(), edge.id.clone()));
-                    if keys.is_empty() {
-                        self.touching.remove(c);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Rebuild the venue classes of one component from the unifications inside it.
-    fn reclass(&mut self, spans: &BTreeSet<CoordSpan>, unifications: &BTreeSet<EdgeKey>) {
-        for span in spans {
-            self.venue.parent.remove(span);
-        }
-        for span in spans {
-            if self.touching.contains_key(span) {
-                self.venue.register(span);
-            }
-        }
-        let venue_pairs: Vec<(CoordSpan, CoordSpan)> = unifications
-            .iter()
-            .filter_map(|key| self.edge(key))
-            .filter_map(|edge| match &edge.kind {
-                HyperEdgeKind::CoordinateUnify {
-                    left,
-                    right,
-                    authority,
-                } => authority.certified().then(|| (left.clone(), right.clone())),
-                HyperEdgeKind::FactualObservation { .. }
-                | HyperEdgeKind::SemanticWall { .. }
-                | HyperEdgeKind::NormativeBranch { .. }
-                | HyperEdgeKind::NormativeReading { .. }
-                | HyperEdgeKind::ResolutionFactor { .. } => None,
-            })
-            .collect();
-        for (left, right) in venue_pairs {
-            self.venue.unify(&left, &right);
-        }
-    }
-
     /// Apply an exact DBSP clause delta: retract any previous hyperedges emitted by `clause`
-    /// and insert `edges` (empty `edges` cleanly retracts the clause). Only the components of
-    /// the spans the old and new edges touch are read and rebuilt. Fails closed, leaving the
-    /// graph exactly as it was, on any edge that is malformed or that would depend on a stratum
-    /// above its own.
+    /// and insert `edges` (empty `edges` cleanly retracts the clause). Only the classes of the
+    /// spans the old and new edges touch are read and changed. Fails closed, leaving the graph
+    /// exactly as it was, on any edge that is malformed or that would depend on a stratum above
+    /// its own.
     pub fn apply_clause_delta(
         &mut self,
         clause: ClauseId,
@@ -1751,9 +1976,14 @@ impl CredalEGraph {
     }
 
     /// Replace the edges of several clauses at once: the graph after is the graph each delta
-    /// applied in turn would leave, and the components they touch are walked, checked and
-    /// classed once for all of them. A clause stated twice, or any violation, refuses them all
+    /// applied in turn would leave. A clause stated twice, or any violation, refuses them all
     /// and leaves the graph as it was. A clause restated with the edges it has is no delta.
+    ///
+    /// What it costs is the size of the delta: an edge that enters joins and counts the classes
+    /// it touches, one that leaves counts out of them, and one kept as it was retains its index entries. Only
+    /// a unification that leaves reads the class it formed, to split it. Whether any edge now
+    /// depends on a stratum above its own is read from the counts of the classes the delta
+    /// touched: those are the only classes it changed, and every other class was clean before.
     pub fn apply_clause_deltas(
         &mut self,
         deltas: Vec<(ClauseId, Vec<HyperEdge>)>,
@@ -1794,99 +2024,213 @@ impl CredalEGraph {
                 }
             }
         }
-        // The components before the delta, so the spans it leaves are reclassed too.
-        let (spans_before, _) = self.component(&seeds);
-        // Each clause's previous edges are moved out, kept only to restore them on a violation.
-        let mut changed: Vec<(ClauseId, Option<Vec<HyperEdge>>)> = changed
-            .into_iter()
-            .map(|(clause, edges)| {
-                let previous = self.clauses.remove(&clause);
-                if let Some(old) = &previous {
-                    self.unindex(&clause, old);
-                }
-                self.revision += 1;
-                if edges.is_empty() {
-                    self.revisions.remove(&clause);
-                } else {
-                    self.index(&clause, &edges);
-                    self.clauses.insert(clause.clone(), edges);
-                    self.revisions.insert(clause.clone(), self.revision);
-                }
-                (clause, previous)
-            })
-            .collect();
-        let (spans_after, unifications) = self.component(&seeds);
-        // Every edge of the affected components must depend on no stratum above its own. The
-        // components are partitioned once, by every unification and by the certified ones alone,
-        // with the highest stratum among each part's unifications and how many hold it; an
-        // edge's dependencies are then read from the parts its coordinates lie in, less itself.
-        let mut affected: BTreeSet<EdgeKey> = BTreeSet::new();
-        for span in &spans_after {
-            if let Some(keys) = self.touching.get(span) {
-                affected.extend(keys.iter().cloned());
+        let (previous, split) = self.exchange(changed);
+        let violated = seeds.iter().any(|span| {
+            [&self.joined, &self.venue]
+                .into_iter()
+                .any(|classes| classes.node.get(span).is_some_and(|&at| classes.violated(classes.root(at))))
+        });
+        if violated {
+            // Describe the violation before restoring the old clauses.
+            let why = match self.first_violation(&seeds) {
+                Some(why) => why,
+                None => "provenance non-interference violation: a class's counts hold a unification above a stratum reading it, but no offending reader was indexed".into(),
+            };
+            self.exchange(previous);
+            return Err(why);
+        }
+        // Publish revision keys only after the entire batch passes. A rejected
+        // replacement must leave existing cached factor rows addressable.
+        for (clause, _) in previous {
+            self.revision += 1;
+            if self.clauses.contains_key(&clause) {
+                self.revisions.insert(clause.clone(), self.revision);
+            } else {
+                self.revisions.remove(&clause);
+            }
+            if self.tracking {
+                self.changed_clauses.insert(clause);
             }
         }
-        let any = Parts::of(self, &spans_after, &unifications, false);
-        let certified_parts = Parts::of(self, &spans_after, &unifications, true);
-        let mut violation = None;
-        for key in &affected {
-            let Some(edge) = self.edge(key) else {
+        if self.tracking {
+            self.changed_seeds.extend(seeds);
+            self.changed_spans.extend(split);
+        }
+        Ok(())
+    }
+
+    /// Replace each clause's edges with the ones given, counting the edges that leave out of the
+    /// classes and those that enter into them; an edge kept as it was is not counted again.
+    /// Returns each clause's previous edges, and every span of each class a leaving unification
+    /// split.
+    fn exchange(&mut self, changes: ClauseBatch) -> (ClauseBatch, Vec<CoordSpan>) {
+        let mut split = Vec::new();
+        let mut fresh = BTreeSet::new();
+        let mut left = BTreeSet::new();
+        let mut previous = Vec::with_capacity(changes.len());
+        for (clause, edges) in changes {
+            let current = self.clauses.entry(clause.clone()).or_default();
+            let old = std::mem::replace(current, edges);
+            for edge in &old {
+                if holds(current, edge) {
+                    continue;
+                }
+                let key = (clause.clone(), edge.id.clone());
+                for span in edge.touched_coords() {
+                    left.insert(span.clone());
+                    if let Some(keys) = self.touching.get_mut(span) {
+                        keys.remove(&key);
+                        if keys.is_empty() {
+                            self.touching.remove(span);
+                        }
+                    }
+                }
+                count(&mut self.joined, &mut self.venue, edge, false, &mut split);
+            }
+            for edge in current.iter() {
+                if holds(&old, edge) {
+                    continue;
+                }
+                let key = (clause.clone(), edge.id.clone());
+                for span in edge.touched_coords() {
+                    self.touching.entry(span.clone()).or_default().insert(key.clone());
+                }
+                fresh.insert(key);
+            }
+            if current.is_empty() {
+                self.clauses.remove(&clause);
+            }
+            previous.push((clause, old));
+        }
+        let held = self.split(&split, &fresh);
+        let CredalEGraph {
+            clauses,
+            touching,
+            joined,
+            venue,
+            ..
+        } = self;
+        for key in &fresh {
+            if let Some(edge) = edge_in(clauses, key) {
+                count(joined, venue, edge, true, &mut split);
+            }
+        }
+        // A span whose every edge left stands alone, counting nothing: it is no longer a span of
+        // the graph.
+        for span in &left {
+            if !touching.contains_key(span) {
+                joined.forget(span);
+                venue.forget(span);
+            }
+        }
+        (previous, held)
+    }
+
+    /// Split each class a leaving unification may have disconnected: every member stands alone
+    /// again, a member no edge touches any more is no longer registered, and the rest are joined
+    /// and counted again by the edges that touch them now, less the `fresh` ones, counted after.
+    /// Returns every span the split classes held.
+    fn split(&mut self, split: &[(bool, CoordSpan)], fresh: &BTreeSet<EdgeKey>) -> Vec<CoordSpan> {
+        let mut held = Vec::new();
+        let CredalEGraph {
+            clauses,
+            touching,
+            joined,
+            venue,
+            ..
+        } = self;
+        for (certified, classes) in [(false, joined), (true, venue)] {
+            let mut roots = BTreeSet::new();
+            for (of, span) in split {
+                if *of == certified {
+                    if let Some(root) = classes.root_of(span) {
+                        roots.insert(root);
+                    }
+                }
+            }
+            if roots.is_empty() {
                 continue;
-            };
+            }
+            let mut members = Vec::new();
+            for root in roots {
+                members.extend(classes.members(root));
+            }
+            for &at in &members {
+                classes.reset(at);
+            }
+            let spans: Vec<CoordSpan> = members.iter().map(|&at| classes.span[at].clone()).collect();
+            for span in &spans {
+                let Some(keys) = touching.get(span) else {
+                    classes.forget(span);
+                    continue;
+                };
+                for key in keys {
+                    if fresh.contains(key) {
+                        continue;
+                    }
+                    let Some(edge) = edge_in(clauses, key) else {
+                        continue;
+                    };
+                    let of_venue = certified_authority(edge);
+                    let rank = rank(edge.stratum);
+                    if let HyperEdgeKind::CoordinateUnify { left, right, .. } = &edge.kind {
+                        // Counted once, from its left span; both lay in the class it is split from.
+                        if (!certified || of_venue) && left == span {
+                            let (a, b) = (classes.node_of(left), classes.node_of(right));
+                            let root = classes.join(a, b);
+                            classes.unified[root][rank] += 1;
+                        }
+                    }
+                    if edge.reads_classes() && of_venue == certified {
+                        if let Some(root) = classes.root_of(span) {
+                            classes.readers[root][rank] += 1;
+                        }
+                    }
+                }
+            }
+            held.extend(spans);
+        }
+        held
+    }
+
+    /// Name the first offending reader in key order. Only a strict increase
+    /// matters, so a unification cannot witness its own violation.
+    fn first_violation(&self, seeds: &BTreeSet<CoordSpan>) -> Option<String> {
+        let mut affected: BTreeSet<&EdgeKey> = BTreeSet::new();
+        for classes in [&self.joined, &self.venue] {
+            let roots: BTreeSet<_> = seeds.iter()
+                .filter_map(|s| classes.node.get(s).map(|&at| classes.root(at)))
+                .filter(|&root| classes.violated(root))
+                .collect();
+            for root in roots {
+                for at in classes.members(root) {
+                    if let Some(keys) = self.touching.get(&classes.span[at]) {
+                        affected.extend(keys);
+                    }
+                }
+            }
+        }
+        for key in affected {
+            let edge = self.edge(key)?;
             if !edge.reads_classes() {
                 continue;
             }
-            let (certified, own) = match &edge.kind {
-                HyperEdgeKind::CoordinateUnify { authority, .. } => (authority.certified(), true),
-                HyperEdgeKind::SemanticWall { authority, .. } => (authority.certified(), false),
-                HyperEdgeKind::FactualObservation { .. }
-                | HyperEdgeKind::NormativeBranch { .. }
-                | HyperEdgeKind::NormativeReading { .. }
-                | HyperEdgeKind::ResolutionFactor { .. } => (false, false),
-            };
-            let parts = if certified { &certified_parts } else { &any };
-            // Its own unification counts among its part's only where the partition took it.
-            let counted = own && (certified || !parts.certified_only);
-            if let Some(dep) = parts.above(edge, counted) {
-                violation = Some(format!(
+            let classes = if certified_authority(edge) { &self.venue } else { &self.joined };
+            let coords = edge.touched_coords();
+            if let Some(dep) = BY_RANK.into_iter().find(|&stratum| {
+                stratum > edge.stratum && coords.iter().any(|coord| {
+                    classes.node.get(*coord).is_some_and(|&at| {
+                        classes.unified[classes.root(at)][rank(stratum)] > 0
+                    })
+                })
+            }) {
+                return Some(format!(
                     "provenance non-interference violation on `{}`: stratum {:?} would depend on higher stratum {:?}",
                     edge.id, edge.stratum, dep
                 ));
-                break;
             }
         }
-        if let Some(why) = violation {
-            // Restore every clause as it was, and the classes with them.
-            for (clause, previous) in changed.drain(..) {
-                if let Some(current) = self.clauses.remove(&clause) {
-                    self.unindex(&clause, &current);
-                }
-                self.revision += 1;
-                match previous {
-                    Some(old) => {
-                        self.index(&clause, &old);
-                        self.clauses.insert(clause.clone(), old);
-                        self.revisions.insert(clause, self.revision);
-                    }
-                    None => {
-                        self.revisions.remove(&clause);
-                    }
-                }
-            }
-            let (spans, unifications) = self.component(&seeds);
-            let all: BTreeSet<CoordSpan> = spans.union(&spans_before).cloned().collect();
-            self.reclass(&all, &unifications);
-            return Err(why);
-        }
-        let all: BTreeSet<CoordSpan> = spans_after.union(&spans_before).cloned().collect();
-        self.reclass(&all, &unifications);
-        if self.tracking {
-            for (clause, _) in &changed {
-                self.changed_clauses.insert(clause.clone());
-            }
-            self.changed_spans.extend(all);
-        }
-        Ok(())
+        None
     }
 
     /// Every program a claim's reading keeps whole, one per alternative of each reading: what a
@@ -1926,7 +2270,23 @@ impl CredalEGraph {
     pub fn take_changed(&mut self) -> BTreeSet<ClauseId> {
         self.tracking = true;
         let mut clauses = std::mem::take(&mut self.changed_clauses);
-        for span in std::mem::take(&mut self.changed_spans) {
+        let mut spans = std::mem::take(&mut self.changed_spans);
+        let mut roots = BTreeSet::new();
+        for seed in std::mem::take(&mut self.changed_seeds) {
+            match self.joined.root_of(&seed) {
+                Some(root) => {
+                    if roots.insert(root) {
+                        for at in self.joined.members(root) {
+                            spans.insert(self.joined.span[at].clone());
+                        }
+                    }
+                }
+                None => {
+                    spans.insert(seed);
+                }
+            }
+        }
+        for span in spans {
             for (clause, _) in self.touching.get(&span).into_iter().flatten() {
                 clauses.insert(clause.clone());
             }
@@ -2300,7 +2660,7 @@ impl CredalEGraph {
                 // Claims whose texts are one verbatim span read one observation by that text.
                 None => vec![WallAuthority::Compiled {
                     compiler: VERBATIM.into(),
-                    evidence: vec![root.layer.clone()],
+                    evidence: vec![String::from(&root.layer)],
                 }],
             };
             let authorities = bases(members, formed_by);
@@ -2441,16 +2801,285 @@ mod tests {
     use exact::amount::ScalarExpr as E;
     use std::sync::Arc;
 
+    /// The classes every span the clauses touch falls into, by a plain union over every
+    /// unification they state (the certified ones alone where `certified`), read from nothing
+    /// the graph maintains.
+    fn oracle_classes(
+        clauses: &BTreeMap<ClauseId, Vec<HyperEdge>>,
+        certified: bool,
+    ) -> BTreeMap<CoordSpan, BTreeSet<CoordSpan>> {
+        let mut parent: BTreeMap<CoordSpan, CoordSpan> = BTreeMap::new();
+        fn find(parent: &BTreeMap<CoordSpan, CoordSpan>, span: &CoordSpan) -> CoordSpan {
+            let mut at = span.clone();
+            while parent[&at] != at {
+                at = parent[&at].clone();
+            }
+            at
+        }
+        for edge in clauses.values().flatten() {
+            for c in edge.touched_coords() {
+                parent.entry(c.clone()).or_insert_with(|| c.clone());
+            }
+        }
+        for edge in clauses.values().flatten() {
+            if let HyperEdgeKind::CoordinateUnify { left, right, authority } = &edge.kind {
+                if certified && !authority.certified() {
+                    continue;
+                }
+                let (a, b) = (find(&parent, left), find(&parent, right));
+                if a != b {
+                    let (root, child) = if a < b { (a, b) } else { (b, a) };
+                    parent.insert(child, root);
+                }
+            }
+        }
+        let mut out = BTreeMap::<CoordSpan, BTreeSet<CoordSpan>>::new();
+        for span in parent.keys() {
+            out.entry(find(&parent, span)).or_default().insert(span.clone());
+        }
+        out
+    }
+
+    /// By class name: the unifications inside each class and each edge reading it once per
+    /// coordinate, by stratum rank, counted afresh from the clauses.
+    fn oracle_counts(
+        clauses: &BTreeMap<ClauseId, Vec<HyperEdge>>,
+        certified: bool,
+    ) -> BTreeMap<CoordSpan, ([usize; STRATA], [usize; STRATA])> {
+        let classes = oracle_classes(clauses, certified);
+        let name: BTreeMap<&CoordSpan, &CoordSpan> = classes
+            .iter()
+            .flat_map(|(root, members)| members.iter().map(move |m| (m, root)))
+            .collect();
+        let mut out: BTreeMap<CoordSpan, ([usize; STRATA], [usize; STRATA])> = classes
+            .keys()
+            .map(|root| (root.clone(), ([0; STRATA], [0; STRATA])))
+            .collect();
+        for edge in clauses.values().flatten() {
+            if let HyperEdgeKind::CoordinateUnify { left, authority, .. } = &edge.kind {
+                if !certified || authority.certified() {
+                    out.get_mut(name[left]).unwrap().0[rank(edge.stratum)] += 1;
+                }
+            }
+            if edge.reads_classes() && certified_authority(edge) == certified {
+                let distinct: BTreeSet<&CoordSpan> = edge.touched_coords().into_iter().collect();
+                for c in distinct {
+                    out.get_mut(name[c]).unwrap().1[rank(edge.stratum)] += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether any edge the clauses state reads a class some unification above its stratum
+    /// formed, read afresh from the clauses alone.
+    fn oracle_violates(clauses: &BTreeMap<ClauseId, Vec<HyperEdge>>) -> bool {
+        [false, true].into_iter().any(|certified| {
+            oracle_counts(clauses, certified).values().any(|(unified, readers)| {
+                (0..STRATA).any(|u| unified[u] > 0 && (0..STRATA).any(|r| readers[r] > 0 && BY_RANK[u] > BY_RANK[r]))
+            })
+        })
+    }
+
+    /// The counts the graph maintains, by class name.
+    fn maintained_counts(classes: &CoordClasses) -> BTreeMap<CoordSpan, ([usize; STRATA], [usize; STRATA])> {
+        let mut out = BTreeMap::new();
+        for &at in classes.node.values() {
+            let root = classes.root(at);
+            out.insert(
+                classes.span[classes.least[root]].clone(),
+                (classes.unified[root], classes.readers[root]),
+            );
+        }
+        out
+    }
+
+    /// Random deltas, of every kind a reader states: unifications certified and inferred at
+    /// every stratum they may hold, walls at every stratum, observations; clauses replaced,
+    /// partly kept, withdrawn and restated as they are; deltas refused for reading a class a
+    /// higher unification formed. After every one, the maintained classes and their counts
+    /// equal those counted afresh from the clauses, the verdict equals the one read afresh, a
+    /// refusal leaves the graph exactly as it was, and what a take names equals the clauses of
+    /// every component walked before and after each delta. At the end the graph equals one
+    /// built cold from its clauses, in either order.
+    #[test]
+    fn maintained_classes_equal_classes_counted_afresh_under_every_delta() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |n: usize| -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % u64::try_from(n).unwrap()).unwrap()
+        };
+        let spans: Vec<CoordSpan> = (0..14)
+            .map(|i| span(["sha-a", "sha-b", "sha-c"][i % 3], i, i + 3))
+            .collect();
+        let clauses: Vec<ClauseId> = (0..9).map(|i| clause("sha-clauses", i, i + 1)).collect();
+        let certified = |yes: bool| {
+            if yes {
+                WallAuthority::VenueEnforced { source: "venue".into() }
+            } else {
+                WallAuthority::Inferred {
+                    reader_version: "r".into(),
+                    kind: "k".into(),
+                    pairs: 3,
+                    disagreements: 0,
+                }
+            }
+        };
+        let mut g = CredalEGraph::default();
+        g.track_changes();
+        let mut taken_spans: BTreeSet<CoordSpan> = BTreeSet::new();
+        let mut taken_clauses: BTreeSet<ClauseId> = BTreeSet::new();
+        let (mut accepted, mut refused, mut splits) = (0, 0, 0);
+        for step in 0..4000 {
+            let mut delta = Vec::new();
+            let mut chosen = BTreeSet::new();
+            for _ in 0..1 + next(3) {
+                let c = clauses[next(clauses.len())].clone();
+                if !chosen.insert(c.clone()) {
+                    continue;
+                }
+                let mut edges = Vec::new();
+                match next(5) {
+                    // Restated exactly as it stands.
+                    0 => edges = g.clauses.get(&c).cloned().into_iter().flatten().collect(),
+                    // Withdrawn.
+                    1 => {}
+                    // Kept but for one edge, or with one more.
+                    2 => {
+                        edges = g.clauses.get(&c).cloned().into_iter().flatten().collect();
+                        if !edges.is_empty() && next(2) == 0 {
+                            edges.remove(next(edges.len()));
+                        }
+                    }
+                    _ => {}
+                }
+                for i in 0..next(4) {
+                    let a = spans[next(spans.len())].clone();
+                    let b = spans[next(spans.len())].clone();
+                    let edge = match next(4) {
+                        0 | 1 if a != b => HyperEdge {
+                            id: format!("u{step}-{i}"),
+                            stratum: [Stratum::DefinitionalEquality, Stratum::NormativeConsequence, Stratum::QueryHypothesis][next(3)],
+                            kind: HyperEdgeKind::CoordinateUnify { left: a, right: b, authority: certified(next(2) == 0) },
+                        },
+                        2 => HyperEdge {
+                            id: format!("w{step}-{i}"),
+                            stratum: BY_RANK[next(STRATA)],
+                            kind: HyperEdgeKind::SemanticWall {
+                                coords: vec![a, b],
+                                predicate: E::Const { value: Q::one() },
+                                authority: certified(next(2) == 0),
+                            },
+                        },
+                        _ => HyperEdge {
+                            id: format!("o{step}-{i}"),
+                            stratum: Stratum::FactualRecord,
+                            kind: HyperEdgeKind::FactualObservation { coord: a, value: q("1") },
+                        },
+                    };
+                    if !edges.iter().any(|e: &HyperEdge| e.id == edge.id) {
+                        edges.push(edge);
+                    }
+                }
+                delta.push((c, edges));
+            }
+            // What the delta asks, applied to the clauses alone.
+            let mut hypothetical = g.clauses.clone();
+            let mut changed = BTreeSet::new();
+            let mut seeds = BTreeSet::new();
+            for (c, edges) in &delta {
+                let mut sorted = edges.clone();
+                sorted.sort_by(|a, b| a.id.cmp(&b.id));
+                let same = match g.clauses.get(c) {
+                    Some(old) => *old == sorted,
+                    None => sorted.is_empty(),
+                };
+                if same {
+                    continue;
+                }
+                changed.insert(c.clone());
+                for e in g.clauses.get(c).into_iter().flatten().chain(&sorted) {
+                    seeds.extend(e.touched_coords().into_iter().cloned());
+                }
+                if sorted.is_empty() {
+                    hypothetical.remove(c);
+                } else {
+                    hypothetical.insert(c.clone(), sorted);
+                }
+            }
+            let violates = oracle_violates(&hypothetical);
+            let before = g.canonical_digest().unwrap();
+            let revisions = (g.revision, g.revisions.clone());
+            let walked_before = g.component(&seeds).0;
+            let removes_unification = delta.iter().any(|(c, edges)| {
+                g.clauses.get(c).into_iter().flatten().any(|e| {
+                    matches!(e.kind, HyperEdgeKind::CoordinateUnify { .. }) && !edges.contains(e)
+                })
+            });
+            match g.apply_clause_deltas(delta) {
+                Ok(()) => {
+                    assert!(!violates, "step {step}: accepted what reads a class above its stratum");
+                    assert!(g.clauses == hypothetical, "step {step}");
+                    accepted += 1;
+                    if removes_unification {
+                        splits += 1;
+                    }
+                    taken_spans.extend(walked_before);
+                    taken_spans.extend(g.component(&seeds).0);
+                    taken_clauses.extend(changed);
+                }
+                Err(why) => {
+                    assert!(violates, "step {step}: refused what reads no class above its stratum: {why}");
+                    let (reason, detail) = why.split_once('`').expect("a named violation");
+                    assert_eq!(reason, "provenance non-interference violation on ");
+                    let (id, _) = detail.split_once('`').expect("the offending reader");
+                    assert!(hypothetical.values().flatten().any(|e| e.id == id && e.reads_classes()));
+                    assert_eq!(g.canonical_digest().unwrap(), before, "step {step}: a refusal changed the graph");
+                    assert_eq!(g.revision, revisions.0);
+                    assert_eq!(g.revisions, revisions.1);
+                    refused += 1;
+                }
+            }
+            assert_eq!(g.venue.classes(), oracle_classes(&g.clauses, true), "step {step}");
+            assert_eq!(g.joined.classes(), oracle_classes(&g.clauses, false), "step {step}");
+            assert_eq!(maintained_counts(&g.venue), oracle_counts(&g.clauses, true), "step {step}");
+            assert_eq!(maintained_counts(&g.joined), oracle_counts(&g.clauses, false), "step {step}");
+            let registered: BTreeSet<&CoordSpan> = g.venue.node.keys().collect();
+            assert_eq!(registered, g.touching.keys().collect::<BTreeSet<_>>(), "step {step}");
+            if step % 37 == 36 {
+                let mut expected = std::mem::take(&mut taken_clauses);
+                for span in std::mem::take(&mut taken_spans) {
+                    for (c, _) in g.touching.get(&span).into_iter().flatten() {
+                        expected.insert(c.clone());
+                    }
+                }
+                assert_eq!(g.take_changed(), expected, "step {step}");
+            }
+        }
+        assert!(accepted > 1000 && refused > 200 && splits > 200, "{accepted} {refused} {splits}");
+        let mut cold = CredalEGraph::default();
+        cold.apply_clause_deltas(g.clauses.clone().into_iter().collect()).unwrap();
+        assert_eq!(cold.canonical_digest().unwrap(), g.canonical_digest().unwrap());
+        let mut reversed = CredalEGraph::default();
+        for (c, edges) in g.clauses.clone().into_iter().rev() {
+            reversed.apply_clause_delta(c, edges).unwrap();
+        }
+        assert_eq!(reversed.canonical_digest().unwrap(), g.canonical_digest().unwrap());
+        assert_eq!(reversed.certified_coordinate_classes(), g.certified_coordinate_classes());
+    }
+
     fn q(s: &str) -> Q {
         quantity(s).expect("rational")
     }
 
     fn span(layer: &str, start: usize, end: usize) -> CoordSpan {
-        CoordSpan::new(layer.into(), ByteSpan::new(start, end).unwrap()).unwrap()
+        CoordSpan::new(layer, ByteSpan::new(start, end).unwrap()).unwrap()
     }
 
     fn clause(layer: &str, start: usize, end: usize) -> ClauseId {
-        ClauseId::new(layer.into(), ByteSpan::new(start, end).unwrap()).unwrap()
+        ClauseId::new(layer, ByteSpan::new(start, end).unwrap()).unwrap()
     }
 
     fn simple_graph(amount_str: &str) -> Graph {

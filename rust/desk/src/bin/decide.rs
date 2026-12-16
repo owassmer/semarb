@@ -86,9 +86,6 @@ use semantics::Meaning;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-// classified(measured_machine): strategic work quantum shared by live and timed shadow reads
-const STRATEGIC_QUANTUM: Duration = Duration::from_secs(5);
-
 const USAGE: &str = "decide live --ring RING --tape TAPE --report FILE [--standby SOCKET] [--state FILE] [--zstar-reads FILE]\n\
                      decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--state FILE] [--zstar-reads FILE]\n\
                      decide learn --tape TAPE --state-out FILE [--state FILE] [--until RECORD]\n\
@@ -622,7 +619,7 @@ fn decide_at(
     chain: [u8; 32],
     ledger: &Ledger,
     deadline_monotonic_ns: u64,
-    search_budget: Option<Duration>,
+    change: Option<Arc<conditional::Change>>,
     replay_after: Option<usize>,
 ) -> Result<Option<Made>, String> {
     prepare_at(
@@ -633,7 +630,7 @@ fn decide_at(
         chain,
         ledger,
         deadline_monotonic_ns,
-        search_budget,
+        change,
         replay_after,
         &mut EconomicState::default(),
         Arc::new(BookIndex::at(view)),
@@ -690,7 +687,7 @@ fn prepare_at(
     chain: [u8; 32],
     ledger: &Ledger,
     deadline_monotonic_ns: u64,
-    search_budget: Option<Duration>,
+    change: Option<Arc<conditional::Change>>,
     replay_after: Option<usize>,
     state: &mut EconomicState,
     books: Arc<BookIndex>,
@@ -870,7 +867,7 @@ fn prepare_at(
         );
     }
     let funding = state.funding.clone();
-    let concurrent = search_budget.is_some() && !conditional.is_empty();
+    let concurrent = change.is_some() && !conditional.is_empty();
     Ok(Some(conditional::valuation(concurrent, move |ready| {
         let covered = desk::outcome::credal::OrderRef::coverage(&predicted_orders);
         let sleeve_of = |col: &Column| -> Sleeve {
@@ -916,8 +913,7 @@ fn prepare_at(
                 rates: &rates,
                 sleeves: &sleeves,
                 sleeve_of: &sleeve_of,
-                // Include dispatch and law indexing before the shared auction.
-                search_budget: search_budget.map(|limit| limit - t1b.elapsed().min(limit)),
+                change,
                 replay_after,
                 times: &times,
                 fixings: &fixings,
@@ -2000,7 +1996,7 @@ struct SubmitJob {
 /// while its checkpoint must name the paired evidence and chain at handoff.
 struct Portfolio {
     answers: std::sync::mpsc::Receiver<Result<Made, String>>,
-    searching: Option<(u64, Instant)>,
+    searching: Option<(u64, Instant, Arc<conditional::Change>)>,
     last_decided_cut: u64,
 }
 
@@ -2012,9 +2008,14 @@ impl Portfolio {
         terminal: bool,
         prepare: impl FnOnce(&mut Made) -> Result<(), String>,
     ) -> Result<Option<SubmitJob>, String> {
-        let Some((cut, started)) = self.searching else {
+        let Some((cut, started, ref change)) = self.searching else {
             return Ok(None);
         };
+        // Notify at the first newer receipt, including inside gap recovery.
+        // Waiting for the entire frozen ring prefix delays a certified bid.
+        if tally.cut > cut {
+            change.notify();
+        }
         let answer = if terminal {
             self.answers.recv().map_err(|_| "portfolio worker stopped")?
         } else {
@@ -2653,7 +2654,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             wake.pending = true;
             continue;
         }
-        if portfolio.searching.is_some() {
+        if let Some((_, _, change)) = &portfolio.searching {
+            if wake.due(tape::clock::now()) {
+                change.notify();
+            }
             if follower.published() == tally.cut {
                 std::thread::yield_now();
             }
@@ -2698,6 +2702,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             );
             snapshot.refresh(&follower.folded().market, &mut market.source, &frozen_books.clocks, &changed)?;
             let refresh = refreshing.elapsed();
+            let change = Arc::new(conditional::Change::default());
             let prepared = tally.borrow_evidence(zstar_reads).and_then(|mut evidence| {
                 evidence.cursor = Some(cursor);
                 evidence.market = Some(read);
@@ -2709,7 +2714,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     chain,
                     &ledger,
                     0,
-                    Some(STRATEGIC_QUANTUM),
+                    Some(Arc::clone(&change)),
                     None,
                     &mut economic,
                     frozen_books,
@@ -2729,7 +2734,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     schedule
                         .send(work)
                         .map_err(|_| "portfolio worker stopped")?;
-                    portfolio.searching = Some((cut, started));
+                    portfolio.searching = Some((cut, started, change));
                 }
                 Ok(None) => wake = ValuationWake::priced(&[economic.bankroll.next_deadline()]),
                 Err(reason) => {
@@ -2898,7 +2903,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 chain,
                 &ledger,
                 0,
-                Some(STRATEGIC_QUANTUM),
+                None,
                 None,
                 &mut economic,
                 books,
@@ -2916,7 +2921,6 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 ledger.note(&made.equity, &made.at_ns);
                 decided += 1;
                 Some(json!({
-                    "strategic_budget_ns": STRATEGIC_QUANTUM.as_nanos(),
                     "decision": made.record,
                     "requests_hex": made.requests.iter().map(|request| {
                         let mut bytes = Vec::new();
@@ -3901,7 +3905,7 @@ mod tests {
             let (tx, answers) = std::sync::mpsc::sync_channel(1);
             let mut portfolio = Portfolio {
                 answers,
-                searching: Some((cut, Instant::now())),
+                searching: Some((cut, Instant::now(), Arc::default())),
                 last_decided_cut: 0,
             };
             let mut answer = Some(made);
@@ -4557,7 +4561,7 @@ mod tests {
                 repriced_branches: repriced.clone(),
                 sleeves: &SleeveLedger::new(),
                 sleeve_of: &|_| Sleeve::CertifiedSurplus,
-                search_budget: None,
+                change: None,
                 replay_after: force_budget_hit.then_some(0),
                 times,
                 fixings: &Fixings::new(),

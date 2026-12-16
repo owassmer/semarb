@@ -376,11 +376,26 @@ pub enum CatalogRequest {
     /// Request lowered System One readings, coordinate classes, and factors naming `claims`.
     Factors {
         claims: Vec<Agreement>,
+        /// Exclusive receipt bound fixed when the subscriber asks.
+        at_least: u64,
     },
     /// Request incremental changed-factor deltas since an attached publication.
     FactorsSince {
         from: SemanticCursor,
+        /// Exclusive receipt bound for the new publication.
+        at_least: u64,
     },
+}
+
+impl CatalogRequest {
+    /// The publisher can answer only after covering this many receipts.
+    pub fn at_least(&self) -> u64 {
+        match self {
+            Self::Search { .. } => 0,
+            Self::Pin { at_least, .. } | Self::Factors { at_least, .. } => *at_least,
+            Self::FactorsSince { from, at_least } => from.next.max(*at_least),
+        }
+    }
 }
 
 /// Reply envelope for Plane 3's mode-`0600` `catalog` Unix socket.
@@ -467,8 +482,8 @@ record!(SemanticCursor { epoch, next, chain, revision, continuation });
 choice!(CatalogRequest {
     0 => Pin { origin, listing, at_least },
     1 => Search { issuer, kind, parent, open_at, expiring_before },
-    2 => Factors { claims },
-    3 => FactorsSince { from },
+    2 => Factors { claims, at_least },
+    3 => FactorsSince { from, at_least },
 });
 choice!(CatalogReply {
     0 => Pinned(f0),
@@ -590,8 +605,9 @@ mod tests {
             },
             CatalogRequest::Factors {
                 claims: vec![pin.listing.clone()],
+                at_least: 7,
             },
-            CatalogRequest::FactorsSince { from: cursor },
+            CatalogRequest::FactorsSince { from: cursor, at_least: 11 },
         ];
         for req in &reqs {
             let mut buf = Vec::new();

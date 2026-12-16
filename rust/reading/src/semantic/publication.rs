@@ -347,7 +347,7 @@ impl Publication {
                 .iter()
                 .map(|claim| Owner::Claim(listing_key(&claim.claim))),
         );
-        let layers: BTreeSet<_> = scope.iter().map(|clause| clause.layer.clone()).collect();
+        let layers: BTreeSet<String> = scope.iter().map(|clause| String::from(&clause.layer)).collect();
         let roots: BTreeSet<_> = layers
             .iter()
             .filter_map(|layer| self.classes.get(layer))
@@ -533,13 +533,13 @@ impl Publication {
             |(id, _, _)| vec![id.clone()],
             |_, _| {},
         );
-        let layers = scope.iter().map(|c| c.layer.clone()).collect();
+        let layers = scope.iter().map(|c| String::from(&c.layer)).collect();
         patch(
             &mut self.unlowered,
             &mut kept.unlowered,
             &layers,
             incoming.unlowered,
-            |(span, _)| vec![span.layer.clone()],
+            |(span, _)| vec![String::from(&span.layer)],
             |(_, why), add| {
                 let key = format!("{why:?}");
                 let count = self.totals.unlowered.entry(key.clone()).or_default();
@@ -553,7 +553,7 @@ impl Publication {
             for root in self.classes.remove(&layer).into_iter().flatten() {
                 if let Some(members) = kept.coordinate_classes.remove(&root) {
                     for member in members {
-                        remove(&mut self.classes, &member.layer, &root);
+                        remove(&mut self.classes, &String::from(&member.layer), &root);
                     }
                 }
             }
@@ -561,7 +561,7 @@ impl Publication {
         for (root, members) in incoming.coordinate_classes {
             for member in &members {
                 self.classes
-                    .entry(member.layer.clone())
+                    .entry(String::from(&member.layer))
                     .or_default()
                     .insert(root.clone());
             }

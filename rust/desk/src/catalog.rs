@@ -116,10 +116,13 @@ impl Book {
     }
 
     pub fn prepare(&mut self, request: &CatalogRequest, cut: u64, chain: [u8; 32]) -> Result<Reply, String> {
+        if cut < request.at_least() {
+            return Err("semantic prefix short of requested coverage".into());
+        }
         if cut == 0 || (cut == self.published && self.chain != Some(chain)) {
             return Err("empty or conflicting semantic prefix".into());
         }
-        if let CatalogRequest::FactorsSince { from } = request {
+        if let CatalogRequest::FactorsSince { from, .. } = request {
             if from.next > self.published || *from != self.cursor(from.next, from.chain, from.revision) {
                 return Err("semantic predecessor unavailable, reattach Factors".into());
             }
@@ -144,7 +147,7 @@ impl Book {
         let form = wire::form();
         let census = wire::census_bytes(self.one.decision_census());
         match request {
-            CatalogRequest::Factors { claims } => {
+            CatalogRequest::Factors { claims, .. } => {
                 let relation = if claims.is_empty() {
                     Arc::clone(self.kept.snapshot())
                 } else {
@@ -168,7 +171,7 @@ impl Book {
                     }
                 }))
             }
-            CatalogRequest::FactorsSince { from } => {
+            CatalogRequest::FactorsSince { from, .. } => {
                 let mut scope = self
                     .by_cut
                     .range((Excluded(from.next), Unbounded))
@@ -258,7 +261,7 @@ mod tests {
         let mut fold = intake::bus::Publisher::new(Fold::exact_with_blob_store(reader.blob_store()));
         let epoch = crate::source_epoch(&tape)?;
         let mut book = Book::new(crate::tape_bodies(reader.blob_store()), epoch)?;
-        let all = CatalogRequest::Factors { claims: Vec::new() };
+        let all = CatalogRequest::Factors { claims: Vec::new(), at_least: 1 };
         assert!(book.answer(&all, 0, fold.chain()).is_err());
         let mut attached = None;
         while let Some(env) = reader.read_next()? {
@@ -279,12 +282,20 @@ mod tests {
         assert_eq!(subscriber.publication().delta().revision, subscriber.cursor().revision);
         assert_eq!(subscriber.cursor().revision, 0);
         let mut restarted = Book::new(crate::tape_bodies(reader.blob_store()), epoch)?;
-        let stale = CatalogRequest::FactorsSince { from: subscriber.cursor() };
+        let stale = CatalogRequest::FactorsSince { from: subscriber.cursor(), at_least: fold.taken() };
         assert!(restarted.answer(&stale, fold.taken(), fold.chain()).is_err());
         let cut = fold.taken();
         let chain = fold.chain();
         let from = subscriber.cursor();
-        let request = CatalogRequest::FactorsSince { from };
+        for future in [
+            CatalogRequest::Factors { claims: Vec::new(), at_least: cut + 1 },
+            CatalogRequest::FactorsSince { from, at_least: cut + 1 },
+        ] {
+            let previous = book.published();
+            assert!(book.answer(&future, cut, chain).is_err());
+            assert_eq!(book.published(), previous);
+        }
+        let request = CatalogRequest::FactorsSince { from, at_least: cut };
         let reply = book.answer(&request, cut, chain)?;
         let mut corrupted = reply.clone();
         if let CatalogReply::Changes { replaced, .. } = &mut corrupted {
@@ -313,7 +324,7 @@ mod tests {
         assert_eq!(fresh.publication().delta().revision, current.revision);
         assert_eq!(fresh.publication().through(), cut);
         assert_eq!(fresh.publication().totals(), subscriber.publication().totals());
-        let repeat = book.answer(&CatalogRequest::FactorsSince { from: current }, cut, chain)?;
+        let repeat = book.answer(&CatalogRequest::FactorsSince { from: current, at_least: cut }, cut, chain)?;
         subscriber.advance(&repeat, cut, chain)?;
         assert_eq!(subscriber.cursor(), current);
         let held = subscriber.publication().snapshot();
@@ -321,7 +332,7 @@ mod tests {
         assert_eq!(held.credal_factors.len(), 40);
         assert!(wire::relation_bytes(held) == wire::relation_bytes(&book.one.lowered()?));
         let rival = SemanticCursor { chain: [9; 32], ..current };
-        assert!(book.answer(&CatalogRequest::FactorsSince { from: rival }, cut, chain).is_err());
+        assert!(book.answer(&CatalogRequest::FactorsSince { from: rival, at_least: cut }, cut, chain).is_err());
         let first = fold
             .view()
             .resolved_listings()
@@ -329,6 +340,7 @@ mod tests {
             .ok_or("no recorded market")?;
         let ask = CatalogRequest::Factors {
             claims: vec![first.agreement],
+            at_least: cut,
         };
         let CatalogReply::Lowered {
             cursor,

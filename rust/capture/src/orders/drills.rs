@@ -4028,7 +4028,7 @@ mod plane1_custody_drills {
                 listings: Vec::new(),
                 complete: Vec::new(),
             },
-            CatalogRequest::Factors { claims } => CatalogReply::Lowered {
+            CatalogRequest::Factors { claims, .. } => CatalogReply::Lowered {
                 cursor: view::custody::SemanticCursor { epoch: [1; 32], next: 3, chain: [2; 32], revision: 0, continuation: [0; 32] },
                 complete: claims.is_empty(),
                 digest: [0; 32],
@@ -4036,7 +4036,7 @@ mod plane1_custody_drills {
                 census: Vec::new(),
                 relation: Vec::new(),
             },
-            CatalogRequest::FactorsSince { from } => CatalogReply::Changes {
+            CatalogRequest::FactorsSince { from, .. } => CatalogReply::Changes {
                 from,
                 to: view::custody::SemanticCursor { next: 3, ..from },
                 digest: [0; 32],
@@ -4422,6 +4422,11 @@ mod plane1_custody_drills {
             .expect("submit prepared trigger")
             .finish().expect("admit against the prebound listing and market");
         assert!(!take_ack.is_empty(), "take ack: {take_ack:?}");
+        // Dispatch appends the ACK before replying. Fold that committed prefix
+        // before the resting order samples funding on the same account.
+        assert!(ledger
+            .committed(|f| f.view.has_client_order_id("kalshi", "drill-key", "p1-take-1"))
+            .expect("fold custody through the take acknowledgment"));
 
         // B. Resting post_only order on KXKA (zero book read) + GuardBreach cancel (< 5 ms).
         let rest_req = OrderRequest {

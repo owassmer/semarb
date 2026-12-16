@@ -175,7 +175,7 @@ impl Fills {
         for data in statistics.contexts.values_mut() {
             let data = Arc::make_mut(data);
             data.samples.sort_unstable_by(|(a, _), (b, _)| OrderedQ(b).cmp(&OrderedQ(a)));
-            if data.samples.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            if !data.samples.is_sorted_by(|(a, _), (b, _)| a.compare(b) == Cmp::Greater) {
                 return Err("duplicate fill observation coordinate".into());
             }
             data.extend_prefix();
@@ -192,9 +192,11 @@ impl Fills {
         statistics.depth(context).replace(size, &self.kinds[kind]);
         if let Some(whole) = arrival.filter(|_| kind.immediate) {
             let peer = statistics.peers.entry((kind.origin.clone(), kind.buy)).or_default();
-            // Every integer through 2^53 has an exact binary64 representation.
-            // Above it preserve the canonical sorted summation of the estimator.
-            if peer.n < 9_007_199_254_740_992.0 {
+            // The spacing at one is radix^(1 - precision). Multiplying its
+            // reciprocal by the radix gives the last consecutive integer.
+            // Beyond it preserve the canonical sorted summation of the estimator.
+            let consecutive_limit = f64::from(f64::RADIX) / f64::EPSILON;
+            if peer.n < consecutive_limit {
                 peer.include(Trials::counts(1, u64::from(whole)));
             } else {
                 *peer = Trials::default();
@@ -826,6 +828,44 @@ mod tests {
             });
         }
         fills
+    }
+
+    #[test]
+    fn recorded_size_rejects_aliases_and_peer_updates_match_cold_at_binary64_boundary() {
+        let (_, _, leg) = crate::outcome::tests::decision::one_take(10);
+        let kind = Kind {
+            origin: leg.origin.clone(), buy: true, immediate: true, post_only: false,
+            through: Some("0".into()), spread: None, quantity: format_ratio(&leg.quantity),
+        };
+        let limit = 1_u64 << f64::MANTISSA_DIGITS;
+        let count = Count {
+            first: 0, labels: limit - 1, whole: limit - 1, paid_labels: 0, paid_whole: 0,
+            unpaid_labels: 0, unpaid_whole: 0,
+        };
+        let root = Arc::new(BTreeMap::from([(kind.clone(), count.clone())]));
+        let mut fills = Fills::default();
+        fills.replace_counts(root.clone()).unwrap();
+        let mut duplicate = root.clone();
+        let alias = Kind { through: Some("0/1".into()), ..kind.clone() };
+        Arc::make_mut(&mut duplicate).insert(alias, count);
+        assert_eq!(fills.replace_counts(duplicate).unwrap_err(), "duplicate fill observation coordinate");
+        assert!(Arc::ptr_eq(&root, fills.kinds()));
+
+        // At limit + 1 the integer rounds down. Adding another one in
+        // binary64 alone would lose both observations.
+        let cohort = (kind.origin.clone(), kind.buy);
+        for labels in [limit, limit + 1, limit + 2] {
+            let row = Arc::make_mut(&mut fills.kinds).get_mut(&kind).unwrap();
+            row.labels = labels;
+            row.whole = labels;
+            fills.revised(&kind, Some(true));
+            let mut cold = Fills::default();
+            cold.replace_counts(fills.kinds().clone()).unwrap();
+            let actual = fills.statistics.peers[&cohort];
+            let expected = cold.statistics.peers[&cohort];
+            assert_eq!(actual.n.to_bits(), expected.n.to_bits());
+            assert_eq!(actual.hits.to_bits(), expected.hits.to_bits());
+        }
     }
 
     #[test]

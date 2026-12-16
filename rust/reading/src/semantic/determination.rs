@@ -200,8 +200,9 @@ impl Governing<'_> {
                 continue;
             }
             for clause in self.index.route(&RouteQuery::text(&name.code))?.matches {
-                if !out.contains(&clause.layer) {
-                    out.push(clause.layer);
+                let layer = String::from(clause.layer);
+                if !out.contains(&layer) {
+                    out.push(layer);
                 }
             }
         }

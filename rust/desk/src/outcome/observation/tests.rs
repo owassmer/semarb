@@ -1495,13 +1495,13 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
     };
     let mut bin_fixed = Bindings::new();
     bin_fixed.insert(port_name(Port::Slot(0)), k_lo.clone());
-    let span = CoordSpan::new("test".into(), ByteSpan { start: 0, end: 1 }).unwrap();
+    let span = CoordSpan::new("test", ByteSpan { start: 0, end: 1 }).unwrap();
     let mut bin_claim = LoweredClaim {
         claim: ClaimKey {
             registry: "kalshi market".into(),
             code: "KXBTCD-TEST-BIN".into(),
         },
-        clause: ClauseId::new("test".into(), ByteSpan { start: 0, end: 1 }).unwrap(),
+        clause: ClauseId::new("test", ByteSpan { start: 0, end: 1 }).unwrap(),
         edge: "e".into(),
         construction: None,
         basis: None,
@@ -1556,7 +1556,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
             registry: "kalshi market".into(),
             code: "KXBTC-TEST-RANGE".into(),
         },
-        clause: ClauseId::new("test".into(), ByteSpan { start: 0, end: 1 }).unwrap(),
+        clause: ClauseId::new("test", ByteSpan { start: 0, end: 1 }).unwrap(),
         edge: "e".into(),
         construction: None,
         basis: None,

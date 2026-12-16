@@ -526,7 +526,7 @@ impl HierarchicalIndex {
             }
             return Ok(());
         }
-        self.put_document(clause.layer.clone(), vec![entry])?;
+        self.put_document(String::from(&clause.layer), vec![entry])?;
         Ok(())
     }
 
@@ -711,7 +711,7 @@ mod tests {
     use super::*;
 
     fn cid(name: &str, len: usize) -> ClauseId {
-        ClauseId::new(name.into(), ByteSpan::new(0, len).unwrap()).unwrap()
+        ClauseId::new(name, ByteSpan::new(0, len).unwrap()).unwrap()
     }
 
     #[test]

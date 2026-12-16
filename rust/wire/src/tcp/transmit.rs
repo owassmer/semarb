@@ -104,8 +104,10 @@ fn nanos(t: libc::timespec) -> Option<u64> {
     let (Ok(seconds), Ok(subsec)) = (u64::try_from(t.tv_sec), u64::try_from(t.tv_nsec)) else {
         return None;
     };
-    let ns = seconds.checked_mul(1_000_000_000)?.checked_add(subsec)?;
-    (ns != 0 && subsec < 1_000_000_000).then_some(ns)
+    // classified(wire_fact): timespec.tv_nsec is the fraction of one second in nanoseconds.
+    const NS_PER_SECOND: u64 = 1_000_000_000;
+    let ns = seconds.checked_mul(NS_PER_SECOND)?.checked_add(subsec)?;
+    (ns != 0 && subsec < NS_PER_SECOND).then_some(ns)
 }
 
 type Stamps = [libc::timespec; 3];
