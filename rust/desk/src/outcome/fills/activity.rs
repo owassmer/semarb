@@ -5,7 +5,7 @@ use crate::outcome::observation::checkpoint::record;
 use exact::name::Agreement;
 use intake::markets::Observed;
 use sha2_checkpoint::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tape::shm::changes::Made;
 use view::{Op, Transition};
 
@@ -20,16 +20,48 @@ struct Window {
 }
 
 #[derive(Clone, Default)]
+struct Socket {
+    epoch: u64,
+    through: u64,
+    /// Selected books only. A socket closing invalidates exactly these windows.
+    members: BTreeSet<Key>,
+}
+
+record!(Socket {
+    epoch,
+    through,
+    members
+});
+
+#[derive(Clone, Default)]
 struct Origin {
     registries: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, Window>>,
-    /// Last ordered book publication per socket, independent of direct reads.
-    through: BTreeMap<u64, (u64, u64)>,
+    sockets: BTreeMap<u64, Socket>,
 }
 
 record!(Origin {
     registries,
-    through
+    sockets
 });
+
+impl Origin {
+    fn detach(&mut self, stream: u64, key: &Key) {
+        let socket = self.sockets.get_mut(&stream).expect("book has a socket");
+        assert!(socket.members.remove(key));
+        if socket.members.is_empty() {
+            self.sockets.remove(&stream);
+        }
+    }
+
+    fn remove(&mut self, registry: &[u8], code: &[u8]) -> Option<Window> {
+        let entries = self.registries.get_mut(registry)?;
+        let window = entries.remove(code)?;
+        if entries.is_empty() {
+            self.registries.remove(registry);
+        }
+        Some(window)
+    }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Activity {
@@ -70,15 +102,14 @@ impl Activity {
     }
 
     fn retire(&mut self, origin: &str, listing: &Agreement) {
-        if self
-            .books
-            .get_mut(origin)
-            .and_then(|books| books.registries.get_mut(listing.id().registry()))
-            .and_then(|registry| registry.remove(listing.id().code()))
-            .is_some()
-        {
-            self.identify(b'L', origin, Some(listing));
-        }
+        let Some(books) = self.books.get_mut(origin) else {
+            return;
+        };
+        let Some(old) = books.remove(listing.id().registry(), listing.id().code()) else {
+            return;
+        };
+        books.detach(old.stream, &view::scoped_key(listing.id()));
+        self.identify(b'L', origin, Some(listing));
     }
 
     fn retire_origin(&mut self, origin: &str) {
@@ -89,9 +120,10 @@ impl Activity {
 
     fn retire_stream(&mut self, origin: &str, stream: u64) {
         if let Some(books) = self.books.get_mut(origin) {
-            if books.through.remove(&stream).is_some() {
-                for registry in books.registries.values_mut() {
-                    registry.retain(|_, window| window.stream != stream);
+            if let Some(socket) = books.sockets.remove(&stream) {
+                for (registry, code) in socket.members {
+                    let retired = books.remove(&registry, &code).expect("selected book");
+                    debug_assert_eq!(retired.stream, stream);
                 }
                 self.identify(b'S', origin, None);
                 self.evidence.update(stream.to_le_bytes());
@@ -119,7 +151,8 @@ impl Activity {
             receipt: made.receipt,
             events: 0,
         };
-        if let Some(old) = entries.get_mut(code) {
+        let prior = if let Some(old) = entries.get_mut(code) {
+            let prior = old.stream;
             if old.stream == next.stream
                 && old.epoch == next.epoch
                 && old.last <= next.last
@@ -137,10 +170,26 @@ impl Activity {
             } else {
                 *old = next;
             }
+            Some(prior)
         } else {
             entries.insert(code.to_owned(), next);
+            None
+        };
+        if prior != Some(next.stream) {
+            let key = view::scoped_key(listing.id());
+            if let Some(prior) = prior {
+                books.detach(prior, &key);
+            }
+            books
+                .sockets
+                .entry(next.stream)
+                .or_default()
+                .members
+                .insert(key);
         }
-        books.through.insert(next.stream, (epoch, next.last));
+        let socket = books.sockets.get_mut(&next.stream).expect("selected book");
+        socket.epoch = epoch;
+        socket.through = next.last;
         self.identify(b'B', origin, Some(listing));
         for n in [next.stream, epoch, next.receipt, next.last] {
             self.evidence.update(n.to_le_bytes());
@@ -156,11 +205,11 @@ impl Activity {
         let through = match books.clocks.continuity(name) {
             None if window.stream == 0 => window.last,
             Some((stream, epoch)) if (stream, epoch) == (window.stream, window.epoch) => {
-                let &(ordered_epoch, ordered) = origin.through.get(&stream)?;
-                if ordered_epoch != epoch {
+                let socket = origin.sockets.get(&stream)?;
+                if socket.epoch != epoch {
                     return None;
                 }
-                ordered.min(books.observed(name)?)
+                socket.through.min(books.observed(name)?)
             }
             Some(_) | None => return None,
         };
@@ -212,10 +261,21 @@ impl Fills {
                 self.interrupt();
             }
             if let Op::RetireSubscription {
-                origin, listing, ..
+                origin,
+                listing,
+                stream_id,
+                ..
             } = op
             {
-                self.activity.retire(origin, listing);
+                let selected = self
+                    .activity
+                    .books
+                    .get(origin)
+                    .and_then(|books| books.registries.get(listing.id().registry()))
+                    .and_then(|registry| registry.get(listing.id().code()));
+                if selected.is_some_and(|window| window.stream == *stream_id) {
+                    self.activity.retire(origin, listing);
+                }
             }
             if let Op::RetireStreamBooks { origin, stream_id } = op {
                 self.activity.retire_stream(origin, *stream_id);

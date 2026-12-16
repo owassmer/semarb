@@ -584,12 +584,12 @@ impl Fills {
                         peer_reads.insert(group, cohort);
                     }
                     if local.n == 0.0 && cohort.n == 0.0 {
-                        let direct;
+                        let mut direct;
                         let read = if inputs.is_some() {
-                            cold_read.get_or_insert_with(|| cold(&name))
+                            cold_read.get_or_insert_with(|| depth::Pricing::new(cold(&name)))
                         } else {
-                            direct = cold(&name);
-                            &direct
+                            direct = depth::Pricing::new(cold(&name));
+                            &mut direct
                         };
                         match read.bounds(order.buy, &leg.limit, &leg.quantity, conditions) {
                             Ok(bounds) => bounds,
@@ -644,7 +644,7 @@ impl Fills {
                 depth_reads.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 depth_reads.dedup_by(|a, b| a.0 == b.0);
                 let support = Support {
-                    cold: cold_read,
+                    cold: cold_read.map(|pricing| pricing.read),
                     depth: depth_reads.into_boxed_slice(),
                     peers: peer_reads.into_iter().collect(),
                 };

@@ -286,3 +286,101 @@ fn resting_without_prints_is_distinct_from_a_cold_take() {
         Some(&1)
     );
 }
+
+#[test]
+fn only_selected_stream_coverage_survives_attach_and_shadow_retirement() {
+    use tape::shm::changes::Made;
+    use view::{Op, Transition};
+    let (scoped, _, leg) = one_take(10);
+    let (_, listing, _, _, _, ask, bid) = eth_market();
+    let name = (leg.origin.clone(), leg.listing.clone());
+    let mut view = Folded::default();
+    let level = |price| BookLevel {
+        price,
+        qty: leg.quantity.clone(),
+    };
+    let mut stamp = scoped.menus[0].at;
+    stamp.monotonic_ns = 13_303_485_448_681;
+    let event = |stream_id| Event::BookSnapshot {
+        origin: leg.origin.clone(),
+        listing: listing.clone(),
+        stream_id,
+        extent: BookExtent::Full,
+        bids: vec![level(bid.clone())],
+        asks: vec![level(ask.clone())],
+        sequence: Some(1),
+    };
+    view.apply(1, stamp, &event(30));
+    let mut model = tracked(&view, &leg);
+    let index = BookIndex::at(&view);
+    let (_, epoch) = index.clocks.continuity(&name).unwrap();
+    let span = Some((1, 1_000_000_000));
+    assert_eq!(model.activity.span(&name, &index), span);
+    let mut ahead = stamp;
+    ahead.monotonic_ns += 2_000_000_000;
+    // A direct cell can outrun the feed. It cannot add two quiet seconds.
+    let mut direct = Folded::default();
+    direct.apply(2, ahead, &event(30));
+    assert_eq!(model.activity.span(&name, &BookIndex::at(&direct)), span);
+    // The subscription that went away was the shadow on another stream.
+    let retire = |stream_id| Transition {
+        cut: 2,
+        stamp,
+        ops: vec![Op::RetireSubscription {
+            origin: leg.origin.clone(),
+            listing: listing.clone(),
+            stream_id,
+            extent: BookExtent::Full,
+        }],
+    };
+    let initial = model.digest();
+    model.transition_books(&view, &retire(31));
+    assert_eq!(model.digest(), initial);
+    assert_eq!(model.activity.span(&name, &index), span);
+
+    let next = |receipt, monotonic_ns| Made {
+        stream_id: 31,
+        receipt,
+        monotonic_ns,
+        wall_ns: stamp.wall_ns,
+    };
+    view.apply(4, ahead, &event(31));
+    let selected = BookIndex::at(&view);
+    assert_eq!(model.activity.span(&name, &selected), None);
+    model
+        .activity
+        .publish(&name.0, &listing, epoch, next(3, stamp.monotonic_ns));
+    assert_eq!(model.activity.span(&name, &index), None);
+    assert_eq!(model.activity.span(&name, &selected), None);
+    model
+        .activity
+        .publish(&name.0, &listing, epoch, next(4, ahead.monotonic_ns));
+    let mut encoded = Vec::new();
+    model.save(&mut encoded).unwrap();
+    let mut copy = Fills::load(&mut encoded.as_slice()).unwrap();
+    assert_eq!(
+        copy.activity.span(&name, &selected),
+        Some((1, 2_000_000_000))
+    );
+    let close = |stream_id| Transition {
+        cut: 5,
+        stamp: ahead,
+        ops: vec![Op::RetireStreamBooks {
+            origin: name.0.clone(),
+            stream_id,
+        }],
+    };
+    copy.transition_books(&view, &close(30));
+    assert_eq!(copy.digest(), model.digest());
+    assert_eq!(
+        copy.activity.span(&name, &selected),
+        Some((1, 2_000_000_000))
+    );
+    copy.transition_books(&view, &close(31));
+    assert_eq!(copy.activity.span(&name, &selected), None);
+    assert_ne!(copy.digest(), model.digest());
+    model
+        .activity
+        .publish(&name.0, &listing, epoch + 1, next(5, ahead.monotonic_ns));
+    assert_eq!(model.activity.span(&name, &selected), None);
+}

@@ -65,37 +65,56 @@ impl Read {
             exposure,
         }
     }
+}
+
+/// One selected book can support many order sizes and limits. Only the
+/// coverage test changes. Materialize the three model values once per menu.
+pub(super) struct Pricing {
+    pub(super) read: Read,
+    floors: Option<(Q, Q, Q)>,
+}
+
+impl Pricing {
+    pub(super) fn new(read: Read) -> Self {
+        Self { read, floors: None }
+    }
 
     pub(super) fn bounds(
-        &self,
+        &mut self,
         buy: bool,
         limit: &Q,
         size: &Q,
         conditions: bool,
     ) -> Result<(Q, Q, Q), &'static str> {
-        let enough = self
-            .levels
-            .as_ref()
-            .is_some_and(|(bids, asks)| covers(if buy { asks } else { bids }, buy, limit, size));
+        let enough =
+            self.read.levels.as_ref().is_some_and(|(bids, asks)| {
+                covers(if buy { asks } else { bids }, buy, limit, size)
+            });
         if !enough {
             return Err("fill law: displayed depth below size");
         }
         let inputs = self
+            .read
             .exposure
             .as_ref()
             .ok_or("fill law: cold IOC missing latency or depletion rate")?;
-        let rate = lambda_upper_bound(inputs.events, inputs.duration_ns);
-        let marginal = depth_floor(rate, inputs.latency_ns);
-        let lower = down(marginal);
-        if !conditions || !lower.is_positive() {
-            return Ok((lower, Q::zero(), Q::zero()));
-        }
-        let favorable = down(marginal * ADVERSE_HAIR);
-        let unfavorable = down(marginal * UNFAVORABLE_SHIFT);
+        let (lower, favorable, unfavorable) = self.floors.get_or_insert_with(|| {
+            let rate = lambda_upper_bound(inputs.events, inputs.duration_ns);
+            let marginal = depth_floor(rate, inputs.latency_ns);
+            let lower = down(marginal);
+            if !conditions || !lower.is_positive() {
+                return (lower, Q::zero(), Q::zero());
+            }
+            (
+                lower,
+                down(marginal * ADVERSE_HAIR),
+                down(marginal * UNFAVORABLE_SHIFT),
+            )
+        });
         if buy {
-            Ok((lower, favorable, unfavorable))
+            Ok((lower.clone(), favorable.clone(), unfavorable.clone()))
         } else {
-            Ok((lower, unfavorable, favorable))
+            Ok((lower.clone(), unfavorable.clone(), favorable.clone()))
         }
     }
 }
@@ -111,7 +130,11 @@ fn covers(levels: &[BookLevel], buy: bool, limit: &Q, size: &Q) -> bool {
         } else {
             level.price.compare(limit) != Cmp::Less
         };
-        if within && level.qty.is_positive() {
+        // Market ladders are ordered best first. No deeper level can help.
+        if !within {
+            break;
+        }
+        if level.qty.is_positive() {
             total = total.add(&level.qty);
             if total.compare(size) != Cmp::Less {
                 return true;
