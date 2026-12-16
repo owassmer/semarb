@@ -32,11 +32,18 @@ fn main() -> Result<(), String> {
     let resting_ns = 5_000_000_000u64;
     let mut out: BTreeMap<String, BTreeMap<String, BTreeMap<String, u64>>> = BTreeMap::new();
     for cell in market.cells() {
-        let own = match (&cell.book, &cell.top) {
-            (Some(book), _) => book.updated_at.monotonic_ns,
-            (None, Some(top)) => top.updated_at.monotonic_ns,
+        let (own, sides) = match (&cell.book, &cell.top) {
+            (Some(book), _) => (book.updated_at.monotonic_ns, (!book.bids.is_empty(), !book.asks.is_empty())),
+            (None, Some(top)) => (top.updated_at.monotonic_ns, (!top.bids.is_empty(), !top.asks.is_empty())),
             (None, None) => continue,
         };
+        let displayed = match sides {
+            (true, true) => "both sides",
+            (true, false) | (false, true) => "one side",
+            (false, false) => "empty",
+        };
+        *out.entry(cell.origin.clone()).or_default().entry("levels".to_owned()).or_default()
+            .entry(displayed.to_owned()).or_default() += 1;
         let key = (cell.origin.clone(), view::scoped_key(cell.listing.id()));
         let carrier = match clocks.continuity(&key) {
             Some(_) => "connection",
