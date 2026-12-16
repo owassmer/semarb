@@ -1453,6 +1453,9 @@ impl Scoped {
         let mut by_listing = BTreeMap::<_, Vec<usize>>::new();
         let empty = view::market::Ladder::default();
         let mut rfq_resolver = view.listing_resolver();
+        let mut prior = std::mem::take(&mut state.solicited);
+        let mut reused = 0usize;
+        let mut visited = 0usize;
         for rfq in view.open_rfqs().values() {
             if !acting.contains(rfq.origin.as_str()) { continue; }
             let mut offer = || -> Result<(), String> {
@@ -1463,14 +1466,27 @@ impl Scoped {
                 let plan = super::rfq::price(view, rfq, form, index)?;
                 // Public books are in canonical listing order. Only build
                 // an account range for listings requested by an RFQ.
-                let indices = by_listing.entry(key).or_insert_with_key(|name| {
+                let indices = by_listing.entry(key.clone()).or_insert_with_key(|name| {
                     let target = (&name.0, &name.1);
                     let first = markets[..public].partition_point(|m| (&m.origin, &m.key) < target);
                     let end = markets[..public].partition_point(|m| (&m.origin, &m.key) <= target);
                     (first..end).collect()
                 });
                 if indices.is_empty() {
-                    for book in live_books(&mut rfq_resolver, bankroll, compiler, (&rfq.origin, &rfq.listing), &books::Courses::default(), (&empty, &empty, &OnceLock::new()), (false, false), &now)? {
+                    visited += 1;
+                    let retained = state.solicited.rows.remove(&key).or_else(|| prior.take(&key));
+                    reused += usize::from(retained.is_some());
+                    let courses = retained.unwrap_or_default();
+                    let offered = live_books(
+                        &mut rfq_resolver, bankroll, compiler, (&rfq.origin, &rfq.listing),
+                        &courses, (&empty, &empty, &OnceLock::new()), (false, false), &now,
+                    );
+                    // Absent listings and incomplete governing bodies keep
+                    // their retry semantics, even on a sibling invitation.
+                    if courses.reusable() {
+                        state.solicited.rows.insert(key, courses);
+                    }
+                    for book in offered? {
                         match book {
                             Ok(book) => {
                                 indices.push(markets.len());
@@ -1494,6 +1510,13 @@ impl Scoped {
                 *refusals.entry(format!("rfq: {reason}")).or_default() += 1;
             }
         }
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!("solicited_courses {}", serde_json::json!({
+                "cut": cut, "visited": visited, "unchanged": reused,
+                "recomputed": visited - reused, "withdrawn": prior.rows.len(),
+            }));
+        }
+        drop(prior);
         lap("books", &mut timing);
         let mut working = Vec::new();
         for (o, order) in bankroll.working_orders.iter().enumerate() {
