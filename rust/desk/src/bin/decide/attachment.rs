@@ -203,6 +203,7 @@ impl Storage {
         let mut control = Writer::new(&self.store);
         serde_json::to_writer(&mut control, &frozen.control).map_err(invalid)?;
         let control = control.finish().map_err(invalid)?;
+        let (run, resume) = frozen.control.feed.position();
         drop(frozen.control);
         let mut market = Writer::new(&self.store);
         {
@@ -238,6 +239,9 @@ impl Storage {
         let old = self.head()?;
         fs::rename(staging, dir.join("current")).map_err(invalid)?;
         fence.sync_all().map_err(invalid)?;
+        // A restart resumes the market where this root does. Keep that
+        // history; until now the previous root's earlier position held it.
+        tape::shm::changes::hold(&self.tape, run, "decide", resume).map_err(invalid)?;
         if let Some((old_id, old_root)) = old {
             let keep: BTreeSet<_> = root.pages().copied().chain([id]).collect();
             let obsolete: BTreeSet<_> = old_root.pages().copied().chain([old_id]).collect();
@@ -481,6 +485,11 @@ pub(super) fn verify_recorded_attachment(
     let mut wrong = pin()?;
     wrong.source.chain[0] ^= 1;
     save(wrong)?;
+    // Every installed root holds the market history its restart resumes from.
+    let (run, resume) = (feed.source.run(), feed.source.position());
+    let held = std::fs::read(tape.join("market-publications").join(format!("{run:016x}")).join("holds").join("decide"))
+        .map_err(invalid)?;
+    assert_eq!(held, resume.to_le_bytes());
     assert!(restore(&storage).is_err());
     let mut foreign = pin()?;
     foreign.control.policy_run.1 ^= 1;

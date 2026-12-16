@@ -402,6 +402,12 @@ former_store = None
 if first is not None and former_tape is not None and former_tape != tape and (former_tape / 'ops').is_dir():
     former_store = str(former_tape / 'ops')
     shutil.rmtree(former_tape / 'ops')
+# Market history serves restarts on its own tape and is never archived; at about 65 GB an hour
+# it is most of a closed tape. A closed tape never restarts, so its history only takes room.
+former_history = None
+if first is not None and former_tape is not None and former_tape != tape and (former_tape / 'market-publications').is_dir():
+    former_history = str(former_tape / 'market-publications')
+    shutil.rmtree(former_tape / 'market-publications')
 # Everything a tape keeps in shared memory is named for it: its ring, its books' and series'
 # cells, and the cells' segments, which grow with the books. A closed tape only holds them, so
 # every file named for the former tape goes, and nothing named for this one.
@@ -415,7 +421,7 @@ if first is not None and former_tape is not None and former_tape != tape and for
             kept.unlink()
             former_shm.append(str(kept))
 print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'word': word, 'refusal': refusal,
-                  'memory_ceiling': ceiling if others else None, 'former_store_removed': former_store, 'former_shared_memory_removed': former_shm,
+                  'memory_ceiling': ceiling if others else None, 'former_store_removed': former_store, 'former_history_removed': former_history, 'former_shared_memory_removed': former_shm,
                   'units': {unit: active(unit) for unit in ['semarb-capture', *followers]}}))
 """
 

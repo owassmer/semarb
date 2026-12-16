@@ -181,6 +181,12 @@ def test_a_new_tape_removes_the_former_tapes_ops_store_once_its_capture_is_up():
     removal = release.START.split("former_store = None")[1]
     assert "first is not None and former_tape is not None and former_tape != tape" in removal
     assert "shutil.rmtree(former_tape / 'ops')" in removal
+    # Its market history goes on the same condition: it is never archived and serves only
+    # restarts on that tape. The new tape's own history is never named.
+    history = release.START.split("former_history = None")[1]
+    assert "first is not None and former_tape is not None and former_tape != tape" in history.split("\n")[1]
+    assert "shutil.rmtree(former_tape / 'market-publications')" in history
+    assert "rmtree(tape" not in release.START
     # Every shared-memory file named for the former tape goes (ring, cells, series and the cells'
     # segments), by the tape's name rather than a list of suffixes, and none named for this tape.
     assert "named = former_ring.with_suffix('').name + '.'" in removal

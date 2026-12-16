@@ -3,6 +3,11 @@
 //! the selected ladder, in individually compressed and verified blocks.
 //! A late statistical reader starts at its exact next position. The execution
 //! reader uses the fixed feed directly and never reads or waits on a file.
+//!
+//! History is retained for a window behind the head and from every position a
+//! holder still names, and released below both by punching out whole blocks.
+//! The index keeps every row, so a read below the released position is refused
+//! as overwritten, never answered from the zeros a punched block reads as.
 use super::{
     change_of, invalid, shape_word, slot_word, to_u64, words_of, Change, ChangesReader,
     ChangesWriter, Images, Made, Map, Taken, VisitError, Words, H_COMMITTED, H_MAGIC, H_RUN,
@@ -44,6 +49,89 @@ const INDEX: usize = 5 * size_of::<u64>() + 32;
 // Oversized indivisible receipts form a block of their own.
 // classified(wire_fact): the compression page target in uncompressed bytes.
 const BLOCK_BYTES: usize = 1 << 20;
+// classified(measured_machine): about an hour of the 65 GB/h recorded on 2026-12-16, on a 1 TB volume.
+const RETAIN_BYTES: u64 = 64 << 30;
+// classified(measured_machine): one release per GiB, about a minute apart at that rate, not one per block.
+const RELEASE_STEP: u64 = 1 << 30;
+// classified(wire_fact): punched ranges start and end on the filesystem's 4 KiB pages.
+const PAGE_BYTES: u64 = 4096;
+
+/// Keep `run`'s history from `position` on for `holder`, replacing what it
+/// held before. A restart that resumes there finds every block it reads.
+pub fn hold(tape: &Path, run: u64, holder: &str, position: u64) -> io::Result<()> {
+    if holder.is_empty() || !holder.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+        return Err(invalid("a holder is named in lowercase letters and hyphens"));
+    }
+    let dir = directory(tape, run).join("holds");
+    fs::create_dir_all(&dir)?;
+    let next = dir.join(format!("{holder}.next"));
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&next)?;
+    file.write_all(&position.to_le_bytes())?;
+    file.sync_all()?;
+    fs::rename(&next, dir.join(holder))?;
+    File::open(&dir)?.sync_all()
+}
+
+fn position_file(path: &Path) -> io::Result<Option<u64>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(u64::from_le_bytes(
+            bytes.try_into().map_err(|_| invalid("a history position is one word"))?,
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The earliest position any holder still names, if one holds any.
+fn held(dir: &Path) -> io::Result<Option<u64>> {
+    let entries = match fs::read_dir(dir.join("holds")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut earliest: Option<u64> = None;
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "next") {
+            continue;
+        }
+        let position = position_file(&path)?.ok_or_else(|| invalid("a hold vanished while read"))?;
+        earliest = Some(match earliest {
+            Some(e) => e.min(position),
+            None => position,
+        });
+    }
+    Ok(earliest)
+}
+
+/// Return a block range's space to the volume, keeping the file's length and
+/// every offset the index names. Only whole pages inside the range go.
+fn punch(file: &File, from: u64, to: u64) -> io::Result<()> {
+    let (from, to) = (from.next_multiple_of(PAGE_BYTES), to - to % PAGE_BYTES);
+    if to <= from {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{fallocate, FallocateFlags};
+        fallocate(file, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, from, to - from)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let range = libc::fpunchhole_t {
+            fp_flags: 0,
+            reserved: 0,
+            fp_offset: libc::off_t::try_from(from).map_err(|_| invalid("punch offset"))?,
+            fp_length: libc::off_t::try_from(to - from).map_err(|_| invalid("punch length"))?,
+        };
+        // SAFETY: the descriptor is open for writing and `range` outlives the call.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &range) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 fn directory(tape: &Path, run: u64) -> PathBuf {
     tape.join("market-publications").join(format!("{run:016x}"))
@@ -400,6 +488,13 @@ struct Blocks {
     compressor: zstd::bulk::Compressor<'static>,
     depth: CellRead,
     value: Vec<u8>,
+    dir: PathBuf,
+    // Unreleased blocks, oldest first: first position and data offset.
+    kept: VecDeque<(u64, u64)>,
+    // Data below this offset has been returned to the volume.
+    released: u64,
+    retain: u64,
+    step: u64,
 }
 
 impl Blocks {
@@ -421,7 +516,59 @@ impl Blocks {
             compressor: zstd::bulk::Compressor::new(1)?,
             depth: CellRead::default(),
             value: Vec::new(),
+            dir,
+            kept: VecDeque::new(),
+            released: 0,
+            retain: RETAIN_BYTES,
+            step: RELEASE_STEP,
         })
+    }
+
+    /// Release whole blocks older than the window that no holder names.
+    /// Reading the holds fails safe: on any error nothing is released.
+    fn release(&mut self) -> io::Result<()> {
+        let Some(&(_, oldest)) = self.kept.front() else {
+            return Ok(());
+        };
+        if self.offset - oldest <= self.retain + self.step {
+            return Ok(());
+        }
+        let held = match held(&self.dir) {
+            Ok(held) => held,
+            Err(e) => {
+                eprintln!("market history: holds unreadable, nothing released: {e}");
+                return Ok(());
+            }
+        };
+        // A block covers [its start, the next block's start). Keep the one
+        // a holder's position falls in and everything after it.
+        let ends = self.kept.iter().skip(1).map(|&(start, _)| start).chain([self.start]);
+        let free = self
+            .kept
+            .iter()
+            .zip(ends)
+            .take_while(|&(&(_, offset), end)| {
+                self.offset - offset > self.retain && held.is_none_or(|h| end <= h)
+            })
+            .count();
+        if free == 0 {
+            return Ok(());
+        }
+        let (floor, until) = match self.kept.get(free) {
+            Some(&next) => next,
+            None => (self.start, self.offset),
+        };
+        // Readers learn the new floor before any block reads as zeros.
+        let next = self.dir.join("released.next");
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&next)?;
+        file.write_all(&floor.to_le_bytes())?;
+        file.sync_all()?;
+        fs::rename(&next, self.dir.join("released"))?;
+        File::open(&self.dir)?.sync_all()?;
+        punch(&self.data, self.released, until)?;
+        self.released = until;
+        self.kept.drain(..free);
+        Ok(())
     }
 
     fn append(&mut self, run: &Run) -> io::Result<()> {
@@ -492,9 +639,11 @@ impl Blocks {
         header.extend_from_slice(&block_digest(reader.run, &header, &compressed));
         self.data.write_all(&compressed)?;
         self.index.write_all(&header)?;
+        self.kept.push_back((self.start, self.offset));
         self.offset += to_u64(compressed.len());
         self.start = end;
         self.bytes.clear();
+        self.release()?;
         reader
             .map
             .atomic_u64(H_RECORDED)
@@ -641,6 +790,12 @@ impl Journal {
             {
                 return Err(invalid("invalid market block bounds"));
             }
+            let released = || -> io::Result<bool> {
+                Ok(position_file(&self.path.join("released"))?.is_some_and(|floor| start < floor))
+            };
+            if released()? {
+                return Err(overwritten("market history released below its retained window"));
+            }
             let data = File::open(self.path.join("data"))?;
             let length = data.metadata()?.len();
             if base.checked_add(packed).is_none_or(|last| last > length) {
@@ -650,6 +805,10 @@ impl Journal {
                 vec![0u8; usize::try_from(packed).map_err(|_| invalid("history block size"))?];
             data.read_exact_at(&mut compressed, base)?;
             if block_digest(self.run, &row[..40], &compressed) != row[40..] {
+                // A release between the check and the read leaves zeros.
+                if released()? {
+                    return Err(overwritten("market history released below its retained window"));
+                }
                 return Err(invalid("market publication digest mismatch"));
             }
             let bytes = zstd::bulk::decompress(

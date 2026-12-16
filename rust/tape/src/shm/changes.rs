@@ -24,7 +24,7 @@
 
 mod images;
 mod history;
-pub use history::{Journal, Ordered};
+pub use history::{hold, Journal, Ordered};
 pub use images::{Image, Images};
 
 use std::fs::{File, OpenOptions};

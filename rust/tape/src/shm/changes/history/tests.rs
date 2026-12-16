@@ -386,3 +386,130 @@ fn a_pending_run_survives_reservation_past_entry_capacity() {
     drop(writer);
     assert!(errors.into_iter().next().is_none());
 }
+
+// One publication per block: a print, then a book whose 300 levels of
+// scattered quantities keep each compressed block over a filesystem page.
+fn wide(i: u64) -> Run {
+    let mut state = i.wrapping_add(17).wrapping_mul(2_862_933_555_777_941_757);
+    let mut next = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        i64::try_from(state >> 34).unwrap()
+    };
+    let (made, [print, _], mut depth) = receipt(i);
+    depth.bids = (0..300).map(|k| (5_000 - k, 1 + next())).collect();
+    let change = Change::Book { slot: 2, cell_seq: depth.seq, top: Top::of(&depth.as_book()) };
+    let mut images = Images::default();
+    images.push(1, 2, depth.seq, &depth.as_book());
+    Run {
+        first: i * 2,
+        made,
+        changes: [print, change].into(),
+        lengths: [to_u64(images.words.len())].into(),
+        words: images.words.into(),
+    }
+}
+
+#[test]
+fn released_history_is_refused_while_every_held_position_still_reads_exactly() {
+    let tape = Scratch::new("released");
+    let ring = tape.ring();
+    let writer = ChangesWriter::create(&ring, 64, 33).unwrap();
+    let file = writer._file.try_clone().unwrap();
+    let mut reader = ChangesReader { map: Map::of(&file, writer.map.0.len, true).unwrap(), _file: file, mask: writer.mask, run: 33, next: 0 };
+    let mut blocks = Blocks::new(&tape.0, 33).unwrap();
+    // Release everything outside the holds, as soon as possible.
+    (blocks.retain, blocks.step) = (0, 0);
+    let mut publish = |blocks: &mut Blocks, i: u64| {
+        let run = wide(i);
+        blocks.append(&run).unwrap();
+        reader.next = run.first + 2;
+        blocks.flush(&reader).unwrap();
+    };
+    let dir = directory(&tape.0, 33);
+    let mut ordered = Ordered::default();
+    let read = |at: u64, ordered: &mut Ordered| Journal::at(&tape.0, 33).recorded(at, ordered);
+    let exact = |i: u64, ordered: &mut Ordered| {
+        read(i * 2, ordered).unwrap();
+        let mut depth = CellRead::default();
+        let run = wide(i);
+        let n = usize::try_from(run.lengths[0]).unwrap();
+        ChangesReader::unpack_depth(&ordered.entries[1], n, |j| run.words[j], &mut depth).unwrap();
+        assert_eq!(ordered.books(), std::slice::from_ref(&depth));
+    };
+    let gone = |i: u64, ordered: &mut Ordered| {
+        let e = read(i * 2, ordered).unwrap_err();
+        assert_eq!((e.kind(), e.to_string().as_str()), (io::ErrorKind::NotFound, "market history released below its retained window"));
+    };
+    // A malformed hold releases nothing: reading the holds fails safe.
+    fs::create_dir_all(dir.join("holds")).unwrap();
+    fs::write(dir.join("holds").join("broken"), [1, 2, 3]).unwrap();
+    for i in 0..4 {
+        publish(&mut blocks, i);
+    }
+    assert!(!dir.join("released").exists());
+    for i in 0..4 {
+        exact(i, &mut ordered);
+    }
+    fs::remove_file(dir.join("holds").join("broken")).unwrap();
+    // Two holders: the earliest position either names is kept.
+    hold(&tape.0, 33, "decide", 6).unwrap();
+    hold(&tape.0, 33, "audit", 10).unwrap();
+    for i in 4..8 {
+        publish(&mut blocks, i);
+    }
+    assert_eq!(position_file(&dir.join("released")).unwrap(), Some(6));
+    for i in 0..3 {
+        gone(i, &mut ordered);
+    }
+    for i in 3..8 {
+        exact(i, &mut ordered);
+    }
+    // The space really returned: fewer bytes allocated than the file is long.
+    let data = dir.join("data");
+    let meta = fs::metadata(&data).unwrap();
+    assert!(std::os::unix::fs::MetadataExt::blocks(&meta) * 512 < meta.len(), "{meta:?}");
+    // A holder moving on releases up to the next earliest hold.
+    hold(&tape.0, 33, "decide", 12).unwrap();
+    publish(&mut blocks, 8);
+    assert_eq!(position_file(&dir.join("released")).unwrap(), Some(10));
+    gone(4, &mut ordered);
+    exact(5, &mut ordered);
+    // Without its marker, a punched block is still refused, never read as zeros.
+    fs::remove_file(dir.join("released")).unwrap();
+    let e = read(0, &mut ordered).unwrap_err();
+    assert_eq!(e.to_string(), "market publication digest mismatch");
+    // Holders are named, and a name cannot reach outside the holds.
+    for name in ["", "../index", "Decide", "decide.next"] {
+        assert!(hold(&tape.0, 33, name, 0).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn the_window_keeps_recent_history_without_any_holder() {
+    let tape = Scratch::new("window");
+    let ring = tape.ring();
+    let writer = ChangesWriter::create(&ring, 64, 34).unwrap();
+    let file = writer._file.try_clone().unwrap();
+    let mut reader = ChangesReader { map: Map::of(&file, writer.map.0.len, true).unwrap(), _file: file, mask: writer.mask, run: 34, next: 0 };
+    let mut blocks = Blocks::new(&tape.0, 34).unwrap();
+    let mut sizes = Vec::new();
+    for i in 0..10 {
+        let before = blocks.offset;
+        let run = wide(i);
+        blocks.append(&run).unwrap();
+        reader.next = run.first + 2;
+        // Keep the last three blocks; release once a fourth is beyond them.
+        if i == 3 {
+            (blocks.retain, blocks.step) = (sizes.iter().rev().take(3).sum::<u64>(), sizes[0]);
+        }
+        blocks.flush(&reader).unwrap();
+        sizes.push(blocks.offset - before);
+    }
+    let floor = position_file(&directory(&tape.0, 34).join("released")).unwrap().unwrap();
+    let mut ordered = Ordered::default();
+    assert!(Journal::at(&tape.0, 34).recorded(floor - 2, &mut ordered).is_err());
+    for at in (floor..20).step_by(2) {
+        Journal::at(&tape.0, 34).recorded(at, &mut ordered).unwrap();
+    }
+    assert!(floor >= 2 && floor <= 14, "released through {floor}");
+}
