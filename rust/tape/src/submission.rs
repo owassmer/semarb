@@ -290,12 +290,7 @@ impl Submitter {
     /// fold has taken every receipt sequenced before it, so the reply can come as late as the
     /// order's own deadline; its sender waits that long, and the I/O bound after it.
     pub fn send_within(&self, payload: &[u8], wait: Duration) -> io::Result<String> {
-        let pending = self.begin(payload)?;
-        let wait = wait
-            .checked_add(IO_TIMEOUT)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "wait overflows"))?;
-        pending.stream.set_read_timeout(Some(wait))?;
-        pending.finish()
+        self.begin(payload)?.finish_within(wait)
     }
 
     fn connect(&self) -> io::Result<UnixStream> {
@@ -428,6 +423,16 @@ pub struct PendingReply {
     reply_limit: usize,
 }
 impl PendingReply {
+    /// Preserve the standard response allowance after the caller's wait.
+    pub fn finish_within(self, wait: Duration) -> io::Result<String> {
+        let wait = wait
+            .checked_add(IO_TIMEOUT)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "wait overflows"))?;
+        self.stream.set_read_timeout(Some(wait))?;
+        self.finish()
+    }
+
+
     pub fn ready(&mut self) -> io::Result<bool> {
         if self.status.is_some() {
             return Ok(true);

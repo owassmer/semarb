@@ -9,7 +9,7 @@ use std::{
 };
 use tape::{
     clock,
-    submission::{Submitter, WriteFailure, Writing},
+    submission::{PreparedSubmission, Submitter, WriteFailure, Writing},
 };
 use view::encoding::GrantTrigger;
 use view::{Act, OrderRequest};
@@ -151,12 +151,14 @@ impl Handle {
             requests: templates,
         })
         .map_err(|e| e.to_string())?;
-        let receipt = decisions
-            .send_within(&bytes, timeout)
-            .map_err(|e| e.to_string())?;
+        let pending = decisions.begin(&bytes).map_err(|e| e.to_string())?;
+        // Establish IPC while custody resolves the grant. No bytes can
+        // leave these sockets until the whole alternative is authorized.
+        let sockets = (0..requests.len()).map(|_| orders.prepare()).collect::<Vec<_>>();
+        let receipt = pending.finish_within(timeout).map_err(|e| e.to_string())?;
         let ack =
             serde_json::from_str(&receipt).map_err(|e| format!("invalid grant receipt: {e}"))?;
-        self.arm(publication, requests, plan, ack, orders)
+        self.arm(publication, requests, plan, ack, sockets, orders)
     }
 
     pub(super) fn arm(
@@ -165,6 +167,7 @@ impl Handle {
         requests: &[OrderRequest],
         plan: Option<&Plan>,
         ack: GrantReady,
+        connections: Vec<std::io::Result<PreparedSubmission>>,
         orders: &Submitter,
     ) -> Result<Prepared, String> {
         let super::Publication { cut, seq, policy, payload } = publication;
@@ -187,6 +190,7 @@ impl Handle {
             unavailable: BTreeMap::new(),
             cancels: Vec::new(),
         };
+        let mut connections = connections.into_iter();
         let mut sockets = Vec::with_capacity(requests.len());
         for request in requests {
             let column = request
@@ -195,7 +199,13 @@ impl Handle {
                 .ok_or("missing grant reference")?
                 .alternative;
             let socket = if columns[&column] && !prepared.unavailable.contains_key(&column) {
-                match orders.prepare() {
+                // Preflight can outlive the local socket deadline. Only
+                // reuse a connection with a live reservation.
+                let connection = match connections.next() {
+                    Some(Ok(socket)) if !socket.expired() => Ok(socket),
+                    Some(Ok(_) | Err(_)) | None => orders.prepare(),
+                };
+                match connection {
                     Ok(socket) => Some(socket),
                     Err(error) => {
                         prepared.unavailable.insert(column, error.to_string());
