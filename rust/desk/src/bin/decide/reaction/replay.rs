@@ -163,14 +163,9 @@ impl Overlay {
 
 pub(crate) struct Split {
     schedule: VecDeque<VecDeque<market::Drain>>,
-    // A lower tape sequence on another socket can be delivered later.
-    // Never let that frame mutate a depth cell before its recorded drain.
+    // Cell writes, publication delivery and stable reads have distinct
+    // orders. Keep the original images until their readers consume them.
     witness: witness::Witnesses,
-    scheduled: BTreeSet<(u64, u64)>,
-    deferred: BTreeMap<u64, Envelope>,
-    // A later frame with no changes can still advance a socket decoder.
-    // Keep it behind every earlier frame waiting on that same socket.
-    blocked: BTreeMap<(String, u64, String), VecDeque<u64>>,
     overlay: Overlay,
     entries: usize,
     began: Option<(u64, u64)>,
@@ -192,7 +187,6 @@ impl Split {
     ) -> Result<Self, String> {
         let mut witness = witness::Witnesses::default();
         let mut schedule = VecDeque::new();
-        let mut scheduled = BTreeSet::new();
         let mut remaining = BTreeMap::new();
         let mut largest = 1u64;
         let mut cursor = 0u64;
@@ -214,12 +208,8 @@ impl Split {
                 if drain.cut < previous || drain.cut > cut {
                     return Err(format!("market drain outside custody interval at {cut}"));
                 }
-                // A stable read can precede the publication of its change.
-                // Defer that socket even if its run arrives after the last decision.
-                scheduled.extend(drain.reads.iter().map(|&market::Coordinate(_, receipt, stream)| (receipt, stream)));
                 let begin = cursor;
                 for market::Run(receipt, stream, count) in &drain.runs {
-                    scheduled.insert((*receipt, *stream));
                     *remaining.entry((*receipt, *stream)).or_insert(0) += 1;
                     if *count == 0 {
                         return Err("empty scheduled publication".into());
@@ -270,9 +260,6 @@ impl Split {
         Ok(Self {
             schedule,
             witness,
-            scheduled,
-            deferred: BTreeMap::new(),
-            blocked: BTreeMap::new(),
             overlay,
             entries,
             began: None,
@@ -312,8 +299,6 @@ impl Split {
                 tally.reset_market = true;
                 self.witness.reset()?;
                 self.pending.clear();
-                self.blocked.clear();
-                self.deferred.clear();
                 while self.reader.next_seq() < env.seq {
                     self.reader.read_next().map_err(|e| e.to_string())?
                         .ok_or("missing market run boundary")?;
@@ -407,21 +392,10 @@ impl Split {
         }
         self.overlay.marks.decode(&env, self.remaining.contains_key(&(env.seq.0, 0)))?;
         self.stage()?;
-        if let Record::Frame {
-            stream_id,
-            origin,
-            channel,
-            ..
-        } = &env.record
-        {
-            let socket = (origin.clone(), *stream_id, channel.clone());
-            if self.scheduled.remove(&(env.seq.0, *stream_id)) || self.blocked.contains_key(&socket)
-            {
-                self.blocked.entry(socket).or_default().push_back(env.seq.0);
-                self.deferred.insert(env.seq.0, env);
-                return Ok(());
-            }
-        }
+        // Socket receipts update cells before the run is published.
+        // One large frame can write several shared series before a
+        // smaller frame from a later receipt publishes first. Preserve
+        // receipt order here and publication order at the ordered ring.
         self.overlay.sockets.take(&env)?;
         self.stage()
     }
@@ -436,32 +410,6 @@ impl Split {
         if stream == 0 {
             self.overlay.marks.release(receipt)?;
             self.stage()?;
-        }
-        let Some(env) = self.deferred.get(&receipt) else {
-            return Ok(());
-        };
-        let Record::Frame {
-            origin,
-            stream_id,
-            channel,
-            ..
-        } = &env.record
-        else {
-            return Err("non-frame in socket queue".into());
-        };
-        let socket = (origin.clone(), *stream_id, channel.clone());
-        let mut pending = self.blocked.remove(&socket).ok_or("missing socket queue")?;
-        while pending.front().is_some_and(|seq| *seq <= receipt) {
-            let seq = pending.pop_front().ok_or("empty socket queue")?;
-            let env = self
-                .deferred
-                .remove(&seq)
-                .ok_or("missing deferred socket frame")?;
-            self.overlay.sockets.take(&env)?;
-            self.stage()?;
-        }
-        if !pending.is_empty() {
-            self.blocked.insert(socket, pending);
         }
         Ok(())
     }

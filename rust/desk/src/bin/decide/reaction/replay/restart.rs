@@ -268,3 +268,53 @@ fn overlapping_sockets_keep_the_intervening_run_and_the_read_ahead_book() {
     source.replay_books(Vec::new()).unwrap();
     assert!(source.overlay(split.follower.market_mut(), |_| {}).is_ok());
 }
+
+// On tape 075603 a large batch at 686670/20 wrote shared series
+// before 687637/18, but its publication followed the smaller batch.
+#[test]
+fn interleaved_series_keep_the_write_sequence_of_each_socket() {
+    use market::{Drain, Run};
+    let path = Scratch(std::env::temp_dir().join(format!(
+        "decide-series-{}-{}", std::process::id(), tape::clock::now().monotonic_ns,
+    )));
+    let writer = TapeWriter::open(&path.0, TapeConfig::unbounded()).unwrap();
+    writer.append(Record::Began {
+        run_id: 1, monotonic_clock: "test".into(), binary_sha256: [0; 32],
+    }).unwrap();
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    for frame in intake::provenance::load_source_bundle(&sources).unwrap().frames {
+        writer.append(Record::Frame {
+            origin: frame.origin, channel: frame.channel, stream_id: 0,
+            account: String::new(), direction: Direction::In, kind: 200, payload: frame.payload,
+        }).unwrap();
+    }
+    let fixture: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../../../rows/evidence/fixtures/deribit/ws_price_index.json"
+    )).unwrap();
+    let append = |stream_id| writer.append(Record::Frame {
+        origin: "deribit".into(), channel: "ws/api/v2".into(), stream_id,
+        account: String::new(), direction: Direction::In, kind: 1,
+        payload: serde_json::to_vec(&fixture["payload"]).unwrap(),
+    }).unwrap().seq.0;
+    let earlier = append(20);
+    let later = append(18);
+    writer.flush().unwrap();
+    let drain = Drain {
+        cut: later, end: 2, runs: vec![Run(later, 18, 1), Run(earlier, 20, 1)],
+        reads: Vec::new(), read_digest: String::new(), change_digest: Some(String::new()), depth_pages: 0,
+    };
+    let cited = serde_json::json!({
+        "run":1,"begin":0,"end":2,"wall_ns":1,"monotonic_ns":1,
+        "schedule":[drain],"observations":"","gaps":[]
+    });
+    let mut split = Split::open(&path.0, 1, std::iter::once((later, &cited))).unwrap();
+    let mut sequence = |run| {
+        let (_, changes, _) = split.regenerate(run).unwrap();
+        let [Change::Series { slot, cell_seq, .. }] = changes.as_slice() else { panic!("missing price index") };
+        (*slot, *cell_seq)
+    };
+    let (slot, newest) = sequence(Run(later, 18, 1));
+    let (other, oldest) = sequence(Run(earlier, 20, 1));
+    assert_eq!(slot, other);
+    assert_eq!((newest, oldest), (4, 2));
+}
