@@ -96,8 +96,18 @@ impl Rights {
         result.through = view.cut_u64();
         let mut rights = Self::default();
         let mut failed = BTreeMap::new();
+        let mut checked = BTreeSet::new();
         let column = |slot: &Slot| slot.wire.decision.as_ref().expect("verified grant").alternative;
         for slot in prepared.iter().flatten() {
+            let branch = column(slot);
+            if checked.insert(branch) {
+                if let Err(reason) = slot.check() {
+                    failed.insert(branch, reason.to_owned());
+                }
+            }
+            if failed.contains_key(&branch) {
+                continue;
+            }
             let wire = &slot.wire;
             let Some((decoded, _, _)) = &wire.decoded else { continue };
             let key = (wire.origin.clone(), slot.account.clone(), wire.client_order_id.clone());
@@ -119,8 +129,14 @@ impl Rights {
                 key,
             });
         }
+        for rows in rights.0.values_mut() {
+            rows.retain(|right| !failed.contains_key(&right.column));
+        }
         let now = clock::now();
         for slot in prepared.iter().flatten() {
+            if failed.contains_key(&column(slot)) {
+                continue;
+            }
             if let Err(err) = rights.check(view, slot, now) {
                 failed.insert(column(slot), err.reason);
             }
@@ -423,8 +439,7 @@ impl Context {
                 }
             }
             let group = if members.len() == required {
-                let group = Group::bind(&evidence);
-                group.check().map(|_| Arc::new(group))
+                Ok(Arc::new(Group::bind(&evidence)))
             } else {
                 Err("alternative_incomplete")
             };
@@ -466,4 +481,43 @@ impl Context {
 
         Ok(result)
     }
+}
+
+
+#[cfg(test)]
+pub(super) fn check_residual_handoff(view: &View, overlay: &[PendingIntent], now: u64) {
+    let first = &overlay[0];
+    let binding = view.bind_custody(&first.origin, &first.account, &[], None);
+    let mut rights = Rights::default();
+    for (i, intent) in overlay.iter().enumerate() {
+        let key = (intent.origin.clone(), intent.account.clone(), intent.client_order_id.clone());
+        let group = Arc::new(Group {
+            valid: CustodyBinding::subscribe(std::iter::once(&binding)),
+            expires: now + 1,
+            prepared_at: 0,
+            until: None,
+        });
+        rights.0.entry((key.0.clone(), key.1.clone())).or_default().push(Right {
+            key, column: u64::try_from(i).unwrap(), group, intent: intent.clone(),
+        });
+    }
+    let remaining = |client, pending, at| {
+        rights.remaining(view, &first.origin, &first.account, client, pending, at)
+    };
+    for prefix in 0..=overlay.len() {
+        let pending = &overlay[..prefix];
+        let obligations = || pending.iter().chain(remaining("next", pending, now));
+        assert_eq!(obligations().count(), overlay.len());
+        let charge = |amount| check_pending_funding(
+            view, &first.origin, &first.account, &first.asset, &Q::from_u64(amount), obligations(),
+        );
+        // 52 + 11 + 30 of 100, independent of the WAL watermark.
+        assert!(charge(7).is_ok());
+        assert!(matches!(charge(8), Err(err) if err.reason == "insufficient_buying_power"));
+    }
+    assert_eq!(remaining(&first.client_order_id, &[], now).count(), overlay.len() - 1);
+    assert_eq!(remaining("next", &[], now + 1).count(), 0);
+    let mut rejected = overlay.to_vec();
+    rejected[0].released = true;
+    assert_eq!(remaining("next", &rejected, now).count(), 0);
 }
