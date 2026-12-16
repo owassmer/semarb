@@ -293,16 +293,36 @@ pub struct PortfolioInventory {
     canonical: Pages<BookKey, Arc<Segment>>,
 }
 
+// Keep the compact clock dependencies alongside the result of native
+// compilation. Resolving a contract expands a potentially long lineage.
+struct Schedule {
+    targets: Vec<Key>,
+    close: Option<Boundary>,
+}
+
+impl Schedule {
+    fn of(key: &BookKey, listing: Option<&Listing>) -> Self {
+        let Some(row) = listing else {
+            return Self { targets: vec![key.1.clone()], close: None };
+        };
+        let close = match row.scheduled_trading_close() {
+            crate::ScheduledTradingClose::Declared(at) => Some(Boundary(at.ticks_ns().clone())),
+            crate::ScheduledTradingClose::Conflicting(_) | crate::ScheduledTradingClose::Absent => None,
+        };
+        Self { targets: lifecycle_targets(row), close }
+    }
+}
+
 impl LiquidityInventory {
     // One native ladder has unique prices in side order, so there is no
     // alias resolution, resource join or conflict sort. Number sell levels
     // by ascending price, then buy levels, as in the dense inventory.
     fn native(view: &View, market: &Market, at: &UtcInstant, origin: &str,
-              listing: &Agreement, reach: Option<&OrderReach>) -> Self {
+              listing: &Agreement, row: Option<Listing>, reach: Option<&OrderReach>) -> Self {
         let mut out = Self::default();
         if view.is_in_maintenance(origin) { return out }
         let Some(book) = market.book(origin, listing) else { return out };
-        let Some(row) = view.listing(listing) else { return out };
+        let Some(row) = row else { return out };
         if retired(view, origin, &row, at) { return out }
         let origin = origin.to_owned();
         let observation = BookObservation::of(&origin, listing, book);
@@ -381,36 +401,34 @@ impl DepthIndex {
     }
 
     fn schedule(&mut self, view: &View, key: &BookKey, id: &Agreement) {
-        self.forget(key);
-        let listing = view.listing(id);
-        let targets = match &listing {
-            Some(listing) => lifecycle_targets(listing),
-            None => vec![key.1.clone()],
-        };
+        self.install(view, key, Schedule::of(key, view.listing(id).as_ref()));
+    }
+
+    fn install(&mut self, view: &View, key: &BookKey, schedule: Schedule) {
+        let Schedule { targets, close } = schedule;
+        let same = self.targets.get(key) == Some(&targets) && self.scheduled.get(key) == close.as_ref();
+        if !same {
+            self.forget(key);
+        }
         for target in &targets {
-            self.readers
-                .entry(target.clone())
-                .or_default()
-                .insert(key.clone());
+            if !same {
+                self.readers.entry(target.clone()).or_default().insert(key.clone());
+            }
+            // A new event can add a future crossing without changing its
+            // target. Always incorporate those boundaries on the dirty set.
             if let Some(events) = view.lifecycle_signals().get(target) {
-                for at in events
-                    .iter()
-                    .filter_map(|event| event.effective_at.as_ref())
-                {
-                    self.effective
-                        .entry(Boundary(at.ticks_ns().clone()))
-                        .or_default()
-                        .insert(target.clone());
+                for at in events.iter().filter_map(|event| event.effective_at.as_ref()) {
+                    self.effective.entry(Boundary(at.ticks_ns().clone()))
+                        .or_default().insert(target.clone());
                 }
             }
         }
-        self.targets.insert(key.clone(), targets);
-        if let Some(crate::ScheduledTradingClose::Declared(close)) =
-            listing.map(|l| l.scheduled_trading_close())
-        {
-            let boundary = Boundary(close.ticks_ns().clone());
-            self.scheduled.insert(key.clone(), boundary.clone());
-            self.closes.entry(boundary).or_default().insert(key.clone());
+        if !same {
+            self.targets.insert(key.clone(), targets);
+            if let Some(boundary) = close {
+                self.scheduled.insert(key.clone(), boundary.clone());
+                self.closes.entry(boundary).or_default().insert(key.clone());
+            }
         }
     }
 
@@ -554,7 +572,17 @@ impl DepthIndex {
         let visited = dirty.len();
         self.changed.clear();
         let mut touched = BTreeSet::new();
+        let mut retained = 0usize;
         for key in dirty {
+            // A native quantity or price change cannot alter the authority
+            // incidence. A new mirror rule or roster withdrawal can.
+            if !self.rules.contains_key(&key.0) && self.authority.get(&key) == Some(&key)
+                && self.selected(&key).is_some()
+            {
+                retained += 1;
+                touched.insert(key);
+                continue;
+            }
             if self.groups.contains_key(&key) {
                 touched.insert(key.clone());
             }
@@ -588,7 +616,9 @@ impl DepthIndex {
             if group != key {
                 self.schedule(view, &key, &listing.clone());
             }
-            self.schedule(view, &group, &authority);
+            if self.rules.contains_key(&group.0) {
+                self.schedule(view, &group, &authority);
+            }
             self.authority.insert(key.clone(), group.clone());
             self.groups.entry(group.clone()).or_default().insert(key);
             touched.insert(group);
@@ -625,25 +655,28 @@ impl DepthIndex {
             if self.groups[&group].is_empty() {
                 self.groups.remove(&group);
             } else {
-                jobs.push((group, LiquidityInventory::default()));
+                jobs.push((group, LiquidityInventory::default(), None));
             }
         }
         let build = |group: &BookKey| {
             let keys = &self.groups[group];
             if keys.len() == 1 && keys.contains(group) && !self.rules.contains_key(&group.0) {
                 let (listing, reach) = self.selected(group).expect("native roster");
-                LiquidityInventory::native(view, market, at, &group.0, listing, reach.as_ref())
+                let row = view.listing(listing);
+                let schedule = Schedule::of(group, row.as_ref());
+                let depth = LiquidityInventory::native(view, market, at, &group.0, listing, row, reach.as_ref());
+                (depth, Some(schedule))
             } else {
                 let selected = keys.iter().map(|key|
                     (key.1.clone(), self.selected(key).expect("active route").clone())
                 ).collect();
                 let scope = Scope::from([(group.0.clone(), selected)]);
-                LiquidityInventory::compile(view, market, at, Some(&scope), &mirrors)
+                (LiquidityInventory::compile(view, market, at, Some(&scope), &mirrors), None)
             }
         };
-        let fill = |batch: &mut [(BookKey, LiquidityInventory)]| {
-            for (key, result) in batch {
-                *result = build(key);
+        let fill = |batch: &mut [(BookKey, LiquidityInventory, Option<Schedule>)]| {
+            for (key, result, clock) in batch {
+                (*result, *clock) = build(key);
             }
         };
         // classified(measured_machine): amortize scoped worker startup on a large book burst.
@@ -663,7 +696,12 @@ impl DepthIndex {
                 }
             });
         }
-        for (group, depth) in jobs {
+        let mut native_reads = 0usize;
+        for (group, depth, schedule) in jobs {
+            if let Some(schedule) = schedule {
+                native_reads += 1;
+                self.install(view, &group, schedule);
+            }
             let keys = &self.groups[&group];
             recomputed += 1;
             let segment = if let Some(old) = prior.remove(&group).filter(|s| s.depth.same_constraints(&depth)) {
@@ -696,7 +734,7 @@ impl DepthIndex {
             }
         }
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
-            eprintln!("depth_work cut={} books_visited={visited} books_invalidated={} groups_recomputed={recomputed} groups_unchanged={unchanged}",
+            eprintln!("depth_work cut={} books_visited={visited} books_invalidated={} groups_recomputed={recomputed} groups_unchanged={unchanged} authority_reused={retained} native_resolutions={native_reads}",
                 view.cut_u64(), self.changed.len());
         }
     }
