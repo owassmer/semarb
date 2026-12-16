@@ -370,7 +370,7 @@ pub(super) fn verify_recorded_catalog(
         assert_eq!(tally.meaning.valuation_limit(1, final_cut + 1), through);
         assert_eq!(tally.semantics_ready(final_cut)?, through == final_cut);
         if through == 1 {
-            assert!(tally.borrow_evidence(&[]).is_err());
+            assert!(tally.borrow_evidence(None).is_err());
         }
     }
     let (projection, census) = tally.meaning.read(tally.semantic_next)?;

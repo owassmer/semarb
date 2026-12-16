@@ -1,6 +1,23 @@
 //! One observed path supplies all nested quantity thresholds. Private venue
 //! evidence is never manufactured by an order-book experiment.
 use super::*;
+use super::super::joint::AtIssue;
+use desk::outcome::forecast::{self, Model, Publication};
+
+fn publish(
+    writer: &mut Option<BufWriter<File>>,
+    report: &mut Report,
+    row: &Publication,
+) -> Result<(), String> {
+    if matches!(row, Publication::Issue(_)) {
+        report.predictions += 1;
+    }
+    if let Some(output) = writer {
+        forecast::append(output, row)?;
+        report.issued_to_file += 1;
+    }
+    Ok(())
+}
 use desk::markout::Baseline;
 use exact::name::Scoped;
 
@@ -149,6 +166,26 @@ impl Run {
                 // The count table's read of this order at issue, before any of its own labels:
                 // what a learned read of the same order is scored against.
                 let scored = self.report.trained_through.is_some_and(|c| t.cut > c);
+                if folded.view.payout_fix(&a).is_none() {
+                    let model = if scored {
+                        let Engine::Direct(trainer) = &self.engine else {
+                            return Err("joint forecast during training".into());
+                        };
+                        Some((trainer.as_ref(), Model {
+                            tape: self.tape,
+                            trained_through: self.report.trained_through.ok_or("missing training cut")?,
+                            weights_sha256: self.report.checkpoint_sha256.ok_or("missing joint model")?,
+                            prior_sha256: self.report.prior_sha256,
+                        }))
+                    } else {
+                        None
+                    };
+                    self.joint_orders.register(AtIssue {
+                        action: &case.action, observation: &case.observation,
+                        baseline: &case.baseline, table: &self.table, model, chain: self.chain,
+                        training: self.rows.is_some() || self.options.through.is_some_and(|end| t.cut < end),
+                    }, |row| publish(&mut self.writer, &mut self.report, row))?;
+                }
                 if scored || self.rows.is_some() {
                     for h in case.action.horizons.iter() {
                         if let Some(cell) = self.table.for_action(&case.action, &case.baseline, *h)
@@ -220,6 +257,20 @@ impl Run {
         if row.change {
             self.report.changes += 1;
             return Ok(());
+        }
+        let examples = self.joint_orders.observe(&row, |item| publish(&mut self.writer, &mut self.report, item))?;
+        if self.previous.is_none_or(|from| seq > from) {
+            for example in examples {
+                if let Some(rows) = &mut self.rows {
+                    rows.write(&example, None)?;
+                } else if self.options.through.is_some_and(|cut| seq <= cut) {
+                    self.queue.push(example);
+                } else {
+                    self.report.overlap_with_training += 1;
+                    continue;
+                }
+                *self.report.targets.entry("joint fill and payment".to_owned()).or_default() += 1;
+            }
         }
         match row.kind {
             Kind::Settled { .. } => {

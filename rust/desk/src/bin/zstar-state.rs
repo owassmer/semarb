@@ -9,6 +9,8 @@ mod fit;
 mod frame;
 #[path = "zstar-state/follow.rs"]
 mod follow;
+#[path = "zstar-state/joint.rs"]
+mod joint;
 #[path = "zstar-state/replay.rs"]
 mod replay;
 #[path = "zstar-state/sample.rs"]

@@ -169,6 +169,9 @@ struct Run {
     fixing: BTreeMap<Key, Pending>,
     listing_read: BTreeMap<Key, Pending>,
     fixed: BTreeSet<Key>,
+    tape: [u8; 32],
+    chain: [u8; 32],
+    joint_orders: super::joint::Panel,
     panel: Fold,
     table: Table,
     benchmarks: super::benchmark::Benchmarks,
@@ -1102,7 +1105,13 @@ impl Run {
                 {
                     self.reveal(p, t.cut, Some(price))?;
                 }
-                prints.insert(key, (listing, value(price)?));
+                // History and the panel have consumed every trade. Update
+                // the reference on every positive print too, even when the
+                // last print at this stamp is zero. There is one next-frame
+                // question per stream and no time to act inside the stamp.
+                let observed = value(price)?;
+                self.history.record_print_scale(listing, observed);
+                prints.insert(key, (listing, observed));
             }
             if let Event::Determination { listing, .. } | Event::SettlementFinalized { listing } = e
             {
@@ -1207,7 +1216,6 @@ impl Run {
             }
         }
         for (key, (listing, price)) in prints {
-            self.history.record_print_scale(listing, price);
             if self.sampler.is_some() {
                 continue;
             }
@@ -1426,6 +1434,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         None
     };
     let mut run = Run {
+        tape: desk::source_epoch(&options.tape)?,
+        chain: [0; 32],
+        joint_orders: super::joint::Panel::default(),
         panel,
         table: Table::default(),
         benchmarks: super::benchmark::Benchmarks::default(),
@@ -1521,6 +1532,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         } else {
             (None, None)
         };
+        run.chain = applied.chain;
         run.panel.routes_mut().observe(&applied.receipt, out)?;
         run.transition(replica.folded(), &out.transition, origin, stream)?;
         run.sample(replica.folded(), &out.transition)?;
@@ -1563,6 +1575,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     if let Some(sampler) = &run.sampler {
         run.report.sample = serde_json::to_value(&sampler.census).map_err(|e| e.to_string())?;
     }
+    run.report.joint_orders = std::mem::take(&mut run.joint_orders.scores);
     run.report.timing = run.panel.routes_mut().report();
     run.report.recall = recall_census(&run.history)?;
     run.report.unpriced = run.panel.unpriced;

@@ -13,6 +13,7 @@
 mod bootstrap;
 pub mod credal;
 pub mod fills;
+pub mod forecast;
 pub mod joint;
 pub mod menu;
 pub mod observation;

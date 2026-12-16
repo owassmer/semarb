@@ -107,7 +107,7 @@ impl<'a> LawBook<'a> {
         base: &'a [Law],
         forecast: &'a ForecastDelta,
         fills: &'a FillLaws,
-        active_only: &'a [Law],
+        active_only: impl IntoIterator<Item = &'a Law>,
     ) -> Self {
         Self::indexed(base, Some(forecast), Some(fills), active_only)
     }
@@ -116,7 +116,7 @@ impl<'a> LawBook<'a> {
         base: impl IntoIterator<Item = &'a Law>,
         forecast: Option<&'a ForecastDelta>,
         fills: Option<&'a FillLaws>,
-        active_only: &'a [Law],
+        active_only: impl IntoIterator<Item = &'a Law>,
     ) -> Self {
         let mut index = Index::default();
         for law in base {
@@ -137,7 +137,7 @@ impl<'a> LawBook<'a> {
             }
             index.prefix += fills.law_count();
         }
-        for (offset, law) in active_only.iter().enumerate() {
+        for (offset, law) in active_only.into_iter().enumerate() {
             index.insert(index.prefix + offset, law);
         }
         Self {

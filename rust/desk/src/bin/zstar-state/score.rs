@@ -343,6 +343,7 @@ pub struct Report {
     pub action_refusals: BTreeMap<String, u64>,
     pub actions: u64,
     pub public_grade_labels: u64,
+    pub joint_orders: super::joint::Scores,
     pub retracted: u64,
     pub censored_paths: u64,
     /// Observed bid and ask labels at a partial fill, used for training only.
