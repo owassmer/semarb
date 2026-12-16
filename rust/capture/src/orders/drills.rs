@@ -2974,9 +2974,9 @@ mod guard_cancel_drills {
 
         // Spawn the real fold applier and seed the exact production source bundle + word.
         let running = crate::applier::spawn_run(
-            &writer, None, None, run_id, &Arc::new(crate::latency::LatencyRegistry::new()), &stop, true,
+            &writer, None, None, run_id, &Arc::new(crate::latency::LatencyRegistry::new()), &stop,
         ).expect("start both planes");
-        let (fold_handle, ledger) = running.custody.expect("dedicated custody");
+        let (fold_handle, ledger) = running.custody;
 
         writer
             .append_durable(Record::Began {
@@ -3279,7 +3279,7 @@ mod guard_cancel_drills {
         boundary.join().expect("boundary join");
         writer.close("guard_cancel_drill_done").expect("close");
         fold_handle.join().expect("fold join");
-        running.exact.0.join().expect("exact join");
+        running.catalog.0.join().expect("catalog join");
         let _ = server.join();
 
         let findings = audited(&dir);
@@ -3377,9 +3377,9 @@ mod guard_cancel_drills {
         let stop = StopSignal::new();
 
         let running = crate::applier::spawn_run(
-            &writer, None, None, run_id, &Arc::new(crate::latency::LatencyRegistry::new()), &stop, true,
+            &writer, None, None, run_id, &Arc::new(crate::latency::LatencyRegistry::new()), &stop,
         ).expect("start both planes");
-        let (fold_handle, ledger) = running.custody.expect("dedicated custody");
+        let (fold_handle, ledger) = running.custody;
 
         writer
             .append_durable(Record::Began {
@@ -3598,7 +3598,7 @@ mod guard_cancel_drills {
         boundary.join().expect("boundary join");
         writer.close("guard_lane_drill_done").expect("close");
         fold_handle.join().expect("fold join");
-        running.exact.0.join().expect("exact join");
+        running.catalog.0.join().expect("catalog join");
         let _ = server.join();
 
         let findings = audited(&dir);
