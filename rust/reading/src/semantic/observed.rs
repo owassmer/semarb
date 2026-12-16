@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::hash::{Hash, Hasher};
 
 use exact::instant::UtcInstant;
 use exact::name::{Quantity, Scoped};
@@ -196,7 +197,7 @@ impl Candidates {
 /// What a listing states that a term can bind.
 struct Stated {
     pool: String,
-    construction: String,
+    construction: Arc<String>,
     /// The instants it declares, by parameter, each once: one declared twice differently is none.
     instants: Vec<(String, UtcInstant, i64)>,
     /// The whole numbers its text writes.
@@ -205,7 +206,7 @@ struct Stated {
     /// Each distinct token shares the allocation in the reverse index.
     tokens: Box<[Arc<str>]>,
     /// The group defined by the words alone survives a later rival publisher.
-    word_group: String,
+    word_group: Arc<str>,
     attribution: Attribution,
 }
 
@@ -214,12 +215,16 @@ struct Stated {
 /// restore uniqueness until a new declaration changes the mentioned tokens.
 enum Attribution {
     NoMatch,
-    Unique(Box<(Series, String)>),
+    Unique(Box<(Series, Arc<str>)>),
     Multiple,
 }
 
 impl Stated {
     fn group_key(&self) -> &str {
+        self.shared_key()
+    }
+
+    fn shared_key(&self) -> &Arc<str> {
         match &self.attribution {
             Attribution::Unique(named) => &named.1,
             Attribution::NoMatch | Attribution::Multiple => &self.word_group,
@@ -239,7 +244,7 @@ impl Attribution {
         *self = match self {
             Self::NoMatch => {
                 let series = Series { publisher: publisher.to_vec(), id: id.to_owned() };
-                Self::Unique(Box::new((series, format!("{construction}\u{0}series {id}"))))
+                Self::Unique(Box::new((series, Arc::from(format!("{construction}\u{0}series {id}")))))
             }
             Self::Unique(_) | Self::Multiple => Self::Multiple,
         };
@@ -383,9 +388,29 @@ struct Forecast {
     disagreement: Option<bool>,
 }
 
-// Each common word can name thousands of siblings. Keep the exact keys
-// for collision checks and order only the members of a newly named series.
-type Mentions = std::collections::HashMap<Arc<str>, std::collections::HashSet<Arc<ClaimKey>>>;
+// One listing often contributes hundreds of distinct tokens. Hash its
+// name once across their postings. Equality still compares both full strings.
+#[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Mention {
+    claim: ClaimKey,
+    hash: u64,
+}
+
+impl Mention {
+    fn new(claim: &ClaimKey) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        claim.hash(&mut hasher);
+        Self { claim: claim.clone(), hash: hasher.finish() }
+    }
+}
+
+impl Hash for Mention {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+type Mentions = std::collections::HashMap<Arc<str>, std::collections::HashSet<Arc<Mention>>>;
 
 /// Both slices are the distinct tokens collected in lexical order by
 /// listed. Walk them once, leaving every surviving reverse edge in place.
@@ -418,7 +443,8 @@ fn revise_mentions(
             Ordering::Less => {
                 let token = old.next().expect("a departed token");
                 let claims = index.get_mut(token).expect("a held mention");
-                claims.remove(claim);
+                let name = shared.get_or_insert_with(|| Arc::new(Mention::new(claim)));
+                claims.remove(name.as_ref());
                 if claims.is_empty() {
                     index.remove(token);
                 }
@@ -426,7 +452,7 @@ fn revise_mentions(
             }
             Ordering::Greater => {
                 let token = new.next().expect("a new token");
-                let name = shared.get_or_insert_with(|| Arc::new(claim.clone()));
+                let name = shared.get_or_insert_with(|| Arc::new(Mention::new(claim)));
                 index.entry(token.clone()).or_default().insert(name.clone());
                 work.recomputed += 1;
             }
@@ -449,7 +475,7 @@ pub struct Observed {
     /// The group each listing's determination is counted in.
     trialed: BTreeMap<ClaimKey, String>,
     /// The listings of each group, determined or not: those whose fixing its term states.
-    members: BTreeMap<String, BTreeSet<ClaimKey>>,
+    members: BTreeMap<Arc<str>, BTreeSet<ClaimKey>>,
     /// For each issuer, each window its groups' trials identified alone, and how many such groups
     /// read it: what a group left with several windows is read by.
     identified: BTreeMap<String, BTreeMap<Shape, usize>>,
@@ -661,19 +687,20 @@ impl Observed {
         let mut affected: Vec<_> = self.mentions.get(id).into_iter().flatten().cloned().collect();
         affected.sort_unstable();
         self.ids.entry(id.to_owned()).or_default().insert(publisher.to_vec());
-        for claim in affected {
-            let stated = self.listings.get_mut(claim.as_ref()).expect("a mention names a listing");
+        for mention in affected {
+            let claim = &mention.claim;
+            let stated = self.listings.get_mut(claim).expect("a mention names a listing");
             if matches!(stated.attribution, Attribution::Multiple) {
                 continue;
             }
             let old = stated.group_key().to_owned();
             stated.attribution.add(&stated.construction, id, publisher);
             let next = stated.group_key().to_owned();
-            self.leave(&old, &claim);
-            self.members.entry(next.clone()).or_default().insert((*claim).clone());
-            if let Some(trial) = self.groups.get_mut(&old).and_then(|g| g.tried.remove(claim.as_ref())) {
-                self.trialed.insert((*claim).clone(), next.clone());
-                self.groups.entry(next.clone()).or_default().tried.insert((*claim).clone(), trial);
+            self.leave(&old, claim);
+            self.members.entry(Arc::from(next.as_str())).or_default().insert(claim.clone());
+            if let Some(trial) = self.groups.get_mut(&old).and_then(|g| g.tried.remove(claim)) {
+                self.trialed.insert(claim.clone(), next.clone());
+                self.groups.entry(next.clone()).or_default().tried.insert(claim.clone(), trial);
                 self.stale.insert(old);
                 self.stale.insert(next.clone());
             }
@@ -691,7 +718,7 @@ impl Observed {
         numerals: &[(Q, std::ops::Range<usize>)],
         listing: &Listing,
     ) {
-        self.listed_with_documents(claim,pool,construction,text,numerals,listing,&[]);
+        self.listed_with_documents(claim,pool,&Arc::new(construction.to_owned()),text,numerals,listing,&[]);
     }
 
     /// The original declaration supplies the word group. The document can
@@ -702,7 +729,7 @@ impl Observed {
         &mut self,
         claim: &ClaimKey,
         pool: &str,
-        construction: &str,
+        construction: &Arc<String>,
         text: &str,
         numerals: &[(Q, std::ops::Range<usize>)],
         listing: &Listing,
@@ -766,7 +793,7 @@ impl Observed {
         let additional = wholes.len() - declared;
         let stated = Stated {
             pool: pool.to_owned(),
-            construction: construction.to_owned(),
+            construction: Arc::clone(construction),
             instants,
             wholes,
             percentages: numerals.iter()
@@ -775,14 +802,14 @@ impl Observed {
                 .chain(documents.iter().flat_map(|d| &d.candidates.percentages).copied())
                 .collect(),
             tokens,
-            word_group,
+            word_group: Arc::from(word_group),
             attribution,
         };
         // A listing read into another group takes its trial with it: out of the one it was
         // counted in here, and in again when its determination is next folded.
-        let key = stated.group_key().to_owned();
+        let key = Arc::clone(stated.shared_key());
         if let Some(previous) = self.listings.get(claim) {
-            let old = previous.group_key().to_owned();
+            let old = Arc::clone(previous.shared_key());
             if previous.pool != pool {
                 if let Some(members) = self.by_pool.get_mut(&previous.pool) {
                     members.remove(claim);
@@ -794,7 +821,7 @@ impl Observed {
         }
         self.by_pool.entry(pool.to_owned()).or_default().insert(claim.clone());
         self.members.entry(key.clone()).or_default().insert(claim.clone());
-        let moved = self.trialed.get(claim).is_some_and(|k| *k != key);
+        let moved = self.trialed.get(claim).is_some_and(|k| k != key.as_ref());
         let before: &[Arc<str>] = match self.listings.get(claim) {
             Some(previous) => &previous.tokens,
             None => &[],
@@ -1067,7 +1094,7 @@ impl Observed {
             self.search_again(&key);
             let after = self.groups.get(&key).and_then(|g| g.reads.clone());
             if before != after {
-                out.extend(self.members.get(&key).into_iter().flatten().cloned());
+                out.extend(self.members.get(key.as_str()).into_iter().flatten().cloned());
             }
         }
         // Groups left with several windows, read again by their issuer's identified windows:
@@ -1077,11 +1104,11 @@ impl Observed {
             self.refresh(&key);
             let after = self.groups.get(&key).and_then(|g| g.reads.clone());
             if before != after {
-                out.extend(self.members.get(&key).into_iter().flatten().cloned());
+                out.extend(self.members.get(key.as_str()).into_iter().flatten().cloned());
             }
         }
         for key in std::mem::take(&mut self.changed_groups) {
-            out.extend(self.members.get(&key).into_iter().flatten().cloned());
+            out.extend(self.members.get(key.as_str()).into_iter().flatten().cloned());
         }
         for pool in std::mem::take(&mut self.changed_pools) {
             for claim in self.by_pool.get(&pool).into_iter().flatten() {
@@ -1492,7 +1519,7 @@ mod tests {
             let mut cold = Mentions::new();
             for (name, tokens) in &held {
                 for token in tokens {
-                    cold.entry(token.clone()).or_default().insert(Arc::new(name.clone()));
+                    cold.entry(token.clone()).or_default().insert(Arc::new(Mention::new(name)));
                 }
             }
             assert_eq!(index, cold);
@@ -1503,6 +1530,12 @@ mod tests {
         }
         assert!(work.reused > 0 && work.invalidated > 0);
         assert!(index.is_empty());
+        let left = Mention::new(&claim(0));
+        let right = Mention { claim: claim(1), hash: left.hash };
+        let mut collision = std::collections::HashSet::from([left, right]);
+        assert!(collision.remove(&Mention::new(&claim(0))));
+        assert_eq!(collision.len(), 1);
+        assert_eq!(collision.iter().next().unwrap().claim, claim(1));
     }
 
     #[test]
@@ -1524,7 +1557,7 @@ mod tests {
         let claim = ClaimKey { registry: "kalshi".into(), code: "KXBTCD".into() };
         let key = "relayed indices";
         let stated = Stated {
-            pool: "kalshi".into(), construction: key.into(), word_group: key.into(),
+            pool: "kalshi".into(), construction: Arc::new(key.into()), word_group: Arc::from(key),
             instants: vec![("close".into(), view::terms::utc_from_wall_ns(
                 u64::try_from(close).unwrap() * 1_000_000,
             ), close)],

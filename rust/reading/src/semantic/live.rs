@@ -79,7 +79,28 @@ use crate::source_text::{PassageText, SourceText};
 /// An agreement a listing is declared under, by registry and code.
 type Parent = (String, String);
 type Terms = Arc<Vec<(String, String)>>;
-type FamilyKey = (String, Terms);
+/// The same term allocation is an immediate equality witness. Different
+/// allocations still compare all fields and values, in lexical order.
+#[derive(Clone, PartialEq, Eq)]
+struct FamilyKey(String, Terms);
+
+impl Ord for FamilyKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp(&other.0).then_with(|| {
+            if Arc::ptr_eq(&self.1, &other.1) {
+                Ordering::Equal
+            } else {
+                self.1.cmp(&other.1)
+            }
+        })
+    }
+}
+
+impl PartialOrd for FamilyKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
 type Ancestors = Arc<[view::Key]>;
 
 /// One declared text of the listings of one form: the digest of their construction and
@@ -320,7 +341,7 @@ impl Read {
     }
 
     fn family(&self) -> FamilyKey {
-        (self.pool.clone(), self.terms.clone())
+        FamilyKey(self.pool.clone(), self.terms.clone())
     }
 
     /// A numeric place is local to one declared text. Pair a field only with exact occurrences
@@ -936,7 +957,7 @@ struct Listed {
     read: Read,
     /// The coordinates of its family's constructions ([`Family::written`]) its text writes.
     written: Vec<Written>,
-    construction: String,
+    construction: Arc<String>,
     /// The digest of its form, its construction and the agreements it is declared under: each of
     /// its texts is a member of that text's family among the listings of its form.
     form: [u8; 32],
@@ -1641,6 +1662,10 @@ impl Occurrences {
 
 #[derive(Default)]
 struct Family {
+    terms: Terms,
+    /// The label includes every categorical term, potentially thousands.
+    /// Within this exact family only the ordered coordinate names vary.
+    labels: BTreeMap<Vec<String>, Arc<String>>,
     members: BTreeSet<ClaimKey>,
     // A single distinct value cannot witness two pairs. When a second appears,
     // build the full witness counts once, including earlier counterexamples.
@@ -2707,7 +2732,7 @@ impl SystemOne {
         if let Some(listing) = held.as_ref().map(CurrentListing::listing) {
             self.scope_index.entry(claim.registry.clone()).or_default().record(&claim, listing);
         }
-        let fresh = match held.as_ref().map(CurrentListing::listing) {
+        let mut fresh = match held.as_ref().map(CurrentListing::listing) {
             Some(listing) => match read(view, listing, &mut |name, value| {
                 intern(&mut self.names, &mut self.values, name, value)
             }) {
@@ -2764,9 +2789,13 @@ impl SystemOne {
                 }
             }
         }
-        if let Some(read) = &fresh {
+        if let Some(read) = &mut fresh {
             let key = read.family();
-            let family = self.families.entry(key.clone()).or_default();
+            let family = self.families.entry(key.clone()).or_insert_with(|| Family {
+                terms: Arc::clone(&read.terms),
+                ..Family::default()
+            });
+            read.terms = Arc::clone(&family.terms);
             if family.tally(read, true, &self.listings) && !moved.contains(&key) {
                 moved.push(key);
             }
@@ -3034,7 +3063,7 @@ impl SystemOne {
                 }
             }
             self.changing(&previous.construction);
-            if let Some(c) = self.constructions.get_mut(&previous.construction) {
+            if let Some(c) = self.constructions.get_mut(previous.construction.as_str()) {
                 c.members.remove(claim);
                 count(&mut c.offers, PortLayout::of(&previous.written), false);
                 if c.contradicted.remove(claim) {
@@ -3050,13 +3079,13 @@ impl SystemOne {
                 }
                 if c.members.is_empty() {
                     let gone: Vec<Program> = c.programs().to_vec();
-                    self.constructions.remove(&previous.construction);
+                    self.constructions.remove(previous.construction.as_str());
                     if let Some(set) = self.pools.get_mut(&previous.read.pool) {
-                        set.remove(&previous.construction);
+                        set.remove(previous.construction.as_str());
                     }
                     self.pool_shift(&previous.read.pool, &gone, &[]);
                 } else if c.trials.len() != before {
-                    rebuild.insert(previous.construction.clone());
+                    rebuild.insert(previous.construction.as_ref().clone());
                 }
             }
         }
@@ -3068,7 +3097,10 @@ impl SystemOne {
         }
         if let Some((read, written, listing, binding)) = fresh {
             set_reason(&mut self.unread, &mut self.decision.unread, claim, None);
-            let construction = read.construction(&written);
+            let family = read.family();
+            let coordinates: Vec<_> = written.iter().map(|(name, _, _)| name.clone()).collect();
+            let construction = self.families.get_mut(&family).ok_or("a listing's missing family")?
+                .labels.entry(coordinates).or_insert_with(|| Arc::new(read.construction(&written))).clone();
             // Only operands from a currently retained, cited edition enter
             // the search. They propose series names and whole window lengths.
             // Exact publisher samples, trial matches and disagreement counts
@@ -3078,10 +3110,6 @@ impl SystemOne {
                 claim, &read.pool, &construction, &read.text, &read.numerals,
                 listing.listing(), &binding.documents,
             );
-            self.pools
-                .entry(read.pool.clone())
-                .or_default()
-                .insert(construction.clone());
             let clause = read.clause()?;
             self.by_clause.entry(clause.clone()).or_default().insert(claim.clone());
             for (leg, _) in &read.legs {
@@ -3096,9 +3124,12 @@ impl SystemOne {
                     .insert(claim.clone());
             }
             self.changing(&construction);
-            self.constructions
-                .entry(construction.clone())
-                .or_insert_with(|| Construction {
+            let pool = self.pools.entry(read.pool.clone()).or_default();
+            if !pool.contains(construction.as_str()) {
+                pool.insert(construction.as_ref().clone());
+            }
+            if !self.constructions.contains_key(construction.as_str()) {
+                self.constructions.insert(construction.as_ref().clone(), Construction {
                     pool: read.pool.clone(),
                     space: None,
                     unexplained: None,
@@ -3111,6 +3142,7 @@ impl SystemOne {
                     strikes: BTreeSet::new(),
                     coordinates: written.iter().map(|(name, _, _)| name.clone()).collect(),
                 });
+            }
             let numerals: BTreeSet<Vec<u8>> = read
                 .numerals
                 .iter()
@@ -3118,7 +3150,7 @@ impl SystemOne {
                 .collect();
             let c = self
                 .constructions
-                .get_mut(&construction)
+                .get_mut(construction.as_str())
                 .ok_or("a construction just made")?;
             c.members.insert(claim.clone());
             count(&mut c.offers, PortLayout::of(&written), true);
@@ -3128,7 +3160,7 @@ impl SystemOne {
             };
             if c.literals.as_ref() != Some(&shared_literals) {
                 if c.space.is_some() {
-                    rebuild.insert(construction.clone());
+                    rebuild.insert(construction.as_ref().clone());
                 }
                 c.literals = Some(shared_literals);
             }
@@ -3197,7 +3229,7 @@ impl SystemOne {
             Some((program, _)) => program.evaluate(&trial.history)? != trial.awards,
             None => false,
         };
-        let c = self.constructions.get_mut(&listed.construction).ok_or("a listing's construction not held")?;
+        let c = self.constructions.get_mut(listed.construction.as_str()).ok_or("a listing's construction not held")?;
         let certified = c.contradicted.is_empty();
         if contradicts {
             c.contradicted.insert(claim.clone());
@@ -3241,7 +3273,7 @@ impl SystemOne {
             return self.restate(&touched);
         }
         let made = trial(&listed.written, fix)?;
-        let construction = listed.construction.clone();
+        let construction = listed.construction.as_ref().clone();
         let read = listed.read.clone();
         let written = listed.written.clone();
         let previous = listed.determined.clone();
@@ -3596,7 +3628,7 @@ impl SystemOne {
                 layers: listed.layers(),
                 slots: listed.slots()?,
                 bodies: listed.bodies(),
-                construction: listed.construction.clone(),
+                construction: listed.construction.as_ref().clone(),
             };
             let evidence = listed.binding.evidence.clone();
             self.teach(evidence, record, choice, taught);
@@ -3630,7 +3662,7 @@ impl SystemOne {
             layers: listed.layers(),
             slots: listed.slots()?,
             bodies: listed.bodies(),
-            construction: listed.construction.clone(),
+            construction: listed.construction.as_ref().clone(),
         };
         let evidence = listed.binding.evidence.clone();
         self.teach(evidence, record, choice, taught);
@@ -3960,7 +3992,7 @@ impl SystemOne {
                 return Ok(());
             }
         }
-        let construction = self.constructions.get(&listed.construction);
+        let construction = self.constructions.get(listed.construction.as_str());
         let uncontradicted = construction.is_some_and(|c| c.contradicted.is_empty());
         // Its declared program where its terms compile one no settlement of its construction has
         // contradicted: certified, its own, shared with no other listing. Otherwise its
@@ -3980,7 +4012,7 @@ impl SystemOne {
             (Some(_), false) | (None, true | false) => match construction {
                 Some(c) if !c.programs().is_empty() => (
                     c.programs().to_vec(),
-                    Some(listed.construction.clone()),
+                    Some(listed.construction.as_ref().clone()),
                     Some(WallAuthority::Inferred {
                         reader_version: self.version.clone(),
                         kind: construction_kind(&listed.construction),
@@ -4010,7 +4042,7 @@ impl SystemOne {
                     };
                     (
                         listed.applicable(&self.pool_programs, &mut self.applicable)?,
-                        Some(listed.construction.clone()),
+                        Some(listed.construction.as_ref().clone()),
                         basis,
                         true,
                     )
@@ -4253,7 +4285,7 @@ impl SystemOne {
         }
         c.determinations = self.untried.len();
         for l in self.listings.values() {
-            let k = self.constructions.get(&l.construction);
+            let k = self.constructions.get(l.construction.as_str());
             if l.binding.declared.is_some() && k.is_some_and(|k| k.contradicted.is_empty()) {
                 c.declared_readings += 1;
             }
@@ -4320,7 +4352,7 @@ impl SystemOne {
     pub fn placements(&self) -> Result<Vec<Placement<'_>>, String> {
         let mut out = Vec::with_capacity(self.listings.len());
         for (claim, listed) in &self.listings {
-            let Some(construction) = self.constructions.get(&listed.construction) else {
+            let Some(construction) = self.constructions.get(listed.construction.as_str()) else {
                 return Err(format!(
                     "{}:{} is read under {}, which the fold does not hold",
                     claim.registry, claim.code, listed.construction
@@ -4347,7 +4379,7 @@ impl SystemOne {
     /// can part.
     pub fn family_coordinates(&self) -> Vec<FamilyCoordinates<'_>> {
         let mut out = Vec::with_capacity(self.families.len());
-        for ((pool, terms), family) in &self.families {
+        for (FamilyKey(pool, terms), family) in &self.families {
             let held: Vec<&Listed> = family
                 .members
                 .iter()
