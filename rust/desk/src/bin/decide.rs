@@ -3797,20 +3797,18 @@ mod tests {
         // A recorded Kalshi incentive program list: declarations a reader that crosses this
         // recording would not take. Listings stay out: this recording's live System One is a
         // subscription no producer feeds, which a declared listing would set apart from its replay.
-        for (channel, fixture) in [
-            ("rest/incentives", include_str!("../../../../rows/evidence/fixtures/kalshi/incentive_programs.json")),
-        ] {
-            let fixture: Value = serde_json::from_str(fixture).map_err(|e| e.to_string())?;
-            append_and_publish(Record::Frame {
-                stream_id: 0,
-                origin: "kalshi".into(),
-                channel: channel.into(),
-                account: String::new(),
-                direction: Direction::In,
-                kind: 200,
-                payload: serde_json::to_vec(&fixture["payload"]).map_err(|e| e.to_string())?,
-            })?;
-        }
+        let programs: Value = serde_json::from_str(include_str!(
+            "../../../../rows/evidence/fixtures/kalshi/incentive_programs.json"
+        )).map_err(|e| e.to_string())?;
+        append_and_publish(Record::Frame {
+            stream_id: 0,
+            origin: "kalshi".into(),
+            channel: "rest/incentives".into(),
+            account: String::new(),
+            direction: Direction::In,
+            kind: 200,
+            payload: serde_json::to_vec(&programs["payload"]).map_err(|e| e.to_string())?,
+        })?;
         // Custody word + keeper designation + TLS-verified production session environment.
         append_and_publish(Record::Word {
             said: "test".into(),
