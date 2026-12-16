@@ -2180,15 +2180,15 @@ fn submitter_loop(
                     }
                     cursor = actual;
                 }
-                updated = Some(cursor);
                 let recording_finished = tape::clock::now().monotonic_ns;
                 let mut sent = Vec::new();
                 let mut published_ns = None;
                 let mut preparation = None;
                 let mut unavailable = BTreeMap::new();
-                if let Ok(receipt) = &recorded {
-                    if made.record.get("retain_grant") != Some(&Value::Bool(true)) {
-                        let publication = reactor.recorded(job.cut, receipt, payload)?;
+                if recorded.is_ok() {
+                    if !retained {
+                        let receipt = cursor.prior.as_ref().ok_or("missing committed issuance")?;
+                        let publication = reactor.recorded(job.cut, receipt)?;
                         if made.requests.is_empty() {
                             published_ns = Some(tape::clock::now().monotonic_ns);
                         } else {
@@ -2206,6 +2206,7 @@ fn submitter_loop(
                     }
                     recorded_ledger = Some((made.equity, made.at_ns));
                 }
+                updated = Some(cursor);
                 let line = json!({
                     "decision": made.record,
                     "recorded": recorded,

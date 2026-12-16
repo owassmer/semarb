@@ -167,9 +167,12 @@ impl Handle {
         ack: GrantReady,
         orders: &Submitter,
     ) -> Result<Prepared, String> {
-        let super::Publication { cut, seq, payload } = publication;
+        let super::Publication { cut, seq, policy, payload } = publication;
         if ack.binding.owner.run != self.feed.run() {
             return Err("foreign policy writer".into());
+        }
+        if ack.binding.policy != policy {
+            return Err("custody prepared a different issuance".into());
         }
         ack.binding.verify(payload)?;
         if self.current.load(Ordering::Acquire) != seq {

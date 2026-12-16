@@ -490,11 +490,13 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     } else {
         publish(1);
     }
-    assert!(handle.recorded(2, "recorded:1", [1; 32]).is_err());
-    let publication = handle.recorded(2, "recorded:8", [8; 32]).unwrap();
-    assert!(handle.recorded(2, "recorded:8", [8; 32]).is_err());
     let owner = intake::execution::PolicyOwner { tape: [1; 32], epoch: 0, run: start };
     let binding = intake::execution::PolicyBinding::successor(&owner, None, [8; 32]).unwrap();
+    let mut committed = intake::execution::IssuanceReceipt { seq: 1, policy: Some(binding.policy), digest: [8; 32] };
+    assert!(handle.recorded(2, &committed).is_err());
+    committed.seq = 8;
+    let publication = handle.recorded(2, &committed).unwrap();
+    assert!(handle.recorded(2, &committed).is_err());
     let mut ack = intake::execution::GrantReady {
         binding,
         seq: 8,
@@ -509,6 +511,10 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     let mut wrong = ack.clone();
     wrong.binding.policy.digest[0] ^= 1;
     assert!(handle.arm(publication, &orders, Some(&plan), wrong, &Submitter::new(&dir)).is_err());
+    let mut fork = ack.clone();
+    fork.binding = intake::execution::PolicyBinding::successor(&owner, Some(ack.binding.policy), [8; 32]).unwrap();
+    fork.binding.verify([8; 32]).unwrap();
+    assert!(handle.arm(publication, &orders, Some(&plan), fork, &Submitter::new(&dir)).is_err());
     let mut foreign = owner.clone();
     foreign.run ^= 1;
     let mut other = ack.clone();
@@ -685,7 +691,10 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         receipt.seq += 1;
         receipt.through += 1;
         receipt.ready = cancels.iter().map(|r| r.client_order_id.clone()).collect();
-        let replacement = handle.recorded(2, "recorded:9", [9; 32]).unwrap();
+        committed = intake::execution::IssuanceReceipt {
+            seq: 9, policy: Some(receipt.binding.policy), digest: [9; 32],
+        };
+        let replacement = handle.recorded(2, &committed).unwrap();
         assert!(!authorized(&orders[0], publication.seq, &handle.current));
         assert!(handle.arm(publication, &orders, Some(&plan), ack.clone(), &Submitter::new(&tape)).is_err());
         let mut prepared = handle
@@ -718,7 +727,10 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
             .iter()
             .all(|row| row["reply"]["Ok"] == "cancel recorded"));
     }
-    handle.recorded(4, "recorded:10", [10; 32]).unwrap();
+    committed.seq = 10;
+    committed.digest = [10; 32];
+    committed.policy = Some(intake::execution::PolicyBinding::successor(&owner, committed.policy, committed.digest).unwrap().policy);
+    handle.recorded(4, &committed).unwrap();
     drop(handle);
     assert!(socket.try_begin().unwrap().is_none());
     drop(socket);

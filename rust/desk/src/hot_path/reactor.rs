@@ -236,11 +236,18 @@ impl Reactor {
     }
 
     pub fn state(&self, index: usize) -> Option<State> {
-        let state = self.plans.get(index)?.state;
-        if self.revoked() && state == State::Armed {
-            return Some(State::Withdrawn);
+        let plan = self.plans.get(index)?;
+        // Dormant predicates need no expiration sweep. Project the same
+        // exclusive deadline for an idle clock tick and a dependency edit.
+        if plan.state == State::Armed {
+            if self.revoked() {
+                return Some(State::Withdrawn);
+            }
+            if self.last_ns.is_some_and(|now| now >= plan.expiry) {
+                return Some(State::Expired);
+            }
         }
-        Some(state)
+        Some(plan.state)
     }
 
     pub(super) fn revoked(&self) -> bool {
@@ -341,6 +348,11 @@ impl Reactor {
                 }
                 // Concurrent sockets publish in reservation order. A slow socket's
                 // receipt may precede another's, but never its own previous read.
+                if now_ns >= plan.expiry {
+                    plan.state = State::Expired;
+                    self.wake.set(idx, (u64::MAX, usize::MAX));
+                    continue;
+                }
                 if mixed {
                     plan.state = State::Withdrawn;
                     self.wake.set(idx, (u64::MAX, usize::MAX));
