@@ -794,8 +794,18 @@ pub(super) mod decision {
         assert!(repriced.problem.domain == cold.problem.domain);
         assert!(repriced.problem.portfolio_a == cold.problem.portfolio_a);
         assert!(repriced.problem.portfolio_b == cold.problem.portfolio_b);
+        let close = Arc::make_mut(&mut scoped.menus[0].domain).claims[0].close.take();
+        let deferred = price(&scoped, &bankroll, &rates);
+        let rebuilt = assemble(&scoped, &bankroll, &evidence, &rates).unwrap();
+        assert!(deferred.shares_exposure(&original));
+        assert!(deferred.problem.domain == rebuilt.problem.domain);
+        assert!(deferred.release == rebuilt.release && deferred.release != original.release);
+        Arc::make_mut(&mut scoped.menus[0].domain).claims[0].close = close;
         bankroll.pools[0].available_cash = Q::from_u64(30);
         let changed = price(&scoped, &bankroll, &rates);
+        let rebuilt = assemble(&scoped, &bankroll, &evidence, &rates).unwrap();
+        assert!(changed.wealth_scale != original.wealth_scale);
+        assert!(changed.problem.domain == rebuilt.problem.domain);
         assert!(!repriced.shares_exposure(&changed));
         assert!(repriced.problem.portfolio_b != changed.problem.portfolio_b);
         let take = &mut scoped.menus[0].alternatives[1];

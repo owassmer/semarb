@@ -87,6 +87,7 @@ pub struct Column {
 /// A cut can move a column without copying the order, its quantity or
 /// its pool postings. All three are bound under the same funding identity.
 pub struct NativeColumn {
+    spot: OnceLock<Box<SpotProfile>>,
     pub debits: Debits,
     pub kind: ActKind,
     /// The act's orders at one unit.
@@ -415,6 +416,27 @@ fn leg_cash(
         }
     }
     Ok((cash, release))
+}
+
+/// With zero scarcity rates, cash depends on the native order, settlement
+/// coordinate, conversion marks and normalization. Native columns are only
+/// transported under same_funding_structure. A grid can be reused with new
+/// claim metadata, so verify every leg's coordinate and rebind its release.
+struct SpotProfile {
+    grid: std::sync::Weak<super::world::WorldGrid>,
+    scale: PosQ,
+    claims: Vec<Option<usize>>,
+    cash: Vec<Vec<Q>>,
+}
+
+impl SpotProfile {
+    fn current(&self, domain: &WorldDomain, scale: &PosQ, legs: &[Leg]) -> bool {
+        self.scale == *scale
+            && self.grid.ptr_eq(&domain.grid_identity())
+            && self.claims.iter().copied().eq(legs.iter().map(|leg| {
+                domain.claim_index(&leg.origin, &leg.listing)
+            }))
+    }
 }
 
 /// A delivery settles at execution in exactly two assets. Other marks
@@ -1807,6 +1829,7 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
                         local_cols.push(Column {
                             source: Source::Menu { scope: s, alternative: a },
                             native: Arc::new(NativeColumn {
+                                spot: OnceLock::new(),
                                 kind: alt.kind,
                                 unit,
                                 units,
@@ -1845,6 +1868,7 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
                 local_cols.push(Column {
                     source: Source::Working { scope: s, order: working.order },
                     native: Arc::new(NativeColumn {
+                        spot: OnceLock::new(),
                         kind: ActKind::CancelOrder,
                         unit: vec![leg],
                         units: Q::one(),
@@ -2286,15 +2310,44 @@ fn assemble_until(
             bounds.push(b);
             bounds.len() - 1
         };
+        let mut horizons = BTreeMap::<usize, Option<Q>>::new();
         for c in span {
             budget.check()?;
+            let column = &columns[c];
+            let slot = (cut.state.is_some() && rates.is_empty()).then_some(&column.spot);
+            let prior = slot.and_then(OnceLock::get)
+                .filter(|profile| profile.current(&menu.domain, scale, &column.unit));
+            let first_leg = legs.len();
             let mut latest: Option<Q> = Some(Q::zero());
             for (i, leg) in columns[c].unit.iter().enumerate() {
                 let compiled = match columns[c].source {
                     Source::Menu { scope, alternative } => scoped.menus[scope].alternatives[alternative].compiled(),
                     Source::Working { .. } => None,
                 };
-                let (cash, last) = leg_profile(bankroll, scale, &clock, &menu.domain, leg, compiled)?;
+                let (cash, last) = if let Some(saved) = prior {
+                    // Many limit prices share the same release schedule.
+                    // Never carry an absolute or relative deadline across cuts.
+                    let last = match saved.claims[i] {
+                        Some(claim) => {
+                            let entry = horizons.entry(claim);
+                            match entry {
+                                std::collections::btree_map::Entry::Occupied(row) => row.get().clone(),
+                                std::collections::btree_map::Entry::Vacant(row) => {
+                                    let mut last = Some(Q::zero());
+                                    for w in 0..worlds {
+                                        let due = leg_release(&clock, &menu.domain, w, leg)?;
+                                        last = last.zip(due).map(|(a, b)| a.max(&b));
+                                    }
+                                    row.insert(last).clone()
+                                }
+                            }
+                        }
+                        None => leg_release(&clock, &menu.domain, 0, leg)?,
+                    };
+                    (saved.cash[i].clone(), last)
+                } else {
+                    leg_profile(bankroll, scale, &clock, &menu.domain, leg, compiled)?
+                };
                 latest = latest.zip(last).map(|(a, b)| a.max(&b));
                 legs.push(FactoredLeg { column: c, cash });
                 let issued = match columns[c].source {
@@ -2305,6 +2358,16 @@ fn assemble_until(
                 };
                 lot_sizes.push(&leg.quantity);
                 orders.push((c, issued));
+            }
+            if let Some(slot) = slot {
+                slot.get_or_init(|| Box::new(SpotProfile {
+                    grid: menu.domain.grid_identity(),
+                    scale: scale.clone(),
+                    claims: column.unit.iter()
+                        .map(|leg| menu.domain.claim_index(&leg.origin, &leg.listing))
+                        .collect(),
+                    cash: legs[first_leg..].iter().map(|leg| leg.cash.clone()).collect(),
+                }));
             }
             if columns[c].kind == ActKind::RfqQuote && columns[c].unit.len() == 2 {
                 let row = push_local_row(&mut local_bounds, Q::zero());

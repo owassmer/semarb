@@ -18,6 +18,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, OnceLock,
 };
+#[cfg(test)]
 use std::time::{Duration, Instant};
 use view::market::MarketClocks;
 use view::{Act, DecisionRef, GuardSource, Market, OrderRequest};
@@ -35,7 +36,7 @@ pub(super) struct Pricing<'a> {
     pub rates: &'a BTreeMap<view::state::AccountKey, Q>,
     pub sleeves: &'a SleeveLedger,
     pub sleeve_of: &'a (dyn Fn(&Column) -> Sleeve + Sync),
-    pub search_budget: Option<Duration>,
+    pub change: Option<Arc<Change>>,
     pub replay_after: Option<usize>,
     pub selection_limit: Option<usize>,
     pub interrupted_branches: Vec<usize>,
@@ -76,7 +77,6 @@ impl Pricing<'_> {
         &self,
         credal: &LawBook<'_>,
         index: Option<usize>,
-        start: Instant,
         auction: &Auction<'_>,
         report: impl FnMut(&Priced),
     ) -> Result<Priced, String> {
@@ -88,9 +88,7 @@ impl Pricing<'_> {
             self.sleeves,
             None,
             SearchBudget {
-                duration: self
-                    .search_budget
-                    .map(|limit| limit - start.elapsed().min(limit)),
+                duration: None,
                 interrupt: Some(Arc::clone(&auction.stop)),
                 replay_after: match index {
                     Some(id) => self.repriced_branches.get(&id).copied(),
@@ -110,7 +108,6 @@ impl Pricing<'_> {
             priced.decision = self.search_remaining(
                 &mut priced.joint,
                 &Armed::new(),
-                self.search_budget.map(|limit| start + limit),
                 branch,
             )?;
             if priced.decision.timed_out {
@@ -164,7 +161,6 @@ impl Pricing<'_> {
         &self,
         joint: &mut Joint,
         reserved: &Armed,
-        deadline: Option<Instant>,
         branch: Option<&ConditionalLaw>,
     ) -> Result<super::Decision, String> {
         let sleeves = joint.classifications();
@@ -174,7 +170,7 @@ impl Pricing<'_> {
             self.sleeves,
             &sleeves,
             &|column| self.unavailable(column, branch),
-            deadline,
+            None,
         )
     }
 
@@ -376,15 +372,15 @@ fn rank(a: &Bid, b: &Bid) -> std::cmp::Ordering {
 
 // Replay stops at the exact completed alternative, independent of worker
 // scheduling. Always certify the first feasible incumbent before stopping.
-struct Search {
-    deadline: Option<Instant>,
+struct Search<'a> {
+    change: Option<&'a Change>,
     limit: Option<usize>,
     completed: usize,
 }
 
-impl Search {
+impl Search<'_> {
     fn stopped(&mut self) -> bool {
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+        if self.change.is_some_and(Change::changed) {
             self.limit = Some(self.completed);
         }
         self.limit == Some(self.completed)
@@ -403,6 +399,7 @@ struct Frontier {
     exposure: desk::outcome::joint::ExposureKey,
     base: Armed,
     bids: Vec<Armed>,
+    first: Vec<usize>,
     pending: Vec<(usize, usize)>,
     chosen: Vec<usize>,
     best: Vec<usize>,
@@ -415,6 +412,7 @@ impl Frontier {
             exposure: joint.exposure_key(),
             base: base.clone(),
             bids,
+            first: Vec::new(),
             pending: vec![(0, 0)],
             chosen: Vec::new(),
             best: Vec::new(),
@@ -422,8 +420,26 @@ impl Frontier {
         }
     }
 
-    fn advance(&mut self, joint: &Joint, search: &mut Search) -> Result<Vec<usize>, String> {
+    // The first descent has no incumbent to prune against. Its acceptance
+    // bits depend only on earlier bids and the standing exposure. Keep the
+    // common prefix and reopen every excluded alternative before the edit.
+    // Later descents used the old suffix for pruning and cannot survive.
+    fn revise(&mut self, bids: Vec<Armed>) {
+        let prefix = self.bids.iter().zip(&bids)
+            .take_while(|(a, b)| a == b).count().min(self.steps);
+        self.bids = bids;
+        self.first.retain(|&i| i < prefix);
+        self.chosen.clone_from(&self.first);
+        self.pending.clear();
+        self.pending.extend(self.first.iter().enumerate().map(|(n, &i)| (i + 1, n)));
+        self.pending.push((prefix, self.chosen.len()));
+        self.best.clear();
+        self.steps = prefix;
+    }
+
+    fn advance(&mut self, joint: &Joint, search: &mut Search<'_>) -> Result<Vec<usize>, String> {
         // The WAL counts the equivalent cold traversal, even after a resume.
+        let resumed_at = self.steps;
         search.completed += self.steps;
         if self.pending.is_empty() {
             return Ok(self.best.clone());
@@ -440,7 +456,13 @@ impl Frontier {
                 reserved.pop();
             }
             while i < count && self.chosen.len() + count - i > self.best.len() {
-                if !self.best.is_empty() && search.stopped() {
+                // A fresh cut can already be waiting when we resume. Move
+                // past the old suspension before yielding again. A replay
+                // with an explicit stopping point must honor it exactly.
+                if !self.best.is_empty()
+                    && (self.steps > resumed_at || search.limit.is_some())
+                    && search.stopped()
+                {
                     self.pending.push((i, self.chosen.len()));
                     return Ok(if self.chosen.len() > self.best.len() {
                         self.chosen.clone()
@@ -453,6 +475,9 @@ impl Frontier {
                 if reserved.push(&self.bids[i])? {
                     self.pending.push((i + 1, self.chosen.len()));
                     self.chosen.push(i);
+                    if self.steps <= count {
+                        self.first.push(i);
+                    }
                 }
                 i += 1;
             }
@@ -471,7 +496,7 @@ fn select(
     joint: &Joint,
     base: &Armed,
     bids: &[Bid],
-    search: &mut Search,
+    search: &mut Search<'_>,
 ) -> Result<Vec<usize>, String> {
     if bids.is_empty() {
         return Ok(Vec::new());
@@ -483,7 +508,6 @@ fn select(
     let retained = prior.filter(|previous| {
         previous.exposure.matches(joint)
             && previous.base == *base
-            && previous.bids.iter().eq(bids.iter().map(|bid| &bid.units))
             && search.limit.is_none_or(|limit| {
                 limit
                     .checked_sub(search.completed)
@@ -491,7 +515,12 @@ fn select(
             })
     });
     let mut frontier = match retained {
-        Some(frontier) => frontier,
+        Some(mut frontier) => {
+            if !frontier.bids.iter().eq(bids.iter().map(|bid| &bid.units)) {
+                frontier.revise(bids.iter().map(|bid| bid.units.clone()).collect());
+            }
+            frontier
+        }
         None => Frontier::new(
             joint,
             base,
@@ -553,9 +582,51 @@ enum Proposal {
     Qualified(Box<Bid>),
 }
 
+type Sender = std::sync::mpsc::Sender<Result<Answer, String>>;
+
+/// A single newer cut is enough. Registering and firing can race, so the
+/// collector also reads the flag after installing its weak sender. Neither
+/// a quiet tape nor a disconnected worker can leave a sender alive here.
+#[derive(Default)]
+pub(super) struct Change {
+    pending: AtomicBool,
+    sender: OnceLock<std::sync::Weak<Sender>>,
+    solo: OnceLock<Arc<AtomicBool>>,
+}
+
+impl Change {
+    pub(super) fn notify(&self) {
+        if self.changed() || self.pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(sender) = self.sender.get().and_then(std::sync::Weak::upgrade) {
+            let _ = sender.send(Ok(Answer::Changed));
+        }
+        if let Some(stop) = self.solo.get() {
+            stop.store(true, Ordering::Release);
+        }
+    }
+
+    fn changed(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    // Only stop improving an already certified allocation. Under sustained
+    // traffic every new valuation still gets its first comparison.
+    fn certified(&self, stop: &Arc<AtomicBool>) {
+        self.solo.get_or_init(|| Arc::clone(stop));
+        // Publish the registration with an RMW on the same atomic as notify.
+        // Either notify sees the stop handle or we observe the pending cut.
+        if self.pending.fetch_or(false, Ordering::AcqRel) {
+            stop.store(true, Ordering::Release);
+        }
+    }
+}
+
 enum Answer {
+    Changed,
     // The worker owns the certified comparison while pricing the next round.
-    Repricing(Option<usize>),
+    Repricing(Option<usize>, bool),
     Active(Box<Priced>),
     Future(usize, Proposal, Option<usize>),
 }
@@ -565,13 +636,12 @@ impl Pricing<'_> {
         &self,
         index: usize,
         affected: &BTreeSet<(&String, &Key)>,
-        start: Instant,
         auction: &Auction<'_>,
         report: impl FnMut(&Priced),
     ) -> Result<Answer, String> {
         let law = &self.contingent[index];
         let credal = self.credal.replace(law)?;
-        let priced = self.solve(&credal, Some(index), start, auction, report)?;
+        let priced = self.solve(&credal, Some(index), auction, report)?;
         let reference = &auction.funded;
         let proposal = self.classify(&priced, index, affected)?;
         // Retain a single funding reference and release every other world
@@ -616,7 +686,8 @@ impl Pricing<'_> {
 impl Answer {
     fn qualified(&self) -> bool {
         match self {
-            Self::Repricing(_) => false,
+            Self::Changed => false,
+            Self::Repricing(_, qualified) => *qualified,
             Self::Active(p) => p.decision.tier.is_some(),
             Self::Future(_, result, _) => matches!(result, Proposal::Qualified(_)),
         }
@@ -627,59 +698,37 @@ struct Answers {
     active: Option<Priced>,
     results: BTreeMap<usize, Proposal>,
     repriced: BTreeMap<usize, usize>,
-    cutoff: Option<Instant>,
 }
 
 fn collect(
     answers: &std::sync::mpsc::Receiver<Result<Answer, String>>,
-    start: Instant,
-    budget: Option<Duration>,
+    change: Option<&Change>,
     stop: &AtomicBool,
 ) -> Result<Answers, String> {
     let mut repricing = BTreeSet::new();
     let mut active = None;
     let mut results = BTreeMap::new();
     let mut repriced = BTreeMap::new();
-    let mut cutoff = None::<Instant>;
+    let mut qualified = false;
+    let mut closed = false;
     loop {
-        // At cutoff wake the pricing loops before closing the channel.
-        // Only workers that have reported a certificate owe a final answer.
-        let deadline = cutoff.or_else(|| budget.map(|limit| start + limit));
-        let answer = if let Some(deadline) = deadline {
-            let remaining = match deadline.checked_duration_since(Instant::now()) {
-                Some(duration) if !duration.is_zero() => duration,
-                // A nonempty channel returns immediately even with zero wait.
-                // Stop new work before draining already delivered comparisons.
-                Some(_) | None => {
-                    stop.store(true, Ordering::Release);
-                    Duration::ZERO
-                }
-            };
-            match answers.recv_timeout(remaining) {
-                Ok(answer) => answer,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    stop.store(true, Ordering::Release);
-                    if repricing.is_empty() {
-                        break;
-                    }
-                    answers.recv().map_err(|_| "missing certified repricing result")?
-                }
-            }
+        // Preserve any completed bid and drain every already announced
+        // repricing certificate. A book change alone cannot starve pricing.
+        if !closed && qualified && change.is_some_and(Change::changed) {
+            stop.store(true, Ordering::Release);
+            closed = true;
+        }
+        let answer = if closed && repricing.is_empty() {
+            let Ok(answer) = answers.try_recv() else { break };
+            answer
         } else {
-            let Ok(answer) = answers.recv() else {
-                break;
-            };
+            let Ok(answer) = answers.recv() else { break };
             answer
         }?;
-        if cutoff.is_none() && answer.qualified() {
-            cutoff = budget.map(|limit| {
-                let elapsed = start.elapsed();
-                start + limit.min(elapsed + elapsed)
-            });
-        }
+        qualified |= answer.qualified();
         match answer {
-            Answer::Repricing(index) => {
+            Answer::Changed => {}
+            Answer::Repricing(index, _) => {
                 repricing.insert(index);
             }
             Answer::Active(priced) => {
@@ -702,21 +751,42 @@ fn collect(
         active,
         results,
         repriced,
-        cutoff,
     })
 }
 
 #[test]
-fn a_busy_answer_channel_cannot_defer_the_pricing_interrupt() {
+fn newer_evidence_cannot_starve_the_first_comparison() {
     let (sender, answers) = std::sync::mpsc::channel();
     for index in 0..2 {
         assert!(sender.send(Ok(Answer::Future(index, Proposal::Hold, None))).is_ok());
     }
     drop(sender);
     let stop = AtomicBool::new(false);
-    let ready = collect(&answers, Instant::now(), Some(Duration::ZERO), &stop).unwrap();
-    assert!(stop.load(Ordering::Acquire));
+    let change = Change::default();
+    change.notify();
+    let ready = collect(&answers, Some(&change), &stop).unwrap();
+    assert!(!stop.load(Ordering::Acquire));
     assert_eq!(ready.results.len(), 2);
+}
+
+#[test]
+fn a_new_cut_only_interrupts_after_a_completed_comparison() {
+    for changes_first in [false, true] {
+        let change = Change::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        if changes_first {
+            change.notify();
+        } else {
+            change.certified(&stop);
+        }
+        assert!(!stop.load(Ordering::Acquire));
+        if changes_first {
+            change.certified(&stop);
+        } else {
+            change.notify();
+        }
+        assert!(stop.load(Ordering::Acquire));
+    }
 }
 
 #[cfg(test)]
@@ -755,19 +825,24 @@ pub(super) fn assert_ready_before_straggler(priced: Priced) {
     let mut warm = Frontier::new(joint, &Armed::new(), bids.clone());
     let mut cold = Frontier::new(joint, &Armed::new(), bids);
     let mut interrupted = Search {
-        deadline: None,
+        change: None,
         limit: Some(3),
         completed: 0,
     };
     assert_eq!(warm.advance(joint, &mut interrupted).unwrap(), vec![0]);
     assert!(!warm.pending.is_empty());
+    let newer = Change::default();
+    newer.notify();
+    let mut again = Search { change: Some(&newer), limit: None, completed: 0 };
+    assert_eq!(warm.advance(joint, &mut again).unwrap(), vec![0]);
+    assert!(again.completed > interrupted.completed);
     let mut resumed = Search {
-        deadline: None,
+        change: None,
         limit: None,
         completed: 0,
     };
     let mut replay = Search {
-        deadline: None,
+        change: None,
         limit: None,
         completed: 0,
     };
@@ -780,7 +855,23 @@ pub(super) fn assert_ready_before_straggler(priced: Priced) {
     assert!(resumed.completed > interrupted.completed);
     let column = priced.decision.changed[0];
     let excess = joint.columns[column].units.add(&Q::one());
-    assert!(!joint.can_arm(&Armed::from([(column, excess)])).unwrap());
+    let invalid = Armed::from([(column, excess)]);
+    assert!(!joint.can_arm(&invalid).unwrap());
+    for (prefix, revised) in [
+        (2, vec![added.clone(), added.clone(), invalid.clone()]),
+        (1, vec![added.clone()]),
+        (1, vec![added.clone(), added.clone()]),
+        (0, vec![invalid, added.clone()]),
+    ] {
+        let mut rebuilt = Frontier::new(joint, &Armed::new(), revised.clone());
+        warm.revise(revised);
+        assert_eq!(warm.steps, prefix);
+        let mut resumed = Search { change: None, limit: None, completed: 0 };
+        let mut replay = Search { change: None, limit: None, completed: 0 };
+        assert_eq!(warm.advance(joint, &mut resumed).unwrap(), rebuilt.advance(joint, &mut replay).unwrap());
+        assert_eq!(resumed.completed, replay.completed);
+        assert_eq!(warm.first, rebuilt.first);
+    }
     assert!(joint
         .can_arm(&Armed::from([(usize::MAX, Q::one())]))
         .is_err());
@@ -790,7 +881,10 @@ pub(super) fn assert_ready_before_straggler(priced: Priced) {
     let stop = Arc::new(AtomicBool::new(false));
     let interrupted = Arc::clone(&stop);
     let worker = sender.clone();
-    assert!(worker.send(Ok(Answer::Repricing(None))).is_ok());
+    assert!(worker.send(Ok(Answer::Repricing(None, true))).is_ok());
+    let change = Change::default();
+    change.notify();
+
     let funded = std::thread::spawn(move || {
         // The owned comparison only returns once the collector interrupts
         // the next round. Another worker has no certificate and stays busy.
@@ -809,9 +903,8 @@ pub(super) fn assert_ready_before_straggler(priced: Priced) {
             let _ = sender.send(Err("publication waited for a straggler".into()));
         }
     });
-    let ready = collect(&answers, Instant::now(), Some(Duration::ZERO), &stop).unwrap();
-    let empty = collect(&answers, Instant::now(), Some(Duration::ZERO), &stop).unwrap();
-    assert!(empty.active.is_none() && empty.results.is_empty());
+    let ready = collect(&answers, Some(&change), &stop).unwrap();
+    assert!(stop.load(Ordering::Acquire));
     assert!(ready.active.is_some() && ready.results.is_empty());
     release.send(()).unwrap();
     funded.join().unwrap();
@@ -832,7 +925,6 @@ pub(super) fn publish(
     input: Pricing<'_>,
     finish: impl FnOnce(Bundle) -> Result<(), String>,
 ) -> Result<(), String> {
-    let start = Instant::now();
     let outputs = if input.contingent.is_empty() {
         BTreeMap::new()
     } else {
@@ -866,7 +958,13 @@ pub(super) fn publish(
         funded: OnceLock::new(),
     };
     if work.is_empty() {
-        let priced = input.solve(input.credal, None, start, &auction, |_| {})?;
+        let priced = input.solve(input.credal, None, &auction, |priced| {
+            if let Some(change) = &input.change {
+                if !priced.decision.changed.iter().any(|&i| input.unavailable(&priced.joint.columns[i], None)) {
+                    change.certified(&auction.stop);
+                }
+            }
+        })?;
         let (requests, sleeve_orders) = input.requests(&priced, None)?;
         return finish(Bundle {
             priced,
@@ -882,8 +980,7 @@ pub(super) fn publish(
         });
     }
 
-    // Every lane sees the same cut. A completed qualified proposal gives
-    // competing lanes one observed pricing interval to return their bids.
+    // Every lane sees the same cut. New evidence closes a qualified auction.
     // The WAL records exactly which solves were interrupted for replay.
     let next = std::sync::atomic::AtomicUsize::new(0);
     let workers = (std::thread::available_parallelism()
@@ -893,14 +990,22 @@ pub(super) fn publish(
     .max(1)
     .min(work.len());
     let (send, answers) = std::sync::mpsc::channel::<Result<Answer, String>>();
+    let send = Arc::new(send);
+    if let Some(change) = &input.change {
+        change.sender.set(Arc::downgrade(&send)).map_err(|_| "reused pricing notification")?;
+        // Pair registration with notify before the first blocking receive.
+        change.pending.fetch_or(false, Ordering::AcqRel);
+    }
     std::thread::scope(|scope| {
         let auction = &auction;
         let active_sender = send.clone();
         let pricing = &input;
         scope.spawn(move || {
-            let active = pricing.solve(pricing.credal, None, start, auction, |priced| {
+            let active = pricing.solve(pricing.credal, None, auction, |priced| {
                 if priced.searches == 1 {
-                    let _ = active_sender.send(Ok(Answer::Repricing(None)));
+                    let eligible = !priced.decision.changed.iter()
+                        .any(|&i| pricing.unavailable(&priced.joint.columns[i], None));
+                    let _ = active_sender.send(Ok(Answer::Repricing(None, eligible)));
                 }
             });
             let _ = active_sender.send(active.map(|p| Answer::Active(Box::new(p))));
@@ -917,9 +1022,9 @@ pub(super) fn publish(
                     if auction.stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let proposal = input.propose(*index, affected, start, auction, |priced| {
+                    let proposal = input.propose(*index, affected, auction, |priced| {
                         if priced.searches == 1 {
-                            let _ = sender.send(Ok(Answer::Repricing(Some(*index))));
+                            let _ = sender.send(Ok(Answer::Repricing(Some(*index), false)));
                         }
                     });
                     if sender.send(proposal).is_err() {
@@ -933,8 +1038,7 @@ pub(super) fn publish(
             active,
             mut results,
             repriced,
-            cutoff,
-        } = collect(&answers, start, input.search_budget, &auction.stop)?;
+        } = collect(&answers, input.change.as_deref(), &auction.stop)?;
         auction.stop.store(true, Ordering::Relaxed);
         drop(answers);
         next.store(work.len(), std::sync::atomic::Ordering::Relaxed);
@@ -985,7 +1089,7 @@ pub(super) fn publish(
         interrupted.sort_unstable();
         bids.sort_by(rank);
         let mut search = Search {
-            deadline: cutoff,
+            change: input.change.as_deref(),
             limit: input.selection_limit,
             completed: 0,
         };
@@ -1047,7 +1151,7 @@ pub(super) fn publish(
                         handles.push(scope.spawn(move || {
                             let credal = input.credal.replace(law)?;
                             let Some(mut residual) =
-                                auction.cut.assemble_bounded(&credal, rates, cutoff)?
+                                auction.cut.assemble_bounded(&credal, rates, None)?
                             else {
                                 return Ok(Proposal::Interrupted);
                             };
@@ -1055,7 +1159,6 @@ pub(super) fn publish(
                             let decision = input.search_remaining(
                                 &mut residual,
                                 reserved,
-                                cutoff,
                                 Some(law),
                             )?;
                             let priced = Priced {
