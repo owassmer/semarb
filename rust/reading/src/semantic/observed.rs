@@ -91,7 +91,7 @@ type Term = (Shape, Option<u32>);
 /// A window at one listing's instant: `None` where the listing declares no such instant, and
 /// its mean where the fold holds every second of it.
 type Span = (i64, i64);
-type Tried = ((Series, Shape), Option<(Span, Option<Q>)>);
+
 
 impl Shape {
     fn span(&self, stated: &Stated) -> Option<Span> {
@@ -215,12 +215,57 @@ impl Release {
     }
 }
 
+/// Every shape starts with the same ordered set of series. Store the two
+/// axes once. A pair needs its own state only after a complete observation.
+#[derive(Default)]
+struct Windows {
+    series: Vec<Series>,
+    shapes: BTreeMap<Shape, Trials>,
+}
+
+#[derive(Default)]
+struct Trials {
+    held: BTreeMap<usize, Held>,
+    refuted: BTreeSet<usize>,
+}
+
+impl Windows {
+    fn new(series: Vec<Series>, stated: &Stated) -> Self {
+        let mut shapes = BTreeMap::new();
+        if !series.is_empty() {
+            for (end, _, end_ms) in &stated.instants {
+                for &seconds in &stated.wholes {
+                    for closure in [Closure::StartClosedEndOpen, Closure::StartOpenEndClosed] {
+                        for trim in stated.trims(seconds) {
+                            let mut shape = Shape { end: end.clone(), seconds, closure, trim, running: None };
+                            shapes.insert(shape.clone(), Trials::default());
+                            for (start, _, start_ms) in &stated.instants {
+                                if start_ms >= end_ms {
+                                    continue;
+                                }
+                                for interval in [Closure::StartClosedEndOpen, Closure::StartOpenEndClosed] {
+                                    for maximum in [false, true] {
+                                        shape.running = Some(Running { start: start.clone(), interval, maximum });
+                                        shapes.insert(shape.clone(), Trials::default());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self { series, shapes }
+    }
+}
+
 #[derive(Default)]
 struct Group {
     release: Option<Release>,
+    endpoints: BTreeSet<i64>,
     pool: String,
     /// Every window not refuted, once the group's first trial has stated them.
-    windows: Option<BTreeMap<(Series, Shape), Held>>,
+    windows: Option<Windows>,
     /// The decimal places its stated values write.
     decimals: BTreeSet<u32>,
     determinations: u64,
@@ -296,7 +341,9 @@ pub struct Observed {
     // identifier and searches that explicitly range over every series.
     mentions: BTreeMap<Arc<str>, BTreeSet<Arc<ClaimKey>>>,
     unrestricted: BTreeSet<String>,
-    new_series: bool,
+    // Every possible final second of an unrestricted determination. A
+    // newly encountered series cannot affect a trial without this tick.
+    by_endpoint: BTreeMap<i64, BTreeSet<String>>,
     ambiguous: BTreeMap<String, BTreeSet<String>>,
     changed_groups: BTreeSet<String>,
     changed_pools: BTreeSet<String>,
@@ -414,22 +461,26 @@ impl Group {
     /// pair it was held to agrees with.
     fn survivors(&self) -> Vec<(Series, Term)> {
         let mut out = Vec::new();
-        for ((series, shape), held) in self.windows.iter().flatten() {
-            if held.windows.is_empty() {
-                continue;
-            }
-            let places = std::iter::once(None).chain(self.decimals.iter().map(|d| Some(*d)));
-            for p in places {
-                if held.windows.values().all(|(mean, stated)| rounds_to(mean, stated, p)) {
-                    out.push((series.clone(), (shape.clone(), p)));
+        if let Some(windows) = &self.windows {
+            for (shape, trials) in &windows.shapes {
+                for (&i, held) in &trials.held {
+                    let places = std::iter::once(None).chain(self.decimals.iter().copied().map(Some));
+                    for p in places {
+                        if held.windows.values().all(|(mean, stated)| rounds_to(mean, stated, p)) {
+                            out.push((windows.series[i].clone(), (shape.clone(), p)));
+                        }
+                    }
                 }
             }
         }
+        out.sort_unstable();
         out
     }
 
     fn trials(&self, series: &Series, shape: &Shape) -> u64 {
-        match self.windows.as_ref().and_then(|w| w.get(&(series.clone(), shape.clone()))) {
+        let Some(windows) = &self.windows else { return 0 };
+        let Ok(i) = windows.series.binary_search(series) else { return 0 };
+        match windows.shapes.get(shape).and_then(|t| t.held.get(&i)) {
             Some(held) => u64::try_from(held.windows.len()).expect("distinct windows fit u64"),
             None => 0,
         }
@@ -466,10 +517,21 @@ impl Observed {
         if ns.rem_euclid(NS_PER_MS) != 0 || ms.rem_euclid(MS_PER_S) != 0 {
             return;
         }
-        if !self.ids.get(&id).is_some_and(|publishers| publishers.contains(&publisher)) {
-            self.register_series(&id, &publisher);
+        self.record(Series { publisher, id }, ms, value);
+    }
+
+    fn record(&mut self, series: Series, ms: i64, value: &Q) {
+        let Series { id, publisher } = &series;
+        if !self.ids.get(id).is_some_and(|publishers| publishers.contains(publisher)) {
+            self.register_series(id, publisher);
         }
-        let series = Series { publisher, id };
+        for key in self.by_endpoint.get(&ms).into_iter().flatten() {
+            if self.groups.get(key).and_then(|g| g.windows.as_ref())
+                .is_some_and(|windows| windows.series.binary_search(&series).is_err())
+            {
+                self.stale.insert(key.clone());
+            }
+        }
         if let Some(keys) = self.waiting.get_mut(&series).and_then(|times| times.remove(&ms)) {
             self.stale.extend(keys);
         }
@@ -479,7 +541,6 @@ impl Observed {
     fn register_series(&mut self, id: &str, publisher: &[u8]) {
         let affected: Vec<_> = self.mentions.get(id).into_iter().flatten().cloned().collect();
         self.ids.entry(id.to_owned()).or_default().insert(publisher.to_vec());
-        self.new_series = true;
         for claim in affected {
             let stated = self.listings.get_mut(claim.as_ref()).expect("a mention names a listing");
             if matches!(stated.attribution, Attribution::Multiple) {
@@ -768,6 +829,14 @@ impl Observed {
                 entry.1 += u64::from(missed);
             }
         }
+        // A new declaration can supply a different end instant. Include
+        // series added since the preceding trial before narrowing it.
+        if self.unrestricted.contains(&key) && self.groups.get(&key)
+            .and_then(|group| group.windows.as_ref())
+            .is_some_and(|windows| windows.series.len() != self.paths.len())
+        {
+            self.stale.insert(key.clone());
+        }
         let evaluated = self.trial(&key, claim, value, decimals);
         if let Some(group) = self.groups.get_mut(&key) {
             group.tried.insert(claim.clone(), (value.clone(), decimals));
@@ -833,6 +902,14 @@ impl Observed {
         let Some(group) = self.groups.get_mut(key) else {
             return;
         };
+        for at in std::mem::take(&mut group.endpoints) {
+            if let Some(keys) = self.by_endpoint.get_mut(&at) {
+                keys.remove(key);
+                if keys.is_empty() {
+                    self.by_endpoint.remove(&at);
+                }
+            }
+        }
         let rest = std::mem::take(&mut group.tried);
         group.windows = None;
         group.release = None;
@@ -856,9 +933,6 @@ impl Observed {
     /// Search every stale group again: the listings of each whose term changed, to state again.
     pub fn settle(&mut self) -> Vec<ClaimKey> {
         let mut out = Vec::new();
-        if std::mem::take(&mut self.new_series) {
-            self.stale.extend(self.unrestricted.iter().cloned());
-        }
         while let Some(key) = self.stale.first().cloned() {
             let before = self.groups.get(&key).and_then(|g| g.reads.clone());
             self.search_again(&key);
@@ -901,6 +975,22 @@ impl Observed {
         let Some(stated) = self.listings.get(claim) else {
             return false;
         };
+        if stated.series().is_none() {
+            let group = self.groups.entry(key.to_owned()).or_default();
+            // A trailing window ends on or just before its named instant.
+            // A running statistic first aligns its own last evaluation to
+            // a whole second. Either closure can remove the boundary tick.
+            for &(_, _, ms) in &stated.instants {
+                let Some(end) = ms.div_euclid(MS_PER_S).checked_mul(MS_PER_S) else { continue };
+                for offset in [0, MS_PER_S, 2 * MS_PER_S] {
+                    if let Some(last) = end.checked_sub(offset) {
+                        if group.endpoints.insert(last) {
+                            self.by_endpoint.entry(last).or_default().insert(key.to_owned());
+                        }
+                    }
+                }
+            }
+        }
         if let Some(group) = self.groups.get_mut(key) {
             if let Some(release) = &group.release {
                 if release.matches(stated, value, decimals) {
@@ -910,10 +1000,11 @@ impl Observed {
                 }
             }
         }
-        let fresh = match self.groups.get(key).map(|g| g.windows.is_some()) {
-            Some(true) => None,
-            Some(false) | None => {
-                let series: Vec<Series> = match stated.series() {
+        let group = self.groups.entry(key.to_owned()).or_default();
+        let mut windows = match group.windows.take() {
+            Some(windows) => windows,
+            None => {
+                let series = match stated.series() {
                     Some(series) => {
                         self.unrestricted.remove(key);
                         vec![series.clone()]
@@ -923,128 +1014,105 @@ impl Observed {
                         self.paths.keys().cloned().collect()
                     }
                 };
-                let mut windows = BTreeMap::new();
-                for s in &series {
-                    for (end, _, end_ms) in &stated.instants {
-                        for seconds in &stated.wholes {
-                            for closure in [Closure::StartClosedEndOpen, Closure::StartOpenEndClosed] {
-                                for trim in stated.trims(*seconds) {
-                                    let mut shape = Shape { end: end.clone(), seconds: *seconds, closure, trim, running: None };
-                                    windows.insert((s.clone(), shape.clone()), Held::default());
-                                    for (start, _, start_ms) in &stated.instants {
-                                        if start_ms >= end_ms {
-                                            continue;
-                                        }
-                                        for interval in [Closure::StartClosedEndOpen, Closure::StartOpenEndClosed] {
-                                            for maximum in [false, true] {
-                                                shape.running = Some(Running { start: start.clone(), interval, maximum });
-                                                windows.insert((s.clone(), shape.clone()), Held::default());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(windows)
+                Windows::new(series, stated)
             }
         };
-        // Each window's mean at this listing's instant, before the group is changed.
-        let candidates: Vec<(Series, Shape)> = match (&fresh, self.groups.get(key)) {
-            (Some(windows), Some(_) | None) => windows.keys().cloned().collect(),
-            (None, Some(g)) => g.windows.iter().flatten().map(|(k, _)| k.clone()).collect(),
-            (None, None) => Vec::new(),
-        };
-        let mut means: Vec<Tried> = Vec::with_capacity(candidates.len());
-        for (series, shape) in candidates {
-            // A window ended by a parameter this listing does not declare is no term of it.
-            let mean = shape.span(stated).map(|ms| {
-                let previous = self.groups.get(key)
-                    .and_then(|group| group.windows.as_ref())
-                    .and_then(|windows| windows.get(&(series.clone(), shape.clone())))
-                    .and_then(|held| held.windows.get(&ms))
-                    .map(|(mean, _)| mean.clone());
-                (ms, previous.or_else(|| self.statistic(&series, ms, &shape)))
-            });
-            if let Some((ms, None)) = mean {
-                if let Some((first, last)) = shape.bounds(ms) {
-                    if let Some(path) = self.paths.get(&series) {
-                        let mut missing = last;
-                        for (&at, _) in path.range(first..=last).rev() {
-                            if at != missing {
-                                break;
-                            }
-                            let Some(previous) = missing.checked_sub(MS_PER_S) else { break };
-                            missing = previous;
-                        }
-                        self.waiting.entry(series.clone()).or_default()
-                            .entry(missing).or_default().insert(key.to_owned());
-                    }
-                }
-            }
-            means.push(((series, shape), mean));
-        }
-        let pool = stated.pool.clone();
-        let group = self.groups.entry(key.to_owned()).or_default();
-        group.pool = pool;
-        if let Some(windows) = fresh {
-            group.windows = Some(windows);
-        }
+        group.pool.clone_from(&stated.pool);
         group.determinations += 1;
         group.decimals.insert(decimals);
         let places: Vec<Option<u32>> = std::iter::once(None)
-            .chain(group.decimals.iter().map(|d| Some(*d)))
-            .collect();
+            .chain(group.decimals.iter().copied().map(Some)).collect();
         let mut held_any = false;
-        if let Some(windows) = &mut group.windows {
-            for (window, mean) in means {
-                match mean {
-                    None => {
-                        windows.remove(&window);
-                    }
-                    Some((_, None)) => {}
-                    Some((end, Some(mean))) => {
-                        held_any = true;
-                        let Some(held) = windows.get_mut(&window) else {
-                            continue;
-                        };
-                        if let Some((_, previous)) = held.windows.get(&end) {
-                            if previous != value {
-                                windows.remove(&window);
-                            }
-                            continue;
-                        }
-                        self.changed_groups.insert(key.to_owned());
-                        held.windows.insert(end, (mean, value.clone()));
-                        let alive = places
-                            .iter()
-                            .any(|p| held.windows.values().all(|(m, s)| rounds_to(m, s, *p)));
-                        if !alive {
-                            windows.remove(&window);
-                        }
+        let mut held = false;
+        let mut changed = false;
+        let mut missing = BTreeSet::new();
+        let mut needed = BTreeSet::new();
+        // All windows with the same last second need that observation,
+        // independent of their lengths, trims and extremum operators.
+        let mut endpoints = BTreeMap::new();
+        let mut watched = BTreeSet::new();
+        let series = &windows.series;
+        windows.shapes.retain(|shape, trials| {
+            let Some(span) = shape.span(stated) else { return false };
+            let Some((first, last)) = shape.bounds(span) else { return true };
+            let (present, absent) = endpoints.entry(last).or_insert_with(|| {
+                (0..series.len()).partition::<Vec<_>, _>(|&i| {
+                    self.paths.get(&series[i]).is_some_and(|path| path.contains_key(&last))
+                })
+            });
+            if !watched.contains(&last) {
+                for &i in absent.iter() {
+                    if !trials.refuted.contains(&i) {
+                        missing.insert((i, last));
                     }
                 }
+                if trials.refuted.is_empty() {
+                    watched.insert(last);
+                }
+            }
+            for &i in present.iter() {
+                if trials.refuted.contains(&i) {
+                    continue;
+                }
+                if let Some((_, previous)) = trials.held.get(&i).and_then(|h| h.windows.get(&span)) {
+                    held_any = true;
+                    if previous == value {
+                        held = true;
+                    } else {
+                        trials.held.remove(&i);
+                        trials.refuted.insert(i);
+                    }
+                    continue;
+                }
+                let Some(mean) = self.statistic(&series[i], span, shape) else {
+                    let mut at = last;
+                    for (&second, _) in self.paths[&series[i]].range(first..=last).rev() {
+                        if second != at {
+                            break;
+                        }
+                        let Some(previous) = at.checked_sub(MS_PER_S) else { break };
+                        at = previous;
+                    }
+                    missing.insert((i, at));
+                    continue;
+                };
+                held_any = true;
+                changed = true;
+                let evidence = trials.held.entry(i).or_default();
+                evidence.windows.insert(span, (mean, value.clone()));
+                if places.iter().any(|p| evidence.windows.values().all(|(m, s)| rounds_to(m, s, *p))) {
+                    held = true;
+                } else {
+                    trials.held.remove(&i);
+                    trials.refuted.insert(i);
+                }
+            }
+            trials.refuted.len() < series.len()
+        });
+        for (i, at) in missing {
+            if self.paths.contains_key(&series[i]) {
+                self.waiting.entry(series[i].clone()).or_default()
+                    .entry(at).or_default().insert(key.to_owned());
             }
         }
+        if changed {
+            self.changed_groups.insert(key.to_owned());
+        }
+        let group = self.groups.get_mut(key).expect("trial group");
         if !held_any {
             group.unheld += 1;
         }
-        // The next determination is evaluated only against survivors. A
-        // window just refuted can no longer count as held on that next one.
-        let mut needed = BTreeSet::new();
-        let mut held = false;
-        for ((_, shape), evidence) in group.windows.iter().flatten() {
+        for shape in windows.shapes.keys() {
             needed.insert(&shape.end);
             if let Some(running) = &shape.running {
                 needed.insert(&running.start);
             }
-            held |= shape.span(stated).is_some_and(|span| evidence.windows.contains_key(&span));
         }
         let instants = stated.instants.iter()
             .filter(|(name, _, _)| needed.contains(name))
             .map(|(name, _, ms)| (name.clone(), *ms))
             .collect();
+        group.windows = Some(windows);
         group.release = Some(Release { instants, value: value.clone(), decimals, held });
         true
     }
@@ -1227,7 +1295,7 @@ impl Observed {
         for g in self.groups.values() {
             c.determinations += g.determinations;
             c.unheld_determinations += g.unheld;
-            let held = g.windows.iter().flatten().any(|(_, h)| !h.windows.is_empty());
+            let held = g.windows.as_ref().is_some_and(|w| w.shapes.values().any(|t| !t.held.is_empty()));
             let survivors = g.survivors().len();
             if survivors == 1 {
                 c.explained += 1;
@@ -1249,6 +1317,68 @@ impl Observed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_trials_match_every_relayed_series_and_reopen_on_a_missing_endpoint() {
+        let rows: Vec<(String, i64, String)> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kalshi_relayed_cf_benchmarks_values.json"
+        )).expect("relayed prices");
+        let close = 1_797_228_000_000_i64;
+        let last = close - MS_PER_S;
+        let mut observed = Observed::default();
+        for (id, ms, decimal) in rows {
+            let series = Series { publisher: b"cf benchmarks".to_vec(), id };
+            observed.paths.entry(series).or_default().insert(
+                ms, crate::quantity::quantity(&decimal).expect("printed price"),
+            );
+        }
+        let brti = Series { publisher: b"cf benchmarks".to_vec(), id: "BRTI".into() };
+        let value = crate::quantity::quantity("47432.19").expect("reported settlement");
+        let claim = ClaimKey { registry: "kalshi".into(), code: "KXBTCD".into() };
+        let key = "relayed indices";
+        let stated = Stated {
+            pool: "kalshi".into(), construction: key.into(), word_group: key.into(),
+            instants: vec![("close".into(), view::terms::utc_from_wall_ns(
+                u64::try_from(close).unwrap() * 1_000_000,
+            ), close)],
+            wholes: BTreeSet::from([60]), percentages: BTreeSet::new(),
+            tokens: Box::default(), attribution: Attribution::NoMatch,
+        };
+        observed.listings.insert(claim.clone(), stated);
+        let mut path = observed.paths.remove(&brti).unwrap();
+        let tick = path.remove(&last).unwrap();
+        observed.determined(&claim, &value, 2);
+        assert!(observed.groups[key].survivors().is_empty());
+        for (at, price) in path {
+            observed.record(brti.clone(), at, &price);
+            if at < close - 2 * MS_PER_S {
+                assert!(observed.stale.is_empty());
+            }
+        }
+        assert!(observed.stale.contains(key));
+        observed.settle();
+        assert!(observed.waiting[&brti][&last].contains(key));
+        observed.record(brti.clone(), last, &tick);
+        assert!(observed.stale.contains(key));
+        observed.settle();
+        let mut expected = Vec::new();
+        for series in observed.paths.keys() {
+            for closure in [Closure::StartClosedEndOpen, Closure::StartOpenEndClosed] {
+                let shape = Shape { end: "close".into(), seconds: 60, closure, trim: 0, running: None };
+                let mean = observed.statistic(series, (close, close), &shape).unwrap();
+                for places in [None, Some(2)] {
+                    if rounds_to(&mean, &value, places) {
+                        expected.push((series.clone(), (shape.clone(), places)));
+                    }
+                }
+            }
+        }
+        assert_eq!(expected.len(), 1);
+        assert_eq!(observed.groups[key].survivors(), expected);
+        assert_eq!(observed.groups[key].trials(&brti, &expected[0].1.0), 1);
+        observed.determined(&claim, &Q::zero(), 2);
+        assert!(observed.groups[key].survivors().is_empty());
+    }
 
     #[test]
     fn exact_trim_and_extrema_require_every_published_second() {
