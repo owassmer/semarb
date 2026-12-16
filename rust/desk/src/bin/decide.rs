@@ -3629,8 +3629,24 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 conditional::replay(&mut made, &folded.market, cells)?;
             }
             if made.record != recorded {
+                let differing: Vec<String> = match (made.record.as_object(), recorded.as_object()) {
+                    (Some(replayed), Some(original)) => replayed
+                        .keys()
+                        .chain(original.keys())
+                        .filter(|key| replayed.get(*key) != original.get(*key))
+                        .map(|key| match (replayed.get(key), original.get(key)) {
+                            (Some(Value::Object(a)), Some(Value::Object(b))) => {
+                                let inner: Vec<&String> = a.keys().chain(b.keys())
+                                    .filter(|inner| a.get(*inner) != b.get(*inner)).collect();
+                                format!("{key} {inner:?}")
+                            }
+                            (Some(_) | None, Some(_) | None) => key.clone(),
+                        })
+                        .collect(),
+                    (Some(_) | None, Some(_) | None) => vec!["the whole record".to_owned()],
+                };
                 return Err(format!(
-                    "the decision recorded at cut {cut} differs from its replay"
+                    "the decision recorded at cut {cut} differs from its replay in {differing:?}"
                 ));
             }
             activations.verify(*cut, key.1, &made.requests)?;
