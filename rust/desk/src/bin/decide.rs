@@ -403,7 +403,7 @@ fn seed_digest(
 }
 
 // Pin the measured state at the exact cited cut. Only the checkpoint
-// writer needs ordered vectors and the v3 hash, after publication.
+// writer needs ordered vectors and the v4 hash, after publication.
 struct FrozenSeed {
     source: SeedSource,
     fills: Arc<BTreeMap<desk::outcome::fills::Kind, SeedFillCount>>,
@@ -1837,14 +1837,15 @@ impl Tally {
                 return Err("sleeve attribution differs from the custody prefix".into());
             }
             if !full_observations {
-                // A custody prefix cannot reproduce the independent book and
-                // print reads. Keep closed trials and the original parent.
+                // A saved independent read requires the full image or a
+                // verified decision replay. Only an offline measurement
+                // seed can be installed from counts alone.
+                if seed.source.market.is_some() {
+                    return Err("independent checkpoint requires its recorded reads".into());
+                }
                 install_measurements(self, &seed)?;
                 self.prediction.fills.interrupt();
                 self.prediction.rewards.interrupt();
-                if let Some((run, end)) = seed.source.market {
-                    self.prediction.market(run, end)?;
-                }
             }
             if snapshot_seed_evidence(self, applied.chain).digest != seed.digest {
                 return Err("replayed counts differ from empirical checkpoint".into());
@@ -1898,7 +1899,6 @@ impl Tally {
         Ok(())
     }
 
-    #[cfg(test)]
     fn evidence_digest(&self) -> [u8; 32] {
         self.digest_with_routes(&self.prediction.round_trips())
     }
@@ -2589,7 +2589,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         tally.checkpoint.as_ref().map(|c| &c.seed),
     )?;
     let mut attachment = attachment::Attachment::open(&tape)?;
-    let (mut market, mut ledger) = match attachment.restore(&ring, &mut follower, &mut tally)? {
+    let initial = policy_cursor(&Submitter::decisions(&tape))?;
+    let restored = match attachment.restore(&ring, &mut follower, &mut tally, initial.prior.as_ref())? {
+        Some(pair) => Some(pair),
+        None => reaction::replay::recover(&tape, &ring, &state_path, &initial, &mut follower, &mut tally)?,
+    };
+    let (mut market, mut ledger) = match restored {
         Some((feed, ledger)) => {
             eprintln!("decide live: attached at {} market {}/{}",
                 tally.cut, feed.source.run(), feed.source.position());
@@ -2604,7 +2609,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     }
     let slot = Arc::new((
         Mutex::new(SubmitterSlot {
-            cursor: policy_cursor(&Submitter::decisions(&tape))?,
+            cursor: initial,
             pending: None,
             idle: true,
             recorded_ledger: None,
@@ -2706,7 +2711,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             if let Some((equity, at_ns, digest)) = guard.recorded_ledger.take() {
                 market.as_mut().ok_or("decision ACK without market feed")?.recorded()?;
                 ledger.note(&equity, &at_ns);
-                attachment.acknowledge(digest);
+                let issued = guard.cursor.prior.clone().ok_or("decision ACK without an issuance")?;
+                attachment.acknowledge(digest, issued);
             }
             (guard.idle && guard.pending.is_none(), guard.cursor.clone())
         };
@@ -3056,19 +3062,32 @@ struct Cited {
     replay_after: Option<usize>,
 }
 
-fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
-    let tape = path(&mut fields, "--tape")?;
-    let state_path = fields.remove("--state").map(PathBuf::from);
-    if !fields.is_empty() {
-        return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
-    }
+/// One interpretation of durable issuance and the ordered evidence it
+/// cites. Restart stops at custody's verified receipt. Audit checks all.
+struct Recorded {
+    recorded: BTreeMap<(u64, u64), Vec<u8>>,
+    cited: BTreeMap<(u64, u64), Cited>,
+    gaps: Vec<(u64, u64)>,
+    cited_seed: Option<String>,
+    split: Option<reaction::replay::Split>,
+    first_ns: Option<u64>,
+}
+
+fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recorded, String> {
     // The WAL sequence orders distinct publications at one evidence prefix.
     let mut recorded: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
     let mut cursor = None;
     let mut source = None;
     let mut first_run = None;
-    let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
-    while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
+    let mut reader = TapeReader::open(tape).map_err(|e| format!("open tape: {e}"))?;
+    let mut first_ns = None;
+    let last = through.map(|head| match &head.prior {
+        Some(receipt) => receipt.seq,
+        None => head.owner.epoch,
+    });
+    while last.is_none_or(|seq| reader.next_seq().0 <= seq) {
+        let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? else { break };
+        first_ns.get_or_insert(env.stamp.wall_ns);
         if source.is_none() {
             source = Some(tape::blob::sha256_bytes(&tape::record::encode_envelope(&env).map_err(|e| e.to_string())?));
         }
@@ -3106,6 +3125,9 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
             current.commit(env.seq.0, digest, retain)?;
         }
+    }
+    if through.is_some() && cursor.as_ref() != through {
+        return Err("decision WAL differs from the custody cursor".into());
     }
     // The last affecting semantic receipt and the count digest are checked independently.
     let mut cited: BTreeMap<(u64, u64), Cited> = BTreeMap::new();
@@ -3198,10 +3220,6 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             },
         );
     }
-    let mut last_use = BTreeMap::new();
-    for (&key, citation) in &cited {
-        last_use.insert(citation.at, key);
-    }
     let mut split = None;
     for (&(cut, _), citation) in &cited {
         if let Some(market) = &citation.market {
@@ -3213,7 +3231,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 let reads = cited.iter().filter_map(|(&(cut, _), citation)| {
                     citation.market.as_ref().map(|read| (cut, read))
                 });
-                split = Some(reaction::replay::Split::open(&tape, run, reads)?);
+                split = Some(reaction::replay::Split::open(tape, run, reads)?);
             }
         }
     }
@@ -3222,7 +3240,21 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     }
     if split.is_none() && paired == Some(true) {
         let run = first_run.ok_or("decision without a recorded run")?;
-        split = Some(reaction::replay::Split::open(&tape, run, std::iter::empty())?);
+        split = Some(reaction::replay::Split::open(tape, run, std::iter::empty())?);
+    }
+    Ok(Recorded { recorded, cited, gaps, cited_seed: cited_seed.flatten(), split, first_ns })
+}
+
+fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
+    let tape = path(&mut fields, "--tape")?;
+    let state_path = fields.remove("--state").map(PathBuf::from);
+    if !fields.is_empty() {
+        return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
+    }
+    let Recorded { recorded, cited, gaps, cited_seed, mut split, .. } = decision_history(&tape, None)?;
+    let mut last_use = BTreeMap::new();
+    for (&key, citation) in &cited {
+        last_use.insert(citation.at, key);
     }
     let mut read: BTreeMap<u64, Evidence> = BTreeMap::new();
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
@@ -3231,7 +3263,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     let mut tally = Tally::reconstruct(desk::tape_bodies(reader.blob_store()))?;
-    if let Some(Some(expected_seed)) = &cited_seed {
+    if let Some(expected_seed) = &cited_seed {
         let seed_file = state_path
             .as_ref()
             .ok_or("recorded decision cites an empirical seed; supply --state FILE")?;
@@ -4038,19 +4070,68 @@ mod tests {
             following.note(&made.equity, &made.at_ns);
             let mut read = evidence.as_ref();
             cursor.commit(published.seq.0, digest, made.record["retain_grant"] == Value::Bool(true))?;
-            read.cursor = Some(cursor);
+            read.cursor = Some(cursor.clone());
             read.market = Some(market);
             let next = decide_at(follower.folded(), &mut compiler, read, &mut kinds,
                 chain, &following, 0, None, Some(0))?.ok_or("missing second generation")?;
             assert_eq!(next.record["retain_grant"], true);
-            writer.append(Record::EconomicDecision {
-                cut: tape::record::Seq(cut),
-                schema: ECONOMIC_INLINE_SCHEMA,
-                payload: serde_json::to_vec(&next.record).map_err(|e| e.to_string())?,
+            let payload = serde_json::to_vec(&next.record).map_err(|e| e.to_string())?;
+            let digest = tape::blob::sha256_bytes(&payload);
+            let second = writer.append(Record::EconomicDecision {
+                cut: tape::record::Seq(cut), schema: ECONOMIC_INLINE_SCHEMA, payload,
             }).map_err(|e| e.to_string())?;
+            cursor.commit(second.seq.0, digest, true)?;
         }
         writer.flush().map_err(|e| format!("flush decision: {e}"))?;
         if gap_mode.is_none() && !tamper_digest && !use_catalog {
+            // The old full image was captured after just the first socket.
+            // Restore both issued reads at the same cut, including the one
+            // that retained its predecessor, without re-running a solve.
+            let state_path = dir.join("compact.json");
+            let mut next = Follower::attach(&ring, Replica::new(dir, blobs.clone()))
+                .map_err(|e| e.to_string())?;
+            let mut resumed = Tally::new(Meaning::subscribe(dir)?)?;
+            resumed.checkpoint = Some(Checkpoint {
+                path: state_path.clone(), full_observations: false,
+                seed: snapshot_seed_evidence(&tally, chain),
+            });
+            let old = attachment::Attachment::open(dir)?;
+            assert!(old.restore(&ring, &mut next, &mut resumed, cursor.prior.as_ref())?.is_none());
+            let mut wrong = cursor.clone();
+            wrong.prior.as_mut().ok_or("missing test receipt")?.digest[0] ^= 1;
+            assert!(reaction::replay::recover(dir, &ring, &state_path, &wrong, &mut next, &mut resumed).is_err());
+            assert_eq!(resumed.cut, 0);
+            assert_eq!(next.view().cut_u64(), 0);
+            let attached = resumed.checkpoint.as_mut().ok_or("checkpoint was consumed on error")?;
+            let authentic = attached.seed.clone();
+            attached.seed.source.chain[0] ^= 1;
+            attached.seed.digest = hex(&seed_digest(
+                &attached.seed.source, &attached.seed.fills, &attached.seed.rewards, &attached.seed.sleeves,
+            ));
+            assert!(reaction::replay::recover(dir, &ring, &state_path, &cursor, &mut next, &mut resumed).is_err());
+            assert_eq!(resumed.cut, 0);
+            assert_eq!(next.view().cut_u64(), 0);
+            resumed.checkpoint.as_mut().ok_or("checkpoint lost on mismatch")?.seed = authentic;
+            let (restored_feed, opening) = reaction::replay::recover(
+                dir, &ring, &state_path, &cursor, &mut next, &mut resumed,
+            )?.ok_or("missing recovered market")?;
+            assert_eq!(next.chain(), Some(chain));
+            assert_eq!(next.heads(), follower.heads());
+            assert!(resumed.checkpoint.is_none());
+            assert_eq!(resumed.cut, cut);
+            assert_eq!(resumed.evidence_digest(), tally.evidence_digest());
+            assert_eq!(Some((restored_feed.source.run(), restored_feed.source.position())), tally.prediction.market_cursor());
+            assert!(opening.opening == made.equity && opening.first_ns.as_ref() == Some(&made.at_ns));
+            let mut before = Vec::new();
+            let mut after = Vec::new();
+            tally.prediction.write_checkpoint(&mut before)?;
+            resumed.prediction.write_checkpoint(&mut after)?;
+            assert!(before == after, "cold rejoin changed an open trial or observation");
+            before.clear();
+            after.clear();
+            follower.folded().market.encode(&mut before);
+            next.folded().market.encode(&mut after);
+            assert!(before == after, "cold rejoin changed replayed depth");
             // Start a raw bridge at a nonzero cursor. Make the funded answer
             // available after replay starts, before it reaches the next step.
             let (tx, answers) = std::sync::mpsc::sync_channel(1);

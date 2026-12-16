@@ -305,6 +305,41 @@ impl Markets {
         Self::restore(ring, cursor, Some(journal))
     }
 
+    /// Reattach a verified replay to the original writer. Decoder order
+    /// can assign another physical slot to the same immutable descriptor.
+    /// Translate those names without touching current prices or advancing
+    /// the statistical cursor. A changed unit or run breaks the proof.
+    pub fn rejoin(&mut self, ring: &Path, tape: &Path) -> Result<Self, VisitError<String>> {
+        let mut cursor = self.checkpoint().map_err(VisitError::Rejected)?;
+        let mut live = Self::open(ring).map_err(|e| VisitError::Rejected(e.to_string()))?;
+        if cursor.run != live.run {
+            return Err(VisitError::Rejected("replay and publisher runs differ".into()));
+        }
+        for revision in &mut cursor.revisions {
+            let slot = revision.slot;
+            let absent = || VisitError::Rejected(format!("missing publisher identity for replay slot {slot}"));
+            revision.slot = if let Some(name) = self.cells.book_name(slot) {
+                live.cells.slot(&name.origin, &name.registry, &name.code).ok_or_else(absent)?
+            } else {
+                let name = self.cells.series_name(slot).ok_or_else(absent)?;
+                let target = live.cells.series(
+                    (&name.party.0, &name.party.1), (&name.quantity.0, &name.quantity.1), &name.label,
+                ).ok_or_else(absent)?;
+                let unit = self.cells.series_unit(slot).ok_or_else(absent)?;
+                if live.cells.series_unit(target) != Some(unit) {
+                    return Err(VisitError::Rejected(format!("changed unit at replay slot {slot}")));
+                }
+                target
+            };
+        }
+        cursor.revisions.sort_unstable_by_key(|entry| entry.slot);
+        if !self.cells.current() || !live.cells.current() {
+            return Err(VisitError::Rejected("publisher replaced while joining replay".into()));
+        }
+        let journal = Journal::at(tape, cursor.run);
+        live.install(cursor, Some(journal))
+    }
+
     /// Start a statistical reader at its own bound. A mature reader restores
     /// its full checkpoint through resume_recorded and requires no reread.
     pub fn ordered(ring: &Path, tape: &Path, next: u64) -> Result<Self, VisitError<String>> {
@@ -322,7 +357,12 @@ impl Markets {
     }
 
     fn restore(ring: &Path, cursor: MarketCursor, journal: Option<Journal>) -> Result<Self, VisitError<String>> {
-        let mut source = Self::open(ring).map_err(|e| VisitError::Rejected(e.to_string()))?;
+        let source = Self::open(ring).map_err(|e| VisitError::Rejected(e.to_string()))?;
+        source.install(cursor, journal)
+    }
+
+    fn install(self, cursor: MarketCursor, journal: Option<Journal>) -> Result<Self, VisitError<String>> {
+        let mut source = self;
         source.journal = journal;
         source.seek(cursor.run, cursor.end)?;
         let mut previous = None;
@@ -1113,6 +1153,53 @@ mod tests {
         assert_eq!(after.repaired, 2);
         assert!(seen_ticks == restored);
         assert_eq!(seen_ticks.len(), 4);
+
+        // The replay and the writer encountered different names first.
+        // A later live tick cannot replace the exact revision at rejoin.
+        let replay_ring = tape.join("replayed.ring");
+        let replay_cells = Cells::with_change_capacity(&replay_ring.with_extension("cells"), 5, 8).unwrap();
+        let series_slot = |writer: &Cells, unit: &[u8]| writer.series(
+            (b"party", b"cf benchmarks"), (b"cf benchmarks", b"BRTI"), b"BRTI", unit,
+        ).unwrap();
+        let local = series_slot(&replay_cells, &held);
+        assert_ne!(brti, local);
+        // The first live example preceded the exported interval.
+        replay_cells.write_series(local, &value);
+        for &(receipt, valid_ns, units) in expected.borrow().iter().take(3) {
+            let stamp = made(receipt);
+            let cell_seq = replay_cells.write_series(local, &SeriesValue {
+                receipt, value: units, valid_ns, wall_ns: stamp.wall_ns, monotonic_ns: stamp.monotonic_ns, ..value
+            });
+            replay_cells.changes().publish(stamp, &[Change::Series { slot: local, cell_seq,
+                value: Value { units, valid_ns, ..stated } }]).unwrap();
+        }
+        let mut replayed = Markets::ordered(&replay_ring, &tape, 0).unwrap();
+        let mut replayed_view = view::Market::default();
+        let mut recovered_ticks = Vec::new();
+        replayed.overlay(&mut replayed_view, |observed| {
+            if let Observed::Series(tick) = observed { recovered_ticks.push(tick) }
+        }).unwrap();
+        let mut live = replayed.rejoin(&ring, &tape).unwrap();
+        assert_eq!(live.position(), 3);
+        assert_eq!(live.revision(brti), Some((retained, made(21))));
+        assert_eq!(live.revision(local), None);
+        let tail = live.overlay(&mut replayed_view, |observed| {
+            let Observed::Series(tick) = observed else { panic!("spurious reset on rejoin") };
+            recovered_ticks.push(tick);
+        }).unwrap();
+        assert_eq!(tail.runs, [PublicationRun(22, 9, 1)]);
+        assert!(recovered_ticks == seen_ticks);
+        let other = tape.join("wrong.ring");
+        let changed = Cells::with_change_capacity(&other.with_extension("cells"), 5, 8).unwrap();
+        assert!(replayed.rejoin(&other, &tape).is_err());
+        let mut different = held.clone();
+        different.push(0);
+        series_slot(&changed, &different);
+        assert!(matches!(replayed.rejoin(&other, &tape), Err(VisitError::Rejected(reason))
+            if reason == format!("changed unit at replay slot {local}")));
+        drop(changed);
+        let _replacement = Cells::with_change_capacity(&other.with_extension("cells"), 6, 8).unwrap();
+        assert!(replayed.rejoin(&other, &tape).is_err());
         for (tick, &(receipt, valid_ns, units)) in seen_ticks.iter().zip(expected.borrow().iter()) {
             assert_eq!(tick.made, made(receipt));
             assert_eq!(tick.valid_ns, Some(valid_ns));

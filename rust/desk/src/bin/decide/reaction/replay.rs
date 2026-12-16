@@ -18,6 +18,10 @@ use tape::{
     },
 };
 
+#[path = "replay/recover.rs"]
+mod recover;
+pub(crate) use recover::recover;
+
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
@@ -389,12 +393,14 @@ impl Split {
         Ok(())
     }
 
-    pub(crate) fn advance(&mut self, cited: &Value, tally: &mut Tally) -> Result<(), String> {
+    pub(crate) fn advance(&mut self, cited: &Value, tally: &mut Tally) -> Result<view::Stamp, String> {
         let read = market::Read::deserialize(cited).map_err(|e| format!("market read: {e}"))?;
+        let issued = read.at(self.folded().last_stamp().ok_or("market read without a custody clock")?)?;
         if self.schedule.pop_front().is_none_or(|drains| !drains.is_empty()) {
             return Err("incomplete decision publication".into());
         }
-        self.overlay.feed.verify(tally, &read, &mut self.overlay.slots)
+        self.overlay.feed.verify(tally, &read, &mut self.overlay.slots)?;
+        Ok(issued)
     }
 }
 

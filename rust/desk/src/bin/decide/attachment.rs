@@ -5,7 +5,7 @@ use super::{
     format_ratio, market, parse_ratio, prediction, Follower, Ledger, Meaning, SeedEvidence,
     SeedSource, SleeveLedger, Tally, TapeReader, TermClock,
 };
-use intake::{bus::join::{Head, Heads, Replica}, ops, Plane};
+use intake::{bus::join::{Head, Heads, Replica}, execution::IssuanceReceipt, ops, Plane};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -22,7 +22,7 @@ use view::encoding::{decode_all, Encoded};
 mod pages;
 use pages::{Digest, Reader, Writer};
 
-const FORM: &str = "semarb/decision-attachment/2";
+const FORM: &str = "semarb/decision-attachment/3";
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Identity {
@@ -40,7 +40,8 @@ struct Root {
     heads: Heads,
     identity: Identity,
     source: SeedSource,
-    empirical: Option<String>,
+    empirical: String,
+    issued: Option<IssuanceReceipt>,
     semantic_next: u64,
     parent_through_ns: Option<u64>,
     control: Vec<Digest>,
@@ -190,7 +191,8 @@ impl Storage {
         &self,
         frozen: Frozen,
         full_observations: bool,
-        empirical: Option<String>,
+        empirical: String,
+        issued: Option<IssuanceReceipt>,
     ) -> Result<(), String> {
         let mut control = Writer::new(&self.store);
         serde_json::to_writer(&mut control, &frozen.control).map_err(invalid)?;
@@ -210,6 +212,7 @@ impl Storage {
             identity: self.identity(full_observations),
             source: frozen.source,
             empirical,
+            issued,
             semantic_next: frozen.semantic_next,
             parent_through_ns: frozen.parent_through_ns,
             control,
@@ -245,6 +248,7 @@ impl Storage {
         follower: &mut Follower,
         tally: &mut Tally,
         seed: Option<&SeedEvidence>,
+        current: Option<&IssuanceReceipt>,
     ) -> Result<Option<(market::Feed, Ledger)>, String> {
         let fence = File::open(self.store.root()).map_err(invalid)?;
         fence.lock_shared().map_err(invalid)?;
@@ -254,12 +258,29 @@ impl Storage {
             || source.cut == 0 || source.first_ns > source.through_ns
             || root.semantic_next > source.cut
             || root.parent_through_ns.is_some_and(|at| at >= source.first_ns)
-            || root.empirical.as_ref() != seed.map(|s| &s.digest)
         {
             return Err(invalid("wrong recording, release, forms, clock or empirical parent"));
         }
         if root.heads.next() != source.cut || root.heads.chain() != source.chain {
             return Err(invalid("unlinked catalog and custody checkpoint"));
+        }
+        // The confirmation and compact counts can become durable before
+        // this writer publishes its root. Never pair a prior full image
+        // with a later decision. Recovery verifies the recorded reads.
+        if source.market.is_some_and(|(run, _)| run != follower.writer()) {
+            return Ok(None);
+        }
+        if root.issued.as_ref() != current {
+            if current.is_some_and(|head| root.issued.as_ref().is_none_or(|prior| prior.seq < head.seq)) {
+                return Ok(None);
+            }
+            return Err(invalid("custody issuance conflicts with the saved decision"));
+        }
+        if Some(&root.empirical) != seed.map(|s| &s.digest) {
+            if current.is_some() {
+                return Ok(None);
+            }
+            return Err(invalid("empirical checkpoint differs from its attachment"));
         }
         let _anchors = super::history::hold(&self.tape, &root.heads).map_err(invalid)?;
         let blobs = TapeReader::open(&self.tape).map_err(invalid)?.blob_store();
@@ -326,7 +347,7 @@ impl Storage {
 pub(super) struct Attachment {
     storage: Storage,
     writer: Option<JoinHandle<Result<(), String>>>,
-    pending: Option<String>,
+    pending: Option<(String, IssuanceReceipt)>,
 }
 
 impl Attachment {
@@ -339,17 +360,18 @@ impl Attachment {
         ring: &Path,
         follower: &mut Follower,
         tally: &mut Tally,
+        current: Option<&IssuanceReceipt>,
     ) -> Result<Option<(market::Feed, Ledger)>, String> {
         let seed = tally.checkpoint.take();
-        let restored = self.storage.restore(ring, follower, tally, seed.as_ref().map(|c| &c.seed))?;
+        let restored = self.storage.restore(ring, follower, tally, seed.as_ref().map(|c| &c.seed), current)?;
         if restored.is_none() {
             tally.checkpoint = seed;
         }
         Ok(restored)
     }
 
-    pub(super) fn acknowledge(&mut self, digest: String) {
-        self.pending = Some(digest);
+    pub(super) fn acknowledge(&mut self, digest: String, issued: IssuanceReceipt) {
+        self.pending = Some((digest, issued));
     }
 
     pub(super) fn maintain(
@@ -365,12 +387,12 @@ impl Attachment {
         if let Some(writer) = self.writer.take() {
             writer.join().map_err(|_| invalid("writer stopped"))??;
         }
-        if let Some(seed) = self.pending.take() {
+        if let Some((seed, issued)) = self.pending.take() {
             let state = Frozen::pin(follower, tally, feed, ledger)?;
             let storage = self.storage.clone();
             let full = follower.full_observations();
             self.writer = Some(thread::Builder::new().name("desk-checkpoint".into())
-                .spawn(move || storage.write(state, full, Some(seed))).map_err(invalid)?);
+                .spawn(move || storage.write(state, full, seed, Some(issued))).map_err(invalid)?);
         }
         Ok(())
     }
@@ -419,12 +441,12 @@ pub(super) fn verify_recorded_attachment(
     ledger.note(&super::account_equity(follower.view(), &bankroll), &now.ticks_ns().to_q());
     let seed = super::snapshot_seed_evidence(tally, source.chain());
     let storage = Storage::open(tape)?;
-    let save = |state| storage.write(state, follower.full_observations(), Some(seed.digest.clone()));
+    let save = |state| storage.write(state, follower.full_observations(), seed.digest.clone(), None);
     let pin = || Frozen::pin(follower, tally, feed, &ledger);
     let restore = |from: &Storage| {
         let mut next = Follower::attach(ring, Replica::new(tape, blobs.clone())).map_err(invalid)?;
         let mut state = Tally::new(Meaning::subscribe(tape)?)?;
-        let (attached, opening) = from.restore(ring, &mut next, &mut state, Some(&seed))?
+        let (attached, opening) = from.restore(ring, &mut next, &mut state, Some(&seed), None)?
             .ok_or_else(|| invalid("no test attachment"))?;
         assert!(opening.opening == ledger.opening && opening.first_ns == ledger.first_ns);
         assert_eq!(state.cut, tally.cut);

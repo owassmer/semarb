@@ -215,6 +215,18 @@ impl Feed {
         Ok(Self::from_source(source))
     }
 
+    /// Only a completed replay can replace its local cells with the
+    /// original writer after verifying every intervening read.
+    pub(super) fn rejoin(mut self, ring: &Path, tape: &Path) -> Result<Self, String> {
+        if self.pending.is_some() || !self.schedule.is_empty() || !self.gaps.is_empty()
+            || self.begin != self.source.position()
+        {
+            return Err("unacknowledged market evidence at rejoin".into());
+        }
+        self.source = self.source.rejoin(ring, tape).map_err(|e| format!("market rejoin: {e:?}"))?;
+        Ok(self)
+    }
+
     fn from_source(source: Markets) -> Self {
         Self {
             schedule: Vec::new(),
