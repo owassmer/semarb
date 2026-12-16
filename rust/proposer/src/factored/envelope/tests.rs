@@ -736,3 +736,42 @@ fn retained_master_matches_fresh_on_new_capacity_and_law() {
         assert_eq!(result.gain.is_positive(), cap == 1 && floor == 1);
     }
 }
+
+#[test]
+fn an_interrupted_master_retains_the_current_branch_and_matches_cold() {
+    let p = problem(vec![FactoredScope {
+        worlds: 1,
+        base: vec![Q::zero()],
+        continuation: vec![Q::zero()],
+        legs: vec![FactoredLeg { column: 0, cash: vec![Q::one()] }],
+        terms: vec![FactoredTerm {
+            row: 0, world: 0, legs: vec![0], coefficient: Q::one(),
+        }],
+    }], vec![Q::one()], 1);
+    let hold = [Q::zero()];
+    let tolerance = crate::qmath::q_ratio_u64(1, 1_000_000).unwrap();
+    let solve = |interrupt| {
+        let mut cuts = Vec::new();
+        for point in support::feasible(&p.domain).unwrap().points {
+            let anchor = evaluate(&p.domain, &hold, &point).unwrap().0;
+            cuts.push(tangent(&p.domain, point, &anchor, 8, &hold).unwrap());
+        }
+        let mut search = Search {
+            problem: &p, hold: &hold, cuts, solvency: vec![], terms: 8,
+            tolerance: &tolerance, rounds: 0,
+        };
+        let mut frontier = Frontier::new(Node { lower: hold.to_vec(), upper: vec![Q::one()] });
+        if interrupt {
+            let expired = with_deadline(Some(std::time::Instant::now()), || {
+                search.solve(&mut frontier, Goal::CloseGap)
+            });
+            assert!(matches!(expired, Err(ProposerError::BudgetExceeded)));
+            assert!(frontier.visiting);
+        }
+        search.solve(&mut frontier, Goal::CloseGap).unwrap()
+    };
+    let warm = solve(true);
+    let cold = solve(false);
+    assert!(warm.gain.is_positive() && warm.units == cold.units && warm.gain == cold.gain);
+    assert!(warm.upper == cold.upper && warm.prices == cold.prices && warm.rounds == cold.rounds);
+}

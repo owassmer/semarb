@@ -473,6 +473,33 @@ impl Trial {
     }
 }
 
+// Prices on a marginal tied to one order track its actual discrete
+// movement. Joint predicates and rows coupling different columns retain
+// the common scale. All prices are proposals for exact separation.
+fn marginal_columns(domain: &FactoredDomain) -> Vec<Option<usize>> {
+    let mut owner = vec![None; domain.bounds.len()];
+    let mut coupled = vec![false; domain.bounds.len()];
+    for atom in &domain.atoms {
+        coupled[atom.row] = true;
+    }
+    for scope in &domain.scopes {
+        for term in &scope.terms {
+            for &bit in &term.legs {
+                let column = scope.legs[bit].column;
+                if *owner[term.row].get_or_insert(column) != column {
+                    coupled[term.row] = true;
+                }
+            }
+        }
+    }
+    for (slot, shared) in owner.iter_mut().zip(coupled) {
+        if shared {
+            *slot = None;
+        }
+    }
+    owner
+}
+
 // Repeated comparisons may reach the same projected trial while a
 // previous attempt is still certifying it. Resume completed local rejections
 // only. A positive trial always goes through the live full-domain checks.
@@ -556,6 +583,7 @@ fn certify(
     let mut multipliers = multipliers;
     let marginal = change.marginal;
     let proofs = TrialProofs::get(domain, held, &units, &multipliers, &marginal, terms);
+    let marginal_at = marginal_columns(domain);
     let mut trial_index = 0;
     let mut can_resume = true;
     let (held_low, held_high) = wealth_range(domain, held);
@@ -608,12 +636,17 @@ fn certify(
                 rows: multipliers
                     .iter()
                     .zip(&domain.bounds)
-                    .map(|(v, b)| {
-                        if b.is_negative() {
-                            q_div(&v.mul(&scale), &lo)
+                    .zip(&marginal_at)
+                    .map(|((v, b), &single)| {
+                        if v.is_zero() { return Ok(Q::zero()) }
+                        let scaled = if let Some(j) = single.filter(|&j| proofs.units[j] != held[j]) {
+                            let actual = units[j].sub(&held[j]).abs();
+                            let start = proofs.units[j].sub(&held[j]).abs();
+                            if actual == start { v.clone() } else { v.mul(&q_div(&actual, &start)?) }
                         } else {
-                            Ok(v.mul(&factor))
-                        }
+                            v.mul(&scale)
+                        };
+                        q_div(&scaled, if b.is_negative() { &lo } else { &hi })
                     })
                     .collect::<Result<_>>()?,
                 breakpoints: knots,
