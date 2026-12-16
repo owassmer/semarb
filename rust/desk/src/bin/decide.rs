@@ -2800,6 +2800,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         })
         .map_err(|e| format!("portfolio thread: {e}"))?;
     let mut wake = ValuationWake { pending: tally.cut != 0, ..Default::default() };
+    let mut asked_stores = Instant::now();
     loop {
         // Freeze this prefix. New arrivals belong to the next valuation.
         let before_drain = tally.cut;
@@ -2871,6 +2872,25 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
             (guard.idle && guard.pending.is_none(), guard.cursor.clone())
         };
+        // A decide the publishers have left behind stands at the stores' newest frontier rather
+        // than taking every step to it: a valuation at a trailing ledger clock judges live books
+        // by a stale one. Only between valuations, with nothing in flight.
+        if submitter_idle && portfolio.searching.is_none() && asked_stores.elapsed() >= jump::ASK_EVERY {
+            asked_stores = Instant::now();
+            let trailing = follower.view().last_stamp().and_then(|stamp| {
+                tape::clock::now().wall_ns.checked_sub(stamp.wall_ns)
+            });
+            if trailing.is_some_and(|ns| u128::from(ns) > jump::BEHIND.as_nanos())
+                && jump::frontier(&tape)?.is_some_and(|frontier| frontier > tally.cut)
+            {
+                pulse.stage(pulse::Stage::Repairing);
+                let carried = jump::Carried::taken(&mut follower)?;
+                (follower, _) = jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, false)?;
+                chain = follower.chain().ok_or("a landed follower without its chain")?;
+                wake.pending = true;
+                continue;
+            }
+        }
         if !tally.market_owner_ready(&owner)? {
             pulse.stage(pulse::Stage::AwaitingOwner);
             if terminal {

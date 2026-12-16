@@ -23,6 +23,12 @@ const STORES_STALLED: Duration = Duration::from_secs(120);
 // How long a store may take to write the last step a restarted reader had taken.
 // classified(measured_machine): capture appends each step to its store as it publishes it
 const STORE_WRITING: Duration = Duration::from_secs(5);
+// How often decide asks the stores whether they can stand it nearer the present.
+// classified(measured_machine): a store's carried mark is one small file read
+pub(super) const ASK_EVERY: Duration = Duration::from_secs(1);
+// How far decide's ledger clock may trail the present before it stands at the stores' frontier.
+// classified(estimated_band): book evidence holds 2 s for an immediate order and 5 s resting; twice the longer
+pub(super) const BEHIND: Duration = Duration::from_secs(10);
 // How often a waiting reader asks the stores again.
 // classified(measured_machine): a store records its carried frontier at most every few seconds
 const ASK_AGAIN: Duration = Duration::from_millis(20);
@@ -77,11 +83,7 @@ pub(super) fn land(
     let from = carried.heads.next();
     let asked = Instant::now();
     let frontier = loop {
-        // Before both stores hold a checkpoint to open, neither proves a frontier past decide's own.
-        let past = match (openable(&catalog_dir)?, openable(&custody_dir)?) {
-            (Some(catalog), Some(custody)) => Some(catalog.min(custody)).filter(|covered| *covered > from),
-            (None, _) | (_, None) => None,
-        };
+        let past = frontier(tape)?.filter(|covered| *covered > from);
         match past {
             Some(covered) => break covered,
             None if !lapped => break from,
@@ -157,6 +159,18 @@ pub(super) fn land(
         subscription.observe(to, heads.catalog.chain);
     }
     Ok((follower, crossed))
+}
+
+/// The newest frontier both stores can open decide's state through. Before both hold a
+/// checkpoint to open, neither proves one.
+pub(super) fn frontier(tape: &Path) -> Result<Option<u64>, String> {
+    let identity = ops::identity();
+    let catalog = openable(&ops::plane_dir(tape, &identity, Plane::Catalog))?;
+    let custody = openable(&ops::plane_dir(tape, &identity, Plane::Custody))?;
+    Ok(match (catalog, custody) {
+        (Some(catalog), Some(custody)) => Some(catalog.min(custody)),
+        (None, _) | (_, None) => None,
+    })
 }
 
 /// The newest frontier the store `dir` proves complete and holds a checkpoint to open before.

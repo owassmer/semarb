@@ -1344,8 +1344,10 @@ impl Rewards {
     /// The programs as `view` states them, for a reader that crossed receipts without taking
     /// them: every venue's reward rule from its terms, every program agreement of a rule's
     /// registry read from its terms, and every program waiting on a market the view now
-    /// declares. Measured counts and retention stay; programs already held are restated.
+    /// declares. Measured counts and retention stay; every program is read again.
     pub fn reindex(&mut self, view: &View) {
+        // A program the crossed receipts withdrew or restated is read again or not at all.
+        self.reset_declarations();
         for record in view.venue_terms().values() {
             if let VenueTermRule::RestingReward(spec) = &record.rule {
                 self.rules.insert(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
