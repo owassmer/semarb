@@ -4,8 +4,9 @@
 //! taking their Cartesian product. This produces a feasible starting law
 //! only. The optimizer and the checker retain the full joint ambiguity set.
 use super::*;
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
 
 // A worker owns the previous comparison's local results exclusively for
 // this solve. An overlapping solve starts cold. Publish completed entries
@@ -307,7 +308,7 @@ pub(super) fn adverse(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<Opt
 fn adverse_domain(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<FactoredDomain> {
     let mut model = d.clone();
     let scale = adverse_scale(d, hold)?;
-    add_directions(&mut model, hold, upper, &scale)?;
+    add_directions(&mut model, hold, upper, &AdverseCash::new(&scale))?;
     Ok(model)
 }
 
@@ -328,7 +329,48 @@ fn adverse_scale(d: &FactoredDomain, hold: &[Q]) -> Result<Q> {
     Ok(neg_scale)
 }
 
-fn add_directions(model: &mut FactoredDomain, hold: &[Q], upper: &[Q], neg_scale: &Q) -> Result<()> {
+// Each screen uses one adverse wealth ratio for every scope. Equal cash
+// payoffs share a single reduced rational product even across worker batches.
+// The canonical limbs only index entries. Full Q equality decides reuse.
+#[derive(PartialEq, Eq)]
+struct Loss(Q);
+
+impl Hash for Loss {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if let Q::Of { size, .. } = &self.0 {
+            for mag in [size.numer().as_mag(), size.denom().as_mag()] {
+                mag.limb_len().hash(state);
+                for i in 0..mag.limb_len() {
+                    mag.limb_at(i).hash(state);
+                }
+            }
+        }
+    }
+}
+
+struct AdverseCash<'a> {
+    scale: &'a Q,
+    products: Mutex<HashMap<Loss, Arc<OnceLock<Q>>>>,
+    visited: std::sync::atomic::AtomicUsize,
+}
+
+impl<'a> AdverseCash<'a> {
+    fn new(scale: &'a Q) -> Self {
+        Self { scale, products: Mutex::default(), visited: Default::default() }
+    }
+
+    fn coefficient(&self, signed: Q) -> Q {
+        if !signed.is_negative() || *self.scale == Q::one() {
+            return signed;
+        }
+        self.visited.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let entry = self.products.lock().expect("adverse products")
+            .entry(Loss(signed.clone())).or_default().clone();
+        entry.get_or_init(|| signed.mul(self.scale)).clone()
+    }
+}
+
+fn add_directions(model: &mut FactoredDomain, hold: &[Q], upper: &[Q], cash: &AdverseCash<'_>) -> Result<()> {
     use exact::factored::FactoredTerm;
     let mut changes = vec![Vec::new(); model.columns];
     for (j, rows) in changes.iter_mut().enumerate() {
@@ -350,15 +392,11 @@ fn add_directions(model: &mut FactoredDomain, hold: &[Q], upper: &[Q], neg_scale
                         continue;
                     }
                     let signed = if retire { value.clone() } else { value.neg() };
-                    let coefficient = if signed.is_negative() {
-                        if *neg_scale == Q::one() {
-                            signed
-                        } else {
-                            signed.mul(neg_scale)
-                        }
-                    } else {
-                        signed
-                    };
+                    #[cfg(test)]
+                    let cold = if signed.is_negative() { signed.mul(cash.scale) } else { signed.clone() };
+                    let coefficient = cash.coefficient(signed);
+                    #[cfg(test)]
+                    assert!(coefficient == cold);
                     scope.terms.push(FactoredTerm {
                         row,
                         world,
@@ -392,7 +430,7 @@ pub(super) fn residual(
     hold: &[Q],
     upper: &[Q],
 ) -> Result<Option<Support>> {
-    add_directions(&mut local, hold, upper, &screened.scale)?;
+    add_directions(&mut local, hold, upper, &AdverseCash::new(&screened.scale))?;
     let Some(law) = solve(&local)? else { return Ok(None) };
     restore(screened, scopes, law).map(Some)
 }
@@ -458,6 +496,7 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
     let mut parts = Vec::new();
     let groups = components(d, Some(&p.portfolio_a));
     let count = groups.len();
+    let cash = AdverseCash::new(&scale);
     let previous = Previous::take(&SCREENS, d.scopes.len());
     let hits = std::sync::atomic::AtomicUsize::new(0);
     let screen_group = |group: Component| -> Result<(Vec<usize>, Option<Support>, bool)> {
@@ -498,7 +537,7 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
                 return Ok((group.scopes, saved.witness.clone(), saved.witness.is_none()));
             }
             let model = local.clone();
-            add_directions(&mut local, &held, &caps, &scale)?;
+            add_directions(&mut local, &held, &caps, &cash)?;
             local.columns = 1;
             for leg in local.scopes.iter_mut().flat_map(|scope| &mut scope.legs) {
                 leg.column = 0;
@@ -587,6 +626,9 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
     }
     if profile {
         let recomputed = rebuilt.load(std::sync::atomic::Ordering::Relaxed);
+        let products = cash.products.lock().expect("adverse products").len();
+        let visits = cash.visited.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("adverse_cash visited={visits} recomputed={products} unchanged={}", visits - products);
         eprintln!("screen components_visited={count} recomputed={recomputed} unchanged={} active_scopes={} seconds={}",
             hits.load(std::sync::atomic::Ordering::Relaxed), active.iter().filter(|v| **v).count(), began.elapsed().as_secs_f64());
     }
