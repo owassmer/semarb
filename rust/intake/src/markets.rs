@@ -36,6 +36,9 @@ pub struct Markets {
     /// Whether [`Markets::overlay`] has read every cell into its market since this run's files
     /// were opened or the feed last gapped.
     whole: bool,
+    /// The position a consumer's own state already covers, when it attached to these cells
+    /// ([`Markets::open_after`]): the first overlay's discontinuity starts there, not at 0.
+    covered: Option<u64>,
     /// The books changed since the overlay last applied them, each applied once, at its latest.
     changed: BTreeSet<u32>,
     read: CellRead,
@@ -110,7 +113,8 @@ pub enum Observed<'a> {
     Lifecycle { origin: String, listing: Agreement, kind: view::LifecycleKind, made: Made },
     /// The changes at positions `from` up to `to` of run `run`'s feed were not taken: the feed
     /// overwrote them first, or they came before this reader opened the run's files (the first
-    /// overlay of a run, from 0). What they changed is unknown, so a history kept from the feed (a
+    /// overlay of a run, from 0, or from the position its consumer already covers
+    /// ([`Markets::open_after`]), and then empty when nothing was published since). What they changed is unknown, so a history kept from the feed (a
     /// fixing's whole seconds) is unestablished across them unless read back from the tape. Every
     /// cell is read again after this.
     Discontinuity { run: u64, from: u64, to: u64 },
@@ -282,6 +286,22 @@ impl Markets {
         Self::opened(ring, ChangesReader::open)
     }
 
+    /// The market beside the ring at `ring`, from the newest change, for a consumer whose own
+    /// state already covers run `run` through the exclusive position `end`. The first overlay
+    /// reads every cell and states only what the consumer missed: [`Observed::Discontinuity`]
+    /// from `end`, which is empty when nothing was published since.
+    pub fn open_after(ring: &Path, run: u64, end: u64) -> io::Result<Self> {
+        let mut markets = Self::open(ring)?;
+        if markets.run != run || end > markets.position() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("no position {end} of run {run} precedes run {}'s {}", markets.run, markets.position()),
+            ));
+        }
+        markets.covered = Some(end);
+        Ok(markets)
+    }
+
     /// The market beside the ring at `ring`, from the oldest change the feed still holds.
     pub fn open_oldest(ring: &Path) -> io::Result<Self> {
         Self::opened(ring, ChangesReader::open_oldest)
@@ -423,6 +443,7 @@ impl Markets {
             replay: None,
             replay_origins: None,
             whole: false,
+            covered: None,
             changed: BTreeSet::new(),
             read: CellRead::default(),
             ladders: LadderHashes::default(),
@@ -544,7 +565,11 @@ impl Markets {
             let to = self.changes.position();
             // An authenticated compact seed covers observations before
             // its cursor. Only a snapshot attachment lacks that prefix.
-            let from = if self.journal.is_some() { to } else { 0 };
+            let from = match (&self.journal, self.covered.take()) {
+                (Some(_), _) => to,
+                (None, Some(end)) => end,
+                (None, None) => 0,
+            };
             each(Observed::Discontinuity { run: self.run, from, to });
             prefix = self.invalidate(market);
             done.reread = true;
@@ -1118,6 +1143,57 @@ mod tests {
             Observed::Lifecycle { listing, .. } => format!("lifecycle {}", String::from_utf8_lossy(listing.id().code())),
             Observed::Discontinuity { run, from, .. } => format!("discontinuity {run} {from}"),
         }
+    }
+
+    /// A consumer that already covers part of a run attaches to the live cells and is told exactly
+    /// what it missed: nothing when no change was published since its position, the changes
+    /// after it otherwise. Another run's position, or one past the newest change, is refused.
+    #[test]
+    fn an_attachment_after_a_covered_position_states_only_what_it_missed() {
+        let ring = std::env::temp_dir().join(format!("semarb-after-test-{}.ring", std::process::id()));
+        let cells = Cells::create(&ring.with_extension("cells"), 3).expect("cells");
+        let a = Agreement::of(Scoped::of(b"kalshi market", b"KXA"));
+        let slot = cells.slot("kalshi", a.id().registry(), a.id().code()).expect("slot");
+        let publish = |receipt: u64, bid: i64| {
+            let bids = [(bid, 10)];
+            let image = CellBook {
+                book_sequence: receipt, receipt, epoch: 1, wall_ns: receipt * 1_000, monotonic_ns: receipt,
+                stream_id: 9, bid_scales: (2, 0), ask_scales: (2, 0), flags: 0, bids: &bids, asks: &[(60, 1)],
+            };
+            let made = Made { receipt, stream_id: 9, wall_ns: receipt * 1_000, monotonic_ns: receipt };
+            let seq = cells.write(slot, &image).expect("write");
+            cells.changes().publish_book(made, slot, seq, &image).expect("publish");
+        };
+        let gap = |markets: &mut Markets| {
+            let mut stated = Vec::new();
+            markets.overlay(&mut view::Market::default(), |observed| {
+                if let Observed::Discontinuity { from, to, .. } = observed {
+                    stated.push((from, to));
+                }
+            }).expect("overlay");
+            stated
+        };
+        publish(10, 48);
+        let live = Markets::open(&ring).expect("open");
+        let (run, covered) = (live.run(), live.position());
+        assert!(covered > 0);
+        // Nothing was published since the covered position: an empty discontinuity.
+        let mut attached = Markets::open_after(&ring, run, covered).expect("attach");
+        assert_eq!(gap(&mut attached), vec![(covered, covered)]);
+        // Changes after it: exactly those are stated as missed, never the run's whole prefix.
+        publish(11, 49);
+        let mut behind = Markets::open_after(&ring, run, covered).expect("attach behind");
+        let head = behind.position();
+        assert!(head > covered);
+        assert_eq!(gap(&mut behind), vec![(covered, head)]);
+        // Without a covered position the whole prefix is stated, as before.
+        assert_eq!(gap(&mut Markets::open(&ring).expect("open")), vec![(0, head)]);
+        // Adversarial: another run's position, or one past the newest change.
+        assert!(Markets::open_after(&ring, run ^ 1, covered).is_err());
+        assert!(Markets::open_after(&ring, run, head + 1).is_err());
+        drop(cells);
+        let _ = std::fs::remove_file(ring.with_extension("cells"));
+        let _ = std::fs::remove_file(ring.with_extension("changes"));
     }
 
     /// A reader's first overlay of a run reads every book its cells hold. A later one hands over

@@ -86,10 +86,12 @@ impl State {
 
     /// A restart attaches to the books as they are now. Every observation
     /// that spanned the interval is interrupted, never carried across it.
+    /// The fill laws learn of the interval from the first overlay's stated
+    /// discontinuity, which says exactly which changes they did not see.
     pub fn interrupt(&mut self) {
         self.obs.interrupt_market();
         self.panel.interrupt(self.next);
-        self.fills.interrupt();
+        self.fills.drop_pending_labels();
         self.rewards.interrupt();
     }
 

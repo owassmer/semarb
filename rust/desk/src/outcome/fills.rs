@@ -383,6 +383,12 @@ impl Fills {
         h.finalize()
     }
 
+    /// The markout panel dropped its pending actions: no order awaiting a label
+    /// will receive one. Depletion windows and print flow are kept.
+    pub fn drop_pending_labels(&mut self) {
+        self.open.clear();
+    }
+
     /// A gap in the tape: every order awaiting its label is left unlabelled.
     pub fn interrupt(&mut self) {
         self.flow = resting::Flow::default();

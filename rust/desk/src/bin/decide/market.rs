@@ -150,10 +150,10 @@ impl Retained {
         }) {
             return Err("checkpoint market schedule differs from its cursor".into());
         }
-        let source = Markets::open(ring).map_err(|e| format!("live market after {run}/{end}: {e}"))?;
-        if source.run() != run {
-            return Err(format!("capture began run {} after the checkpoint's {run}", source.run()));
-        }
+        // The first overlay states exactly what this checkpoint missed:
+        // nothing when no change was published since it.
+        let source = Markets::open_after(ring, run, end)
+            .map_err(|e| format!("live market after {run}/{end}: {e}"))?;
         Ok(Feed {
             begin: source.position(),
             source,
