@@ -3184,9 +3184,7 @@ fn handle_order(
                     }) {
                         return Err(Refusal::reply("reservation_changed"));
                     }
-                    if !admitted.cancel {
-                        prep.funding = folded.view.funding_revision(&prep.origin, &admitted.account);
-                    }
+                    prep.funding = folded.view.funding_revision(&prep.origin, &admitted.account);
                     Ok((HandledSubmission::Prepared(prep), admitted))
                 }
                 #[cfg(test)]
@@ -3679,7 +3677,9 @@ fn handle_order(
                 let _ = pending.reply(false, "grant_not_prepared");
                 return;
             };
-            if !is_cancel && !prep.funding.as_ref().is_some_and(view::state::FundingRevision::current) {
+            if (!is_cancel && prep.funding.is_none())
+                || prep.funding.as_ref().is_some_and(|proof| !proof.current())
+            {
                 let _ = pending.reply(false, "funding_changed_before_commit");
                 return;
             }

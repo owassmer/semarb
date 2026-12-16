@@ -389,6 +389,11 @@ impl Slot {
 
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         self.group.check()?;
+        // Unsplit orders always repeat admission against the live ledger
+        // and outstanding WAL. Their commit fence uses that fresh proof.
+        if !self.local_exercise() {
+            return Ok(());
+        }
         if self.wire.funding.as_ref().is_some_and(|proof| !proof.current()) {
             return Err("funding_changed_before_commit");
         }
