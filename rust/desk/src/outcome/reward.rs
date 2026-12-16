@@ -1809,11 +1809,12 @@ impl Rewards {
         let per_second = PosQ::whole(PosMag::from_u64(NS_PER_SECOND).expect("positive seconds"));
         // Preserve market-slot order through parallel reads. Account and
         // venue terms can revise the grid without any book publication.
-        let markets: Vec<_> = self.of_market.iter().flat_map(|(market, ids)| {
-            books.slots(market).map(move |slot| (market, ids, slot))
-        }).filter(|(_, _, slot)| view.market.cells()[*slot].book.as_ref()
-            .is_some_and(|book| super::menu::current_at(book.updated_at.monotonic_ns, issued_ns, false).is_ok()))
-            .collect();
+        let mut visited = 0usize;
+        let mut markets: Vec<_> = books.current_full(issued_ns).filter_map(|(market, slot)| {
+            visited += 1;
+            self.of_market.get(market).map(|ids| (market, ids, slot))
+        }).collect();
+        markets.sort_unstable_by_key(|&(market, _, slot)| (market, slot));
         let prior = &index.anchors;
         let build = |chunk: &[(&Key, &Vec<Key>, usize)]| {
             let mut rows = Vec::new();
@@ -1881,6 +1882,7 @@ impl Rewards {
         }
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
             eprintln!("anchor_pairs {}", serde_json::json!({
+                "books_visited": visited, "program_markets": self.of_market.len(), "matched_books": markets.len(),
                 "cut": view.cut_u64(), "visited": next.len(), "invalidated": prior.len() - unchanged,
                 "recomputed": next.len() - unchanged, "unchanged": unchanged,
             }));
