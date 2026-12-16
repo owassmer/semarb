@@ -33,6 +33,10 @@ pub(crate) struct Snapshot {
     pub(crate) clocks: Arc<view::market::MarketClocks>,
     menu: Option<(u64, [u8; 32])>,
     prices: BTreeMap<Source, Result<Priced, &'static str>>,
+    // The next cut is maintained beside the immutable priced cut. A
+    // withdrawal is kept explicitly until that new cut becomes current.
+    pending: BTreeMap<Source, Option<Result<Priced, &'static str>>>,
+    reset: bool,
 }
 
 impl Snapshot {
@@ -50,6 +54,8 @@ impl Snapshot {
                 .map_err(|e| e.to_string())?
                 .run(),
             prices: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            reset: false,
             clocks: Arc::default(),
             menu: None,
         })
@@ -66,13 +72,35 @@ impl Snapshot {
         clocks: &view::market::MarketClocks,
         changed: &BTreeSet<usize>,
     ) -> Result<(), String> {
+        self.advance(market, source, clocks, changed)?;
         self.menu = None;
         self.chain = None;
+        if std::mem::take(&mut self.reset) {
+            self.prices.clear();
+        }
+        for (name, value) in std::mem::take(&mut self.pending) {
+            if let Some(value) = value {
+                self.prices.insert(name, value);
+            } else {
+                self.prices.remove(&name);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        market: &Market,
+        source: &mut Markets,
+        clocks: &view::market::MarketClocks,
+        changed: &BTreeSet<usize>,
+    ) -> Result<(), String> {
         if self.run != source.run() {
             return Err("valuation and reaction use different writers".into());
         }
         if clocks.revision == 1 {
-            self.prices.clear();
+            self.reset = true;
+            self.pending.clear();
             for cell in market.cells() {
                 self.book(market, source, &cell.origin, &cell.listing);
             }
@@ -90,7 +118,7 @@ impl Snapshot {
                 quantity: Quantity::of(Name::of(&quantity.0, &quantity.1)),
             };
             let key = Source::Series(party.clone(), quantity.clone());
-            self.prices.insert(key, revision(market, source, &guard));
+            self.pending.insert(key, Some(revision(market, source, &guard)));
         }
         Ok(())
     }
@@ -98,14 +126,14 @@ impl Snapshot {
     fn book(&mut self, market: &Market, source: &mut Markets, origin: &str, listing: &Agreement) {
         let name = Source::Book(origin.to_owned(), scoped_key(listing.id()));
         if market.book(origin, listing).is_none() {
-            self.prices.remove(&name);
+            self.pending.insert(name, None);
             return;
         }
         let guard = GuardSource::Book {
             origin: origin.to_owned(),
             listing: listing.clone(),
         };
-        self.prices.insert(name, revision(market, source, &guard));
+        self.pending.insert(name, Some(revision(market, source, &guard)));
     }
 
     pub(crate) fn freeze(

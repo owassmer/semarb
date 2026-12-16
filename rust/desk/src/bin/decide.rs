@@ -657,8 +657,8 @@ struct EconomicState {
 }
 
 impl EconomicState {
-    /// Drain once at the evaluated read. Each consumer keeps its own pending
-    /// changes until it can value them, including across unfunded cuts.
+    /// Drain each publication batch once. Each consumer keeps its own
+    /// pending changes through in-flight solves and unfunded cuts.
     fn freeze_books(
         &mut self,
         market: &mut view::Market,
@@ -2104,7 +2104,7 @@ fn submitter_loop(
     tape: PathBuf,
     report: PathBuf,
     state_path: PathBuf,
-    reactor: reaction::Handle,
+    mut reactor: reaction::Handle,
     slot: Arc<(Mutex<SubmitterSlot>, Condvar)>,
 ) -> Result<(), String> {
     let decisions = Submitter::decisions(&tape);
@@ -2163,10 +2163,13 @@ fn submitter_loop(
                         let receipt = cursor.prior.as_ref().ok_or("missing committed issuance")?;
                         let publication = reactor.recorded(job.cut, receipt)?;
                         if made.requests.is_empty() {
+                            // Only an explicit withdrawal takes effect at the
+                            // decision receipt; a staged portfolio needs custody.
+                            reactor.activate(publication)?;
                             published_ns = Some(tape::clock::now().monotonic_ns);
                         } else {
                             let ready = reactor.prepare_grant(
-                                publication, &made.requests, made.plan.as_ref(), &decisions, &orders, job.timeout,
+                                publication, &made.requests, made.plan.as_ref(), &decisions, &orders,
                             );
                             let ready = ready.map(|mut prepared| {
                                 published_ns = Some(tape::clock::now().monotonic_ns);
@@ -2651,6 +2654,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut wake = ValuationWake { pending: tally.cut != 0, ..Default::default() };
     loop {
         // Freeze this prefix. New arrivals belong to the next valuation.
+        let before_drain = tally.cut;
         let published = follower.published();
         if until.is_some_and(|end| published > end) {
             return Err("publisher passed its terminal cut".into());
@@ -2726,7 +2730,19 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             Some(feed) => feed,
             None => market.insert(market::Feed::open(&ring, previous_market == Some(tally.first_ns))?),
         };
-        wake.pending |= market.drain(&mut follower, &mut tally)?;
+        let changed_market = market.drain(&mut follower, &mut tally)?;
+        wake.pending |= changed_market;
+        // Index actual new receipts while solving or awaiting custody.
+        // The old snapshot still owns its priced inputs and issuance chain.
+        // Draining here neither consumes a wake nor advances the WAL read.
+        if (portfolio.searching.is_some() || !submitter_idle)
+            && (changed_market || tally.cut != before_drain || tally.reset_market)
+        {
+            let (books, changed) = economic.freeze_books(
+                follower.market_mut(), tally.cut, std::mem::take(&mut tally.reset_market),
+            );
+            snapshot.advance(&follower.folded().market, &mut market.source, &books.clocks, &changed)?;
+        }
         if submitter_idle && portfolio.searching.is_none() && standby.is_none() {
             attachment.maintain(&follower, &tally, market, &ledger)?;
         }
@@ -3074,6 +3090,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     }
     // The WAL sequence orders distinct publications at one evidence prefix.
     let mut recorded: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
+    let mut activations = reaction::replay::Activations::default();
     let mut cursor = None;
     let mut source = None;
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
@@ -3082,9 +3099,18 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             source = Some(tape::blob::sha256_bytes(&tape::record::encode_envelope(&env).map_err(|e| e.to_string())?));
         }
         if let Record::Began { run_id, .. } = &env.record {
+            activations.clear();
             cursor = Some(PolicyCursor::new(intake::execution::PolicyOwner {
                 tape: source.ok_or("missing source epoch")?, epoch: env.seq.0, run: *run_id,
             }));
+        }
+        if let Record::OrderIntent { payload, .. } = &env.record {
+            activations.intent(env.seq.0, payload)?;
+        }
+        if matches!(&env.record, Record::Frame { origin, channel, kind: intake::execution::ACTIVATION_KIND, .. }
+            if origin == intake::execution::VERIFIER_ORIGIN && channel == intake::execution::VERIFIER_CHANNEL)
+        {
+            activations.accept(&env.record, env.seq.0)?;
         }
         if let Record::EconomicDecision {
             cut,
@@ -3095,6 +3121,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let current = cursor.as_mut().ok_or("decision before run")?;
             let digest = tape::blob::sha256_bytes(payload);
             let mut retain = false;
+            let mut nonempty = false;
             if *schema == ECONOMIC_INLINE_SCHEMA {
                 if cut.0 > env.seq.0 {
                     return Err("decision cites a future prefix".into());
@@ -3102,6 +3129,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 #[derive(serde::Deserialize)]
                 struct Header {
                     issuance: Issuance,
+                    orders: Vec<String>,
                     #[serde(default)]
                     retain_grant: bool,
                 }
@@ -3110,7 +3138,15 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     return Err("decision issuance lineage mismatch".into());
                 }
                 retain = header.retain_grant;
+                nonempty = !header.orders.is_empty();
                 recorded.insert((cut.0, env.seq.0), payload.clone());
+            }
+            if !retain {
+                if nonempty {
+                    activations.stage(current, env.seq.0, digest)?;
+                } else {
+                    activations.clear();
+                }
             }
             current.commit(env.seq.0, digest, retain)?;
         }
@@ -3331,6 +3367,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     "the decision recorded at cut {cut} differs from its replay"
                 ));
             }
+            activations.verify(*cut, key.1, &made.requests)?;
             ledger.note(&made.equity, &made.at_ns);
             if last_use.get(at) == Some(*key) {
                 read.remove(at);

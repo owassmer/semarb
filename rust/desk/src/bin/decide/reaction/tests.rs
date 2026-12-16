@@ -321,7 +321,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         wall_ns: stamp.wall_ns + quiet,
     };
     market.apply_delivery(2, later, &sibling, false, None, state);
-    let handle = Handle::start(&dir, &ring).unwrap();
+    let mut handle = Handle::start(&dir, &ring).unwrap();
     let mut snapshot = handle.snapshot(&ring).unwrap();
     let version = Sha256::digest(recorded).into();
     let age = crate::validity_ns(!passive);
@@ -362,14 +362,15 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         assert!(book_breached(&touch, None, Some(ask)));
         assert!(book_breached(&sell, Some(bid), None));
     }
-    let mut clock_index = view::market::MarketClockIndex::default();
+    let mut economic = crate::EconomicState::default();
     let book_key = (origin.to_owned(), view::scoped_key(listing.id()));
     let stream_key = (
         view::scoped_key(party.id()),
         view::scoped_key(quantity.id()),
     );
-    let changed = market.take_changed_slots();
-    let clocks = clock_index.freeze(&mut market, priced.cut, &changed);
+    let (books, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    let clocks = books.clocks.clone();
+    drop(books);
     snapshot
         .refresh(&market, &mut source, &clocks, &changed)
         .unwrap();
@@ -394,6 +395,10 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         publish(1);
         head.overlay(&mut market, &mut source, |_| {}).unwrap();
         assert_eq!(source.revision(series).unwrap().0, 4);
+        let (next, changes) = economic.freeze_books(&mut market, priced.cut, false);
+        assert!(next.clocks.changed_series().contains(&stream_key));
+        snapshot.advance(&market, &mut source, &next.clocks, &changes).unwrap();
+        assert_ne!(next.clocks.stream(&stream_key), snapshot.clocks.stream(&stream_key));
     }
     assert!(snapshot.priced(&stream, 3, version, age).is_err());
     let inputs = [&stream, &depth].map(|s| snapshot.priced(s, 2, version, age).unwrap());
@@ -455,8 +460,13 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         }
         orders.push(peer);
     }
+    let (next, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    snapshot.advance(&market, &mut source, &next.clocks, &changed).unwrap();
+    assert!(next.clocks.stream(&stream_key).is_none());
+    let stale = next.clocks.clone();
+    drop(next);
     let mut made = crate::Made {
-        clocks: clock_index.freeze(&mut priced_market.clone(), priced.cut, &Default::default()),
+        clocks: stale,
         plan: None,
         requests: orders.clone(),
         record: json!({
@@ -487,7 +497,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     // A tick between pricing and WAL acknowledgement must be included at activation.
     if sweep {
         publish_depth(4, 1);
-    } else {
+    } else if !passive {
         publish(1);
     }
     let owner = intake::execution::PolicyOwner { tape: [1; 32], epoch: 0, run: start };
@@ -535,6 +545,33 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
             assert!(custody::membership(2, 8, &orders, &partial).is_err());
         }
     }
+    let mut activations = super::replay::Activations::default();
+    let mut cursor = intake::execution::PolicyCursor::new(owner.clone());
+    let frame = ack.activation().unwrap();
+    assert!(activations.accept(&frame, 10).is_err());
+    activations.stage(&cursor, 8, committed.digest).unwrap();
+    assert!(activations.accept(&frame, 8).is_err());
+    activations.clear();
+    assert!(activations.accept(&frame, 10).is_err());
+    activations.stage(&cursor, 8, committed.digest).unwrap();
+    cursor.commit(8, committed.digest, false).unwrap();
+    cursor.commit(9, [9; 32], true).unwrap();
+    for payload in [json!({"body": {}}), json!({"decision":{"cut":2},"cancel_client_order_id":"prior"})] {
+        let mut stale = super::replay::Activations::default();
+        stale.stage(&intake::execution::PolicyCursor::new(owner.clone()), 8, committed.digest).unwrap();
+        stale.intent(ack.through, &serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert!(stale.accept(&frame, 10).is_err());
+    }
+    for payload in [json!({"guard_cancel":true}), json!({"decision":null,"cancel_client_order_id":"prior"}),
+        json!({"cancel_order_ids":["prior"]})] {
+        activations.intent(ack.through, &serde_json::to_vec(&payload).unwrap()).unwrap();
+    }
+    activations.accept(&frame, 10).unwrap();
+    assert!(activations.accept(&frame, 11).is_err());
+    activations.verify(2, 8, &orders).unwrap();
+    assert!(activations.verify(2, 8, &orders[1..]).is_err());
+    activations.stage(&cursor, 11, [11; 32]).unwrap();
+    assert!(activations.accept(&frame, 12).is_err());
     let lane = Submissions::bind_decisions(&dir).unwrap();
     let tape = dir.clone();
     let response = ack.clone();
@@ -547,6 +584,23 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
                 }
                 assert!(start.elapsed() < Duration::from_secs(10));
                 thread::yield_now();
+            };
+            // Lose an answer after receiving the entire prepare frame.
+            // The desk may recover only the identical issuance and templates.
+            let request = if passive {
+                let original = request.payload.clone();
+                drop(request);
+                let retry = loop {
+                    if let Some(incoming) = lane.try_begin().unwrap() {
+                        break receive(incoming);
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    thread::yield_now();
+                };
+                assert_eq!(retry.payload, original);
+                retry
+            } else {
+                request
             };
             let message: Value = serde_json::from_slice(&request.payload).unwrap();
             assert_eq!(message["kind"], "prepare_grant");
@@ -567,13 +621,30 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
                 Some(&plan),
                 &Submitter::decisions(&tape),
                 &Submitter::new(&tape),
-                Duration::from_secs(1),
             )
             .unwrap();
         assert_eq!(prepared.ack, ack);
         assert!(prepared.unavailable.is_empty());
         server.join().unwrap()
     });
+    if passive {
+        // A later WAL decision is staged but never reaches custody
+        // readiness. Its predecessor must still fire on a new crossing.
+        committed.seq = 9;
+        committed.digest = [9; 32];
+        committed.policy = Some(intake::execution::PolicyBinding::successor(
+            &owner, committed.policy, committed.digest,
+        ).unwrap().policy);
+        let successor = handle.recorded(2, &committed).unwrap();
+        let mut expired = orders.clone();
+        expired[0].deadline_monotonic_ns = start;
+        let error = handle.prepare_grant(
+            successor, &expired, Some(&plan), &Submitter::decisions(&tape), &Submitter::new(&tape),
+        );
+        assert!(matches!(error, Err(reason) if reason == "stale preparation"));
+        assert!(authorized(&orders[0], publication.seq, &handle.current));
+        publish(1);
+    }
     if let Some(unused) = refused_socket {
         assert!(matches!(unused.advance(), Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
     }
@@ -698,11 +769,18 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
             seq: 9, policy: Some(receipt.binding.policy), digest: [9; 32],
         };
         let replacement = handle.recorded(2, &committed).unwrap();
-        assert!(!authorized(&orders[0], publication.seq, &handle.current));
+        assert!(authorized(&orders[0], publication.seq, &handle.current));
+        let mut refused = receipt.clone();
+        for id in refused.ready.drain(..) {
+            refused.failed.insert(id, "preparation failed".into());
+        }
+        assert!(handle.arm(replacement, &cancels, None, refused, vec![], &Submitter::new(&tape)).is_err());
+        assert!(authorized(&orders[0], publication.seq, &handle.current));
         assert!(handle.arm(publication, &orders, Some(&plan), ack.clone(), vec![], &Submitter::new(&tape)).is_err());
         let mut prepared = handle
             .arm(replacement, &cancels, None, receipt, vec![], &Submitter::new(&tape))
             .unwrap();
+        assert!(!authorized(&orders[0], publication.seq, &handle.current));
         let packets: Vec<_> = cancels
             .iter()
             .enumerate()
@@ -733,13 +811,20 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     committed.seq = 10;
     committed.digest = [10; 32];
     committed.policy = Some(intake::execution::PolicyBinding::successor(&owner, committed.policy, committed.digest).unwrap().policy);
-    handle.recorded(4, &committed).unwrap();
+    let withdrawal = handle.recorded(4, &committed).unwrap();
+    handle.activate(withdrawal).unwrap();
+    assert_eq!(handle.current.load(Ordering::Acquire), 10);
     drop(handle);
     assert!(socket.try_begin().unwrap().is_none());
     drop(socket);
     let previous = std::sync::Arc::clone(&snapshot.clocks);
-    let changed = market.take_changed_slots();
-    let clocks = clock_index.freeze(&mut market, priced.cut, &changed);
+    let (next, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    snapshot.advance(&market, &mut source, &next.clocks, &changed).unwrap();
+    assert!(snapshot.priced(&stream, 2, version, age).is_ok());
+    drop(next);
+    let (books, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    let clocks = books.clocks.clone();
+    drop(books);
     snapshot
         .refresh(&market, &mut source, &clocks, &changed)
         .unwrap();
@@ -766,9 +851,17 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         panic!()
     };
     market.retire_subscription(origin, 7, sibling_id, BookExtent::Full, 0);
-    let changed = market.take_changed_slots();
+    let (next, changed) = economic.freeze_books(&mut market, priced.cut, false);
     assert_eq!(changed.len(), 1);
-    let clocks = clock_index.freeze(&mut market, priced.cut, &changed);
+    snapshot.advance(&market, &mut source, &next.clocks, &changed).unwrap();
+    assert_eq!(snapshot.clocks.observed(&book_key), Some(later.monotonic_ns));
+    let ptr = Arc::as_ptr(&next);
+    drop(next);
+    let (books, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    assert!(changed.is_empty());
+    assert_eq!(ptr, Arc::as_ptr(&books));
+    let clocks = books.clocks.clone();
+    drop(books);
     snapshot
         .refresh(&market, &mut source, &clocks, &changed)
         .unwrap();
@@ -787,8 +880,13 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         stamp.monotonic_ns
     );
     market.retire_origin(origin);
-    let changed = market.take_changed_slots();
-    let clocks = clock_index.freeze(&mut market, priced.cut, &changed);
+    let (next, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    snapshot.advance(&market, &mut source, &next.clocks, &changed).unwrap();
+    assert!(snapshot.priced(&depth, 2, version, age).is_ok());
+    drop(next);
+    let (books, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    let clocks = books.clocks.clone();
+    drop(books);
     snapshot
         .refresh(&market, &mut source, &clocks, &changed)
         .unwrap();

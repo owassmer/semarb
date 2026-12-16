@@ -18,6 +18,81 @@ use tape::{
     },
 };
 
+/// Nonempty decisions advance issuance without superseding the serving
+/// portfolio. Link each activation to its exact surviving stage, then
+/// verify complete alternative membership against the cold reconstruction.
+#[derive(Default)]
+pub(crate) struct Activations {
+    staged: Option<(u64, intake::execution::PolicyBinding)>,
+    last_intent: Option<u64>,
+    accepted: BTreeMap<u64, intake::execution::GrantReady>,
+}
+
+impl Activations {
+    /// Direct cancellations, including guard cancels, do not consume
+    /// funding. A cancellation exercising a policy does consume its slot.
+    pub(crate) fn intent(&mut self, seq: u64, payload: &[u8]) -> Result<(), String> {
+        #[derive(Deserialize)]
+        struct Intent {
+            decision: Option<serde::de::IgnoredAny>,
+            guard_cancel: Option<bool>,
+            cancel_client_order_id: Option<String>,
+            cancel_order_ids: Option<Vec<String>>,
+        }
+        let intent: Intent = serde_json::from_slice(payload)
+            .map_err(|err| format!("invalid intent at {seq}: {err}"))?;
+        if intent.decision.is_some() || !(intent.guard_cancel == Some(true)
+            || intent.cancel_client_order_id.is_some()
+            || intent.cancel_order_ids.is_some_and(|ids| !ids.is_empty()))
+        {
+            self.last_intent = Some(seq);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.staged = None;
+    }
+
+    pub(crate) fn stage(
+        &mut self,
+        cursor: &intake::execution::PolicyCursor,
+        seq: u64,
+        digest: [u8; 32],
+    ) -> Result<(), String> {
+        let binding = intake::execution::PolicyBinding::successor(&cursor.owner, cursor.policy(), digest)?;
+        self.staged = Some((seq, binding));
+        Ok(())
+    }
+
+    pub(crate) fn accept(&mut self, record: &Record, seq: u64) -> Result<(), String> {
+        let (pending, binding) = self.staged.as_ref().ok_or("activation without a staged decision")?;
+        let run = (binding.owner.epoch, binding.owner.run);
+        let grant = intake::execution::GrantReady::decode_activation(record, seq, Some(run))?;
+        if grant.seq != *pending || grant.binding != *binding {
+            return Err("activation does not match the staged decision".into());
+        }
+        if self.last_intent.is_some_and(|intent| intent >= grant.through) {
+            return Err("activation proof predates a reservation".into());
+        }
+        self.accepted.insert(*pending, grant);
+        self.clear();
+        Ok(())
+    }
+
+    pub(crate) fn verify(
+        &self,
+        cut: u64,
+        decision: u64,
+        orders: &[view::OrderRequest],
+    ) -> Result<(), String> {
+        if let Some(grant) = self.accepted.get(&decision) {
+            super::custody::membership(cut, decision, orders, grant)?;
+        }
+        Ok(())
+    }
+}
+
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
