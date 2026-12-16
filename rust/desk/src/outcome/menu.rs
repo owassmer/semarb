@@ -1232,18 +1232,16 @@ impl MenuState {
                             .or_default() += 1;
                         return;
                     }
-                    let observed_ns = index.observed(name).expect("selected book has a clock");
-                    let mut eligible = |immediate| {
-                        match current_at(observed_ns, at.monotonic_ns, immediate) {
-                            Ok(()) => true,
-                            Err(reason) => {
-                                let mode = if immediate { "immediate" } else { "resting" };
-                                *refusals.entry(format!("book {mode}: {reason}")).or_default() += 1;
-                                false
-                            }
-                        }
-                    };
-                    let modes = (eligible(true), eligible(false));
+                    // A book with a clock is executable in both modes. Its age is no
+                    // property of the book: each leg carries its book's clock, and the
+                    // valuation judges it at the decision instant (decide's
+                    // require_current and the fill law's latency). Time passing
+                    // therefore never rebuilds a book here.
+                    if index.observed(name).is_none() {
+                        *refusals.entry("book: no clock on its connection".to_owned()).or_default() += 1;
+                        return;
+                    }
+                    let modes = (true, true);
 
                     // Empty ladders, absent pools and inactive listings have
                     // explicit book, funding and lifecycle wakeups. Only an
@@ -1330,9 +1328,11 @@ impl Scoped {
     /// Record each evidence slot once, only after an entire bundle passes.
     /// Native freshness depends on listing, immediacy and maker side.
     /// Price and size guards bind the selected orders after funding.
+    /// `check` learns whether its leg is one of a simultaneous multi-leg take,
+    /// where a partial fill leaves a legging loss.
     pub fn require_inputs(
         &mut self,
-        check: impl FnMut(&Leg) -> Result<usize, String>,
+        check: impl FnMut(&Leg, bool) -> Result<usize, String>,
         admit: impl FnMut(&Leg),
     ) {
         self.filter_inputs(check, admit, |_, _| {});
@@ -1340,7 +1340,7 @@ impl Scoped {
 
     fn filter_inputs(
         &mut self,
-        mut check: impl FnMut(&Leg) -> Result<usize, String>,
+        mut check: impl FnMut(&Leg, bool) -> Result<usize, String>,
         mut admit: impl FnMut(&Leg),
         mut publish: impl FnMut(usize, &Menu),
     ) {
@@ -1350,8 +1350,9 @@ impl Scoped {
             let before = menu.alternatives.len();
             menu.alternatives.admit(|alternative, count| {
                 pending.clear();
+                let joint = alternative.legs.len() > 1;
                 for (index, leg) in alternative.legs.iter().enumerate() {
-                    match check(leg) {
+                    match check(leg, joint) {
                         Ok(slot) => {
                             if admitted.len() <= slot {
                                 admitted.resize(slot + 1, false);
@@ -2423,7 +2424,7 @@ mod tests {
     }
 
     #[test]
-    fn warm_directory_rechecks_expiry_and_funding_and_publishes_changes_once() {
+    fn warm_directory_keeps_books_across_their_age_rechecks_funding_and_publishes_changes_once() {
         let (mut fold, book) = recorded_delivery();
         let Venue::Delivery(_, exchange) = &*book.venue else { panic!("expected delivery") };
         let asset = scoped_key(exchange.quote.id());
@@ -2478,7 +2479,8 @@ mod tests {
         state.warm_books(view, &mut compiler, &funds, at, &books).unwrap();
         let expired = Stamp { monotonic_ns: books.observed(&key).unwrap() + validity_ns(true), ..at };
         check(&mut state, &funds, expired);
-        assert!(!state.directory.materialize().0[0].immediate);
+        // The book's age is judged per leg at the valuation, never on the book.
+        assert!(state.directory.materialize().0[0].immediate);
         assert!(state.delta().changed_slots.is_empty());
         state.warm_books(view, &mut compiler, &funds, expired, &books).unwrap();
         funds.pools[0].available_cash = Q::zero();

@@ -435,9 +435,11 @@ mod coverage {
                         extent: BookExtent::Full,
                         bids: vec![bid],
                         asks: vec![ask.clone()],
-                        sequence: None,
+                        // Numbered on its socket, as every Coinbase book is: only a
+                        // sequenced book borrows its socket's newer publications.
+                        sequence: Some(1),
                     },
-                    sequenced: false,
+                    sequenced: true,
                     sending_wall_ns: None,
                 }],
             };

@@ -8,13 +8,21 @@ type Socket = (u64, u64);
 pub(super) type Touches = Arc<HashMap<Book, MakerTouch>>;
 type Check = Option<Result<usize, String>>;
 
+/// Each mode's check, alone and as one leg of a simultaneous multi-leg take:
+/// the joint take holds its legs to their evidence's age, the lone leg does not.
+#[derive(Default)]
+struct Modes {
+    immediate: Check,
+    bid: Check,
+    ask: Check,
+}
+
 struct Native {
     socket: Option<Socket>,
     revision: u64,
     observed: Option<u64>,
-    immediate: Check,
-    bid: Check,
-    ask: Check,
+    alone: Modes,
+    joint: Modes,
 }
 
 #[derive(Default)]
@@ -74,6 +82,7 @@ impl Index {
         books: &BookIndex,
         immediate: bool,
         bid: bool,
+        joint: bool,
         evaluate: impl FnOnce(Option<u64>) -> Result<usize, String>,
     ) -> Result<usize, String> {
         self.visited += 1;
@@ -83,9 +92,8 @@ impl Index {
                 socket: books.clocks.continuity(key),
                 revision: 0,
                 observed: None,
-                immediate: None,
-                bid: None,
-                ask: None,
+                alone: Modes::default(),
+                joint: Modes::default(),
             }),
         };
         if row.revision != self.revision {
@@ -100,17 +108,17 @@ impl Index {
                 }
                 None => read(),
             };
-            row.immediate = None;
-            row.bid = None;
-            row.ask = None;
+            row.alone = Modes::default();
+            row.joint = Modes::default();
             row.revision = self.revision;
         }
+        let modes = if joint { &mut row.joint } else { &mut row.alone };
         let result = if immediate {
-            &mut row.immediate
+            &mut modes.immediate
         } else if bid {
-            &mut row.bid
+            &mut modes.bid
         } else {
-            &mut row.ask
+            &mut modes.ask
         };
         result
             .get_or_insert_with(|| {

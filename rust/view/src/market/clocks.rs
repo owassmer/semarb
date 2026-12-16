@@ -1,6 +1,12 @@
 //! One clock per currently selected market input. Continuity is local to
 //! an origin, connection and epoch. A top is selected only without a full
 //! book. A streamless observation stands on its own receipt.
+//!
+//! A book borrows its connection's newest publication as its clock only
+//! where the venue numbers its deliveries: a frame on a sequenced stream
+//! proves every earlier delivery of that stream arrived. A book the venue
+//! states without a sequence proves only itself, so its clock is its own
+//! publication, whatever its neighbours on the connection publish.
 use super::{pages::Pages, Cell, Market};
 use crate::{scoped_key, Key};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +22,8 @@ struct Stamp {
     epoch: u64,
     raw: u64,
     receipt: u64,
+    /// The venue numbers this book's deliveries on its stream.
+    sequenced: bool,
 }
 
 impl Stamp {
@@ -26,6 +34,7 @@ impl Stamp {
                 epoch: book.epoch,
                 raw: book.updated_at.monotonic_ns,
                 receipt: book.cut,
+                sequenced: book.last_sequence.is_some(),
             });
         }
         cell.top.as_ref().map(|top| Self {
@@ -33,6 +42,7 @@ impl Stamp {
             epoch: top.epoch,
             raw: top.updated_at.monotonic_ns,
             receipt: top.cut,
+            sequenced: top.sequence.is_some(),
         })
     }
 
@@ -63,8 +73,8 @@ impl MarketClocks {
 
     fn arrival(&self, origin: &str, stamp: Stamp) -> Option<u64> {
         match stamp.socket(origin) {
-            Some(socket) => self.latest.get(&socket).copied(),
-            None => Some(stamp.raw),
+            Some(socket) if stamp.sequenced => self.latest.get(&socket).copied(),
+            Some(_) | None => Some(stamp.raw),
         }
     }
 

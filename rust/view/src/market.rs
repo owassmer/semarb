@@ -1907,6 +1907,33 @@ mod tests {
         assert_eq!(pricing.observed(&key("A")), Some(4));
     }
 
+    /// A quiet book borrows its connection's newer publication only where the venue numbers
+    /// the deliveries: on a sequenced stream a neighbour's frame proves the quiet book's
+    /// deliveries arrived; on an unsequenced one it proves nothing about it. Either way the
+    /// book's continuity is its connection and epoch.
+    #[test]
+    fn only_a_sequenced_book_borrows_its_connections_newer_publication() {
+        let mut f = Folded::default();
+        let key = |code| ("feed".to_owned(), scoped_key(mkt(code).id()));
+        let publish = |f: &mut Folded, ns, code, stream_id, sequence| {
+            f.apply(ns, stamp(ns), &Event::BookSnapshot {
+                origin: "feed".into(), stream_id, listing: mkt(code), extent: BookExtent::Full,
+                bids: vec![lvl(42, 5)], asks: vec![], sequence,
+            });
+        };
+        publish(&mut f, 1, "quiet sequenced", 7, Some(1));
+        publish(&mut f, 2, "quiet unsequenced", 9, None);
+        publish(&mut f, 30, "busy sequenced", 7, Some(30));
+        publish(&mut f, 40, "busy unsequenced", 9, None);
+        let clocks = MarketClocks::at(&f.market, f.cut_u64());
+        assert_eq!(clocks.observed(&key("quiet sequenced")), Some(30));
+        assert_eq!(clocks.observed(&key("busy sequenced")), Some(30));
+        assert_eq!(clocks.observed(&key("quiet unsequenced")), Some(2), "a neighbour proves nothing unsequenced");
+        assert_eq!(clocks.observed(&key("busy unsequenced")), Some(40));
+        assert_eq!(clocks.continuity(&key("quiet sequenced")), Some((7, 0)));
+        assert_eq!(clocks.continuity(&key("quiet unsequenced")), Some((9, 0)));
+    }
+
     #[test]
     fn ambiguous_publisher_cannot_refresh_a_guard_across_snapshots() {
         use exact::name::{Asset, Party, Quantity};

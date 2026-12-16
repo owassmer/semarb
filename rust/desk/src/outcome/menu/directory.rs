@@ -1,8 +1,10 @@
 //! A heartbeat advances one clock regardless of the number of sibling books.
-//! Fan it out only when the executable modes actually change. Ledger time
-//! boundaries and monotonic evidence deadlines are independent.
+//! A clock's age never rebuilds its books: each leg carries its book's clock
+//! and the valuation judges it. The clock's evidence deadlines only wake the
+//! next valuation. Ledger time boundaries and monotonic evidence deadlines
+//! are independent.
 use super::{
-    current_at, validity_ns, Arc, BTreeMap, BTreeSet, BookIndex, Folded, Key, LiveBook, Stamp,
+    validity_ns, Arc, BTreeMap, BTreeSet, BookIndex, Folded, Key, LiveBook, Stamp,
 };
 use exact::num::{Int, Sign};
 
@@ -27,7 +29,6 @@ impl Clock {
 #[derive(Default)]
 struct Group {
     members: BTreeSet<usize>,
-    modes: Option<[Result<(), String>; 2]>,
     next: Option<u64>,
 }
 
@@ -282,11 +283,6 @@ impl Directory {
                 continue;
             };
             let observed = index.observed(&name(first)).expect("selected book clock");
-            let modes = [true, false].map(|mode| current_at(observed, at.monotonic_ns, mode));
-            if group.modes.as_ref() != Some(&modes) {
-                dirty.extend(&group.members);
-                group.modes = Some(modes);
-            }
             let next = [
                 Some(observed),
                 observed.checked_add(validity_ns(true)),

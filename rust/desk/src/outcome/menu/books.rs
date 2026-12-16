@@ -1145,7 +1145,9 @@ mod tests {
                 extent: BookExtent::Full,
                 bids: levels("yes_dollars_fp"),
                 asks: levels("no_dollars_fp"),
-                sequence: None,
+                // Numbered on its socket, as Kalshi's socket books are: only a sequenced
+                // book borrows its socket's newer publications as its clock.
+                sequence: Some(ns),
             };
             market.apply_delivery(
                 ns,
@@ -1154,7 +1156,7 @@ mod tests {
                     monotonic_ns: ns,
                 },
                 &event,
-                false,
+                true,
                 None,
                 state,
             );
@@ -1171,7 +1173,9 @@ mod tests {
             };
             assert!(advance(&market, &first, BTreeSet::new(), 4_000_000_001).contains(&slot));
             assert!(advance(&market, &first, BTreeSet::new(), 5_000_000_000).is_empty());
-            assert!(advance(&market, &first, BTreeSet::new(), 6_000_000_000).contains(&slot));
+            // The book's clock passing its immediate window rebuilds nothing: each leg
+            // carries its book's clock and the valuation judges its age.
+            assert!(advance(&market, &first, BTreeSet::new(), 6_000_000_000).is_empty());
             assert!(first.touch(&market, &key).unwrap().0.is_some());
             assert_eq!(first.clocks.continuity(&key), (stream != 0).then_some((stream, 0)));
             let sibling = apply(&mut market, &other, 7, 10_000_000_000);
@@ -1181,11 +1185,11 @@ mod tests {
             assert_eq!(next.current_full(10_000_000_000).collect::<Vec<_>>(), vec![(&sibling.1, sibling_slot)]);
             assert_eq!(next.current_full(4_000_000_000).collect::<Vec<_>>(), vec![(&key.1, slot)]);
             assert!(next.current_full(9_000_000_000).next().is_none());
+            // A sibling's publication refreshes the book's clock without rebuilding it.
             let dirty = advance(&market, &next, BTreeSet::from([sibling_slot]), 10_000_000_001);
-            assert!(dirty.contains(&slot));
+            assert!(dirty.contains(&sibling_slot) && !dirty.contains(&slot));
             assert!(advance(&market, &next, BTreeSet::new(), 11_000_000_000).is_empty());
-            let expired = advance(&market, &next, BTreeSet::new(), 12_000_000_000);
-            assert_eq!(expired.contains(&slot), stream != 0);
+            assert!(advance(&market, &next, BTreeSet::new(), 12_000_000_000).is_empty());
             let observed = next.observed(&key).unwrap();
             assert_eq!(
                 super::super::current_at(observed, 10_500_000_000, true).is_ok(),
@@ -1200,7 +1204,7 @@ mod tests {
             let renewal = freeze(&mut market, 13_000_000_001);
             let refreshed = advance(&market, &renewal, BTreeSet::from([slot]), 13_000_000_001);
             assert!(refreshed.contains(&slot));
-            assert_eq!(refreshed.contains(&sibling_slot), stream == 7);
+            assert!(!refreshed.contains(&sibling_slot), "a sibling's clock moving rebuilds nothing");
             assert_eq!(renewal.observed(&key), Some(13_000_000_000));
             assert!(renewal.touch(&market, &key).unwrap().0.is_some());
             drop(renewal);
@@ -1209,7 +1213,7 @@ mod tests {
             assert_eq!(replacement.clocks.continuity(&key), Some((9, 0)));
             let moved = advance(&market, &replacement, BTreeSet::from([slot]), 14_000_000_001);
             assert!(moved.contains(&slot));
-            assert_eq!(moved.contains(&sibling_slot), stream == 7);
+            assert!(!moved.contains(&sibling_slot), "a sibling leaving the socket rebuilds nothing");
             drop(replacement);
             apply(&mut market, &other, 7, 15_000_000_000);
             let later = freeze(&mut market, 15_000_000_001);

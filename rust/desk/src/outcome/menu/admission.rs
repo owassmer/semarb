@@ -158,7 +158,7 @@ impl super::MenuState {
     pub fn require_inputs(
         &mut self,
         scoped: &mut super::Scoped,
-        check: impl FnMut(&super::Leg) -> Result<usize, String>,
+        check: impl FnMut(&super::Leg, bool) -> Result<usize, String>,
         admit: impl FnMut(&super::Leg),
     ) {
         let revision = self.delta().revision;
@@ -180,7 +180,7 @@ mod tests {
         let (mut filtered, _, _) = one_take(10);
         let full_batch = one_take(10).0.menus.remove(0);
         let full = &full_batch;
-        filtered.require_inputs(|_| Err("stale".into()), |_| {});
+        filtered.require_inputs(|_, _| Err("stale".into()), |_| {});
         let empty = &filtered.menus[0];
         assert_eq!(empty.alternatives.len(), 1);
         let mut state = History::default();

@@ -986,7 +986,7 @@ pub(super) mod decision {
         assert!(unfilled.portfolio_upper == Some(Q::zero()));
         let law = unfilled.holding.unwrap();
         assert!(law.support.iter().all(|point| point.fills[0] == [false]));
-        scoped.require_inputs(|_| Err("withdrawn input".into()), |_| {});
+        scoped.require_inputs(|_, _| Err("withdrawn input".into()), |_| {});
         let price = |laws: &CredalSet| assemble(&scoped, &bankroll, laws, &BTreeMap::new()).unwrap();
         let joint = price(&laws);
         assert!(joint.columns.is_empty());

@@ -877,10 +877,10 @@ fn prepare_at(
     let mut next_slot = 0;
     state.menus.require_inputs(
         &mut scoped,
-        |leg| {
+        |leg, joint| {
             let key = (leg.origin.clone(), leg.listing.clone());
             let mut check = |observed: Option<u64>| {
-                times.require_current(&context, &key, observed, leg).map_err(|why| {
+                times.require_current(&context, &key, observed, leg, joint).map_err(|why| {
                     let carrier = match (&leg.quote, books.clocks.continuity(&key)) {
                         (Some(_), _) => "quote",
                         (None, Some(_)) => "connection",
@@ -899,7 +899,7 @@ fn prepare_at(
             if leg.quote.is_some() {
                 return check(None);
             }
-            state.inputs.check(&key, &books, leg.mode.immediate(), leg.side == Side::Buy, check)
+            state.inputs.check(&key, &books, leg.mode.immediate(), leg.side == Side::Buy, joint, check)
         },
         |leg| {
             if !conditional.is_empty() {
@@ -2550,6 +2550,7 @@ impl InputTimes {
         key: &(String, Key),
         observed: Option<u64>,
         leg: &desk::outcome::Leg,
+        joint: bool,
     ) -> Result<(), String> {
         let InputContext { market, books, fixings, dependencies, issued, replacements } = *context;
         let at = issued.monotonic_ns;
@@ -2558,7 +2559,18 @@ impl InputTimes {
             None => observed.ok_or("order lacks a book")?,
         };
         let immediate = leg.quote.is_some() || leg.mode.immediate();
-        current_at(native, at, immediate)?;
+        // A book's own age binds a leg only where a stale book can cost more than the miss:
+        // a quote, and each leg of a simultaneous multi-leg take, where one leg missing leaves
+        // the others unhedged. A lone limit order on a book whose connection is continuous
+        // (a book with no clock has none) at worst goes unfilled; its book's age is the fill
+        // law's latency, and its authority runs from the read. Every observation the leg's
+        // valuation reads (a dependency or a fixing) is still held to its own age below.
+        let aged = leg.quote.is_some() || joint;
+        if aged {
+            current_at(native, at, immediate)?;
+        } else if native > at {
+            return Err("order cites future evidence".into());
+        }
         if leg.quote.is_none() && !leg.mode.immediate() {
             if !self.makers.contains_key(key) {
                 let (bid, ask) = books.touch(market, key).ok_or("maker lacks priced book")?;
@@ -2567,8 +2579,11 @@ impl InputTimes {
             }
             self.makers[key].own(leg.side)?;
         }
+        // A lone leg's window starts at the read, and only its observations can start it
+        // earlier.
+        let start = if aged { native } else { at };
         let current = || -> Result<u64, String> {
-            let mut first = native;
+            let mut first = start;
             let mut cap = u64::MAX;
             if let Some(inputs) = dependencies.get(key) {
                 first = self.oldest(first, inputs, at)?;
@@ -2589,7 +2604,7 @@ impl InputTimes {
             .filter_map(|law| {
                 // The auction reports each invalid guard separately. It
                 // cannot prolong the set of executable authorizations here.
-                let Ok(first) = self.oldest(native, &law.guards, at) else { return None };
+                let Ok(first) = self.oldest(start, &law.guards, at) else { return None };
                 let last = first.checked_add(validity_ns(immediate))?.min(law.valid_until_ns);
                 (last > at).then_some(last)
             }).max();
@@ -5121,7 +5136,7 @@ mod tests {
         let times = InputTimes::at(&folded);
         let mut listings = conditional::Listings::new();
         scoped.require_inputs(
-            |_| Ok(0),
+            |_, _| Ok(0),
             |leg| {
                 listings.entry(leg.listing.clone()).or_default().insert(leg.origin.clone());
             },
@@ -5318,7 +5333,7 @@ mod tests {
         offers[1].legs.push(other.legs[0].clone());
         let mut admitted = 0;
         scoped.require_inputs(
-            |leg| if leg.limit == q(25, 100) { Err("withdrawn".into()) } else { Ok(0) },
+            |leg, _| if leg.limit == q(25, 100) { Err("withdrawn".into()) } else { Ok(0) },
             |_| admitted += 1,
         );
         assert_eq!(admitted, 0);
@@ -5413,6 +5428,68 @@ mod tests {
             assert!(current_at(observed, observed - 1, immediate).is_err());
             assert!(current_at(u64::MAX, u64::MAX, immediate).is_err());
         }
+    }
+
+    /// A lone limit leg on a book whose connection is continuous is never refused for the
+    /// book's age: the age is the fill law's latency, and the leg's authority runs from the read.
+    /// A leg of a simultaneous multi-leg take keeps the book's window, since one leg missing
+    /// leaves the others unhedged. A leg whose book has no clock has no continuity and is refused.
+    #[test]
+    fn a_lone_leg_carries_its_books_age_into_the_law_and_a_joint_leg_does_not() {
+        use desk::outcome::{Leg, Order};
+        use desk::outcome::observation::ConditionalLaw;
+        use exact::name::Scoped as NScoped;
+        use intake::admission::LimitMode;
+
+        let q = |n: u64, d: u64| Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(d).unwrap());
+        let listing_key: Key = (b"kalshi market".to_vec(), b"KX-QUIET".to_vec());
+        let (venue, settlement) = test_binary_venue_and_settlement("kalshi", &listing_key, false, PosQ::one());
+        let mut folded = Folded::default();
+        folded.apply(1, view::Stamp { monotonic_ns: 1, wall_ns: 1 }, &view::Event::BookSnapshot {
+            origin: "kalshi".into(),
+            stream_id: 7,
+            listing: Agreement::of(NScoped::of(b"kalshi market", b"KX-QUIET")),
+            extent: exact::schema::BookExtent::Full,
+            bids: vec![exact::schema::BookLevel { price: q(52, 100), qty: Q::from_u64(50) }],
+            asks: vec![exact::schema::BookLevel { price: q(54, 100), qty: Q::from_u64(50) }],
+            sequence: Some(1),
+        });
+        let books = BookIndex::at(&folded);
+        let key = ("kalshi".to_owned(), listing_key.clone());
+        let observed = books.observed(&key);
+        assert_eq!(observed, Some(1), "the book has its own clock");
+        let leg = Leg::claim(
+            Order {
+                origin: "kalshi".into(), listing: listing_key, side: Side::Buy, mode: LimitMode::IOC,
+                limit: q(54, 100), quantity: Q::from_u64(10), closing: false,
+            },
+            venue,
+            settlement,
+        ).unwrap();
+        let fixings = Fixings::default();
+        let dependencies: BTreeMap<(String, Key), Vec<QuoteGuard>> = BTreeMap::new();
+        let replacements: BTreeMap<(String, Key), Vec<&ConditionalLaw>> = BTreeMap::new();
+        let read = |ns| InputContext {
+            market: &folded.market, books: &books, fixings: &fixings, dependencies: &dependencies,
+            issued: view::Stamp { monotonic_ns: ns, wall_ns: ns }, replacements: &replacements,
+        };
+        let window = validity_ns(true);
+        // Thirty seconds of quiet: fifteen windows past the book's last publication.
+        let late = 1 + window * 15;
+        let mut lone = InputTimes::at(&folded);
+        assert_eq!(lone.require_current(&read(late), &key, observed, &leg, false), Ok(()));
+        assert_eq!(lone.horizons[1], Some((late + window, late + window)), "authority runs from the read");
+        let mut joint = InputTimes::at(&folded);
+        assert_eq!(
+            joint.require_current(&read(late), &key, observed, &leg, true),
+            Err("order evidence expired at decision cut".to_owned()),
+        );
+        let mut fresh = InputTimes::at(&folded);
+        assert_eq!(fresh.require_current(&read(2), &key, observed, &leg, true), Ok(()), "inside its window a joint leg stands");
+        assert_eq!(
+            InputTimes::at(&folded).require_current(&read(late), &key, None, &leg, false),
+            Err("order lacks a book".to_owned()),
+        );
     }
 
     /// An expired input's refusal names its venue, its clock's carrier and how long the clock
