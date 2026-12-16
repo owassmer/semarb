@@ -48,6 +48,25 @@ impl State {
         self.market
     }
 
+    /// Only the owner can establish a run change. Revoke every input
+    /// that needs continuous quotes before accepting the replacement.
+    /// Closed counts and settlement labels already awaiting a fix survive.
+    pub fn replace_market(
+        &mut self,
+        previous: Option<(u64, u64)>,
+        run: u64,
+    ) -> Result<(), String> {
+        if self.market != previous || previous.is_some_and(|(old, _)| old == run) {
+            return Err("prediction market replacement has a different parent or the same run".into());
+        }
+        self.obs.interrupt_market();
+        self.panel.interrupt(self.next);
+        self.fills.interrupt();
+        self.rewards.interrupt();
+        self.market = Some((run, 0));
+        Ok(())
+    }
+
     pub(super) fn market(&mut self, run: u64, end: u64) -> Result<(), String> {
         if self
             .market
@@ -177,4 +196,28 @@ impl State {
             market,
         })
     }
+}
+
+#[test]
+fn market_replacement_binds_the_exact_predecessor_even_after_restore() {
+    let mut state = State::new().unwrap();
+    state.market(3, 14).unwrap();
+    let pinned = state.freeze();
+    assert!(state.replace_market(Some((3, 13)), 5).is_err());
+    assert!(state.replace_market(Some((3, 14)), 3).is_err());
+    assert!(state.market(5, 0).is_err());
+    state.replace_market(Some((3, 14)), 5).unwrap();
+    assert!(state.market(3, 15).is_err());
+    state.market(5, 2).unwrap();
+    let mut bytes = Vec::new();
+    pinned.write_checkpoint(&mut bytes).unwrap();
+    let mut restored = State::read_checkpoint(bytes.as_slice()).unwrap();
+    assert_eq!(restored.market_cursor(), Some((3, 14)));
+    restored.replace_market(Some((3, 14)), 5).unwrap();
+    restored.market(5, 2).unwrap();
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    restored.write_checkpoint(&mut actual).unwrap();
+    state.write_checkpoint(&mut expected).unwrap();
+    assert_eq!(actual, expected);
 }
