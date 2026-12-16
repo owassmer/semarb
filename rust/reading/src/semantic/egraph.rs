@@ -481,7 +481,7 @@ pub enum HyperEdgeKind {
         /// constructions' programs) enters no factor.
         basis: Option<WallAuthority>,
         coords: Vec<CoordSpan>,
-        alternatives: Vec<CredalAlternative>,
+        alternatives: std::sync::Arc<[CredalAlternative]>,
     },
     /// A wall over claims' own resolutions (an event's exclusivity, a combination over its legs),
     /// as a declaration or a compiled structure states it.
@@ -581,7 +581,7 @@ impl HyperEdge {
                     return Err("a reading with no alternative program".into());
                 }
                 let mut total = Q::zero();
-                for alt in alternatives {
+                for alt in alternatives.iter() {
                     if alt.weight.is_negative() {
                         return Err(format!("negative credal weight on `{}`", alt.label));
                     }
@@ -1781,7 +1781,7 @@ fn hash_edge(h: &mut Sha256, edge: &HyperEdge) -> Result<(), String> {
             for c in coords {
                 update_span_hash(h, c);
             }
-            for alt in alternatives {
+            for alt in alternatives.iter() {
                 hash_str(h, &alt.label);
                 hash_q(h, &alt.weight);
                 hash_graph(h, &alt.program)?;
@@ -3561,11 +3561,11 @@ mod tests {
                     evidence: vec!["payoff".into()],
                 }),
                 coords: vec![observation.clone(), slot.clone()],
-                alternatives: vec![CredalAlternative {
+                alternatives: std::sync::Arc::from([CredalAlternative {
                     label: "only".into(),
                     weight: Q::one(),
                     program: Program::new(above_strike()),
-                }],
+                }]),
             },
         }
     }

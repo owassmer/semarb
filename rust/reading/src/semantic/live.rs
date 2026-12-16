@@ -131,12 +131,30 @@ impl Hash for FamilyKey {
 
 type Ancestors = Arc<[view::Key]>;
 
+/// One name for a construction across its issuer, family and trial indices.
+/// Compare the complete text even when different families supply the same name.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Label(Arc<String>);
+
+impl std::borrow::Borrow<str> for Label {
+    fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
 /// One declared text of the listings of one form: the digest of their construction and
 /// agreements, the text's parameter, and which of a listing's texts of that parameter it is.
 type TextFamily = ([u8; 32], String, usize);
 /// Per text family of a listing, the spans of its fills at the slots that do not name the
 /// observation (none where its text is held unaligned).
 type Signature = BTreeMap<TextFamily, Option<Vec<Range<usize>>>>;
+
+fn exclusions<'a>(signature: &'a Signature, key: &TextFamily) -> Option<&'a [Range<usize>]> {
+    match signature.get(key) {
+        Some(entry) => entry.as_deref(),
+        None => Some(&[]),
+    }
+}
 
 struct Verbatim {
     key: String,
@@ -338,7 +356,17 @@ enum Slot {
     Word(usize),
 }
 
-type Applicable = BTreeMap<String, BTreeMap<Vec<Slot>, Vec<Program>>>;
+/// One exact ordered candidate sequence per issuer and slot-alias layout.
+/// Pool changes discard the cache. Outstanding settlement predictions and
+/// graph edges retain their own immutable snapshots. A reader that weighs
+/// the claim can depend on its text and never consumes the uniform weights.
+#[derive(Default)]
+struct Candidates {
+    programs: Arc<[Program]>,
+    uniform: std::sync::OnceLock<Arc<[CredalAlternative]>>,
+}
+
+type Applicable = BTreeMap<String, BTreeMap<Vec<Slot>, Arc<Candidates>>>;
 
 /// A coordinate the governing text writes: the parameter, its value, and the span that writes
 /// it (a number's first numeral, an outcome's own text).
@@ -426,12 +454,15 @@ impl Read {
     fn construction(&self, written: &[Written]) -> String {
         let terms: Vec<String> = self.terms.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let names: Vec<&str> = written.iter().map(|(k, _, _)| k.as_str()).collect();
-        format!(
-            "{} | {} | writes {}",
-            self.pool,
-            terms.join(", "),
-            names.join(", ")
-        )
+        let terms = terms.join(", ");
+        let names = names.join(", ");
+        let mut label = String::with_capacity(self.pool.len() + terms.len() + names.len() + " |  | writes ".len());
+        label.push_str(&self.pool);
+        label.push_str(" | ");
+        label.push_str(&terms);
+        label.push_str(" | writes ");
+        label.push_str(&names);
+        label
     }
 
     /// The listing's coordinates: its observation, and the span writing each number.
@@ -1108,9 +1139,9 @@ impl Listed {
         &self,
         pools: &BTreeMap<String, Vec<(Program, usize)>>,
         cache: &mut Applicable,
-    ) -> Result<Vec<Program>, String> {
+    ) -> Result<Arc<Candidates>, String> {
         let Some(pool) = pools.get(&self.read.pool) else {
-            return Ok(Vec::new());
+            return Ok(Arc::default());
         };
         let mut seen = BTreeMap::new();
         let aliases = self.written.iter().map(|(_, coordinate, span)| {
@@ -1138,8 +1169,12 @@ impl Listed {
                 programs.push(program.clone());
             }
         }
-        by_slots.insert(aliases, programs.clone());
-        Ok(programs)
+        let candidates = Arc::new(Candidates {
+            programs: programs.into(),
+            uniform: std::sync::OnceLock::new(),
+        });
+        by_slots.insert(aliases, Arc::clone(&candidates));
+        Ok(candidates)
     }
 
     /// A program's edges over its texts, where the program reads only what its texts write.
@@ -1588,7 +1623,7 @@ pub struct SystemOne {
     hidden: BTreeMap<ClaimKey, Ancestors>,
     cohorts: BTreeMap<Ancestors, BTreeSet<ClaimKey>>,
     inheritors: BTreeMap<view::Key, BTreeSet<Ancestors>>,
-    constructions: BTreeMap<String, Construction>,
+    constructions: BTreeMap<Label, Construction>,
     decision: DecisionCensus,
     recount: BTreeSet<String>,
     authority_counts: BTreeMap<String, (u64, u64)>,
@@ -1649,7 +1684,7 @@ pub struct SystemOne {
     /// The reader's weights, by the layers read and the alternatives weighed.
     weighed: BTreeMap<String, Vec<Q>>,
     /// The constructions of each issuer.
-    pools: BTreeMap<String, BTreeSet<String>>,
+    pools: BTreeMap<String, BTreeSet<Label>>,
     /// Every distinct program each issuer pays by, with how many of its constructions hold it:
     /// kept as constructions' programs change, never recounted from them.
     pool_programs: BTreeMap<String, Vec<(Program, usize)>>,
@@ -1673,7 +1708,7 @@ pub struct SystemOne {
     naming: BTreeMap<(String, String), Readers>,
     /// The programs each listing was read as at tick zero, among its issuer's, before anything
     /// settled it.
-    at_tick_zero: BTreeMap<ClaimKey, Vec<Program>>,
+    at_tick_zero: BTreeMap<ClaimKey, Arc<[Program]>>,
     /// For each issuer: settled listings once read at tick zero, and how many settled on an
     /// award none of the programs they were read as pays.
     tick_zero: BTreeMap<String, (u64, u64)>,
@@ -1746,7 +1781,8 @@ struct Family {
     members: BTreeSet<ClaimKey>,
     // A single distinct value cannot witness two pairs. When a second appears,
     // build the full witness counts once, including earlier counterexamples.
-    first: BTreeMap<String, Q>,
+    // The first vector itself is the witness until a distinct vector arrives.
+    first: Option<BTreeMap<String, Q>>,
     varying: BTreeSet<String>,
     pairs: BTreeMap<(String, Declared), Occurrences>,
     support: BTreeMap<Place, usize>,
@@ -1797,17 +1833,27 @@ impl Family {
         let before: Vec<_> = self.words.keys().cloned().collect();
         let mut activate = BTreeSet::new();
         if add && !self.scalars.as_ref().is_some_and(|last| Arc::ptr_eq(last, &read.scalars)) {
-            self.scalars = Some(Arc::clone(&read.scalars));
-            for (name, value) in read.scalars.iter() {
-                if self.varying.contains(name) {
-                    continue;
-                }
-                if let Some(first) = self.first.get(name) {
-                    if first != value {
-                        activate.insert(name.clone());
+            if let Some(last) = self.scalars.replace(Arc::clone(&read.scalars)) {
+                let first = self.first.get_or_insert_with(|| last.iter().cloned().collect());
+                for (name, value) in read.scalars.iter() {
+                    if self.varying.contains(name) {
+                        continue;
                     }
-                } else {
-                    self.first.insert(name.clone(), value.clone());
+                    if let Some(prior) = first.get(name) {
+                        if prior != value {
+                            activate.insert(name.clone());
+                        }
+                    } else {
+                        first.insert(name.clone(), value.clone());
+                    }
+                }
+            } else {
+                // Stable name order puts all repeats together. Every unequal
+                // run already activates its field on the first declaration.
+                for pair in read.scalars.windows(2) {
+                    if pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1 {
+                        activate.insert(pair[0].0.clone());
+                    }
                 }
             }
         }
@@ -1991,7 +2037,7 @@ impl SystemOne {
     pub fn constructions(&self) -> impl Iterator<Item = (&str, usize)> {
         self.constructions
             .iter()
-            .map(|(name, c)| (name.as_str(), c.members.len()))
+            .map(|(name, c)| (name.0.as_str(), c.members.len()))
     }
 
     /// What the fold holds, by structure: how many entries each holds and their bytes, programs
@@ -2018,7 +2064,7 @@ impl SystemOne {
             held.extend(own.iter().map(|(a, b)| (*a, *b)));
             out.insert(name, (named, own.values().sum()));
         };
-        entry("tick-zero programs kept per listing", &mut self.at_tick_zero.values().flatten());
+        entry("tick-zero programs kept per listing", &mut self.at_tick_zero.values().flat_map(|c| c.iter()));
         entry("pool programs", &mut self.pool_programs.values().flatten().map(|(g, _)| g));
         entry("reading alternatives in the graph", &mut self.graph.reading_programs());
         entry(
@@ -2221,7 +2267,7 @@ impl SystemOne {
             }
         }
         for name in std::mem::take(&mut self.changed_trials) {
-            if let Some(c) = self.constructions.get(&name) {
+            if let Some(c) = self.constructions.get(name.as_str()) {
                 for member in &c.members {
                     if let Some(listed) = self.listings.get(member) {
                         scope.insert(listed.read.clause()?);
@@ -3221,10 +3267,10 @@ impl SystemOne {
             self.changing(&construction);
             let pool = self.pools.entry(read.pool.clone()).or_default();
             if !pool.contains(construction.as_str()) {
-                pool.insert(construction.as_ref().clone());
+                pool.insert(Label(Arc::clone(&construction)));
             }
             if !self.constructions.contains_key(construction.as_str()) {
-                self.constructions.insert(construction.as_ref().clone(), Construction {
+                self.constructions.insert(Label(Arc::clone(&construction)), Construction {
                     form_prefix: Sha256::new().chain_update(construction.as_bytes()).chain_update([0]),
                     pool: read.pool.clone(),
                     space: None,
@@ -3410,7 +3456,7 @@ impl SystemOne {
                         l.determined = None;
                     }
                     self.changing(&construction);
-                    if let Some(c) = self.constructions.get_mut(&construction) {
+                    if let Some(c) = self.constructions.get_mut(construction.as_str()) {
                         c.trials.remove(&(Record(record), claim.clone()));
                         c.failures.remove(&claim);
                     }
@@ -3445,7 +3491,7 @@ impl SystemOne {
                 if self.observed.determined(&claim, value, places) {
                     // Its group reads another fixing, or its first: every listing of its
                     // construction is stated again, with the observation that fixing names.
-                    if let Some(c) = self.constructions.get(&construction) {
+                    if let Some(c) = self.constructions.get(construction.as_str()) {
                         for member in &c.members {
                             if let Some(l) = self.listings.get(member) {
                                 touched.insert(l.read.clause()?);
@@ -3459,7 +3505,7 @@ impl SystemOne {
         self.validate_declaration(&claim, &mut touched)?;
         let c = self
             .constructions
-            .get_mut(&construction)
+            .get_mut(construction.as_str())
             .ok_or("a listing's construction not held")?;
         if let Some((record, _, _)) = &previous {
             c.trials.remove(&(Record(record.clone()), claim.clone()));
@@ -3527,7 +3573,7 @@ impl SystemOne {
                 }
                 // Its issuer's tick-zero readings are among its programs: restated where this
                 // changed which programs those are.
-                let now: Vec<Program> = match self.constructions.get(&construction) {
+                let now: Vec<Program> = match self.constructions.get(construction.as_str()) {
                     Some(c) => c.programs().to_vec(),
                     None => Vec::new(),
                 };
@@ -3765,7 +3811,8 @@ impl SystemOne {
         let Some(listed) = self.listings.get(claim) else {
             return Ok(());
         };
-        let programs = listed.applicable(&self.pool_programs, &mut self.applicable)?;
+        let candidates = listed.applicable(&self.pool_programs, &mut self.applicable)?;
+        let programs = &candidates.programs;
         let compatible: Vec<bool> = programs.iter().map(|g| pays(g, trial)).collect();
         // classified(wire_fact): a choice is between two alternatives at least
         if programs.len() < 2 || !compatible.contains(&true) || !compatible.contains(&false) {
@@ -3779,7 +3826,7 @@ impl SystemOne {
         }
         .distinguishing()?;
         let taught = Taught {
-            programs,
+            programs: programs.to_vec(),
             layers: listed.layers(),
             slots: listed.slots()?,
             bodies: listed.bodies(),
@@ -3867,7 +3914,7 @@ impl SystemOne {
             };
             let now = kept_spans(family.and_then(|f| f.fills(m)), observing);
             if let Some(signed) = self.verbatim_signed.get_mut(m) {
-                if signed.signature.get(key) == Some(&now) {
+                if exclusions(&signed.signature, key) == now.as_deref() {
                     continue;
                 }
                 // A later change in this receipt can restore this text. Check
@@ -3957,14 +4004,15 @@ impl SystemOne {
         let mut signature = Signature::new();
         for (family, _) in &texts {
             if self.whole_text.get(family).is_some_and(|ids| ids.contains(claim)) {
-                signature.insert(family.clone(), Some(Vec::new()));
                 continue;
             }
             let kept = kept_spans(
                 self.aligned.family(family).and_then(|f| f.fills(claim)),
                 self.observing.get(family),
             );
-            signature.insert(family.clone(), kept);
+            if !kept.as_ref().is_some_and(Vec::is_empty) {
+                signature.insert(family.clone(), kept);
+            }
         }
         if let Some(key) = self.verbatim_of.get(claim) {
             if self.verbatim_signed.get(claim).is_some_and(|old| old.signature == signature) {
@@ -3977,7 +4025,7 @@ impl SystemOne {
             key.update(family.1.len().to_le_bytes());
             key.update(family.1.as_bytes());
             key.update(family.2.to_le_bytes());
-            match &signature[&family] {
+            match exclusions(&signature, &family) {
                 Some(fills) => {
                     let bytes = text.as_bytes();
                     let mut at = 0;
@@ -4091,7 +4139,7 @@ impl SystemOne {
         // leaves every candidate program intact. Publish the count separately.
         for name in std::mem::take(&mut self.recount) {
             let kind = construction_kind(&name);
-            if let Some(c) = self.constructions.get(&name) {
+            if let Some(c) = self.constructions.get(name.as_str()) {
                 self.decision.account(c, true);
                 let trials = u64::try_from(c.trials.len()).map_err(|_| "a trial count")?;
                 if trials > 0 {
@@ -4151,18 +4199,19 @@ impl SystemOne {
         // Otherwise, at tick zero, every program its issuer pays by that reads only what its
         // texts write: credal, one choice for its construction, counted on its issuer's settled
         // tick-zero readings.
+        let mut uniform = None;
         let (programs, shared, basis, tick_zero): (
-            Vec<Program>,
+            Arc<[Program]>,
             Option<String>,
             Option<WallAuthority>,
             bool,
         ) = match (&listed.binding.declared, validated) {
             (Some((program, authority)), true) => {
-                (vec![program.clone()], None, Some(authority.clone()), false)
+                (Arc::from([program.clone()]), None, Some(authority.clone()), false)
             }
             (Some(_), false) | (None, true | false) => match construction {
                 Some(c) if !c.programs().is_empty() => (
-                    c.programs().to_vec(),
+                    Arc::from(c.programs()),
                     Some(listed.construction.as_ref().clone()),
                     Some(WallAuthority::Inferred {
                         reader_version: self.version.clone(),
@@ -4191,8 +4240,13 @@ impl SystemOne {
                         }
                         Some(_) | None => None,
                     };
+                    let candidates = listed.applicable(&self.pool_programs, &mut self.applicable)?;
+                    let programs = Arc::clone(&candidates.programs);
+                    if self.reader.is_none() {
+                        uniform = Some(candidates);
+                    }
                     (
-                        listed.applicable(&self.pool_programs, &mut self.applicable)?,
+                        programs,
                         Some(listed.construction.as_ref().clone()),
                         basis,
                         true,
@@ -4206,7 +4260,7 @@ impl SystemOne {
         // Declared and induced programs must bind even when no reader weighs them.
         if !tick_zero {
             let offered = listed.offered();
-            for program in &programs {
+            for program in programs.iter() {
                 if let Some(missing) = program.ports().iter().find(|port| !offered.contains_key(**port)) {
                     return Err(format!("{} {} lacks program input {missing}", claim.registry, claim.code));
                 }
@@ -4228,7 +4282,24 @@ impl SystemOne {
             }
             hex(&h.finalize().into())
         });
-        let (weights, weigher, weighed) = self.weights(claim, &programs)?;
+        let (alternatives, weighed) = if let Some(held) = uniform.as_ref().and_then(|c| c.uniform.get()) {
+            (Arc::clone(held), (programs.len() > 1).then_some(false))
+        } else {
+            let (weights, weigher, weighed) = self.weights(claim, &programs)?;
+            let alternatives: Arc<[CredalAlternative]> = programs.iter().cloned()
+                .zip(weights)
+                .enumerate()
+                .map(|(i, (program, weight))| CredalAlternative {
+                    label: format!("{weigher} reading {i}"),
+                    weight,
+                    program,
+                })
+                .collect();
+            if let Some(candidates) = uniform {
+                candidates.uniform.get_or_init(|| Arc::clone(&alternatives));
+            }
+            (alternatives, weighed)
+        };
         self.reading_kind.insert(claim.clone(), (tick_zero, weighed));
         if tick_zero && undetermined {
             self.at_tick_zero.insert(claim.clone(), programs.clone());
@@ -4245,16 +4316,7 @@ impl SystemOne {
                 construction: shared,
                 basis,
                 coords: coords.clone(),
-                alternatives: programs
-                    .into_iter()
-                    .zip(weights)
-                    .enumerate()
-                    .map(|(i, (program, weight))| CredalAlternative {
-                        label: format!("{weigher} reading {i}"),
-                        weight,
-                        program,
-                    })
-                    .collect(),
+                alternatives,
             },
         });
         let Some(listed) = self.listings.get(claim) else {
@@ -4686,6 +4748,15 @@ mod tests {
         listing.params.push(scalar);
         let duplicate = read(&view, &listing, &mut last, &mut ids).unwrap();
         assert!(duplicate != original);
+        let distinct = duplicate.scalars.windows(2).find(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
+            .expect("two distinct values of the same recorded field");
+        let mut family = Family::default();
+        family.tally(&duplicate, true, &BTreeMap::new());
+        assert!(family.first.is_none());
+        assert!(family.varying.contains(&distinct[0].0));
+        family.tally(&original, true, &BTreeMap::new());
+        assert!(family.first.is_some());
+        assert!(family.varying.contains(&distinct[0].0));
         assert!(duplicate == read(&view, &listing, &mut None, &mut ids).unwrap());
         listing.params.push(instant);
         let mixed = read(&view, &listing, &mut last, &mut ids).unwrap();
@@ -4889,11 +4960,38 @@ mod tests {
             .map(|l| l.read.clause()).collect::<Result<_, _>>()?;
         assert_eq!(expected.len(), 2);
         let mut changed = BTreeSet::new();
-        one.pool_programs.insert(pool.clone(), vec![(numeric.clone(), 1)]);
+        one.pool_programs.remove(&pool);
+        one.applicable.remove(&pool);
+        one.pool_shift(&pool, &[], std::slice::from_ref(&numeric));
         one.changed_readings(&pool, &[], &mut changed)?;
         assert!(changed == expected);
+        let mut readings = Vec::new();
+        let mut predictions = Vec::new();
+        let keys: Vec<_> = one.listings.keys().cloned().collect();
+        for key in &keys {
+            one.listings.get_mut(key).expect("bucket").binding.declared = None;
+            let mut edges = Vec::new();
+            one.edges_of(key, &mut edges, None)?;
+            for edge in edges {
+                if let HyperEdgeKind::NormativeReading { alternatives, .. } = edge.kind {
+                    assert_eq!(alternatives.len(), 1);
+                    assert!(alternatives[0].program == numeric && alternatives[0].weight == Q::one());
+                    readings.push(alternatives);
+                    predictions.push(Arc::clone(&one.at_tick_zero[key]));
+                }
+            }
+        }
+        assert_eq!(readings.len(), 2);
+        assert!(Arc::ptr_eq(&readings[0], &readings[1]));
+        assert!(Arc::ptr_eq(&predictions[0], &predictions[1]));
         changed.clear();
-        one.pool_programs.insert(pool.clone(), Vec::new());
+        one.pool_shift(&pool, std::slice::from_ref(&numeric), &[]);
+        for key in &keys {
+            let mut edges = Vec::new();
+            one.edges_of(key, &mut edges, None)?;
+            assert!(edges.iter().all(|edge| !matches!(edge.kind, HyperEdgeKind::NormativeReading { .. })));
+        }
+        assert!(readings[0][0].program == numeric && predictions[0][0] == numeric);
         one.changed_readings(&pool, &[numeric], &mut changed)?;
         assert!(changed == expected);
         Ok(())
