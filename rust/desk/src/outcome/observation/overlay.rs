@@ -115,10 +115,13 @@ impl Head {
         // Keep small drains inline. On a burst, one worker owns the
         // same fold and receives the same order while intake verifies
         // immutable depth and the other consumers observe prints. At
-        // most one full chunk is queued. The read never outlives this
+        // most QUEUED full chunks wait. The read never outlives this
         // scope, including on a failed intake or publication.
         // classified(measured_machine): amortize the worker handoff over a compact batch.
         const CHUNK: usize = 256;
+        // classified(measured_machine): on the 083936 burst this keeps
+        // both siblings busy with at most 8,192 queued observations.
+        const QUEUED: usize = 32;
         let (overlaid, batch) = std::thread::scope(|scope| {
             let mut inline = Some(&mut *self);
             let mut worker = None;
@@ -129,7 +132,7 @@ impl Head {
                     if pending.len() == CHUNK {
                         let (tx, _) = worker.get_or_insert_with(|| {
                             let head = inline.take().expect("single forecast owner");
-                            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<ForecastChange>>(1);
+                            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<ForecastChange>>(QUEUED);
                             (tx, scope.spawn(move || head.forecasts(rx.into_iter().flatten())))
                         });
                         let full = std::mem::replace(&mut pending, Vec::with_capacity(CHUNK));
