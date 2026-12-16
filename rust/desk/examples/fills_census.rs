@@ -50,7 +50,7 @@ fn main() -> Result<(), String> {
         if env.seq.0 % every == 0 {
             let (mut labels, mut whole, mut paid_l, mut paid_w, mut unp_l, mut unp_w) =
                 (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-            for count in fills.kinds.values() {
+            for count in fills.kinds().values() {
                 labels += count.labels;
                 whole += count.whole;
                 paid_l += count.paid_labels;
@@ -63,7 +63,7 @@ fn main() -> Result<(), String> {
                 env.seq.0,
                 env.stamp.wall_ns,
                 fills.unmeasured,
-                fills.kinds.len(),
+                fills.kinds().len(),
                 labels,
                 whole,
                 paid_w,
@@ -84,7 +84,7 @@ fn main() -> Result<(), String> {
     // The kinds with the most orders counted, and the least a whole fill of each can be at a
     // thousandth of risk.
     let mut top: Vec<(&desk::outcome::fills::Kind, &desk::outcome::fills::Count)> =
-        fills.kinds.iter().collect();
+        fills.kinds().iter().collect();
     top.sort_by_key(|(_, c)| std::cmp::Reverse(c.labels));
     let alpha = exact::num::Q::from_u64_ratio(
         exact::num::Sign::Pos,

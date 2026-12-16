@@ -140,13 +140,24 @@ impl FillLaws {
 pub(super) struct Cached {
     pub seen: bool,
     inputs: Inputs,
+    support: super::Support,
+    checked: std::sync::Weak<super::Statistics>,
     orders: BatchId,
     pub segment: Arc<Segment>,
 }
 
 impl Cached {
-    pub fn matches(&self, menu: &Menu, inputs: &Inputs) -> bool {
-        self.inputs == *inputs && self.orders.ptr_eq(&menu.alternatives.identity())
+    pub(super) fn matches(&mut self, menu: &Menu, inputs: &Inputs, statistics: &Arc<super::Statistics>) -> bool {
+        if self.inputs != *inputs || !self.orders.ptr_eq(&menu.alternatives.identity()) {
+            return false;
+        }
+        if !std::ptr::eq(self.checked.as_ptr(), Arc::as_ptr(statistics)) {
+            if !self.support.current(statistics) {
+                return false;
+            }
+            self.checked = Arc::downgrade(statistics);
+        }
+        true
     }
 }
 
@@ -199,10 +210,13 @@ impl Inputs {
         })
     }
 
-    pub fn bind(self, menu: &Menu, segment: Arc<Segment>, seen: bool) -> Cached {
+    pub(super) fn bind(self, menu: &Menu, segment: Arc<Segment>, seen: bool,
+        support: super::Support, statistics: &Arc<super::Statistics>) -> Cached {
         Cached {
             seen,
             inputs: self,
+            support,
+            checked: Arc::downgrade(statistics),
             orders: menu.alternatives.identity(),
             segment,
         }
