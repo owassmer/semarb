@@ -836,7 +836,7 @@ pub(super) fn publish(
     let outputs = if input.contingent.is_empty() {
         BTreeMap::new()
     } else {
-        dependents(input.credal.base_settlement())
+        dependents(input.credal.base_combinations())
     };
     let mut branches = Vec::new();
     let mut work = Vec::new();
