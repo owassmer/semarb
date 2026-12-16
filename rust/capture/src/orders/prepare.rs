@@ -561,8 +561,16 @@ impl Slot {
         wire.rights = Some(Arc::clone(&rights));
         let mut exercise = self.template.lock().unwrap().clone();
         Arc::make_mut(&mut exercise).request.deadline_monotonic_ns = wire.deadline_monotonic_ns;
+        use view::encoding::Encoded;
+        let mut checkpoint = Vec::new();
+        folded.view.encode(&mut checkpoint);
+        let restored = view::Folded {
+            view: decode_all(&checkpoint).expect("cold custody checkpoint"),
+            market: folded.market.clone(),
+        };
+        wire.funding = None;
         let cold = |pending: &[PendingIntent]| {
-            check_admission(folded, pending, &wire, &local, None, Some(&mut None))
+            check_admission(&restored, pending, &wire, &local, None, Some(&mut None))
         };
         let live = |pending: &[PendingIntent]| {
             self.activate(&exercise, Arc::clone(&rights), pending, folded.view.cut_u64(), &local, None)
