@@ -371,9 +371,15 @@ pub struct SharedResourceKey {
 
 
 
-fn invert_canonical_code(code: &str, rule: &SharedBookMirrorRule) -> Option<String> {
+impl SharedBookMirrorRule {
+    pub(crate) fn alias_code(&self, code: &str) -> Option<String> {
+        mirror_code(code, &self.canonical_suffix, &self.mirror_suffix)
+    }
+}
+
+fn mirror_code(code: &str, from: &str, to: &str) -> Option<String> {
     let bytes = code.as_bytes();
-    let msuf = rule.mirror_suffix.as_bytes();
+    let msuf = from.as_bytes();
     if bytes.len() <= msuf.len() {
         return None;
     }
@@ -384,7 +390,7 @@ fn invert_canonical_code(code: &str, rule: &SharedBookMirrorRule) -> Option<Stri
         Ok(s) => s,
         Err(_) => return None,
     };
-    Some(format!("{prefix}{}", rule.canonical_suffix))
+    Some(format!("{prefix}{to}"))
 }
 
 
@@ -2458,6 +2464,7 @@ impl View {
         }
         match self.liquidity_reservations.get(&key) {
             Some(existing) if existing != &reservation => {
+                self.bindings.depth_changed();
                 self.liquidity_reservation_conflicts.insert(key.clone());
                 Err(crate::liquidity::LiquidityReservationConflict { key })
             }
@@ -7340,7 +7347,7 @@ impl View {
             let VenueTermRule::SharedBookMirror(rule) = &record.rule else {
                 continue;
             };
-            let Some(canonical) = invert_canonical_code(code, rule) else {
+            let Some(canonical) = mirror_code(code, &rule.mirror_suffix, &rule.canonical_suffix) else {
                 continue;
             };
             let Some(specificity) = scope_specificity(&record.scope, None, &ctx) else {

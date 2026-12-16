@@ -103,6 +103,15 @@ impl View {
             return;
         };
         let refused = row.definitively_refused(self, key);
+        if !refused && release.is_none() && (!self.open_reserves.contains_key(key)
+            || row.uses.iter().any(|usage| usage.invalid_reason(key).is_some()))
+        {
+            self.bindings.depth_changed();
+        }
+        for usage in &row.uses {
+            self.bindings.book_changed(&usage.native.origin, &usage.native.listing);
+            self.bindings.book_changed(&usage.resource.origin, &usage.resource.canonical_listing);
+        }
         if let Some(index) = self.reservation_index.get_mut() {
             index.classify(key, row, refused, release);
         }

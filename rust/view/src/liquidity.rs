@@ -425,6 +425,10 @@ pub struct OrderReach {
 
 type Scope = BTreeMap<String, BTreeMap<Key, (Agreement, Option<OrderReach>)>>;
 
+mod prepared;
+pub use prepared::PreparedBook;
+use prepared::BookPlan;
+
 mod index;
 pub use index::{DepthIndex, MenuChanges, PortfolioInventory};
 pub(crate) use index::DepthEvents;
@@ -496,6 +500,7 @@ impl LiquidityInventory {
                 scope.entry(venue.clone()).or_default().insert(key.clone(), (listing.clone(), None));
             }
         }
+        Self::include_resting(view, &mut scope);
         Self::compile(view, market, at, Some(&scope), &mirrors)
     }
 
@@ -524,14 +529,23 @@ impl LiquidityInventory {
                 .and_modify(|(_, total)| accumulate(total, &reach))
                 .or_insert((listing, reach));
         }
+        Self::include_resting(view, &mut scope);
+        scope
+    }
+
+    fn include_resting(view: &View, scope: &mut Scope) {
         for resting in view.resting_orders() {
-            if let Some((_, reach)) = scope.get_mut(&resting.key.0)
-                .and_then(|books| books.get_mut(&scoped_key(resting.listing.id())))
+            let origin = resting.key.0;
+            let key = scoped_key(resting.listing.id());
+            // A maker order can occupy an inverse book even if its submission
+            // took no depth and hence supplied no native reservation uses.
+            if scope.get(&origin).is_some_and(|books| books.contains_key(&key))
+                || view.structural_venue_terms_for(&origin)
+                    .any(|term| matches!(term.rule, VenueTermRule::SharedBookMirror(_)))
             {
-                *reach = None;
+                scope.entry(origin).or_default().insert(key, (resting.listing, None));
             }
         }
-        scope
     }
 
     /// Public discovery has no account, reservation, word or funding inputs.
@@ -573,13 +587,6 @@ impl LiquidityInventory {
                 )
                 .collect(),
         };
-        let mut resources: BTreeMap<NativeRouteKey, PendingResource> = BTreeMap::new();
-        let mut routes: BTreeMap<NativeRouteKey, PendingRoute> = BTreeMap::new();
-        // A book is evidence by its observation; what governs a listing is its declaration
-        // lineage, shared across every capacity and route the book backs.
-        let mut canonical_records: BTreeMap<BookObservation, Arc<[Mag]>> = BTreeMap::new();
-        let mut conflicting_resources = BTreeSet::new();
-        let mut conflicting_routes = BTreeSet::new();
         if scope.is_none() {
             for cell in market.cells() {
                 let Some(book) = &cell.book else {
@@ -595,13 +602,13 @@ impl LiquidityInventory {
                 }
             }
         }
-        for origin in origins {
-            if view.is_in_maintenance(&origin) {
-                continue;
+        let plans = origins.iter().filter_map(|origin| {
+            if view.is_in_maintenance(origin) {
+                return None;
             }
             let has_mirrors = mirror_origins.contains(origin.as_str());
             let candidates: Box<dyn Iterator<Item = Listing> + '_> = if let Some(selected) = scope {
-                Box::new(selected[&origin].values().filter_map(|(id, _)| view.listing(id)))
+                Box::new(selected[origin].values().filter_map(|(id, _)| view.listing(id)))
             } else if has_mirrors {
                 Box::new(view.resolved_listings())
             } else {
@@ -609,26 +616,43 @@ impl LiquidityInventory {
                     market
                         .cells()
                         .iter()
-                        .filter(|cell| cell.book.is_some() && cell.origin == origin)
+                        .filter(move |cell| cell.book.is_some() && &cell.origin == origin)
                         .filter_map(|cell| view.listing(&cell.listing)),
                 )
             };
-            for listing in candidates {
-                if retired(view, &origin, &listing, at) {
-                    continue;
-                }
-                let binding = if has_mirrors {
-                    view.shared_book_mirror_binding(&origin, &listing.agreement, at)
-                } else {
-                    Ok(None)
-                };
-                let mirror = match binding {
-                    Ok(binding) => binding.map(Arc::new),
+            let candidates = candidates.filter_map(move |listing| {
+                BookPlan::resolve(view, origin, listing, at, has_mirrors, Some(market))
+            });
+            Some((origin.clone(), has_mirrors, candidates))
+        });
+        Self::assemble(market, scope, inventory, plans)
+    }
+
+    fn assemble<I, P>(
+        market: &Market, scope: Option<&Scope>, mut inventory: Self,
+        plans: impl IntoIterator<Item = (String, bool, I)>,
+    ) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: std::borrow::Borrow<BookPlan>,
+    {
+        let mut resources: BTreeMap<NativeRouteKey, PendingResource> = BTreeMap::new();
+        let mut routes: BTreeMap<NativeRouteKey, PendingRoute> = BTreeMap::new();
+        // A book is evidence by its observation; what governs a listing is its declaration
+        // lineage, shared across every capacity and route the book backs.
+        let mut canonical_records: BTreeMap<BookObservation, Arc<[Mag]>> = BTreeMap::new();
+        let mut conflicting_resources = BTreeSet::new();
+        let mut conflicting_routes = BTreeSet::new();
+        for (origin, has_mirrors, candidates) in plans {
+            for candidate in candidates {
+                let listing = candidate.borrow();
+                let mirror = match &listing.binding {
+                    Ok(binding) => binding.clone(),
                     Err(error) => {
                         inventory.obligations.push(LiquidityObligation {
                             origin: origin.clone(),
                             listing: listing.agreement.clone(),
-                            kind: LiquidityObligationKind::GoverningRule { error },
+                            kind: LiquidityObligationKind::GoverningRule { error: error.clone() },
                             records: listing.records.clone(),
                         });
                         continue;
@@ -652,14 +676,7 @@ impl LiquidityInventory {
                     }
                     continue;
                 };
-                let canonical_alias;
-                let canonical = if mirror.is_some() {
-                    canonical_alias = view.listing(canonical_listing);
-                    canonical_alias.as_ref()
-                } else {
-                    Some(&listing)
-                };
-                let Some(canonical) = canonical else {
+                let Some(canonical) = listing.authority_records() else {
                     inventory.obligations.push(LiquidityObligation {
                         origin: origin.clone(),
                         listing: canonical_listing.clone(),
@@ -668,7 +685,7 @@ impl LiquidityInventory {
                     });
                     continue;
                 };
-                if retired(view, &origin, canonical, at) {
+                if listing.authority_retired {
                     continue;
                 }
                 inventory.eligible_books.insert(
@@ -683,7 +700,7 @@ impl LiquidityInventory {
                 };
                 let authority_records = canonical_records
                     .entry(observation.as_ref().clone())
-                    .or_insert_with(|| Arc::from(canonical.records.clone()))
+                    .or_insert_with(|| Arc::from(canonical))
                     .clone();
                 let records: Arc<[Mag]> = if mirror.is_none() {
                     authority_records.clone()
@@ -1031,6 +1048,21 @@ fn cap_use(
     })
 }
 
+impl RecordedRouteUse {
+    pub(crate) fn invalid_reason(&self, key: &ReserveKey) -> Option<ReservationBindingReason> {
+        if self.quantity.is_negative() {
+            return Some(ReservationBindingReason::InvalidQuantity);
+        }
+        if self.native.origin != key.0
+            || self.observation.origin != self.resource.origin
+            || self.observation.listing != self.resource.canonical_listing
+        {
+            return Some(ReservationBindingReason::ResourceChanged);
+        }
+        None
+    }
+}
+
 fn bind_reservation_uses_into(
     key: &ReserveKey,
     reservation: &RecordedLiquidityReservation,
@@ -1045,14 +1077,8 @@ fn bind_reservation_uses_into(
             use_index: Some(index),
             reason,
         };
-        if usage.quantity.is_negative() {
-            return Err(fail(ReservationBindingReason::InvalidQuantity));
-        }
-        if usage.native.origin != key.0
-            || usage.observation.origin != usage.resource.origin
-            || usage.observation.listing != usage.resource.canonical_listing
-        {
-            return Err(fail(ReservationBindingReason::ResourceChanged));
+        if let Some(reason) = usage.invalid_reason(key) {
+            return Err(fail(reason));
         }
         let Some((id, route)) = inventory.lookup(&usage.native) else {
             // If the underlying shared resource is still displayed in `inventory` under another
@@ -1133,6 +1159,19 @@ fn rebind(
     inventory: &impl InventoryRead,
     extra: &[(ReserveKey, &RecordedLiquidityReservation)],
 ) -> Result<Vec<RouteUse>, ReservationBindingError> {
+    check_records(view)?;
+    let index = view.reservation_index();
+    rebind_rows(
+        inventory, extra, &index.consumed,
+        index.outstanding.iter().map(|key| {
+            (key, view.open_reserves().contains_key(key).then(|| &view.liquidity_reservations()[key]))
+        }),
+        |key| view.liquidity_reservations().contains_key(key),
+        view.resting_orders(),
+    )
+}
+
+fn check_records(view: &View) -> Result<(), ReservationBindingError> {
     if let Some(key) = view.liquidity_reservation_conflicts().iter().next() {
         return Err(ReservationBindingError {
             reservation: key.clone(),
@@ -1155,14 +1194,26 @@ fn rebind(
             });
         }
     }
+    Ok(())
+}
+
+type Consumed = BTreeMap<NativeRouteKey, BTreeSet<(u64, ReserveKey)>>;
+
+fn rebind_rows<'a>(
+    inventory: &impl InventoryRead,
+    extra: &[(ReserveKey, &RecordedLiquidityReservation)],
+    consumed: &Consumed,
+    outstanding: impl Iterator<Item = (&'a ReserveKey, Option<&'a RecordedLiquidityReservation>)>,
+    recorded: impl Fn(&ReserveKey) -> bool,
+    resting: impl IntoIterator<Item = crate::state::Resting>,
+) -> Result<Vec<RouteUse>, ReservationBindingError> {
     let mut uses = Vec::new();
     let mut route_rem = BTreeMap::new();
     let mut resource_rem = BTreeMap::new();
-    let index = view.reservation_index();
     // Keep the original refusal ordering. A receipt at the release cut
     // itself still describes the consumed depth.
     let stale = |route: &RouteBinding| {
-        let holds = index.consumed.get(&route.key)?;
+        let holds = consumed.get(&route.key)?;
         let cut = route.authoritative.cut;
         if holds.last()?.0 < cut {
             return None;
@@ -1170,24 +1221,23 @@ fn rebind(
         holds.iter().rev().take_while(|(at, _)| *at >= cut).map(|(_, key)| key).min()
     };
     let blocked = match inventory.local_routes() {
-        Some(routes) if routes.len() < index.consumed.len() => routes.iter().filter_map(stale).min(),
-        Some(_) | None => index.consumed.keys()
+        Some(routes) if routes.len() < consumed.len() => routes.iter().filter_map(stale).min(),
+        Some(_) | None => consumed.keys()
             .filter_map(|native| inventory.lookup(native))
             .filter_map(|(_, route)| stale(route))
             .min(),
     };
-    for key in &index.outstanding {
+    for (key, reservation) in outstanding {
         if blocked.is_some_and(|first| first < key) {
             break;
         }
-        let reservation = &view.liquidity_reservations()[key];
-        if !view.open_reserves().contains_key(key) {
+        let Some(reservation) = reservation else {
             return Err(ReservationBindingError {
                 reservation: key.clone(),
                 use_index: None,
                 reason: ReservationBindingReason::ClosureEvidenceMissing,
             });
-        }
+        };
         bind_reservation_uses_into(
             key,
             reservation,
@@ -1205,7 +1255,7 @@ fn rebind(
         });
     }
     for (key, reservation) in extra {
-        if !view.liquidity_reservations().contains_key(key) {
+        if !recorded(key) {
             bind_reservation_uses_into(
                 key,
                 reservation,
@@ -1221,7 +1271,7 @@ fn rebind(
     // not depth to take: it is a use of the route that displays it, cumulatively bounded by the
     // level's displayed route and shared-resource capacity. A level the inventory does not hold
     // displays nothing to exclude.
-    for resting in view.resting_orders() {
+    for resting in resting {
         let native = NativeRouteKey {
             origin: resting.key.0.clone(),
             listing: resting.listing,
@@ -1909,11 +1959,97 @@ mod tests {
             let reference = LiquidityInventory::for_order_prefixes(
                 &view, &local.market, &at, [("venue".into(), agreement("X_YES"), None)],
             );
+            let frozen = PreparedBook::bind(&view, "venue", &agreement("X_YES"), &at).unwrap();
+            let (prepared, held) = frozen.exercise(&local.market, &at, &[]).unwrap();
+            assert!(prepared.route_bindings == projected.route_bindings);
+            assert!(prepared.resource_bindings == projected.resource_bindings);
+            assert!(held == reserved_uses(&view, &projected).unwrap());
             assert!(projected.route_bindings == reference.route_bindings);
             assert!(projected.resource_bindings == reference.resource_bindings);
             assert!(reserved_uses(&view, &projected) == reserved_uses(&view, &reference));
             assert_eq!(projected.route(&key_for_reserve()).is_some(), mirrored);
         }
+    }
+
+    #[test]
+    fn prepared_book_receives_unfolded_aliases_and_rejects_revised_depth() {
+        let mut folded = setup(true);
+        let full = inventory(&folded);
+        let at = crate::terms::utc_from_wall_ns(stamp(100).wall_ns);
+        let mut local = crate::Folded::default();
+        book(&mut local, "X_YES", 31, ("0.6", "3"), ("0.7", "8"));
+        let bind = |f: &crate::Folded| PreparedBook::bind(f, "venue", &agreement("X_YES"), &at).unwrap();
+        let frozen = bind(&folded);
+        let mut wal = folded.clone();
+        let key = reserve(&mut wal, &full);
+        let mut pending = wal.liquidity_reservations()[&key].clone();
+        let extra = [(key.clone(), &pending)];
+        let live = LiquidityInventory::for_orders_with_market(
+            &folded, &local.market, &at, ["X_YES", "X_NO"].map(|id| ("venue".into(), agreement(id))),
+        );
+        let (prepared, held) = frozen.exercise(&local.market, &at, &extra).unwrap();
+        assert!(prepared.route_bindings == live.route_bindings);
+        assert!(prepared.resource_bindings == live.resource_bindings);
+        assert!(held == reserved_uses_with_extra(&folded, &live, &extra).unwrap());
+        assert!(held.len() == 1 && held[0].quantity == q("2"));
+        pending.uses[0].native.listing = agreement("A");
+        assert!(frozen.exercise(&local.market, &at, &[(key.clone(), &pending)]).is_err());
+        assert!(frozen.current());
+        reserve(&mut folded, &full);
+        assert!(!frozen.current());
+        let outstanding = bind(&folded);
+        folded.view.classify_reservation(&key, Some((31, true)));
+        assert!(!outstanding.current());
+        let consumed = bind(&folded);
+        assert!(consumed.exercise(&local.market, &at, &[]).is_err());
+        book(&mut local, "X_YES", 32, ("0.6", "3"), ("0.7", "8"));
+        assert!(consumed.exercise(&local.market, &at, &[]).unwrap().1.is_empty());
+        folded.view.classify_reservation(&key, None);
+        assert!(!consumed.current());
+    }
+
+    #[test]
+    fn resting_alias_without_taker_uses_consumes_the_same_cell() {
+        let mut folded = setup(true);
+        let at = crate::terms::utc_from_wall_ns(stamp(100).wall_ns);
+        rest_on(&mut folded, "X_NO", "inverse", crate::OrderIntent::BuyLong, "0.3", 35);
+        let mut local = crate::Folded::default();
+        book(&mut local, "X_YES", 36, ("0.6", "3"), ("0.7", "8"));
+        let frozen = PreparedBook::bind(&folded, "venue", &agreement("X_YES"), &at).unwrap();
+        let (inventory, held) = frozen.exercise(&local.market, &at, &[]).unwrap();
+        let live = LiquidityInventory::for_orders_with_market(
+            &folded, &local.market, &at, [("venue".into(), agreement("X_YES"))],
+        );
+        assert!(inventory.route_bindings == live.route_bindings);
+        assert!(held == reserved_uses(&folded, &live).unwrap());
+        assert!(held.len() == 1 && held[0].quantity == q("2"));
+        let alias = live.route(&key("X_NO", Side::Sell, "0.3")).unwrap();
+        let canonical = live.route(&key("X_YES", Side::Buy, "0.7")).unwrap();
+        assert!(held[0].route_id == alias.id && alias.resource_key == canonical.resource_key);
+    }
+
+    #[test]
+    fn prepared_resting_depth_expires_on_lifecycle_or_a_fill() {
+        let mut folded = setup(true);
+        let at = crate::terms::utc_from_wall_ns(stamp(100).wall_ns);
+        let until = crate::terms::utc_from_wall_ns(stamp(200).wall_ns);
+        rest(&mut folded, "bid", crate::OrderIntent::BuyLong, "0.6", 35);
+        folded.apply(36, stamp(36), &Event::LifecycleSignal {
+            origin: "venue".into(), target: agreement("X_NO"), kind: LifecycleKind::Halted,
+            detail: "halt".into(), effective_at: Some(until.clone()),
+        });
+        let frozen = PreparedBook::bind(&folded, "venue", &agreement("X_YES"), &at).unwrap();
+        declare(&mut folded, "other", 37);
+        book(&mut folded, "X_YES", 38, ("0.6", "3"), ("0.7", "8"));
+        let (_, held) = frozen.exercise(&folded.market, &at, &[]).unwrap();
+        assert!(held.len() == 1 && held[0].quantity == q("2"));
+        assert!(!frozen.valid_at(&until));
+        assert!(frozen.exercise(&folded.market, &until, &[]).is_err());
+        stated(&mut folded, "bid", "1", false, 39);
+        assert!(!frozen.current());
+        let fresh = PreparedBook::bind(&folded, "venue", &agreement("X_YES"), &at).unwrap();
+        let (_, held) = fresh.exercise(&folded.market, &at, &[]).unwrap();
+        assert!(held.len() == 1 && held[0].quantity == q("1"));
     }
 
     #[test]
@@ -1980,6 +2116,13 @@ mod tests {
     /// submission with its intent and listing, its quantity and limit, and a reservation that
     /// takes no displayed depth.
     fn rest(view: &mut crate::Folded, client: &str, intent: crate::OrderIntent, limit: &str, cut: u64) -> ReserveKey {
+        rest_on(view, "X_YES", client, intent, limit, cut)
+    }
+
+    fn rest_on(
+        view: &mut crate::Folded, listing: &str, client: &str,
+        intent: crate::OrderIntent, limit: &str, cut: u64,
+    ) -> ReserveKey {
         let key = ("venue".to_owned(), "account".to_owned(), client.to_owned());
         view.apply(
             cut,
@@ -1992,7 +2135,7 @@ mod tests {
                 worst_debit: q("2"),
                 worst_loss: q("2"),
                 order_intent: Some(intent),
-                listing: Some(agreement("X_YES")),
+                listing: Some(agreement(listing)),
                 body_sha256: Some(crate::source::sha256_digest(client.as_bytes())),
                 body_bytes: 1,
                 governing_term_sources: Vec::new(),

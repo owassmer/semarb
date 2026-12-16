@@ -12,6 +12,9 @@ enum Input {
     Venue(String),
     Account(String, String),
     Tender(String, String),
+    Depth,
+    Book(String, Key),
+    Resting(String, String),
     Word,
 }
 
@@ -84,6 +87,24 @@ impl CustodyBinding {
 }
 
 impl Bindings {
+    pub(super) fn depth_changed(&mut self) {
+        self.0.get_mut().expect("custody bindings").remove(&Input::Depth);
+    }
+
+    pub(super) fn book_changed(&mut self, origin: &str, listing: &Agreement) {
+        let inputs = self.0.get_mut().expect("custody bindings");
+        if !inputs.is_empty() {
+            inputs.remove(&Input::Book(origin.to_owned(), scoped_key(listing.id())));
+        }
+    }
+
+    pub(super) fn resting_changed(&mut self, key: &ReserveKey) {
+        let inputs = self.0.get_mut().expect("custody bindings");
+        if !inputs.is_empty() {
+            inputs.remove(&Input::Resting(key.0.clone(), key.1.clone()));
+        }
+    }
+
     pub(super) fn account_changed(&mut self, origin: &str, account: &str) {
         let inputs = self.0.get_mut().expect("custody bindings");
         if !inputs.is_empty() {
@@ -129,10 +150,14 @@ impl Bindings {
             Event::AccountLifecycle { .. } | Event::AccountTerms { .. }
             | Event::RfqSignal { .. } => return,
             Event::WordStated { .. } => Input::Word,
-            // Funding, exposure and depth are checked at the actual admission
-            // cut, including the part of the WAL still ahead of the fold.
+            // Posting identities and cumulative fills determine remaining resting
+            // size, even when the order was entered through a different account.
+            Event::Fill { origin, account, .. } | Event::OrderState { origin, account, .. }
+            | Event::AccountEvidence { origin, account, fact: AccountFact::OrderCancellation { .. }, .. } =>
+                Input::Resting(origin.clone(), account.clone()),
+            // Submission and dispatch are observed at reserve and reservation mutation.
             Event::OrderSubmitted { .. } | Event::OrderDispatched { .. }
-            | Event::Fill { .. } | Event::OrderState { .. } | Event::CashPosting { .. }
+            | Event::CashPosting { .. }
             | Event::AccountEvidence { .. } | Event::PositionEvidence { .. }
             | Event::AccountSourceServed { .. } | Event::BalanceAttested { .. }
             | Event::PositionAttested { .. } | Event::BookSnapshot { .. }
@@ -155,6 +180,22 @@ impl View {
                 watchers.retain(|weak| weak.strong_count() != 0);
                 !watchers.is_empty() || Arc::weak_count(&token.0) != 0
             });
+    }
+
+    pub(crate) fn bind_depth(
+        &self, origin: &str, listing: &Agreement, names: &BTreeMap<Key, Agreement>,
+        keys: BTreeSet<Key>, sources: BTreeSet<Key>,
+    ) -> CustodyBinding {
+        let mut deps = BTreeSet::from([Input::Depth, Input::ListingCode(listing.id().code().to_vec())]);
+        deps.extend(keys.into_iter().map(Input::Listing));
+        deps.extend(sources.into_iter().map(Input::Source));
+        deps.extend(names.keys().map(|key| Input::Book(origin.to_owned(), key.clone())));
+        for (key, reserve) in &self.open_reserves {
+            if key.0 == origin && reserve.listing.as_ref().is_some_and(|id| names.contains_key(&scoped_key(id.id()))) {
+                deps.insert(Input::Resting(key.0.clone(), key.1.clone()));
+            }
+        }
+        self.binding(deps)
     }
 
     pub fn bind_venue(&self, origin: &str, at: &UtcInstant) -> (CustodyBinding, Option<UtcInstant>) {
