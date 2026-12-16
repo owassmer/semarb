@@ -271,6 +271,7 @@ pub struct MenuState {
     exposed: BTreeSet<Name>,
     prior: Vec<Option<Arc<super::WorldDomain>>>,
     delta: MenuDelta,
+    pub(super) admitted: super::admission::History,
     pub(super) courses: Vec<Courses>,
     readers: BTreeMap<Key, BTreeSet<usize>>,
     by_account: BTreeMap<(String, String), BTreeSet<usize>>,

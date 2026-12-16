@@ -34,6 +34,7 @@ use view::{
 };
 
 mod admission;
+pub use admission::AdmissionDelta;
 mod books;
 mod directory;
 mod plan;
@@ -1151,12 +1152,21 @@ impl Scoped {
     /// Price and size guards bind the selected orders after funding.
     pub fn require_inputs(
         &mut self,
+        check: impl FnMut(&Leg) -> Result<usize, String>,
+        admit: impl FnMut(&Leg),
+    ) {
+        self.filter_inputs(check, admit, |_, _| {});
+    }
+
+    fn filter_inputs(
+        &mut self,
         mut check: impl FnMut(&Leg) -> Result<usize, String>,
         mut admit: impl FnMut(&Leg),
+        mut publish: impl FnMut(usize, &Menu),
     ) {
         let mut admitted = Vec::new();
         let mut pending = Vec::new();
-        for menu in &mut self.menus {
+        for (index, menu) in self.menus.iter_mut().enumerate() {
             let before = menu.alternatives.len();
             menu.alternatives.admit(|alternative, count| {
                 pending.clear();
@@ -1187,6 +1197,7 @@ impl Scoped {
             if menu.alternatives.len() != before {
                 menu.id = compute_menu_id(menu.cut, &menu.chain, &menu.numeraire, &menu.alternatives);
             }
+            publish(index, menu);
         }
     }
 
