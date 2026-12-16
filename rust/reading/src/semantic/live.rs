@@ -79,7 +79,19 @@ use crate::source_text::{PassageText, SourceText};
 
 /// An agreement a listing is declared under, by registry and code.
 type Parent = (String, String);
-type Terms = Arc<Vec<(String, String)>>;
+// The same symbolic field can be inherited by thousands of otherwise
+// different declarations. Scope fields own the shared strings. All uses
+// still compare both strings, including on a hash collision.
+type Symbol = Arc<(String, String)>;
+type Terms = Arc<[Symbol]>;
+type Postings = HashMap<Symbol, BTreeSet<usize>>;
+
+fn symbol(fields: &Postings, pair: (String, String)) -> Symbol {
+    match fields.get_key_value(&pair) {
+        Some((field, _)) => Arc::clone(field),
+        None => Arc::new(pair),
+    }
+}
 type Scalars = Arc<Vec<(String, Q)>>;
 type FieldIds = Arc<BTreeMap<usize, usize>>;
 
@@ -452,7 +464,7 @@ impl Read {
     }
 
     fn construction(&self, written: &[Written]) -> String {
-        let terms: Vec<String> = self.terms.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let terms: Vec<String> = self.terms.iter().map(|pair| format!("{}={}", pair.0, pair.1)).collect();
         let names: Vec<&str> = written.iter().map(|(k, _, _)| k.as_str()).collect();
         let terms = terms.join(", ");
         let names = names.join(", ");
@@ -562,10 +574,14 @@ fn intern(
 fn read(
     view: &View,
     listing: &Listing,
+    symbols: &mut ScopeIndex,
     last: &mut Option<ScalarRun>,
     intern: &mut dyn FnMut(String, Vec<Declared>) -> (usize, usize),
 ) -> Result<Read, Unread> {
     let (registry, code) = scoped(listing.agreement.id())?;
+    let claim = ClaimKey { registry, code };
+    symbols.record(&claim, listing);
+    let mut ordered = symbols.ordered.iter().rev();
     let (source_registry, source_code) = scoped(listing.constituting_source.id())?;
     let mut terms = Vec::new();
     let mut parents = Vec::new();
@@ -581,9 +597,11 @@ fn read(
         if prior.is_some() && matches!(p.value, ParamValue::Scalar { .. }) {
             continue;
         }
-        let name = utf8(p.quantity.id().code())?;
+        let name = || utf8(p.quantity.id().code());
         match &p.value {
             ParamValue::Quantity { quantity } => {
+                ordered.next().expect("symbolic quantity");
+                let name = name()?;
                 let (r, c) = scoped(quantity.id())?;
                 match (r == DECLARED_PARAMETER, name.as_str()) {
                     (true, "grouping") => {
@@ -595,10 +613,22 @@ fn read(
                     (false, _) => named.push((name, r, c)),
                 }
             }
-            ParamValue::Flag { value } => terms.push((name, value.to_string())),
-            ParamValue::Agreement { agreement } => parents.push(scoped(agreement.id())?),
-            ParamValue::Inline { text, .. } => texts.push((name, utf8(text.bytes())?)),
+            ParamValue::Flag { .. } => {
+                let field = ordered.next().expect("symbolic flag");
+                // Scope matching uses lossy UTF-8. A reading must still
+                // refuse a malformed source name instead of accepting it.
+                if field.0.as_bytes() != p.quantity.id().code() {
+                    return Err(Unread::NotUtf8);
+                }
+                terms.push(Arc::clone(field));
+            }
+            ParamValue::Agreement { agreement } => {
+                name()?;
+                parents.push(scoped(agreement.id())?);
+            }
+            ParamValue::Inline { text, .. } => texts.push((name()?, utf8(text.bytes())?)),
             ParamValue::Scalar { value } => {
+                let name = name()?;
                 fields
                     .entry(name.clone())
                     .or_default()
@@ -607,20 +637,20 @@ fn read(
             }
             ParamValue::Source { source } => {
                 let (r, c) = name_bytes(source.id());
-                fields.entry(name).or_default().push(Declared::Named(r, c));
+                fields.entry(name()?).or_default().push(Declared::Named(r, c));
                 sources.push(scoped(source.id())?);
             }
-            ParamValue::Instant { value } => fields.entry(name).or_default().push(Declared::Instant {
+            ParamValue::Instant { value } => fields.entry(name()?).or_default().push(Declared::Instant {
                 clock: name_bytes(value.clock().id()),
                 ticks_ns: value.ticks_ns().clone(),
                 step_ns: value.precision().step_ns().clone(),
             }),
             ParamValue::Asset { asset } => {
                 let (r, c) = name_bytes(asset.id());
-                fields.entry(name).or_default().push(Declared::Named(r, c));
+                fields.entry(name()?).or_default().push(Declared::Named(r, c));
             }
             ParamValue::Legs { items } => {
-                let held = fields.entry(name).or_default();
+                let held = fields.entry(name()?).or_default();
                 for leg in items {
                     held.push(Declared::Leg {
                         instrument: name_bytes(leg.instrument.id()),
@@ -641,7 +671,7 @@ fn read(
         if groupings.contains(&name) {
             parents.push((r, c));
         } else {
-            terms.push((name, format!("{r} {c}")));
+            terms.push(Arc::new((name, format!("{r} {c}"))));
         }
     }
     let mut dependencies = sources.clone();
@@ -726,9 +756,9 @@ fn read(
         (sorted, ids)
     };
     Ok(Read {
-        claim: ClaimKey { registry, code },
+        claim,
         pool: format!("{source_registry} {source_code}"),
-        terms: Arc::new(terms),
+        terms: terms.into(),
         terms_hash: selector.finish(),
         parents,
         references_closed: listing.obligations.is_empty(),
@@ -1394,11 +1424,20 @@ pub struct LiveCensus {
     pub unaligned_texts: usize,
 }
 
-type Context = BTreeMap<String, String>;
-
 struct ScopeGroup {
-    context: Arc<Context>,
+    context: Terms,
     members: BTreeSet<Arc<ClaimKey>>,
+}
+
+impl ScopeGroup {
+    /// The canonical context is sorted by name with exactly one value per
+    /// name after all overrides. Only the predicate's own terms are inputs.
+    fn projected(&self, scope: &view::TermScope) -> BTreeMap<String, String> {
+        scope.when.iter().filter_map(|condition| {
+            let Ok(slot) = self.context.binary_search_by(|field| field.0.cmp(&condition.term)) else { return None };
+            Some(self.context[slot].as_ref().clone())
+        }).collect()
+    }
 }
 
 struct ScopeMembership {
@@ -1411,32 +1450,57 @@ struct ScopeMembership {
 /// value separately because a symbolic parameter can override the default.
 #[derive(Default)]
 struct ScopeIndex {
-    fields: BTreeMap<(String, String), BTreeSet<usize>>,
+    fields: Postings,
+    // In reverse declaration order, before overrides. A shared inherited
+    // suffix can survive any revision to the native prefix.
+    ordered: Vec<Symbol>,
     codes: BTreeMap<String, BTreeSet<Arc<ClaimKey>>>,
     memberships: BTreeMap<Arc<ClaimKey>, ScopeMembership>,
-    identifiers: HashMap<Arc<Context>, usize>,
+    identifiers: HashMap<Terms, usize>,
     groups: BTreeMap<usize, ScopeGroup>,
     next: usize,
 }
 
 impl ScopeIndex {
     fn record(&mut self, claim: &ClaimKey, listing: &Listing) {
-        let mut context = view::terms::build_term_context(&claim.code, Some(listing), &[]);
-        let code = context.remove("listing_code").expect("a listing context includes its code");
+        let mut count = 0;
+        for (name, value) in view::terms::symbolic_fields(listing).rev() {
+            let i = count;
+            count += 1;
+            if self.ordered.get(i).is_some_and(|prior| prior.0 == name && prior.1 == value) {
+                continue;
+            }
+            let pair = symbol(&self.fields, (name.into_owned(), value.into_owned()));
+            if let Some(slot) = self.ordered.get_mut(i) {
+                *slot = pair;
+            } else {
+                self.ordered.push(pair);
+            }
+        }
+        self.ordered.truncate(count);
+        // Stable sort of reversed occurrences puts the last assignment
+        // first. Dedup keeps that assignment, even for listing_code.
+        let mut context = self.ordered.clone();
+        context.sort_by(|a, b| a.0.cmp(&b.0));
+        context.dedup_by(|a, b| a.0 == b.0);
+        let code = match context.binary_search_by(|field| field.0.as_str().cmp("listing_code")) {
+            Ok(slot) => context.remove(slot).1.clone(),
+            Err(_) => claim.code.clone(),
+        };
+        let context: Terms = context.into();
         if let Some(previous) = self.memberships.get(claim) {
-            if previous.code == code && self.groups[&previous.group].context.as_ref() == &context {
+            if previous.code == code && self.groups[&previous.group].context == context {
                 return;
             }
             if let Some(group) = self.groups.get_mut(&previous.group) {
                 group.members.remove(claim);
                 if group.members.is_empty() {
                     self.identifiers.remove(&group.context);
-                    for (key, value) in group.context.iter() {
-                        let field = (key.clone(), value.clone());
-                        if let Some(ids) = self.fields.get_mut(&field) {
+                    for field in group.context.iter() {
+                        if let Some(ids) = self.fields.get_mut(field) {
                             ids.remove(&previous.group);
                             if ids.is_empty() {
-                                self.fields.remove(&field);
+                                self.fields.remove(field);
                             }
                         }
                     }
@@ -1451,11 +1515,11 @@ impl ScopeIndex {
             }
         }
         let claim = Arc::new(claim.clone());
-        let id = *self.identifiers.entry(Arc::new(context)).or_insert_with_key(|context| {
+        let id = *self.identifiers.entry(context).or_insert_with_key(|context| {
             let id = self.next;
             self.next += 1;
-            for (key, value) in context.iter() {
-                self.fields.entry((key.clone(), value.clone())).or_default().insert(id);
+            for field in context.iter() {
+                self.fields.entry(Arc::clone(field)).or_default().insert(id);
             }
             self.groups.insert(id, ScopeGroup {
                 context: Arc::clone(context),
@@ -1473,13 +1537,8 @@ impl ScopeIndex {
             for value in &code.values {
                 for claim in self.codes.get(value).into_iter().flatten() {
                     let member = &self.memberships[claim];
-                    let shared = &self.groups[&member.group].context;
-                    let mut context = Context::from([(code.term.clone(), member.code.clone())]);
-                    for condition in &scope.when {
-                        if let Some(v) = shared.get(&condition.term) {
-                            context.insert(condition.term.clone(), v.clone());
-                        }
-                    }
+                    let mut context = self.groups[&member.group].projected(scope);
+                    context.insert(code.term.clone(), member.code.clone());
                     if view::terms::scope_specificity(scope, None, &context).is_some() {
                         affected.insert(claim.clone());
                     }
@@ -1502,7 +1561,7 @@ impl ScopeIndex {
             let field = (condition.term.clone(), value.clone());
             for id in self.fields.get(&field).into_iter().flatten() {
                 let group = &self.groups[id];
-                if view::terms::scope_specificity(scope, None, &group.context).is_some() {
+                if view::terms::scope_specificity(scope, None, &group.projected(scope)).is_some() {
                     affected.extend(group.members.iter().cloned());
                 }
             }
@@ -1625,7 +1684,7 @@ pub struct SystemOne {
     inheritors: BTreeMap<view::Key, BTreeSet<Ancestors>>,
     constructions: BTreeMap<Label, Construction>,
     decision: DecisionCensus,
-    recount: BTreeSet<String>,
+    recount: BTreeSet<Label>,
     authority_counts: BTreeMap<String, (u64, u64)>,
     /// The listings whose governing text is each clause.
     by_clause: BTreeMap<ClauseId, BTreeSet<ClaimKey>>,
@@ -1772,6 +1831,8 @@ impl Occurrences {
 #[derive(Default)]
 struct Family {
     terms: Terms,
+    /// Only the public family census requests a contiguous owned string slice.
+    census_terms: std::sync::OnceLock<Vec<(String, String)>>,
     /// The last declaration's exact ordered vector, including duplicates.
     /// Siblings frequently inherit thousands of identical coordinates.
     scalars: Option<Scalars>,
@@ -2867,19 +2928,19 @@ impl SystemOne {
             Some((listing, lineage)) => (Some(listing), lineage),
             None => (None, Vec::new()),
         };
-        if let Some(listing) = held.as_ref().map(CurrentListing::listing) {
-            self.scope_index.entry(claim.registry.clone()).or_default().record(&claim, listing);
-        }
         let mut fresh = match held.as_ref().map(CurrentListing::listing) {
-            Some(listing) => match read(view, listing, &mut self.scalar_run, &mut |name, value| {
-                intern(&mut self.names, &mut self.values, name, value)
-            }) {
-                Ok(r) => Some(r),
-                Err(why) => {
-                    set_reason(&mut self.unread, &mut self.decision.unread, &claim, Some(why));
-                    None
+            Some(listing) => {
+                let index = self.scope_index.entry(claim.registry.clone()).or_default();
+                match read(view, listing, index, &mut self.scalar_run, &mut |name, value| {
+                    intern(&mut self.names, &mut self.values, name, value)
+                }) {
+                    Ok(r) => Some(r),
+                    Err(why) => {
+                        set_reason(&mut self.unread, &mut self.decision.unread, &claim, Some(why));
+                        None
+                    }
                 }
-            },
+            }
             None => {
                 // Retired: it ended, and the view keeps its key and nothing it declared
                 // (`View::is_retired`). An event stating it again, a crawl of settled events
@@ -3449,7 +3510,7 @@ impl SystemOne {
             return self.restate(&touched);
         }
         let made = trial(&listed.written, fix)?;
-        let construction = listed.construction.as_ref().clone();
+        let construction = Arc::clone(&listed.construction);
         let read = listed.read.clone();
         let written = listed.written.clone();
         let previous = listed.determined.clone();
@@ -3469,7 +3530,7 @@ impl SystemOne {
                         c.trials.remove(&(Record(record), claim.clone()));
                         c.failures.remove(&claim);
                     }
-                    rebuild.insert(construction);
+                    rebuild.insert(construction.as_ref().clone());
                 }
                 self.rebuild_all(rebuild, &mut touched)?;
                 return self.restate(&touched);
@@ -3522,8 +3583,8 @@ impl SystemOne {
         c.trials
             .insert((Record(fix.record.clone()), claim.clone()), new_trial.clone());
         let mut narrowed: Option<(Vec<Program>, Vec<bool>)> = None;
-        if previous.is_some() || rebuild.contains(&construction) {
-            rebuild.insert(construction.clone());
+        if previous.is_some() || rebuild.contains(construction.as_str()) {
+            rebuild.insert(construction.as_ref().clone());
         } else {
             let before: Vec<Program> = c.programs().to_vec();
             let narrowing = match &mut c.space {
@@ -3697,10 +3758,12 @@ impl SystemOne {
     /// one was revised or withdrawn; the clauses of its listings to restate.
     fn rebuild(&mut self, construction: &str) -> Result<BTreeSet<ClauseId>, String> {
         let mut touched = BTreeSet::new();
-        self.changing(construction);
-        let Some(c) = self.constructions.get_mut(construction) else {
+        let Some((label, _)) = self.constructions.get_key_value(construction) else {
             return Ok(touched);
         };
+        let label = Arc::clone(&label.0);
+        self.changing(&label);
+        let c = self.constructions.get_mut(construction).expect("held construction");
         self.construction_search.visited += 1;
         self.construction_search.recomputed += 1;
         let before: Vec<Program> = c.programs().to_vec();
@@ -4162,7 +4225,7 @@ impl SystemOne {
         self.graph.apply_clause_deltas(deltas)?;
         // A confirmation changes the weight of a construction even when it
         // leaves every candidate program intact. Publish the count separately.
-        for name in std::mem::take(&mut self.recount) {
+        for Label(name) in std::mem::take(&mut self.recount) {
             let kind = construction_kind(&name);
             if let Some(c) = self.constructions.get(name.as_str()) {
                 self.decision.account(c, true);
@@ -4170,7 +4233,7 @@ impl SystemOne {
                 if trials > 0 {
                     let current = (trials, 0);
                     if self.authority_counts.insert(kind, current) != Some(current) {
-                        self.changed_trials.insert(name);
+                        self.changed_trials.insert(name.as_ref().clone());
                     }
                     continue;
                 }
@@ -4501,10 +4564,9 @@ impl SystemOne {
         Ok(())
     }
 
-    fn changing(&mut self, name: &str) {
-        if !self.recount.contains(name) {
-            self.recount.insert(name.to_owned());
-            if let Some(c) = self.constructions.get(name) {
+    fn changing(&mut self, name: &Arc<String>) {
+        if self.recount.insert(Label(Arc::clone(name))) {
+            if let Some(c) = self.constructions.get(name.as_str()) {
                 self.decision.account(c, false);
             }
         }
@@ -4662,7 +4724,7 @@ impl SystemOne {
                 .collect();
             out.push(FamilyCoordinates {
                 pool: pool.as_str(),
-                terms: terms.as_slice(),
+                terms: family.census_terms.get_or_init(|| terms.iter().map(|pair| pair.as_ref().clone()).collect()),
                 listings: held.len(),
                 members: family.members.len(),
                 coordinates,
@@ -4741,8 +4803,8 @@ mod tests {
 
     #[test]
     fn equal_family_hashes_still_require_the_same_terms() {
-        let first = FamilyKey("pool".to_owned(), Arc::new(vec![("a".to_owned(), "true".to_owned())]), 0);
-        let other = FamilyKey("pool".to_owned(), Arc::new(vec![("a".to_owned(), "false".to_owned())]), 0);
+        let first = FamilyKey("pool".to_owned(), Arc::from([Arc::new(("a".to_owned(), "true".to_owned()))]), 0);
+        let other = FamilyKey("pool".to_owned(), Arc::from([Arc::new(("a".to_owned(), "false".to_owned()))]), 0);
         let families = HashMap::from([(first.clone(), 1), (other.clone(), 2)]);
         assert_eq!(families[&first], 1);
         assert_eq!(families[&other], 2);
@@ -4761,9 +4823,10 @@ mod tests {
         let mut names = BTreeMap::new();
         let mut values = BTreeMap::new();
         let mut ids = |n, v| intern(&mut names, &mut values, n, v);
+        let mut symbols = ScopeIndex::default();
         let mut last = None;
-        let original = read(&view, &listing, &mut last, &mut ids).unwrap();
-        let repeated = read(&view, &listing, &mut last, &mut ids).unwrap();
+        let original = read(&view, &listing, &mut symbols, &mut last, &mut ids).unwrap();
+        let repeated = read(&view, &listing, &mut symbols, &mut last, &mut ids).unwrap();
         assert!(Arc::ptr_eq(&original.scalars, &repeated.scalars));
         assert!(Arc::ptr_eq(original.scalar_fields.as_ref().unwrap(), repeated.scalar_fields.as_ref().unwrap()));
         let mut scalar = listing.params.iter().find(|p| matches!(p.value, ParamValue::Scalar { .. })).unwrap().clone();
@@ -4771,7 +4834,7 @@ mod tests {
         instant.quantity = scalar.quantity.clone();
         scalar.value = ParamValue::Scalar { value: Q::one() };
         listing.params.push(scalar);
-        let duplicate = read(&view, &listing, &mut last, &mut ids).unwrap();
+        let duplicate = read(&view, &listing, &mut symbols, &mut last, &mut ids).unwrap();
         assert!(duplicate != original);
         let distinct = duplicate.scalars.windows(2).find(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
             .expect("two distinct values of the same recorded field");
@@ -4782,13 +4845,13 @@ mod tests {
         family.tally(&original, true, &BTreeMap::new());
         assert!(family.first.is_some());
         assert!(family.varying.contains(&distinct[0].0));
-        assert!(duplicate == read(&view, &listing, &mut None, &mut ids).unwrap());
+        assert!(duplicate == read(&view, &listing, &mut symbols, &mut None, &mut ids).unwrap());
         listing.params.push(instant);
-        let mixed = read(&view, &listing, &mut last, &mut ids).unwrap();
+        let mixed = read(&view, &listing, &mut symbols, &mut last, &mut ids).unwrap();
         assert!(mixed != duplicate);
-        assert!(mixed == read(&view, &listing, &mut None, &mut ids).unwrap());
+        assert!(mixed == read(&view, &listing, &mut symbols, &mut None, &mut ids).unwrap());
         listing.params.pop();
-        assert!(duplicate == read(&view, &listing, &mut last, &mut ids).unwrap());
+        assert!(duplicate == read(&view, &listing, &mut symbols, &mut last, &mut ids).unwrap());
     }
 
     #[test]
@@ -4912,6 +4975,19 @@ mod tests {
                 index.record(key, listing);
             }
             assert!(index.groups.len() < rows.len());
+            let mut names = BTreeMap::new();
+            let mut values = BTreeMap::new();
+            let mut interned = |n, v| intern(&mut names, &mut values, n, v);
+            let shared = read(&view, &rows[0].1, &mut index, &mut None, &mut interned).unwrap();
+            let separate = read(&view, &rows[0].1, &mut ScopeIndex::default(), &mut None, &mut interned).unwrap();
+            assert!(shared == separate);
+            assert_eq!(shared.construction(&[]), separate.construction(&[]));
+            for group in index.groups.values() {
+                for field in group.context.iter() {
+                    let (key, _) = index.fields.get_key_value(field).expect("symbol in reverse index");
+                    assert!(Arc::ptr_eq(key, field));
+                }
+            }
             for when in &cases {
                 let scope = view::TermScope { role: None, when: when.clone() };
                 let mut found = BTreeSet::new();
@@ -4923,6 +4999,30 @@ mod tests {
                 assert!(found == exact);
             }
         }
+        // Distinct malformed byte names map to one lossy scope name.
+        // A declaration still cannot read the source as UTF-8. The final
+        // assignment, then an explicit extra tag, override in that order.
+        let (key, listing) = &mut rows[0];
+        listing.params.push(Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"symbol_\xfe")),
+            value: ParamValue::Flag { value: true },
+        });
+        listing.params.push(Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"symbol_\xff")),
+            value: ParamValue::Quantity { quantity: Quantity::of(Scoped::of(b"symbol", b"value_\xff")) },
+        });
+        let mut names = BTreeMap::new();
+        let mut values = BTreeMap::new();
+        let result = read(&view, listing, &mut index, &mut None, &mut |n, v| intern(&mut names, &mut values, n, v));
+        assert!(matches!(result, Err(Unread::NotUtf8)));
+        let name = "symbol_\u{fffd}";
+        let scope = view::TermScope { role: None, when: vec![condition(name, "value_\u{fffd}")] };
+        let mut found = BTreeSet::new();
+        index.matching(&scope, &mut found);
+        assert_eq!(found.len(), 1);
+        assert!(found.contains(&*key));
+        let tags = [(name.to_owned(), "explicit".to_owned())];
+        assert_eq!(view::terms::build_term_context(&key.code, Some(listing), &tags)[name], "explicit");
         Ok(())
     }
 

@@ -5,6 +5,7 @@
 //! SHA-256 digest, verbatim passage, and `[effective_from, effective_until)` UTC validity window.
 //! Neither the order gate, nor the scanner, nor replay hardcodes venue rates, dates, or precisions.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use exact::amount::Rounding;
@@ -1626,6 +1627,39 @@ pub fn build_term_context(
     matching_term_context(listing_code, listing, extra_tags, |_| true)
 }
 
+/// All symbolic scope fields in declaration order, including repeated names.
+/// The last value of a name overrides earlier values and the default listing code.
+pub fn symbolic_fields(listing: &Listing) -> impl DoubleEndedIterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+    symbolic_fields_where(listing, |_| true)
+}
+
+fn symbolic_fields_where<'a>(
+    listing: &'a Listing,
+    accept: impl Fn(&str) -> bool + 'a,
+) -> impl DoubleEndedIterator<Item = (Cow<'a, str>, Cow<'a, str>)> {
+    listing.params.iter().filter_map(move |p| {
+        let symbol = || {
+            let key = String::from_utf8_lossy(p.quantity.id().code());
+            accept(&key).then_some(key)
+        };
+        match &p.value {
+            ParamValue::Quantity { quantity } => {
+                Some((symbol()?, String::from_utf8_lossy(quantity.id().code())))
+            }
+            ParamValue::Flag { value } => {
+                Some((symbol()?, Cow::Borrowed(if *value { "true" } else { "false" })))
+            }
+            ParamValue::Scalar { .. }
+            | ParamValue::Instant { .. }
+            | ParamValue::Asset { .. }
+            | ParamValue::Legs { .. }
+            | ParamValue::Agreement { .. }
+            | ParamValue::Source { .. }
+            | ParamValue::Inline { .. } => None,
+        }
+    })
+}
+
 /// Project the symbolic context onto the names actually used by a set of
 /// predicates, retaining all occurrences in the original override order.
 pub(crate) fn matching_term_context(
@@ -1639,32 +1673,8 @@ pub(crate) fn matching_term_context(
         ctx.insert("listing_code".to_owned(), listing_code.to_owned());
     }
     if let Some(l) = listing {
-        for p in &l.params {
-            // A listing's symbolic values are the ones a term's scope can name: a quantity by its
-            // code, and a flag as true or false.
-            let symbol = || {
-                let key = String::from_utf8_lossy(p.quantity.id().code());
-                accept(&key).then(|| key.into_owned())
-            };
-            match &p.value {
-                ParamValue::Quantity { quantity } => {
-                    if let Some(key) = symbol() {
-                        ctx.insert(key, String::from_utf8_lossy(quantity.id().code()).into_owned());
-                    }
-                }
-                ParamValue::Flag { value } => {
-                    if let Some(key) = symbol() {
-                        ctx.insert(key, value.to_string());
-                    }
-                }
-                ParamValue::Scalar { .. }
-                | ParamValue::Instant { .. }
-                | ParamValue::Asset { .. }
-                | ParamValue::Legs { .. }
-                | ParamValue::Agreement { .. }
-                | ParamValue::Source { .. }
-                | ParamValue::Inline { .. } => {}
-            }
+        for (name, value) in symbolic_fields_where(l, &accept) {
+            ctx.insert(name.into_owned(), value.into_owned());
         }
     }
     for (k, v) in extra_tags {
